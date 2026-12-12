@@ -4745,9 +4745,10 @@ after the caller lost that access (as in the SQLite store). Expected slug and
 status-name conflicts are refused before the write, so the server never logs
 the refused row. At most one reader reconnect claims a slot at a time, until
 it ends or its own deadline (`connect_timeout`, else 10 s) passes; no read
-waits for it past either deadline. The sync client cannot stop a startup
-that a peer never answers, so such an attempt keeps its thread and socket
-until the peer goes away: at most five run at once. The feed carries only
+waits for it past either deadline. Each session runs on `tokio-postgres`
+behind a blocking wrapper, so a connect that a peer never answers (in TCP,
+TLS, startup or authentication) is dropped at that deadline and closes its
+socket; at most five attempts run at once. The feed carries only
 the events of the same handle until `LISTEN/NOTIFY` is added.
 
 Performance runbook (before `PgStore` is wired): on a disposable PostgreSQL

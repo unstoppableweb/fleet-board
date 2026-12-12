@@ -44,4 +44,5 @@ cases! {
     hosted_board_scope_contract, token_rotation_contract, sole_admin_departure_contract,
     server_logs_hold_no_sentinels, stalled_reconnect_frees_the_poll,
     rows_and_workspace_are_checked_in_each_transaction, writes_retry_serialization_failures,
+    sessions_close_after_the_store,
 }

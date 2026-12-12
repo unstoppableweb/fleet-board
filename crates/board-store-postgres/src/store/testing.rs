@@ -17,7 +17,7 @@ use board_core::{
 use board_store::{EventFilter, Idempotency, Store, StoreError, WriteCtx, conformance};
 use postgres::{Config, NoTls};
 
-use super::PgStore;
+use super::{PgStore, READERS, Slot, check_in, pool};
 use crate::RuntimeOpenError;
 
 type TestResult = Result<(), Box<dyn Error>>;
@@ -590,14 +590,16 @@ pub fn driver_debug_logs_hold_no_bind_values(new: NewFixture<'_>) -> TestResult 
 pub fn server_logs_hold_no_sentinels(new: NewFixture<'_>) -> TestResult {
     let workspace = new()?;
     let role = workspace.runtime.get_user().ok_or("no runtime user")?;
-    let mut admin_session = workspace.admin.connect(NoTls)?;
-    admin_session.batch_execute(&format!(
+    workspace.admin.connect(NoTls)?.batch_execute(&format!(
         "ALTER ROLE {role} SET log_statement = 'all'; \
-         ALTER ROLE {role} SET log_min_duration_statement = 0; \
-         SET log_statement = 'all'"
+         ALTER ROLE {role} SET log_min_duration_statement = 0"
     ))?;
-    // A query string is logged by the setting when it arrives: a separate one.
-    admin_session.batch_execute("SELECT 'board-store-postgres log check marker'")?;
+    // The marker comes from a runtime session: its log line shows that the
+    // runtime role's statements are logged.
+    workspace
+        .runtime
+        .connect(NoTls)?
+        .batch_execute("SELECT 'board-store-postgres log check marker'")?;
     let store = PgStore::open(&workspace.runtime, NoTls, &workspace.schema, None)?;
     run(async {
         let digest = TokenDigest::new([0x7e; 32]);
@@ -664,25 +666,77 @@ pub fn server_logs_hold_no_sentinels(new: NewFixture<'_>) -> TestResult {
     })
 }
 
+/// The test proxy's upstream: the fixture server's own endpoint.
+enum Endpoint {
+    Tcp(String, u16),
+    #[cfg(unix)]
+    Unix(std::path::PathBuf),
+}
+
+/// Pipes `client` to `endpoint` both ways, on two threads.
+fn forward(client: std::net::TcpStream, endpoint: &Endpoint) -> std::io::Result<()> {
+    fn pipe<S: std::io::Read + std::io::Write + Send + 'static>(
+        client: std::net::TcpStream,
+        (mut to_server, mut from_server): (S, S),
+    ) -> std::io::Result<()> {
+        let (mut from_client, mut to_client) = (client.try_clone()?, client);
+        std::thread::spawn(move || std::io::copy(&mut from_client, &mut to_server));
+        std::thread::spawn(move || std::io::copy(&mut from_server, &mut to_client));
+        Ok(())
+    }
+    match endpoint {
+        Endpoint::Tcp(host, port) => {
+            let server = std::net::TcpStream::connect((host.as_str(), *port))?;
+            pipe(client, (server.try_clone()?, server))
+        }
+        #[cfg(unix)]
+        Endpoint::Unix(path) => {
+            let server = std::os::unix::net::UnixStream::connect(path)?;
+            pipe(client, (server.try_clone()?, server))
+        }
+    }
+}
+
+/// A session that comes back after the store is dropped (a read or a
+/// reconnect that outlives it) closes, and never stays in the pool.
+pub fn sessions_close_after_the_store(new: NewFixture<'_>) -> TestResult {
+    let (_workspace, store) = workspace(new)?;
+    let readers = Arc::clone(&store.readers);
+    let (reconnect, store_id) = (Arc::clone(&store.reconnect), store.store_id);
+    drop(store);
+    let (client, _) = reconnect.open.as_ref()(Some(store_id), Some(reconnect.attempt))?;
+    check_in(&readers, Slot::Live(Box::new(client)))?;
+    assert!(
+        pool(&readers)?.slots.is_empty(),
+        "a session stayed in the pool of a dropped store"
+    );
+    Ok(())
+}
+
 /// A reconnect to a server that accepts and never answers: the budgeted
 /// poll ends at its budget with its permits back at once, the next poll
-/// starts no second connect while that one holds its slot, and once the
-/// attempt's own deadline passes a read reconnects to the healthy server.
+/// starts no second connect while that one holds its slot, more stalled
+/// attempts than reader slots each end at their own deadline, and then a
+/// read reconnects to the healthy server.
 pub fn stalled_reconnect_frees_the_poll(new: NewFixture<'_>) -> TestResult {
     use std::{
-        io::copy,
-        net::{TcpListener, TcpStream},
+        net::TcpListener,
         sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     };
     let workspace = new()?;
-    let host = match workspace.runtime.get_hosts().first() {
-        Some(postgres::config::Host::Tcp(name)) => name.clone(),
-        _ => return Err("the fixture server is not on TCP".into()),
+    // The fixture's endpoint: a host address first (as libpq), else the
+    // host, a TCP name or a Unix socket directory.
+    let config = &workspace.runtime;
+    let port = *config.get_ports().first().unwrap_or(&5432);
+    let server = match (config.get_hostaddrs().first(), config.get_hosts().first()) {
+        (Some(addr), _) => Endpoint::Tcp(addr.to_string(), port),
+        (None, Some(postgres::config::Host::Tcp(name))) => Endpoint::Tcp(name.clone(), port),
+        #[cfg(unix)]
+        (None, Some(postgres::config::Host::Unix(dir))) => {
+            Endpoint::Unix(dir.join(format!(".s.PGSQL.{port}")))
+        }
+        (None, None) => return Err("the fixture names no server".into()),
     };
-    let server = (
-        host,
-        *workspace.runtime.get_ports().first().unwrap_or(&5432),
-    );
     // A local proxy to the server that, once told to stall, accepts and
     // never answers.
     let listener = TcpListener::bind("127.0.0.1:0")?;
@@ -698,17 +752,7 @@ pub fn stalled_reconnect_frees_the_poll(new: NewFixture<'_>) -> TestResult {
                 proxy.2.lock().map(|mut held| held.push(client)).ok();
                 continue;
             }
-            let Ok(upstream) = TcpStream::connect((server.0.as_str(), server.1)) else {
-                continue;
-            };
-            let (Ok(mut from_client), Ok(mut from_server)) =
-                (client.try_clone(), upstream.try_clone())
-            else {
-                continue;
-            };
-            let (mut to_client, mut to_server) = (client, upstream);
-            std::thread::spawn(move || copy(&mut from_client, &mut to_server));
-            std::thread::spawn(move || copy(&mut from_server, &mut to_client));
+            let _ = forward(client, &server);
         }
     });
     let mut proxied = Config::new();
@@ -750,15 +794,22 @@ pub fn stalled_reconnect_frees_the_poll(new: NewFixture<'_>) -> TestResult {
             before + 1,
             "a second connect started"
         );
-        // The stalled attempt ends its claim at its own deadline: once the
-        // server answers again, the next read opens a healthy reader.
+        // More stalled attempts than reader slots, each after the last one's
+        // deadline: each one ends there and frees its thread and socket.
+        let pause = std::time::Duration::from_millis(1100);
+        for attempt in 2..=READERS + 1 {
+            tokio::time::sleep(pause).await;
+            let stalled = store.events_after_budgeted(&start, &filter, 10).await;
+            expect!(stalled, Err(StoreError::QueryBudget(_)));
+            assert_eq!(accepted.load(Ordering::SeqCst), before + attempt);
+        }
+        // Once the server answers again, the next read opens a healthy reader.
         stall.store(false, Ordering::SeqCst);
-        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+        tokio::time::sleep(pause).await;
         store.head().await?;
-        assert_eq!(accepted.load(Ordering::SeqCst), before + 2);
+        assert_eq!(accepted.load(Ordering::SeqCst), before + READERS + 2);
         Ok(())
     });
-    // Ends the stalled connect: its thread puts an empty slot back.
     held.lock().map(|mut held| held.clear()).ok();
     result
 }

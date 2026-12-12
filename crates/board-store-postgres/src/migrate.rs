@@ -8,10 +8,12 @@ use std::fmt;
 
 use board_core::StoreId;
 use postgres::{
-    Config, IsolationLevel, Socket, Transaction,
+    Config, IsolationLevel, Socket,
     error::SqlState,
     tls::{MakeTlsConnect, TlsConnect},
 };
+
+use crate::open::Sql;
 
 const V1_SQL: &str = include_str!("../migrations/0001_replica_inputs.sql");
 const V2_SQL: &str = include_str!("../migrations/0002_operational_tables.sql");
@@ -947,7 +949,7 @@ fn v4_workspace_sql(sql: &str, schema: &str) -> String {
     sql.replace("\"__workspace__\"", &format!("\"{schema}\""))
 }
 
-pub(crate) fn check_server_settings(transaction: &mut Transaction<'_>) -> Result<(), MigrateError> {
+pub(crate) fn check_server_settings(transaction: &mut impl Sql) -> Result<(), MigrateError> {
     let settings = transaction.query_one(
         "SELECT pg_catalog.current_setting('server_version_num'), \
                 pg_catalog.current_setting('server_encoding') \
@@ -964,7 +966,7 @@ pub(crate) fn check_server_settings(transaction: &mut Transaction<'_>) -> Result
     Ok(())
 }
 
-pub(crate) fn set_verifier_settings(transaction: &mut Transaction<'_>) -> Result<(), MigrateError> {
+pub(crate) fn set_verifier_settings(transaction: &mut impl Sql) -> Result<(), MigrateError> {
     transaction.batch_execute(
         "SET LOCAL search_path TO pg_catalog, pg_temp; SET LOCAL quote_all_identifiers TO off",
     )?;
@@ -973,7 +975,7 @@ pub(crate) fn set_verifier_settings(transaction: &mut Transaction<'_>) -> Result
 
 /// Takes `ACCESS SHARE` locks on the tables named in `facts`.
 pub(crate) fn lock_runtime_tables(
-    transaction: &mut Transaction<'_>,
+    transaction: &mut impl Sql,
     schema: &str,
     facts: &[&str],
 ) -> Result<(), MigrateError> {
@@ -992,7 +994,7 @@ pub(crate) fn lock_runtime_tables(
 /// The stored schema version in `meta`, which is at least 1. With
 /// `meta_oid`, only a row of that relation counts.
 pub(crate) fn read_version(
-    transaction: &mut Transaction<'_>,
+    transaction: &mut impl Sql,
     meta: &str,
     meta_oid: Option<u32>,
 ) -> Result<i64, MigrateError> {
@@ -1018,7 +1020,7 @@ pub(crate) fn read_version(
 /// `store_id`. With `meta_oid`, only rows of that relation count, so a `meta`
 /// name that moved to another relation reads as corrupt.
 pub(crate) fn verify_schema(
-    transaction: &mut Transaction<'_>,
+    transaction: &mut impl Sql,
     schema: &str,
     meta: &str,
     version: &str,

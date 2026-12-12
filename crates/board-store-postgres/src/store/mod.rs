@@ -1,6 +1,7 @@
 //! The PostgreSQL `Store`: one writer thread and five read-only connections,
 //! the SQLite store's shape, each with the search path `pg_catalog, pg_temp`.
 
+mod client;
 mod db;
 mod hosted;
 mod ops;
@@ -21,13 +22,14 @@ use std::{
 use board_core::{Cursor, Event, StoreId};
 use board_store::{StoreError, WriteCtx, Written};
 use postgres::{
-    Client, Config, IsolationLevel, Socket,
+    Config, IsolationLevel, Socket,
     tls::{MakeTlsConnect, TlsConnect},
 };
 use serde::{Serialize, de::DeserializeOwned};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast, mpsc, oneshot};
 
-use crate::open::{RuntimeOpenError, open_runtime};
+use self::client::PgClient;
+use crate::open::{RuntimeOpenError, Sql, validate};
 pub(crate) use db::{Conn, Mutation};
 
 pub(crate) type Result<T, E = StoreError> = std::result::Result<T, E>;
@@ -58,7 +60,7 @@ struct Outcome {
     replayed: bool,
 }
 
-type Work = Box<dyn FnOnce(&mut Client) -> Result<Outcome> + Send>;
+type Work = Box<dyn FnOnce(&mut PgClient) -> Result<Outcome> + Send>;
 
 struct Job {
     work: Work,
@@ -68,7 +70,7 @@ struct Job {
 /// Opens one session and validates its workspace. With `Some(id)`, a
 /// workspace with another `store_id` is refused.
 type Connector = Arc<dyn Fn(Option<StoreId>, Option<Duration>) -> Session + Send + Sync>;
-type Session = std::result::Result<(Client, StoreId), RuntimeOpenError>;
+type Session = std::result::Result<(PgClient, StoreId), RuntimeOpenError>;
 
 /// The PostgreSQL implementation of the backend-neutral store contract,
 /// bound to one workspace schema and its `store_id`.
@@ -99,12 +101,12 @@ impl std::fmt::Debug for PgStore {
 /// failure: a terminated session can look open until it is used.
 /// Only a connection-class failure (`Unavailable`) is probed: a domain
 /// error leaves the session as it is, with no extra round trip.
-fn lost_session<T>(result: &Result<T>, client: &mut Client) -> bool {
+fn lost_session<T>(result: &Result<T>, client: &mut PgClient) -> bool {
     matches!(result, Err(StoreError::Unavailable(_))) && !alive(client)
 }
 
-fn alive(client: &mut Client) -> bool {
-    !client.is_closed() && client.is_valid(Duration::from_secs(2)).is_ok()
+fn alive(client: &mut PgClient) -> bool {
+    !client.is_closed() && client.is_valid(Duration::from_secs(2))
 }
 
 /// Whether the server cannot log bind values or plans with them: the
@@ -146,7 +148,7 @@ fn lost(error: RuntimeOpenError) -> StoreError {
 
 impl PgStore {
     /// Opens the writer and the readers as the runtime role; each session
-    /// passes [`open_runtime`] with the same `store_id` (with `expected`, that
+    /// passes [`crate::open_runtime`]'s checks with the same `store_id` (with `expected`, that
     /// one), also when it opens again after a loss. Blocks: call it off Tokio
     /// worker threads. Server notices are dropped, never logged.
     pub(crate) fn open<T>(
@@ -161,9 +163,7 @@ impl PgStore {
         T::Stream: Send,
         <T::TlsConnect as TlsConnect<Socket>>::Future: Send,
     {
-        let mut config = config.clone();
-        // The default callback logs the server's text.
-        config.notice_callback(|_| {});
+        let mut config = client::async_config(config);
         // Short keepalives close a dead peer under a stalled connect.
         config
             .keepalives(true)
@@ -179,13 +179,9 @@ impl PgStore {
             .unwrap_or(RECONNECT_TIMEOUT);
         let connect: Connector = Arc::new(
             move |expected: Option<StoreId>, timeout: Option<Duration>| -> Session {
-                let mut session = config.clone();
-                if let Some(timeout) = timeout {
-                    session.connect_timeout(timeout);
-                }
-                let mut client = session
-                    .connect(tls.clone())
-                    .map_err(|_| RuntimeOpenError::Database)?;
+                let deadline = timeout.unwrap_or(attempt);
+                let mut client = PgClient::connect(&config, tls.clone(), deadline)
+                    .ok_or(RuntimeOpenError::Database)?;
                 // The server must never log bind values (token digests, text). A
                 // budgeted reconnect bounds every statement, `open_runtime` too.
                 let limit = timeout.map_or(String::new(), |t| {
@@ -213,7 +209,10 @@ impl PgStore {
                 if !logs_no_bind_values(&settings) {
                     return Err(RuntimeOpenError::ParameterLogging);
                 }
-                let store_id = open_runtime(&mut client, &workspace, expected)?;
+                let check = client
+                    .transaction(IsolationLevel::ReadCommitted, true)
+                    .map_err(|_| RuntimeOpenError::Database)?;
+                let store_id = validate(check, &workspace, expected)?;
                 if timeout.is_some() {
                     client
                         .batch_execute("SET statement_timeout TO DEFAULT")
@@ -274,7 +273,10 @@ impl PgStore {
                 running: AtomicUsize::new(0),
                 next: AtomicU64::new(0),
             }),
-            readers: Arc::new(Mutex::new(readers)),
+            readers: Arc::new(Mutex::new(Readers {
+                slots: readers,
+                closed: false,
+            })),
             permits: Arc::new(Semaphore::new(READERS)),
             query_permits: Arc::new(Semaphore::new(QUERY_READERS)),
             admin_grants_only: Arc::new(AtomicBool::new(false)),
@@ -323,7 +325,7 @@ impl PgStore {
             let timeout_ms = match deadline {
                 Some((budget, at)) => {
                     let Some(left) = at.checked_duration_since(Instant::now()) else {
-                        pool(&readers)?.push_back(Slot::Live(Box::new(client)));
+                        check_in(&readers, Slot::Live(Box::new(client)))?;
                         return Err(busy(budget));
                     };
                     Some(u64::try_from(left.as_millis()).unwrap_or(u64::MAX).max(1))
@@ -338,7 +340,7 @@ impl PgStore {
             } else {
                 Slot::Live(Box::new(client))
             };
-            pool(&readers)?.push_back(slot);
+            check_in(&readers, slot)?;
             result
         });
         let joined = |joined: std::result::Result<Result<T>, tokio::task::JoinError>| {
@@ -435,18 +437,16 @@ impl PgStore {
 /// passes, then it holds the session or is empty again. A caller's permits
 /// never wait on an attempt past that deadline.
 enum Slot {
-    Live(Box<Client>),
+    Live(Box<PgClient>),
     Empty,
     Reconnecting { id: u64, until: Instant },
 }
 
-/// Opens reader sessions again, within bounds.
-///
-/// The sync client cannot stop a connect whose server accepts TCP and then
-/// never answers the startup (`connect_timeout` bounds the TCP connect
-/// only, and keepalives end only a dead peer). Such an attempt keeps its
-/// thread and socket until the peer goes away, so at most `READERS`
-/// attempt threads run at once; past that, a read is `Unavailable`.
+/// Opens reader sessions again, within bounds. An attempt's connect (TCP,
+/// TLS, startup and authentication) ends at the attempt's deadline and
+/// closes its socket; its statements have the same `statement_timeout`.
+/// At most `READERS` attempt threads run at once; past that, a read is
+/// `Unavailable`.
 struct Reconnect {
     open: Connector,
     /// The deadline of one attempt: `connect_timeout`, or [`RECONNECT_TIMEOUT`].
@@ -456,13 +456,31 @@ struct Reconnect {
     next: AtomicU64,
 }
 
-/// A FIFO queue of the reader slots.
-type Pool = Mutex<VecDeque<Slot>>;
+/// The reader slots in a FIFO queue, `closed` once the store is dropped.
+struct Readers {
+    slots: VecDeque<Slot>,
+    closed: bool,
+}
 
-fn pool(readers: &Pool) -> Result<std::sync::MutexGuard<'_, VecDeque<Slot>>> {
+type Pool = Mutex<Readers>;
+
+fn pool(readers: &Pool) -> Result<std::sync::MutexGuard<'_, Readers>> {
     readers
         .lock()
         .map_err(|e| StoreError::Internal(e.to_string()))
+}
+
+/// Puts a slot back. After the store is dropped, its session closes
+/// instead, off the lock.
+fn check_in(readers: &Pool, slot: Slot) -> Result<()> {
+    let mut pool = pool(readers)?;
+    if pool.closed {
+        drop(pool);
+        drop(slot);
+    } else {
+        pool.slots.push_back(slot);
+    }
+    Ok(())
 }
 
 fn busy(budget: Duration) -> StoreError {
@@ -481,13 +499,14 @@ fn checkout(
     reconnect: &Arc<Reconnect>,
     store_id: StoreId,
     deadline: Option<(Duration, Instant)>,
-) -> Result<Client> {
+) -> Result<PgClient> {
     loop {
         let now = Instant::now();
         let left = deadline.map(|(_, at)| at.saturating_duration_since(now));
         let mut claim = None;
         let taken = {
             let mut pool = pool(readers)?;
+            let pool = &mut pool.slots;
             // An attempt past its own deadline no longer holds its slot.
             for slot in pool.iter_mut() {
                 if matches!(slot, Slot::Reconnecting { until, .. } if *until <= now) {
@@ -537,20 +556,22 @@ fn checkout(
         let Some(id) = claim else {
             match taken {
                 Some(Slot::Live(client)) if !client.is_closed() => return Ok(*client),
-                _ => pool(readers)?.push_back(Slot::Empty),
+                _ => check_in(readers, Slot::Empty)?,
             }
             continue;
         };
         let (done, finished) = std::sync::mpsc::sync_channel(1);
-        let (shared, attempt) = (Arc::clone(readers), Arc::clone(reconnect));
+        let (shared, attempt) = (Arc::downgrade(readers), Arc::clone(reconnect));
         thread::spawn(move || {
             let opened = attempt.open.as_ref()(Some(store_id), Some(attempt.attempt));
             let failed = opened.as_ref().err().copied();
             let mut session = opened.ok().map(|(client, _)| client);
             // Only a claim that still holds gets the session; else (expired,
             // or the store is gone) it closes here, off the lock.
-            if let Ok(mut pool) = shared.lock()
+            if let Some(readers) = shared.upgrade()
+                && let Ok(mut pool) = readers.lock()
                 && let Some(slot) = pool
+                    .slots
                     .iter_mut()
                     .find(|slot| matches!(slot, Slot::Reconnecting { id: mine, .. } if *mine == id))
             {
@@ -588,17 +609,14 @@ async fn acquire(
 }
 
 fn read_once<T>(
-    client: &mut Client,
+    client: &mut PgClient,
     schema: &str,
     store_id: StoreId,
     timeout_ms: Option<u64>,
     f: impl FnOnce(&mut Conn<'_, '_>, StoreId) -> Result<T>,
 ) -> Result<T> {
     let mut tx = client
-        .build_transaction()
-        .isolation_level(IsolationLevel::RepeatableRead)
-        .read_only(true)
-        .start()
+        .transaction(IsolationLevel::RepeatableRead, true)
         .map_err(db::error)?;
     if let Some(ms) = timeout_ms {
         tx.batch_execute(&format!("SET LOCAL statement_timeout = {ms}"))
@@ -636,7 +654,7 @@ impl PgStore {
     /// only; call it off the runtime: a client blocks when it closes).
     pub(crate) fn forget_readers(&self) -> Result<()> {
         let mut closed = Vec::new();
-        for slot in pool(&self.readers)?.iter_mut() {
+        for slot in &mut pool(&self.readers)?.slots {
             if matches!(slot, Slot::Live(_)) {
                 closed.push(std::mem::replace(slot, Slot::Empty));
             }
@@ -662,7 +680,10 @@ impl Drop for PgStore {
         let readers = self
             .readers
             .lock()
-            .map(|mut readers| std::mem::take(&mut *readers))
+            .map(|mut readers| {
+                readers.closed = true;
+                std::mem::take(&mut readers.slots)
+            })
             .unwrap_or_default();
         // A sync client blocks when it closes, so the joins and closes run
         // on a helper thread, never on a Tokio worker.

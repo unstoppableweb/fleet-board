@@ -505,6 +505,7 @@ pub(crate) fn create_board(m: &mut Mutation<'_, '_>, new: NewBoard) -> Result<Bo
                 color: new.color,
                 position: u32::try_from(position).map_err(invalid)?,
             };
+            check_status_name(&mut m.c, &status)?;
             save_status(&mut m.c, &status)?;
             m.emit(Some(board.id), EventBody::StatusCreated { status })?;
         }
@@ -744,7 +745,9 @@ pub(crate) fn leave_board(m: &mut Mutation<'_, '_>, board: BoardId) -> Result<()
 
 // --- Statuses ---------------------------------------------------------------
 
-fn save_status(c: &mut Conn<'_, '_>, s: &Status) -> Result<()> {
+/// Refuses a new or changed status name that the board's set of this kind
+/// already holds, before the write (the unique index stays as backstop).
+fn check_status_name(c: &mut Conn<'_, '_>, s: &Status) -> Result<()> {
     // ASCII-only folding on both sides, like `statuses_name_nocase`.
     if c.flag(
         "SELECT EXISTS(SELECT 1 FROM @.statuses WHERE board_id=$1 AND kind=$2 \
@@ -758,6 +761,10 @@ fn save_status(c: &mut Conn<'_, '_>, s: &Status) -> Result<()> {
     )? {
         return Err(StoreError::Conflict(ConflictReason::NameTaken));
     }
+    Ok(())
+}
+
+fn save_status(c: &mut Conn<'_, '_>, s: &Status) -> Result<()> {
     #[rustfmt::skip]
     let params: Params<'_> = &[
         &s.id.to_string(), &s.board_id.to_string(), &enum_text(&s.kind)?, &s.name.as_str(),
@@ -835,6 +842,7 @@ pub(crate) fn create_status(
         color: new.color,
         position: u32::try_from(position).map_err(invalid)?,
     };
+    check_status_name(&mut m.c, &status)?;
     all.insert(position, status.clone());
     for (i, s) in all.iter_mut().enumerate() {
         s.position = u32::try_from(i).map_err(invalid)?;
@@ -886,6 +894,9 @@ pub(crate) fn update_status(
         s.color = v;
     }
     if s != old {
+        if s.name != old.name {
+            check_status_name(&mut m.c, &s)?;
+        }
         save_status(&mut m.c, &s)?;
         m.emit(
             Some(s.board_id),

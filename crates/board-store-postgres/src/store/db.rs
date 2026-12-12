@@ -13,13 +13,18 @@ use board_store::{
 };
 use bytes::BytesMut;
 use postgres::{
-    Client, IsolationLevel, Row, Transaction,
+    IsolationLevel, Row,
     error::SqlState,
     types::{Format, FromSql, IsNull, ToSql, Type},
 };
 use serde::{Serialize, de::DeserializeOwned};
 
-use super::{CANCELED, Outcome, RETRY, Result, hosted};
+use super::{
+    CANCELED, Outcome, RETRY, Result,
+    client::{PgClient, Tx},
+    hosted,
+};
+use crate::open::Sql;
 
 /// The `settings` key of the row that serializes writers.
 pub(crate) const WRITE_LOCK: &str = "postgres_write_lock";
@@ -154,12 +159,12 @@ type ToSqlResult = std::result::Result<IsNull, Box<dyn std::error::Error + Sync 
 /// A transaction bound to one workspace schema. Statements write each table
 /// as `@.name`, which becomes `"schema".name`.
 pub(crate) struct Conn<'a, 'c> {
-    tx: &'a mut Transaction<'c>,
+    tx: &'a mut Tx<'c>,
     schema: &'a str,
 }
 
 impl<'a, 'c> Conn<'a, 'c> {
-    pub(crate) fn new(tx: &'a mut Transaction<'c>, schema: &'a str) -> Self {
+    pub(crate) fn new(tx: &'a mut Tx<'c>, schema: &'a str) -> Self {
         Self { tx, schema }
     }
     fn sql(&self, sql: &str) -> String {
@@ -172,11 +177,7 @@ impl<'a, 'c> Conn<'a, 'c> {
         &mut self,
         sql: &str,
         params: Params<'_>,
-        run: impl FnOnce(
-            &mut Transaction<'c>,
-            &str,
-            Params<'_>,
-        ) -> std::result::Result<R, postgres::Error>,
+        run: impl FnOnce(&mut Tx<'c>, &str, Params<'_>) -> std::result::Result<R, postgres::Error>,
     ) -> std::result::Result<R, postgres::Error> {
         let sql = self.sql(sql);
         let hidden: Vec<Hidden<'_>> = params.iter().map(|param| Hidden(*param)).collect();
@@ -291,15 +292,13 @@ pub(crate) fn settings(c: &mut Conn<'_, '_>) -> Result<Settings> {
 
 /// One write transaction (see `PgStore::write`).
 pub(super) fn write_once<T: Serialize>(
-    client: &mut Client,
+    client: &mut PgClient,
     (schema, store_id): (&str, StoreId),
     (ctx, admin_grants_only, scope): (&WriteCtx, bool, Option<&Scope>),
     f: impl FnOnce(&mut Mutation<'_, '_>) -> Result<T>,
 ) -> Result<Outcome> {
     let mut tx = client
-        .build_transaction()
-        .isolation_level(IsolationLevel::ReadCommitted)
-        .start()
+        .transaction(IsolationLevel::ReadCommitted, false)
         .map_err(error)?;
     let mut c = Conn::new(&mut tx, schema);
     c.tx.batch_execute("SET LOCAL lock_timeout = '5s'")
