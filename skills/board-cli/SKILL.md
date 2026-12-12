@@ -244,13 +244,18 @@ Use `board comment show <cmt_id>` to read one comment by its full ID. Add
 not its former text. On an older daemon without `get_comment`, page through
 `board comment list --json <item>` and match the full ID.
 
+Use `board comment list <item> --last 20` to read the newest comments in
+creation order. To read an older page, keep `--last` and pass the `next`
+token as `--after`. Add `--json` for a flat page with the same order.
+The default text view warns above the page when newer comments exist.
+
 Comment threads use the `comment.threads` feature. Add a reply with
 `board comment add <item> <body> --reply-to <root>`. The root must belong to
 the same item. Use `board comment resolve <root> [--answer <reply>]` to resolve
 the thread. Use `board comment reopen <root>` to reopen it. Each mutation
-accepts the global `--idempotency-key`. The human `comment list` output
-groups replies under their roots and marks resolved roots. Its JSON output
-stays a flat creation-ordered page with optional `reply_to`, `resolved_at`,
+accepts the global `--idempotency-key`. The default human `comment list`
+view groups replies under their roots and marks resolved roots. Its JSON
+output is a flat creation-ordered page with optional `reply_to`, `resolved_at`,
 `resolved_by` and `resolved_by_comment` fields. The CLI returns `unsupported`
 when the daemon does not advertise `comment.threads` for a reply or thread
 mutation. A reply notifies the thread's participants: the root author, the

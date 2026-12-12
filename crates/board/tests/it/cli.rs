@@ -4473,6 +4473,106 @@ fn comment_threads_reply_resolve_and_list_json() -> Result<()> {
     assert_eq!(again["changed"], false);
     let open = board.json(&["comment", "list", "web#1"])?;
     assert!(open["items"][0].get("resolved_at").is_none());
+    check_comment_list_last(&board)
+}
+
+fn check_comment_list_last(board: &Board) -> Result<()> {
+    board.json(&["-b", "web", "task", "create", "Long comment thread"])?;
+    let item = "web#2";
+    let empty = board.json(&["comment", "list", item, "--last", "3"])?;
+    assert_eq!(empty["items"], json!([]));
+    assert!(empty.get("next").is_none());
+
+    for n in 1..=100 {
+        board.json(&["comment", "add", item, &format!("Comment {n:03}")])?;
+    }
+    let root = board.json(&["comment", "add", item, "Comment 101"])?;
+    let root_id = root["comment"]["id"].as_str().context("root comment id")?;
+    board.json(&["comment", "add", item, "Comment 102"])?;
+    board.json(&["comment", "add", item, "Comment 103", "--reply-to", root_id])?;
+
+    let forward = board.json(&["comment", "list", item])?;
+    assert_eq!(
+        forward["items"].as_array().context("comment page")?.len(),
+        100
+    );
+    assert_eq!(forward["items"][0]["body"], "Comment 001");
+    assert_eq!(forward["items"][99]["body"], "Comment 100");
+    let later = forward["next"].as_str().context("newer page token")?;
+    let forward_text = String::from_utf8(board.output(&["comment", "list", item], 0)?.stdout)?;
+    assert!(forward_text.starts_with("Newer comments exist."));
+    let final_text = String::from_utf8(
+        board
+            .output(&["comment", "list", item, "--after", later], 0)?
+            .stdout,
+    )?;
+    assert!(final_text.contains("Comment 103"));
+    assert!(!final_text.contains("Newer comments exist."));
+
+    let latest = board.json(&["comment", "list", item, "--last", "3"])?;
+    let final_page = board.json(&["comment", "list", item, "--after", later])?;
+    assert_eq!(latest["items"], final_page["items"]);
+    assert_eq!(latest["cursor"], final_page["cursor"]);
+    let older = latest["next"].as_str().context("older page token")?;
+    let previous = board.json(&["comment", "list", item, "--last", "3", "--after", older])?;
+    assert_eq!(
+        previous["items"]
+            .as_array()
+            .context("older comment page")?
+            .as_slice(),
+        &forward["items"].as_array().context("comment page")?[97..],
+    );
+    let latest_text = String::from_utf8(
+        board
+            .output(&["comment", "list", item, "--last", "3"], 0)?
+            .stdout,
+    )?;
+    let mut lines = latest_text.lines();
+    for body in ["Comment 101", "Comment 102"] {
+        assert!(lines.next().context("comment line")?.ends_with(body));
+    }
+    let reply = lines.next().context("reply line")?;
+    let labeled_reply = format!("(reply to {root_id}): Comment 103");
+    assert!(
+        reply.ends_with(&labeled_reply),
+        "missing parent ID: {reply}"
+    );
+    assert!(lines.next().context("older page hint")?.contains("--last"));
+
+    let reply_only = String::from_utf8(
+        board
+            .output(&["comment", "list", item, "--last", "1"], 0)?
+            .stdout,
+    )?;
+    assert!(
+        reply_only
+            .lines()
+            .next()
+            .context("reply line")?
+            .ends_with(&labeled_reply),
+        "missing parent ID when the root is outside the page"
+    );
+
+    for flags in [
+        &["--last", "0"][..],
+        &["--last", "501"],
+        &["--last", "3", "--limit", "2"],
+    ] {
+        let mut args = vec!["comment", "list", item];
+        args.extend_from_slice(flags);
+        board.output(&args, 64)?;
+    }
+
+    let _proxy = TestProxy::start(board.home.path(), ProxyMode::NoNewestFirst)?;
+    let out = board.output(&["--json", "comment", "list", item, "--last", "3"], 1)?;
+    let refused: Value = serde_json::from_slice(&out.stderr)?;
+    assert_eq!(refused["error"]["code"], "unsupported");
+    assert!(
+        refused["error"]["message"]
+            .as_str()
+            .context("unsupported message")?
+            .ends_with("daemon does not support list.newest_first")
+    );
     Ok(())
 }
 
@@ -7392,6 +7492,8 @@ enum ProxyMode {
     /// Removes the `comment.if_version` feature from the hello, as a boardd
     /// older than the feature does.
     NoCommentIfVersion,
+    /// Removes the `list.newest_first` feature from the hello.
+    NoNewestFirst,
     /// Acts as a newer boardd whose filter grammar has a field and an op
     /// that this CLI does not know: `FUTURE_TERM`, `FUTURE_OP_TERM` and
     /// `FUTURE_KEY_OP_TERM` go out of each request, a `parse_filter` result
@@ -7511,6 +7613,7 @@ impl TestProxy {
         let socket = home.join(match &mode {
             ProxyMode::NoQuery => "run/noquery.sock",
             ProxyMode::NoCommentIfVersion => "run/no-if-version.sock",
+            ProxyMode::NoNewestFirst => "run/no-newest-first.sock",
             ProxyMode::FutureField => "run/future.sock",
             ProxyMode::BrokenParseFilter(_) => "run/broken-parse-filter.sock",
             ProxyMode::ResetFirstEvents => "run/reset.sock",
@@ -7844,6 +7947,7 @@ fn proxy(
     let removed = match mode {
         ProxyMode::NoQuery => Some("query"),
         ProxyMode::NoCommentIfVersion => Some("comment.if_version"),
+        ProxyMode::NoNewestFirst => Some("list.newest_first"),
         ProxyMode::FutureField
         | ProxyMode::BrokenParseFilter(_)
         | ProxyMode::ResetFirstEvents

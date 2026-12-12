@@ -151,6 +151,10 @@ Item detail may include current title and description occurrences:
 
 Comment reads and the `comment` in `comment_added` may include `mentions: [{"agent":{"id":"agt_…","name":"alice"},"start":12,"len":6}]`. Offsets are UTF-8 byte offsets into the stored text and include the `@`. The client sends text only; the daemon parses it on save.
 
+With `comment list --last N --json`, `items` lists comments from oldest to
+newest within the page. `next`, when present, points to the next older page.
+Pass it as `--after` with the same `--last N`.
+
 `comment.threads` adds replies and thread resolution. `list_comments` keeps
 the same flat page order. `list_thread` returns one page of replies for a root,
 ordered by `created_at` and `id`. A reply has `reply_to` set to its root id.
