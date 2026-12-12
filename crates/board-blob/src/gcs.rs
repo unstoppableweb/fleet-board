@@ -8,13 +8,14 @@
 //! keeps or holds deleted objects (soft delete, versioning, a retention policy
 //! or a default event-based hold), so a delete is permanent. It also refuses a
 //! bucket without enforced public access prevention and uniform bucket-level
-//! access, so objects stay private with no object ACLs. The backend logs nothing and never puts the bearer
-//! token, a URL or a response body in an error.
+//! access, so objects stay private with no object ACLs. The backend logs
+//! nothing and never puts the bearer token, a URL or a response body in an
+//! error.
 
 use std::{
     fmt, io,
     net::{IpAddr, Ipv4Addr},
-    time::Duration,
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use async_trait::async_trait;
@@ -44,6 +45,8 @@ pub struct GcsBlobStore {
 // shortcut: staged bytes stay in memory, so the file cap bounds memory per
 // upload; stage to a temporary file before hosted caps go above the default.
 struct GcsStaged {
+    endpoint: Url,
+    bucket: String,
     workspace: WorkspaceId,
     bytes: Vec<u8>,
 }
@@ -52,7 +55,13 @@ struct GcsStaged {
 struct ObjectMeta {
     generation: String,
     size: String,
+    crc32c: Option<String>,
 }
+
+/// The most listing pages that one post-delete check reads.
+const MAX_PAGES: usize = 1000;
+/// The longest soft delete retention that Cloud Storage allows.
+const MAX_SOFT_DELETE_SECS: u64 = 90 * 86_400;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -66,9 +75,9 @@ struct ListPage {
 struct ListItem {
     name: String,
     generation: Option<String>,
-    /// Set on a noncurrent version that versioning keeps.
+    /// Set on a noncurrent version that versioning keeps (any value counts).
     #[serde(rename = "timeDeleted")]
-    time_deleted: Option<String>,
+    time_deleted: Option<Value>,
 }
 
 impl GcsBlobStore {
@@ -110,60 +119,25 @@ impl GcsBlobStore {
         Ok(store)
     }
 
-    /// Refuses a bucket that keeps or holds deleted bytes, or that is not
-    /// private. A present erasure setting other than zero or `false` counts as
-    /// on, unknown forms too. Private access must be present and enforced.
-    async fn check_permanent_erasure(&self) -> Result<(), BlobError> {
+    /// Reads the bucket settings and refuses a bucket that keeps or holds
+    /// deleted bytes, or that is not private (see `bucket_settings`).
+    async fn check_permanent_erasure(&self) -> Result<bool, BlobError> {
         let mut url = self.url(&["storage", "v1", "b", &self.bucket]);
         url.query_pairs_mut().append_pair(
             "fields",
-            "softDeletePolicy,retentionPolicy,versioning,defaultEventBasedHold,\
+            "timeCreated,softDeletePolicy,retentionPolicy,versioning,\
+             defaultEventBasedHold,\
              iamConfiguration(publicAccessPrevention,uniformBucketLevelAccess)",
         );
         let response = self.send(self.client.get(url)).await?;
-        if !response.status().is_success() {
+        if response.status() != StatusCode::OK {
             return Err(status_error(response.status()));
         }
         let bucket: Value = response.json().await.map_err(transport)?;
-        if !bucket.is_object() {
-            return Err(BlobError::Internal(
-                "invalid blob storage bucket metadata".to_owned(),
-            ));
-        }
-        let on = |pointer: &str| {
-            bucket.pointer(pointer).is_some_and(|value| {
-                value.as_bool() != Some(false)
-                    && value.as_u64() != Some(0)
-                    && value.as_str() != Some("0")
-            })
-        };
-        if on("/softDeletePolicy/retentionDurationSeconds")
-            || on("/versioning/enabled")
-            || on("/retentionPolicy/retentionPeriod")
-            || on("/defaultEventBasedHold")
-        {
-            return Err(BlobError::Internal(
-                "the blob storage bucket keeps deleted objects; turn off soft delete, \
-                 versioning, the retention policy and the default event-based hold"
-                    .to_owned(),
-            ));
-        }
-        let private = bucket
-            .pointer("/iamConfiguration/publicAccessPrevention")
-            .and_then(Value::as_str)
-            == Some("enforced")
-            && bucket
-                .pointer("/iamConfiguration/uniformBucketLevelAccess/enabled")
-                .and_then(Value::as_bool)
-                == Some(true);
-        if !private {
-            return Err(BlobError::Internal(
-                "the blob storage bucket must enforce public access prevention and \
-                 uniform bucket-level access"
-                    .to_owned(),
-            ));
-        }
-        Ok(())
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |since| since.as_secs());
+        bucket_settings(&bucket, now)
     }
 
     fn object_name(&self, key: &BlobKey) -> String {
@@ -235,36 +209,43 @@ impl GcsBlobStore {
     /// `generation` is not listed. A newer live generation is not a copy. A
     /// failure is `Unavailable`, so the caller keeps its erasure record.
     async fn check_erased(&self, key: &BlobKey, generation: Generation) -> Result<(), BlobError> {
-        self.check_permanent_erasure().await.map_err(retryable)?;
+        let proven_clear = self.check_permanent_erasure().await.map_err(retryable)?;
         let name = self.object_name(key);
-        let expected = generation.to_string();
-        for listing in ["versions", "softDeleted"] {
+        'listings: for listing in ["versions", "softDeleted"] {
             let soft_deleted = listing == "softDeleted";
             let mut page_token: Option<String> = None;
-            loop {
+            for _ in 0..MAX_PAGES {
                 let query = [("prefix", name.as_str()), (listing, "true")];
                 let response = self.list_response(&query, page_token.as_deref()).await?;
                 // A bucket without a soft delete policy refuses this listing.
+                // That proves no kept copy only if soft delete was off long
+                // enough for any earlier copy to expire.
                 if soft_deleted
                     && page_token.is_none()
                     && response.status() == StatusCode::BAD_REQUEST
                 {
-                    if no_soft_delete_policy(&bounded_body(response).await?) {
-                        break;
+                    if proven_clear && soft_delete_policy_required(&bounded_body(response).await?) {
+                        continue 'listings;
                     }
                     return Err(BlobError::Unavailable(
                         "blob storage refused the soft-deleted listing".to_owned(),
                     ));
                 }
-                if !response.status().is_success() {
+                if response.status() != StatusCode::OK {
                     return Err(retryable(status_error(response.status())));
                 }
                 let page: ListPage = response.json().await.map_err(transport)?;
+                // A soft-deleted or noncurrent item, an item without a valid
+                // generation, or the requested generation is a kept copy.
                 if page.items.iter().any(|item| {
                     item.name == name
                         && (soft_deleted
                             || item.time_deleted.is_some()
-                            || item.generation.as_deref() == Some(expected.as_str()))
+                            || item
+                                .generation
+                                .as_deref()
+                                .and_then(|value| value.parse().ok())
+                                .is_none_or(|value: u64| value == generation.get()))
                 }) {
                     return Err(BlobError::Unavailable(
                         "the bucket still keeps a deleted copy of the blob".to_owned(),
@@ -272,11 +253,26 @@ impl GcsBlobStore {
                 }
                 match page.next_page_token {
                     Some(token) => page_token = Some(token),
-                    None => break,
+                    None => continue 'listings,
                 }
             }
+            return Err(BlobError::Unavailable(
+                "the kept-copy listing has too many pages".to_owned(),
+            ));
         }
         Ok(())
+    }
+
+    /// Sends a delete of `key` fenced on `generation`.
+    async fn fenced_delete(
+        &self,
+        key: &BlobKey,
+        generation: Generation,
+    ) -> Result<Response, BlobError> {
+        let mut url = self.object_url(key);
+        url.query_pairs_mut()
+            .append_pair("ifGenerationMatch", &generation.to_string());
+        self.send(self.client.delete(url)).await
     }
 
     /// Reads the object at `blob.key` and returns its generation if its bytes
@@ -286,7 +282,7 @@ impl GcsBlobStore {
             .send(self.client.get(self.media_url(&blob.key)))
             .await?;
         match response.status() {
-            status if status.is_success() => {}
+            StatusCode::OK => {}
             StatusCode::NOT_FOUND => {
                 return Err(BlobError::Unavailable(
                     "the existing blob was removed during publish".to_owned(),
@@ -341,13 +337,13 @@ impl BlobStore for GcsBlobStore {
         }
         let sha256 = lower_hex(&Sha256::digest(&bytes));
         let head = bytes[..bytes.len().min(512)].to_vec();
-        let workspace = self.workspace.clone();
-        Ok(Staged::new(
-            size,
-            sha256,
-            head,
-            GcsStaged { workspace, bytes },
-        ))
+        let staged = GcsStaged {
+            endpoint: self.endpoint.clone(),
+            bucket: self.bucket.clone(),
+            workspace: self.workspace.clone(),
+            bytes,
+        };
+        Ok(Staged::new(size, sha256, head, staged))
     }
 
     async fn publish(&self, staged: Staged) -> Result<BlobRef, BlobError> {
@@ -358,8 +354,16 @@ impl BlobStore for GcsBlobStore {
 
     async fn publish_new(&self, staged: Staged) -> Result<PublishOutcome, BlobError> {
         let (size, sha256, staged) = staged.into_backend::<GcsStaged>()?;
-        let GcsStaged { workspace, bytes } = *staged;
-        if workspace != self.workspace
+        let GcsStaged {
+            endpoint,
+            bucket,
+            workspace,
+            bytes,
+        } = *staged;
+        // The staged bytes belong to one endpoint, bucket and workspace.
+        if endpoint != self.endpoint
+            || bucket != self.bucket
+            || workspace != self.workspace
             || size != bytes.len() as u64
             || sha256 != lower_hex(&Sha256::digest(&bytes))
         {
@@ -372,6 +376,7 @@ impl BlobStore for GcsBlobStore {
         };
         // The bucket settings can change after `open`: check them before each upload.
         self.check_permanent_erasure().await.map_err(retryable)?;
+        let crc32c = crc32c_base64(&bytes);
         let mut url = self.url(&["upload", "storage", "v1", "b", &self.bucket, "o"]);
         url.query_pairs_mut()
             .append_pair("uploadType", "media")
@@ -384,18 +389,30 @@ impl BlobStore for GcsBlobStore {
             .body(bytes);
         let response = self.send(request).await?;
         match response.status() {
-            status if status.is_success() => {
-                let meta: ObjectMeta = response.json().await.map_err(transport)?;
-                let generation = parse_generation(&meta.generation)?;
-                Ok(PublishOutcome::Created { blob, generation })
-            }
+            StatusCode::OK => {}
             // The object exists: reuse it only if its bytes match.
             StatusCode::PRECONDITION_FAILED => {
                 let generation = self.verify_existing(&blob).await?;
-                Ok(PublishOutcome::Existed { blob, generation })
+                return Ok(PublishOutcome::Existed { blob, generation });
             }
-            status => Err(status_error(status)),
+            status => return Err(status_error(status)),
         }
+        let meta: ObjectMeta = response.json().await.map_err(transport)?;
+        let generation = parse_generation(&meta.generation)?;
+        // An upload has no bucket-settings precondition, so check the stored
+        // object and the settings again. On a failure, remove this generation.
+        let checked = if meta.size != size.to_string() || meta.crc32c != Some(crc32c) {
+            Err(BlobError::Corrupt(
+                "the uploaded blob does not match the staged bytes".to_owned(),
+            ))
+        } else {
+            self.check_permanent_erasure().await.map_err(retryable)
+        };
+        if let Err(error) = checked {
+            let _ = self.fenced_delete(&blob.key, generation).await;
+            return Err(error);
+        }
+        Ok(PublishOutcome::Created { blob, generation })
     }
 
     async fn discard(&self, staged: Staged) {
@@ -405,7 +422,7 @@ impl BlobStore for GcsBlobStore {
     async fn get(&self, key: &BlobKey) -> Result<BlobObject, BlobError> {
         let response = self.send(self.client.get(self.media_url(key))).await?;
         match response.status() {
-            status if status.is_success() => {}
+            StatusCode::OK => {}
             StatusCode::NOT_FOUND => return Err(BlobError::NotFound),
             status => return Err(status_error(status)),
         }
@@ -490,16 +507,14 @@ impl BlobStore for GcsBlobStore {
         key: &BlobKey,
         generation: Generation,
     ) -> Result<DeleteOutcome, BlobError> {
-        let mut url = self.object_url(key);
-        url.query_pairs_mut()
-            .append_pair("ifGenerationMatch", &generation.to_string());
-        let response = self.send(self.client.delete(url)).await?;
+        let response = self.fenced_delete(key, generation).await?;
         let outcome = match response.status() {
-            status if status.is_success() => DeleteOutcome::Deleted,
+            StatusCode::NO_CONTENT => DeleteOutcome::Deleted,
             StatusCode::NOT_FOUND => DeleteOutcome::Gone,
             // A newer generation is live; the requested one must still be gone.
             StatusCode::PRECONDITION_FAILED => DeleteOutcome::GenerationChanged,
-            status => return Err(status_error(status)),
+            // A hold, a retention lock or an auth failure keeps the record.
+            status => return Err(retryable(status_error(status))),
         };
         self.check_erased(key, generation).await?;
         Ok(outcome)
@@ -641,38 +656,166 @@ async fn bounded_body(mut response: Response) -> Result<Vec<u8>, BlobError> {
 }
 
 /// Recognizes the Cloud Storage error for a soft-deleted listing on a bucket
-/// without a soft delete policy: code 400 with reason `SoftDeletePolicyRequired`,
-/// or reason `invalidArgument` and a message that names a soft delete policy
-/// and says that it is absent or off.
-fn no_soft_delete_policy(body: &[u8]) -> bool {
+/// without a soft delete policy: code 400 with reason `SoftDeletePolicyRequired`.
+fn soft_delete_policy_required(body: &[u8]) -> bool {
     let Ok(body) = serde_json::from_slice::<Value>(body) else {
         return false;
     };
     let error = &body["error"];
-    let names_no_policy = |message: &Value| {
-        let message = message.as_str().unwrap_or_default().to_ascii_lowercase();
-        let policy = ["soft delete policy", "soft-delete policy"];
-        let absent = [
-            "without",
-            "not enabled",
-            "disabled",
-            "does not have",
-            "no soft",
-            "must have",
-        ];
-        policy.iter().any(|words| message.contains(words))
-            && absent.iter().any(|words| message.contains(words))
-    };
     error["code"].as_u64() == Some(400)
         && error["errors"].as_array().is_some_and(|errors| {
-            errors.iter().any(|entry| match entry["reason"].as_str() {
-                Some("SoftDeletePolicyRequired") => true,
-                Some("invalidArgument") => {
-                    names_no_policy(&entry["message"]) || names_no_policy(&error["message"])
+            errors
+                .iter()
+                .any(|entry| entry["reason"] == "SoftDeletePolicyRequired")
+        })
+}
+
+/// Refuses bucket metadata unless the bucket is private and keeps or holds
+/// no deleted object. An absent erasure field is off. A present one must be
+/// the documented form with a zero or `false` value; any other form fails.
+/// Returns whether soft delete is proven off for any object that the bucket
+/// can still hold: the policy is present with a zero duration, and it took
+/// effect when the bucket was made or longer ago than the longest retention.
+fn bucket_settings(bucket: &Value, now: u64) -> Result<bool, BlobError> {
+    let refuse = |message: &str| {
+        Err(BlobError::Internal(format!(
+            "the blob storage bucket {message}"
+        )))
+    };
+    let Some(bucket) = bucket.as_object() else {
+        return refuse("metadata is not an object");
+    };
+    let zero = |value: &Value| value.as_u64() == Some(0) || value.as_str() == Some("0");
+    let off = |field: &str, key: &str, zero: &dyn Fn(&Value) -> bool| match bucket.get(field) {
+        None => true,
+        Some(Value::Object(object)) => object.get(key).is_none_or(zero),
+        Some(_) => false,
+    };
+    if !off("softDeletePolicy", "retentionDurationSeconds", &zero)
+        || !off("retentionPolicy", "retentionPeriod", &zero)
+        || !off("versioning", "enabled", &|value| {
+            value.as_bool() == Some(false)
+        })
+        || bucket
+            .get("defaultEventBasedHold")
+            .is_some_and(|hold| hold.as_bool() != Some(false))
+    {
+        return refuse(
+            "keeps deleted objects; turn off soft delete, versioning, the retention \
+             policy and the default event-based hold",
+        );
+    }
+    let iam = bucket.get("iamConfiguration");
+    let setting = |path: &[&str]| path.iter().try_fold(iam?, |value, key| value.get(key));
+    if setting(&["publicAccessPrevention"]).and_then(Value::as_str) != Some("enforced")
+        || setting(&["uniformBucketLevelAccess", "enabled"]).and_then(Value::as_bool) != Some(true)
+    {
+        return refuse("must enforce public access prevention and uniform bucket-level access");
+    }
+    let time = |value: Option<&Value>| value.and_then(Value::as_str).and_then(unix_seconds);
+    let policy = bucket.get("softDeletePolicy");
+    let effective = time(policy.and_then(|policy| policy.get("effectiveTime")));
+    let created = time(bucket.get("timeCreated"));
+    Ok(policy.is_some()
+        && matches!((effective, created), (Some(effective), Some(created))
+            if effective <= created || now.saturating_sub(effective) > MAX_SOFT_DELETE_SECS))
+}
+
+/// Parses an RFC 3339 UTC time (`YYYY-MM-DDTHH:MM:SS[.digits]Z`, or
+/// `+00:00`) from 1970 on as Unix seconds.
+fn unix_seconds(text: &str) -> Option<u64> {
+    let text = text
+        .strip_suffix('Z')
+        .or_else(|| text.strip_suffix("+00:00"))?;
+    let (date, time) = text.split_once('T')?;
+    let (time, fraction) = time.split_once('.').unwrap_or((time, "0"));
+    let number = |part: &str, length: usize| {
+        let digits = part.len() == length && part.bytes().all(|byte| byte.is_ascii_digit());
+        digits.then(|| part.parse::<u64>().ok()).flatten()
+    };
+    let (mut date, mut time) = (date.splitn(3, '-'), time.splitn(3, ':'));
+    let (year, month, day) = (
+        number(date.next()?, 4)?,
+        number(date.next()?, 2)?,
+        number(date.next()?, 2)?,
+    );
+    let (hour, minute, second) = (
+        number(time.next()?, 2)?,
+        number(time.next()?, 2)?,
+        number(time.next()?, 2)?,
+    );
+    if fraction.is_empty()
+        || !fraction.bytes().all(|byte| byte.is_ascii_digit())
+        || year < 1970
+        || !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || hour > 23
+        || minute > 59
+        || second > 60
+    {
+        return None;
+    }
+    // Days from the civil date, with the year starting in March.
+    let (year, month) = if month <= 2 {
+        (year - 1, month + 9)
+    } else {
+        (year, month - 3)
+    };
+    let era_day = year % 400 * 365 + year % 400 / 4 - year % 400 / 100;
+    let days = year / 400 * 146_097 + era_day + (153 * month + 2) / 5 + day - 1 - 719_468;
+    Some(days * 86_400 + hour * 3_600 + minute * 60 + second)
+}
+
+/// The `crc32c` value that Cloud Storage reports for `bytes`, for fixtures.
+#[cfg(feature = "conformance")]
+pub fn fixture_crc32c(bytes: &[u8]) -> String {
+    crc32c_base64(bytes)
+}
+
+/// Returns the base64 CRC32C (Castagnoli) of `bytes`, big-endian, as Cloud
+/// Storage reports it in `crc32c`.
+fn crc32c_base64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    const TABLE: [u32; 256] = {
+        let mut table = [0_u32; 256];
+        let mut index = 0_u32;
+        while index < 256 {
+            let mut crc = index;
+            let mut bit = 0;
+            while bit < 8 {
+                crc = if crc & 1 == 1 {
+                    (crc >> 1) ^ 0x82F6_3B78
+                } else {
+                    crc >> 1
+                };
+                bit += 1;
+            }
+            table[index as usize] = crc;
+            index += 1;
+        }
+        table
+    };
+    let crc = !bytes.iter().fold(!0_u32, |crc, &byte| {
+        TABLE[((crc ^ u32::from(byte)) & 0xff) as usize] ^ (crc >> 8)
+    });
+    crc.to_be_bytes()
+        .chunks(3)
+        .flat_map(|chunk| {
+            let bits = chunk
+                .iter()
+                .enumerate()
+                .fold(0_u32, |bits, (index, &byte)| {
+                    bits | (u32::from(byte) << (16 - 8 * index))
+                });
+            (0..4).map(move |index| {
+                if index <= chunk.len() {
+                    char::from(ALPHABET[((bits >> (18 - 6 * index)) & 63) as usize])
+                } else {
+                    '='
                 }
-                _ => false,
             })
         })
+        .collect()
 }
 
 /// Maps a status that the caller did not expect. Never includes a body.
@@ -695,40 +838,63 @@ fn transport(error: reqwest::Error) -> BlobError {
 
 #[cfg(test)]
 mod tests {
-    use super::{no_soft_delete_policy, validate_bucket, validate_endpoint};
-    use serde_json::json;
+    use super::{
+        bucket_settings, crc32c_base64, soft_delete_policy_required, unix_seconds, validate_bucket,
+        validate_endpoint,
+    };
+    use serde_json::{Value, json};
 
     #[test]
-    fn only_the_no_soft_delete_policy_error_is_accepted() {
-        let error = |reason: &str, message: &str| {
-            let error = json!({ "code": 400, "message": message,
-                "errors": [{ "reason": reason, "message": message }] });
-            json!({ "error": error }).to_string()
+    fn soft_delete_policy_required_needs_the_exact_reason() {
+        let error = |code: u64, reason: &str| {
+            json!({ "error": { "code": code, "errors": [{ "reason": reason }] } }).to_string()
         };
-        let no_policy =
-            "Cannot list soft-deleted objects on a bucket without a soft delete policy.";
+        assert!(soft_delete_policy_required(
+            error(400, "SoftDeletePolicyRequired").as_bytes()
+        ));
         for body in [
-            error("invalidArgument", no_policy),
-            error("SoftDeletePolicyRequired", "Required."),
-        ] {
-            assert!(no_soft_delete_policy(body.as_bytes()), "refused {body}");
-        }
-        for body in [
-            error("invalidArgument", "Invalid prefix."),
-            error(
-                "invalidArgument",
-                "Cannot combine softDeleted with versions.",
-            ),
-            error("invalidArgument", "Invalid soft delete query parameter."),
-            error("invalidArgument", "The soft delete policy is set."),
-            error("required", no_policy),
-            json!({ "error": { "code": 500, "message": no_policy,
-                "errors": [{ "reason": "invalidArgument" }] } })
-            .to_string(),
+            error(400, "invalidArgument"),
+            error(500, "SoftDeletePolicyRequired"),
             "Bad Request".to_owned(),
         ] {
-            assert!(!no_soft_delete_policy(body.as_bytes()), "accepted {body}");
+            assert!(
+                !soft_delete_policy_required(body.as_bytes()),
+                "accepted {body}"
+            );
         }
+    }
+
+    #[test]
+    fn times_checksums_and_proven_clear_soft_delete() {
+        assert_eq!(unix_seconds("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(
+            unix_seconds("2024-03-01T12:00:00.123Z"),
+            Some(1_709_294_400)
+        );
+        for text in [
+            "2024-13-01T00:00:00Z",
+            "2024-03-01 00:00:00Z",
+            "2024-03-01T00:00:00+01:00",
+            "2024-02-29T00:00:00+00:00.1",
+            "2024-03-01T00:00:00.Z",
+            "1969-12-31T23:59:59Z",
+        ] {
+            assert_eq!(unix_seconds(text), None, "{text}");
+        }
+        assert_eq!(crc32c_base64(b"123456789"), "4waSgw==");
+        let bucket = |policy: Value| {
+            json!({ "timeCreated": "2026-01-01T00:00:00Z", "softDeletePolicy": policy,
+                "iamConfiguration": { "publicAccessPrevention": "enforced",
+                    "uniformBucketLevelAccess": { "enabled": true } } })
+        };
+        let now = unix_seconds("2026-06-01T00:00:00Z").expect("time");
+        let clear = |policy| bucket_settings(&bucket(policy), now).expect("accepted");
+        let at = |time: &str| json!({ "retentionDurationSeconds": "0", "effectiveTime": time });
+        assert!(clear(at("2026-01-01T00:00:00Z")));
+        assert!(clear(at("2026-02-01T00:00:00Z")));
+        assert!(!clear(at("2026-05-01T00:00:00Z")));
+        assert!(!clear(json!({ "retentionDurationSeconds": 0 })));
+        assert!(bucket_settings(&bucket(json!({ "retentionDurationSeconds": "1" })), now).is_err());
     }
 
     #[test]

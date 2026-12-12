@@ -29,6 +29,8 @@ use serde_json::{Value, json};
 use tokio::{io::AsyncReadExt, net::TcpListener, sync::oneshot, task::JoinHandle};
 
 const BUCKET: &str = "fixture-bucket";
+const OTHER_BUCKET: &str = "fixture-bucket-2";
+const CREATED: &str = "2026-01-01T00:00:00Z";
 const TOKEN: &str = "fixture-token";
 /// A page holds at most this many names, so listing must follow page tokens.
 const PAGE: usize = 2;
@@ -53,24 +55,36 @@ struct Bucket {
     soft_deleted: Vec<(String, u64)>,
     /// After a delete, stores the same bytes again as a new generation.
     republish_on_delete: bool,
-    /// Answers the `softDeleted` listing with this status and body.
-    soft_list_error: Option<(u16, &'static str)>,
+    /// Answers the `softDeleted` listing (200 lists the soft-deleted objects;
+    /// the default is the 400 of a bucket without a soft delete policy).
+    soft_list: Option<(u16, &'static str)>,
+    /// Answers every listing page after the first with this status and body.
+    page2_error: Option<(u16, &'static str)>,
+    /// Leaves `generation` out of the `versions` listing.
+    drop_generation: bool,
+    /// Statuses for media reads and for deletes.
+    media_status: Option<u16>,
+    delete_status: Option<u16>,
+    /// Reports a wrong `size` or `crc32c` for the next upload.
+    upload_fault: Option<&'static str>,
+    /// Bucket metadata that takes effect right after the next upload.
+    policy_after_upload: Option<Value>,
     /// Upload requests that passed the token and bucket checks.
     posts: u64,
 }
 
 /// The Cloud Storage answer to a `softDeleted` listing on a bucket without a
-/// soft delete policy.
-const NO_SOFT_DELETE_POLICY: &str = r#"{"error":{"code":400,"message":"Cannot list soft-deleted objects on a bucket without a soft delete policy.","errors":[{"message":"Cannot list soft-deleted objects on a bucket without a soft delete policy.","domain":"global","reason":"invalidArgument"}]}}"#;
-const UNRELATED_400: &str = r#"{"error":{"code":400,"message":"Invalid argument.","errors":[{"message":"Invalid argument.","domain":"global","reason":"invalidArgument"}]}}"#;
-const COMBINE_400: &str = r#"{"error":{"code":400,"message":"Cannot combine softDeleted with versions.","errors":[{"message":"Cannot combine softDeleted with versions.","domain":"global","reason":"invalidArgument"}]}}"#;
-const PARAMETER_400: &str = r#"{"error":{"code":400,"message":"Invalid soft delete query parameter.","errors":[{"message":"Invalid soft delete query parameter.","domain":"global","reason":"invalidArgument"}]}}"#;
+/// soft delete policy, and an `invalidArgument` answer that must not count.
+const REQUIRED_400: &str = r#"{"error":{"code":400,"message":"Soft delete policy is required.","errors":[{"message":"Soft delete policy is required.","domain":"global","reason":"SoftDeletePolicyRequired"}]}}"#;
+const INVALID_400: &str = r#"{"error":{"code":400,"message":"Cannot list soft-deleted objects on a bucket without a soft delete policy.","errors":[{"message":"Cannot list soft-deleted objects on a bucket without a soft delete policy.","domain":"global","reason":"invalidArgument"}]}}"#;
 
-/// Private bucket metadata with no erasure setting, changed by `policy`: a
+/// Private metadata with soft delete off since creation, changed by `policy`: a
 /// `null` value removes a field, and a value that is not an object replaces
 /// the whole metadata.
 fn bucket_metadata(policy: Option<&Value>) -> Value {
     let mut metadata = json!({
+        "timeCreated": CREATED,
+        "softDeletePolicy": { "retentionDurationSeconds": "0", "effectiveTime": CREATED },
         "defaultEventBasedHold": false,
         "iamConfiguration": {
             "publicAccessPrevention": "enforced",
@@ -188,7 +202,7 @@ fn refused(state: &Shared, bucket: &str, headers: &HeaderMap) -> Option<StatusCo
     {
         return Some(StatusCode::UNAUTHORIZED);
     }
-    (bucket != BUCKET).then_some(StatusCode::NOT_FOUND)
+    (bucket != BUCKET && bucket != OTHER_BUCKET).then_some(StatusCode::NOT_FOUND)
 }
 
 fn precondition(query: &HashMap<String, String>) -> Option<u64> {
@@ -196,9 +210,14 @@ fn precondition(query: &HashMap<String, String>) -> Option<u64> {
     Some(value.parse().expect("numeric generation precondition"))
 }
 
-fn meta(name: &str, bytes: &[u8], generation: u64) -> Response {
+fn meta(name: &str, bytes: &[u8], generation: u64) -> Value {
     let (generation, size) = (generation.to_string(), bytes.len().to_string());
-    Json(json!({ "name": name, "generation": generation, "size": size })).into_response()
+    let crc32c = board_blob::fixture_crc32c(bytes);
+    json!({ "name": name, "generation": generation, "size": size, "crc32c": crc32c })
+}
+
+fn status(code: u16) -> StatusCode {
+    StatusCode::from_u16(code).expect("status")
 }
 
 async fn bucket_policy(
@@ -241,12 +260,20 @@ async fn upload(
     } else {
         body.to_vec()
     };
-    let response = meta(&name, &bytes, generation);
+    let mut response = meta(&name, &bytes, generation);
     bucket.objects.insert(name, (bytes, generation));
     if fault.is_some() {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
-    response
+    match bucket.upload_fault.take() {
+        Some("size") => response["size"] = json!("1"),
+        Some(_) => response["crc32c"] = json!("AAAAAA=="),
+        None => {}
+    }
+    if let Some(policy) = bucket.policy_after_upload.take() {
+        bucket.policy = Some(policy);
+    }
+    Json(response).into_response()
 }
 
 async fn read(
@@ -264,6 +291,10 @@ async fn read(
     };
     if query.get("alt").map(String::as_str) == Some("media") {
         let header = [("x-goog-generation", generation.to_string())];
+        if let Some(code) = bucket.media_status {
+            let location = [(header::LOCATION, format!("/storage/v1/b/{BUCKET}/o/x"))];
+            return (status(code), header, location, bytes.clone()).into_response();
+        }
         let Some(chunked) = bucket.chunked else {
             return (header, bytes.clone()).into_response();
         };
@@ -279,7 +310,7 @@ async fn read(
             .collect();
         (header, Body::from_stream(futures::stream::iter(chunks))).into_response()
     } else {
-        meta(&object, bytes, *generation)
+        Json(meta(&object, bytes, *generation)).into_response()
     }
 }
 
@@ -298,6 +329,9 @@ async fn remove(
         resume.await.expect("resume the paused delete");
     }
     let mut bucket = state.lock().expect("bucket lock");
+    if let Some(code) = bucket.delete_status {
+        return status(code);
+    }
     let Some(&(_, current)) = bucket.objects.get(&object) else {
         return StatusCode::NOT_FOUND;
     };
@@ -335,7 +369,14 @@ async fn list(
     let bucket = state.lock().expect("bucket lock");
     let listed = |name: &str| query.get(name).is_some_and(|value| value == "true");
     if listed("versions") || listed("softDeleted") {
-        // No paging here: these listings are short in the tests.
+        if let (Some((code, body)), false) = (bucket.page2_error, token.is_empty()) {
+            return (status(code), body).into_response();
+        }
+        if listed("softDeleted") && bucket.soft_list.is_none_or(|(code, _)| code != 200) {
+            let (code, body) = bucket.soft_list.unwrap_or((400, REQUIRED_400));
+            let json = [(header::CONTENT_TYPE, "application/json")];
+            return (status(code), json, body).into_response();
+        }
         // `timeDeleted` marks a noncurrent version that versioning keeps.
         let live = bucket
             .objects
@@ -349,18 +390,6 @@ async fn list(
             .soft_deleted
             .iter()
             .map(|(name, generation)| (name, *generation, false));
-        if listed("softDeleted") {
-            if let Some((status, body)) = bucket.soft_list_error {
-                let status = StatusCode::from_u16(status).expect("status");
-                return (status, body).into_response();
-            }
-            if bucket.soft_deleted.is_empty()
-                && !bucket.setting_on("/softDeletePolicy/retentionDurationSeconds")
-            {
-                let json = [(header::CONTENT_TYPE, "application/json")];
-                return (StatusCode::BAD_REQUEST, json, NO_SOFT_DELETE_POLICY).into_response();
-            }
-        }
         let entries: Vec<(&String, u64, bool)> = if listed("softDeleted") {
             soft.collect()
         } else {
@@ -372,12 +401,18 @@ async fn list(
             .map(|(name, generation, kept)| {
                 let mut item = json!({ "name": name, "generation": generation.to_string() });
                 if kept {
-                    item["timeDeleted"] = json!("2026-01-01T00:00:00Z");
+                    item["timeDeleted"] = json!(CREATED);
+                }
+                if let (true, Some(item)) = (bucket.drop_generation, item.as_object_mut()) {
+                    item.remove("generation");
                 }
                 item
             })
             .collect();
-        return Json(json!({ "items": items })).into_response();
+        let start: usize = token.parse().unwrap_or(0);
+        let page: Vec<_> = items.iter().skip(start).take(PAGE).collect();
+        let next = (start + PAGE < items.len()).then(|| (start + PAGE).to_string());
+        return Json(json!({ "items": page, "nextPageToken": next })).into_response();
     }
     let names: Vec<&String> = bucket
         .objects
@@ -470,6 +505,7 @@ async fn open_requires_permanent_erasure() {
         json!({ "softDeletePolicy": { "retentionDurationSeconds": "0" } }),
         json!({ "versioning": { "enabled": false } }),
         json!({ "retentionPolicy": { "retentionPeriod": "0" } }),
+        json!({ "softDeletePolicy": null, "defaultEventBasedHold": null }),
     ] {
         server.bucket().policy = Some(policy.clone());
         assert!(server.try_open("first").await.is_ok(), "refused {policy}");
@@ -483,6 +519,10 @@ async fn open_requires_permanent_erasure() {
         weak_access("inherited", true),
         weak_access("enforced", false),
         json!([]),
+        json!({ "versioning": true }),
+        json!({ "retentionPolicy": "1" }),
+        json!({ "softDeletePolicy": { "retentionDurationSeconds": "x" } }),
+        json!({ "defaultEventBasedHold": "false" }),
     ] {
         server.bucket().policy = Some(policy.clone());
         let opened = server.try_open("first").await;
@@ -559,6 +599,18 @@ fn weak_access(prevention: &str, uniform: bool) -> Value {
     } })
 }
 
+/// Soft delete turned off after the bucket was made, less than 90 days ago.
+fn recently_off() -> Value {
+    json!({ "softDeletePolicy": { "retentionDurationSeconds": "0",
+        "effectiveTime": "2099-01-01T00:00:00Z" } })
+}
+
+/// Turns off only the setting of `policy`: soft delete becomes recently off,
+/// and versioning goes off with soft delete still proven off.
+fn turned_off(policy: &Value) -> Option<Value> {
+    policy.get("softDeletePolicy").map(|_| recently_off())
+}
+
 fn keeping_policies() -> [Value; 2] {
     [
         json!({ "softDeletePolicy": { "retentionDurationSeconds": "604800" } }),
@@ -627,7 +679,7 @@ async fn fenced_delete_fails_closed_on_a_kept_copy() -> Result<(), BlobError> {
         // The bucket keeps a copy of this generation; then the setting goes off.
         server.bucket().policy = Some(policy.clone());
         store.delete(&key).await?;
-        server.bucket().policy = None;
+        server.bucket().policy = turned_off(&policy);
         let deleted = store.delete_if_generation(&key, generation).await;
         assert!(
             matches!(deleted, Err(BlobError::Unavailable(_))),
@@ -661,9 +713,9 @@ async fn kept_then_republished(
     bytes: &[u8],
 ) -> Result<(BlobKey, Generation, Generation), BlobError> {
     let (key, kept) = created(store, bytes).await?;
-    server.bucket().policy = Some(policy);
+    server.bucket().policy = Some(policy.clone());
     store.delete(&key).await?;
-    server.bucket().policy = None;
+    server.bucket().policy = turned_off(&policy);
     let (_, live) = created(store, bytes).await?;
     Ok((key, kept, live))
 }
@@ -714,34 +766,99 @@ async fn generation_changed_checks_for_kept_copies() -> Result<(), BlobError> {
     Ok(())
 }
 
-#[tokio::test]
-async fn soft_deleted_listing_errors() -> Result<(), BlobError> {
-    // The default bucket has no soft delete policy and answers with 400.
+/// Deletes a new object after the metadata and listing answer change.
+async fn delete_with(
+    policy: Option<Value>,
+    soft_list: Option<(u16, &'static str)>,
+) -> Result<DeleteOutcome, BlobError> {
     let server = Server::start().await;
     let store = server.open("first").await;
-    let (key, generation) = created(&store, b"no soft delete policy").await?;
-    assert_eq!(
-        store.delete_if_generation(&key, generation).await?,
-        DeleteOutcome::Deleted
-    );
-    // Any other answer fails closed.
-    for (status, body) in [
-        (400, UNRELATED_400),
-        (400, COMBINE_400),
-        (400, PARAMETER_400),
+    let (key, generation) = created(&store, b"soft delete proof").await.expect("create");
+    server.bucket().policy = policy;
+    server.bucket().soft_list = soft_list;
+    store.delete_if_generation(&key, generation).await
+}
+
+#[tokio::test]
+async fn soft_delete_proof() -> Result<(), BlobError> {
+    // Off since the bucket was made, or off for longer than 90 days.
+    let long_off = json!({ "timeCreated": "1990-01-01T00:00:00Z", "softDeletePolicy":
+        { "retentionDurationSeconds": "0", "effectiveTime": "2000-01-01T00:00:00Z" } });
+    for policy in [None, Some(long_off)] {
+        assert_eq!(delete_with(policy, None).await?, DeleteOutcome::Deleted);
+    }
+    let unproven = [
+        json!({ "softDeletePolicy": null }),
+        json!({ "timeCreated": null }),
+        json!({ "softDeletePolicy": { "retentionDurationSeconds": "0", "effectiveTime": "x" } }),
+        recently_off(),
+    ];
+    let big: &'static str = Box::leak(" ".repeat(70_000).into_boxed_str());
+    let answers = [
+        (400, INVALID_400),
         (400, "Bad Request"),
-        (500, NO_SOFT_DELETE_POLICY),
+        (500, REQUIRED_400),
+        (400, big),
+    ];
+    let cases = unproven.into_iter().map(|policy| (Some(policy), None));
+    for (policy, soft_list) in cases.chain(answers.map(|answer| (None, Some(answer)))) {
+        let deleted = delete_with(policy.clone(), soft_list).await;
+        assert!(
+            matches!(deleted, Err(BlobError::Unavailable(_))),
+            "{policy:?}: {deleted:?}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn kept_copy_listings_read_every_page() -> Result<(), BlobError> {
+    for (soft, page2_error, exact, expect_kept) in [
+        (false, None, true, true),
+        (true, None, true, true),
+        (true, None, false, false),
+        (true, Some((400, REQUIRED_400)), false, true),
     ] {
         let server = Server::start().await;
         let store = server.open("first").await;
-        let (key, generation) = created(&store, b"other listing errors").await?;
-        server.bucket().soft_list_error = Some((status, body));
+        let (key, generation) = created(&store, b"paged kept copies").await?;
+        // Two other names under the same prefix fill the first page.
+        let name = format!("first/{key}");
+        let last = if exact {
+            name.clone()
+        } else {
+            format!("{name}-c")
+        };
+        let copies = [format!("{name}-a"), format!("{name}-b"), last];
+        let copies = copies.map(|name| (name, generation.get() - 1)).to_vec();
+        {
+            let mut bucket = server.bucket();
+            if soft {
+                bucket.soft_deleted = copies;
+                bucket.soft_list = Some((200, ""));
+            } else {
+                bucket.noncurrent = copies;
+            }
+            bucket.page2_error = page2_error;
+        }
         let deleted = store.delete_if_generation(&key, generation).await;
-        assert!(
-            matches!(deleted, Err(BlobError::Unavailable(_))),
-            "{status} {body}: {deleted:?}"
+        let failed = matches!(deleted, Err(BlobError::Unavailable(_)));
+        assert_eq!(
+            failed, expect_kept,
+            "{soft} {page2_error:?} {exact}: {deleted:?}"
         );
     }
+    // A listed generation that cannot be read counts as a kept copy.
+    let server = Server::start().await;
+    let store = server.open("first").await;
+    let (key, generation) = created(&store, b"no generation").await?;
+    server.bucket().republish_on_delete = true;
+    server.bucket().drop_generation = true;
+    let deleted = store.delete_if_generation(&key, generation).await;
+    assert!(
+        matches!(deleted, Err(BlobError::Unavailable(_))),
+        "{deleted:?}"
+    );
     Ok(())
 }
 
@@ -763,5 +880,111 @@ async fn publish_fails_closed_after_a_policy_change() -> Result<(), BlobError> {
         );
         assert_eq!(server.bucket().posts, 0, "{policy}");
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn staged_bytes_stay_with_their_endpoint_and_bucket() -> Result<(), BlobError> {
+    let (server, other) = (Server::start().await, Server::start().await);
+    let store = server.open("first").await;
+    let targets = [
+        open_at(other.base.clone(), BUCKET).await?,
+        open_at(server.base.clone(), OTHER_BUCKET).await?,
+    ];
+    for target in targets {
+        let mut body = b"bound to one bucket".as_slice();
+        let staged = store.stage(&mut body, 64).await?;
+        let before = (server.bucket().requests, other.bucket().requests);
+        let published = target.publish_new(staged).await;
+        assert!(
+            matches!(published, Err(BlobError::Corrupt(_))),
+            "{published:?}"
+        );
+        assert_eq!((server.bucket().requests, other.bucket().requests), before);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn publish_removes_an_upload_that_fails_its_checks() -> Result<(), BlobError> {
+    let hold = json!({ "defaultEventBasedHold": true });
+    for (fault, policy) in [
+        (Some("size"), None),
+        (Some("crc"), None),
+        (None, Some(hold)),
+    ] {
+        let server = Server::start().await;
+        let store = server.open("first").await;
+        server.bucket().upload_fault = fault;
+        server.bucket().policy_after_upload = policy;
+        let mut body = b"checked after upload".as_slice();
+        let staged = store.stage(&mut body, 64).await?;
+        let key: BlobKey = format!("sha256/{}", staged.sha256()).parse()?;
+        let published = store.publish_new(staged).await;
+        assert!(published.is_err(), "{fault:?}: {published:?}");
+        assert_eq!(server.raw("first", &key), None, "{fault:?}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn unexpected_statuses_fail_closed_without_the_token() -> Result<(), BlobError> {
+    let server = Server::start().await;
+    let store = server.open("first").await;
+    let (key, generation) = created(&store, b"status checks").await?;
+    let mut errors = Vec::new();
+    server.bucket().delete_status = Some(403);
+    let deleted = store.delete_if_generation(&key, generation).await;
+    assert!(
+        matches!(deleted, Err(BlobError::Unavailable(_))),
+        "{deleted:?}"
+    );
+    errors.push(format!("{deleted:?}"));
+    server.bucket().delete_status = None;
+    for code in [206, 302] {
+        server.bucket().media_status = Some(code);
+        errors.push(format!(
+            "{:?}",
+            store.get(&key).await.expect_err("only 200 reads")
+        ));
+        let mut body = b"status checks".as_slice();
+        let existing = store.publish_new(store.stage(&mut body, 64).await?).await;
+        errors.push(format!("{:?}", existing.expect_err("only 200 reads")));
+    }
+    let wrong = GcsBlobStore::open(
+        server.base.clone(),
+        BUCKET,
+        "first".parse()?,
+        Some("x".into()),
+    );
+    errors.push(format!(
+        "{:?} {store:?}",
+        wrong.await.expect_err("exact token")
+    ));
+    assert!(
+        errors.iter().all(|error| !error.contains(TOKEN)),
+        "{errors:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn restored_bytes_keep_their_new_generation() -> Result<(), BlobError> {
+    let server = Server::start().await;
+    let store = server.open("first").await;
+    let (key, first) = created(&store, b"restored bytes").await?;
+    let restored = Generation::new(first.get() + 100);
+    let (bytes, _) = server.raw("first", &key).expect("stored");
+    server
+        .bucket()
+        .objects
+        .insert(format!("first/{key}"), (bytes, restored.get()));
+    let mut body = b"restored bytes".as_slice();
+    let existing = store.publish_new(store.stage(&mut body, 64).await?).await?;
+    assert!(
+        matches!(existing, PublishOutcome::Existed { generation, .. } if generation == restored)
+    );
+    let deleted = store.delete_if_generation(&key, first).await?;
+    assert_eq!(deleted, DeleteOutcome::GenerationChanged);
     Ok(())
 }
