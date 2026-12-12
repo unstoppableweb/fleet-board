@@ -37,7 +37,7 @@ PNGs written by `scripts/ui-screenshots.sh`.
 | `crates/board-ui/web/src/settings.ts` | per-viewer preferences in `localStorage` (`board.settings`), every access wrapped, defaults when unavailable |
 | `crates/board-ui/web/src/views/` | Solid components (`Topbar` (the shared top bar's brand and its ⋯ "More actions" menu, the lazy `TopbarMoreMenu`; the bar's widths: docs/design/layout.md, "The top bar"), `BoardPicker`, `BoardView` with the Tasks/Projects toggle, filters, settings menu, join prompt, instructions panel and editor, drop-message prompt, `Column`, `Card`, `ItemPanel` (the item detail panel), `PullRequests` (PR chips, the panel's PR section, the header's Find PR), `Dependencies` (the panel's dependency section, a lazy chunk; its light heading and Add, `DependenciesShell`, are part of the item panel's chunk), `ItemFields` (the panel's free-form fields, a lazy chunk; its light heading and "Add field", `ItemFieldsShell`, are part of the item panel's chunk), `lazySection` (a light section shell and its lazy full section: the full section takes over only once its chunk has settled, so no "Loading …" line replaces the heading, and a focused shell button hands the focus to the full section's), `Waiting` (the header's "Waiting on you"), `WaitingShell` (the panel's light "Waiting on" section: the heading and "Ask…" of a task that waits on no one, part of the item panel's chunk) and `WaitingSection` (the full section: the wait, its quick reply, the question forms and the Ask form, a lazy chunk loaded when the task waits, when a form or reply draft of it was left open (`waitingState.ts`), or on "Ask…"; pointing at or focusing "Ask…" starts the load), `threadRoot` (a thread's feed entry: a root without replies as a light row with Reply and Resolve thread, the threads' view state, kept for the page's life with each reply draft, and `R`'s composer opening, part of the item panel's chunk) and `Threads` (the feed's comment thread cards and their composer, a lazy chunk loaded when a thread needs its card, with `threadExcerpt.ts`, the resolved line's redacted excerpt), `Activity` (history entry rows shared by the item panel and the board activity panel, and the lazy entry point of the revision diff), `Attachments` (the comment chips and the comment form's attach control, downloads and previews; the panel's section is the lazy `AttachmentsSection`), `Markdown`, `Inbox` with the header button and the inbox panel, `BoardSettings` with `SettingsCatalog` and `settingsKit` (the board settings page; see "Board settings")); `bridge.ts` turns store change notices into per-column, per-card, label-catalog and project-list signals; the lazily loaded panels are `ItemPanel` (with `TitleEditor`, `DescriptionEditor`, `AttachmentsSection`, the rich comment input `RichInput` and the `@` list `MentionMenu` inside it), `BoardActivity`, `RevisionDiff`, `WaitingList`, `Members`, `BoardSettings` and the Markdown renderer for board instructions (through `lazy.tsx`, see "Bundle budget"); `clock.ts` is the page's one minute clock (`minuteNow`, started on first read) and the owner-activity texts (`activeAgo`, `absoluteTime`) |
 | `crates/board-ui/web/src/dnd/` | pointer, touch and keyboard drag-and-drop |
-| `crates/board-ui/web/src/views/ListView.tsx` | lazy board list layout; `GroupedRows` renders rows shared with the project page |
+| `crates/board-ui/web/src/views/ListView.tsx` | lazy board and unified list layout (`GroupedList` and single-board `ListView`); `GroupedRows` renders rows shared with the project page |
 | `crates/board-ui/web/public/` | the icons, copied as is into `dist/`: `favicon.ico` (16, 32 and 48 px PNG frames), `favicon-32x32.png`, `apple-touch-icon.png` (180 px); see "Icons" under "Bundle budget" |
 | `crates/board-ui/build.rs` | embeds `web/dist` (or a fallback page) into the binary |
 | `e2e/` | Playwright tests against a real `boardd` on a temporary `BOARD_HOME`; `rpc.ts` calls it as the local administrator (Unix socket) or as an agent (TCP) |
@@ -2976,10 +2976,26 @@ decisions:
   A deliberate departure: no manual ordering within a unified column, since
   rank is per board, so the order is fixed (priority, then board, then
   rank).
+- **Board and List layouts:** a Board / List toggle in the toolbar and the
+  `v` shortcut switch between the six category columns and the lazy
+  `GroupedList` (`ListView.tsx`, shared with per-board list view without
+  faking a single `BoardCtx`). The layout and collapsed category groups are
+  saved separately in `localStorage` (`board.view.unified`). Route, filters,
+  server paging (`Load more` / `Retry` per category group) and the item
+  opener stay outside the layout switch; an open peek stays open across
+  layout switches, and closing a peek restores focus to the matching row
+  (resolved by stable item id and owning board) or to the active layout
+  control. List rows show the board chip, owning-board labels and owning
+  status note when it differs from the category title, and disable drag.
+  Against base `5eff453b`, gzip level 9: first load `76,605 B` -> `76,607 B`
+  (`+2 B`, 80 KB cap), total `292,406 B` -> `294,457 B` (`+2,051 B`, 288 KB
+  cap).
 - **Tests:** `store/unified.test.ts` (category mapping, the cross-board merge
   and order, an event on one board updating only its card, the drop targets,
   and the server order: held cards up to `through`, merged by version, live
-  changes across it), and `board.spec.ts` ("unified: …": two boards, the
+  changes across it), `list-view.spec.ts` (per-board list and unified
+  board/list switch with filter preservation, open peek and focus return),
+  and `board.spec.ts` ("unified: …": two boards, the
   Board filter, a drag that moves a card to its board's status, a refused
   drop, the panel; and the daemon's order with an urgent card past a
   board's first page). The daemon side is the store conformance case

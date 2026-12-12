@@ -69,12 +69,16 @@ An empty picker says why (no boards yet) and what to run
 
 ## Unified view
 
-Tasks from every board the viewer can read, in fixed columns by status
-category. Each card shows its board chip in place of the ref's slug, and
-opens its normal item panel over this view. Like a Linear view across
-teams, each board keeps its own workflow; the departure is that the order
-within a column is fixed (priority, then board, then rank), since rank is
-per board. Wording and keys match the board view.
+Tasks from every board the viewer can read, grouped by status category in
+either the Board or List layout (switched from the toolbar or with `v`, saved
+separately from per-board layouts). Each card or row shows its board chip in
+place of the ref's slug, shows its own status name when it differs from the
+category title, and opens its normal item panel over this view without
+changing the layout or filters. List layout has no drag; closing a peek
+restores focus to the matching row or the layout control. Like a Linear view
+across teams, each board keeps its own workflow; the departure is that the
+order within a category is fixed (priority, then board, then rank), since rank
+is per board. Wording and keys match the board view.
 
 ## Waiting on you view
 

@@ -18,7 +18,9 @@
 //   (by position) in that category, at the bottom; a board with no such
 //   status refuses the drop.
 import type { Cursor, ItemCard, ItemId, PageToken, Paged, Priority, Status, StatusCategory } from "../api/types";
+import { egressText } from "../egress";
 import { cardCategory } from "../filters";
+import { unifiedItemHash, withQuery } from "../route";
 import type { BoardStore } from "./board";
 
 /** The unified columns, in workflow order. */
@@ -239,6 +241,49 @@ export function statusesWithMore(boards: readonly UnifiedBoard[], category: Stat
   for (const board of boards) {
     for (const status of board.store.statuses()) {
       if (status.category === category && board.store.hasMore(status.id)) out.push({ board, status });
+    }
+  }
+  return out;
+}
+
+/** Builds a unified task row link with the search text redacted and the final link filtered through egress. */
+export function unifiedRowHref(slug: string, number: number, query: string): string {
+  return egressText(withQuery(unifiedItemHash(slug, number), egressText(query)));
+}
+
+/**
+ * Board statuses in `category` that should advance on a fallback paging step.
+ * Each status uses its own stale, loading and error guards so one blocked
+ * board does not stall healthy boards in the same category.
+ */
+export function fallbackPageTargets(
+  boards: readonly UnifiedBoard[],
+  category: StatusCategory,
+  manual: boolean,
+): Array<{ board: UnifiedBoard; status: Status }> {
+  const out: Array<{ board: UnifiedBoard; status: Status }> = [];
+  for (const { board, status } of statusesWithMore(boards, category)) {
+    const { store } = board;
+    if (store.isStale(status.id) || store.isLoading(status.id)) continue;
+    if (store.pageError(status.id) && !manual) continue;
+    out.push({ board, status });
+  }
+  return out;
+}
+
+/**
+ * Board statuses in `category` that hit a transient page failure and wait to
+ * resume after backoff.
+ */
+export function fallbackRetryTargets(
+  boards: readonly UnifiedBoard[],
+  category: StatusCategory,
+): Array<{ board: UnifiedBoard; status: Status }> {
+  const out: Array<{ board: UnifiedBoard; status: Status }> = [];
+  for (const { board, status } of statusesWithMore(boards, category)) {
+    const { store } = board;
+    if (!store.isStale(status.id) && !store.isLoading(status.id) && !store.pageError(status.id) && store.failures(status.id) > 0) {
+      out.push({ board, status });
     }
   }
   return out;

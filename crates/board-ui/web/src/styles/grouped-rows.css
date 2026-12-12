@@ -92,10 +92,26 @@
 }
 
 .grouped-ref {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-tight);
   flex: none;
   min-width: 5ch;
   color: var(--fg-tertiary);
   font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.grouped-ref .board-chip {
+  max-width: 14ch;
+}
+
+.grouped-row .status-note {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 14ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
   white-space: nowrap;
 }
 

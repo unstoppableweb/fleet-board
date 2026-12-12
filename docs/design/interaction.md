@@ -57,8 +57,8 @@ the keyboard can do, and the frequent things take one key.
   view with its scroll, filter and focused card), `Ctrl/⌘ Enter` (submit a text
   area), and the keyboard drag (Shift+Space picks a card up, the arrows move it,
   Space or Enter drops it, Esc cancels).
-- **In the board views**: `v` switches between Board and List. In List,
-  `j` / Down Arrow selects the next row and `k` / Up Arrow the previous
+- **In the board and unified views**: `v` switches between Board and List. In
+  List, `j` / Down Arrow selects the next row and `k` / Up Arrow the previous
   row, across expanded groups. Enter opens the selected item's page.
 - **On the task page**: `J` / `K` (next and previous task of the view it was
   opened from), `⌘.` / `Ctrl+.` (copy the ID, `board#n`), `⌘⇧.` (copy the
