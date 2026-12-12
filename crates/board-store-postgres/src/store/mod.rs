@@ -173,7 +173,7 @@ impl PgStore {
         // Writes and snapshots need the primary, never a standby.
         config.target_session_attrs(postgres::config::TargetSessionAttrs::ReadWrite);
         let workspace = schema.to_owned();
-        let configs = client::async_configs(&config);
+        let configs = client::async_configs(&config).ok_or(RuntimeOpenError::Database)?;
         // An attempt has `connect_timeout` (or the default) for each host.
         let per_host = config
             .get_connect_timeout()
@@ -520,12 +520,15 @@ fn checkout(
             let live = pool.iter().position(|slot| matches!(slot, Slot::Live(_)));
             let busy = pool
                 .iter()
-                .any(|slot| matches!(slot, Slot::Reconnecting { .. }));
-            match (
-                live,
-                busy,
-                pool.iter().position(|slot| matches!(slot, Slot::Empty)),
-            ) {
+                .filter(|slot| matches!(slot, Slot::Reconnecting { .. }))
+                .count();
+            // Polls reconnect at most `QUERY_READERS` slots, so ordinary
+            // reads always keep one to reconnect.
+            let empty = pool
+                .iter()
+                .position(|slot| matches!(slot, Slot::Empty))
+                .filter(|_| deadline.is_none() || busy < QUERY_READERS);
+            match (live, busy > 0, empty) {
                 (Some(live), ..) => pool.remove(live),
                 (None, true, None) => {
                     return Err(StoreError::Unavailable(
@@ -566,7 +569,7 @@ fn checkout(
         };
         let (done, finished) = std::sync::mpsc::sync_channel(1);
         let (shared, attempt) = (Arc::downgrade(readers), Arc::clone(reconnect));
-        thread::spawn(move || {
+        let spawned = thread::Builder::new().spawn(move || {
             let opened = attempt.open.as_ref()(Some(store_id), Some(attempt.attempt));
             let failed = opened.as_ref().err().copied();
             let mut session = opened.ok().map(|(client, _)| client);
@@ -587,6 +590,16 @@ fn checkout(
             attempt.running.fetch_sub(1, Ordering::SeqCst);
             let _ = done.send(failed);
         });
+        if spawned.is_err() {
+            // No thread: the claim and its count go back at once.
+            reconnect.running.fetch_sub(1, Ordering::SeqCst);
+            for slot in &mut pool(readers)?.slots {
+                if matches!(slot, Slot::Reconnecting { id: mine, .. } if *mine == id) {
+                    *slot = Slot::Empty;
+                }
+            }
+            return Err(StoreError::Unavailable("no reconnect thread".into()));
+        }
         let wait = left.map_or(reconnect.attempt, |left| left.min(reconnect.attempt));
         let failed = finished
             .recv_timeout(wait)

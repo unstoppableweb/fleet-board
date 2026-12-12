@@ -11,10 +11,11 @@ use std::{
 
 use postgres::{
     Config, IsolationLevel, Row, Socket,
-    config::Host,
+    config::{Host, LoadBalanceHosts},
     tls::{MakeTlsConnect, TlsConnect},
     types::ToSql,
 };
+use rand::seq::SliceRandom;
 use tokio::{runtime::Runtime, task::JoinHandle};
 use tokio_postgres::{Client, Error, Transaction};
 
@@ -22,12 +23,23 @@ use crate::open::Sql;
 
 /// The same settings as `tokio-postgres` configurations, one for each host
 /// in order, so each host can have its own time (`PgClient::connect`).
-pub(crate) fn async_configs(config: &Config) -> Vec<tokio_postgres::Config> {
+/// `None` when the lists break the driver's rules: hosts and host
+/// addresses, when both are given, and more than one port pair up.
+pub(crate) fn async_configs(config: &Config) -> Option<Vec<tokio_postgres::Config>> {
     let (hosts, addrs, ports) = (
         config.get_hosts(),
         config.get_hostaddrs(),
         config.get_ports(),
     );
+    let count = hosts.len().max(addrs.len());
+    let paired = |len: usize| len == count || len == 0;
+    if count == 0
+        || !paired(hosts.len())
+        || !paired(addrs.len())
+        || (!paired(ports.len()) && ports.len() > 1)
+    {
+        return None;
+    }
     let mut to = tokio_postgres::Config::new();
     if let Some(v) = config.get_user() {
         to.user(v);
@@ -83,7 +95,20 @@ pub(crate) fn async_configs(config: &Config) -> Vec<tokio_postgres::Config> {
         }
         one
     };
-    (0..hosts.len().max(addrs.len()).max(1)).map(one).collect()
+    Some((0..count).map(one).collect())
+}
+
+/// The order of the host attempts: as given, or shuffled for each session
+/// with `load_balance_hosts=random`.
+pub(crate) fn attempt_order(configs: &[tokio_postgres::Config]) -> Vec<&tokio_postgres::Config> {
+    let mut order: Vec<_> = configs.iter().collect();
+    if order
+        .first()
+        .is_some_and(|one| one.get_load_balance_hosts() == LoadBalanceHosts::Random)
+    {
+        order.shuffle(&mut rand::rng());
+    }
+    order
 }
 
 /// One session and the runtime that drives it. The client drops first, so
@@ -129,24 +154,27 @@ impl PgClient {
         T::Stream: Send,
         <T::TlsConnect as TlsConnect<Socket>>::Future: Send,
     {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .ok()?;
-        let opened = configs.iter().find_map(|one| {
+        // Each host attempt has its own runtime: a failed one shuts down in
+        // the background, so a DNS lookup on its blocking pool holds no one.
+        let opened = attempt_order(configs).into_iter().find_map(|one| {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .ok()?;
             let until = deadline.min(Instant::now() + per_host);
             // A timer is made in the context of the runtime that drives it.
             let connect = {
                 let _context = runtime.enter();
                 tokio::time::timeout_at(until.into(), one.connect(tls.clone()))
             };
-            runtime.block_on(connect).ok()?.ok()
+            if let Ok(Ok(opened)) = runtime.block_on(connect) {
+                Some((runtime, opened))
+            } else {
+                runtime.shutdown_background();
+                None
+            }
         });
-        let Some((client, mut connection)) = opened else {
-            // A DNS lookup can still hold a blocking thread: never wait for it.
-            runtime.shutdown_background();
-            return None;
-        };
+        let (runtime, (client, mut connection)) = opened?;
         // A server notice can hold server text: it is dropped, never logged.
         let task = runtime.spawn(poll_fn(move |cx| {
             loop {

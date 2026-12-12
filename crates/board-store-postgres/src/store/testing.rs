@@ -687,6 +687,40 @@ enum Endpoint {
     Unix(std::path::PathBuf),
 }
 
+impl Endpoint {
+    fn answers(&self) -> bool {
+        match self {
+            Endpoint::Tcp(host, port) => {
+                std::net::TcpStream::connect((host.as_str(), *port)).is_ok()
+            }
+            #[cfg(unix)]
+            Endpoint::Unix(path) => std::os::unix::net::UnixStream::connect(path).is_ok(),
+        }
+    }
+}
+
+/// Host lists follow the driver's rules, and `load_balance_hosts=random`
+/// changes the order of the host attempts (no server needed).
+pub fn host_lists_follow_the_driver_rules(_new: NewFixture<'_>) -> TestResult {
+    use super::client::{async_configs, attempt_order};
+    for bad in [
+        "host=a,b port=1,2,3",
+        "host=a,b hostaddr=127.0.0.1",
+        "user=x",
+    ] {
+        assert!(async_configs(&bad.parse()?).is_none(), "{bad}");
+    }
+    let good = async_configs(&"host=a,b port=1,2 load_balance_hosts=random".parse()?);
+    let good = good.ok_or("two hosts refused")?;
+    let ports: Vec<_> = good.iter().map(|one| one.get_ports().to_vec()).collect();
+    assert_eq!(ports, [[1], [2]]);
+    let firsts: std::collections::HashSet<_> = (0..64)
+        .map(|_| attempt_order(&good)[0].get_ports().to_vec())
+        .collect();
+    assert_eq!(firsts.len(), 2, "the host order never changed");
+    Ok(())
+}
+
 /// Pipes `client` to `endpoint` both ways, on two threads.
 fn forward(client: std::net::TcpStream, endpoint: &Endpoint) -> std::io::Result<()> {
     fn pipe<S: std::io::Read + std::io::Write + Send + 'static>(
@@ -714,7 +748,7 @@ fn forward(client: std::net::TcpStream, endpoint: &Endpoint) -> std::io::Result<
 /// A session that comes back after the store is dropped (a read or a
 /// reconnect that outlives it) closes, and never stays in the pool.
 pub fn sessions_close_after_the_store(new: NewFixture<'_>) -> TestResult {
-    let (_workspace, store) = workspace(new)?;
+    let (workspace, store) = workspace(new)?;
     let readers = Arc::clone(&store.readers);
     let (reconnect, store_id) = (Arc::clone(&store.reconnect), store.store_id);
     drop(store);
@@ -724,6 +758,19 @@ pub fn sessions_close_after_the_store(new: NewFixture<'_>) -> TestResult {
         pool(&readers)?.slots.is_empty(),
         "a session stayed in the pool of a dropped store"
     );
+    // No runtime session stays open: the writer, the readers, the late one.
+    let mut admin = workspace.admin.connect(NoTls)?;
+    let role = format!("{}_rt", workspace.schema);
+    let count = "SELECT count(*) FROM pg_stat_activity WHERE usename = $1";
+    let mut open = -1;
+    for _ in 0..50 {
+        open = admin.query_one(count, &[&role])?.get::<_, i64>(0);
+        if open == 0 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert_eq!(open, 0, "runtime sessions stayed open after the drop");
     Ok(())
 }
 
@@ -738,19 +785,31 @@ pub fn stalled_reconnect_frees_the_poll(new: NewFixture<'_>) -> TestResult {
         sync::atomic::{AtomicBool, AtomicUsize, Ordering},
     };
     let workspace = new()?;
-    // The fixture's endpoint: a host address first (as libpq), else the
-    // host, a TCP name or a Unix socket directory.
+    // The first fixture endpoint that answers, in order (a host address
+    // before its host, as libpq): a TCP name or a Unix socket directory.
     let config = &workspace.runtime;
-    let port = *config.get_ports().first().unwrap_or(&5432);
-    let server = match (config.get_hostaddrs().first(), config.get_hosts().first()) {
-        (Some(addr), _) => Endpoint::Tcp(addr.to_string(), port),
-        (None, Some(postgres::config::Host::Tcp(name))) => Endpoint::Tcp(name.clone(), port),
-        #[cfg(unix)]
-        (None, Some(postgres::config::Host::Unix(dir))) => {
-            Endpoint::Unix(dir.join(format!(".s.PGSQL.{port}")))
-        }
-        (None, None) => return Err("the fixture names no server".into()),
-    };
+    let (hosts, addrs, ports) = (
+        config.get_hosts(),
+        config.get_hostaddrs(),
+        config.get_ports(),
+    );
+    let server = (0..hosts.len().max(addrs.len()))
+        .filter_map(|i| {
+            let port = *ports.get(i).or(ports.first()).unwrap_or(&5432);
+            Some(match (addrs.get(i), hosts.get(i)) {
+                (Some(addr), _) => Endpoint::Tcp(addr.to_string(), port),
+                (None, Some(postgres::config::Host::Tcp(name))) => {
+                    Endpoint::Tcp(name.clone(), port)
+                }
+                #[cfg(unix)]
+                (None, Some(postgres::config::Host::Unix(dir))) => {
+                    Endpoint::Unix(dir.join(format!(".s.PGSQL.{port}")))
+                }
+                (None, None) => return None,
+            })
+        })
+        .find(Endpoint::answers)
+        .ok_or("no fixture endpoint answers")?;
     // A local proxy to the server that, once told to stall, accepts and
     // never answers.
     let listener = TcpListener::bind("127.0.0.1:0")?;
@@ -770,11 +829,11 @@ pub fn stalled_reconnect_frees_the_poll(new: NewFixture<'_>) -> TestResult {
         }
     });
     let mut proxied = Config::new();
-    // Each reconnect attempt ends at 1 s, past the 500 ms poll budget.
+    // Each reconnect attempt ends at 1.5 s, past the 500 ms poll budget.
     proxied
         .host("127.0.0.1")
         .port(port)
-        .connect_timeout(std::time::Duration::from_secs(1));
+        .connect_timeout(std::time::Duration::from_millis(1500));
     proxied.user(workspace.runtime.get_user().unwrap_or_default());
     proxied.dbname(workspace.runtime.get_dbname().unwrap_or("postgres"));
     if let Some(password) = workspace.runtime.get_password() {
@@ -804,10 +863,15 @@ pub fn stalled_reconnect_frees_the_poll(new: NewFixture<'_>) -> TestResult {
         let second = store.events_after_budgeted(&start, &filter, 10).await;
         expect!(second, Err(StoreError::QueryBudget(_)));
         assert_eq!(accepted.load(Ordering::SeqCst), before + 2);
+        // Polls reconnect at most two slots; an ordinary read still can.
+        let third = store.events_after_budgeted(&start, &filter, 10).await;
+        assert!(third.is_err() && accepted.load(Ordering::SeqCst) == before + 2);
+        assert!(store.head().await.is_err());
+        assert_eq!(accepted.load(Ordering::SeqCst), before + 3);
         // More stalled attempts than reader slots, each after the last one's
         // deadline: each one ends there and frees its thread and socket.
-        let pause = std::time::Duration::from_millis(1100);
-        for attempt in 3..=READERS + 2 {
+        let pause = std::time::Duration::from_millis(1600);
+        for attempt in 4..=READERS + 3 {
             tokio::time::sleep(pause).await;
             let stalled = store.events_after_budgeted(&start, &filter, 10).await;
             expect!(stalled, Err(StoreError::QueryBudget(_)));
@@ -817,7 +881,7 @@ pub fn stalled_reconnect_frees_the_poll(new: NewFixture<'_>) -> TestResult {
         stall.store(false, Ordering::SeqCst);
         tokio::time::sleep(pause).await;
         store.head().await?;
-        assert_eq!(accepted.load(Ordering::SeqCst), before + READERS + 3);
+        assert_eq!(accepted.load(Ordering::SeqCst), before + READERS + 4);
         Ok(())
     });
     held.lock().map(|mut held| held.clear()).ok();

@@ -4748,7 +4748,10 @@ the attempt ends or its deadline (`connect_timeout`, else 10 s, per host)
 passes; no read waits past either deadline. Sessions run on `tokio-postgres`
 behind a blocking wrapper: a connect, its setup and its checks that a peer
 never answers end at that deadline and close the socket; at most five
-attempts run at once. The feed carries only
+attempts run at once, and polls reconnect at most two slots. Each host
+attempt runs on its own runtime; failover between the addresses of one
+DNS name and DNS lookups that never return during a full DNS outage are
+outside this store so far. The feed carries only
 the events of the same handle until `LISTEN/NOTIFY` is added.
 
 Performance runbook (before `PgStore` is wired): on a disposable PostgreSQL
