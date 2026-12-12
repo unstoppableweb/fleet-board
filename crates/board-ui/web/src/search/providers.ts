@@ -6,7 +6,7 @@
 // commands and places. This module is the shell's contract and the card
 // providers' helpers; the palette itself (`Palette.tsx`) is a lazy chunk.
 import type { ApiClient } from "../api/client";
-import { TITLE_SEARCH_FEATURE, type BoardSummary, type ItemCard, type ItemKind, type PageToken } from "../api/types";
+import { TITLE_SEARCH_FEATURE, type ItemCard, type ItemKind, type PageToken } from "../api/types";
 import { setHash } from "../egress";
 import { boardHash, UNIFIED_HASH } from "../route";
 import { redactText } from "../safeLinks";
@@ -45,6 +45,8 @@ export interface PaletteProvider {
    * others answer at once, and this group joins the list when it answers.
    */
   debounceMs?: number;
+  /** Runs after every other provider has settled, joining the list once. */
+  afterSettled?: boolean;
 }
 
 /** The helpers the palette's chunk hands the views to build their providers. */
@@ -83,17 +85,21 @@ export function matchBoard(query: FuzzyQuery, name: string, slug?: string): { sc
   return { score: Math.max(byName?.score ?? -Infinity, bySlug?.score ?? -Infinity), spans: byName?.spans ?? [] };
 }
 
+type BoardEntry = { id: string; slug: string; name: string };
+
 /**
  * Boards returned by the board list (`list_boards` via `allBoards`), plus Unified (`#/unified`),
- * matched fuzzily by name and slug. Loaded once when the palette opens, for its life.
+ * matched fuzzily by name and slug. Loaded once when first needed, for the palette's life.
  */
 export function boards(id: string, client: Pick<ApiClient, "rpc">, signal?: AbortSignal): PaletteProvider {
-  let cached: readonly BoardSummary[] | null | undefined;
-  const ready = allBoards(client, signal).then(
-    (list) => (cached = list),
-    () => (cached = null),
-  );
-  const match = (query: string, list: readonly BoardSummary[] | null): PaletteResult[] => {
+  let cached: readonly BoardEntry[] | null | undefined;
+  let ready: Promise<readonly BoardEntry[] | null> | undefined;
+  const load = (): Promise<readonly BoardEntry[] | null> =>
+    (ready ??= allBoards(client, signal).then(
+      (list) => (cached = list.map(({ id: boardId, slug, name }) => ({ id: boardId, slug, name }))),
+      () => (cached = null),
+    ));
+  const match = (query: string, list: readonly BoardEntry[] | null): PaletteResult[] => {
     const prepared = prepare(query);
     if (prepared === null) return [];
     const results: PaletteResult[] = [];
@@ -127,11 +133,12 @@ export function boards(id: string, client: Pick<ApiClient, "rpc">, signal?: Abor
   return {
     id,
     label: "Boards",
+    afterSettled: true,
     search: (query, querySignal) => {
       latest += 1;
       const mine = latest;
       if (cached !== undefined) return match(query, cached);
-      return ready.then((list) => (mine !== latest || querySignal?.aborted === true ? [] : match(query, list)));
+      return load().then((list) => (mine !== latest || querySignal?.aborted === true ? [] : match(query, list)));
     },
   };
 }

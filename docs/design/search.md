@@ -70,10 +70,9 @@ first, with the matched letters highlighted. Today it finds items first — the
 view's loaded cards (fuzzy), then the daemon's title search for items not
 loaded yet (`find_items { title }`, a substring, following `next` for a
 few pages until the group is full) — and appends boards returned by the
-board list (matched by name and slug) followed by the Unified view. An
-exact board slug match goes first while the highlight has not moved. A board
-opens with Enter only when the query is its full slug; a partial slug lists
-it after the tasks. Enter opens the item: in the unified
+board list (matched by name and slug) followed by the Unified view once
+the other providers settle. An exact board slug pins first if the highlight
+is still on the first row, and Enter opens the highlighted row now. Enter opens the item: in the unified
 view, an item from a board the view didn't load (one created since) opens
 on its own board. It doesn't open
 over a modal dialog (an attachment preview, a confirmation), so Esc stays

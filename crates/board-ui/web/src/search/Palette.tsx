@@ -1,15 +1,8 @@
-// The quick-open palette (docs/design/overlays.md, "Command
-// palette"): a Combobox in a modal dialog on the spotlight layer, opened with
-// ⌘K / Ctrl+K. It asks every provider (`providers.ts`) for results as the user
-// types and lists them in groups, in the providers' order, each best first:
-// the view's loaded cards (fuzzy), the daemon's title search for cards not
-// loaded yet, then boards and Unified (an exact board slug goes first while
-// the highlight has not moved). Arrows, Home and End move the current row
-// while focus stays in the field; Enter opens the highlighted row now or waits
-// once until all providers settle when no row is highlighted; Esc closes the
-// palette and focus returns to what opened it. A provider that fails leaves
-// the others' results; a later command-palette change adds providers of commands and places. Lazy:
-// only its shortcut is in the first load.
+// Quick-open palette (`⌘K` / `Ctrl+K`; docs/design/overlays.md): lists
+// loaded cards and daemon title search first, then appends boards and Unified
+// once other providers settle. An exact board slug pins first if the highlight
+// is still on the first row. Enter opens the highlighted row now (with no row
+// it does nothing); Esc closes and returns focus to the opener. Lazy chunk.
 import { createEffect, createSignal, on, onCleanup, onMount, type JSX } from "solid-js";
 import { Portal } from "solid-js/web";
 import { MenuList, type MenuItem, type MenuListApi } from "../ui/Menu";
@@ -74,11 +67,14 @@ export function Palette(props: PaletteProps): JSX.Element {
   document.addEventListener("focusin", onFocusIn);
   onCleanup(() => document.removeEventListener("focusin", onFocusIn));
 
-  let navigated = false;
-  let pendingEnter = false;
-  let pinnedId: string | undefined;
-  let firstId: string | undefined;
-  const publish = (groups: ReadonlyArray<readonly PaletteResult[]>): void => {
+  const atFirst = (): boolean => {
+    const first = rows()[0];
+    if (first === undefined) return true;
+    const list = api();
+    const active = list?.activeId();
+    return active === undefined || active === `${list?.listId}-${encodeURIComponent(first.id)}`;
+  };
+  const publish = (groups: ReadonlyArray<readonly PaletteResult[]>, allowPin: boolean): void => {
     const arranged = arrange(groups);
     const next: MenuItem[] = [];
     const push = (result: PaletteResult, group: string, groupLabel?: string): void => {
@@ -88,21 +84,12 @@ export function Palette(props: PaletteProps): JSX.Element {
       const label = redactText(result.label);
       next.push({ id: result.id, label, spans: label === result.label ? result.spans : undefined, count: result.detail === undefined ? undefined : redactText(result.detail), group, groupLabel, title: label, testid: "palette-result" });
     };
-    if (pinnedId === undefined && !navigated) {
-      for (const group of arranged) {
-        const hit = group.find((result) => result.pinFirst === true);
-        if (hit !== undefined) {
-          pinnedId = hit.id;
-          break;
-        }
-      }
-    }
     let promoted: string | undefined;
-    if (pinnedId !== undefined) {
+    if (allowPin) {
       let hasEarlier = false;
       for (let index = 0; index < arranged.length; index += 1) {
         const group = arranged[index] ?? [];
-        const hit = group.find((result) => result.id === pinnedId);
+        const hit = group.find((result) => result.pinFirst === true);
         if (hit !== undefined) {
           if (hasEarlier) {
             promoted = hit.id;
@@ -120,29 +107,20 @@ export function Palette(props: PaletteProps): JSX.Element {
         push(result, String(index), groupLabel);
       }
     });
-    const nextFirst = next[0]?.id;
-    const headChanged = nextFirst !== firstId;
-    firstId = nextFirst;
     setRows(next);
-    if (!navigated && headChanged && nextFirst !== undefined) api()?.first();
+    if (promoted !== undefined) api()?.first();
   };
-  // Each query: synchronous providers answer at once; non-debounced async
-  // providers (the board list on first open) settle immediately; debounced
-  // providers (the daemon title search) wait for the pause. A failing provider
-  // leaves the others' rows.
+  // Each query: synchronous and debounced primary providers run first; trailing
+  // providers (boards and Unified) join once every other provider has settled.
+  // A failing provider leaves the others' rows.
   let generation = 0;
   onCleanup(() => {
     generation += 1;
-    pendingEnter = false;
   });
   createEffect(
     on(query, (q) => {
       generation += 1;
       const mine = generation;
-      navigated = false;
-      pendingEnter = false;
-      pinnedId = undefined;
-      firstId = undefined;
       if (prepare(q) === null) {
         setPending(0);
         setRows([]);
@@ -152,52 +130,62 @@ export function Palette(props: PaletteProps): JSX.Element {
       const abort = new AbortController();
       onCleanup(() => abort.abort());
       const groups: PaletteResult[][] = providers.map(() => []);
-      const immediate: Array<{ index: number; answer: Promise<readonly PaletteResult[]> }> = [];
       const debounced: Array<{ index: number; provider: PaletteProvider }> = [];
-      providers.forEach((provider, index) => {
-        if ((provider.debounceMs ?? 0) > 0) {
-          debounced.push({ index, provider });
-          return;
-        }
+      const trailing: Array<{ index: number; provider: PaletteProvider }> = [];
+      let primaryLeft = 0;
+      const ask = (index: number, provider: PaletteProvider, onDone: () => void): boolean => {
         try {
           const answer = provider.search(q, abort.signal);
-          if (answer instanceof Promise) immediate.push({ index, answer });
-          else groups[index] = [...answer];
+          if (answer instanceof Promise) {
+            answer
+              .then((list) => {
+                if (mine === generation) groups[index] = [...list];
+              }, () => undefined)
+              .finally(() => {
+                if (mine === generation) onDone();
+              });
+            return true;
+          }
+          groups[index] = [...answer];
         } catch {
           groups[index] = [];
         }
-      });
-      publish(groups);
-      setPending(immediate.length + debounced.length);
-      if (immediate.length === 0 && debounced.length === 0) return;
-      const settle = (index: number, promise: Promise<readonly PaletteResult[]>): void => {
-        promise
-          .then(
-            (answer) => {
-              if (mine !== generation) return;
-              groups[index] = [...answer];
-              publish(groups);
-            },
-            () => undefined,
-          )
-          .finally(() => {
-            if (mine !== generation) return;
-            const left = Math.max(0, pending() - 1);
-            setPending(left);
-            if (left === 0 && pendingEnter) {
-              pendingEnter = false;
-              api()?.pick();
-            }
-          });
+        return false;
       };
-      for (const { index, answer } of immediate) settle(index, answer);
+      const runTrailing = (): void => {
+        let left = 0;
+        for (const { index, provider } of trailing) {
+          if (
+            ask(index, provider, () => {
+              setPending((n) => Math.max(0, n - 1));
+              if ((left -= 1) === 0) publish(groups, atFirst());
+            })
+          ) left += 1;
+          else setPending((n) => Math.max(0, n - 1));
+        }
+        if (left === 0) publish(groups, atFirst());
+      };
+      const donePrimary = (): void => {
+        publish(groups, false);
+        setPending((n) => Math.max(0, n - 1));
+        if ((primaryLeft -= 1) === 0 && trailing.length > 0) runTrailing();
+      };
+      providers.forEach((provider, index) => {
+        if (provider.afterSettled === true) trailing.push({ index, provider });
+        else if ((provider.debounceMs ?? 0) > 0) debounced.push({ index, provider });
+        else if (ask(index, provider, donePrimary)) primaryLeft += 1;
+      });
+      primaryLeft += debounced.length;
+      publish(groups, false);
+      setPending(primaryLeft + trailing.length);
+      if (primaryLeft === 0) {
+        if (trailing.length > 0) runTrailing();
+        return;
+      }
       if (debounced.length > 0) {
         const timer = setTimeout(() => {
           for (const { index, provider } of debounced) {
-            settle(
-              index,
-              Promise.resolve().then(() => provider.search(q, abort.signal)),
-            );
+            if (!ask(index, provider, donePrimary)) donePrimary();
           }
         }, Math.max(0, ...debounced.map(({ provider }) => provider.debounceMs ?? 0)));
         onCleanup(() => clearTimeout(timer));
@@ -214,23 +202,17 @@ export function Palette(props: PaletteProps): JSX.Element {
     switch (e.key) {
       case "ArrowDown":
       case "ArrowUp":
-        navigated = true;
-        pendingEnter = false;
         api()?.move(e.key === "ArrowDown" ? 1 : -1);
         break;
       case "Home":
-        navigated = true;
-        pendingEnter = false;
         api()?.first();
         break;
       case "End":
-        navigated = true;
-        pendingEnter = false;
         api()?.last();
         break;
       case "Enter":
-        // Enter opens the highlighted row now; with no row it waits once until all providers settle.
-        if (api()?.pick() !== true && pending() > 0) pendingEnter = true;
+        // Enter opens the highlighted row now; with no row it does nothing.
+        api()?.pick();
         break;
       case "Escape":
         props.onClose();
@@ -281,15 +263,7 @@ export function Palette(props: PaletteProps): JSX.Element {
             onKeyDown={onKeyDown}
           />
         </div>
-        <div
-          class="palette-list"
-          onMouseMove={(e) => {
-            if (e.target instanceof Element && e.target.closest(".ui-menu-row") !== null) {
-              navigated = true;
-              pendingEnter = false;
-            }
-          }}
-        >
+        <div class="palette-list">
           {/* The palette's own rows: already matched and ranked, so the list does no filtering. */}
           <MenuList
             items={rows()}

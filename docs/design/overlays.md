@@ -113,7 +113,7 @@ surface: its field keeps focus, the arrows move the current row, Enter or a
 click runs it, Esc (or a press on the scrim) closes it and focus returns to
 what opened it. It is a shell over providers (`src/search/providers.ts`),
 listed in groups in their order; a failing provider leaves the others'
-rows. Today's providers find items, then boards (plus Unified). A later command-palette change adds commands with their
+rows. Today's providers find items first, then append boards (plus Unified) once the other providers settle. An exact board slug pins first if the highlight is still on the first row, and Enter opens the highlighted row now. A later command-palette change adds commands with their
 shortcuts from the registry, acting on the focused, hovered or open item
 like the single keys; the palette adds a way in and never holds a command
 no other control offers. It is a lazy chunk: only its shortcut ships in the

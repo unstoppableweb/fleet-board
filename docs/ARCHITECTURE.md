@@ -4708,11 +4708,10 @@ Decision record: `docs/decisions/0001-web-ui-stack.md`.
   (`src/search/fuzzy.ts`), kept in the address as `?q=`; `⌘K` opens a lazy
   quick-open palette over providers: the loaded cards, then `find_items {
   title }` for items not loaded yet, then boards from `list_boards` and
-  the Unified view (`docs/agents/web.md`, "Omni-search"). An exact board
-  slug match goes first while the highlight has not moved. A board opens
-  with Enter only when the query is its full slug; a partial slug lists it
-  after the tasks. Enter opens the highlighted row now or waits once until
-  all providers settle when no row is highlighted.
+  the Unified view once the other providers settle (`docs/agents/web.md`,
+  "Omni-search"). An exact board slug pins first if the highlight is still
+  on the first row, and Enter opens the highlighted row now (with no row
+  it does nothing).
 - **Unified view** (`#/unified`): every readable board's tasks in six
   status-category columns, each board's own controller and store fed by one
   event stream for all of them; a drag across categories is a normal
