@@ -61,7 +61,7 @@ const waitingItemHash = (board: string, item: number): string => `#/waiting/b/${
  */
 const rowAddress = (card: ItemCard): { key: string; hash: string } => ({ key: `${card.board_id}#${card.number}`, hash: waitingItemHash(card.board_id, card.number) });
 const questionCount = (n: number): string => (n === 1 ? "1 question" : `${n} questions`);
-type WaitChange = { field?: string; from?: { wait_id?: string } | null; to?: { wait_id?: string } | null; comment?: string };
+type WaitChange = { field?: string; from?: { wait_id?: string; agent?: { id: string } }; to?: { wait_id?: string }; comment?: string };
 /** An event's `waiting_on` changes (a wait set, replaced or ended). */
 const waitChanges = (data: unknown): WaitChange[] => {
   const changes = (data as { changes?: unknown } | null)?.changes;
@@ -117,26 +117,8 @@ export default function WaitingView(props: WaitingViewProps): JSX.Element {
   const [pagesState, setPagesState] = createSignal<"loading" | "ok" | "failed">("loading");
   /** After a stream reset the feed's page has no reset guard: stop reading live `feed.items`. */
   let feedFallback = true;
-  /**
-   * Ended waits that stay in the list, dimmed, until Refresh, a reset's reread or leaving the view: by item id,
-   * the exact wait that ended, how ("Answered": this viewer's proved write in the pane; "Cleared": another
-   * actor's event), and the row's last card. Only that proof or event sets one; a read alone never does.
-   */
-  type Mark = { wait: string; text: "Answered" | "Cleared"; card: ItemCard };
-  const [marks, setMarks] = createSignal(new Map<string, Mark>(), { equals: false });
-  /** Refresh or a reset asked to drop the marks: a list read that started after this count drops them. */
-  let dropMarksAfter: number | null = null;
-  /** A row's mark, while the row still shows the wait that ended (a new wait on the item shows it waiting). */
-  const markOf = (card: ItemCard): Mark | undefined => {
-    const m = marks().get(card.id);
-    return m !== undefined && m.wait === card.wait_id ? m : undefined;
-  };
   const pages = new WaitingPages(feed.rpc, (ok) => {
     setPagesState(ok ? "ok" : "failed");
-    if (ok && dropMarksAfter !== null && pages.gen > dropMarksAfter) {
-      dropMarksAfter = null;
-      setMarks(new Map());
-    }
     for (const item of pages.items ?? []) feed.readSlug(item.board_id);
     // A new list read supersedes a pending address read, and the address read starts again after it.
     if (ok && extraBusy) {
@@ -151,6 +133,8 @@ export default function WaitingView(props: WaitingViewProps): JSX.Element {
         // Drop the unguarded feed fallback on an inbox reset so pre-reset feed reads never publish.
         feedFallback = false;
         pages.onInboxReset();
+        dropRead();
+        readFor = null;
         setPagesTick(0);
       }),
     );
@@ -275,14 +259,8 @@ export default function WaitingView(props: WaitingViewProps): JSX.Element {
     const read = addressRead();
     const extraCard = read?.card ?? null;
     const add = extraCard !== null && !pages.isDeleted(extraCard.id) ? extraCard : null;
-    const out = rowsOf(listed().items, add);
-    // A marked row keeps its place after a read no longer lists it.
-    const shown = new Set(out.map((row) => row.card.id));
-    const kept = [...marks()].filter(([id]) => !shown.has(id)).map(([, m]) => m.card);
-    return kept.length === 0 ? out : rowsOf([...out.map((row) => row.card), ...kept], null);
+    return rowsOf(listed().items, add);
   });
-  /** The rows still waiting (J/K, Home/End, the count and the advance skip the marked ones). */
-  const open = (): TriageRow[] => rows().filter((row) => markOf(row.card) === undefined);
   const capped = (): boolean => listed().more && pages.items !== null;
   // Rows keyed by item id: a read of the list (new card objects) updates each row in place, so its
   // node, hover and focus stay.
@@ -292,11 +270,6 @@ export default function WaitingView(props: WaitingViewProps): JSX.Element {
   const refresh = (): void => {
     pages.refresh();
     void feed.load();
-  };
-  /** Marks the row of an ended wait, only while the row shows exactly that wait. */
-  const mark = (id: string, wait: string, text: Mark["text"]): void => {
-    const card = untrack(rowById).get(id)?.card;
-    if (card?.wait_id === wait) setMarks((m) => m.set(id, { wait, text, card }));
   };
   // Opening the view reads again, as the quick view does, and reads its own pages.
   feed.panelOpened();
@@ -313,7 +286,7 @@ export default function WaitingView(props: WaitingViewProps): JSX.Element {
    * exact wait it acted on, the pane binding it belongs to, `proof` once the item's history shows that this
    * write ended that wait, and `after`, the list reads started when its whole submission settled.
    */
-  type Own = { id: string; wait: string; key: string; proof: boolean; after: number | null };
+  type Own = { id: string; wait?: string; legacy?: { version: number; since?: number }; key: string; proof: boolean; after: number | null };
   let own: Own | null = null;
   const [ownTick, setOwnTick] = createSignal(0, { equals: false });
   const setOwn = (next: Own | null): void => {
@@ -398,9 +371,7 @@ export default function WaitingView(props: WaitingViewProps): JSX.Element {
     if (addressFailed()) return { testid: "waiting-address-error", text: "Could not load this item.", role: "alert", retry: true };
     if (paneId() !== null && moved()?.id === paneId()) return { testid: "waiting-moved", text: "This item moved to another board.", muted: true };
     if (paneId() !== null && paneId() === deletedId()) return { testid: "waiting-deleted", text: "This item was deleted.", muted: true };
-    const shown = selected();
-    // The item no longer waits: its address read says so, or its row stays only as a marked (ended) row.
-    if ((addressRead()?.card === null && shown === null) || (shown !== null && markOf(shown.card) !== undefined)) {
+    if (addressRead()?.card === null && selected() === null) {
       return { testid: "waiting-not-listed", text: "This item is not waiting on you.", muted: true };
     }
     if (paneId() === null && addressBusy()) return { testid: "waiting-address-loading", text: "Loading…", role: "status", muted: true };
@@ -430,6 +401,7 @@ export default function WaitingView(props: WaitingViewProps): JSX.Element {
       if (toPane) toPaneFocus();
       return;
     }
+    if (paneWork() > 0) return;
     const { key, hash } = rowAddress(row.card);
     pick = { key, card: row.card };
     // Narrow, the item takes the page: the focus goes with it. Opening it from the list adds a history
@@ -448,7 +420,7 @@ export default function WaitingView(props: WaitingViewProps): JSX.Element {
     const mine = own;
     if (mine === null) return;
     // Another binding, or a new wait on the item (a list read shows it): this write can no longer move the pane.
-    if (paneKey() !== mine.key || pages.items?.some((card) => card.id === mine.id && card.wait_id !== mine.wait)) return setOwn(null);
+    if (paneKey() !== mine.key || pages.items?.some((card) => card.id === mine.id && (card.wait_id !== mine.wait || (mine.legacy !== undefined && card.waiting_since !== mine.legacy.since)))) return setOwn(null);
     if (paneBusy()) return;
     // The write's own control can go with its form: the focus goes to the pane, never the page body.
     if (document.activeElement === document.body) document.getElementById("item-panel")?.focus({ preventScroll: true });
@@ -466,7 +438,7 @@ export default function WaitingView(props: WaitingViewProps): JSX.Element {
     // Listed again: a new wait on the viewer; the pane stays.
     if (pages.items?.some((card) => card.id === mine.id)) return;
     const id = mine.id;
-    const ids = open().map((row) => row.card.id);
+    const ids = rowIds();
     const visibleRows = rowById();
     const before = order.order.filter((candidate) => candidate === id || visibleRows.has(candidate));
     const next = nextAfter(before, id, ids);
@@ -524,7 +496,7 @@ export default function WaitingView(props: WaitingViewProps): JSX.Element {
     ),
   );
   const step = (by: number): void => {
-    const list = rows().filter((row) => markOf(row.card) === undefined || row.card.id === selectedId());
+    const list = rows();
     const at = list.findIndex((row) => row.card.id === selectedId());
     const to = list[at < 0 ? 0 : Math.min(list.length - 1, Math.max(0, at + by))];
     if (to !== undefined && to.card.id !== selectedId()) select(to, false);
@@ -532,7 +504,7 @@ export default function WaitingView(props: WaitingViewProps): JSX.Element {
   const onListKey = (e: KeyboardEvent): void => {
     // A control inside the list keeps its own keys (Enter on a button).
     if (e.metaKey || e.ctrlKey || e.altKey || e.isComposing || (e.target instanceof Element && e.target !== e.currentTarget && e.target.closest("button, a, input") !== null)) return;
-    const list = open();
+    const list = rows();
     const pickRow = (to: TriageRow | undefined): void => {
       if (to !== undefined && to.card.id !== selectedId()) select(to, false);
     };
@@ -590,10 +562,6 @@ export default function WaitingView(props: WaitingViewProps): JSX.Element {
         if (pages.busy || wasListed) pages.refresh();
         return;
       }
-      // Another actor ended the row's exact wait (no new wait in its place): the row stays, marked "Cleared".
-      if (typeof touched === "string" && envelope.actor !== props.client.agent?.id) {
-        for (const c of waitChanges(envelope.data)) if (c.from?.wait_id !== undefined && !c.to) mark(touched, c.from.wait_id, "Cleared");
-      }
       // A new wait on the item of the viewer's pending write: that write can no longer move the pane.
       if (own !== null && touched === own.id && waitChanges(envelope.data).some((c) => c.to?.wait_id !== undefined && c.to.wait_id !== own?.wait)) setOwn(null);
       const fields = Array.isArray(data.fields) ? data.fields : [];
@@ -610,7 +578,6 @@ export default function WaitingView(props: WaitingViewProps): JSX.Element {
       readFor = null;
       setPagesState("loading");
       setPagesTick(0);
-      dropMarksAfter = pages.started;
       void feed.load();
       rereadAll();
     },
@@ -660,12 +627,16 @@ export default function WaitingView(props: WaitingViewProps): JSX.Element {
     void props.client.rpc("item_history", { item: mine.id, limit: 20, newest_first: true }).then(
       (page) => {
         if (own !== mine) return;
-        const ended = page.items.some(
-          (e) => e.actor === props.client.agent?.id && waitChanges(e.data).some((c) => c.from?.wait_id === mine.wait && c.to?.wait_id !== mine.wait && (e.cursor === written.cursor || (c.comment !== undefined && c.comment === written.comment?.id))),
-        );
+        const ended = page.items.some((e) => e.actor === props.client.agent?.id && waitChanges(e.data).some((c) => {
+          if (mine.legacy !== undefined) {
+            // A plain legacy wait has no id. Its clearing event advances its card by one version.
+            const version = (e.data as { item?: { version?: number } })?.item?.version;
+            return c.from?.agent?.id === e.actor && c.from?.wait_id === undefined && c.to == null &&
+              c.comment !== undefined && c.comment === written.comment?.id && version === mine.legacy.version + 1;
+          }
+          return c.from?.wait_id === mine.wait && c.to?.wait_id !== mine.wait && (e.cursor === written.cursor || (c.comment !== undefined && c.comment === written.comment?.id));
+        }));
         if (!ended) return setOwn(null);
-        // Only for the current pane binding: an old controller's late proof marks nothing.
-        if (untrack(paneKey) === mine.key) mark(mine.id, mine.wait, "Answered");
         mine.proof = true;
         setOwnTick(0);
       },
@@ -679,9 +650,16 @@ export default function WaitingView(props: WaitingViewProps): JSX.Element {
     const p = untrack(pane);
     const key = untrack(paneKey);
     // The exact wait it acts on: its own `wait`, else the item's live card on its board, else its row.
-    const wait = p === null ? undefined : ((params as { wait?: string }).wait ?? entries.get(p.boardId)?.controller.store.card(p.id)?.wait_id ?? untrack(rowById).get(p.id)?.card.wait_id);
-    if (ends && p !== null && key !== null && wait !== undefined && untrack(rowIds).includes(p.id)) {
-      const mine: Own = { id: p.id, wait, key, proof: false, after: null };
+    const target = params as { wait?: string; if_version?: number };
+    const row = p === null ? undefined : untrack(rowById).get(p.id)?.card;
+    const current = p === null ? undefined : entries.get(p.boardId)?.controller.store.card(p.id);
+    const wait = target.wait ?? current?.wait_id ?? row?.wait_id;
+    const card = current ?? row;
+    const legacy = wait === undefined && method === "add_comment" && card?.waiting_on?.id === feed.self
+      ? { version: target.if_version ?? card.version, since: card.waiting_since }
+      : undefined;
+    if (ends && p !== null && key !== null && (wait !== undefined || legacy !== undefined) && untrack(rowIds).includes(p.id)) {
+      const mine: Own = { id: p.id, wait, legacy, key, proof: false, after: null };
       setOwn(mine);
       void result.then(
         (written) => prove(mine, written as { cursor: string; comment?: { id: string } }),
@@ -698,18 +676,13 @@ export default function WaitingView(props: WaitingViewProps): JSX.Element {
         <section class="waiting-gutter" aria-label="Waiting on you">
           <div class="waiting-gutter-head">
             <h2>Waiting on you</h2>
+            {"\n\n"}
             <span class="muted" data-testid="waiting-view-count">
-              {countText({ items: open(), more: listed().more })}
+              {countText({ items: rows(), more: listed().more })}
             </span>
+            {"\n\n"}
             <span class="spacer" />
-            <Button
-              size="sm"
-              testid="waiting-refresh"
-              onClick={() => {
-                dropMarksAfter = pages.started;
-                refresh();
-              }}
-            >
+            <Button size="sm" testid="waiting-refresh" onClick={refresh}>
               Refresh
             </Button>
           </div>
@@ -758,42 +731,43 @@ export default function WaitingView(props: WaitingViewProps): JSX.Element {
                     let last = rowById().get(id) as TriageRow;
                     const row = (): TriageRow => (last = rowById().get(id) ?? last);
                     const questions = (): number => row().card.waiting_questions?.length ?? 0;
-                    // Apply redaction before displaying the row labels.
-                    const line = (): [string, string] => {
-                      const slug = slugOf(row().card);
-                      const all = redactText(row().card.title + slug);
-                      return all.endsWith(slug) ? [all.slice(0, all.length - slug.length), slug] : [all, ""];
-                    };
+                    const slug = createMemo(() => redactText(slugOf(row().card)));
                     return (
                       <li
                         id={`waiting-row-${row().card.id}`}
                         role="option"
-                        class={markOf(row().card) ? "waiting-row waiting-row-ended" : "waiting-row"}
-                        data-mark={markOf(row().card)?.text}
+                        class="waiting-row"
                         aria-selected={selectedId() === row().card.id}
                         data-testid="waiting-row"
-                        data-ref={`${slugOf(row().card)}#${row().card.number}`}
+                        data-ref={`${slug()}#${row().card.number}`}
                         onClick={() => select(row(), false)}
                       >
+                        {/* A blank line separates blocks when a reader joins their text. */}
+                        {"\n\n"}
                         {/* Line 1: the title takes the width; the board's slug gives way first, "#n" never. */}
                         <span class="waiting-row-line">
-                          <span class="waiting-row-title">{line()[0]}</span>
+                          <span class="waiting-row-title">{redactText(row().card.title)}</span>
+                          {/* Keep a visible boundary after normalization. */}
+                          {" · "}
                           <span class="find-ref waiting-row-ref">
-                            <span class="waiting-row-slug">{line()[1]}</span>
+                            <span class="waiting-row-slug">{slug()}</span>
                             <span class="waiting-row-number">#{row().card.number}</span>
                           </span>
                         </span>
+                        {"\n\n"}
                         <span class="waiting-row-line">
                           <span class="waiting-row-meta">
                             <span class="waiting-row-asker">{askedBy(row().card) === null ? "asked" : redactText(`@${askedBy(row().card)}`)}</span>
-                            <Show when={markOf(row().card)} fallback={<Show when={questions() > 0}><span class="waiting-row-mark">{questionCount(questions())}</span></Show>}>
-                              {(m) => <span class="waiting-row-mark" data-testid="waiting-row-ended">{m().text}</span>}
+                            <Show when={questions() > 0}>
+                              {" · "}
+                              <span class="waiting-row-mark">{questionCount(questions())}</span>
                             </Show>
                           </span>
                           <span class="waiting-row-age muted">
-                            <Show when={row().card.waiting_since}>{(since) => ago(since(), minuteNow())}</Show>
+                            <Show when={row().card.waiting_since}>{(since) => <> · {ago(since(), minuteNow())}</>}</Show>
                           </span>
                         </span>
+                        {"\n\n"}
                       </li>
                     );
                   }}

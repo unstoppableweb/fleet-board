@@ -169,6 +169,10 @@ typed_id!(
     /// A stable identity for one structured wait question group.
     WaitId, "wqt_", "wait_id"
 );
+typed_id!(
+    /// A wiki page whose identity does not change when its path changes.
+    WikiPageId, "wpg_", "wiki_page_id"
+);
 
 #[cfg(test)]
 mod tests {

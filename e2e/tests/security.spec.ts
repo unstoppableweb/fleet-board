@@ -1002,6 +1002,8 @@ test("the rich comment input pastes text only, and a hostile display name stays 
 // backstop watches both identities' pages.
 const WAIT = { id: "b6".repeat(26), prompt: "c7".repeat(26), label: "d2".repeat(26), description: "e3".repeat(26), context: "f4".repeat(26) };
 const WAIT_ALL = Object.values(WAIT);
+const SPLIT_LABEL = `bat_${"a".repeat(26)}`;
+const SPLIT_DESCRIPTION = "j".repeat(26);
 
 test("a structured wait's questions, options and context show no token, to the waited-on agent and to another viewer", async ({ page, browser }) => {
   const state = readState();
@@ -1011,7 +1013,7 @@ test("a structured wait's questions, options and context show no token, to the w
   // boardd refuses a token in caller text: it stores seeds, and the page gets the tokens.
   const shown = new Shown();
   const asker = await registerAgent(state.socket, shown.seed(`bat_${askerTail}`), "agent");
-  const secrets = [...WAIT_ALL, askerTail];
+  const secrets = [...WAIT_ALL, askerTail, `${SPLIT_LABEL}${SPLIT_DESCRIPTION}`];
   const reader = await newAgent(state, "token-wait-reader", "human");
   await joinBoard(state, board, asker);
   await joinBoard(state, board, reader);
@@ -1022,11 +1024,17 @@ test("a structured wait's questions, options and context show no token, to the w
       id: shown.seed(`bat_${WAIT.id}`),
       header: "Deploy key",
       question: `Use ${shown.seed(`bat_${WAIT.prompt}`)} for the deploy?`,
-      options: [{ label: shown.seed(`bat_${WAIT.label}`), description: `Rotate ${shown.seed(`bat_${WAIT.description}`)} after` }, { label: "No" }],
+      options: [
+        { label: shown.seed(`bat_${WAIT.label}`), description: `Rotate ${shown.seed(`bat_${WAIT.description}`)} after` },
+        { label: "No" },
+        { label: shown.seed(SPLIT_LABEL), description: shown.seed(SPLIT_DESCRIPTION) },
+      ],
       recommended: 0,
       context: `${state.httpUrl}/#/b/${board}&token=${shown.seed(`bat_${WAIT.context}`)}`,
     },
   ];
+  const viewTitle = `<img src=x onerror=alert(1)> ${state.httpUrl}/#token=`;
+  const viewSecret = shown.seed(SECRET);
   await rpc(state, "set_waiting", { item: ref, agent: state.agent.name, question: "One question", questions }, asker);
 
   // Another viewer: the read-only summary and the feed's history row.
@@ -1077,14 +1085,15 @@ test("a structured wait's questions, options and context show no token, to the w
   // The Waiting on you view, with a title that holds markup:
   // its row shows the title as text, and the asker, the questions and the context
   // in its row and its panel stay redacted. (Back to the board's panel after, with the pick kept.)
-  await rpc(state, "update_item", { item: ref, title: "<img src=x onerror=alert(1)> Answer the wait" });
+  await rpc(state, "update_item", { item: ref, title: viewTitle + viewSecret });
   await page.goto(`${state.httpUrl}/#/waiting/b/${board}/i/${created.item.number}`);
   const viewRow = page.locator(`[data-testid="waiting-row"][data-ref="${ref}"]`);
-  await showsText(viewRow.locator(".waiting-row-title"), "<img src=x onerror=alert(1)> Answer the wait", "equals", "the view's row: the title as text");
+  await showsText(viewRow.locator(".waiting-row-title"), `${viewTitle}…`, "equals", "the view's row: the redacted title as text");
+  await showsText(viewRow.locator(".waiting-row-slug"), board, "equals", "the view's row: the board slug stays separate from the title");
   await showsText(viewRow.locator(".waiting-row-asker"), "@bat_…", "equals", "the view's row: the asker redacted");
   await expect(page.locator('[data-testid="waiting-view"] img')).toHaveCount(0);
   await expect(page.locator('[data-testid="waiting-pane"] [data-testid="waiting-questions-form"] [data-testid="question"]')).toHaveCount(1);
-  expect(await tokenOnPage(page, secrets), "the Waiting on you view").toEqual({ text: false, html: false, values: false, copied: false });
+  expect(await tokenOnPage(page, [...secrets, SECRET]), "the Waiting on you view").toEqual({ text: false, html: false, values: false, copied: false });
   await page.goto(`${boardUrl(state, board)}/i/${created.item.number}`);
   await expect(form.locator('[data-testid="question-option"]').first().locator("input")).toBeChecked();
 
@@ -2067,11 +2076,39 @@ test("the Waiting on you view hides sensitive text in row labels", async ({ page
   await joinBoard(state, slug, asker);
   await joinBoard(state, slug, viewer);
   const created = await createTask(state, slug, `Rotate bat_${BOARD_TAIL.slice(0, 12)}`);
-  await rpc(state, "set_waiting", { item: `${slug}#${created.item.number}`, agent: viewer.agent.name, question: "Done?" }, asker);
+  const plainRef = `${slug}#${created.item.number}`;
+  await rpc(state, "set_waiting", { item: plainRef, agent: viewer.agent.name, question: "Done?" }, asker);
+  const structured = await createTask(state, slug, "Choose the next step");
+  const structuredRef = `${slug}#${structured.item.number}`;
+  const questions = [{ id: "next", header: "Next step", question: "Proceed?", options: [{ label: "Yes" }, { label: "No" }] }];
+  await rpc(state, "set_waiting", { item: structuredRef, agent: viewer.agent.name, question: "Next step?", questions }, asker);
   await authorize(page, state, viewer);
   await page.goto(`${state.httpUrl}/#/waiting`);
-  await expect(page.getByTestId("waiting-row")).toHaveCount(1);
+  const rows = page.getByTestId("waiting-row");
+  await expect(rows).toHaveCount(2);
+  const labels = page.locator(`[data-testid="waiting-row"][data-ref="${plainRef}"] .waiting-row-line`).first();
+  expect(await labels.evaluate((el) => (el.textContent ?? "").includes(" · ")), "the split row keeps a visible boundary in its text").toBe(true);
+  for (const [ref, hasCount] of [[plainRef, false], [structuredRef, true]] as const) {
+    const row = page.locator(`[data-testid="waiting-row"][data-ref="${ref}"]`);
+    const metadata = row.locator(".waiting-row-line").last();
+    const boundaries = await metadata.evaluate((el, counted) => {
+      const asker = el.querySelector(".waiting-row-asker")?.textContent ?? "";
+      const count = el.querySelector(".waiting-row-mark")?.textContent ?? "";
+      const age = (el.querySelector(".waiting-row-age")?.textContent ?? "").replace(/^ · /, "");
+      const fields = counted ? [asker, count, age] : [asker, age];
+      return fields.every(Boolean) && Boolean(count) === counted && el.textContent?.replace(/\s+/g, " ").trim() === fields.join(" · ");
+    }, hasCount);
+    expect(boundaries, `the metadata has literal boundaries ${hasCount ? "with" : "without"} a question count`).toBe(true);
+  }
   await expect(page.locator('[data-testid="waiting-pane"] [data-testid="item-panel"]')).toHaveAttribute("data-loaded", "true", { timeout: 15_000 });
+  await page.getByTestId("waiting-toggle").click();
+  await expect(page.getByTestId("waiting-entry")).toHaveCount(2);
+  const quickBoundaries = await page.getByTestId("waiting-entry").evaluateAll((entries) => entries.every((entry) => {
+    const [head, meta, question] = Array.from(entry.children);
+    return head?.textContent?.includes(" · ") && meta?.textContent?.includes(" · ") &&
+      entry.textContent?.includes(`${head.textContent}\n\n${meta.textContent}\n\n${question?.textContent}`);
+  }));
+  expect(quickBoundaries, "the quick view separates the title, asker, age and question blocks").toBe(true);
   expect(await tokenOnPage(page, [`bat_${BOARD_TAIL}`]), "the view").toEqual({ text: false, html: false, values: false, copied: false });
   expect(tokenBackstop, "no token shape on the page, text joined across elements included").toEqual([]);
 });

@@ -1,0 +1,495 @@
+//! The PostgreSQL `Store`: one writer thread and five read-only connections,
+//! the SQLite store's shape, each with the search path `pg_catalog, pg_temp`.
+
+mod db;
+mod ops;
+mod store_impl;
+#[doc(hidden)]
+pub mod testing;
+
+use std::{
+    collections::VecDeque,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+use board_core::{Cursor, Event, StoreId};
+use board_store::{StoreError, WriteCtx, Written};
+use postgres::{
+    Client, Config, IsolationLevel, Socket,
+    tls::{MakeTlsConnect, TlsConnect},
+};
+use serde::{Serialize, de::DeserializeOwned};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast, mpsc, oneshot};
+
+use crate::open::{RuntimeOpenError, open_runtime};
+pub(crate) use db::{Conn, Mutation};
+
+pub(crate) type Result<T, E = StoreError> = std::result::Result<T, E>;
+
+/// The read connections of the pool.
+const READERS: usize = 5;
+/// The read connections that budgeted reads can hold at one time, so
+/// polling never takes every reader (as in the SQLite store).
+const QUERY_READERS: usize = 2;
+/// The tries of one write when PostgreSQL reports a serialization failure
+/// or a deadlock (SQLSTATE 40001 or 40P01).
+const WRITE_ATTEMPTS: u32 = 5;
+const SEARCH_PATH: &str = "SET search_path TO pg_catalog, pg_temp";
+/// The `Unavailable` text of a write that can run again.
+const RETRY: &str = "PostgreSQL transaction conflict; retry the request";
+/// The `Unavailable` text of a canceled statement (SQLSTATE 57014).
+const CANCELED: &str = "PostgreSQL statement canceled";
+
+/// A committed write: its value as JSON and its events.
+struct Outcome {
+    value: serde_json::Value,
+    events: Vec<Arc<Event>>,
+    cursor: Cursor,
+    replayed: bool,
+}
+
+type Work = Box<dyn FnOnce(&mut Client) -> Result<Outcome> + Send>;
+
+struct Job {
+    work: Work,
+    reply: oneshot::Sender<Result<Outcome>>,
+}
+
+/// Opens one session and validates its workspace. With `Some(id)`, a
+/// workspace with another `store_id` is refused.
+type Connector = Arc<dyn Fn(Option<StoreId>, Option<Duration>) -> Session + Send + Sync>;
+type Session = std::result::Result<(Client, StoreId), RuntimeOpenError>;
+
+/// The PostgreSQL implementation of the backend-neutral store contract,
+/// bound to one workspace schema and its `store_id`.
+pub(crate) struct PgStore {
+    store_id: StoreId,
+    schema: Arc<str>,
+    sender: Option<mpsc::Sender<Job>>,
+    writer: Option<thread::JoinHandle<()>>,
+    feed: broadcast::Sender<Arc<Event>>,
+    inbox_feed: broadcast::Sender<Arc<board_core::InboxEvent>>,
+    connect: Connector,
+    readers: Arc<Pool>,
+    permits: Arc<Semaphore>,
+    query_permits: Arc<Semaphore>,
+}
+
+impl std::fmt::Debug for PgStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PgStore")
+            .field("store_id", &self.store_id)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Whether a session can serve the next statement, checked after a
+/// failure: a terminated session can look open until it is used.
+fn alive(client: &mut Client) -> bool {
+    !client.is_closed() && client.is_valid(Duration::from_secs(2)).is_ok()
+}
+
+/// Whether the server cannot log bind values: both settings are 0, and the
+/// main one is pinned for the role, database or session, not in a
+/// configuration file that a reload can change.
+fn logs_no_bind_values(settings: &[(String, String, String)]) -> bool {
+    let pinned = |source: &str| {
+        matches!(
+            source,
+            "user" | "database" | "database user" | "session" | "client" | "command line"
+        )
+    };
+    // `auto_explain.log_parameter_max_length` is present only when that module is loaded.
+    settings
+        .iter()
+        .filter(|(name, ..)| !name.starts_with("auto_explain"))
+        .count()
+        == 2
+        && settings.iter().all(|(name, setting, source)| {
+            setting == "0" && (name == "log_parameter_max_length_on_error" || pinned(source))
+        })
+}
+
+/// A session that was lost and could not be opened and validated again.
+fn lost(error: RuntimeOpenError) -> StoreError {
+    StoreError::Unavailable(format!("PostgreSQL session not restored: {error}"))
+}
+
+impl PgStore {
+    /// Opens the writer and the readers as the runtime role; each session
+    /// passes [`open_runtime`] with the same `store_id` (with `expected`, that
+    /// one), also when it opens again after a loss. Blocks: call it off Tokio
+    /// worker threads. Server notices are dropped, never logged.
+    pub(crate) fn open<T>(
+        config: &Config,
+        tls: T,
+        schema: &str,
+        expected: Option<StoreId>,
+    ) -> std::result::Result<Self, RuntimeOpenError>
+    where
+        T: MakeTlsConnect<Socket> + Clone + 'static + Send + Sync,
+        T::TlsConnect: Send,
+        T::Stream: Send,
+        <T::TlsConnect as TlsConnect<Socket>>::Future: Send,
+    {
+        let mut config = config.clone();
+        // The default callback logs the server's text.
+        config.notice_callback(|_| {});
+        // Writes and snapshots need the primary, never a standby.
+        config.target_session_attrs(postgres::config::TargetSessionAttrs::ReadWrite);
+        let workspace = schema.to_owned();
+        let connect: Connector = Arc::new(
+            move |expected: Option<StoreId>, timeout: Option<Duration>| -> Session {
+                let mut session = config.clone();
+                if let Some(timeout) = timeout {
+                    session.connect_timeout(timeout);
+                }
+                let mut client = session
+                    .connect(tls.clone())
+                    .map_err(|_| RuntimeOpenError::Database)?;
+                // The server must never log bind values (token digests, text). A
+                // budgeted reconnect bounds every statement, `open_runtime` too.
+                let limit = timeout.map_or(String::new(), |t| {
+                    format!("; SET statement_timeout = {}", t.as_millis().max(1))
+                });
+                client
+                    .batch_execute(&format!(
+                        "{SEARCH_PATH}; SET log_parameter_max_length_on_error = 0{limit}"
+                    ))
+                    .map_err(|_| RuntimeOpenError::Database)?;
+                let settings = client
+                .query(
+                    "SELECT name, setting, source FROM pg_settings WHERE name IN \
+                     ('log_parameter_max_length', 'log_parameter_max_length_on_error', \
+                     'auto_explain.log_parameter_max_length')",
+                    &[],
+                )
+                .and_then(|rows| {
+                    rows.iter()
+                        .map(|r| Ok((r.try_get(0)?, r.try_get(1)?, r.try_get(2)?)))
+                        .collect::<std::result::Result<Vec<(String, String, String)>, postgres::Error>>()
+                })
+                .map_err(|_| RuntimeOpenError::Database)?;
+                if !logs_no_bind_values(&settings) {
+                    return Err(RuntimeOpenError::ParameterLogging);
+                }
+                let store_id = open_runtime(&mut client, &workspace, expected)?;
+                if timeout.is_some() {
+                    client
+                        .batch_execute("SET statement_timeout TO DEFAULT")
+                        .map_err(|_| RuntimeOpenError::Database)?;
+                }
+                Ok((client, store_id))
+            },
+        );
+        let (mut writer, store_id) = connect.as_ref()(expected, None)?;
+        let readers = (0..READERS)
+            .map(|_| connect.as_ref()(Some(store_id), None).map(|(client, _)| Some(client)))
+            .collect::<std::result::Result<VecDeque<_>, _>>()?;
+        let (feed, _) = broadcast::channel(board_store::EVENT_FEED_CAPACITY);
+        let (inbox_feed, _) = broadcast::channel(board_store::EVENT_FEED_CAPACITY);
+        let (sender, mut receiver) = mpsc::channel::<Job>(1024);
+        let publisher = feed.clone();
+        let reconnect = Arc::clone(&connect);
+        let writer = thread::Builder::new()
+            .name("board-postgres-writer".into())
+            .spawn(move || {
+                let mut stale = false;
+                while let Some(job) = receiver.blocking_recv() {
+                    // A write that lost its session is never run again here:
+                    // its commit outcome is unknown. The next job reconnects.
+                    if stale || writer.is_closed() {
+                        match reconnect.as_ref()(Some(store_id), None) {
+                            Ok((client, _)) => writer = client,
+                            Err(error) => {
+                                let _ = job.reply.send(Err(lost(error)));
+                                continue;
+                            }
+                        }
+                    }
+                    let result = (job.work)(&mut writer);
+                    stale = result.is_err() && !alive(&mut writer);
+                    if let Ok(outcome) = &result {
+                        for event in &outcome.events {
+                            let _ = publisher.send(Arc::clone(event));
+                        }
+                    }
+                    let _ = job.reply.send(result);
+                }
+            })
+            .map_err(|_| RuntimeOpenError::Database)?;
+        Ok(Self {
+            store_id,
+            schema: schema.into(),
+            sender: Some(sender),
+            writer: Some(writer),
+            feed,
+            inbox_feed,
+            connect,
+            readers: Arc::new(Mutex::new(readers)),
+            permits: Arc::new(Semaphore::new(READERS)),
+            query_permits: Arc::new(Semaphore::new(QUERY_READERS)),
+        })
+    }
+
+    /// Runs `f` in one read-only `REPEATABLE READ` transaction on a pooled
+    /// connection, so a value and its cursor come from one snapshot.
+    async fn read<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&mut Conn<'_, '_>, StoreId) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        self.lease(None, f).await
+    }
+
+    /// [`Self::read`] with a time budget, on a [`QUERY_READERS`] share. The
+    /// budget covers the permit waits (`QueryBusy`) and the statements
+    /// (`statement_timeout`, then `QueryBudget`).
+    async fn lease<T: Send + 'static>(
+        &self,
+        budget: Option<Duration>,
+        f: impl FnOnce(&mut Conn<'_, '_>, StoreId) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
+        let deadline = budget.map(|budget| (budget, Instant::now() + budget));
+        let query_permit = match deadline {
+            Some(deadline) => Some(acquire(&self.query_permits, Some(deadline)).await?),
+            None => None,
+        };
+        let permit = acquire(&self.permits, deadline).await?;
+        let (readers, connect) = (Arc::clone(&self.readers), Arc::clone(&self.connect));
+        let schema = Arc::clone(&self.schema);
+        let store_id = self.store_id;
+        // The worker owns the permits until it returns its connection, also
+        // when the caller stops waiting.
+        // Whoever sets it first wins: a worker that starts after its caller
+        // gave up frees its permits and does nothing (the caller is `QueryBusy`).
+        let claimed = Arc::new(AtomicBool::new(false));
+        let started = Arc::clone(&claimed);
+        let work = tokio::task::spawn_blocking(move || {
+            let _permits = (permit, query_permit);
+            if started.swap(true, Ordering::SeqCst) {
+                return Err(StoreError::QueryBusy(String::new()));
+            }
+            // A live idle reader first; an empty slot only when none is left.
+            let slot = {
+                let mut pool = pool(&readers)?;
+                let live = pool.iter().position(Option::is_some).unwrap_or(0);
+                pool.remove(live).ok_or_else(|| {
+                    StoreError::Internal("read pool exhausted despite permit".into())
+                })?
+            };
+            let mut client = if let Some(client) = slot.filter(|client| !client.is_closed()) {
+                client
+            } else {
+                let left = deadline.map(|(_, at)| at.saturating_duration_since(Instant::now()));
+                let opened = match left {
+                    Some(left) if left.is_zero() => Err(StoreError::QueryBudget(String::new())),
+                    _ => connect.as_ref()(Some(store_id), left).map_err(lost),
+                };
+                match opened {
+                    Ok((client, _)) => client,
+                    Err(error) => {
+                        pool(&readers)?.push_back(None);
+                        return Err(error);
+                    }
+                }
+            };
+            // One absolute deadline: a read that cannot start in time is busy.
+            let timeout_ms = match deadline {
+                Some((budget, at)) => {
+                    let Some(left) = at.checked_duration_since(Instant::now()) else {
+                        pool(&readers)?.push_back(Some(client));
+                        return Err(busy(budget));
+                    };
+                    Some(u64::try_from(left.as_millis()).unwrap_or(u64::MAX).max(1))
+                }
+                None => None,
+            };
+            let result = read_once(&mut client, &schema, store_id, timeout_ms, f);
+            let keep = if result.is_ok() {
+                !client.is_closed()
+            } else {
+                alive(&mut client)
+            };
+            pool(&readers)?.push_back(keep.then_some(client));
+            result
+        });
+        let joined = |joined: std::result::Result<Result<T>, tokio::task::JoinError>| {
+            joined.map_err(|e| StoreError::Internal(e.to_string()))?
+        };
+        let Some((budget, at)) = deadline else {
+            return joined(work.await);
+        };
+        let spent = || {
+            StoreError::QueryBudget(format!(
+                "the query used all of its time budget ({} ms); narrow the filter or the scope before you send it again",
+                budget.as_millis()
+            ))
+        };
+        // Nothing waits past the deadline: a stalled reconnect or statement
+        // keeps its permits until it ends, but the caller gets its answer.
+        let Ok(result) = tokio::time::timeout_at(at.into(), work).await else {
+            return Err(if claimed.swap(true, Ordering::SeqCst) {
+                spent()
+            } else {
+                busy(budget)
+            });
+        };
+        match joined(result) {
+            Err(StoreError::QueryBudget(_)) => Err(spent()),
+            Err(StoreError::Unavailable(text)) if text == CANCELED => Err(spent()),
+            // A result (an error from a stopped reconnect too) that arrives at
+            // or after the deadline is not delivered.
+            _ if Instant::now() >= at => Err(spent()),
+            result => result,
+        }
+    }
+
+    /// Runs one write transaction on the writer thread (see `db::write_once`),
+    /// again with a fresh `input` after a serialization failure or deadlock.
+    async fn write<I, T>(
+        &self,
+        ctx: &WriteCtx,
+        input: I,
+        f: impl Fn(&mut Mutation<'_, '_>, I) -> Result<T> + Send + 'static,
+    ) -> Result<Written<T>>
+    where
+        I: Clone + Send + 'static,
+        T: Serialize + DeserializeOwned + Send + 'static,
+    {
+        let ctx = ctx.clone();
+        let schema = Arc::clone(&self.schema);
+        let store_id = self.store_id;
+        let work: Work = Box::new(move |client| {
+            let mut attempt = 1;
+            loop {
+                match db::write_once(client, &schema, store_id, &ctx, |m| f(m, input.clone())) {
+                    Err(StoreError::Unavailable(text))
+                        if text == RETRY && attempt < WRITE_ATTEMPTS =>
+                    {
+                        attempt += 1;
+                    }
+                    result => return result,
+                }
+            }
+        });
+        let (reply, receive) = oneshot::channel();
+        self.sender
+            .as_ref()
+            .ok_or_else(|| StoreError::Unavailable("writer closed".into()))?
+            .send(Job { work, reply })
+            .await
+            .map_err(|e| StoreError::Unavailable(e.to_string()))?;
+        let outcome = receive
+            .await
+            .map_err(|e| StoreError::Unavailable(e.to_string()))??;
+        // No delete exists in this backend yet, so no write has an erasure.
+        Ok(Written {
+            erasure: None,
+            value: serde_json::from_value(outcome.value).map_err(db::json_error)?,
+            events: outcome.events,
+            cursor: outcome.cursor,
+            inbox_cursor: None,
+            replayed: outcome.replayed,
+        })
+    }
+}
+
+/// A FIFO queue of reader slots; `None` is a session to open again.
+type Pool = Mutex<VecDeque<Option<Client>>>;
+
+fn pool(readers: &Pool) -> Result<std::sync::MutexGuard<'_, VecDeque<Option<Client>>>> {
+    readers
+        .lock()
+        .map_err(|e| StoreError::Internal(e.to_string()))
+}
+
+fn busy(budget: Duration) -> StoreError {
+    StoreError::QueryBusy(format!(
+        "the query waited {} ms for a free read connection and did not start; send the same request again after a short wait",
+        budget.as_millis()
+    ))
+}
+
+/// Waits for a permit, until the deadline when there is one.
+async fn acquire(
+    permits: &Arc<Semaphore>,
+    deadline: Option<(Duration, Instant)>,
+) -> Result<OwnedSemaphorePermit> {
+    let wait = Arc::clone(permits).acquire_owned();
+    let permit = match deadline {
+        Some((budget, at)) => tokio::time::timeout_at(at.into(), wait)
+            .await
+            .map_err(|_| busy(budget))?,
+        None => wait.await,
+    };
+    permit.map_err(|e| StoreError::Unavailable(e.to_string()))
+}
+
+fn read_once<T>(
+    client: &mut Client,
+    schema: &str,
+    store_id: StoreId,
+    timeout_ms: Option<u64>,
+    f: impl FnOnce(&mut Conn<'_, '_>, StoreId) -> Result<T>,
+) -> Result<T> {
+    let mut tx = client
+        .build_transaction()
+        .isolation_level(IsolationLevel::RepeatableRead)
+        .read_only(true)
+        .start()
+        .map_err(db::error)?;
+    if let Some(ms) = timeout_ms {
+        tx.batch_execute(&format!("SET LOCAL statement_timeout = {ms}"))
+            .map_err(db::error)?;
+    }
+    let value = f(&mut Conn::new(&mut tx, schema), store_id)?;
+    tx.commit().map_err(db::error)?;
+    Ok(value)
+}
+
+impl PgStore {
+    /// Empties every reader slot, so the next read opens a session (tests
+    /// only; call it off the runtime: a client blocks when it closes).
+    pub(crate) fn forget_readers(&self) -> Result<()> {
+        pool(&self.readers)?
+            .iter_mut()
+            .for_each(|slot| *slot = None);
+        Ok(())
+    }
+
+    /// Holds every budgeted-read permit until the guard drops (tests only).
+    pub(crate) async fn hold_query_permits(&self) -> Result<OwnedSemaphorePermit> {
+        let all = u32::try_from(QUERY_READERS).map_err(db::invalid)?;
+        Arc::clone(&self.query_permits)
+            .acquire_many_owned(all)
+            .await
+            .map_err(|e| StoreError::Unavailable(e.to_string()))
+    }
+}
+
+impl Drop for PgStore {
+    fn drop(&mut self) {
+        self.sender.take();
+        let writer = self.writer.take();
+        let readers = self
+            .readers
+            .lock()
+            .map(|mut readers| std::mem::take(&mut *readers))
+            .unwrap_or_default();
+        // A sync client blocks when it closes, so the joins and closes run
+        // on a helper thread, never on a Tokio worker.
+        let _ = thread::Builder::new()
+            .name("board-postgres-shutdown".into())
+            .spawn(move || {
+                drop(readers);
+                if let Some(writer) = writer {
+                    let _ = writer.join();
+                }
+            });
+    }
+}

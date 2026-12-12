@@ -39,6 +39,9 @@ serde_path_to_error = "0.1.20"
 thiserror = "2.0"
 anyhow = "1.0"
 tracing = "0.1.44"
+# The log facade the sync PostgreSQL client writes to; already in the lock.
+# Only board-store-postgres's tests read it.
+log = "0.4"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt"] }
 
 # Unicode data for the token guard (board-core::secret). Both are in the lock
@@ -55,6 +58,10 @@ rand = "0.10"
 # Storage.
 rusqlite = { version = "0.41", features = ["bundled"] }
 tempfile = "3.27"
+# The PostgreSQL backend's synchronous client (MIT OR Apache-2.0), the same
+# shape as the SQLite writer thread and readers. Only board-store-postgres's
+# tests use it so far.
+postgres = "0.19"
 
 # HTTP.
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "json"] }

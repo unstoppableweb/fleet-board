@@ -21,6 +21,8 @@ export function hasWaiting(manifest: Manifest | null): boolean {
 
 export interface WaitingUi {
   feed: WaitingFeed;
+  /** Whether the daemon can page the full view in wait order. */
+  ordered: boolean;
   /** Read to track any change of the list. */
   tick(): void;
   /** An open board's stream event. */
@@ -45,7 +47,8 @@ export function createWaiting(client: ApiClient, inbox: InboxUi | null, onUnauth
     offInbox?.();
     feed.dispose();
   });
-  return { feed, tick: () => void tick(), applyBoardEvent: (event) => feed.applyBoardEvent(event) };
+  const ordered = waitingEntry("signed-in", client.manifest?.features ?? null, true) === "live";
+  return { feed, ordered, tick: () => void tick(), applyBoardEvent: (event) => feed.applyBoardEvent(event) };
 }
 
 /** The dropdown's list (`WaitingList.tsx`), loaded the first time it opens; the count stays here. */
@@ -91,14 +94,8 @@ export function WaitingButton(props: { waiting: WaitingUi }): JSX.Element {
   };
   const count = (): string => countText(feed());
   const name = (): string => (count() === "" ? "Waiting on you" : `Waiting on you, ${count()}`);
-  createEffect(() => {
-    if (!open()) return;
-    setNow(Date.now());
-    dismissOutside(root, () => setOpen(false));
-  });
-  return (
-    <div class="settings waiting" ref={root}>
-      <a class="tool waiting-link" href="#/waiting" data-testid="waiting-link" aria-label={name()} title={name()}>
+  const label = () => (
+    <>
         <span class="topbar-icon" aria-hidden="true">
           <WaitingIcon />
         </span>
@@ -108,7 +105,20 @@ export function WaitingButton(props: { waiting: WaitingUi }): JSX.Element {
             {count()}
           </span>
         </Show>
-      </a>
+    </>
+  );
+  createEffect(() => {
+    if (!open()) return;
+    setNow(Date.now());
+    dismissOutside(root, () => setOpen(false));
+  });
+  return (
+    <div class="settings waiting" ref={root}>
+      <Show when={props.waiting.ordered}>
+        <a class="tool waiting-link" href="#/waiting" data-testid="waiting-link" aria-label={name()} title={name()}>
+          {label()}
+        </a>
+      </Show>
       <button
         type="button"
         class="tool waiting-toggle"
@@ -125,6 +135,7 @@ export function WaitingButton(props: { waiting: WaitingUi }): JSX.Element {
           setOpen(next);
         }}
       >
+        <Show when={!props.waiting.ordered}>{label()}</Show>
         <ChevronDownIcon />
       </button>
       <Show when={open()}>

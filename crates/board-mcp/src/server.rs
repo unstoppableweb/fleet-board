@@ -599,13 +599,16 @@ impl<B: Backend> ServerHandler for McpServer<B> {
         result.map(CustomResult)
     }
 
-    fn list_tools(
+    async fn list_tools(
         &self,
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
-    ) -> impl Future<Output = Result<ListToolsResult, ErrorData>> + Send + '_ {
-        std::future::ready(Ok(ListToolsResult::with_all_items(
-            tools::tool_definitions(self.toolsets, self.backend.manifest()),
+    ) -> Result<ListToolsResult, ErrorData> {
+        let current = self.backend.current_manifest().await;
+        let listed = tools::listed_manifest(self.backend.manifest(), &current);
+        Ok(ListToolsResult::with_all_items(tools::tool_definitions(
+            self.toolsets,
+            &listed,
         )))
     }
 

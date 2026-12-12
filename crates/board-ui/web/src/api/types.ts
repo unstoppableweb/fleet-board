@@ -1320,6 +1320,7 @@ export interface WaitingSnapshot {
 
 /** The manifest feature behind waiting on someone (card fields, `set_waiting`, `clear_waiting`, `find_items.waiting_on`). */
 export const WAITING_FEATURE = "item.waiting";
+export const WAITING_ORDER_FEATURE = "query.waiting_order";
 
 /** A waiting question's limit in bytes (UTF-8, after trimming), as the daemon enforces it. */
 export const MAX_WAITING_QUESTION = 2048;
@@ -1418,15 +1419,15 @@ export interface Methods {
   clear_waiting: { params: { item: string; wait?: string; if_version?: number; if_owner?: IfOwner }; result: ItemWritten };
   set_subscription_level: { params: { item: string; agent?: string; level: SubscriptionLevel; if_version?: number; if_owner?: IfOwner }; result: ItemWritten };
   remove_subscribers: { params: { item: string; agents: string[]; if_version?: number }; result: ItemWritten };
-  /** The item's events in sequence order (oldest first), paged forward. */
+  /** The item's events in sequence order (oldest first, or newest first with `newest_first`, feature `list.newest_first`). */
   item_history: { params: { item: string; limit?: number; after?: PageToken; since?: Cursor | Timestamp; newest_first?: boolean }; result: Paged<EventEnvelope> };
   /** Item-scoped events of a board, project or item, newest first (manifest feature `activity`). */
   activity: { params: ActivityParams; result: Paged<EventEnvelope> };
   get_description_revision: { params: { item: string; revision: number }; result: DescriptionRevisionResult };
   /** Removes every stored revision but the current text; logged as an event. */
   purge_description_revisions: { params: { item: string }; result: { purged?: number; cursor: Cursor; replayed?: boolean } };
-  /** Comments in creation order (oldest first), paged forward. */
-  list_comments: { params: { item: string; limit?: number; after?: PageToken }; result: Paged<Comment> };
+  /** Comments in creation order (oldest first, or newest first with `newest_first`, feature `list.newest_first`). */
+  list_comments: { params: { item: string; limit?: number; after?: PageToken; newest_first?: boolean }; result: Paged<Comment> };
   /** `reply_to` (manifest feature `comment.threads`) names a root comment of the same item; a reply to a reply is `invalid_request`. */
   add_comment: { params: { item: string; body: string; kind?: "comment" | "progress"; reply_to?: string; if_version?: number }; result: CommentWritten };
   /** One thread's replies in creation order, paged forward (`comment.threads`). */

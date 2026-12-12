@@ -1,0 +1,52 @@
+[package]
+name = "board-store-postgres"
+description = "fleet-board PostgreSQL store backend (not connected to boardd yet)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+# The version check has a unit test. Live schema tests are in the integration
+# binary. The crate has no doc examples.
+[lib]
+doctest = false
+
+# `pg-tests` builds the integration test binary, which needs a disposable
+# PostgreSQL server. Only the `postgres` CI job enables it, so
+# `cargo test --workspace` needs no server.
+[features]
+# Also builds the crate-private `PgStore` (part of the `Store` so far) and
+# its cases, which the integration binary runs.
+pg-tests = [
+    "dep:async-trait", "dep:board-store", "dep:bytes", "dep:log", "dep:rand", "dep:serde",
+    "dep:serde_json", "dep:tokio",
+]
+
+[dependencies]
+board-core.workspace = true
+postgres.workspace = true
+# The crate-private store and its cases (`pg-tests` only).
+async-trait = { workspace = true, optional = true }
+board-store = { workspace = true, optional = true, features = ["conformance"] }
+bytes = { workspace = true, optional = true }
+log = { workspace = true, optional = true }
+rand = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
+
+# The live parity test opens a SQLite store with its own migrations and
+# reads its schema. Test-only: no SQLite code in the library.
+[dev-dependencies]
+board-store-sqlite.workspace = true
+rusqlite.workspace = true
+tempfile.workspace = true
+
+[[test]]
+name = "it"
+path = "tests/it/main.rs"
+required-features = ["pg-tests"]
+
+[lints]
+workspace = true

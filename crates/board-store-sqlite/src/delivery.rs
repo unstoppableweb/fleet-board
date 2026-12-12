@@ -340,18 +340,20 @@ pub(crate) fn hides_item_title(
 
 fn enrich_payload(conn: &Connection, payload: &mut DeliveryPayload) -> Result<()> {
     for message in &mut payload.messages {
-        message.sender_name = Some(match message.sender {
-            Some(sender) => conn
-                .query_row(
-                    "SELECT name FROM agents WHERE id=?",
-                    [sender.to_string()],
-                    |row| row.get::<_, String>(0),
-                )
-                .optional()
-                .map_err(db::error)?
-                .unwrap_or_else(|| sender.to_string()),
-            None => "fleet-board".to_owned(),
-        });
+        if message.sender_name.is_none() {
+            message.sender_name = Some(match message.sender {
+                Some(sender) => conn
+                    .query_row(
+                        "SELECT name FROM agents WHERE id=?",
+                        [sender.to_string()],
+                        |row| row.get::<_, String>(0),
+                    )
+                    .optional()
+                    .map_err(db::error)?
+                    .unwrap_or_else(|| sender.to_string()),
+                None => "fleet-board".to_owned(),
+            });
+        }
         if let Some(item) = message
             .reference
             .as_ref()
@@ -1007,7 +1009,21 @@ pub(crate) fn claim(m: &mut Mutation<'_>, excluded: &str) -> Result<Option<Deliv
                 |r| r.get(0),
             )
             .map_err(db::error)?;
-        db::decode::<DeliveryBatch>(&data)?
+        let mut batch: DeliveryBatch = db::decode(&data)?;
+        if matches!(
+            batch.channel.registration,
+            DeliveryChannelRegistration::Fleet { .. }
+        ) && let Some(newest) = batch.payload.messages.last()
+            && newest.topic == Some(Topic::Comment)
+            && let Some(summary) = &mut batch.payload.summary
+        {
+            summary.body_excerpt = match db::one(m.conn, "messages", newest.id, "message") {
+                Ok(source) => board_core::DeliverySummary::of(&source).body_excerpt,
+                Err(StoreError::NotFound { .. }) => String::new(),
+                Err(error) => return Err(error),
+            };
+        }
+        batch
     } else {
         let channel = channel(m.conn, &id)?;
         let agent: String = m

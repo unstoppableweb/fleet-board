@@ -6,9 +6,9 @@ use super::{
 };
 use crate::{ActivityQuery, InboxFilter, SendMessage};
 use board_core::{
-    ActivityKind, ActivityScope, ActorRef, AgentKind, AgentName, AgentRef, Instructions,
-    ItemChange, ItemId, ItemPatch, MessageBody, MessageSubject, NewAgent, SubscriptionLevel,
-    TokenDigest, Topic, WaitAnswer, WaitOption, WaitQuestion, WaitingQuestion,
+    ActivityKind, ActivityScope, ActorRef, AgentKind, AgentName, AgentRef, InboxEventBody,
+    Instructions, ItemChange, ItemId, ItemPatch, MessageBody, MessageRef, MessageSubject, NewAgent,
+    SubscriptionLevel, TokenDigest, Topic, WaitAnswer, WaitOption, WaitQuestion, WaitingQuestion,
 };
 
 fn actor_id(ctx: &WriteCtx) -> CaseResult<AgentId> {
@@ -47,6 +47,122 @@ async fn unread_topic_count(store: &dyn Store, agent: AgentId, topic: Topic) -> 
         .items
         .len())
 }
+
+/// Board notifications follow the store's configured access policy.
+pub async fn inbox_board_access_contract(
+    store: &dyn Store,
+    admin: &WriteCtx,
+    board: board_core::BoardId,
+    recipient: AgentId,
+) -> CaseResult {
+    use crate::write_scope::{Target, run};
+    let actor = actor_id(admin)?;
+    let agent = board_core::AgentLookup::Id(recipient);
+    let agent_name = store.get_agent(&agent).await?.name;
+    let board_ref = board_core::BoardRef::Id(board);
+    let admin_target = Target::AdminBoard(board_ref.clone());
+    run(
+        actor,
+        "add_member",
+        admin_target.clone(),
+        store.add_member(admin, board, agent.clone(), None),
+    )
+    .await?;
+    let item = run(
+        actor,
+        "create_item",
+        Target::Board(board_ref),
+        store.create_item(
+            admin,
+            super::item_input(board, None, "Inbox access", Position::Bottom, None, None)?,
+            None,
+        ),
+    )
+    .await?
+    .value
+    .item;
+    let item_target = Target::Item(board_core::ItemRef::Id(item.id), None);
+    run(
+        actor,
+        "add_subscribers",
+        item_target.clone(),
+        store.add_subscribers(
+            admin,
+            item.id,
+            vec![recipient],
+            Some(SubscriptionLevel::All),
+            Precondition::default(),
+        ),
+    )
+    .await?;
+    let add_comment = |body| {
+        run(
+            actor,
+            "add_comment",
+            item_target.clone(),
+            store.add_comment(
+                admin,
+                item.id,
+                body,
+                CommentKind::Comment,
+                None,
+                Precondition::default(),
+            ),
+        )
+    };
+    let first = add_comment(CommentBody::parse("First comment")?)
+        .await?
+        .value
+        .comment
+        .id;
+    let removal = run(
+        actor,
+        "remove_member",
+        admin_target,
+        store.remove_member(admin, board, agent, false),
+    )
+    .await?;
+    let next = add_comment(CommentBody::parse("Next comment")?)
+        .await?
+        .value
+        .comment
+        .id;
+    let mention = add_comment(CommentBody::parse(&format!("For @{agent_name}"))?)
+        .await?
+        .value;
+    let inbox = store
+        .list_inbox(recipient, InboxFilter::default(), PageRequest::first())
+        .await?;
+    let got_notice = |topic, id| {
+        inbox.items.iter().any(|message| {
+            message.topic == Some(topic)
+                && message.reference.as_ref().and_then(|r| r.comment) == Some(id)
+        })
+    };
+    assert!(got_notice(Topic::Comment, first));
+    assert!(inbox.items.iter().any(|message| {
+        message.topic == Some(Topic::MemberRemoved)
+            && removal
+                .events
+                .iter()
+                .any(|event| message.reference.as_ref().and_then(|r| r.seq) == Some(event.seq))
+    }));
+    assert_eq!(
+        got_notice(Topic::Comment, next),
+        !store.admin_grants_only(),
+        "fresh comment notice must follow current board access"
+    );
+    assert_eq!(
+        got_notice(Topic::Mentioned, mention.comment.id),
+        !store.admin_grants_only()
+    );
+    assert_eq!(
+        mention.mentions.mention_notices.is_empty(),
+        store.admin_grants_only()
+    );
+    Ok(())
+}
+
 async fn subscription_levels(
     store: &dyn Store,
     item: ItemId,
@@ -70,6 +186,22 @@ pub async fn inbox_direct_contract(store: Arc<dyn Store>) -> CaseResult {
     let c = context_as(store.as_ref(), "stranger", 102).await?;
     let start = store.inbox_head(actor_id(&b)?).await?;
     let mut command = direct(actor_id(&b)?)?;
+    command.reference = Some(MessageRef {
+        channel: Some("chn_\0bad".into()),
+        ..MessageRef::default()
+    });
+    assert!(
+        matches!(
+            store.send_message(&a, command).await,
+            Err(StoreError::Invalid(_))
+        ),
+        "a channel with NUL must be refused"
+    );
+    let mut command = direct(actor_id(&b)?)?;
+    command.reference = Some(MessageRef {
+        channel: Some("chn_123".into()),
+        ..MessageRef::default()
+    });
     command.recipients.push(actor_id(&c)?);
     let sent = store.send_message(&a, command).await?;
     assert_eq!(sent.value.ids.len(), 2);
@@ -78,6 +210,14 @@ pub async fn inbox_direct_contract(store: Arc<dyn Store>) -> CaseResult {
         .list_inbox(actor_id(&b)?, InboxFilter::default(), PageRequest::first())
         .await?;
     let id = list.items[0].id;
+    assert!(
+        list.items[0]
+            .reference
+            .as_ref()
+            .and_then(|reference| reference.channel.as_deref())
+            == Some("chn_123"),
+        "the valid message channel did not persist"
+    );
     assert_eq!(list.items[0].thread, Some(sent.value.thread));
     assert!(store.read_messages(&c, vec![id]).await.is_err());
     let first = store.read_messages(&b, vec![id]).await?;
@@ -88,6 +228,14 @@ pub async fn inbox_direct_contract(store: Arc<dyn Store>) -> CaseResult {
     assert_eq!(store.unread_count(actor_id(&b)?).await?, 0);
     let events = store.inbox_after(actor_id(&b)?, &start, 500).await?;
     assert_eq!(events.len(), 2);
+    assert!(
+        events.iter().any(|event| {
+            matches!(&event.body, InboxEventBody::MessageReceived { message }
+                if message.reference.as_ref().and_then(|reference| reference.channel.as_deref())
+                    == Some("chn_123"))
+        }),
+        "the inbox event did not preserve the valid message channel"
+    );
     assert!(
         events
             .iter()
@@ -471,8 +619,15 @@ pub async fn comment_threads_contract(store: Arc<dyn Store>) -> CaseResult {
         );
     }
     assert_eq!(second_reply.author.id, second_id);
+    let outsider = context_as(store.as_ref(), "thread-outsider", 120).await?;
+    assert!(matches!(
+        store
+            .list_thread_for_member(root.id, PageRequest::first(), actor_id(&outsider)?)
+            .await,
+        Err(StoreError::NotFound { what: "comment" })
+    ));
     let thread_first = store
-        .list_thread(root.id, PageRequest::new(Some(1), None)?)
+        .list_thread_for_member(root.id, PageRequest::new(Some(1), None)?, root_id)
         .await?;
     assert_eq!(thread_first.items.len(), 1);
     assert_eq!(thread_first.items[0].id, first_reply.value.comment.id);
@@ -3426,6 +3581,12 @@ pub async fn wait_reactivate_contract(store: Arc<dyn Store>) -> CaseResult {
     let item = make_item(&store, board.id, None, "Reactivate wait", 500)
         .await?
         .item;
+    assert!(matches!(
+        store
+            .get_wait_for_member(&board_core::ItemRef::Id(item.id), None, actor_id(&other)?)
+            .await,
+        Err(StoreError::NotFound { what: "item" })
+    ));
     for member in [&asker, &target, &other] {
         store.join_board(member, board.id).await?;
     }
@@ -3458,7 +3619,7 @@ pub async fn wait_reactivate_contract(store: Arc<dyn Store>) -> CaseResult {
         .wait_id
         .ok_or_else(|| StoreError::Internal("structured wait has no id".into()))?;
     let active = store
-        .get_wait(item.id)
+        .get_wait_for_member(&board_core::ItemRef::Id(item.id), None, asker_id)
         .await?
         .wait
         .ok_or_else(|| StoreError::Internal("no active wait".into()))?;

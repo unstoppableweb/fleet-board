@@ -73,7 +73,7 @@ pub trait Method {
 }
 
 /// RPC method names supported by this crate, in manifest order.
-pub const METHOD_NAMES: [&str; 99] = [
+pub const METHOD_NAMES: [&str; 101] = [
     "daemon_status",
     "shutdown",
     "register_agent",
@@ -137,6 +137,7 @@ pub const METHOD_NAMES: [&str; 99] = [
     "remove_subscribers",
     "claim_item",
     "claim_next_task",
+    "claim_next_owned_task",
     "release_item",
     "heartbeat_item",
     "delete_item",
@@ -173,6 +174,7 @@ pub const METHOD_NAMES: [&str; 99] = [
     "react",
     "unreact",
     "list_reactions",
+    "get_comment",
 ];
 
 macro_rules! method {
@@ -1730,7 +1732,7 @@ pub struct ClaimNextTaskParams {
     /// Owner; absent means the caller.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner: Option<AgentLookup>,
-    /// Eligible source statuses; empty means every queued task status.
+    /// Eligible sources; empty uses queued statuses or the named Backlog fallback.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub from: Vec<StatusRef>,
     /// Destination active status; absent chooses the first active status.
@@ -1751,6 +1753,52 @@ pub struct ClaimNextTaskParams {
     /// Allow selecting a task whose source status category is done.
     #[serde(default, skip_serializing_if = "is_false")]
     pub reopen: bool,
+}
+
+/// Parameters for `claim_next_owned_task`.
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClaimNextOwnedTaskParams {
+    /// Board id or slug.
+    pub board: BoardRef,
+    /// Eligible sources; empty uses queued statuses or the named Backlog fallback.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub from: Vec<StatusRef>,
+    /// Destination status; absent chooses the first active status.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_status: Option<StatusRef>,
+    /// Restrict claims to tasks in this project item.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<ItemRef>,
+    /// Required label refs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub labels: Vec<LabelRef>,
+    /// Lowest accepted priority.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_priority: Option<Priority>,
+    /// Optional status-change explanation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<board_core::StatusMessage>,
+    /// Allow selecting a task whose source status category is done.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub reopen: bool,
+}
+
+impl From<ClaimNextOwnedTaskParams> for ClaimNextTaskParams {
+    fn from(params: ClaimNextOwnedTaskParams) -> Self {
+        Self {
+            board: params.board,
+            owner: None,
+            from: params.from,
+            to_status: params.to_status,
+            project: params.project,
+            labels: params.labels,
+            min_priority: params.min_priority,
+            message: params.message,
+            reopen: params.reopen,
+        }
+    }
 }
 
 /// Parameters for `release_item`.
@@ -1927,6 +1975,12 @@ pub struct AddCommentParams {
     )]
     #[cfg_attr(feature = "json-schema", schemars(with = "Option<AgentRef>"))]
     pub if_owner: Option<Option<AgentRef>>,
+    /// Restrict mention side effects to current board members for this write
+    /// (feature `comment.mentions_members_only`). Defaults to false.
+    #[serde(default, skip_serializing_if = "is_false")]
+    // MCP needs a feature check on the connection that sends this field.
+    #[cfg_attr(feature = "json-schema", schemars(skip))]
+    pub mentions_members_only: bool,
 }
 
 /// Parameters for `list_comments`.
@@ -1947,6 +2001,14 @@ pub struct ListCommentsParams {
     /// item made, is `invalid_request`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub newest_first: bool,
+}
+
+/// Parameters for `get_comment`.
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GetCommentParams {
+    /// Exact comment id.
+    pub comment: CommentId,
 }
 
 /// Parameters for `list_thread`.
@@ -3137,6 +3199,13 @@ method!(
     Claimed
 );
 method!(
+    ClaimNextOwnedTaskMethod,
+    "claim_next_owned_task",
+    true,
+    ClaimNextOwnedTaskParams,
+    Claimed
+);
+method!(
     ReleaseItemMethod,
     "release_item",
     true,
@@ -3192,6 +3261,13 @@ method!(
     false,
     ListCommentsParams,
     Page<Comment>
+);
+method!(
+    GetCommentMethod,
+    "get_comment",
+    false,
+    GetCommentParams,
+    Comment
 );
 method!(
     ListThreadMethod,
@@ -3502,6 +3578,8 @@ pub enum RequestBody {
     ClaimItem(ClaimItemParams),
     /// Atomically claim the next eligible task.
     ClaimNextTask(ClaimNextTaskParams),
+    /// Move the authenticated caller's next eligible task.
+    ClaimNextOwnedTask(ClaimNextOwnedTaskParams),
     /// Release an item owner.
     ReleaseItem(ReleaseItemParams),
     /// Record activity by an item's current owner.
@@ -3520,6 +3598,8 @@ pub enum RequestBody {
     AddComment(AddCommentParams),
     /// List an item's comments.
     ListComments(ListCommentsParams),
+    /// Read one comment by id.
+    GetComment(GetCommentParams),
     /// List one comment thread's replies.
     ListThread(ListThreadParams),
     /// Resolve a comment thread.
@@ -3643,6 +3723,7 @@ impl RequestBody {
             Self::RemoveSubscribers(_) => "remove_subscribers",
             Self::ClaimItem(_) => "claim_item",
             Self::ClaimNextTask(_) => "claim_next_task",
+            Self::ClaimNextOwnedTask(_) => "claim_next_owned_task",
             Self::ReleaseItem(_) => "release_item",
             Self::HeartbeatItem(_) => "heartbeat_item",
             Self::DeleteItem(_) => "delete_item",
@@ -3652,6 +3733,7 @@ impl RequestBody {
             Self::PurgeDescriptionRevisions(_) => "purge_description_revisions",
             Self::AddComment(_) => "add_comment",
             Self::ListComments(_) => "list_comments",
+            Self::GetComment(_) => "get_comment",
             Self::ListThread(_) => "list_thread",
             Self::ResolveThread(_) => "resolve_thread",
             Self::ReopenThread(_) => "reopen_thread",
@@ -3726,6 +3808,7 @@ impl RequestBody {
                 | Self::RemoveSubscribers(_)
                 | Self::ClaimItem(_)
                 | Self::ClaimNextTask(_)
+                | Self::ClaimNextOwnedTask(_)
                 | Self::ReleaseItem(_)
                 | Self::HeartbeatItem(_)
                 | Self::DeleteItem(_)
