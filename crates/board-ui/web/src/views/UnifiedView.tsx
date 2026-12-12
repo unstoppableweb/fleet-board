@@ -42,7 +42,7 @@ import { keyLabel, QUICK_OPEN, registerShortcut, shortcutKey } from "../ui/short
 import { itemOpener, type Openable } from "./itemOpener";
 import { listAgents } from "../store/agents";
 import { BoardController } from "../store/controller";
-import { applyServerPage, CATEGORY_LABEL, categoryOf, newServerColumn, serverHasMore, statusesWithMore, statusNote, targetStatus, unifiedColumn, UNIFIED_CATEGORIES, type ServerColumn, type UnifiedBoard, type UnifiedEntry } from "../store/unified";
+import { applyServerPage, CATEGORY_LABEL, categoryOf, fallbackPageTargets, fallbackRetryTargets, newServerColumn, serverHasMore, statusesWithMore, statusNote, targetStatus, unifiedColumn, unifiedRowHref, UNIFIED_CATEGORIES, type ServerColumn, type UnifiedBoard, type UnifiedEntry } from "../store/unified";
 import { autoRetryDelay, PageQueue } from "../store/unifiedLoad";
 import { allBoards } from "./BoardPicker";
 import { MenuButton, type MenuItem } from "../ui/Menu";
@@ -63,7 +63,7 @@ import { createToast, Topbar } from "./Topbar";
 import type { WaitingUi } from "./Waiting";
 import type { Identity } from "../session";
 import { redactText } from "../safeLinks";
-import { replaceAddress, setHash } from "../egress";
+import { egressText, replaceAddress, setHash } from "../egress";
 
 const Palette = lazyPanel(() => import("../search/Palette").then((m) => m.Palette), "quick open");
 const GroupedList = lazyPanel(() => import("./ListView").then((m) => m.GroupedList), "the list");
@@ -573,7 +573,9 @@ function Unified(props: UnifiedViewProps & { boards: readonly BoardSummary[] }):
     };
     const loadingMore = (): boolean => {
       const col = serverCol();
-      return col === null ? more().some(({ board, status }) => board.store.isLoading(status.id)) : col.loading;
+      if (col !== null) return col.loading;
+      const pending = more();
+      return pending.length > 0 && pending.every(({ board, status }) => board.store.isLoading(status.id));
     };
     const pageFailed = (): boolean => {
       const col = serverCol();
@@ -584,14 +586,8 @@ function Unified(props: UnifiedViewProps & { boards: readonly BoardSummary[] }):
         loadServerPage(category, manual);
         return;
       }
-      const retry = manual ? failedPages() : [];
-      if (retry.length > 0) {
-        for (const { entry, status } of retry) void entry.controller.loadMore(status, true);
-        return;
-      }
-      for (const { board, status } of more()) {
-        const entry = board as Entry;
-        if (!entry.store.isLoading(status.id)) void entry.controller.loadMore(status.id);
+      for (const { board, status } of fallbackPageTargets(included(), category, manual)) {
+        void (board as Entry).controller.loadMore(status.id, manual);
       }
     };
     return {
@@ -684,13 +680,13 @@ function Unified(props: UnifiedViewProps & { boards: readonly BoardSummary[] }):
     return {
       key,
       go: () => {
-        setHash(withQuery(unifiedItemHash(entry.ctx.slug(), number), query()));
+        setHash(unifiedRowHref(entry.ctx.slug(), number, query()));
       },
     };
   };
   const openItem = (entry: Entry, number: number, id?: string): void => opener.open(openable(entry, number, id));
   const closeItem = (): void => {
-    if (props.item() !== null) setHash(withQuery(UNIFIED_HASH, query()));
+    if (props.item() !== null) setHash(withQuery(UNIFIED_HASH, egressText(query())));
   };
   const pageOpen = (): boolean => opener.pageOpen();
   const layoutAvailable = (): boolean => !pageOpen() && pendingDrop() === null && !modalOpen() && dragging() === null;
@@ -866,8 +862,20 @@ function Unified(props: UnifiedViewProps & { boards: readonly BoardSummary[] }):
       openMeta = { id: untrack(() => resolveItemId(current.entry, current.number)), layout: opener.layout() };
     }
   });
+  const visibleIn = (el: HTMLElement, box: DOMRect): boolean => {
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0 && r.bottom > box.top && r.top < box.bottom && r.right > box.left && r.left < box.right;
+  };
+  const cardVisible = (el: HTMLElement): boolean => {
+    const r = el.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) return false;
+    if (r.bottom <= 0 || r.top >= window.innerHeight || r.right <= 0 || r.left >= window.innerWidth) return false;
+    if (root !== undefined && !visibleIn(el, root.getBoundingClientRect())) return false;
+    const col = el.closest<HTMLElement>(".column-scroll");
+    return col === null || visibleIn(el, col.getBoundingClientRect());
+  };
   // When a peek closes after a layout switch (or when its trigger unmounted),
-  // restore focus to the matching row/card if shown, else the active layout control.
+  // scroll and restore focus to the matching row/card if visible, else the active layout control.
   createEffect(
     on(
       open,
@@ -887,8 +895,14 @@ function Unified(props: UnifiedViewProps & { boards: readonly BoardSummary[] }):
               focusLayoutControl();
             } else {
               const card = id !== undefined ? root?.querySelector<HTMLElement>(`[data-task="${CSS.escape(id)}"]`) : null;
-              if (card?.isConnected) card.focus({ preventScroll: true });
-              else focusLayoutControl();
+              if (card?.isConnected) {
+                card.scrollIntoView({ block: "nearest", inline: "nearest" });
+                if (cardVisible(card)) {
+                  card.focus({ preventScroll: true });
+                  return;
+                }
+              }
+              focusLayoutControl();
             }
           }),
         );
@@ -905,7 +919,7 @@ function Unified(props: UnifiedViewProps & { boards: readonly BoardSummary[] }):
     if (shown === undefined || shown.number !== current.number || bySlugOrAlias(shown.slug) !== current.entry) return;
     // The search the address carries wins (Back or Forward to it); typing never re-runs this.
     const q = untrack(() => (location.hash.includes("?") ? hashQuery(location.hash) : query()));
-    const hash = withQuery(unifiedItemHash(current.entry.ctx.slug(), current.number), q);
+    const hash = unifiedRowHref(current.entry.ctx.slug(), current.number, q);
     if (location.hash !== hash) replaceAddress(history.state, location.search + hash);
   });
   const [agentsWanted, setAgentsWanted] = createSignal(false);
@@ -1072,7 +1086,7 @@ function Unified(props: UnifiedViewProps & { boards: readonly BoardSummary[] }):
             href={(card) => {
               const entry = byId.get(card.board_id);
               const slug = entry ? entry.ctx.slug() : (slugById.get(card.board_id) ?? card.board_id);
-              return withQuery(unifiedItemHash(slug, card.number), query());
+              return unifiedRowHref(slug, card.number, query());
             }}
             open={(card) => {
               const entry = byId.get(card.board_id);
@@ -1088,6 +1102,13 @@ function Unified(props: UnifiedViewProps & { boards: readonly BoardSummary[] }):
             footer={(group) => {
               const cat = categoryByName.get(group.id as Category);
               if (cat === undefined) return null;
+              createEffect(() => {
+                if (cat.server() !== null) return;
+                cat.more();
+                for (const { board, status } of fallbackRetryTargets(included(), cat.category)) {
+                  void (board as Entry).controller.loadMore(status.id);
+                }
+              });
               return (
                 <Show when={cat.hasMore()}>
                   <Show when={cat.pageFailed()}>
@@ -1237,7 +1258,9 @@ function UnifiedColumn(props: {
   createEffect(() => {
     const { end } = range();
     if (end + PREFETCH < model.ids().length) return;
-    if (model.hasMore() && !model.loading() && !model.pageFailed()) model.loadNext(false);
+    if (!model.hasMore()) return;
+    if (model.server() !== null && (model.loading() || model.pageFailed())) return;
+    model.loadNext(false);
   });
   onMount(() => {
     if (!scroll) return;

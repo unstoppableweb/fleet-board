@@ -99,13 +99,17 @@ export function GroupedList(props: {
     const group = groupId === undefined ? undefined : expanded().find((entry) => entry.id === groupId);
     if (group === undefined || !group.rowOrder().rows.includes(id)) return false;
     setSelected(id);
-    const element = rowElement(id);
-    if (element?.isConnected) {
-      element.focus();
+    const focusVisible = (el: HTMLElement | null): boolean => {
+      if (!el?.isConnected) return false;
+      el.scrollIntoView({ block: "nearest", inline: "nearest" });
+      el.focus({ preventScroll: true });
       return true;
-    }
+    };
+    if (focusVisible(rowElement(id))) return true;
     const at = focusEpoch;
-    queueMicrotask(() => { if (at === focusEpoch && scroll.isConnected) rowElement(id)?.focus(); });
+    queueMicrotask(() => {
+      if (at === focusEpoch && scroll.isConnected) focusVisible(rowElement(id));
+    });
     return true;
   };
   props.onApi?.({ focusItem });
