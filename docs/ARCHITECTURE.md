@@ -1673,7 +1673,9 @@ Download: `GET /api/v1/attachments/{id}/content`, 200 with the bytes streamed.
   only for a loopback host, for tests. Its calls are blob I/O under the
   exception above: they go only to the endpoint and bucket that the operator
   configures, and only through the `BlobStore` calls of the attachment
-  routes, the collector and `backup`. `boardd` does not open it yet. `open`
+  routes, the collector and `backup`. `boardd` does not wire or open this
+  backend yet, and it is not ready for production use until the store-side
+  wiring, state-row guards, and real-bucket verification land. `open`
   checks the endpoint and the bucket name (the Cloud Storage rules, also no
   IPv4 address form, no `goog` prefix and no `google`) before it
   makes a client or a request, and refuses bad input as `Internal`.
@@ -1736,8 +1738,10 @@ Download: `GET /api/v1/attachments/{id}/content`, 200 with the bytes streamed.
     A change found before an upload returns `Unavailable` with no upload. A
     change found after it, or an upload reply that does not match, returns
     `Unavailable` and leaves the object: another caller may already use that
-    generation, so the backend never deletes it. The store's per-key state row
-    (planned) reconciles such an object.
+    generation, so the backend never deletes it. The PostgreSQL store does not
+    yet implement the per-key state row or same-generation reuse and erasure
+    guards, so such objects are not reconciled until that store-side follow-up
+    lands.
   - **Permanent erasure.** A copy kept earlier stays after a setting goes off.
     So after each delete the backend lists the object name with
     `versions=true`, then with `softDeleted=true`, each for at most 1,000
@@ -1767,10 +1771,12 @@ Download: `GET /api/v1/attachments/{id}/content`, 200 with the bytes streamed.
   - **Current limits.** Staged bytes stay in memory, so the file cap bounds
     each upload. `stat` returns no modification time, so the collector's age
     check never passes. `presign_get` returns no URL, the store identity calls
-    keep their defaults, and the token is static. The store-side reuse and
-    erasure guards of the
+    keep their defaults, and the token is static. The backend is not wired into
+    `boardd` and is not ready for production use: the PostgreSQL per-key blob
+    state row, same-generation reuse-vs-removal guards, pending-erasure
+    persistence, and real-bucket verification of the
     [hosted storage decision](decisions/0004-hosted-federation.md#blob-changes-and-erasure)
-    are not wired yet.
+    do not exist yet.
   - **Restore prerequisites (staging).** Restore the database and the bucket
     objects of each workspace from one recovery point, and verify them
     together: each referenced key exists with its recorded size and digest.
