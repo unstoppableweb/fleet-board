@@ -70,6 +70,8 @@ export interface ItemPanelProps {
   mount?: number;
   /** The board's `brd_…` id. */
   boardId: string;
+  /** Keep the panel's drafts mounted while its board cannot be loaded. */
+  hidden?: boolean;
   addressBoard?: string;
   slug: () => string;
   /** The board view's kind (links to related items stay in it). */
@@ -284,9 +286,10 @@ function itemNotice(item: string, text: string): void {
 
 export function ItemPanel(props: ItemPanelProps): JSX.Element {
   const [joinRefused, setJoinRefused] = createSignal(false);
-  const selfJoinAllowed = (): boolean => !joinRefused() && allowsBoardSelfJoin(props.features);
+  const requiresGrant = !allowsBoardSelfJoin(props.features);
+  const selfJoinAllowed = (): boolean => !joinRefused() && !requiresGrant;
   const ref = `${props.boardId}#${props.number}`;
-  const controller = new ItemController(props.rpc, ref, props.boardId, props.attachments ? { attachments: props.attachments } : {});
+  const controller = new ItemController(props.rpc, ref, props.boardId, { attachments: props.attachments, requiresGrant });
   const store = controller.store;
   const [tick, setTick] = createSignal(0, { equals: false });
   /** Writes in flight: each runs its whole submission (a comment and then its files) before it settles. */
@@ -304,9 +307,8 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
   const offTap = props.tap((event) => controller.applyEvent(event));
   const offMoved = props.onMoved?.((written) => controller.applyMoved(written.item, written.cursor, written.cleared_relation));
   /**
-   * Runs a load (the first, a reload, or Retry). A first load's failure is
-   * the controller's `loadError` (the error view, cleared by any later
-   * success); a later one only leaves a notice, the item shown as it was.
+   * Runs a load (the first, a reload, or Retry). A failure recorded as
+   * `loadError` shows the error view until a later load succeeds.
    */
   const runLoad = (): Promise<void> =>
     controller.load().then(
@@ -395,11 +397,15 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
   /** The "Move to board…" dialog is open. */
   const [moving, setMoving] = createSignal(false);
 
-  /** The error view's text while the first load has failed (and no load has succeeded since). */
+  const unavailable = (): boolean => {
+    track();
+    return requiresGrant && errorCode(controller.loadError) === "not_found";
+  };
   const loadFailed = (): string | null => {
     track();
     const error = controller.loadError;
     if (error === null || error === undefined) return null;
+    if (unavailable()) return `This item is unavailable. ${boardMembershipGuidance("", false)}`;
     return errorCode(error) === "not_found" ? `There is no item #${props.number} on this board.` : "Could not load this item.";
   };
 
@@ -690,7 +696,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
 
   // The same button in either header (the page's or the peek's), a node of its own in each.
   const moveButton = (): JSX.Element => (
-    <Show when={props.features?.includes(MOVE_BOARD_FEATURE) === true && card()?.kind === "task"}>
+    <Show when={!unavailable() && props.features?.includes(MOVE_BOARD_FEATURE) === true && card()?.kind === "task"}>
       <Button
         size="sm"
         testid="item-move-board"
@@ -709,6 +715,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
     <aside
       class="panel item-panel"
       classList={{ "item-page": page() }}
+      hidden={props.hidden}
       id="item-panel"
       data-layout={props.layout ?? "peek"}
       ref={panel}
@@ -718,8 +725,8 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
       data-mount={props.mount ?? 0}
       data-timeline={timeline()}
       data-reloading={reloading() ? "true" : "false"}
-      data-loaded={card() ? "true" : "false"}
-      aria-labelledby="item-title"
+      data-loaded={card() && !unavailable() ? "true" : "false"}
+      aria-labelledby={unavailable() ? "item-unavailable" : "item-title"}
       onKeyDown={onKeyDown}
       onDragOver={onPanelDrag}
       onDrop={onPanelDrag}
@@ -750,8 +757,8 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
           slug={props.slug()}
           addressBoard={props.addressBoard}
           boardHref={boardHash(addressBoard(), props.kind)}
-          middle={crumb()}
-          title={card()?.title ?? ""}
+          middle={unavailable() ? undefined : crumb()}
+          title={unavailable() ? "" : card()?.title ?? ""}
           kind={props.kind}
           number={props.number}
           siblings={siblings?.() ?? null}
@@ -781,7 +788,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
             </p>
           )}
         </Show>
-        <Show when={props.member() === false}>
+        <Show when={!unavailable() && props.member() === false}>
           <div class="notice join item-join" data-testid="item-join">
             <span>{boardMembershipGuidance("Join this board to edit, comment on or subscribe to this item.", selfJoinAllowed())}</span>
             <Show when={selfJoinAllowed()}>
@@ -791,18 +798,18 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
             </Show>
           </div>
         </Show>
+        <Show when={loadFailed()}>
+          {(text) => (
+            <div class="item-missing" data-testid="item-missing" role={unavailable() ? "alert" : undefined}>
+              <p class="muted" id={unavailable() ? "item-unavailable" : undefined}>{redactText(text())}</p>
+              <Button variant="secondary" size="sm" testid="item-retry" busy={unavailable() && retrying()} disabled={!unavailable() && retrying()} onClick={retry}>
+                {!unavailable() && retrying() ? "Loading…" : "Retry"}
+              </Button>
+            </div>
+          )}
+        </Show>
         <Switch>
-          <Match when={loadFailed()}>
-            {(text) => (
-              <div class="item-missing" data-testid="item-missing">
-                <p class="muted">{redactText(text())}</p>
-                <Button variant="secondary" size="sm" testid="item-retry" disabled={retrying()} onClick={retry}>
-                  {retrying() ? "Loading…" : "Retry"}
-                </Button>
-              </div>
-            )}
-          </Match>
-          <Match when={!card()}>
+          <Match when={!card() && !loadFailed()}>
             <p class="muted">Loading…</p>
           </Match>
           <Match when={card()}>
@@ -922,7 +929,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
               // node, and the visual order is the DOM's for Tab and screen readers.
               // `extra` adds gutter sections; `lane` adds activity or tab panels; `overview` wraps the body for the project page.
               const grid = (extra?: JSX.Element, lane?: JSX.Element, pageTop?: JSX.Element, overview?: (body: JSX.Element) => JSX.Element): JSX.Element => (
-                <div class="page-grid">
+                <div class="page-grid" hidden={unavailable()}>
                   {pageTop}
                   {/* Linear's sidebar: pull requests pinned first, then the properties and the relationships. */}
                   <section class="page-gutter" data-testid="page-gutter" aria-label="Properties">
@@ -960,7 +967,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
           </Match>
         </Switch>
       </div>
-      <Show when={moving() ? card() : null}>
+      <Show when={moving() && !props.hidden && !unavailable() ? card() : null}>
         {(c) => (
           // On the body, above the panel (its own stacking context), like the other dialogs.
           <Portal>
@@ -999,7 +1006,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
           </Portal>
         )}
       </Show>
-      <Show when={previewShown()}>
+      <Show when={!props.hidden && !unavailable() && previewShown()}>
         {(shown) => (
           <AttachmentPreview
             env={attachEnv}

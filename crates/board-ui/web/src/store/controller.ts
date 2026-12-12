@@ -32,6 +32,8 @@ export interface ControllerOptions {
   roles?: boolean;
   /** Task view: also keep the board's projects, for the project filter. */
   projectList?: boolean;
+  /** Hosted board reads use the same not_found for a missing board and a missing grant. */
+  onUnavailable?: () => void;
   /** Clock and timers, injectable for tests. */
   now?: () => number;
   setTimer?: (fn: () => void, ms: number) => unknown;
@@ -142,6 +144,7 @@ export class BoardController {
   private board: string;
   readonly kind: ItemKind;
   private readonly projectList: boolean;
+  private readonly onUnavailable: (() => void) | undefined;
   private readonly now: () => number;
   private readonly setTimer: (fn: () => void, ms: number) => unknown;
   private readonly clearTimer: (handle: unknown) => void;
@@ -164,6 +167,7 @@ export class BoardController {
     this.board = board;
     this.kind = options.kind ?? "task";
     this.projectList = (options.projectList ?? false) && this.kind === "task";
+    this.onUnavailable = options.onUnavailable;
     this.perStatus = options.perStatus ?? 50;
     this.pageSize = options.pageSize ?? 100;
     this.store = new BoardStore(options.mapLimit ?? 50_000, this.kind, options.self ?? null, options.roles ?? false);
@@ -581,6 +585,11 @@ export class BoardController {
       if (this.disposed || epoch !== this.epoch) return;
       if (hasCode(error, "snapshot_required") && retries < 1) {
         await this.fetchSnapshot(epoch, retries + 1, failures);
+        return;
+      }
+      if (hasCode(error, "not_found") && this.onUnavailable !== undefined) {
+        this.snapshotLoading = false;
+        this.onUnavailable();
         return;
       }
       // The id resolved once and no longer does: the board was deleted.

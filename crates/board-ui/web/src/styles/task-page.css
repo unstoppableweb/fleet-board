@@ -67,6 +67,11 @@
   display: contents;
 }
 
+.item-panel[hidden],
+.item-panel .page-grid[hidden] {
+  display: none;
+}
+
 /* The body scrolls as one; the gutter sticks to its top and scrolls on its own. */
 .item-page .item-body {
   padding: 0;
