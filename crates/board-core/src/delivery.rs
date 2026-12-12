@@ -895,7 +895,7 @@ pub struct DeliveryMessage {
     /// Source references.
     #[serde(rename = "ref", skip_serializing_if = "Option::is_none")]
     pub reference: Option<MessageRef>,
-    /// Sender name resolved when the batch freezes; `fleet-board` for notices.
+    /// Sender name, comment author's `@name`, or `fleet-board` for other notices.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sender_name: Option<String>,
     /// Human-readable board-local item reference, when the item still exists.
@@ -980,9 +980,21 @@ impl DeliverySummary {
         while !text.is_char_boundary(end) {
             end -= 1;
         }
+        let subject = if matches!(message.topic, Some(Topic::Comment | Topic::Mentioned))
+            && message
+                .reference
+                .as_ref()
+                .and_then(|reference| reference.comment)
+                .is_some()
+            && comment_notice_author(message).is_none()
+        {
+            None
+        } else {
+            message.subject.as_ref().map(|s| s.as_str().to_owned())
+        };
         Self {
             preamble: untrusted_preamble(message.sender),
-            subject: message.subject.as_ref().map(|s| s.as_str().to_owned()),
+            subject,
             body_excerpt: text[..end].to_owned(),
         }
     }
@@ -1062,6 +1074,22 @@ pub fn notification_body_preview(body: &str) -> Option<String> {
     (!line.is_empty()).then(|| clipped(&crate::text::escape_terminal_text(line), 128))
 }
 
+fn comment_notice_author(message: &Message) -> Option<String> {
+    if message.kind != MessageKind::Notification
+        || !matches!(message.topic, Some(Topic::Comment | Topic::Mentioned))
+    {
+        return None;
+    }
+    message.reference.as_ref()?.comment?;
+    // Only the leading handle from the generated subject is delivery metadata.
+    let (handle, _) = message.subject.as_ref()?.as_str().split_once(' ')?;
+    let name = AgentName::parse(handle.strip_prefix('@')?).ok()?;
+    if crate::holds_token(name.as_str()) {
+        return None;
+    }
+    Some(format!("@{name}"))
+}
+
 impl DeliveryPayload {
     /// Maximum text prompt size sent to fleet, in UTF-8 bytes.
     pub const FLEET_PROMPT_MAX_BYTES: usize = 64 * 1024;
@@ -1099,7 +1127,10 @@ impl DeliveryPayload {
             self.messages.len()
         );
         for message in &self.messages {
-            let sender = clipped(message.sender_name.as_deref().unwrap_or("fleet-board"), 64);
+            let sender = clipped(
+                message.sender_name.as_deref().unwrap_or("fleet-board"),
+                crate::limits::MAX_AGENT_NAME_LEN + 1,
+            );
             let topic = message.topic.map_or("direct", Topic::as_str);
             let mut line = format!("- from {sender} · {topic}");
             if let Some(reference) = &message.item_ref {
@@ -1201,7 +1232,7 @@ impl DeliveryPayload {
                     kind: m.kind,
                     topic: m.topic,
                     reference: m.reference.clone(),
-                    sender_name: None,
+                    sender_name: comment_notice_author(m),
                     item_ref: None,
                     item_title: None,
                     status_from: None,
@@ -1296,14 +1327,14 @@ mod tests {
             name: crate::AgentName::parse("alice").unwrap(),
             presence: None,
         };
-        let message = |id, sender, topic: Topic, comment: Option<crate::CommentId>| Message {
+        let message = |id, sender, topic, comment: Option<crate::CommentId>, subject| Message {
             id,
             recipient: sender_id,
             thread: None,
             sender,
             kind: MessageKind::Notification,
             topic: Some(topic),
-            subject: Some(crate::MessageSubject::parse("hidden subject").unwrap()),
+            subject: Some(crate::MessageSubject::parse(subject).unwrap()),
             body: crate::MessageBody::parse("hidden body").unwrap(),
             reference: comment.map(|comment| MessageRef {
                 comment: Some(comment),
@@ -1323,20 +1354,63 @@ mod tests {
         let legacy_id = MessageId::new();
         let comment_id = crate::CommentId::new();
         let mentioned_comment_id = crate::CommentId::new();
+        let author = format!("@{}", "a".repeat(crate::limits::MAX_AGENT_NAME_LEN));
+        let author_subject = format!("{author} commented on atlas#7 Improve docs");
         let messages = [
-            message(first_id, Some(sender_id), Topic::Comment, Some(comment_id)),
-            message(second_id, None, Topic::Status, None),
-            message(legacy_id, Some(sender_id), Topic::Comment, None),
+            message(
+                first_id,
+                None,
+                Topic::Comment,
+                Some(comment_id),
+                &author_subject,
+            ),
+            message(
+                second_id,
+                None,
+                Topic::Status,
+                None,
+                "@title is not an author",
+            ),
+            message(
+                legacy_id,
+                Some(sender_id),
+                Topic::Comment,
+                None,
+                "hidden subject",
+            ),
             message(
                 mention_id,
                 None,
                 Topic::Mentioned,
                 Some(mentioned_comment_id),
+                "@bob mentioned you in a comment on atlas#7 Improve docs",
             ),
         ];
         let mut payload =
-            DeliveryPayload::from_messages(sender, &messages, 5, DeliveryContent::Summary);
-        payload.messages[0].sender_name = Some("alice".to_owned());
+            DeliveryPayload::from_messages(sender.clone(), &messages, 5, DeliveryContent::Summary);
+        assert_eq!(
+            serde_json::to_value(&payload).unwrap()["messages"][0]["sender_name"],
+            author
+        );
+        assert!(payload.messages[1].sender_name.is_none());
+        let legacy_author = format!("bat_{}", "a".repeat(52));
+        let legacy_mention = message(
+            mention_id,
+            None,
+            Topic::Mentioned,
+            Some(mentioned_comment_id),
+            &format!("@{legacy_author} mentioned you in a comment on atlas#7 Improve docs"),
+        );
+        let legacy_payload =
+            DeliveryPayload::from_messages(sender, &[legacy_mention], 1, DeliveryContent::Summary);
+        assert!(
+            legacy_payload.messages[0].sender_name.is_none(),
+            "delivery metadata contains the legacy credential-shaped name"
+        );
+        assert!(
+            legacy_payload.summary.unwrap().subject.is_none(),
+            "the delivery summary contains the legacy credential-shaped name"
+        );
         payload.messages[0].item_ref = Some("atlas#7".to_owned());
         payload.messages[0].item_title = Some("Improve docs".to_owned());
         payload.messages[1].sender_name = Some("fleet-board".to_owned());
@@ -1349,12 +1423,11 @@ mod tests {
         assert_eq!(
             payload.fleet_prompt(DeliveryContent::Notice),
             format!(
-                "Notification from fleet-board. {UNTRUSTED_INPUT_PREAMBLE}\n\nFleet-board inbox: 5 unread; this notice contains 4 message(s).\n- from alice · comment · atlas#7 Improve docs · comment {comment_id}\n- from fleet-board · status · atlas#8 Move event · Backlog → In Progress\n- from alice · comment\n- from fleet-board · mentioned · comment {mentioned_comment_id}\n\nRead these messages with: `board inbox read {first_id} {second_id} {legacy_id} {mention_id}`\n"
+                "Notification from fleet-board. {UNTRUSTED_INPUT_PREAMBLE}\n\nFleet-board inbox: 5 unread; this notice contains 4 message(s).\n- from {author} · comment · atlas#7 Improve docs · comment {comment_id}\n- from fleet-board · status · atlas#8 Move event · Backlog → In Progress\n- from alice · comment\n- from @bob · mentioned · comment {mentioned_comment_id}\n\nRead these messages with: `board inbox read {first_id} {second_id} {legacy_id} {mention_id}`\n"
             )
         );
 
-        let mention_line =
-            format!("- from fleet-board · mentioned · comment {mentioned_comment_id}");
+        let mention_line = format!("- from @bob · mentioned · comment {mentioned_comment_id}");
         for body in ["You were mentioned in a comment.", "(deleted comment)"] {
             body.clone_into(&mut payload.summary.as_mut().unwrap().body_excerpt);
             let prompt = payload.fleet_prompt(DeliveryContent::Summary);
@@ -1393,7 +1466,7 @@ mod tests {
         payload.messages[3].reference = reference;
 
         payload.messages[3].topic = Some(Topic::Comment);
-        let comment_line = format!("- from fleet-board · comment · comment {mentioned_comment_id}");
+        let comment_line = format!("- from @bob · comment · comment {mentioned_comment_id}");
         for (body, preview) in [
             (long.as_str(), Some(expected.as_str())),
             (

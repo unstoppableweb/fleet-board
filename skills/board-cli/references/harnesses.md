@@ -82,7 +82,9 @@ ignore fields it does not know.
 
 Fleet's default text prompt has a framed header, one metadata line per message
 with its sender, topic, item reference and title, and the status transition for
-status notices. A `mentioned` or `comment` notice includes the full `cmt_…` ID
+status notices. Comment notices use the author's `@name` on this line.
+Exec and webhook payloads carry that handle in `sender_name`.
+A `mentioned` or `comment` notice includes the full `cmt_…` ID
 on that message's metadata line when it references a comment. Notices
 without a comment reference omit it. The prompt ends with a ready-to-run
 `board inbox read <ids>` command.
