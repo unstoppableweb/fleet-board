@@ -111,6 +111,8 @@ pub mod feature {
     /// comment only when the item is still at that version.
     /// A daemon without this feature ignores the field.
     pub const COMMENT_IF_VERSION: &str = "comment.if_version";
+    /// `add_comment` can restrict mention side effects to current board members.
+    pub const COMMENT_MENTIONS_MEMBERS_ONLY: &str = "comment.mentions_members_only";
     /// Durable opt-in exec, webhook and fleet notifications.
     pub const INBOX_DELIVERY: &str = "inbox.delivery";
     /// Per-harness-session two-step hook cursors.
@@ -449,6 +451,7 @@ impl Manifest {
                 feature::COMMENT_DELETE,
                 feature::COMMENT_REACTIONS,
                 feature::COMMENT_IF_VERSION,
+                feature::COMMENT_MENTIONS_MEMBERS_ONLY,
                 feature::DELIVERY_URGENCY,
                 feature::DELIVERY_MAYBE_STARTED,
                 feature::DELIVERY_STATUS,

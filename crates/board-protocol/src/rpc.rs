@@ -1975,6 +1975,12 @@ pub struct AddCommentParams {
     )]
     #[cfg_attr(feature = "json-schema", schemars(with = "Option<AgentRef>"))]
     pub if_owner: Option<Option<AgentRef>>,
+    /// Restrict mention side effects to current board members for this write
+    /// (feature `comment.mentions_members_only`). Defaults to false.
+    #[serde(default, skip_serializing_if = "is_false")]
+    // MCP needs a feature check on the connection that sends this field.
+    #[cfg_attr(feature = "json-schema", schemars(skip))]
+    pub mentions_members_only: bool,
 }
 
 /// Parameters for `list_comments`.

@@ -5,9 +5,9 @@ use board_core::input::{
 };
 use board_core::input::{LabelPatch, NewLabel};
 use board_core::{
-    ActorRef, Board as DomainBoard, BoardId, BoardRef, Comment, CommentBody, CommentId,
-    CommentKind, Cursor, Event, Fingerprint, IdempotencyKey, ItemCard, ItemDetail, ItemId, ItemRef,
-    Page, PageRequest, Status, StatusId, StatusRef, StoreId, Timestamp,
+    ActorRef, Board as DomainBoard, BoardId, BoardRef, Comment, CommentBody, CommentId, Cursor,
+    Event, Fingerprint, IdempotencyKey, ItemCard, ItemDetail, ItemId, ItemRef, Page, PageRequest,
+    Status, StatusId, StatusRef, StoreId, Timestamp,
 };
 use board_core::{AgentId, ItemKind, Label, LabelId, LabelRef, StatusMessage};
 use board_daemon::{Board, DaemonMeta};
@@ -1009,17 +1009,15 @@ impl Store for GateStore {
     ) -> Result<Written<()>, StoreError> {
         self.inner.purge_description_revisions(ctx, item).await
     }
-    async fn add_comment(
+    async fn add_comment_with_options(
         &self,
         ctx: &WriteCtx,
         item: ItemId,
         body: CommentBody,
-        kind: CommentKind,
-        reply_to: Option<CommentId>,
-        precondition: Precondition,
+        options: board_store::CommentOptions,
     ) -> Result<Written<CommentAdded>, StoreError> {
         self.inner
-            .add_comment(ctx, item, body, kind, reply_to, precondition)
+            .add_comment_with_options(ctx, item, body, options)
             .await
     }
     async fn get_comment(&self, comment: CommentId) -> Result<Comment, StoreError> {

@@ -3900,16 +3900,19 @@ impl Board {
                     .map_err(map_store_error)?;
                 let written = self
                     .store
-                    .add_comment(
+                    .add_comment_with_options(
                         ctx,
                         item,
                         params.body,
-                        known_comment_kind(params.kind.unwrap_or(CommentKind::Comment))?,
-                        params.reply_to,
-                        Precondition {
-                            if_version: params.if_version,
-                            if_status: None,
-                            if_owner: params.if_owner.map(|owner| owner.map(|owner| owner.id)),
+                        board_store::CommentOptions {
+                            kind: known_comment_kind(params.kind.unwrap_or(CommentKind::Comment))?,
+                            reply_to: params.reply_to,
+                            precondition: Precondition {
+                                if_version: params.if_version,
+                                if_status: None,
+                                if_owner: params.if_owner.map(|owner| owner.map(|owner| owner.id)),
+                            },
+                            mentions_members_only: params.mentions_members_only,
                         },
                     )
                     .await

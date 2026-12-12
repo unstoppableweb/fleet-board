@@ -2733,6 +2733,7 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
         "if_version": 4,
         "item": "web#42",
         "kind": "progress",
+        "mentions_members_only": true,
         "reply_to": "cmt_0000000000000000000000000o"
       }
     },
@@ -8022,6 +8023,7 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
         "comment.delete",
         "comment.reactions",
         "comment.if_version",
+        "comment.mentions_members_only",
         "delivery.urgency",
         "delivery.maybe_started",
         "delivery.status",
