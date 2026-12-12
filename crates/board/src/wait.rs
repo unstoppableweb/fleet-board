@@ -15,7 +15,7 @@ use board_protocol::{
     rpc::{EventBatch, EventsAfterMethod, EventsAfterParams},
 };
 use futures::StreamExt as _;
-use std::time::Duration;
+use std::{future::Future, time::Duration};
 
 /// A task wait ended because the task or its board was deleted. The CLI
 /// reports it as `not_found` (exit 5); `board mcp` as `item_deleted`.
@@ -202,7 +202,7 @@ pub(crate) async fn watch(
     let item = ItemRef::Id(item_id);
     let mut seen = snapshot.cursor.seq;
     let mut resume = snapshot.cursor;
-    let replay_page = async |params| client.call::<EventsAfterMethod>(params).await;
+    let replay_page = move |params| client.call::<EventsAfterMethod>(params);
     loop {
         let stream = client.events(vec![BoardRef::Id(board_id)], None, Some(resume));
         futures::pin_mut!(stream);
@@ -254,7 +254,7 @@ pub(crate) async fn watch(
                             .await?
                             .cursor;
                         let replay = replay_target_events(
-                            &replay_page,
+                            replay_page,
                             ReplayProgress {
                                 after: departure_cursor,
                                 board_id: to.board_id,
@@ -279,7 +279,7 @@ pub(crate) async fn watch(
                                     .await?
                                     .cursor;
                                 if replay_target_events(
-                                    &replay_page,
+                                    replay_page,
                                     replay_progress,
                                     item_id,
                                     latest_cursor,
@@ -300,7 +300,7 @@ pub(crate) async fn watch(
                         };
                         let already_reset = replay_progress.reset;
                         let Some(progress) = replay_target_events(
-                            &replay_page,
+                            replay_page,
                             replay_progress,
                             item_id,
                             snapshot.cursor,
@@ -410,14 +410,17 @@ struct ReplayProgress {
     reset: bool,
 }
 
-async fn replay_target_events(
-    mut read_page: impl AsyncFnMut(EventsAfterParams) -> std::result::Result<EventBatch, ClientError>,
+async fn replay_target_events<Page>(
+    mut read_page: impl FnMut(EventsAfterParams) -> Page + Send,
     mut progress: ReplayProgress,
     item_id: ItemId,
     through: Cursor,
     condition: &Condition,
     missed: &MissedFlag,
-) -> Result<Option<ReplayProgress>> {
+) -> Result<Option<ReplayProgress>>
+where
+    Page: Future<Output = std::result::Result<EventBatch, ClientError>> + Send,
+{
     loop {
         if progress.reset || progress.after.seq.0 >= through.seq.0 {
             return Ok(Some(progress));
@@ -641,15 +644,15 @@ mod tests {
         let mut after = Vec::new();
         let missed = MissedFlag::default();
         let result = replay_target_events(
-            async |params| {
+            |params| {
                 after.push(params.after);
                 let reset = params.after != start;
-                Ok(EventBatch {
+                std::future::ready(Ok(EventBatch {
                     events: Vec::new(),
                     cursor: cursor(if reset { 2 } else { 1 }),
                     has_more: Some(!reset),
                     snapshot_required: Some(reset),
-                })
+                }))
             },
             ReplayProgress {
                 after: start,
