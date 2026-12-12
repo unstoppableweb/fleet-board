@@ -676,9 +676,11 @@ export default function WaitingView(props: WaitingViewProps): JSX.Element {
         <section class="waiting-gutter" aria-label="Waiting on you">
           <div class="waiting-gutter-head">
             <h2>Waiting on you</h2>
+            {"\n\n"}
             <span class="muted" data-testid="waiting-view-count">
               {countText({ items: rows(), more: listed().more })}
             </span>
+            {"\n\n"}
             <span class="spacer" />
             <Button size="sm" testid="waiting-refresh" onClick={refresh}>
               Refresh
@@ -740,6 +742,8 @@ export default function WaitingView(props: WaitingViewProps): JSX.Element {
                         data-ref={`${slug()}#${row().card.number}`}
                         onClick={() => select(row(), false)}
                       >
+                        {/* A blank line separates blocks when a reader joins their text. */}
+                        {"\n\n"}
                         {/* Line 1: the title takes the width; the board's slug gives way first, "#n" never. */}
                         <span class="waiting-row-line">
                           <span class="waiting-row-title">{redactText(row().card.title)}</span>
@@ -750,6 +754,7 @@ export default function WaitingView(props: WaitingViewProps): JSX.Element {
                             <span class="waiting-row-number">#{row().card.number}</span>
                           </span>
                         </span>
+                        {"\n\n"}
                         <span class="waiting-row-line">
                           <span class="waiting-row-meta">
                             <span class="waiting-row-asker">{askedBy(row().card) === null ? "asked" : redactText(`@${askedBy(row().card)}`)}</span>
@@ -762,6 +767,7 @@ export default function WaitingView(props: WaitingViewProps): JSX.Element {
                             <Show when={row().card.waiting_since}>{(since) => <> · {ago(since(), minuteNow())}</>}</Show>
                           </span>
                         </span>
+                        {"\n\n"}
                       </li>
                     );
                   }}

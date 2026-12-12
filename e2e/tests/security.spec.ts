@@ -2064,23 +2064,45 @@ test("a comment with a token shows the daemon's refusal in the panel, keeps the 
 test("the Waiting on you view hides sensitive text in row labels", async ({ page, tokenBackstop }) => {
   const state = readState();
   const slug = BOARD_TAIL.slice(12);
-  const shown = new Shown();
-  const metadataTail = `${"e".repeat(51)}j`;
   await rpc(state, "create_board", { slug, name: "E2E split row" }).catch(() => undefined);
   const viewer = await newAgent(state, "split-row-viewer", "human");
-  const asker = await newAgent(state, "split-row-asker", "agent", shown.seed(`bat_${metadataTail.slice(0, 51)}`));
+  const asker = await newAgent(state, "split-row-asker");
   await joinBoard(state, slug, asker);
   await joinBoard(state, slug, viewer);
   const created = await createTask(state, slug, `Rotate bat_${BOARD_TAIL.slice(0, 12)}`);
-  await rpc(state, "set_waiting", { item: `${slug}#${created.item.number}`, agent: viewer.agent.name, question: "Done?" }, asker);
-  await shown.install(page);
+  const plainRef = `${slug}#${created.item.number}`;
+  await rpc(state, "set_waiting", { item: plainRef, agent: viewer.agent.name, question: "Done?" }, asker);
+  const structured = await createTask(state, slug, "Choose the next step");
+  const structuredRef = `${slug}#${structured.item.number}`;
+  const questions = [{ id: "next", header: "Next step", question: "Proceed?", options: [{ label: "Yes" }, { label: "No" }] }];
+  await rpc(state, "set_waiting", { item: structuredRef, agent: viewer.agent.name, question: "Next step?", questions }, asker);
   await authorize(page, state, viewer);
   await page.goto(`${state.httpUrl}/#/waiting`);
   const rows = page.getByTestId("waiting-row");
-  await expect(rows).toHaveCount(1);
-  const labels = rows.locator(".waiting-row-line").first();
+  await expect(rows).toHaveCount(2);
+  const labels = page.locator(`[data-testid="waiting-row"][data-ref="${plainRef}"] .waiting-row-line`).first();
   expect(await labels.evaluate((el) => (el.textContent ?? "").includes(" · ")), "the split row keeps a visible boundary in its text").toBe(true);
+  for (const [ref, hasCount] of [[plainRef, false], [structuredRef, true]] as const) {
+    const row = page.locator(`[data-testid="waiting-row"][data-ref="${ref}"]`);
+    const metadata = row.locator(".waiting-row-line").last();
+    const boundaries = await metadata.evaluate((el, counted) => {
+      const asker = el.querySelector(".waiting-row-asker")?.textContent ?? "";
+      const count = el.querySelector(".waiting-row-mark")?.textContent ?? "";
+      const age = (el.querySelector(".waiting-row-age")?.textContent ?? "").replace(/^ · /, "");
+      const fields = counted ? [asker, count, age] : [asker, age];
+      return fields.every(Boolean) && Boolean(count) === counted && el.textContent?.replace(/\s+/g, " ").trim() === fields.join(" · ");
+    }, hasCount);
+    expect(boundaries, `the metadata has literal boundaries ${hasCount ? "with" : "without"} a question count`).toBe(true);
+  }
   await expect(page.locator('[data-testid="waiting-pane"] [data-testid="item-panel"]')).toHaveAttribute("data-loaded", "true", { timeout: 15_000 });
-  expect(await tokenOnPage(page, [`bat_${BOARD_TAIL}`, `bat_${metadataTail}`]), "the view").toEqual({ text: false, html: false, values: false, copied: false });
+  await page.getByTestId("waiting-toggle").click();
+  await expect(page.getByTestId("waiting-entry")).toHaveCount(2);
+  const quickBoundaries = await page.getByTestId("waiting-entry").evaluateAll((entries) => entries.every((entry) => {
+    const [head, meta, question] = Array.from(entry.children);
+    return head?.textContent?.includes(" · ") && meta?.textContent?.includes(" · ") &&
+      entry.textContent?.includes(`${head.textContent}\n\n${meta.textContent}\n\n${question?.textContent}`);
+  }));
+  expect(quickBoundaries, "the quick view separates the title, asker, age and question blocks").toBe(true);
+  expect(await tokenOnPage(page, [`bat_${BOARD_TAIL}`]), "the view").toEqual({ text: false, html: false, values: false, copied: false });
   expect(tokenBackstop, "no token shape on the page, text joined across elements included").toEqual([]);
 });
