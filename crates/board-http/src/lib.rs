@@ -10,6 +10,7 @@ compile_error!(
 
 mod assets;
 mod deadline;
+mod wiki;
 // Some `mcp` items are `pub` only so `test_support` can re-export them; a
 // build without `test-support` does not reach them.
 #[cfg_attr(
@@ -399,6 +400,7 @@ fn router_with(
     router
         .route(PATH_HELLO, get(hello))
         .route(PATH_RPC, post(rpc))
+        .route(board_protocol::wiki::PATH_WIKI_WRITE, post(wiki::write))
         .route(PATH_ATTACHMENTS, put(upload_attachment))
         .route(PATH_ATTACHMENT_CONTENT, get(download_attachment))
         .route(PATH_EVENTS, get(events))

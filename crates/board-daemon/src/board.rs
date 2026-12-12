@@ -17,7 +17,7 @@ use board_core::{
     ActivityQuery, ActivityScope, ActorRef, Agent, AgentId, AgentKind, AgentLookup, AgentPatch,
     AgentState, BoardRef, BoardWatchLevel, CommentKind, Cursor, DeliveryChannelRegistration,
     DeliveryReach, Description, Fingerprint, ItemRef, Link, LinkKind, NewAgent, PageRequest,
-    Presence, PresenceState, Priority, StatusCategory, Timestamp, TokenDigest,
+    Presence, PresenceState, Priority, StatusCategory, Timestamp, TokenDigest, WikiLimits,
     input::{
         BoardPatch, ClaimItem, ClaimNext, ItemPatch, ItemQuery, MarkDuplicate, MoveTo, NewBoard,
         NewItem, NewStatus, Position, Precondition, ReleaseItem, SetOwner, SetSubscriptionLevel,
@@ -84,6 +84,7 @@ pub struct Board {
     pub(crate) delivery_counts: Arc<crate::delivery::DeliveryCounts>,
     pub(crate) message_rate: Arc<Mutex<crate::message_rate::MessageRate>>,
     attachments: Option<Arc<AttachmentService>>,
+    wiki_limits: WikiLimits,
     /// Whether `/mcp` is served (`boardd --mcp-http`).
     mcp_http: bool,
     /// Whether MCP Events are served (`boardd --mcp-events`).
@@ -423,6 +424,7 @@ impl Board {
             delivery_counts: Arc::default(),
             message_rate: Arc::new(Mutex::new(crate::message_rate::MessageRate::default())),
             attachments: None,
+            wiki_limits: WikiLimits::default(),
             mcp_http: false,
             mcp_events: false,
             #[cfg(feature = "test-support")]
@@ -564,12 +566,25 @@ impl Board {
         self.attachments.as_ref()
     }
 
+    /// Sets the validated limits for the paired wiki vaults.
+    #[must_use]
+    pub fn with_wiki_limits(mut self, limits: WikiLimits) -> Self {
+        self.wiki_limits = limits;
+        self
+    }
+
+    /// Limits shared by the raw write route and the Store transaction.
+    pub fn wiki_limits(&self) -> WikiLimits {
+        self.wiki_limits
+    }
+
     /// Builds the manifest for this daemon's configured features.
     pub fn manifest(&self) -> Manifest {
         let mut manifest = Manifest::current_with_presence_window(self.presence_window_secs());
         if let Some(attachments) = &self.attachments {
             let limits = attachments.limits();
             manifest.limits = Some(ManifestLimits {
+                wiki_max_page_bytes: None,
                 attachment_max_bytes: Some(limits.max_bytes),
                 attachment_board_quota_bytes: Some(limits.quota_bytes),
                 attachment_total_bytes: Some(limits.total_quota_bytes),
@@ -616,6 +631,9 @@ impl Board {
                     "list_attachments" | "get_attachment" | "delete_attachment" | "backup"
                 )
             });
+        }
+        if let Some(limits) = &mut manifest.limits {
+            limits.wiki_max_page_bytes = Some(self.wiki_limits.max_page_bytes());
         }
         if self.mcp_http {
             manifest.features.push(feature::MCP_HTTP.to_owned());
@@ -5070,7 +5088,7 @@ pub fn store_error_class(error: &StoreError) -> &'static str {
         StoreError::Conflict(_) => "conflict",
         StoreError::Forbidden(_) => "forbidden",
         StoreError::LocalAdminRequired => "local_admin_required",
-        StoreError::Invalid(_) => "invalid",
+        StoreError::Invalid(_) | StoreError::TokenInText { .. } => "invalid",
         StoreError::SnapshotRequired => "snapshot_required",
         StoreError::Unavailable(_) => "unavailable",
         StoreError::QueryBudget(_) => "query_budget",
@@ -5093,6 +5111,7 @@ pub fn map_store_error(error: StoreError) -> ApiError {
         ),
         StoreError::LocalAdminRequired => admin_required(),
         StoreError::Invalid(message) => ApiError::invalid_request(message),
+        StoreError::TokenInText { field } => ApiError::token_in_text(field),
         StoreError::SnapshotRequired => {
             ApiError::snapshot_required("event cursor is no longer valid; take a fresh snapshot")
         }

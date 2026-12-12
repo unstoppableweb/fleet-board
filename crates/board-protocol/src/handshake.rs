@@ -200,6 +200,8 @@ pub mod feature {
     pub const BOARD_INSTRUCTIONS_EDIT: &str = "board.instructions_edit";
     /// The daemon supports file attachment metadata and content routes.
     pub const ATTACHMENTS: &str = "attachments";
+    /// The raw Markdown wiki write route is available.
+    pub const WIKI_WRITE: &str = "wiki.write";
     /// `get_unified_column` lists one status category's tasks across boards
     /// in priority, board, status and rank order, keyset-paged.
     pub const BOARD_UNIFIED_COLUMN: &str = "board.unified_column";
@@ -284,6 +286,9 @@ pub mod feature {
 /// Configured daemon limits, when supplied by the daemon.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManifestLimits {
+    /// Maximum UTF-8 Markdown bytes in one wiki page or write body.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wiki_max_page_bytes: Option<u64>,
     /// Maximum permitted size of one attachment, in bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attachment_max_bytes: Option<u64>,
@@ -407,6 +412,7 @@ impl Manifest {
                 feature::ACTIVITY,
                 feature::ITEM_OWNER_GUARD,
                 feature::ATTACHMENTS,
+                feature::WIKI_WRITE,
                 feature::DELIVERY_RECOVERY,
                 feature::DELIVERY_SUMMARY,
                 feature::ITEM_OWNER_ACTIVITY,
@@ -459,6 +465,7 @@ impl Manifest {
             .collect(),
             events,
             limits: Some(ManifestLimits {
+                wiki_max_page_bytes: Some(board_core::limits::DEFAULT_WIKI_PAGE_BYTES),
                 attachment_max_bytes: None,
                 attachment_board_quota_bytes: None,
                 attachment_total_bytes: None,
