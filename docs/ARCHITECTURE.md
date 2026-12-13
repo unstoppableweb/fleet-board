@@ -1925,11 +1925,12 @@ Download: `GET /api/v1/attachments/{id}/content`, 200 with the bytes streamed.
     expiration. A refresh failure pauses metadata requests for one second
     and preserves an unexpired credential until GCS rejects it. A 401
     invalidates the rejected credential and permits one retry with the
-    current credential. A second 401 invalidates that credential, pauses
-    refreshes and ends the request. The provider refuses credentials
-    matching a rejected digest and clears those digests when it caches a
-    different credential. The upload retry starts at byte zero and
-    resolves the credential after the bucket check.
+    current credential. A second 401 invalidates that credential and ends
+    the request. That invalidation pauses refreshes when a new rejection
+    leaves the cache without a valid credential. The provider refuses
+    credentials matching a rejected digest and clears those digests when
+    it caches a different credential. The upload retry starts at byte zero
+    and resolves the credential after the bucket check.
     Fixtures can use a static token or an unsigned emulator endpoint.
   - **Secrets.** The backend logs nothing. The bearer token goes only in the
     `Authorization` header, and `Debug` does not show it. An error carries

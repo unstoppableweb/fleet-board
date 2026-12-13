@@ -1542,20 +1542,6 @@ async fn stage_uses_private_file_and_cleans_up() -> Result<(), BlobError> {
     assert_eq!(body.len(), bytes.len() - 5);
     assert_eq!(files(), Vec::<path::PathBuf>::new());
 
-    let (mut writer, mut reader) = tokio::io::duplex(16);
-    let mut stage = Box::pin(store.stage(&mut reader, cap));
-    tokio::select! {
-        result = &mut stage => panic!("staging completed: {result:?}"),
-        written = tokio::time::timeout(Duration::from_secs(5), writer.write_all(&[0; 32])) => {
-            written.expect("staging reads the input").expect("write to reader");
-        }
-    }
-    #[cfg(unix)]
-    assert_eq!(files(), Vec::<path::PathBuf>::new());
-    drop(stage);
-    #[cfg(unix)]
-    assert_eq!(files(), Vec::<path::PathBuf>::new());
-
     let staged = store.stage(&mut bytes.as_slice(), cap).await?;
     let weak = fixture_gcs_staged_file(&staged).expect("staging handle");
     store.discard(staged).await;
@@ -1798,6 +1784,27 @@ async fn retry_unauthorized_invalidates_the_replacement() -> Result<(), BlobErro
     assert_eq!(server.bucket().requests, requests);
     assert_eq!(server.bucket().metadata_fetches, 3);
     assert!(matches!(listed, Err(BlobError::Unavailable(_))));
+    Ok(())
+}
+
+#[tokio::test]
+async fn duplicate_unauthorized_keeps_the_original_cooldown() -> Result<(), BlobError> {
+    let server = Server::start().await;
+    let provider = GcpMetadataTokenProvider::for_emulator(&server.base).await?;
+    let first = provider.token(None).await?;
+    let replacement = provider.token(Some(&first)).await?;
+    provider.invalidate(&replacement).await;
+    assert!(matches!(
+        provider.token(None).await,
+        Err(BlobError::Unavailable(_))
+    ));
+    assert_eq!(server.bucket().metadata_fetches, 2);
+
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    provider.invalidate(&replacement).await;
+    let current = provider.token(None).await?;
+    assert_ne!(current, replacement);
+    assert_eq!(server.bucket().metadata_fetches, 3);
     Ok(())
 }
 

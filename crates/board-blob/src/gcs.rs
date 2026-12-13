@@ -171,10 +171,15 @@ struct TokenCache {
 }
 
 impl TokenCache {
-    fn reject(&mut self, rejected: &str) {
-        self.rejected
+    fn reject(&mut self, rejected: &str, now: Instant) -> bool {
+        let inserted = self
+            .rejected
             .insert(Sha256::digest(rejected.as_bytes()).into());
-        self.current.take_if(|current| &*current.token == rejected);
+        let removed = self
+            .current
+            .take_if(|current| &*current.token == rejected)
+            .is_some();
+        removed || (inserted && self.valid_at(now).is_none())
     }
 
     fn valid_at(&self, now: Instant) -> Option<&CachedToken> {
@@ -276,10 +281,10 @@ impl BearerTokenProvider for GcpMetadataTokenProvider {
     async fn token(&self, rejected: Option<&Arc<str>>) -> Result<Arc<str>, BlobError> {
         // One task holds the refresh lock for the bounded token request.
         let mut cache = self.cached.lock().await;
-        if let Some(rejected) = rejected {
-            cache.reject(rejected);
-        }
         let now = Instant::now();
+        if let Some(rejected) = rejected {
+            cache.reject(rejected, now);
+        }
         if let Some(current) = cache.valid_at(now)
             && (rejected.is_some() || now < current.refresh_at)
         {
@@ -318,8 +323,10 @@ impl BearerTokenProvider for GcpMetadataTokenProvider {
 
     async fn invalidate(&self, rejected: &str) {
         let mut cache = self.cached.lock().await;
-        cache.reject(rejected);
-        cache.retry_at = Instant::now().checked_add(TOKEN_FAILURE_COOLDOWN);
+        let now = Instant::now();
+        if cache.reject(rejected, now) {
+            cache.retry_at = now.checked_add(TOKEN_FAILURE_COOLDOWN);
+        }
     }
 }
 
@@ -852,6 +859,9 @@ impl BlobStore for GcsBlobStore {
         })
         .await
         .map_err(|_| unavailable("blob staging task failed"))??;
+        #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+        let _ = tests::STAGING_INODE
+            .try_with(|inode| inode.set(file.metadata().ok().map(|meta| meta.ino())));
         let mut file = File::from_std(file);
         let mut reader = body.take(max_bytes.saturating_add(1));
         let mut hasher = Sha256::new();
@@ -1616,6 +1626,90 @@ mod tests {
         soft_delete_policy_required, unix_nanos, validate_bucket, validate_endpoint,
     };
     use serde_json::json;
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    tokio::task_local! {
+        pub(super) static STAGING_INODE: std::cell::Cell<Option<u64>>;
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn open_staging_handles(inode: u64) -> usize {
+        use std::os::unix::fs::MetadataExt;
+
+        std::fs::read_dir("/dev/fd")
+            .expect("open descriptors")
+            .filter_map(Result::ok)
+            .filter_map(|entry| entry.path().metadata().ok())
+            .filter(|meta| meta.is_file() && meta.nlink() == 0 && meta.ino() == inode)
+            .count()
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn cancelled_stage_releases_its_open_handle() {
+        use std::{cell::Cell, time::Duration};
+
+        use tokio::io::AsyncWriteExt;
+
+        let store = super::GcsBlobStore {
+            client: reqwest::Client::new(),
+            config: super::GcsConfig::without_auth(
+                "https://example.invalid/".parse().expect("endpoint"),
+                "fixture-bucket",
+                "workspace".parse().expect("workspace"),
+            ),
+        };
+        let (mut writer, mut reader) = tokio::io::duplex(16);
+        STAGING_INODE.scope(Cell::new(None), async {
+            let mut stage = Box::pin(crate::BlobStore::stage(&store, &mut reader, 64));
+            tokio::select! {
+                result = &mut stage => panic!("staging completed: {result:?}"),
+                written = tokio::time::timeout(Duration::from_secs(5), writer.write_all(&[0; 32])) => {
+                    written.expect("staging reads the input").expect("write to reader");
+                }
+            }
+            let inode = STAGING_INODE.with(|inode| inode.get().expect("staging inode"));
+            assert_eq!(open_staging_handles(inode), 1);
+            drop(stage);
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while open_staging_handles(inode) != 0 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("cancelled staging releases its file");
+            assert_eq!(open_staging_handles(inode), 0);
+        }).await;
+    }
+
+    #[tokio::test]
+    async fn stale_unauthorized_does_not_pause_refresh_for_the_current_token() {
+        use std::{
+            sync::Arc,
+            time::{Duration, Instant},
+        };
+
+        use super::{BearerTokenProvider, CachedToken, GcpMetadataTokenProvider};
+
+        let endpoint = "http://127.0.0.1/".parse().expect("metadata endpoint");
+        let provider = GcpMetadataTokenProvider::for_emulator(&endpoint)
+            .await
+            .expect("metadata provider");
+        let now = Instant::now();
+        let current = Arc::from("fixture-current");
+        provider.cached.lock().await.current = Some(CachedToken {
+            token: Arc::clone(&current),
+            refresh_at: now,
+            expires_at: now + Duration::from_secs(60),
+        });
+        provider.invalidate("fixture-old").await;
+        let cache = provider.cached.lock().await;
+        assert_eq!(cache.retry_at, None);
+        assert_eq!(
+            cache.valid_at(now).map(|token| &token.token),
+            Some(&current)
+        );
+    }
 
     #[cfg(unix)]
     #[test]
