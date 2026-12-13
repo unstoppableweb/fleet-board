@@ -1080,15 +1080,39 @@ struct HttpBackend {
     hosted_stream: bool,
     /// The reply's unread budget, shared with the guard (R1-D01).
     unread: crate::UnreadBudget,
-    /// The last private position of this stream's wake scan, with the watch
-    /// and the grant snapshot it scans for. A later wake with the same watch
-    /// and the same grants resumes there.
+    /// The last private position of this stream's wake scan, with the watch,
+    /// the grant snapshot and the grant watch it scans for.
     wake_scan: Mutex<Option<WakeScan>>,
 }
 
-/// A saved wake scan position: the watch, the caller's grant snapshot at
-/// the start of the scan, and the private position.
-type WakeScan = (LogWatch, Option<HashSet<BoardId>>, board_core::Cursor);
+/// A saved wake scan position.
+struct WakeScan {
+    /// The log watch of the scan.
+    watch: LogWatch,
+    /// The caller's grant snapshot at the start of the scan.
+    grants: Option<HashSet<BoardId>>,
+    /// Registered before that snapshot: the store sets it before a later
+    /// end of any grant of the caller commits.
+    revoked: Option<Arc<AtomicBool>>,
+    /// The private position.
+    position: board_core::Cursor,
+}
+
+impl WakeScan {
+    /// The saved position, for a scan of `watch` with `grants` and no grant
+    /// of the caller ended since the saved scan started.
+    fn resume(
+        &self,
+        watch: &LogWatch,
+        grants: Option<&HashSet<BoardId>>,
+    ) -> Option<board_core::Cursor> {
+        let ended = self
+            .revoked
+            .as_ref()
+            .is_some_and(|revoked| revoked.load(Ordering::Acquire));
+        (self.watch == *watch && self.grants.as_ref() == grants && !ended).then_some(self.position)
+    }
+}
 
 /// What the calls of one `/mcp` request did: a keyed replay, a write (a
 /// first-run mutation, or a failed mutation, which can follow its commit)
@@ -2091,6 +2115,19 @@ impl Backend for HttpBackend {
                 let mut filter = self.board.event_filter(boards, &self.auth.actor()).await?;
                 filter.item = item;
                 let mut feed = self.board.store().feed();
+                // Registered before the grant snapshot, so a later end of a
+                // grant sets it before the end commits.
+                let revoked = if let Some(member) = filter.member {
+                    Some(
+                        self.board
+                            .store()
+                            .watch_event_grants(member, &[])
+                            .await
+                            .map_err(wake_error)?,
+                    )
+                } else {
+                    None
+                };
                 let mut grants = if let Some(member) = filter.member {
                     Some(
                         self.board
@@ -2106,13 +2143,13 @@ impl Backend for HttpBackend {
                 // on from its private position: the stream wakes only for a
                 // row that it can read. The stream keeps the position, and
                 // the wake after a heartbeat resumes the scan there while the
-                // grant snapshot is the same. Other grants start the scan
-                // again at the watch's own position.
+                // grant snapshot is the same and no grant of the caller ended.
+                // Any other wake starts the scan again at the watch's own
+                // position.
                 let saved = self
                     .wake_scan()
                     .as_ref()
-                    .filter(|(watched, granted, _)| *watched == key && *granted == grants)
-                    .map(|(_, _, position)| *position);
+                    .and_then(|scan| scan.resume(&key, grants.as_ref()));
                 let mut position = saved.unwrap_or(after);
                 let read = loop {
                     let read = self
@@ -2127,7 +2164,12 @@ impl Backend for HttpBackend {
                             ..
                         }) if events.is_empty() => {
                             position = *next;
-                            *self.wake_scan() = Some((key.clone(), grants.clone(), position));
+                            *self.wake_scan() = Some(WakeScan {
+                                watch: key.clone(),
+                                grants: grants.clone(),
+                                revoked: revoked.clone(),
+                                position,
+                            });
                         }
                         // The cache does not hold the saved position: the
                         // scan starts again at the watch's own position.

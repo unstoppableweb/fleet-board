@@ -3172,8 +3172,8 @@ appends `comment_revisions_purged` when it removed anything.
   evicts the least recently used caller slot.
   An evicted token, a restart, or a scope mismatch returns `snapshot_required`.
   When eviction removes a page's own token before the response, a page that
-  delivered events returns its last delivered durable cursor, and a page
-  with no event returns `snapshot_required`. A replay scan that stops at
+  delivered events and withheld none returns its last delivered durable
+  cursor. Any other page returns `snapshot_required`. A replay scan that stops at
   its deadline issues no token.
   Re-read a snapshot for polling, or restart activity or history at the first
   page. Keep polling with a private cursor until a durable cursor is available
@@ -3188,9 +3188,10 @@ appends `comment_revisions_purged` when it removed anything.
   membership events, for all-board and selected-board streams. A wake read
   that stops at its deadline with no authorized row continues from its
   private position, so an idle stream does not wake for withheld rows. The
-  stream keeps that position with the caller's grant snapshot. The wake
-  after a heartbeat resumes there while the grants are the same, and starts
-  again at the stream's cursor after a grant change.
+  stream keeps that position with the caller's grant snapshot and a grant
+  watch registered before the snapshot. The wake after a heartbeat resumes
+  there only with the same grants and no ended grant of the caller since
+  the snapshot. Any other wake starts again at the stream's cursor.
   The hosted Unified view uses all-board SSE and
   polling above 200 loaded boards. It checks the grant list every 15 s
   while that fallback runs and reloads a board on a new grant for the viewer. An inbox stream reads only the authenticated

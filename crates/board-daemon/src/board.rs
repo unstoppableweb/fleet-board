@@ -4410,9 +4410,13 @@ impl Board {
                 {
                     Ok(cursor) => cursor.unwrap_or(delivered),
                     // An evicted continuation: a page that delivered events
-                    // resumes after the last one. A page with no event asks
-                    // for a snapshot.
-                    Err(StoreError::SnapshotRequired) if !events.is_empty() => delivered,
+                    // and withheld none resumes after the last one. Any other
+                    // page asks for a snapshot.
+                    Err(StoreError::SnapshotRequired)
+                        if !events.is_empty() && snapshot_required.is_none() =>
+                    {
+                        delivered
+                    }
                     Err(error) => return Err(events_read_error(error)),
                 };
                 value(&EventBatch {
