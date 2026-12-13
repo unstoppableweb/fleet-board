@@ -89,6 +89,8 @@ struct Wire {
     #[serde(default, skip_serializing_if = "Targets::is_empty")]
     targets: Targets,
     pos: Cursor,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    gap: bool,
 }
 
 /// A decoded, checked event cursor.
@@ -101,6 +103,9 @@ pub(crate) struct EventCursor {
     pub(crate) targets: Targets,
     /// The position in the board or inbox log.
     pub(crate) pos: Cursor,
+    /// A reported gap whose continuation pages have not delivered an event
+    /// yet: `pos` can fall back to before the withheld event.
+    gap: bool,
 }
 
 /// The hash that binds a cursor to an event type and its normalized
@@ -134,6 +139,7 @@ impl EventCursor {
             filter: filter_hash(parsed),
             targets,
             pos,
+            gap: false,
         }
     }
 
@@ -150,7 +156,21 @@ impl EventCursor {
             filter: self.filter.clone(),
             targets: self.targets.clone(),
             pos,
+            gap: false,
         }
+    }
+
+    /// The same subscription at `pos`, with its reported gap still open.
+    pub(crate) fn in_gap(&self, pos: Cursor) -> Self {
+        Self {
+            gap: true,
+            ..self.at(pos)
+        }
+    }
+
+    /// Whether a reported gap is still open at this cursor.
+    pub(crate) fn gap_open(&self) -> bool {
+        self.gap
     }
 
     pub(crate) fn encode(&self) -> String {
@@ -161,6 +181,7 @@ impl EventCursor {
             filter: self.filter.clone(),
             targets: self.targets.clone(),
             pos: self.pos,
+            gap: self.gap,
         };
         BASE64URL_NOPAD.encode(serde_json::to_string(&wire).unwrap_or_default().as_bytes())
     }
@@ -200,6 +221,7 @@ impl EventCursor {
             filter: wire.filter,
             targets: wire.targets,
             pos: wire.pos,
+            gap: wire.gap,
         })
     }
 }

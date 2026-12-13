@@ -2074,24 +2074,40 @@ impl Backend for HttpBackend {
                 let mut filter = self.board.event_filter(boards, &self.auth.actor()).await?;
                 filter.item = item;
                 let mut feed = self.board.store().feed();
-                let mut grants =
-                    if let Some(member) = filter.member.filter(|_| filter.boards.is_empty()) {
-                        Some(
-                            self.board
-                                .store()
-                                .board_memberships(member, &[])
-                                .await
-                                .map_err(wake_error)?,
-                        )
-                    } else {
-                        None
-                    };
-                match self
-                    .board
-                    .store()
-                    .events_after_page(&after, &filter, 1)
-                    .await
-                {
+                let mut grants = if let Some(member) = filter.member {
+                    Some(
+                        self.board
+                            .store()
+                            .board_memberships(member, &[])
+                            .await
+                            .map_err(wake_error)?,
+                    )
+                } else {
+                    None
+                };
+                // A scan that stops at its deadline inside withheld rows goes
+                // on from its private position: the stream wakes only for a
+                // row that it can read, never for the same withheld rows.
+                let mut after = after;
+                let read = loop {
+                    let read = self
+                        .board
+                        .store()
+                        .events_after_page(&after, &filter, 1)
+                        .await;
+                    if let Ok(board_store::EventScan {
+                        events,
+                        continuation: Some(next),
+                        ..
+                    }) = &read
+                        && events.is_empty()
+                    {
+                        after = *next;
+                        continue;
+                    }
+                    break read;
+                };
+                match read {
                     Ok(page) if page.events.is_empty() && page.continuation.is_none() => loop {
                         match feed.recv().await {
                             Ok(event) if filter.matches_access_loss(&event) => break true,

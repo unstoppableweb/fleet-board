@@ -3134,7 +3134,8 @@ appends `comment_revisions_purged` when it removed anything.
   `get_item` and reads new partial cards before it displays them.
   If a withheld cross-board event concerns a visible board, SSE sends a
   `snapshot_required` reset and closes. The reset carries no board or item
-  identifiers. A stream also resets or closes when access to a selected board
+  identifiers. Its cursor is a head read after the grant check, not the
+  cursor of the withheld event. A stream also resets or closes when access to a selected board
   ends. SSE and HTTP MCP check selected and referenced boards before handoff.
   The store registers a scoped watch before each check and flags matching
   grant losses before commit. A flagged watch closes the stream or withholds
@@ -3153,6 +3154,10 @@ appends `comment_revisions_purged` when it removed anything.
   decision. SSE replay that stops as `query_busy` or `query_budget` sends a
   `snapshot_required` reset. When an MCP poll ends at a withheld event at the
   end of the log, its gap ends at the head that it reads after the scan.
+  When more pages follow the gap, the MCP cursor keeps the gap open until a
+  page delivers an event. A page of an open gap that reaches the end of the
+  log with no event moves to a head that it reads before the scan, never
+  back before the withheld event.
   SQLite issues private scan continuations for these pages. The token binds
   the authenticated caller and the selectors, including order, kinds and
   bounds where applicable. The token keeps the existing cursor format and
@@ -3163,6 +3168,9 @@ appends `comment_revisions_purged` when it removed anything.
   A caller evicts its own oldest positions. At the caller limit, admission
   evicts the least recently used caller slot.
   An evicted token, a restart, or a scope mismatch returns `snapshot_required`.
+  When eviction removes a page's own token before the response, the page
+  returns its last delivered durable cursor. A replay scan that stops at its
+  deadline issues no token.
   Re-read a snapshot for polling, or restart activity or history at the first
   page. Keep polling with a private cursor until a durable cursor is available
   for `Last-Event-ID`. If a private poll reaches the end with no events, its
@@ -3172,8 +3180,11 @@ appends `comment_revisions_purged` when it removed anything.
   selectors when `has_more` is true.
   The live hub skips events on boards outside the caller's grants before
   it queues frames. HTTP MCP checks selected boards before it resumes a
-  stream. Its all-board wake filter uses a grant snapshot and updates it
-  from membership events. The hosted Unified view uses all-board SSE and
+  stream. Its wake filter uses a grant snapshot and updates it from
+  membership events, for all-board and selected-board streams. A wake read
+  that stops at its deadline with no authorized row continues from its
+  private position, so an idle stream does not wake for withheld rows.
+  The hosted Unified view uses all-board SSE and
   polling above 200 loaded boards. It checks the grant list every 15 s
   while that fallback runs and reloads a board on a new grant for the viewer. An inbox stream reads only the authenticated
   agent's inbox.

@@ -99,7 +99,13 @@ impl Continuations {
         delivered: Cursor,
     ) -> Result<Cursor> {
         let scope = Scope::Poll(filter.clone());
-        let (position, previous) = self.cached_position(token, &scope)?;
+        // A token evicted after its scan leaves the page its last delivered
+        // durable cursor, which the next page resumes after.
+        let (position, previous) = match self.cached_position(token, &scope) {
+            Ok(found) => found,
+            Err(StoreError::SnapshotRequired) => return Ok(delivered),
+            Err(error) => return Err(error),
+        };
         if delivered == previous {
             return Ok(token);
         }
@@ -156,6 +162,24 @@ impl Continuations {
             scope,
         });
         Ok(token)
+    }
+
+    #[cfg(feature = "test-support")]
+    pub(crate) fn len(&self) -> usize {
+        self.0.lock().map_or(0, |cache| {
+            cache
+                .callers
+                .values()
+                .map(|caller| caller.entries.len())
+                .sum()
+        })
+    }
+
+    #[cfg(feature = "test-support")]
+    pub(crate) fn clear(&self) {
+        if let Ok(mut cache) = self.0.lock() {
+            cache.callers.clear();
+        }
     }
 
     pub(crate) fn page_after(
