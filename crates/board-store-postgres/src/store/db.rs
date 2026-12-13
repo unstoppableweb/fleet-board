@@ -1,7 +1,10 @@
 //! Statement helpers, the write transaction, idempotent replay and the event
 //! log. The SQLite store's `db` module is the behavior this one follows.
 
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicI64, Ordering},
+};
 
 use board_core::{
     ActorRef, AgentId, Board, BoardId, ConflictReason, Cursor, Event, EventBody, EventTag, Seq,
@@ -161,12 +164,23 @@ type ToSqlResult = std::result::Result<IsNull, Box<dyn std::error::Error + Sync 
 pub(crate) struct Conn<'a, 'c> {
     tx: &'a mut Tx<'c>,
     schema: &'a str,
+    test_clock: Option<&'a AtomicI64>,
 }
 
 impl<'a, 'c> Conn<'a, 'c> {
     pub(crate) fn new(tx: &'a mut Tx<'c>, schema: &'a str) -> Self {
-        Self { tx, schema }
+        Self {
+            tx,
+            schema,
+            test_clock: None,
+        }
     }
+
+    pub(super) fn with_test_clock(mut self, clock: &'a AtomicI64) -> Self {
+        self.test_clock = Some(clock);
+        self
+    }
+
     fn sql(&self, sql: &str) -> String {
         // The schema name is a checked plain identifier (`open_runtime`).
         sql.replace("@.", &format!("\"{}\".", self.schema))
@@ -295,6 +309,7 @@ pub(super) fn write_once<T: Serialize>(
     client: &mut PgClient,
     (schema, store_id): (&str, StoreId),
     (ctx, admin_grants_only, scope): (&WriteCtx, bool, Option<&Scope>),
+    test_clock: impl FnOnce() -> Option<Timestamp>,
     f: impl FnOnce(&mut Mutation<'_, '_>) -> Result<T>,
 ) -> Result<Outcome> {
     let mut tx = client
@@ -319,7 +334,8 @@ pub(super) fn write_once<T: Serialize>(
             .ok_or_else(|| StoreError::Internal("write lock row missing".into()))?;
     }
     same_workspace(&mut c, store_id)?;
-    let now_at_write = authorize_write(&mut c, ctx)?;
+    let clock = test_clock().unwrap_or_else(Timestamp::now);
+    let now_at_write = authorize_at(&mut c, ctx, clock)?;
     // Retention uses the caller's time and runs before the replay lookup,
     // so an expired key can be used again.
     c.exec(
@@ -374,7 +390,7 @@ pub(super) fn write_once<T: Serialize>(
             let agent = ctx.actor.id().ok_or(StoreError::Unauthorized)?;
             let stored = match proof {
                 Some(proof) => hosted::remember(proof, m.checked_boards, value.clone())?,
-                None => encode(&value)?,
+                None => hosted::remember_plain(&value)?,
             };
             #[rustfmt::skip]
             let params: Params<'_> = &[
@@ -399,12 +415,22 @@ pub(super) fn write_once<T: Serialize>(
     Ok(outcome)
 }
 
-/// The same transaction checks the credential and applies the write, so a
-/// request cannot outlive the token it was sent with. Returns the time of
-/// the write's eligibility checks: the later of the request time and the
-/// clock read under the workspace write lock.
+pub(super) fn clock_override(clock: &AtomicI64) -> Option<Timestamp> {
+    let time = clock.load(Ordering::Relaxed);
+    (time != i64::MIN).then_some(Timestamp(time))
+}
+
+/// Checks scoped replay credentials against the request and daemon clocks.
 pub(crate) fn authorize_write(c: &mut Conn<'_, '_>, ctx: &WriteCtx) -> Result<Timestamp> {
-    let authorize_at = ctx.now.max(Timestamp::now());
+    let clock = c
+        .test_clock
+        .and_then(clock_override)
+        .unwrap_or_else(Timestamp::now);
+    authorize_at(c, ctx, clock)
+}
+
+fn authorize_at(c: &mut Conn<'_, '_>, ctx: &WriteCtx, clock: Timestamp) -> Result<Timestamp> {
+    let authorize_at = ctx.now.max(clock);
     let board_core::ActorRef::Agent {
         agent,
         token_digest,

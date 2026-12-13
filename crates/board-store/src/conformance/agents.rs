@@ -710,43 +710,65 @@ pub async fn delegate_expiry_contract(store: Arc<dyn Store>) -> CaseResult {
     Ok(())
 }
 
-/// Writes check credential expiry, admin eligibility, member adds and
-/// delegate parents at the later of the request time and the store clock
-/// under the write lock. Each request time here is before the delegate
-/// expiry, and each store clock read is after it. An expired admin that the
-/// sweep has not disabled keeps its admin role until the sweep hands the
-/// role to an active member.
-pub async fn write_time_expiry_contract(store: Arc<dyn Store>) -> CaseResult {
-    use board_core::BoardRole;
-    // Setup time before the delegate expires.
-    const MARGIN_MS: i64 = 2_000;
-    let start = Timestamp::now().0;
-    let owner = context_as(store.as_ref(), "write-time-owner", start).await?;
-    let member = context_as(store.as_ref(), "write-time-member", start).await?;
+/// Fixture for the write-time eligibility contract. A controlled clock
+/// advances independently of the request timestamps.
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct WriteTimeExpiryCase {
+    store: Arc<dyn Store>,
+    clock: Option<Arc<std::sync::atomic::AtomicI64>>,
+}
+
+impl From<Arc<dyn Store>> for WriteTimeExpiryCase {
+    fn from(store: Arc<dyn Store>) -> Self {
+        Self { store, clock: None }
+    }
+}
+
+impl From<(Arc<dyn Store>, Arc<std::sync::atomic::AtomicI64>)> for WriteTimeExpiryCase {
+    fn from((store, clock): (Arc<dyn Store>, Arc<std::sync::atomic::AtomicI64>)) -> Self {
+        Self {
+            store,
+            clock: Some(clock),
+        }
+    }
+}
+
+/// Checks credential expiry, admin eligibility, member adds and delegate
+/// parents. A controlled clock checks the write time with stale requests.
+/// The sweep hands an expired sole admin's role to an active member.
+pub async fn write_time_expiry_contract(fixture: impl Into<WriteTimeExpiryCase>) -> CaseResult {
+    use std::sync::atomic::Ordering;
+
+    use board_core::{BoardRef, BoardRole, input::BoardPatch};
+
+    use crate::write_scope::{Target, run as scoped};
+
+    let WriteTimeExpiryCase { store, clock } = fixture.into();
+    let mut start = Timestamp::now();
+    if let Some(clock) = &clock {
+        start.0 += 60_000;
+        clock.store(start.0, Ordering::Relaxed);
+    }
+    let mut owner = context_as(store.as_ref(), "write-time-owner", start.0).await?;
+    let member = context_as(store.as_ref(), "write-time-member", start.0).await?;
     let owner_id = owner.actor.id().ok_or(StoreError::Unauthorized)?;
     let member_id = member.actor.id().ok_or(StoreError::Unauthorized)?;
-    let local = WriteCtx {
+    let mut local = WriteCtx {
         actor: ActorRef::LocalAdmin,
-        now: Timestamp(start),
+        now: start,
         idempotency: None,
         surface: None,
     };
     let mut input = new_agent("write-time-delegate")?;
     input.parent = Some(AgentLookup::Id(owner_id));
-    input.ttl_secs = Some(60);
+    input.ttl_secs = Some(600);
     let digest = TokenDigest::new([67; 32]);
-    let registered = WriteCtx {
-        now: Timestamp(start + MARGIN_MS - 60_000),
-        ..local.clone()
-    };
-    let delegate = store
-        .register_agent(&registered, input, digest)
-        .await?
-        .value;
+    let delegate = store.register_agent(&local, input, digest).await?.value;
     let expires_at = delegate
         .expires_at
         .ok_or_else(|| StoreError::Internal("delegate expiry missing".into()))?;
-    let delegate_ctx = WriteCtx {
+    let mut delegate_ctx = WriteCtx {
         actor: ActorRef::Agent {
             agent: AgentRef::from(&delegate),
             token_digest: digest,
@@ -782,14 +804,53 @@ pub async fn write_time_expiry_contract(store: Arc<dyn Store>) -> CaseResult {
         .value
         .board
         .id;
-    if Timestamp::now() >= expires_at {
-        return Err(StoreError::Internal(
-            "the setup took longer than the delegate lifetime".into(),
-        ));
+    let keyed = WriteCtx {
+        idempotency: Some(Idempotency {
+            key: IdempotencyKey::parse("write-time-replay")?,
+            method: "update_board".into(),
+            fingerprint: Fingerprint::from_bytes([69; 32]),
+        }),
+        ..delegate_ctx.clone()
+    };
+    store.set_admin_grants_only(true);
+    let target = || Target::Board(BoardRef::Id(handoff));
+    scoped(
+        delegate.id,
+        "update_board",
+        target(),
+        store.update_board(&keyed, handoff, BoardPatch::default()),
+    )
+    .await?;
+    let lookup = |ctx| {
+        scoped(
+            delegate.id,
+            "update_board",
+            target(),
+            store.lookup_scoped_idempotency(ctx),
+        )
+    };
+    assert!(lookup(&keyed).await?.is_some());
+    let future = WriteCtx {
+        now: expires_at,
+        ..keyed.clone()
+    };
+    assert!(matches!(
+        lookup(&future).await,
+        Err(StoreError::Unauthorized)
+    ));
+    if let Some(clock) = clock {
+        clock.store(expires_at.0, Ordering::Relaxed);
+        let expired = lookup(&keyed).await;
+        assert!(
+            matches!(expired, Err(StoreError::Unauthorized)),
+            "scoped replay checks the store clock"
+        );
+    } else {
+        local.now = expires_at;
+        owner.now = expires_at;
+        delegate_ctx.now = expires_at;
     }
-    while Timestamp::now() <= expires_at {
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
+    store.set_admin_grants_only(false);
 
     let before = store.head().await?;
     let shared_members = store.list_members(shared, PageRequest::first()).await?;
@@ -868,7 +929,7 @@ pub async fn write_time_expiry_contract(store: Arc<dyn Store>) -> CaseResult {
     let swept = store
         .expire_agents(
             &WriteCtx {
-                now: Timestamp::now(),
+                now: expires_at,
                 ..local
             },
             10,

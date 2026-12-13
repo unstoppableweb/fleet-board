@@ -588,8 +588,8 @@ function Unified(props: UnifiedViewProps & { boards: readonly BoardSummary[] }):
   // `/` goes to the search field; ⌘K / Ctrl+K opens quick open (also from a field).
   onCleanup(registerShortcut({ id: "search.focus", key: "/", scope: "board", label: "Search", when: () => !pageOpen(), run: () => searchField?.focus() }));
   onCleanup(registerShortcut({ ...QUICK_OPEN, when: () => pendingDrop() === null && !modalOpen(), run: () => setPaletteOpen(true) }));
-  /** What quick open lists: every shown board's loaded cards (fuzzy), then the daemon's title search across boards. */
-  const paletteProviders = ({ loadedCards, titleSearch }: PaletteKit): PaletteProvider[] => {
+  /** What quick open lists: every shown board's loaded cards, the daemon's title search, then boards returned by the board list (plus Unified). */
+  const paletteProviders = ({ loadedCards, titleSearch, boards }: PaletteKit): PaletteProvider[] => {
     const slugOf = (board: string): string | undefined => byId.get(board)?.ctx.slug();
     const describe = (card: ItemCard, slug?: string): { detail: string; open: () => void } => {
       const entry = byId.get(card.board_id);
@@ -618,7 +618,8 @@ function Unified(props: UnifiedViewProps & { boards: readonly BoardSummary[] }):
       }
     };
     const server = titleSearch("daemon", props.client, { kind: "task", slugOf, describe });
-    return server === null ? [loadedCards("unified", known)] : [loadedCards("unified", known), server];
+    const boardsProvider = boards("boards", props.client);
+    return server === null ? [loadedCards("unified", known), boardsProvider] : [loadedCards("unified", known), server, boardsProvider];
   };
 
   let root: HTMLElement | undefined;
@@ -925,7 +926,7 @@ function Unified(props: UnifiedViewProps & { boards: readonly BoardSummary[] }):
         )}
       </Show>
       <Show when={paletteOpen()}>
-        <Palette providers={paletteProviders} placeholder="Find a task" onClose={() => setPaletteOpen(false)} />
+        <Palette providers={paletteProviders} placeholder="Find a task or board" onClose={() => setPaletteOpen(false)} />
       </Show>
       {picker.menu()}
       {toast()}
