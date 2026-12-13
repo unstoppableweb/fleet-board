@@ -147,10 +147,24 @@ export function ProjectPage(p: ProjectPageProps): JSX.Element {
   const track = (): void => void tick();
   onCleanup(tasksFeed.subscribe(() => setTick(0)));
   onCleanup(() => tasksFeed.dispose());
+  let actSection: HTMLElement | undefined;
+  let actHead: HTMLHeadingElement | undefined;
+  let actRefresh: HTMLButtonElement | undefined;
+  // Move focus off ephemeral rows or controls before a reload removes them.
+  const keepFocusInActivity = (): void => {
+    if (tab() !== "activity" || !actSection?.isConnected) return;
+    const active = document.activeElement;
+    if (active === null || !actSection.contains(active) || active === actHead || active === actRefresh) return;
+    actHead?.focus({ preventScroll: true });
+  };
+  const reloadActivity = (): void => {
+    keepFocusInActivity();
+    void tasksFeed.reload();
+  };
   let activityOpened = false;
   let refreshOnLive = false;
   const refreshActivity = (): void => {
-    if (activityOpened) void tasksFeed.reload();
+    if (activityOpened) reloadActivity();
   };
   createEffect(() => {
     if (tab() !== "activity" || activityOpened) return;
@@ -275,8 +289,6 @@ export function ProjectPage(p: ProjectPageProps): JSX.Element {
     return withoutSubscriberPairs(tasksFeed.items, true);
   });
   const loadingActivity = (): boolean => (track(), tasksFeed.loading);
-  let actSection: HTMLElement | undefined;
-  let actHead: HTMLHeadingElement | undefined;
   let actList: HTMLOListElement | undefined;
   let actMore: HTMLButtonElement | undefined;
   const [actListEl, setActListEl] = createSignal<HTMLOListElement>();
@@ -396,6 +408,7 @@ export function ProjectPage(p: ProjectPageProps): JSX.Element {
     const onFocusIn = (e: FocusEvent): void => {
       if (e.target !== trigger) keepFocus = false;
     };
+    if (tasksFeed.error !== null) keepFocusInActivity();
     if (keepFocus) document.addEventListener("focusin", onFocusIn, true);
     try {
       await (tasksFeed.error !== null ? tasksFeed.retry() : tasksFeed.loadMore());
@@ -424,7 +437,7 @@ export function ProjectPage(p: ProjectPageProps): JSX.Element {
         <h3 id="project-task-activity-head" tabindex="-1" ref={actHead}>
           Task Activity
         </h3>
-        <Button size="sm" busy={loadingActivity()} onClick={() => void tasksFeed.reload()}>
+        <Button size="sm" busy={loadingActivity()} ref={(el) => (actRefresh = el)} onClick={reloadActivity}>
           Refresh
         </Button>
         <Show when={showJumpNewest()}>
