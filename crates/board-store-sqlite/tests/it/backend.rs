@@ -1274,6 +1274,294 @@ async fn a_probe_claim_at_the_last_timestamp_returns_each_channel_once() -> Test
     Ok(())
 }
 
+/// A claimed batch that went back to retrying, due from time 10.
+async fn retrying_row(
+    store: &SqliteStore,
+    name: &str,
+    digest: u8,
+) -> Result<DeliveryRow, Box<dyn std::error::Error>> {
+    use board_store::DeliveryOutcome;
+
+    let row = delivery_row(store, name, digest, 3).await?;
+    store
+        .finish_delivery(
+            &row.claimed,
+            DeliveryOutcome::Retry {
+                next_at: Timestamp(10),
+            },
+            Timestamp(6),
+        )
+        .await?;
+    Ok(row)
+}
+
+/// A claim that finds a damaged head channel skips it for this call and goes
+/// on in `seq` order: the other channels claim in the same call, the damaged
+/// rows stay as they were, and a call with nothing else due is not an error.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_claim_skips_a_damaged_head_channel_and_keeps_the_order_of_the_others() -> TestResult {
+    use board_store::ChannelExclusion;
+
+    let dir = tempfile::tempdir()?;
+    for (index, name) in [
+        "undecodable",
+        "missing",
+        "another attempt",
+        "another recipient",
+        "another channel",
+        "another key",
+        "a text attempt",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let path = dir.path().join(format!("claim-skip-{index}.db"));
+        let store = SqliteStore::open(&path)?;
+        let bad = retrying_row(&store, "claim-bad", 81).await?;
+        let first = retrying_row(&store, "claim-good-a", 82).await?;
+        let second = retrying_row(&store, "claim-good-b", 83).await?;
+        let conn = Connection::open(&path)?;
+        let damage = match name {
+            "undecodable" => "batch_data='{not json'".to_owned(),
+            "missing" => "batch_data=NULL".to_owned(),
+            "another attempt" => "batch_data=json_set(batch_data,'$.attempt',9)".to_owned(),
+            "another recipient" => format!(
+                "batch_data=json_set(batch_data,'$.payload.agent.id','{}')",
+                first.agent
+            ),
+            "another channel" => format!(
+                "batch_data=json_set(batch_data,'$.channel.id','{}')",
+                first.claimed.channel.id
+            ),
+            "a text attempt" => "attempt='x'".to_owned(),
+            _ => "batch_data=json_set(batch_data,'$.key','batch_elsewhere')".to_owned(),
+        };
+        conn.execute(
+            &format!("UPDATE deliveries SET {damage} WHERE batch_key=?"),
+            params![bad.batch],
+        )?;
+        let rows_of_bad =
+            |conn: &Connection| -> Result<Vec<(String, String, i64, String)>, rusqlite::Error> {
+                conn.prepare(
+                    "SELECT state,quote(attempt),next_at,quote(batch_data) FROM deliveries WHERE batch_key=?",
+                )?
+                .query_map(params![bad.batch], |row| {
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+                })?
+                .collect()
+            };
+        let before = rows_of_bad(&conn)?;
+        for (turn, expected) in [first.agent, second.agent].into_iter().enumerate() {
+            let claimed = store
+                .claim_delivery(Timestamp(20), &ChannelExclusion::new())
+                .await
+                .map_err(|error| format!("{name}, claim {turn}: {error}"))?
+                .ok_or_else(|| format!("{name}, claim {turn}: nothing was claimed"))?;
+            assert_eq!(claimed.agent.id, expected, "{name}, claim {turn}");
+            assert_eq!(claimed.attempt, 2, "{name}, claim {turn}");
+        }
+        assert!(
+            store
+                .claim_delivery(Timestamp(20), &ChannelExclusion::new())
+                .await
+                .map_err(|error| format!("{name}, last claim: {error}"))?
+                .is_none(),
+            "{name}: only the damaged channel is left"
+        );
+        assert_eq!(rows_of_bad(&conn)?, before, "{name}: the damaged rows");
+        store.close().await?;
+    }
+    Ok(())
+}
+
+/// Claims that run at once while a damaged head is due: each healthy batch is
+/// claimed by exactly one call, and the damaged rows stay as they were.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn claims_at_once_skip_a_damaged_head_and_claim_each_healthy_batch_once() -> TestResult {
+    use board_store::ChannelExclusion;
+
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("claim-skip-concurrent.db");
+    let store = std::sync::Arc::new(SqliteStore::open(&path)?);
+    let bad = retrying_row(&store, "claim-bad", 91).await?;
+    let mut healthy = Vec::new();
+    for (name, digest) in [("claim-ok-a", 92), ("claim-ok-b", 93), ("claim-ok-c", 94)] {
+        healthy.push(retrying_row(&store, name, digest).await?.agent);
+    }
+    let conn = Connection::open(&path)?;
+    conn.execute(
+        "UPDATE deliveries SET batch_data='{not json' WHERE batch_key=?",
+        params![bad.batch],
+    )?;
+    let rows = |conn: &Connection| -> Result<Vec<(String, i64, i64, String)>, rusqlite::Error> {
+        conn.prepare(
+            "SELECT state,attempt,next_at,quote(batch_data) FROM deliveries WHERE batch_key=?",
+        )?
+        .query_map(params![bad.batch], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })?
+        .collect()
+    };
+    let before = rows(&conn)?;
+    let calls: Vec<_> = (0..5)
+        .map(|_| {
+            let store = std::sync::Arc::clone(&store);
+            tokio::spawn(async move {
+                store
+                    .claim_delivery(Timestamp(20), &ChannelExclusion::new())
+                    .await
+            })
+        })
+        .collect();
+    let mut claimed = Vec::new();
+    for call in calls {
+        if let Some(batch) = call.await?? {
+            claimed.push(batch.agent.id);
+        }
+    }
+    claimed.sort();
+    healthy.sort();
+    assert_eq!(claimed, healthy, "each healthy batch is claimed once");
+    assert_eq!(rows(&conn)?, before, "the damaged rows");
+    Ok(())
+}
+
+/// Two retrying batches of two channels that carry one batch key: each claim
+/// serves the record of its own channel and moves only its own rows.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_claim_serves_each_channel_its_own_record_when_two_channels_share_a_key() -> TestResult {
+    use board_store::{ChannelExclusion, DeliveryOutcome};
+
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("claim-shared-key.db");
+    let store = SqliteStore::open(&path)?;
+    let (first, second) = two_claimed_with_one_key(&store, &path).await?;
+    Connection::open(&path)?.execute(
+        "UPDATE deliveries SET batch_data=json_set(batch_data,'$.key',?) WHERE batch_data IS NOT NULL",
+        params![first.batch],
+    )?;
+    for row in [&first, &second] {
+        store
+            .finish_delivery(
+                &row.claimed,
+                DeliveryOutcome::Retry {
+                    next_at: Timestamp(10),
+                },
+                Timestamp(6),
+            )
+            .await?;
+    }
+    // The failing time of each batch counts from its own claim (3 and 4).
+    for (turn, (expected, failing_ms)) in [(&first, 3), (&second, 2)].into_iter().enumerate() {
+        let claimed = store
+            .claim_delivery(Timestamp(20), &ChannelExclusion::new())
+            .await?
+            .ok_or_else(|| format!("claim {turn}: nothing was claimed"))?;
+        assert_eq!(
+            claimed.channel.id, expected.claimed.channel.id,
+            "claim {turn}"
+        );
+        assert_eq!(claimed.attempt, 2, "claim {turn}");
+        assert_eq!(claimed.failing_ms, failing_ms, "claim {turn}");
+    }
+    // Each channel keeps its own record, written by its own claim.
+    let conn = Connection::open(&path)?;
+    for row in [&first, &second] {
+        let (channel, attempt): (String, i64) = conn.query_row(
+            "SELECT json_extract(batch_data,'$.channel.id'),json_extract(batch_data,'$.attempt') FROM deliveries WHERE channel_id=? AND batch_data IS NOT NULL",
+            params![row.claimed.channel.id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        assert_eq!((channel, attempt), (row.claimed.channel.id.clone(), 2));
+        let states: Vec<(String, i64)> = conn
+            .prepare("SELECT state,attempt FROM deliveries WHERE channel_id=?")?
+            .query_map(params![row.claimed.channel.id], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?
+            .collect::<Result<_, _>>()?;
+        assert_eq!(states, vec![("in_flight".to_owned(), 2)]);
+    }
+    store.close().await?;
+    Ok(())
+}
+
+/// A fresh head (no batch yet) whose channel record or agent record cannot be
+/// read is skipped, and the next channel claims in the same call.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_claim_skips_a_fresh_head_whose_channel_or_agent_record_is_damaged() -> TestResult {
+    use board_store::ChannelExclusion;
+
+    let dir = tempfile::tempdir()?;
+    for (index, (name, damage)) in [
+        (
+            "channel record",
+            "UPDATE delivery_channels SET data='{not json' WHERE agent=?",
+        ),
+        (
+            "agent record",
+            "UPDATE agents SET data='{not json' WHERE id=?",
+        ),
+        (
+            "channel record of another channel",
+            "UPDATE delivery_channels SET data=(SELECT c.data FROM delivery_channels c JOIN agents a ON a.id=c.agent WHERE a.name='claim-good') WHERE agent=?",
+        ),
+        (
+            "agent record of another agent",
+            "UPDATE agents SET data=(SELECT data FROM agents WHERE name='claim-good') WHERE id=?",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let path = dir.path().join(format!("claim-fresh-{index}.db"));
+        let store = SqliteStore::open(&path)?;
+        let bad = queued_agent(&store, "claim-bad", 81).await?;
+        let good = queued_agent(&store, "claim-good", 82).await?;
+        let conn = Connection::open(&path)?;
+        conn.execute(damage, params![bad.to_string()])?;
+        let claimed = store
+            .claim_delivery(Timestamp(20), &ChannelExclusion::new())
+            .await
+            .map_err(|error| format!("{name}: {error}"))?
+            .ok_or_else(|| format!("{name}: nothing was claimed"))?;
+        assert_eq!(claimed.agent.id, good, "{name}");
+        let states: Vec<(String, Option<String>)> = conn
+            .prepare("SELECT d.state,d.batch_key FROM deliveries d JOIN delivery_channels c ON c.id=d.channel_id WHERE c.agent=?")?
+            .query_map(params![bad.to_string()], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<_, _>>()?;
+        assert_eq!(states, vec![("pending".to_owned(), None)], "{name}");
+        store.close().await?;
+    }
+    Ok(())
+}
+
+/// A failure of the store is not a damaged record: the claim fails, and no
+/// channel is skipped for it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_claim_fails_when_a_write_of_the_store_fails() -> TestResult {
+    use board_store::ChannelExclusion;
+
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("claim-store-failure.db");
+    let store = SqliteStore::open(&path)?;
+    let bad = retrying_row(&store, "claim-bad", 81).await?;
+    let _good = retrying_row(&store, "claim-good", 82).await?;
+    let conn = Connection::open(&path)?;
+    conn.execute_batch(&format!(
+        "CREATE TRIGGER fail_freeze BEFORE UPDATE ON deliveries WHEN NEW.batch_key='{}' AND NEW.state='in_flight' BEGIN SELECT RAISE(ABORT,'failed'); END",
+        bad.batch
+    ))?;
+    assert!(
+        store
+            .claim_delivery(Timestamp(20), &ChannelExclusion::new())
+            .await
+            .is_err(),
+        "a failing write fails the claim"
+    );
+    store.close().await?;
+    Ok(())
+}
+
 /// A finish whose agent record names another agent is an error and writes
 /// nothing: the other agent's record and the batch stay as they were.
 #[tokio::test(flavor = "multi_thread")]

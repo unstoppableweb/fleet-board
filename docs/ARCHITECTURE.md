@@ -1813,8 +1813,12 @@ Download: `GET /api/v1/attachments/{id}/content`, 200 with the bytes streamed.
   bounded timeouts and an 8 KiB response cap, with proxies and redirects
   disabled. Both endpoints support the `BlobStore` calls of the attachment
   routes, the collector and `backup`. `open` checks the endpoint and bucket
-  name before it makes a client or a request. It applies Cloud Storage's
-  bucket naming rules and refuses bad input as `Internal`.
+  name before it makes a client or a request. Bucket names use lowercase
+  ASCII letters, digits, hyphens, underscores and dots, with a letter or
+  digit at each end. Names contain 3 to 63 characters, or up to 222 with
+  dots and 1 to 63 characters per component. Validation rejects IPv4
+  forms, the `goog` prefix and the substrings `google` and `g00gle`.
+  Invalid input returns `Internal`.
   - **Workspace keys.** One handle serves one workspace in one bucket. The
     object name is `<workspace>/sha256/<hex>`. A `WorkspaceId` holds only
     ASCII letters, digits, `-` and `_`, and a `BlobKey` is `sha256/` and 64
@@ -1836,15 +1840,20 @@ Download: `GET /api/v1/attachments/{id}/content`, 200 with the bytes streamed.
   - **Create-only publish.** Staging hashes the input as it writes to a
     private temporary file and enforces the byte cap before writing. The
     file uses the configured staging directory or the system temporary
-    directory. On Unix staging sets mode 0600 on the open file and checks
-    its mode and zero links before writing attachment bytes. The file
-    handle closes on cancellation, discard, or completion. Staged bytes are
-    bound to one endpoint, bucket and workspace. `publish_new` verifies
-    the staged size, SHA-256 and bucket settings, then streams the file
-    with `ifGenerationMatch=0`. The service creates the object with a new
-    generation, or refuses with 412 when an object exists.
-    Only 200 is a create, and the reply must name the object and give a
-    generation, the staged `size` and the staged `crc32c`. On 412 the backend
+    directory. Linux uses `O_TMPFILE` on supported filesystems. The store
+    removes a named fallback file that fails to unlink twice at the next
+    `stage` or on drop. Its fault hook exists only under `conformance`. Unix
+    staging sets mode 0600 and checks the mode and zero links before
+    writing attachment bytes. Staging and streaming use chunks of up to
+    256 KiB. The file handle closes on cancellation, discard, or
+    completion. Staged bytes are bound to one endpoint, bucket and
+    workspace. `publish_new` verifies the staged size, SHA-256 and bucket
+    settings, then streams the file with `ifGenerationMatch=0` and
+    sends the verified CRC32C as `x-goog-hash: crc32c=<base64>`. The
+    service creates the object with a new generation, or refuses with
+    412 when an object exists. A create requires HTTP 200, a full byte
+    count from that upload stream, and a reply with the object name,
+    generation, staged `size` and staged `crc32c`. On 412 the backend
     reads the existing object and compares its size and SHA-256 with the
     staged bytes: a match is `Existed` with that object's generation, a
     mismatch is `Corrupt`. It never overwrites existing bytes. A timeout or a
@@ -1920,22 +1929,34 @@ Download: `GET /api/v1/attachments/{id}/content`, 200 with the bytes streamed.
     `169.254.169.254` with `Metadata-Flavor: Google` under the blob I/O
     exception. It disables proxies and redirects, uses a one-second
     connect timeout and a two-second request deadline, and caps the
-    response at 8 KiB. The provider caches the default service account's
-    token and serializes refreshes. It refreshes up to 30 seconds before
-    expiration. A refresh failure pauses metadata requests for one second
-    and preserves an unexpired credential until GCS rejects it. A 401
+    response at 8 KiB. The token reply accepts extra fields and requires
+    one correctly typed `access_token`, `expires_in` and `token_type`
+    field each. The provider caches the default service account's token
+    and owns one in-flight refresh task. Callers use an unexpired cached
+    credential during a proactive refresh. Callers with an empty or
+    expired cache share the in-flight refresh, including during cooldown,
+    and a waiter that finds no valid credential when its refresh ends
+    joins a newer active refresh, for at most three refreshes in total.
+    The refresh updates the cache even if callers cancel. Expiry counts
+    from the reply arrival. The refresh window starts before expiry by the
+    lesser of 30 seconds and half the lifetime. A refresh task that ends
+    without a result, as on a runtime shutdown, is a refresh failure.
+    A refresh failure pauses new metadata requests for one second and
+    preserves an unexpired credential until GCS rejects it. A 401
     invalidates the rejected credential and permits one retry with the
     current credential. A second 401 invalidates that credential and ends
     the request. Installing a different bearer value or filling an empty
     cache advances the generation. A refresh with the same bearer value
     updates its expiry and keeps its generation.
-    Only the first rejection of the current generation invalidates the
-    cached credential. Later rejections for that generation and rejections
-    for earlier generations leave the refresh deadline in place. The
-    provider refuses the current generation's rejected digest until it
-    caches a different credential. The upload retry starts at byte zero
-    and resolves the credential after the bucket check.
-    Fixtures can use a static token or an unsigned emulator endpoint.
+    The provider maps the latest 128 generations to digests and keeps up
+    to 128 rejected digests for its lifetime. A full rejected set refuses
+    every new credential. An active refresh checks the set first.
+    Duplicate rejections and rejections of a different bearer leave the
+    current credential and refresh deadline in place. The upload retry
+    starts at byte zero and resolves the credential after the bucket
+    check.
+    Fixtures can use a static token, which fails after its first
+    rejection, or an unsigned emulator endpoint.
   - **Secrets.** The backend logs nothing. The bearer token goes only in the
     `Authorization` header, and `Debug` does not show it. An error carries
     fixed text or the HTTP status only, never a response body, a token, a URL
@@ -5277,7 +5298,11 @@ Decision record: `docs/decisions/0001-web-ui-stack.md`.
   views filters the cards in place with a client-side fuzzy matcher
   (`src/search/fuzzy.ts`), kept in the address as `?q=`; `⌘K` opens a lazy
   quick-open palette over providers: the loaded cards, then `find_items {
-  title }` for items not loaded yet (`docs/agents/web.md`, "Omni-search").
+  title }` for items not loaded yet, then boards from `list_boards` and
+  the Unified view once the other providers settle (`docs/agents/web.md`,
+  "Omni-search"). An exact board slug pins first if the highlight is still
+  on the first row, and Enter opens the highlighted row now (with no row
+  it does nothing).
 - **Unified view** (`#/unified`): every readable board's tasks in six
   status-category columns, each board's own controller and store fed by one
   event stream for all of them; a drag across categories is a normal
@@ -5417,15 +5442,23 @@ Decision record: `docs/decisions/0001-web-ui-stack.md`.
   typical task open (160 KB: the first load, the board view, the task panel,
   its lazy sections and the comment box, measured by a Playwright case in
   CI, never listed). Two more guard growth: each lazy chunk stays ≤ 40 KB,
-  and the total JS and CSS stays at or below 310,417 B (about 303.1 KB)
+  and the total JS and CSS stays at or below 311,470 B (about 304.2 KB)
   (`scripts/check-ui-budget.sh`). The total is only a growth alarm: it
   counts code no session loads at once and the overhead of splitting (the
   same code as one bundle measured 205,674 B against 230,954 B split), so it
   does not measure what a user loads. The first-load cap is the owner's; the
   total cap is the fleet-board lead's, set by the cap rule in docs/agents/web.md.
-  The current cap is main's CI-measured total after the hosted event and
-  history follow-ups (308,880 B), plus 1,437 B for hosted board grant
-  recovery in multi-board views, plus 100 B of room. The cap before it
+  The current cap is main's CI-measured total after the sub-task breadcrumb
+  change (310,491 B), plus 879 B for the Boards group in Quick open, plus 100
+  B of room. The cap before it (310,591 B) was main's CI-measured total after
+  the theme token change
+  (310,352 B), plus 139 B for the parent link in the sub-task breadcrumb, plus
+  100 B of room. The one before that (310,452 B) was main's CI-measured total
+  after the hosted board grant
+  recovery (310,317 B), plus 35 B for the theme token contrast change, plus
+  100 B of room. The one before that (310,417 B) was main's CI-measured total
+  after the hosted event and history follow-ups (308,880 B), plus 1,437 B for hosted board grant
+  recovery in multi-board views, plus 100 B of room. The one before that
   (308,980 B) was main's total after the Jump to newest control (308,122 B),
   plus 758 B for the hosted event and history follow-ups, plus 100 B of room.
   The one before that (308,222 B) was main's total after the hosted
