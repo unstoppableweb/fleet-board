@@ -2804,7 +2804,8 @@ pub async fn hosted_event_scan_continuation_contract(store: Arc<dyn Store>) -> C
     }
 
     // A continuation that the caller's own later scans evict before its
-    // delivery cursor is bound leaves the page's delivered durable cursor.
+    // delivery cursor is bound has no delivery cursor. The page's delivered
+    // durable cursor still resumes the scan.
     let page = store.events_after_page(&from, &filter, 1).await?;
     let token = page
         .continuation
@@ -2832,10 +2833,10 @@ pub async fn hosted_event_scan_continuation_contract(store: Arc<dyn Store>) -> C
         store.events_after_page(&token, &filter, 10).await,
         Err(StoreError::SnapshotRequired)
     ));
-    assert_eq!(
-        store.event_delivery_cursor(token, &filter, delivered)?,
-        delivered
-    );
+    assert!(matches!(
+        store.event_delivery_cursor(token, &filter, delivered),
+        Err(StoreError::SnapshotRequired)
+    ));
     let next = store.events_after_page(&delivered, &filter, 10).await?;
     assert_eq!(
         next.events

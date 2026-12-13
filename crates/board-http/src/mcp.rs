@@ -8,7 +8,7 @@
 //! it answers, as `/api/v1/rpc` does. The agent's call and wait caps are
 //! shared across its requests.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use axum::body::Body;
@@ -1080,10 +1080,15 @@ struct HttpBackend {
     hosted_stream: bool,
     /// The reply's unread budget, shared with the guard (R1-D01).
     unread: crate::UnreadBudget,
-    /// The last private position of this stream's wake scan, and the watch
-    /// it scans for. A later wake of the same watch resumes there.
-    wake_scan: Mutex<Option<(LogWatch, board_core::Cursor)>>,
+    /// The last private position of this stream's wake scan, with the watch
+    /// and the grant snapshot it scans for. A later wake with the same watch
+    /// and the same grants resumes there.
+    wake_scan: Mutex<Option<WakeScan>>,
 }
+
+/// A saved wake scan position: the watch, the caller's grant snapshot at
+/// the start of the scan, and the private position.
+type WakeScan = (LogWatch, Option<HashSet<BoardId>>, board_core::Cursor);
 
 /// What the calls of one `/mcp` request did: a keyed replay, a write (a
 /// first-run mutation, or a failed mutation, which can follow its commit)
@@ -1169,7 +1174,7 @@ impl Drop for ReadsUnlessEnded<'_> {
 
 impl HttpBackend {
     /// The saved position of this stream's wake scan.
-    fn wake_scan(&self) -> std::sync::MutexGuard<'_, Option<(LogWatch, board_core::Cursor)>> {
+    fn wake_scan(&self) -> std::sync::MutexGuard<'_, Option<WakeScan>> {
         self.wake_scan
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -2100,12 +2105,14 @@ impl Backend for HttpBackend {
                 // A scan that stops at its deadline inside withheld rows goes
                 // on from its private position: the stream wakes only for a
                 // row that it can read. The stream keeps the position, and
-                // the wake after a heartbeat resumes the scan there.
+                // the wake after a heartbeat resumes the scan there while the
+                // grant snapshot is the same. Other grants start the scan
+                // again at the watch's own position.
                 let saved = self
                     .wake_scan()
                     .as_ref()
-                    .filter(|(watched, _)| *watched == key)
-                    .map(|(_, position)| *position);
+                    .filter(|(watched, granted, _)| *watched == key && *granted == grants)
+                    .map(|(_, _, position)| *position);
                 let mut position = saved.unwrap_or(after);
                 let read = loop {
                     let read = self
@@ -2120,7 +2127,7 @@ impl Backend for HttpBackend {
                             ..
                         }) if events.is_empty() => {
                             position = *next;
-                            *self.wake_scan() = Some((key.clone(), position));
+                            *self.wake_scan() = Some((key.clone(), grants.clone(), position));
                         }
                         // The cache does not hold the saved position: the
                         // scan starts again at the watch's own position.

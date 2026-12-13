@@ -3158,7 +3158,9 @@ appends `comment_revisions_purged` when it removed anything.
   page delivers an event, also when a stream starts from that cursor. A
   page of an open gap that reaches the end of the log with no event moves
   to a head that it reads before the scan, never back before the withheld
-  event.
+  event. The MCP cursor keeps its version 1 fields: the open gap is a mark
+  in the store id of `pos`. A decoder without the mark reads a cursor of
+  another store, which the daemon answers with `snapshot_required`.
   SQLite issues private scan continuations for these pages. The token binds
   the authenticated caller and the selectors, including order, kinds and
   bounds where applicable. The token keeps the existing cursor format and
@@ -3169,9 +3171,10 @@ appends `comment_revisions_purged` when it removed anything.
   A caller evicts its own oldest positions. At the caller limit, admission
   evicts the least recently used caller slot.
   An evicted token, a restart, or a scope mismatch returns `snapshot_required`.
-  When eviction removes a page's own token before the response, the page
-  returns its last delivered durable cursor. A replay scan that stops at its
-  deadline issues no token.
+  When eviction removes a page's own token before the response, a page that
+  delivered events returns its last delivered durable cursor, and a page
+  with no event returns `snapshot_required`. A replay scan that stops at
+  its deadline issues no token.
   Re-read a snapshot for polling, or restart activity or history at the first
   page. Keep polling with a private cursor until a durable cursor is available
   for `Last-Event-ID`. If a private poll reaches the end with no events, its
@@ -3185,7 +3188,9 @@ appends `comment_revisions_purged` when it removed anything.
   membership events, for all-board and selected-board streams. A wake read
   that stops at its deadline with no authorized row continues from its
   private position, so an idle stream does not wake for withheld rows. The
-  stream keeps that position, and the wake after a heartbeat resumes there.
+  stream keeps that position with the caller's grant snapshot. The wake
+  after a heartbeat resumes there while the grants are the same, and starts
+  again at the stream's cursor after a grant change.
   The hosted Unified view uses all-board SSE and
   polling above 200 loaded boards. It checks the grant list every 15 s
   while that fallback runs and reloads a board on a new grant for the viewer. An inbox stream reads only the authenticated

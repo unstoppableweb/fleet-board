@@ -99,13 +99,7 @@ impl Continuations {
         delivered: Cursor,
     ) -> Result<Cursor> {
         let scope = Scope::Poll(filter.clone());
-        // A token evicted after its scan leaves the page its last delivered
-        // durable cursor, which the next page resumes after.
-        let (position, previous) = match self.cached_position(token, &scope) {
-            Ok(found) => found,
-            Err(StoreError::SnapshotRequired) => return Ok(delivered),
-            Err(error) => return Err(error),
-        };
+        let (position, previous) = self.cached_position(token, &scope)?;
         if delivered == previous {
             return Ok(token);
         }
