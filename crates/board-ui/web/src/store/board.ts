@@ -280,6 +280,7 @@ export class BoardStore {
   private currentLastSeq = 0;
   private currentBoard: Board | null = null;
   private currentBoardDeleted = false;
+  private currentBoardUnavailable = false;
   /** The `instructions_version` the held instructions text belongs to. */
   private instructionsTextVersion = 0;
   private labelById = new Map<LabelId, Label>();
@@ -411,6 +412,7 @@ export class BoardStore {
   get cursor(): Cursor | null { return this.currentCursor; }
   get lastSeq(): number { return this.currentLastSeq; }
   get boardDeleted(): boolean { return this.currentBoardDeleted; }
+  get boardUnavailable(): boolean { return this.currentBoardUnavailable; }
   /** A re-pull of the board failed and is being retried: what is shown may be stale. */
   get outOfSync(): boolean { return this.currentOutOfSync; }
   /** Whether the signed-in agent is a member of the board; null until known. */
@@ -532,11 +534,7 @@ export class BoardStore {
   /** @internal `reset`: taken after a stream reset or `snapshot_required`, so possibly another timeline of the same store. */
   applySnapshot(snapshot: BoardView, reset: boolean | "unavailable" = false): void {
     this.batch(() => {
-      for (const id of this.cards.keys()) this.changedCards.add(id);
-      for (const id of this.columns.keys()) this.changedColumns.add(id);
-      this.changedBoard = true;
-      this.changedLabels = true;
-      this.changedProjects = true;
+      this.clearBoardData();
       const storeId = cursorStoreId(snapshot.cursor);
       // Membership seqs are comparable only within one timeline, so a new
       // one forgets them. The membership and role themselves survive a reset
@@ -557,46 +555,15 @@ export class BoardStore {
         this.memberSeq = -1;
         this.roleSeq = -1;
       }
-      // The snapshot says which labels exist (like the item tombstones below).
-      this.labelGone.clear();
       this.currentBoard = snapshot.board;
       this.instructionsTextVersion = snapshot.board.instructions_version;
       this.currentStoreId = storeId;
       this.currentCursor = snapshot.cursor;
       this.currentLastSeq = cursorSeq(snapshot.cursor);
       this.currentBoardDeleted = false;
+      this.currentBoardUnavailable = false;
       this.currentOutOfSync = false;
-      this.statusById.clear();
-      this.statusOrder = [];
-      this.columns.clear();
-      this.cards.clear();
-      this.cardCounterSeq.clear();
-      this.recountSeq.clear();
-      this.tombstones.clear();
-      this.departed.clear();
-      this.staleRank.clear();
-      this.counters.clear();
-      this.activitySeq.clear();
-      this.pendingActivity.clear();
-      this.unplacedById.clear();
-      this.unplacedByStatus.clear();
-      this.overlays.clear();
-      this.overlaySeqs = [];
-      this.overlaysBySeq.clear();
-      this.overlayTotals.clear();
-      this.pendingByTask.clear();
-      this.provisional.clear();
-      this.priorityShown.clear();
-      this.labelById.clear();
       for (const label of snapshot.labels ?? []) this.labelById.set(label.id, label);
-      this.labelOrder = null;
-      // The task view re-reads the board's projects after every snapshot.
-      this.projectById.clear();
-      this.projectTombstones.clear();
-      this.projectOrder = null;
-      this.overflow = false;
-      this.incomplete.clear();
-      this.floor.clear();
 
       const ordered = [...snapshot.columns].sort((a, b) => a.status.position - b.status.position);
       for (const column of ordered) {
@@ -621,6 +588,45 @@ export class BoardStore {
         this.changedColumns.add(column.status.id);
       }
     });
+  }
+
+  private clearBoardData(): void {
+    for (const id of this.cards.keys()) this.changedCards.add(id);
+    for (const id of this.columns.keys()) this.changedColumns.add(id);
+    this.changedBoard = true;
+    this.changedLabels = true;
+    this.changedProjects = true;
+    this.labelGone.clear();
+    this.statusById.clear();
+    this.statusOrder = [];
+    this.columns.clear();
+    this.cards.clear();
+    this.cardCounterSeq.clear();
+    this.recountSeq.clear();
+    this.tombstones.clear();
+    this.departed.clear();
+    this.staleRank.clear();
+    this.counters.clear();
+    this.activitySeq.clear();
+    this.pendingActivity.clear();
+    this.unplacedById.clear();
+    this.unplacedByStatus.clear();
+    this.overlays.clear();
+    this.overlaySeqs = [];
+    this.overlaysBySeq.clear();
+    this.overlayTotals.clear();
+    this.pendingByTask.clear();
+    this.provisional.clear();
+    this.priorityShown.clear();
+    this.labelById.clear();
+    this.labelOrder = null;
+    // The task view re-reads the board's projects after every snapshot.
+    this.projectById.clear();
+    this.projectTombstones.clear();
+    this.projectOrder = null;
+    this.overflow = false;
+    this.incomplete.clear();
+    this.floor.clear();
   }
 
   /**
@@ -1106,6 +1112,23 @@ export class BoardStore {
     this.batch(() => {
       this.currentBoardDeleted = true;
       this.changedBoard = true;
+    });
+  }
+
+  /** @internal A scoped read cannot establish access to the board. */
+  markBoardUnavailable(): void {
+    if (this.currentBoardUnavailable) return;
+    this.batch(() => {
+      this.clearBoardData();
+      this.currentBoardUnavailable = true;
+      this.currentBoard = null;
+      this.currentCursor = null;
+      this.instructionsTextVersion = 0;
+      this.currentOutOfSync = false;
+      this.currentMember = null;
+      this.currentRole = null;
+      this.membershipCarried = false;
+      this.currentMembershipFailed = false;
     });
   }
 

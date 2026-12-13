@@ -32,8 +32,6 @@ export interface ControllerOptions {
   roles?: boolean;
   /** Task view: also keep the board's projects, for the project filter. */
   projectList?: boolean;
-  /** A missing board can become readable again in hosted Unified. */
-  recoverGrant?: boolean;
   /** Hosted board reads use the same not_found for a missing board and a missing grant. */
   onUnavailable?: () => void;
   /** Clock and timers, injectable for tests. */
@@ -145,7 +143,6 @@ export class BoardController {
    */
   private board: string;
   readonly kind: ItemKind;
-  private readonly recoverGrant: boolean;
   private readonly projectList: boolean;
   private readonly onUnavailable: (() => void) | undefined;
   private readonly now: () => number;
@@ -169,7 +166,6 @@ export class BoardController {
   constructor(private readonly rpc: Rpc, board: string, options: ControllerOptions = {}) {
     this.board = board;
     this.kind = options.kind ?? "task";
-    this.recoverGrant = options.recoverGrant ?? false;
     this.projectList = (options.projectList ?? false) && this.kind === "task";
     this.onUnavailable = options.onUnavailable;
     this.perStatus = options.perStatus ?? 50;
@@ -212,11 +208,14 @@ export class BoardController {
 
   /** Hides a board and invalidates in-flight reads until its next snapshot. */
   suspendGrant(): void {
-    if (this.disposed) return;
+    if (this.disposed || this.store.boardDeleted) return;
     this.epoch += 1;
     this.snapshotLoading = false;
     this.bufferedEvents = [];
-    this.store.markBoardDeleted();
+    this.rewound = "unavailable";
+    if (this.store.boardUnavailable) return;
+    this.store.markBoardUnavailable();
+    this.onUnavailable?.();
   }
 
   /** Closes `resource` on `dispose` (at once if already disposed). */
@@ -249,7 +248,7 @@ export class BoardController {
   }
 
   applyEvent(event: EventEnvelope): void {
-    if (this.disposed || this.store.boardDeleted) return;
+    if (this.disposed || this.store.boardDeleted || this.store.boardUnavailable) return;
     if (event.kind === "reset") {
       void this.reset().catch(() => undefined);
       return;
@@ -274,7 +273,7 @@ export class BoardController {
   async loadMore(status: StatusId, manual = false): Promise<void> {
     // During a load the columns are about to be rebuilt: the view asks again
     // once the snapshot lands.
-    if (this.disposed || this.store.boardDeleted || this.snapshotLoading) return;
+    if (this.disposed || this.store.boardDeleted || this.store.boardUnavailable || this.snapshotLoading) return;
     const epoch = this.epoch;
     const request = this.store.beginPage(status, this.now(), manual);
     if (request === undefined) return;
@@ -508,7 +507,7 @@ export class BoardController {
    * when the cursor is another store's (which reloads the board).
    */
   applyForeignCards(cards: readonly ItemCard[], cursor: Cursor): boolean {
-    if (this.disposed || this.store.boardDeleted || this.snapshotLoading || this.store.storeId === null) return false;
+    if (this.disposed || this.store.boardDeleted || this.store.boardUnavailable || this.snapshotLoading || this.store.storeId === null) return false;
     if (!this.acceptCursor(cursor, this.epoch)) return false;
     for (const card of cards) this.store.applyHeldCard(card, cursor);
     this.reloadOnOverflow();
@@ -605,14 +604,12 @@ export class BoardController {
         return;
       }
       if (hasCode(error, "not_found") && this.onUnavailable !== undefined) {
-        this.snapshotLoading = false;
-        this.rewound = "unavailable";
-        this.onUnavailable();
+        this.suspendGrant();
         return;
       }
       if (hasCode(error, "not_found") && this.store.board() !== null) {
-        this.suspendGrant();
-        if (!this.recoverGrant) this.dispose();
+        this.store.markBoardDeleted();
+        this.dispose();
         return;
       }
       if (isPermanent(error)) {

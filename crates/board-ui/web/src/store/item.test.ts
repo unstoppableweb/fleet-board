@@ -1790,6 +1790,93 @@ describe("ItemController: reload after a gap (findings 2-4)", () => {
     c.dispose();
   });
 
+  it("requires a fresh item read after its board becomes unavailable", async () => {
+    let answer: (value: unknown) => void = () => undefined;
+    const busy = new Error("temporarily unavailable");
+    const fresh = { item: detail(12, "current detail"), cursor: cursor(52) };
+    let reads = 0;
+    const fake = reloadable(() => {
+      switch (++reads) {
+        case 1: return new Promise((resolve) => (answer = resolve));
+        case 2: throw busy;
+        default: return fresh;
+      }
+    });
+    const c = new ItemController(fake.rpc, `${boardId}#4`, boardId, { requiresGrant: true });
+    await c.load();
+
+    const old = c.load();
+    c.suspendForRevalidation();
+    answer({ item: detail(11, "superseded detail"), cursor: cursor(51) });
+    await expect(old).resolves.toBeUndefined();
+    expect(c.store.description).toBe("ten");
+
+    await expect(c.load()).rejects.toBe(busy);
+    expect(c.loadError).toBe(busy);
+    expect(c.isDisposed).toBe(false);
+    await expect(c.addComment("draft", "comment")).rejects.toThrow("the item is closed");
+    await expect(c.load()).resolves.toBe(true);
+    expect(c.store.description).toBe("current detail");
+    expect(c.loadError).toBeNull();
+    await expect(c.repull()).resolves.toEqual(fresh.item);
+    c.dispose();
+  });
+
+  it("clears the load error during recovery while item access still awaits revalidation", async () => {
+    const busy = new Error("temporarily unavailable");
+    const fresh = { item: detail(12, "current detail"), cursor: cursor(52) };
+    let reads = 0;
+    let answer = (_result: typeof fresh) => {};
+    let recover = (_result: typeof fresh) => {};
+    const fake = reloadable(() => {
+      if (++reads === 1) throw busy;
+      return new Promise<typeof fresh>((resolve) => {
+        if (reads === 2) answer = resolve;
+        else recover = resolve;
+      });
+    });
+    const c = new ItemController(fake.rpc, `${boardId}#4`, boardId, { requiresGrant: true });
+    await c.load();
+    c.suspendForRevalidation();
+    await expect(c.load()).rejects.toBe(busy);
+    const pending = c.load();
+    for (let i = 0; i <= MAX_PENDING; i++) c.applyEvent(event(60 + i, "item_updated", {}));
+    answer(fresh);
+    await settle();
+    expect(c.revalidating).toBe(true);
+    expect.soft(c.loadError).toBeNull();
+    recover(fresh);
+    await pending;
+    expect(c.revalidating).toBe(false);
+    c.dispose();
+  });
+
+  it("publishes item access when a background recovery read succeeds", async () => {
+    let rejectRead = (_error: Error) => {};
+    const retry = vi.fn<(fn: () => void) => unknown>();
+    let reads = 0;
+    const fresh = { item: detail(12, "current detail"), cursor: cursor(52) };
+    const fake = reloadable(() => ++reads === 1
+      ? new Promise((_, reject) => { rejectRead = reject; })
+      : fresh);
+    const c = new ItemController(fake.rpc, `${boardId}#4`, boardId, { requiresGrant: true, setTimer: retry });
+    await c.load();
+    c.suspendForRevalidation();
+    const observed: boolean[] = [];
+    c.store.subscribe(() => observed.push(c.revalidating));
+    const failed = c.load();
+    for (let i = 0; i <= MAX_PENDING; i++) c.applyEvent(event(60 + i, "item_updated", {}));
+    rejectRead(new Error("temporarily unavailable"));
+    await expect(failed).rejects.toThrow("temporarily unavailable");
+    expect(observed.at(-1)).toBe(true);
+    retry.mock.lastCall?.[0]();
+    await settle();
+    expect(observed.at(-1)).toBe(false);
+    expect(c.loadError).toBeNull();
+    expect(c.store.description).toBe("current detail");
+    c.dispose();
+  });
+
   it.each(["reload", "re-pull"] as const)("blocks writes after a hosted %s returns not_found", async (read) => {
     const missing = new ApiError({ code: "not_found", message: "not found", retryable: false }, 404);
     const fake = reloadable(() => { throw missing; });

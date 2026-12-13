@@ -156,18 +156,21 @@ user-facing guards. Two growth guards follow:
 
 - **Each lazy chunk ≤ 40 KB** (`UI_CHUNK_BUDGET_KB`): every JS or CSS file
   `index.html` doesn't reference, so no one surface grows too big.
-- **Total at most 308,980 B** (about 301.7 KB) covers all JS and CSS in
+- **Total at most 310,417 B** (about 303.1 KB) covers all JS and CSS in
   `dist/`, lazy chunks included. `UI_TOTAL_BUDGET_KB` overrides it in whole
   KB. Lazy chunks are also listed on their own.
   It is only a growth alarm, not a measure of what a user loads: it counts
   code that no session loads at once, and the overhead of splitting (each
   chunk compresses alone and carries import glue: the same code as one
   bundle measured 205,674 B against 230,954 B split on 2026-11-15). The
-  current cap is main's CI-measured total after the Jump to newest control
-  (308,122 B), plus 758 B for the hosted event and history follow-ups, plus
-  100 B of room. The cap before it (308,222 B) was main's total after the
-  hosted unavailable states (307,417 B), plus 705 B for the Jump to newest
-  control, plus 100 B of room. The one before that (307,517 B) was main's
+  current cap is main's CI-measured total after the hosted event and history
+  follow-ups (308,880 B), plus 1,437 B for hosted board grant recovery in
+  multi-board views, plus 100 B of room. The cap before it (308,980 B) was
+  main's total after the Jump to newest control (308,122 B), plus 758 B for
+  the hosted event and history follow-ups, plus 100 B of room. The one before
+  that (308,222 B) was main's total after the hosted unavailable states
+  (307,417 B), plus 705 B for the Jump to newest control, plus 100 B of room.
+  The one before that (307,517 B) was main's
   total (305,297 B), plus the CI-measured increase for hosted unavailable
   states (2,120 B), plus 100 B of room. The one before that (305,397 B) was 305,046 B, plus 251 B for the
   picker cancel, plus 100 B of room. The cap before that (305,146 B) was
@@ -2937,10 +2940,11 @@ decisions:
   of the ref's slug. Opening a card shows its normal item panel over this
   view, at `#/unified/b/<slug>/i/<n>`; closing it returns to `#/unified`.
 - **Data:** each board keeps its own `BoardController` and store, loaded
-  with `get_board_view`. Once every board has loaded, each column asks
-  `get_unified_column { category, boards?, limit: 50, after? }` (`boards`
-  only while the Board filter picks some, at most 200), and near its end the
-  next page. A page's cards go to their boards' stores like fetched items
+  with `get_board_view`. Columns page `get_unified_column { category, boards?,
+  limit: 50, after? }` (up to 200 named boards). Local mode waits for every
+  board and names only explicit subsets. Hosted mode pages as boards load,
+  names ready IDs for explicit selections and resets on first snapshots too.
+  A page's cards go to their boards' stores like fetched items
   (`applyForeignCards`: strictly newer versions, or an equal version
   carrying a fresh rank for a card whose rank a `column_reranked` made
   stale; a card past a loaded column's range is held, not placed), and the

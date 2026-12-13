@@ -819,14 +819,18 @@ async function isMember(rpc: ApiClient["rpc"], board: string, agent: string): Pr
   return false;
 }
 
+export function settingsSnapshot(current: Board | null, held: Board | null): Board | null {
+  return current ?? held;
+}
+
 export default function BoardSettings(props: BoardSettingsProps): JSX.Element {
   const controller = props.controller;
   const store = controller.store;
-  const board = createMemo(() => {
+  const board = createMemo<Board | null>((held) => {
     props.view.board();
-    return store.board();
-  });
-  const id = (): string => board()?.id ?? controller.boardRef;
+    return settingsSnapshot(store.board(), held);
+  }, null);
+  const id = (): string => controller.boardRef;
   const statuses = new StatusSets();
   const members = new MembersList(props.client.rpc, id());
   /** The board's former slugs (manifest `board.alias_release`), from `get_board` and the stream. */
@@ -846,7 +850,7 @@ export default function BoardSettings(props: BoardSettingsProps): JSX.Element {
     props.client.rpc("get_board", { board: id() }).then(
       (info) => {
         // A read sent before a timeline reset is not applied: the reset's own read decides.
-        if (timeline !== store.timeline || cursorStoreId(info.cursor) !== store.storeId) return;
+        if (store.boardUnavailable || timeline !== store.timeline || cursorStoreId(info.cursor) !== store.storeId) return;
         statuses.applySet("task", info.task_statuses, info.cursor);
         statuses.applySet("project", info.project_statuses, info.cursor);
         if (formerSlugs !== null) {
@@ -901,8 +905,8 @@ export default function BoardSettings(props: BoardSettingsProps): JSX.Element {
    * ("failed": the membership read failed).
    */
   const access = createMemo((): "edit" | "read-only" | "checking" | "failed" => {
-    if (props.hidden) return "checking";
     props.view.board();
+    if (props.hidden || store.boardUnavailable) return "checking";
     const member = props.member();
     const admin = props.admin();
     if (member === false || admin === false || store.self === null) return "read-only";
@@ -944,7 +948,7 @@ export default function BoardSettings(props: BoardSettingsProps): JSX.Element {
     trackDirty,
     accept: (answer) => {
       // An answer to a request sent before a timeline reset is not applied (the reset's reads decide).
-      if (issued.get(answer) !== store.timeline) return false;
+      if (store.boardUnavailable || issued.get(answer) !== store.timeline) return false;
       if (cursorStoreId(answer.cursor) === store.storeId) return true;
       void controller.reset().catch(() => undefined);
       return false;

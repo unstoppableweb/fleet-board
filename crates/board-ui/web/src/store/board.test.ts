@@ -2463,6 +2463,7 @@ describe("BoardController membership and instructions", () => {
 
     expect(onUnavailable).toHaveBeenCalledOnce();
     expect(controller.store.boardDeleted).toBe(false);
+    expect(controller.store).toHaveProperty("boardUnavailable", true);
     expect(controller.isDisposed).toBe(false);
 
     const recovered = snapshot(boardA, 2, []);
@@ -2471,6 +2472,49 @@ describe("BoardController membership and instructions", () => {
     await retry;
 
     expect(applied).toHaveBeenCalledExactlyOnceWith(recovered, "unavailable");
+    expect(controller.store).toHaveProperty("boardUnavailable", false);
+    controller.dispose();
+  });
+
+  it("requires fresh membership proof after a suspended grant recovers", async () => {
+    const fake = deferredRpc();
+    const controller = await loadedController(fake, snapshot(boardA, 1, []), { self, roles: true });
+    fake.resolve("list_members", { items: [{ ...member(self), role: "admin" }], cursor: cursor(boardA, 1) });
+    await flush();
+    expect(controller.store.admin).toBe(true);
+
+    controller.suspendGrant();
+    const recovery = controller.reset();
+    fake.resolve("get_board_view", snapshot(boardA, 2, []));
+    await recovery;
+    expect(controller.store.member).toBeNull();
+    expect(controller.store.admin).toBeNull();
+
+    fake.reject("list_members", unavailable);
+    await flush();
+    expect(controller.store.membershipFailed).toBe(true);
+    expect(controller.store.admin).toBeNull();
+    controller.retryMembership();
+    fake.resolve("list_members", { items: [{ ...member(self), role: "member" }], cursor: cursor(boardA, 2) });
+    await flush();
+    expect(controller.store.member).toBe(true);
+    expect(controller.store.admin).toBe(false);
+    controller.dispose();
+  });
+
+  it("releases the board snapshot and its cards on grant suspension", async () => {
+    const fake = deferredRpc();
+    const task = card("tsk_1", todo, "a0", 1);
+    const controller = await loadedController(fake, snapshot(boardA, 1, [
+      { status: status(todo, 0), items: [task], total: 1 },
+    ]));
+    expect(controller.store.card(task.id)).toBeDefined();
+    controller.suspendGrant();
+    expect(controller.store.board()).toBeNull();
+    expect(controller.store.card(task.id)).toBeUndefined();
+    expect(controller.store.columnIds(todo)).toEqual([]);
+    expect(controller.store.cursor).toBeNull();
+    expect(controller.isDisposed).toBe(false);
     controller.dispose();
   });
 

@@ -73,6 +73,10 @@ export interface ItemPanelProps {
   boardId: string;
   /** Keep the panel's drafts mounted while its board cannot be loaded. */
   hidden?: boolean;
+  boardUnavailable?: boolean;
+  retryBoard?: () => Promise<void>;
+  membershipFailed?: boolean;
+  retryMembership?: () => void;
   addressBoard?: string;
   slug: () => string;
   /** The board view's kind (links to related items stay in it). */
@@ -290,10 +294,12 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
   const requiresGrant = !allowsBoardSelfJoin(props.features);
   const selfJoinAllowed = (): boolean => !joinRefused() && !requiresGrant;
   const ref = `${props.boardId}#${props.number}`;
-  const [check, setCheck] = createSignal<"pending" | "failed">();
-  const hidden = (): boolean => !!props.hidden || !!check();
-  createEffect(() => { if (props.hidden) setCheck("pending"); });
+  const boardBlocked = (): boolean => !!props.hidden || !!props.boardUnavailable;
+  const hidden = (): boolean => boardBlocked() || (track(), controller.revalidating);
   const controller = new ItemController(props.rpc, ref, props.boardId, { attachments: props.attachments, requiresGrant, writesBlocked: hidden });
+  createEffect(() => {
+    if (boardBlocked()) controller.suspendForRevalidation();
+  });
   const store = controller.store;
   const [tick, setTick] = createSignal(0, { equals: false });
   /** Writes in flight: each runs its whole submission (a comment and then its files) before it settles. */
@@ -314,22 +320,21 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
    * Runs a load (the first, a reload, or Retry). A failure recorded as
    * `loadError` shows the error view until a later load succeeds.
    */
-  const runLoad = (): Promise<void> =>
-    controller.load().then(
-      (fresh) => {
-        if (fresh && !controller.isDisposed && !props.hidden) setCheck(undefined);
-      },
-      (error: unknown) => {
-        if (isApiError(error) && error.code === "unauthorized") return props.onUnauthorized();
-        if (check()) setCheck("failed");
-        else if (controller.loadError === null && !controller.isDisposed) setNotice("Could not refresh this item; it may be out of date.");
-      },
-    );
+  const runLoad = async (): Promise<void> => {
+    if (boardBlocked()) return;
+    try {
+      await controller.load();
+    } catch (error: unknown) {
+      if (isApiError(error) && error.code === "unauthorized") return props.onUnauthorized();
+      if (controller.loadError === null && !controller.isDisposed) setNotice("Could not refresh this item; it may be out of date.");
+    }
+  };
   const offReload = props.onReload(() => void runLoad());
   const retry = (): void => {
     if (retrying()) return;
     setRetrying(true);
-    void runLoad().then(() => setRetrying(false));
+    const read = props.boardUnavailable ? props.retryBoard ?? runLoad : runLoad;
+    void read().catch(() => undefined).finally(() => setRetrying(false));
   };
   // Another board's dependency or dependent rows (their changes never reach
   // this board's stream) re-read on this clock while the page is visible,
@@ -406,13 +411,14 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
 
   const unavailable = (): boolean => {
     track();
-    return check() === "failed" || (requiresGrant && errorCode(controller.loadError) === "not_found");
+    const error = controller.loadError;
+    return props.boardUnavailable || (error !== null && (controller.revalidating || (requiresGrant && errorCode(error) === "not_found")));
   };
   const blocked = createMemo(() => hidden() || unavailable());
   const loadFailed = (): string | null => {
     track();
     const error = controller.loadError;
-    if (unavailable()) return errorCode(error) === "not_found"
+    if (unavailable()) return props.boardUnavailable || errorCode(error) === "not_found"
       ? `This item is unavailable. ${boardMembershipGuidance("", false)}`
       : "This item is unavailable.";
     if (error === null || error === undefined) return null;
@@ -737,7 +743,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
       data-timeline={timeline()}
       data-reloading={reloading() ? "true" : "false"}
       data-loaded={card() && !blocked() ? "true" : "false"}
-      aria-labelledby={unavailable() ? "item-unavailable" : "item-title"}
+      aria-labelledby={unavailable() ? "item-unavailable" : hidden() ? "item-revalidation" : "item-title"}
       onKeyDown={onKeyDown}
       onDragOver={onPanelDrag}
       onDrop={onPanelDrag}
@@ -754,7 +760,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
               Refreshing…
             </span>
           </Show>
-          <Show when={card()}>{(c) => <span class="item-kind">{KIND_NAME[c().kind] ?? c().kind}</span>}</Show>
+          <Show when={!blocked() && card()}>{(c) => <span class="item-kind">{KIND_NAME[c().kind] ?? c().kind}</span>}</Show>
           <span class="spacer" />
           {moveButton()}
           <Show when={props.expand}>
@@ -810,6 +816,17 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
             </Show>
           </div>
         </Show>
+        <Show when={!boardBlocked() && props.membershipFailed}>
+          <p class="notice error" role="status" data-testid="membership-error">
+            Couldn't check your membership of this board.{" "}
+            <Button variant="link" size="sm" testid="membership-retry" onClick={() => props.retryMembership?.()}>
+              Retry
+            </Button>
+          </p>
+        </Show>
+        <Show when={hidden() && !boardBlocked() && !loadFailed()}>
+          <p class="muted" id="item-revalidation" role="status">Checking item access…</p>
+        </Show>
         <Show when={loadFailed()}>
           {(text) => (
             <div class="item-missing" data-testid="item-missing" role={unavailable() ? "alert" : undefined}>
@@ -821,7 +838,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
           )}
         </Show>
         <HiddenDialog.Provider value={blocked}>{<Switch>
-          <Match when={!card() && !loadFailed()}>
+          <Match when={!card() && !hidden() && !loadFailed()}>
             <p class="muted">Loading…</p>
           </Match>
           <Match when={card()}>
