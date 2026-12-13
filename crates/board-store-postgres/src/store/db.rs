@@ -295,6 +295,7 @@ pub(super) fn write_once<T: Serialize>(
     client: &mut PgClient,
     (schema, store_id): (&str, StoreId),
     (ctx, admin_grants_only, scope): (&WriteCtx, bool, Option<&Scope>),
+    test_clock: impl FnOnce() -> Option<Timestamp>,
     f: impl FnOnce(&mut Mutation<'_, '_>) -> Result<T>,
 ) -> Result<Outcome> {
     let mut tx = client
@@ -319,7 +320,11 @@ pub(super) fn write_once<T: Serialize>(
             .ok_or_else(|| StoreError::Internal("write lock row missing".into()))?;
     }
     same_workspace(&mut c, store_id)?;
-    let now_at_write = authorize_write(&mut c, ctx)?;
+    let clock = match test_clock() {
+        Some(at) => at,
+        None => database_clock(&mut c)?,
+    };
+    let now_at_write = authorize_at(&mut c, ctx, clock)?;
     // Retention uses the caller's time and runs before the replay lookup,
     // so an expired key can be used again.
     c.exec(
@@ -374,7 +379,7 @@ pub(super) fn write_once<T: Serialize>(
             let agent = ctx.actor.id().ok_or(StoreError::Unauthorized)?;
             let stored = match proof {
                 Some(proof) => hosted::remember(proof, m.checked_boards, value.clone())?,
-                None => encode(&value)?,
+                None => hosted::remember_plain(&value)?,
             };
             #[rustfmt::skip]
             let params: Params<'_> = &[
@@ -404,7 +409,20 @@ pub(super) fn write_once<T: Serialize>(
 /// the write's eligibility checks: the later of the request time and the
 /// clock read under the workspace write lock.
 pub(crate) fn authorize_write(c: &mut Conn<'_, '_>, ctx: &WriteCtx) -> Result<Timestamp> {
-    let authorize_at = ctx.now.max(Timestamp::now());
+    let clock = database_clock(c)?;
+    authorize_at(c, ctx, clock)
+}
+
+fn database_clock(c: &mut Conn<'_, '_>) -> Result<Timestamp> {
+    let row = c.row(
+        "SELECT pg_catalog.floor(EXTRACT(EPOCH FROM pg_catalog.clock_timestamp()) * 1000)::bigint",
+        &[],
+    )?;
+    Ok(Timestamp(col(&row, 0)?))
+}
+
+fn authorize_at(c: &mut Conn<'_, '_>, ctx: &WriteCtx, clock: Timestamp) -> Result<Timestamp> {
+    let authorize_at = ctx.now.max(clock);
     let board_core::ActorRef::Agent {
         agent,
         token_digest,

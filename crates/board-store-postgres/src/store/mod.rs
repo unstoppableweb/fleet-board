@@ -13,13 +13,13 @@ use std::{
     collections::VecDeque,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering},
     },
     thread,
     time::{Duration, Instant},
 };
 
-use board_core::{Cursor, Event, StoreId};
+use board_core::{Cursor, Event, StoreId, Timestamp};
 use board_store::{StoreError, WriteCtx, Written};
 use postgres::{
     Config, IsolationLevel, Socket,
@@ -47,9 +47,9 @@ const SEARCH_PATH: &str = "SET search_path TO pg_catalog, pg_temp";
 const RETRY: &str = "PostgreSQL transaction conflict; retry the request";
 /// The `Unavailable` text of a canceled statement (SQLSTATE 57014).
 const CANCELED: &str = "PostgreSQL statement canceled";
-/// The pause before a connect that the server refused for its connection
-/// limit is tried again.
-const LIMIT_RETRY: Duration = Duration::from_millis(100);
+/// Queued writes share the failure of a recent writer reconnect.
+const WRITER_RECONNECT_PAUSE: Duration = Duration::from_millis(250);
+const MAX_STATEMENT_MS: u128 = i32::MAX as u128;
 /// The deadline of one session reconnect when the configuration sets no
 /// `connect_timeout`.
 const RECONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -94,6 +94,7 @@ pub(crate) struct PgStore {
     query_permits: Arc<Semaphore>,
     /// Hosted mode (`Store::set_admin_grants_only`), read by each write job.
     admin_grants_only: Arc<AtomicBool>,
+    test_clock: Arc<AtomicI64>,
 }
 
 impl std::fmt::Debug for PgStore {
@@ -105,9 +106,7 @@ impl std::fmt::Debug for PgStore {
 }
 
 /// Whether a session can serve the next statement, checked after any
-/// failure: a terminated session can look open until it is used, and the
-/// round trip also runs the `ROLLBACK` that a dropped transaction only
-/// queues, so a refused write never keeps the write lock.
+/// failure: a terminated session can look open until it is used.
 fn lost_session<T>(result: &Result<T>, client: &mut PgClient) -> bool {
     result.is_err() && !alive(client)
 }
@@ -177,8 +176,6 @@ impl PgStore {
             .keepalives_idle(Duration::from_secs(10))
             .keepalives_interval(Duration::from_secs(5))
             .keepalives_retries(3);
-        // Writes and snapshots need the primary, never a standby.
-        config.target_session_attrs(postgres::config::TargetSessionAttrs::ReadWrite);
         let workspace = schema.to_owned();
         let configs = client::async_configs(&config).ok_or(RuntimeOpenError::Database)?;
         // Each lookup, address and setup has `connect_timeout` (or the
@@ -190,56 +187,61 @@ impl PgStore {
         let attempt = client::budget(configs.len(), per_address);
         let connect: Connector = Arc::new(
             move |expected: Option<StoreId>, timeout: Option<Duration>| -> Session {
-                let deadline = Instant::now() + timeout.unwrap_or(attempt);
-                // The server can hold a closed session's slot for a moment: a
-                // refusal for its connection limit is tried again until the deadline.
-                let mut client = loop {
-                    match PgClient::connect(&configs, &tls, per_address, deadline) {
-                        Ok(client) => break client,
-                        Err(true) if Instant::now() + LIMIT_RETRY < deadline => {
-                            thread::sleep(LIMIT_RETRY);
-                        }
-                        Err(_) => return Err(RuntimeOpenError::Database),
-                    }
-                };
-                // The server must never log bind values (token digests, text). A
-                // budgeted reconnect bounds every statement, `open_runtime` too.
-                let limit = timeout.map_or(String::new(), |t| {
-                    format!("; SET statement_timeout = {}", t.as_millis().max(1))
-                });
-                client
-                    .batch_execute(&format!(
-                        "{SEARCH_PATH}; SET log_parameter_max_length_on_error = 0{limit}"
-                    ))
-                    .map_err(|_| RuntimeOpenError::Database)?;
-                let settings = client
-                .query(
-                    "SELECT name, setting, source FROM pg_settings WHERE name IN \
+                let deadline = Instant::now()
+                    .checked_add(timeout.unwrap_or(attempt))
+                    .ok_or(RuntimeOpenError::Database)?;
+                PgClient::connect(
+                    &configs,
+                    &tls,
+                    per_address,
+                    deadline,
+                    &client::resolve,
+                    |client| {
+                        // The server must never log bind values (token digests, text). A
+                        // budgeted reconnect bounds every statement, `open_runtime` too.
+                        let limit = timeout.map_or(String::new(), |t| {
+                            format!(
+                                "; SET statement_timeout = {}",
+                                t.as_millis().clamp(1, MAX_STATEMENT_MS)
+                            )
+                        });
+                        client
+                            .batch_execute(&format!(
+                                "{SEARCH_PATH}; SET log_parameter_max_length_on_error = 0{limit}"
+                            ))
+                            .map_err(|_| RuntimeOpenError::Database)?;
+                        let settings = client
+                            .query(
+                                "SELECT name, setting, source FROM pg_settings WHERE name IN \
                      ('log_parameter_max_length', 'log_parameter_max_length_on_error', \
                      'debug_print_plan', 'auto_explain.log_min_duration', \
                      'auto_explain.log_parameter_max_length')",
-                    &[],
+                                &[],
+                            )
+                            .and_then(|rows| {
+                                rows.iter()
+                                    .map(|r| Ok((r.try_get(0)?, r.try_get(1)?, r.try_get(2)?)))
+                                    .collect::<std::result::Result<
+                                        Vec<(String, String, String)>,
+                                        postgres::Error,
+                                    >>()
+                            })
+                            .map_err(|_| RuntimeOpenError::Database)?;
+                        if !logs_no_bind_values(&settings) {
+                            return Err(RuntimeOpenError::ParameterLogging);
+                        }
+                        let check = client
+                            .transaction(IsolationLevel::ReadCommitted, true)
+                            .map_err(|_| RuntimeOpenError::Database)?;
+                        let store_id = validate(check, &workspace, expected)?;
+                        if timeout.is_some() {
+                            client
+                                .batch_execute("SET statement_timeout TO DEFAULT")
+                                .map_err(|_| RuntimeOpenError::Database)?;
+                        }
+                        Ok(store_id)
+                    },
                 )
-                .and_then(|rows| {
-                    rows.iter()
-                        .map(|r| Ok((r.try_get(0)?, r.try_get(1)?, r.try_get(2)?)))
-                        .collect::<std::result::Result<Vec<(String, String, String)>, postgres::Error>>()
-                })
-                .map_err(|_| RuntimeOpenError::Database)?;
-                if !logs_no_bind_values(&settings) {
-                    return Err(RuntimeOpenError::ParameterLogging);
-                }
-                let check = client
-                    .transaction(IsolationLevel::ReadCommitted, true)
-                    .map_err(|_| RuntimeOpenError::Database)?;
-                let store_id = validate(check, &workspace, expected)?;
-                if timeout.is_some() {
-                    client
-                        .batch_execute("SET statement_timeout TO DEFAULT")
-                        .map_err(|_| RuntimeOpenError::Database)?;
-                }
-                client.ready();
-                Ok((client, store_id))
             },
         );
         let (writer, store_id) = connect.as_ref()(expected, None)?;
@@ -258,15 +260,26 @@ impl PgStore {
             .name("board-postgres-writer".into())
             .spawn(move || {
                 let mut writer = Some(writer);
+                let mut failed: Option<(Instant, RuntimeOpenError)> = None;
                 while let Some(job) = receiver.blocking_recv() {
                     // A write that lost its session is never run again here:
                     // its commit outcome is unknown. The next job reconnects.
                     let open = writer.take().filter(|client| !client.is_closed());
+                    if let Some((when, error)) = failed
+                        && when.elapsed() < WRITER_RECONNECT_PAUSE
+                    {
+                        let _ = job.reply.send(Err(lost(error)));
+                        continue;
+                    }
                     let mut client = match open {
                         Some(client) => client,
                         None => match reconnect.as_ref()(Some(store_id), Some(attempt)) {
-                            Ok((client, _)) => client,
+                            Ok((client, _)) => {
+                                failed = None;
+                                client
+                            }
                             Err(error) => {
+                                failed = Some((Instant::now(), error));
                                 let _ = job.reply.send(Err(lost(error)));
                                 continue;
                             }
@@ -309,6 +322,7 @@ impl PgStore {
             permits: Arc::new(Semaphore::new(READERS)),
             query_permits: Arc::new(Semaphore::new(QUERY_READERS)),
             admin_grants_only: Arc::new(AtomicBool::new(false)),
+            test_clock: Arc::new(AtomicI64::new(i64::MIN)),
         })
     }
 
@@ -357,7 +371,7 @@ impl PgStore {
                         check_in(&readers, Slot::Live(Box::new(client)))?;
                         return Err(busy(budget));
                     };
-                    Some(u64::try_from(left.as_millis()).unwrap_or(u64::MAX).max(1))
+                    Some(left.as_millis().clamp(1, MAX_STATEMENT_MS))
                 }
                 None => None,
             };
@@ -430,14 +444,22 @@ impl PgStore {
         // writer thread runs the job.
         let scope = board_store::write_scope::capture();
         let admin_grants_only = Arc::clone(&self.admin_grants_only);
+        let clock = Arc::clone(&self.test_clock);
         let work: Work = Box::new(move |client| {
             let mut attempt = 1;
             loop {
                 let grants = admin_grants_only.load(Ordering::SeqCst);
                 let context = (&ctx, grants, scope.as_ref());
-                match db::write_once(client, (&schema, store_id), context, |m| {
-                    f(m, input.clone())
-                }) {
+                match db::write_once(
+                    client,
+                    (&schema, store_id),
+                    context,
+                    || {
+                        let time = clock.load(Ordering::Relaxed);
+                        (time != i64::MIN).then_some(Timestamp(time))
+                    },
+                    |m| f(m, input.clone()),
+                ) {
                     Err(StoreError::Unavailable(text))
                         if text == RETRY && attempt < WRITE_ATTEMPTS =>
                     {
@@ -572,6 +594,9 @@ fn checkout(
                     return Err(StoreError::QueryBudget(String::new()));
                 }
                 (None, _, Some(empty)) => {
+                    let until = now.checked_add(reconnect.attempt).ok_or_else(|| {
+                        StoreError::Unavailable("reader reconnect deadline is out of range".into())
+                    })?;
                     if reconnect.running.fetch_add(1, Ordering::SeqCst) >= READERS {
                         reconnect.running.fetch_sub(1, Ordering::SeqCst);
                         return Err(StoreError::Unavailable(
@@ -579,10 +604,7 @@ fn checkout(
                         ));
                     }
                     let id = reconnect.next.fetch_add(1, Ordering::SeqCst);
-                    pool[empty] = Slot::Reconnecting {
-                        id,
-                        until: now + reconnect.attempt,
-                    };
+                    pool[empty] = Slot::Reconnecting { id, until };
                     claim = Some(id);
                     None
                 }
@@ -662,7 +684,7 @@ fn read_once<T>(
     client: &mut PgClient,
     schema: &str,
     store_id: StoreId,
-    timeout_ms: Option<u64>,
+    timeout_ms: Option<u128>,
     f: impl FnOnce(&mut Conn<'_, '_>, StoreId) -> Result<T>,
 ) -> Result<T> {
     let mut tx = client
@@ -727,23 +749,43 @@ impl Drop for PgStore {
     fn drop(&mut self) {
         self.sender.take();
         let writer = self.writer.take();
-        let readers = self
-            .readers
-            .lock()
-            .map(|mut readers| {
-                readers.closed = true;
-                std::mem::take(&mut readers.slots)
-            })
-            .unwrap_or_default();
-        // A sync client blocks when it closes, so the joins and closes run
-        // on a helper thread, never on a Tokio worker.
-        let _ = thread::Builder::new()
+        let readers = {
+            let mut pool = self
+                .readers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            pool.closed = true;
+            std::mem::take(&mut pool.slots)
+        };
+        // A helper drives graceful connection close and joins the writer.
+        // The caller retains the clients until the helper starts.
+        let pending = Arc::new(Mutex::new(readers));
+        let cleanup = Arc::clone(&pending);
+        if thread::Builder::new()
             .name("board-postgres-shutdown".into())
             .spawn(move || {
-                drop(readers);
+                let slots = std::mem::take(
+                    &mut *cleanup
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner),
+                );
+                drop(slots);
                 if let Some(writer) = writer {
                     let _ = writer.join();
                 }
-            });
+            })
+            .is_err()
+        {
+            let slots = std::mem::take(
+                &mut *pending
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            );
+            for slot in slots {
+                if let Slot::Live(client) = slot {
+                    client.shutdown_background();
+                }
+            }
+        }
     }
 }

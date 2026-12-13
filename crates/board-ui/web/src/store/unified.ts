@@ -200,8 +200,8 @@ export function serverHasMore(column: ServerColumn): boolean {
  * Applies one server page to `column` (an answer for its current
  * generation): hands each card to its board (`merge`, which says whether the
  * board took it; a board not shown, or not loaded, does not), then moves
- * `through` to the last card a shown board took. A page without one keeps
- * `through`: the cards between belong to boards that are not shown.
+ * `through` to the last card a shown board took. The first page starts
+ * with an empty bound; an accepted final page opens the whole range.
  */
 export function applyServerPage(
   column: ServerColumn,
@@ -223,8 +223,9 @@ export function applyServerPage(
   for (const [board, cards] of byBoard) if (merge(board, cards, page.cursor)) taken.add(board);
   column.loading = false;
   column.failed = false;
+  const first = column.next === null;
   column.next = page.next;
-  if (page.next === undefined) {
+  if (!first && page.next === undefined) {
     column.through = undefined;
     return;
   }
@@ -234,10 +235,10 @@ export function applyServerPage(
     if (card === undefined || board === undefined || !taken.has(board)) continue;
     const key = keyOf(board, card);
     if (key === undefined) continue;
-    column.through = key;
+    column.through = page.next === undefined ? undefined : key;
     return;
   }
-  // No shown board's card on this page: `through` stays where it was.
+  if (first) column.through = null;
 }
 
 /** The included boards' statuses in `category` whose columns have more pages to load. */

@@ -4429,8 +4429,9 @@ impl Store for SqliteStore {
         let ctx = ctx.clone();
         let scope = board_store::write_scope::capture()
             .ok_or_else(board_store::write_scope::missing_scope)?;
+        let clock = self.writer_clock.clone();
         self.read(move |conn, _| {
-            db::authorize_write(conn, &ctx, ctx.now)?;
+            db::authorize_write(conn, &ctx, ctx.now.max(clock.now()))?;
             let member = ctx.actor.id().ok_or(StoreError::Unauthorized)?;
             scope.check_agent(member)?;
             crate::hosted::HostedGate::new(conn, member).replay(&ctx, &scope)

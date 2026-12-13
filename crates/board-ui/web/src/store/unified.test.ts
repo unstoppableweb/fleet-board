@@ -181,6 +181,9 @@ describe("the unified view's model", () => {
     expect(controllerA.store.columnIds(aActive.id)).not.toContain(a3.id);
     expect(ids()).toEqual(["tsk_3", "tsk_4"]);
 
+    page([other], 2, "p3");
+    expect(ids()).toEqual(["tsk_3", "tsk_4"]);
+
     // A live event raises a card neither page loaded above the last shown card: it shows.
     const a5: ItemCard = { ...card(a.id, "tsk_5", aActive.id, "a7", "urgent", 2), status_category: "active" };
     controllerA.applyEvent(event(3, a.id, "item_updated", { item: a5, fields: ["priority"] }));
@@ -205,8 +208,17 @@ describe("the unified view's model", () => {
     controllerA.applyEvent(event(5, a.id, "column_reranked", { status_id: aActive.id }));
     expect(ids()).toEqual(["tsk_5", "tsk_6", "tsk_4", "tsk_3", "tsk_1", "tsk_2"]);
     resetServerColumn(column);
+    page([other], 5, "p2");
+    expect(column.through).toBeNull();
+    expect(ids()).toEqual([]);
     page([{ ...a6, rank: "b1" }, { ...a5, rank: "b9" }, b4, { ...a3, priority: "low", version: 2, rank: "b5" }, { ...a1, rank: "b0" }, b2], 5);
     expect(controllerA.store.card(a5.id)?.rank).toBe("b9");
     expect(ids()).toEqual(["tsk_6", "tsk_5", "tsk_4", "tsk_3", "tsk_1", "tsk_2"]);
+
+    resetServerColumn(column);
+    page([other], 5);
+    expect(serverHasMore(column)).toBe(false);
+    expect(column.through).toBeNull();
+    expect(ids()).toEqual([]);
   });
 });
