@@ -4369,7 +4369,7 @@ impl Board {
                 let injected = self.hooks().take_events_after_error();
                 #[cfg(not(feature = "test-support"))]
                 let injected: Option<StoreError> = None;
-                let (events, continuation) = if let Some(error) = injected {
+                let (events, continuation, durable_after) = if let Some(error) = injected {
                     Err(error)
                 } else if params.budgeted || filter.member.is_some() {
                     let read = self
@@ -4391,26 +4391,24 @@ impl Board {
                             "budgeted read stopped"
                         );
                     }
-                    read.map(|page| (page.events, page.continuation))
+                    read.map(|page| (page.events, page.continuation, page.durable_after))
                 } else {
                     self.store
                         .events_after(&params.after, &filter, limit)
                         .await
-                        .map(|events| (events, None))
+                        .map(|events| (events, None, params.after))
                 }
                 .map_err(events_read_error)?;
-                let board = self.store.store_id();
-                let cursor = continuation.unwrap_or_else(|| {
-                    events.last().map_or(params.after, |event| Cursor {
-                        store_id: board,
-                        seq: event.seq,
-                        tag: event.tag,
-                    })
-                });
                 let has_more = filter.member.map(|_| continuation.is_some());
                 let (events, snapshot_required) = self
                     .event_envelopes(events.iter().map(Arc::as_ref), &filter)
                     .await?;
+                let delivered = events.last().map_or(durable_after, |event| event.cursor);
+                let cursor = continuation
+                    .map(|token| self.store.event_delivery_cursor(token, &filter, delivered))
+                    .transpose()
+                    .map_err(events_read_error)?
+                    .unwrap_or(delivered);
                 value(&EventBatch {
                     has_more,
                     events,

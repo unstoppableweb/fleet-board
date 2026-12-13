@@ -2498,6 +2498,143 @@ async fn hosted_activity_continuations_bind_distinct_kinds() -> TestResult {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_poll_exhaustion_returns_its_last_delivered_cursor() -> TestResult {
+    let h = Harness::start_gated(None, None, "127.0.0.1:0", McpMode::Off, None, true).await?;
+    let token = event_test_boards(&h, &["granted", "other"]).await?;
+    event_test_write(&h, "other").await?;
+    event_test_write(&h, "granted").await?;
+    let (status, added) = h
+        .rpc(json!({"method":"update_item","params":{
+            "item":"granted#1","add_dependencies":["other#1"]
+        }}))
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    let poll = |after: Value| {
+        h.rpc_as(
+            true,
+            Some(&token),
+            json!({"method":"events_after","params":{
+                "after":after,"boards":["granted"],"limit":1
+            }}),
+        )
+    };
+    let (status, edit) = h
+        .rpc(json!({"method":"update_item","params":{
+            "item":"granted#1","title":"First visible edit"
+        }}))
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        h.rpc(json!({"method":"move_item","params":{
+            "item":"other#1","to":{"status":"Done"}
+        }}))
+        .await?
+        .0,
+        StatusCode::OK
+    );
+    let (status, first) = poll(added["result"]["cursor"].clone()).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(first["result"]["has_more"], true);
+    assert_eq!(
+        first["result"]["events"][0]["cursor"],
+        edit["result"]["cursor"]
+    );
+    assert_eq!(
+        h.rpc(json!({"method":"remove_member","params":{
+            "board":"other","agent":"event-reader"
+        }}))
+        .await?
+        .0,
+        StatusCode::OK
+    );
+    let (status, end) = poll(first["result"]["cursor"].clone()).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(end["result"]["events"], json!([]));
+    assert_eq!(end["result"]["has_more"], false);
+    assert_eq!(end["result"]["cursor"], edit["result"]["cursor"]);
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_poll_exhaustion_preserves_delivered_position_across_a_gap() -> TestResult {
+    let h = Harness::start_gated(None, None, "127.0.0.1:0", McpMode::Off, None, true).await?;
+    let token = event_test_boards(&h, &["granted", "other", "hidden"]).await?;
+    event_test_write(&h, "granted").await?;
+    let after = h.board.store().head().await?;
+    assert_eq!(
+        h.rpc(json!({"method":"move_item_board","params":{
+            "item":"granted#1","to_board":"hidden"
+        }}))
+        .await?
+        .0,
+        StatusCode::OK
+    );
+    event_test_write(&h, "other").await?;
+    let poll = |after: Value| {
+        h.rpc_as(
+            true,
+            Some(&token),
+            json!({"method":"events_after","params":{
+                "after":after,"limit":1
+            }}),
+        )
+    };
+    let (status, gap) = poll(json!(after)).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(gap["result"]["snapshot_required"], true);
+    assert_eq!(gap["result"]["events"], json!([]));
+    assert_eq!(gap["result"]["has_more"], true);
+    assert_eq!(
+        h.rpc(json!({"method":"remove_member","params":{
+            "board":"other","agent":"event-reader"
+        }}))
+        .await?
+        .0,
+        StatusCode::OK
+    );
+    let (status, end) = poll(gap["result"]["cursor"].clone()).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(end["result"]["events"], json!([]));
+    assert_eq!(end["result"]["has_more"], false);
+    assert_eq!(end["result"]["cursor"], json!(after));
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_event_page_retains_authorized_progress_at_deadline() -> TestResult {
+    use board_store_sqlite::test_support::{Step, set_query_budget, set_query_probe};
+
+    let h = Harness::start_gated(None, None, "127.0.0.1:0", McpMode::Off, None, true).await?;
+    let token = event_test_boards(&h, &["granted", "hidden"]).await?;
+    let after = h.board.store().head().await?;
+    let expected = event_test_write(&h, "granted").await?;
+    set_query_budget(&h.sqlite, Duration::from_millis(100));
+    set_query_probe(
+        &h.sqlite,
+        Some(Arc::new(|step, _| {
+            if step == Step::End {
+                std::thread::sleep(Duration::from_millis(110));
+            }
+        })),
+    );
+    let (status, page) = h
+        .rpc_as(
+            true,
+            Some(&token),
+            json!({"method":"events_after","params":{
+                "after":after,"boards":["granted"]
+            }}),
+        )
+        .await?;
+    set_query_probe(&h.sqlite, None);
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(page["result"]["cursor"], expected);
+    assert_eq!(page["result"]["events"][0]["cursor"], expected);
+    assert_eq!(page["result"]["has_more"], false);
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hosted_event_pages_continue_after_filtered_scan_limits() -> TestResult {
     let h = Harness::start_gated(None, None, "127.0.0.1:0", McpMode::Off, None, true).await?;
     let token = event_test_boards(&h, &["granted", "hidden"]).await?;
@@ -2519,7 +2656,9 @@ async fn hosted_event_pages_continue_after_filtered_scan_limits() -> TestResult 
         db.execute(
             "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<4096)
              INSERT INTO events(tag,at,board_id,item_id,actor,actor_name,kind,data)
-             SELECT tag,at,board_id,item_id,actor,actor_name,kind,data FROM events,n WHERE seq=?",
+             SELECT tag,at,board_id,item_id,actor,actor_name,kind,
+                    CASE WHEN i=1 THEN json_set(data,'$.item.version','invalid') ELSE data END
+             FROM events,n WHERE seq=?",
             [recount],
         )?;
         Ok(())

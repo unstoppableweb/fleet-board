@@ -3485,15 +3485,15 @@ impl SqliteStore {
         // The progress handler stops the scan at the deadline: a selective
         // filter over an old cursor cannot hold a reader.
         self.read_budgeted(move |c, b, deadline| {
-            let cursor = scans.resolve(c, b, cursor, &scope)?;
+            let (cursor, durable_after) = scans.resolve(c, b, cursor, &scope)?;
             let crate::continuations::Scope::Poll(filter) = &scope else {
                 return Err(StoreError::Internal("missing event filter".into()));
             };
-            let mut page =
-                queries::events(c, cursor, filter, limit, Some(deadline.expiry()), lookahead)?;
+            let mut page = queries::events(c, cursor, filter, limit, Some(deadline), lookahead)?;
+            page.durable_after = durable_after;
             page.continuation = page
                 .continuation
-                .map(|position| scans.issue(position, scope))
+                .map(|position| scans.issue(position, durable_after, scope))
                 .transpose()?;
             Ok(page)
         })
@@ -6956,7 +6956,7 @@ impl Store for SqliteStore {
                 since,
                 &page,
                 newest_first,
-                Some((member, deadline.expiry(), &scans)),
+                Some((member, deadline, &scans)),
             )
         })
         .await
@@ -6982,7 +6982,7 @@ impl Store for SqliteStore {
                 timeline,
                 query,
                 &page,
-                Some((member, deadline.expiry(), &scans)),
+                Some((member, deadline, &scans)),
             )
         })
         .await
@@ -7936,6 +7936,15 @@ impl Store for SqliteStore {
         limit: u32,
     ) -> Result<board_store::EventScan> {
         self.read_event_page(cursor, filter, limit, true).await
+    }
+    fn event_delivery_cursor(
+        &self,
+        continuation: Cursor,
+        filter: &EventFilter,
+        delivered: Cursor,
+    ) -> Result<Cursor> {
+        self.scan_continuations
+            .delivered_token(continuation, filter, delivered)
     }
 }
 fn move_one(

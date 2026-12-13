@@ -1084,6 +1084,26 @@ describe("ItemController", () => {
     expect(c.store.history.items.map((e) => e.seq)).toEqual([1, 6]);
   });
 
+  it("refreshes an authorized dependency recount at the same item version", async () => {
+    const fake = fakeRpc({
+      get_item: (_params, call) => ({ item: detail(1, "", { dep_count: 1, open_deps: call === 1 ? 1 : 0 }), cursor: cursor(call) }),
+      get_board: () => boardInfo,
+      list_comments: () => page([], 1),
+      item_history: () => page([], 1),
+    });
+    const panel = new ItemController(fake.rpc, itemId, boardId);
+    await panel.load();
+    panel.applyEvent(event(2, "item_updated", {
+      item: card(1), fields: [], dependency_counts_omitted: true, dependency_recount_boards: ["brd_other"],
+    }));
+    await settle();
+    expect(fake.calls.filter((call) => call.method === "get_item")).toHaveLength(2);
+    expect(panel.store.card).toMatchObject({ version: 1, dep_count: 1, open_deps: 0 });
+    // A delayed read of the earlier projection cannot replace the newer counts.
+    panel.store.applyDetail(detail(1, "", { dep_count: 1, open_deps: 1 }), cursor(1));
+    expect(panel.store.card?.open_deps).toBe(0);
+  });
+
   it("retries expired history pagination from the first page", async () => {
     const fake = fakeRpc({
       get_item: () => ({ item: detail(1, ""), cursor: cursor(5) }),

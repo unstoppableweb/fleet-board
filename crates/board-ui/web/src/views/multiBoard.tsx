@@ -206,7 +206,7 @@ export class MultiBoardStream<E extends BoardEntry> {
           this.position = null;
           this.fresh.clear();
           for (const entry of this.opts.entries.values()) {
-            if (this.grantedBoards?.has(entry.id) === false) continue;
+            if (entry.controller.store.boardDeleted && this.grantedBoards?.has(entry.id) === false) continue;
             this.awaiting.add(entry);
             void entry.controller.reset().catch(() => undefined);
           }
@@ -241,13 +241,14 @@ export class MultiBoardStream<E extends BoardEntry> {
   private applyGrants(granted: Set<string>, changed = true): void {
     this.grantedBoards = granted;
     for (const entry of this.opts.entries.values()) {
-      if (granted.has(entry.id)) {
-        if (!changed && !entry.controller.store.boardDeleted) continue;
-        this.awaiting.add(entry);
-        void entry.controller.reset().catch(() => undefined);
-      } else if (changed) {
-        entry.controller.suspendGrant();
-      }
+      const known = granted.has(entry.id);
+      if (!changed && (!known || !entry.controller.store.boardDeleted)) continue;
+      this.awaiting.add(entry);
+      void entry.controller.reset().then(() => {
+        if (known) return;
+        if (!entry.controller.store.boardDeleted) granted.add(entry.id);
+        this.queueRestart();
+      }, () => undefined);
     }
     if (changed) this.queueRestart();
   }

@@ -3,7 +3,6 @@
 use std::{
     collections::{HashMap, VecDeque},
     sync::Mutex,
-    time::{Duration, Instant},
 };
 
 use board_core::{
@@ -16,7 +15,6 @@ use crate::{Result, db};
 
 const CALLER_LIMIT: usize = 128;
 const ENTRY_LIMIT: usize = 32;
-const CALLER_IDLE: Duration = Duration::from_secs(300);
 // Durable SQLite row IDs fit in i64. The high bit reserves a separate
 // namespace while preserving the existing Cursor representation.
 const PRIVATE: u64 = 1 << 63;
@@ -41,17 +39,24 @@ impl Scope {
 struct Entry {
     token: Cursor,
     position: Cursor,
+    delivered: Cursor,
     scope: Scope,
 }
 
 #[derive(Debug)]
 struct Caller {
     entries: VecDeque<Entry>,
-    last_used: Instant,
+    last_used: u64,
 }
 
 #[derive(Debug, Default)]
-pub(crate) struct Continuations(Mutex<HashMap<AgentId, Caller>>);
+struct Cache {
+    callers: HashMap<AgentId, Caller>,
+    clock: u64,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct Continuations(Mutex<Cache>);
 
 impl Continuations {
     pub(crate) fn resolve(
@@ -60,49 +65,75 @@ impl Continuations {
         timeline: StoreId,
         token: Cursor,
         scope: &Scope,
-    ) -> Result<Cursor> {
-        let position = if token.seq.0 & PRIVATE != 0 {
-            let mut callers = self.0.lock().map_err(db::invalid)?;
-            let caller = scope
-                .caller()
-                .and_then(|id| callers.get_mut(&id))
-                .ok_or(StoreError::SnapshotRequired)?;
-            let entry = caller
-                .entries
-                .iter()
-                .find(|entry| entry.token == token && &entry.scope == scope)
-                .ok_or(StoreError::SnapshotRequired)?;
-            caller.last_used = Instant::now();
-            entry.position
+    ) -> Result<(Cursor, Cursor)> {
+        let (position, delivered) = if token.seq.0 & PRIVATE != 0 {
+            self.cached_position(token, scope)?
         } else {
-            token
+            (token, token)
         };
         db::check_cursor(conn, timeline, &position)?;
-        Ok(position)
+        Ok((position, delivered))
     }
 
-    pub(crate) fn issue(&self, position: Cursor, scope: Scope) -> Result<Cursor> {
-        let id = scope.caller().ok_or(StoreError::SnapshotRequired)?;
-        let mut callers = self.0.lock().map_err(db::invalid)?;
-        let now = Instant::now();
-        if callers.len() == CALLER_LIMIT && !callers.contains_key(&id) {
-            callers.retain(|_, caller| now.duration_since(caller.last_used) < CALLER_IDLE);
-            if callers.len() == CALLER_LIMIT {
-                return Err(StoreError::QueryBusy(
-                    "hosted continuation capacity in use".into(),
-                ));
-            }
-        }
-        let caller = callers.entry(id).or_insert_with(|| Caller {
-            entries: VecDeque::new(),
-            last_used: now,
-        });
-        caller.last_used = now;
-        if let Some(entry) = caller
+    fn cached_position(&self, token: Cursor, scope: &Scope) -> Result<(Cursor, Cursor)> {
+        let mut cache = self.0.lock().map_err(db::invalid)?;
+        let Cache { callers, clock } = &mut *cache;
+        let caller = scope
+            .caller()
+            .and_then(|id| callers.get_mut(&id))
+            .ok_or(StoreError::SnapshotRequired)?;
+        let entry = caller
             .entries
             .iter()
-            .find(|entry| entry.position == position && entry.scope == scope)
+            .find(|entry| entry.token == token && &entry.scope == scope)
+            .ok_or(StoreError::SnapshotRequired)?;
+        *clock += 1;
+        caller.last_used = *clock;
+        Ok((entry.position, entry.delivered))
+    }
+
+    pub(crate) fn delivered_token(
+        &self,
+        token: Cursor,
+        filter: &EventFilter,
+        delivered: Cursor,
+    ) -> Result<Cursor> {
+        let scope = Scope::Poll(filter.clone());
+        let (position, previous) = self.cached_position(token, &scope)?;
+        if delivered == previous {
+            return Ok(token);
+        }
+        // Keep any token from a reset response bound to its own delivered position.
+        self.issue(position, delivered, scope)
+    }
+
+    pub(crate) fn issue(
+        &self,
+        position: Cursor,
+        delivered: Cursor,
+        scope: Scope,
+    ) -> Result<Cursor> {
+        let id = scope.caller().ok_or(StoreError::SnapshotRequired)?;
+        let mut cache = self.0.lock().map_err(db::invalid)?;
+        let Cache { callers, clock } = &mut *cache;
+        if callers.len() == CALLER_LIMIT
+            && !callers.contains_key(&id)
+            && let Some(oldest) = callers
+                .iter()
+                .min_by_key(|(_, caller)| caller.last_used)
+                .map(|(&id, _)| id)
         {
+            callers.remove(&oldest);
+        }
+        *clock += 1;
+        let caller = callers.entry(id).or_insert_with(|| Caller {
+            entries: VecDeque::new(),
+            last_used: *clock,
+        });
+        caller.last_used = *clock;
+        if let Some(entry) = caller.entries.iter().find(|entry| {
+            entry.position == position && entry.delivered == delivered && entry.scope == scope
+        }) {
             return Ok(entry.token);
         }
         let token = loop {
@@ -121,6 +152,7 @@ impl Continuations {
         caller.entries.push_back(Entry {
             token,
             position,
+            delivered,
             scope,
         });
         Ok(token)
@@ -144,6 +176,6 @@ impl Continuations {
             return Err(StoreError::SnapshotRequired);
         }
         PageRequest::new(Some(request.limit), None).map_err(db::invalid)?;
-        Ok(Some(self.resolve(conn, timeline, token, scope)?.seq.0))
+        Ok(Some(self.resolve(conn, timeline, token, scope)?.0.seq.0))
     }
 }

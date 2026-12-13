@@ -589,6 +589,8 @@ pub struct EventScan {
     pub events: Vec<Arc<Event>>,
     /// An opaque continuation for this caller and its selectors.
     pub continuation: Option<Cursor>,
+    /// The durable cursor that the supplied cursor resumes after.
+    pub durable_after: Cursor,
 }
 
 impl EventFilter {
@@ -2462,7 +2464,17 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         Ok(EventScan {
             events: self.events_after_budgeted(cursor, filter, limit).await?,
             continuation: None,
+            durable_after: *cursor,
         })
+    }
+    /// Binds a continuation to the last durable cursor in the response.
+    fn event_delivery_cursor(
+        &self,
+        continuation: Cursor,
+        _filter: &EventFilter,
+        _delivered: Cursor,
+    ) -> Result<Cursor, StoreError> {
+        Ok(continuation)
     }
 }
 

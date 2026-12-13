@@ -23,6 +23,7 @@ afterEach(() => {
 
 function hostedStream() {
   const missing = new Set(["brd_0"]);
+  const omitted = new Set<string>();
   const entries = new Map<string, BoardEntry>();
   const cursor = "dbs_test.1.tag";
   for (let n = 0; n < 201; n++) {
@@ -36,8 +37,7 @@ function hostedStream() {
       suspendGrant: vi.fn(() => { controller.store.boardDeleted = true; }),
       reset: vi.fn(async () => {
         if (missing.has(id)) {
-          controller.store.boardDeleted = true;
-          controller.isDisposed = true;
+          controller.suspendGrant();
         } else if (!controller.isDisposed) {
           controller.store.boardDeleted = false;
           reloaded?.(cursor);
@@ -47,7 +47,7 @@ function hostedStream() {
     entries.set(id, { id, controller } as unknown as BoardEntry);
   }
   const rpc = vi.fn().mockImplementation((method) => Promise.resolve(method === "list_boards"
-    ? { items: [...entries.values()].filter(({ id }) => !missing.has(id)).map(({ id }) => ({ id })) }
+    ? { items: [...entries.values()].filter(({ id }) => !missing.has(id) && !omitted.has(id)).map(({ id }) => ({ id })) }
     : { events: [], cursor }));
   const client = { token: "token", agent: { id: "agt_self" }, manifest: { features: ["board.join_requires_grant"] }, rpc } as unknown as ApiClient;
   const stream = new MultiBoardStream({
@@ -56,7 +56,7 @@ function hostedStream() {
   });
   for (const entry of entries.values()) stream.attach(entry);
   stream.queueRestart();
-  return { stream, rpc, entries, missing };
+  return { stream, rpc, entries, missing, omitted };
 }
 
 it("uses the hosted all-board SSE path above 200 loaded boards", async () => {
@@ -139,6 +139,21 @@ it("restores a suspended controller when the inventory stays the same", async ()
     await vi.advanceTimersByTimeAsync(15_000);
     expect(restored?.store.boardDeleted).toBe(false);
     expect(vi.mocked(EventStream).mock.calls.length).toBeGreaterThan(1);
+  } finally {
+    stream.dispose();
+  }
+});
+
+it("keeps a readable board omitted by the grant inventory", async () => {
+  vi.useFakeTimers();
+  const { stream, entries, missing, omitted } = hostedStream();
+  try {
+    missing.clear();
+    await Promise.resolve();
+    await vi.advanceTimersByTimeAsync(15_000);
+    omitted.add("brd_0");
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(entries.get("brd_0")?.controller.store.boardDeleted).toBe(false);
   } finally {
     stream.dispose();
   }

@@ -3151,12 +3151,13 @@ appends `comment_revisions_purged` when it removed anything.
   actual event position so neither its sequence nor its validation tag is
   encoded in the token. The cache reuses a token for the same scoped position.
   The per-caller limit is 32 positions, and the cache holds up to 128 callers.
-  A caller evicts its own oldest positions. At the caller limit, admission reclaims callers
-  idle for five minutes or returns `query_busy` while all slots are in use.
+  A caller evicts its own oldest positions. At the caller limit, admission
+  evicts the least recently used caller slot.
   An evicted token, a restart, or a scope mismatch returns `snapshot_required`.
   Re-read a snapshot for polling, or restart activity or history at the first
   page. Keep polling with a private cursor until a durable cursor is available
-  for `Last-Event-ID`.
+  for `Last-Event-ID`. If a private poll reaches the end with no events, its
+  response returns the last durable cursor that the server delivered.
   A hosted `events_after` reply can include `snapshot_required: true`: reload
   the snapshot before applying events. Use the returned cursor with the same
   selectors when `has_more` is true.

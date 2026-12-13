@@ -566,7 +566,7 @@ impl SqliteStore {
         let readers = Arc::clone(&self.readers);
         let store_id = self.store_id;
         let expiry = deadline.expiry();
-        let value = tokio::task::spawn_blocking(move || -> Result<T> {
+        let (value, progress) = tokio::task::spawn_blocking(move || -> Result<(T, bool)> {
             let _permits = (permit, query_permit);
             let connection = readers
                 .lock()
@@ -586,18 +586,23 @@ impl SqliteStore {
             let mut armed = budget::Armed::install(connection, &deadline)?;
             let tx = armed.connection().transaction().map_err(db::error)?;
             let value = f(&tx, store_id, &deadline).map_err(|e| deadline.explain(e))?;
-            // A page that ends after its deadline fails too: the handler
-            // does not see short statements or the card decode.
-            deadline.check(budget::Step::End, &tx)?;
+            // A hosted event page can keep the rows it finished authorizing and hydrating.
+            let progress = deadline.has_event_progress();
+            let end = deadline.check(budget::Step::End, &tx);
+            if !progress {
+                end?;
+            }
             tx.commit().map_err(db::error)?;
-            // The commit can be late too: no success after the deadline.
-            deadline.check(budget::Step::Commit, armed.connection())?;
-            Ok(value)
+            if !progress {
+                deadline.check(budget::Step::Commit, armed.connection())?;
+            }
+            Ok((value, progress))
         })
         .await
         .map_err(|e| StoreError::Internal(e.to_string()))??;
-        // So can the hand-back from the blocking thread.
-        expiry.check()?;
+        if !progress {
+            expiry.check()?;
+        }
         Ok(value)
     }
 
