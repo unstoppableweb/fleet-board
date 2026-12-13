@@ -6,7 +6,7 @@ import { EventStream, type StreamOptions } from "../api/sse";
 import { ItemPanel } from "./BoardView";
 import { settingsSnapshot } from "./BoardSettings";
 import { createMultiBoardPanelState, MultiBoardItemPanel, MultiBoardStream, type BoardEntry } from "./multiBoard";
-import { pageBoardIds, watchBoardAlias } from "./UnifiedView";
+import { pageBoardIds, pagingReady, resetOnEverySnapshot, watchBoardAlias } from "./UnifiedView";
 
 vi.mock("solid-js/web", async (importOriginal) => ({
   ...await importOriginal<typeof import("solid-js/web")>(),
@@ -562,10 +562,30 @@ it("prunes suspended omitted entries except the mounted panel's board", async ()
 });
 
 it("names every ready board when the filter explicitly selects them all", () => {
+  const loading = vi.fn(() => 1);
+  const reset = vi.fn();
+  expect(pagingReady(false, loading)).toBe(true);
+  expect(loading).not.toHaveBeenCalled();
+  expect(resetOnEverySnapshot(false, reset)).toBe(reset);
   const ready = new Set(["brd_alpha", "brd_beta"]);
   expect(pageBoardIds(ready, ready.size, true)).toEqual([...ready]);
   expect(pageBoardIds(ready, ready.size, false)).toBeUndefined();
   expect(pageBoardIds(ready, ready.size + 1, false)).toEqual([...ready]);
   const overLimit = new Set(Array.from({ length: 201 }, (_, i) => `brd_${i}`));
   expect(pageBoardIds(overLimit, overLimit.size, true)).toBeUndefined();
+});
+
+it("waits for all local snapshots before paging without a board filter", () => {
+  const reset = vi.fn();
+  const [loading, setLoading] = createSignal(2);
+  const ready = new Set(["brd_alpha"]);
+  expect.soft(pagingReady(true, loading)).toBe(false);
+  setLoading(1);
+  expect.soft(pagingReady(true, loading)).toBe(false);
+  expect.soft(resetOnEverySnapshot(true, reset)).toBeUndefined();
+  setLoading(0);
+  expect(pagingReady(true, loading)).toBe(true);
+  expect.soft(pageBoardIds(ready, 2, false, true)).toBeUndefined();
+  expect(pageBoardIds(ready, 2, true, true)).toEqual([...ready]);
+  expect(pageBoardIds(ready, 1, true, true)).toBeUndefined();
 });

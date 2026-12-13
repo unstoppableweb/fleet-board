@@ -73,8 +73,14 @@ const SERVER_PAGE = 50;
 /** The most boards one `get_unified_column` names; more, and it asks for every board. */
 const MAX_NAMED_BOARDS = 200;
 
-export function pageBoardIds(shown: ReadonlySet<string>, total: number, explicit: boolean): string[] | undefined {
-  return shown.size <= MAX_NAMED_BOARDS && (explicit || shown.size !== total) ? [...shown] : undefined;
+export const pagingReady = (selfJoinAllowed: boolean, loading: Accessor<number>): boolean =>
+  !selfJoinAllowed || loading() === 0;
+export const resetOnEverySnapshot = (selfJoinAllowed: boolean, reset: () => void) =>
+  selfJoinAllowed ? undefined : reset;
+
+export function pageBoardIds(shown: ReadonlySet<string>, total: number, explicit: boolean, selfJoinAllowed = false): string[] | undefined {
+  const subset = shown.size !== total;
+  return shown.size <= MAX_NAMED_BOARDS && (selfJoinAllowed ? explicit && subset : explicit || subset) ? [...shown] : undefined;
 }
 
 type Category = Exclude<StatusCategory, "unknown">;
@@ -354,6 +360,7 @@ function Unified(props: UnifiedViewProps & { boards: readonly BoardSummary[] }):
   // first board loaded and a slow or failing board holds up no other; a board
   // that loads later, from an older cursor, gets its events replayed.
   const [loading, setLoading] = createSignal(0);
+  const boardsReady = (): boolean => pagingReady(selfJoinAllowed, loading);
   const addBoards = (boards: readonly BoardSummary[]): void => {
     const added: Entry[] = [];
     for (const summary of boards) {
@@ -362,8 +369,11 @@ function Unified(props: UnifiedViewProps & { boards: readonly BoardSummary[] }):
       const entry = byId.open(summary.id, () => {
         const entry = makeEntry(summary, order);
         onCleanup(stream.attach(entry, {
-          onSubsequent: () => void props.waiting?.feed.load(),
-          onAny: queueServerReset,
+          onSubsequent: () => {
+            void props.waiting?.feed.load();
+            if (selfJoinAllowed) queueServerReset();
+          },
+          onAny: resetOnEverySnapshot(selfJoinAllowed, queueServerReset),
         }));
         return entry;
       });
@@ -413,7 +423,7 @@ function Unified(props: UnifiedViewProps & { boards: readonly BoardSummary[] }):
   });
   const loadServerPage = (category: Category, manual: boolean): void => {
     const column = server.get(category);
-    if (closed || column === undefined || !serverOrder || column.loading || !serverHasMore(column)) return;
+    if (closed || column === undefined || !serverOrder || !boardsReady() || column.loading || !serverHasMore(column)) return;
     if (column.failed && !manual) return;
     const shown = included().filter((entry) => entry.store.cursor !== null);
     if (shown.length === 0) {
@@ -428,7 +438,7 @@ function Unified(props: UnifiedViewProps & { boards: readonly BoardSummary[] }):
     column.failed = false;
     setServerTick(0);
     const shownIds = new Set(shown.map((entry) => entry.id));
-    const boards = pageBoardIds(shownIds, entries().length, chosen().length !== 0);
+    const boards = pageBoardIds(shownIds, entries().length, chosen().length !== 0, selfJoinAllowed);
     const params = { category, boards, limit: SERVER_PAGE, after: column.next ?? undefined };
     /** The column, while this request is still its current one. */
     const current = (): ServerColumn | undefined => {
@@ -492,7 +502,7 @@ function Unified(props: UnifiedViewProps & { boards: readonly BoardSummary[] }):
   };
   createEffect(() => {
     chosen();
-    queueServerReset();
+    if (boardsReady()) queueServerReset();
   });
   /** A stream event that moves cards in the order without touching their versions. */
   const serverEvent = (entry: Entry, envelope: EventEnvelope): void => {

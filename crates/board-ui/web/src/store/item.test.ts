@@ -1822,6 +1822,35 @@ describe("ItemController: reload after a gap (findings 2-4)", () => {
     c.dispose();
   });
 
+  it("clears the load error during recovery while item access still awaits revalidation", async () => {
+    const busy = new Error("temporarily unavailable");
+    const fresh = { item: detail(12, "current detail"), cursor: cursor(52) };
+    let reads = 0;
+    let answer = (_result: typeof fresh) => {};
+    let recover = (_result: typeof fresh) => {};
+    const fake = reloadable(() => {
+      if (++reads === 1) throw busy;
+      return new Promise<typeof fresh>((resolve) => {
+        if (reads === 2) answer = resolve;
+        else recover = resolve;
+      });
+    });
+    const c = new ItemController(fake.rpc, `${boardId}#4`, boardId, { requiresGrant: true });
+    await c.load();
+    c.suspendForRevalidation();
+    await expect(c.load()).rejects.toBe(busy);
+    const pending = c.load();
+    for (let i = 0; i <= MAX_PENDING; i++) c.applyEvent(event(60 + i, "item_updated", {}));
+    answer(fresh);
+    await settle();
+    expect(c.revalidating).toBe(true);
+    expect.soft(c.loadError).toBeNull();
+    recover(fresh);
+    await pending;
+    expect(c.revalidating).toBe(false);
+    c.dispose();
+  });
+
   it("publishes item access when a background recovery read succeeds", async () => {
     let rejectRead = (_error: Error) => {};
     const retry = vi.fn<(fn: () => void) => unknown>();

@@ -2940,10 +2940,11 @@ decisions:
   of the ref's slug. Opening a card shows its normal item panel over this
   view, at `#/unified/b/<slug>/i/<n>`; closing it returns to `#/unified`.
 - **Data:** each board keeps its own `BoardController` and store, loaded
-  with `get_board_view`. Once every board has loaded, each column asks
-  `get_unified_column { category, boards?, limit: 50, after? }` (`boards`
-  only while the Board filter picks some, at most 200), and near its end the
-  next page. A page's cards go to their boards' stores like fetched items
+  with `get_board_view`. Columns page `get_unified_column { category, boards?,
+  limit: 50, after? }` (up to 200 named boards). Local mode waits for every
+  board and names only explicit subsets. Hosted mode pages as boards load,
+  names ready IDs for explicit selections and resets on first snapshots too.
+  A page's cards go to their boards' stores like fetched items
   (`applyForeignCards`: strictly newer versions, or an equal version
   carrying a fresh rank for a card whose rank a `column_reranked` made
   stale; a card past a loaded column's range is held, not placed), and the

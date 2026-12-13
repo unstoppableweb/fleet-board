@@ -543,17 +543,18 @@ export class ItemController {
         if (!recover) this.endReloadPending();
       }
       this.everLoaded = true;
+      const hadError = this.failedLoad !== null;
+      this.failedLoad = null;
       if (!recover) {
         // This read started after any earlier overflow and lost nothing itself.
         this.recoveryOwed = false;
         this.recoveryFailures = 0;
-        if (this.revalidation || this.failedLoad !== null) {
+        if (this.revalidation || hadError) {
           this.revalidation = false;
-          this.failedLoad = null;
           this.store.touch();
         }
         this.replayPending();
-      }
+      } else if (hadError) this.store.touch();
     } catch (error) {
       if (epoch !== this.epoch) return;
       if (!first) this.endReloadPending();
