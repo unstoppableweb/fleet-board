@@ -420,9 +420,12 @@ mod scoped {
             let (s, on) = (&workspace.schema, || board_store::write_scope::Target::Board(BoardRef::Id(a)));
             let b = store.create_board(&ctx, input(json!({ "slug": "scoped-b", "name": "b" }))?).await?.value.board.id;
             let moved = store.create_item(&ctx, input(json!({ "board": b, "kind": "task", "title": "b", "creator_level": "none" }))?, None).await?.value.item.id;
+            let other = agent(&store, "scoped-other", 53).await?;
+            let c = store.create_board(&other, input(json!({ "slug": "scoped-c", "name": "c" }))?).await?.value.board.id;
+            let secret = store.create_item(&other, input(json!({ "board": c, "kind": "task", "title": "c", "creator_level": "none" }))?, None).await?.value.item.id;
             tokio::task::block_in_place(|| admin.batch_execute(&format!("CREATE FUNCTION {s}.boom() RETURNS bool LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'boom'; END $$; \
                 ALTER TABLE {s}.board_members ENABLE ROW LEVEL SECURITY; CREATE POLICY boom ON {s}.board_members USING (board_id <> '{b}' OR {s}.boom()); \
-                INSERT INTO {s}.item_key_aliases VALUES ('{a}', 'moved', '{moved}')")))?;
+                INSERT INTO {s}.item_key_aliases VALUES ('{a}', 'moved', '{moved}'), ('{a}', 'secret', '{secret}'); INSERT INTO {s}.item_aliases VALUES ('{a}', 999, '{moved}')")))?;
             let key = json!({ "board": a, "kind": "task", "title": "k", "key": "moved", "creator_level": "none" });
             let resolved = board_store::write_scope::run(reader, "resolve_item", on(), store.resolve_item(&ItemRef::Id(moved))).await.map(drop);
             let read = board_store::write_scope::run(reader, "get_item", on(), store.get_item(moved)).await.map(drop);
@@ -430,6 +433,13 @@ mod scoped {
             let replayed = board_store::write_scope::run(reader, "create_item", on(), store.create_item(&ctx, input(key)?, Some(board_core::Fingerprint::from_bytes([5; 32])))).await.map(drop);
             store.set_admin_grants_only(false);
             assert!([&resolved, &read, &replayed].iter().all(|r| matches!(r, Err(StoreError::Internal(_)))), "{resolved:?} {read:?} {replayed:?}");
+            // An alias on a granted board names an item on another board.
+            let by_key = |key| ItemKey::parse(key).map(|key| ItemRef::Key(BoardRef::Id(a), key));
+            let keyed = board_store::write_scope::run(reader, "resolve_item", on(), store.resolve_item(&by_key("moved")?)).await;
+            let numbered = board_store::write_scope::run(reader, "resolve_item", on(), store.resolve_item(&ItemRef::Number(BoardRef::Id(a), 999))).await;
+            let ungranted = board_store::write_scope::run(reader, "resolve_item", on(), store.resolve_item(&by_key("secret")?)).await;
+            let found = matches!((&keyed, &numbered, &ungranted), (Err(StoreError::Internal(_)), Err(StoreError::Internal(_)), Err(StoreError::NotFound { what: "item" })));
+            assert!(found, "{keyed:?} {numbered:?} {ungranted:?}");
             Ok::<_, Box<dyn Error>>(())
         })?;
         // A stored row that cannot be read is an internal error, not a

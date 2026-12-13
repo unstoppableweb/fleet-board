@@ -48,10 +48,16 @@ pub(in crate::store) fn resolve_item(
             )?
         }
     };
-    col::<Option<&str>>(&row, 0)?
+    let id: ItemId = col::<Option<&str>>(&row, 0)?
         .ok_or(StoreError::NotFound { what: "item" })?
         .parse()
-        .map_err(invalid)
+        .map_err(invalid)?;
+    // A number or key alias can name an item on another board.
+    if let Some(member) = member {
+        let item: ItemDetail = c.data("items", id, "item")?;
+        crate::store::ops::require_member(c, item.card.board_id, member).map_err(hidden)?;
+    }
+    Ok(id)
 }
 
 /// An item for a board member: the reference resolves for the member and
@@ -61,10 +67,7 @@ pub(in crate::store) fn member_item(
     reference: &ItemRef,
     member: AgentId,
 ) -> Result<ItemId> {
-    let id = resolve_item(c, reference, Some(member)).map_err(hidden)?;
-    let item: ItemDetail = c.data("items", id, "item")?;
-    crate::store::ops::require_member(c, item.card.board_id, member).map_err(hidden)?;
-    Ok(id)
+    resolve_item(c, reference, Some(member)).map_err(hidden)
 }
 
 /// An absent item or board, a refused grant or a reference that cannot name
