@@ -408,13 +408,14 @@ pub(crate) fn authorize_write(c: &mut Conn<'_, '_>, ctx: &WriteCtx) -> Result<()
     else {
         return Ok(());
     };
+    let authorize_at = ctx.now.max(Timestamp::now());
     let valid = c.flag(
         "SELECT EXISTS(SELECT 1 FROM @.agents WHERE id=$1 AND state='active' AND token_sha256=$2 \
          AND (expires_at IS NULL OR expires_at>$3))",
         &[
             &agent.id.to_string(),
             &token_digest.as_bytes().as_slice(),
-            &ctx.now.0,
+            &authorize_at.0,
         ],
     )?;
     if valid {

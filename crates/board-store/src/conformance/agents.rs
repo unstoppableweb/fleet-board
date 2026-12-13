@@ -170,7 +170,10 @@ pub async fn agents_contract(store: Arc<dyn Store>) -> CaseResult {
     }
     assert_eq!(names, vec!["alpha", "builder", "zeta"]);
 
-    let board_ctx = super::context(store.as_ref(), 60_000).await?;
+    let presence_at = Timestamp::now();
+    let at = |offset| Timestamp(presence_at.0 + offset);
+    let after_expiry = at(70_000);
+    let board_ctx = super::context(store.as_ref(), presence_at.0).await?;
     let board = store
         .create_board(&board_ctx, board_input("presence-contract", None)?)
         .await?
@@ -180,7 +183,7 @@ pub async fn agents_contract(store: Arc<dyn Store>) -> CaseResult {
         .actor
         .as_agent()
         .ok_or_else(|| StoreError::Internal("board creator must be an agent".into()))?;
-    store.touch_agent(board_agent.id, Timestamp(60_000)).await?;
+    store.touch_agent(board_agent.id, presence_at).await?;
     let identities = [
         ("presence-a-disabled", [71; 32], None),
         ("presence-b-inactive", [72; 32], None),
@@ -197,7 +200,7 @@ pub async fn agents_contract(store: Arc<dyn Store>) -> CaseResult {
             .register_agent(
                 &WriteCtx {
                     actor: ActorRef::LocalAdmin,
-                    now: Timestamp(60_001),
+                    now: at(1),
                     idempotency: None,
                     surface: None,
                 },
@@ -210,7 +213,7 @@ pub async fn agents_contract(store: Arc<dyn Store>) -> CaseResult {
                 agent: AgentRef::from(&registered.value),
                 token_digest,
             },
-            now: Timestamp(60_001),
+            now: at(1),
             idempotency: None,
             surface: None,
         };
@@ -220,8 +223,8 @@ pub async fn agents_contract(store: Arc<dyn Store>) -> CaseResult {
             .map_err(|error| StoreError::Internal(format!("join {name}: {error}")))?;
         agents.push((registered.value, token_digest));
     }
-    store.touch_agent(agents[2].0.id, Timestamp(60_000)).await?;
-    store.touch_agent(agents[3].0.id, Timestamp(1_000)).await?;
+    store.touch_agent(agents[2].0.id, presence_at).await?;
+    store.touch_agent(agents[3].0.id, at(-59_000)).await?;
     store.disable_agent(&admin(), agents[0].0.id).await?;
     let recent_agents = vec![board_agent.id, agents[2].0.id];
 
@@ -233,7 +236,7 @@ pub async fn agents_contract(store: Arc<dyn Store>) -> CaseResult {
             board: Some(board.id),
             connected_agents: vec![agents[3].0.id],
             recent_agents: recent_agents.clone(),
-            now: Timestamp(130_000),
+            now: after_expiry,
         })
     };
     let mut active_after = None;
@@ -269,7 +272,7 @@ pub async fn agents_contract(store: Arc<dyn Store>) -> CaseResult {
                 board: Some(board.id),
                 connected_agents: vec![agents[3].0.id],
                 recent_agents: recent_agents.clone(),
-                now: Timestamp(130_000),
+                now: after_expiry,
             })
             .await?;
         assert_eq!(
@@ -288,7 +291,7 @@ pub async fn agents_contract(store: Arc<dyn Store>) -> CaseResult {
             board: Some(board.id),
             connected_agents: vec![agents[3].0.id],
             recent_agents: recent_agents.clone(),
-            now: Timestamp(130_000),
+            now: after_expiry,
         })
         .await?;
     assert_eq!(
@@ -341,7 +344,7 @@ pub async fn agents_contract(store: Arc<dyn Store>) -> CaseResult {
                 page: PageRequest::new(Some(1), member_after.clone())?,
                 connected_agents: vec![agents[3].0.id],
                 recent_agents: recent_agents.clone(),
-                now: Timestamp(130_000),
+                now: after_expiry,
                 delivery_reader: crate::DeliveryReader::Nobody,
             })
             .await?;
@@ -373,7 +376,7 @@ pub async fn agents_contract(store: Arc<dyn Store>) -> CaseResult {
             page: PageRequest::first(),
             connected_agents: Vec::new(),
             recent_agents: recent_agents.clone(),
-            now: Timestamp(130_000),
+            now: after_expiry,
             delivery_reader: crate::DeliveryReader::All,
         })
         .await;
@@ -384,11 +387,10 @@ pub async fn agents_contract(store: Arc<dyn Store>) -> CaseResult {
 
     // The `delivery` summary uses the request time
     // (`query.now`), as presence does, never the store's clock. The expiring
-    // agent expires at 120_001: before then it has no channel, after then it
-    // is inactive.
+    // agent has no channel before expiry and is inactive after expiry.
     for (now, state) in [
-        (100_000, board_core::ReachState::NoChannel),
-        (130_000, board_core::ReachState::Inactive),
+        (at(40_000), board_core::ReachState::NoChannel),
+        (after_expiry, board_core::ReachState::Inactive),
     ] {
         let members = store
             .list_members_with_presence(MemberListQuery {
@@ -396,7 +398,7 @@ pub async fn agents_contract(store: Arc<dyn Store>) -> CaseResult {
                 page: PageRequest::new(Some(50), None)?,
                 connected_agents: Vec::new(),
                 recent_agents: Vec::new(),
-                now: Timestamp(now),
+                now,
                 delivery_reader: crate::DeliveryReader::All,
             })
             .await?;
@@ -406,7 +408,7 @@ pub async fn agents_contract(store: Arc<dyn Store>) -> CaseResult {
             .find(|member| member.agent.id == agents[4].0.id)
             .and_then(|member| member.delivery)
             .ok_or_else(|| StoreError::Internal("summary missing for All".into()))?;
-        assert_eq!(delivery.state, state, "delivery state at {now}");
+        assert_eq!(delivery.state, state, "delivery state at {now:?}");
     }
     Ok(())
 }

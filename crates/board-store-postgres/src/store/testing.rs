@@ -384,6 +384,106 @@ pub fn two_writers_keep_one_event_order(new: NewFixture<'_>) -> TestResult {
     })
 }
 
+/// A queued delegate write uses the credential time after it acquires the lock.
+pub fn queued_delegate_write_checks_expiry(new: NewFixture<'_>) -> TestResult {
+    use std::time::Duration;
+
+    let (workspace, store) = workspace(new)?;
+    let mut locker = workspace.admin.connect(NoTls)?;
+    let blocker: i32 = locker
+        .query_one("SELECT pg_backend_pid()", &[])?
+        .try_get(0)?;
+    let locker = Arc::new(Mutex::new(locker));
+    let observer = Arc::new(Mutex::new(workspace.admin.connect(NoTls)?));
+    let role = workspace.runtime.get_user().ok_or("no runtime user")?;
+    let waiting = format!(
+        "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE usename='{role}' \
+         AND {blocker}=ANY(pg_blocking_pids(pid)))"
+    );
+    let lock = format!(
+        "BEGIN; SELECT true FROM {}.settings WHERE key='{}' FOR UPDATE",
+        workspace.schema,
+        super::db::WRITE_LOCK,
+    );
+    run(async {
+        let parent = agent(&store, "expiry-parent").await?;
+        let parent_id = parent.actor.id().ok_or(StoreError::Unauthorized)?;
+        let digest = TokenDigest::new([81; 32]);
+        let delegate = store
+            .register_agent(
+                &admin(Timestamp::now().0 - 57_000),
+                NewAgent {
+                    name: AgentName::parse("queued-delegate")?,
+                    parent: Some(board_core::AgentLookup::Id(parent_id)),
+                    ttl_secs: Some(60),
+                    kind: AgentKind::Agent,
+                    display_name: None,
+                    harness: None,
+                    harness_ref: None,
+                    delivery_channels: Vec::new(),
+                },
+                digest,
+            )
+            .await?
+            .value;
+        let expiry = delegate.expires_at.ok_or("delegate expiry missing")?;
+        let before = store.head().await?;
+        let ctx = WriteCtx {
+            actor: ActorRef::Agent {
+                agent: (&delegate).into(),
+                token_digest: digest,
+            },
+            ..admin(Timestamp::now().0)
+        };
+        let patch = board_core::AgentPatch {
+            display_name: Some(Some("Queued profile".into())),
+            ..Default::default()
+        };
+        let simulated_expiry = WriteCtx {
+            now: expiry,
+            ..ctx.clone()
+        };
+        let future_write = store
+            .update_agent(&simulated_expiry, delegate.id, patch.clone())
+            .await;
+        expect!(future_write, Err(StoreError::Unauthorized));
+        assert!(as_admin(&locker, lock).await?);
+        let (written, unlocked) =
+            tokio::join!(store.update_agent(&ctx, delegate.id, patch), async {
+                let waited = tokio::time::timeout(Duration::from_secs(2), async {
+                    while !as_admin(&observer, waiting.clone()).await? {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    let observed = Timestamp::now();
+                    if observed >= expiry {
+                        return Err("delegate expires before the lock wait is observed".into());
+                    }
+                    Ok::<_, Box<dyn Error>>(observed)
+                })
+                .await;
+                if let Ok(Ok(observed)) = &waited {
+                    let remaining = u64::try_from(expiry.0 - observed.0)?;
+                    tokio::time::sleep(Duration::from_millis(remaining + 1)).await;
+                }
+                let unlocked = as_admin(&locker, "ROLLBACK".into()).await;
+                waited??;
+                assert!(
+                    Timestamp::now() >= expiry,
+                    "delegate expires during the lock wait"
+                );
+                unlocked
+            });
+        unlocked?;
+        expect!(written, Err(StoreError::Unauthorized));
+        assert_eq!(store.head().await?, before);
+        let current = store
+            .get_agent(&board_core::AgentLookup::Id(delegate.id))
+            .await?;
+        assert_eq!(current, delegate);
+        Ok(())
+    })
+}
+
 /// Runs `sql` as the server administrator, off the runtime threads: true
 /// when a returned row starts with `t`.
 async fn as_admin(

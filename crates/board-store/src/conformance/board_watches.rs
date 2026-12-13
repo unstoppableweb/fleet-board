@@ -411,7 +411,7 @@ pub async fn board_watch_membership_cleanup_contract(store: Arc<dyn Store>) -> C
     let parent = context_as(store.as_ref(), "watch-expiry-parent", 24).await?;
     let admin_ctx = WriteCtx {
         actor: ActorRef::LocalAdmin,
-        now: Timestamp(25),
+        now: Timestamp::now(),
         idempotency: None,
         surface: None,
     };
@@ -437,7 +437,7 @@ pub async fn board_watch_membership_cleanup_contract(store: Arc<dyn Store>) -> C
             agent: AgentRef::from(&delegate),
             token_digest: digest,
         },
-        now: Timestamp(26),
+        now: admin_ctx.now,
         idempotency: None,
         surface: None,
     };
