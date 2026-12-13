@@ -71,6 +71,11 @@
   background: var(--overlay-selected);
 }
 
+.waiting-row-ended,
+.waiting-row-ended .waiting-row-age {
+  color: var(--fg-secondary);
+}
+
 .waiting-row-line {
   display: flex;
   align-items: baseline;

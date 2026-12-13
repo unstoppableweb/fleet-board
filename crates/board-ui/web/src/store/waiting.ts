@@ -61,6 +61,8 @@ export class WaitingFeed {
   /** More items wait than the page shows. */
   more = false;
   loaded = false;
+  started = 0;
+  gen = 0;
   error: unknown = null;
   private refresh: "idle" | "running" | "again" = "idle";
   private disposed = false;
@@ -99,6 +101,7 @@ export class WaitingFeed {
       return;
     }
     this.refresh = "running";
+    const mine = ++this.started;
     try {
       const page = await this.rpc("find_items", { waiting_on: this.self, limit: WAITING_PAGE }, this.abort.signal);
       if (this.disposed) return;
@@ -106,6 +109,7 @@ export class WaitingFeed {
       this.items = [...page.items].sort((a, b) => (b.waiting_since ?? 0) - (a.waiting_since ?? 0));
       this.more = page.next !== undefined;
       this.loaded = true;
+      this.gen = mine;
       this.error = null;
       for (const item of this.items) this.readSlug(item.board_id);
     } catch (error) {
