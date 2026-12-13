@@ -1420,9 +1420,12 @@ impl Proxy {
                     continue;
                 }
                 let hold = Arc::new(AtomicBool::new(false));
-                if let Ok(mut holds) = holds.lock() {
-                    holds.push(Arc::clone(&hold));
-                }
+                let Ok(mut entries) = holds.lock() else {
+                    break;
+                };
+                entries.push(Arc::clone(&hold));
+                accepted.fetch_add(1, Ordering::SeqCst);
+                drop(entries);
                 if stall.load(Ordering::SeqCst) {
                     if let Ok(mut held) = held.lock() {
                         held.push(thread::spawn(move || {
@@ -1434,10 +1437,17 @@ impl Proxy {
                 } else {
                     let _ = forward(client, &server, startup, hold);
                 }
-                accepted.fetch_add(1, Ordering::SeqCst);
             }
         })?);
         Ok(proxy)
+    }
+
+    async fn expect_accepted(&self, expected: usize) {
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while self.accepted.load(Ordering::SeqCst) < expected && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert_eq!(self.accepted.load(Ordering::SeqCst), expected);
     }
 
     fn check_stalled_sockets(&self, expected: usize, deadline: Duration) -> TestResult {
@@ -1668,12 +1678,12 @@ pub fn stalled_reconnect_frees_the_poll(new: NewFixture<'_>) -> TestResult {
         drop(back);
         let second = store.events_after_budgeted(&start, &filter, 10).await;
         expect!(second, Err(StoreError::QueryBudget(_)));
-        assert_eq!(accepted.load(Ordering::SeqCst), before + 2);
+        proxy.expect_accepted(before + 2).await;
         // Polls reconnect at most two slots; an ordinary read still can.
         let third = store.events_after_budgeted(&start, &filter, 10).await;
         assert!(third.is_err() && accepted.load(Ordering::SeqCst) == before + 2);
         assert!(store.head().await.is_err());
-        assert_eq!(accepted.load(Ordering::SeqCst), before + 3);
+        proxy.expect_accepted(before + 3).await;
         // More stalled attempts than reader slots, each after the last one's
         // deadline: each one ends there and frees its thread and socket.
         let pause = std::time::Duration::from_millis(1600);
@@ -1681,7 +1691,7 @@ pub fn stalled_reconnect_frees_the_poll(new: NewFixture<'_>) -> TestResult {
             tokio::time::sleep(pause).await;
             let stalled = store.events_after_budgeted(&start, &filter, 10).await;
             expect!(stalled, Err(StoreError::QueryBudget(_)));
-            assert_eq!(accepted.load(Ordering::SeqCst), before + attempt);
+            proxy.expect_accepted(before + attempt).await;
         }
         // Once the server answers again, the next read opens a healthy reader.
         stall.store(false, Ordering::SeqCst);
