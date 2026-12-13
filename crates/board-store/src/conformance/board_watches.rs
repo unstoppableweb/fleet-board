@@ -411,7 +411,7 @@ pub async fn board_watch_membership_cleanup_contract(store: Arc<dyn Store>) -> C
     let parent = context_as(store.as_ref(), "watch-expiry-parent", 24).await?;
     let admin_ctx = WriteCtx {
         actor: ActorRef::LocalAdmin,
-        now: Timestamp(25),
+        now: Timestamp::now(),
         idempotency: None,
         surface: None,
     };
@@ -437,7 +437,7 @@ pub async fn board_watch_membership_cleanup_contract(store: Arc<dyn Store>) -> C
             agent: AgentRef::from(&delegate),
             token_digest: digest,
         },
-        now: Timestamp(26),
+        now: admin_ctx.now,
         idempotency: None,
         surface: None,
     };
@@ -448,7 +448,8 @@ pub async fn board_watch_membership_cleanup_contract(store: Arc<dyn Store>) -> C
     let expires_at = delegate
         .expires_at
         .ok_or_else(|| StoreError::Internal("delegate expiry missing".into()))?;
-    store
+    assert_eq!(store.next_agent_expiry().await?, Some(expires_at));
+    let expired = store
         .expire_agents(
             &WriteCtx {
                 actor: ActorRef::LocalAdmin,
@@ -459,6 +460,8 @@ pub async fn board_watch_membership_cleanup_contract(store: Arc<dyn Store>) -> C
             10,
         )
         .await?;
+    assert_eq!(expired.value, vec![delegate.id]);
+    assert_eq!(store.next_agent_expiry().await?, None);
     assert_eq!(
         store
             .list_board_watches(delegate.id, PageRequest::first())

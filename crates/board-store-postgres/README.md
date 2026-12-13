@@ -50,8 +50,10 @@ passes `open_runtime` with the same `store_id`, and uses the search path
 by name: `INSERT` only (append-only) on `events` and `instruction_revisions`;
 `INSERT` and `UPDATE` on `agents`, `boards` and `settings` (including row
 locking on the write-lock row); `INSERT` and `DELETE` on `board_aliases` and
-`idempotency`; and `INSERT`, `UPDATE` and `DELETE` on `board_members` and
-`statuses`. Pin `log_parameter_max_length = 0` and `debug_print_plan = off`
+`idempotency`; and `INSERT`, `UPDATE` and `DELETE` on `board_members`,
+`board_watches`, `labels` and `statuses`.
+
+Pin `log_parameter_max_length = 0` and `debug_print_plan = off`
 (and `auto_explain.log_min_duration = -1` when that module is loaded) with
 `ALTER ROLE` or `ALTER DATABASE`; a session refuses a configuration-file
 value, because a reload can change it. Store errors

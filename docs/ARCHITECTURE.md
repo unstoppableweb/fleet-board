@@ -3518,7 +3518,20 @@ fn feed(&self) -> EventFeed;
      reader. For wiki writes and board deletes, sample it after acquiring the
      writer. Check expiry against the later of that time and the request
      timestamp. This prevents a request that waited for a connection from
-     returning wiki text or counts, applying an edit, or replaying after expiry;
+     returning wiki text or counts, applying an edit, or replaying after expiry.
+     Every authenticated write uses the same rule in both backends. After
+     the backend acquires the workspace write lock (the SQLite writer
+     transaction, the PostgreSQL workspace lock row), it reads the store
+     clock. It checks credential expiry at `ctx.now.max(now_at_write)`,
+     the later of the request time and that clock read. The last-admin
+     guard, admin promotion and the active-agent checks of a write (a
+     member add, a delegate parent) use the same time. Recorded
+     timestamps keep `ctx.now`. A
+     write that waits for the lock while its credential or a backup admin
+     expires sees the expiry. An expired admin that the sweep has not
+     disabled still holds its role. The guard refuses to remove or demote
+     it while no other active admin remains, and the sweep hands the role
+     to an active member;
   8. snapshot reads (`get_board_view`, lists) return the cursor they are
      consistent with.
 - **Conformance suite.** `board_store::conformance::run_all(factory)` and
@@ -4869,7 +4882,10 @@ holds the store's `store_id`, so a reset or replaced workspace is never served
 by an open session. In hosted mode (`set_admin_grants_only`) the writer checks
 the dispatch's board targets again in its transaction, enrollment needs a
 grant, and a keyed result keeps its proof of access, so its replay is refused
-after the caller lost that access (as in the SQLite store). That result is
+after the caller lost that access (as in the SQLite store). In both stores a
+matched retry of `release_board_alias` checks the boards of that proof and
+does not resolve the released alias again, which the first write freed or
+another board can hold. That result is
 stored in `idempotency.result` as the text `hosted:` followed by the JSON
 `{"hosted_scope": proof, "payload": result}`. After a rollback, an older
 build decodes the column as JSON, so it refuses the prefixed text with an
@@ -4947,7 +4963,7 @@ using the index. The foreign key gives each attachment one state row, and the
 attachment digest must match the key. Attachment changes and pending-erasure
 changes go through the same lock. `blob_erasures` holds the specific
 generation that a pending delete targets and `blob_erasure_sources` keeps
-the originating comment IDs after those comments are gone. Under the lock,
+the delete source ID (comment, item, or board). Under the lock,
 a retry rechecks the object generation and valid references before it calls
 conditional delete. A stale erasure record can survive a generation change
 until the retry reconciles it.

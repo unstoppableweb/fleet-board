@@ -6887,6 +6887,47 @@ pub async fn inbox_keyed_replay_and_settings_patch_contract(store: Arc<dyn Store
         "the replay did not mark the newer message"
     );
 
+    exercise_settings_patch(store.as_ref()).await?;
+
+    // Pages walk one recipient's messages exactly once, newest first, even
+    // when several share a timestamp, while other inboxes take messages.
+    let c = context_as(store.as_ref(), "keyed-paged", 500).await?;
+    let paged = actor_id(&c)?;
+    let mut sent = Vec::new();
+    for n in 0..5 {
+        let mut at = a.clone();
+        at.now = Timestamp(500 + n / 2);
+        sent.extend(store.send_message(&at, direct(paged)?).await?.value.ids);
+        store.send_message(&at, direct(reader)?).await?;
+    }
+    let mut seen = Vec::new();
+    let mut page = board_core::PageRequest::new(Some(2), None)?;
+    loop {
+        let listed = store
+            .list_inbox(paged, InboxFilter::default(), page)
+            .await?;
+        seen.extend(listed.items.iter().map(|m| (m.created_at, m.id)));
+        match listed.next {
+            Some(next) => page = board_core::PageRequest::new(Some(2), Some(next))?,
+            None => break,
+        }
+    }
+    assert_eq!(seen.len(), 5, "every message once: {seen:?}");
+    let mut sorted = seen.clone();
+    sorted.sort_by(|x, y| y.cmp(x));
+    assert_eq!(seen, sorted, "newest first, ties by id");
+    let mut ids: Vec<_> = seen.into_iter().map(|(_, id)| id).collect();
+    ids.sort_unstable();
+    sent.sort_unstable();
+    assert_eq!(ids, sent);
+    Ok(())
+}
+
+pub async fn settings_patch_contract(store: Arc<dyn Store>) -> CaseResult {
+    exercise_settings_patch(store.as_ref()).await
+}
+
+async fn exercise_settings_patch(store: &dyn Store) -> CaseResult {
     let admin = WriteCtx {
         actor: ActorRef::LocalAdmin,
         now: Timestamp(100),
@@ -6907,7 +6948,11 @@ pub async fn inbox_keyed_replay_and_settings_patch_contract(store: Arc<dyn Store
         },
         ..board_core::SettingsPatch::default()
     };
-    store.set_settings(&admin, retention).await?;
+    let written = store.set_settings(&admin, retention).await?;
+    assert!(
+        matches!(&written.events[0].body, EventBody::SettingsChanged { key, value }
+        if key == "inbox.read_retention" && *value == serde_json::json!(7_200))
+    );
     let merged = store.set_settings(&admin, notify).await?.value;
     assert_eq!(
         merged.inbox.read_retention, 7_200,
@@ -6952,37 +6997,6 @@ pub async fn inbox_keyed_replay_and_settings_patch_contract(store: Arc<dyn Store
         assert_eq!(settings.inbox.notify_self, round % 2 == 0);
     }
 
-    // Pages walk one recipient's messages exactly once, newest first, even
-    // when several share a timestamp, while other inboxes take messages.
-    let c = context_as(store.as_ref(), "keyed-paged", 500).await?;
-    let paged = actor_id(&c)?;
-    let mut sent = Vec::new();
-    for n in 0..5 {
-        let mut at = a.clone();
-        at.now = Timestamp(500 + n / 2);
-        sent.extend(store.send_message(&at, direct(paged)?).await?.value.ids);
-        store.send_message(&at, direct(reader)?).await?;
-    }
-    let mut seen = Vec::new();
-    let mut page = board_core::PageRequest::new(Some(2), None)?;
-    loop {
-        let listed = store
-            .list_inbox(paged, InboxFilter::default(), page)
-            .await?;
-        seen.extend(listed.items.iter().map(|m| (m.created_at, m.id)));
-        match listed.next {
-            Some(next) => page = board_core::PageRequest::new(Some(2), Some(next))?,
-            None => break,
-        }
-    }
-    assert_eq!(seen.len(), 5, "every message once: {seen:?}");
-    let mut sorted = seen.clone();
-    sorted.sort_by(|x, y| y.cmp(x));
-    assert_eq!(seen, sorted, "newest first, ties by id");
-    let mut ids: Vec<_> = seen.into_iter().map(|(_, id)| id).collect();
-    ids.sort_unstable();
-    sent.sort_unstable();
-    assert_eq!(ids, sent);
     Ok(())
 }
 

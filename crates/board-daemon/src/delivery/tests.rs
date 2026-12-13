@@ -2461,9 +2461,29 @@ async fn guarded_probe(recovery: bool, expired: bool, via_start: bool) -> TestRe
         .value;
     let lookup = AgentLookup::Id(agent.id);
     if recovery {
+        // A sender with no expiry writes the fixture message. An expired
+        // receiver cannot write it.
+        let sender_digest = TokenDigest::new([82; 32]);
+        let sender = store
+            .register_agent(
+                &ctx,
+                NewAgent {
+                    name: AgentName::parse("probe-sender")?,
+                    parent: None,
+                    ttl_secs: None,
+                    kind: AgentKind::Agent,
+                    display_name: None,
+                    harness: None,
+                    harness_ref: None,
+                    delivery_channels: Vec::new(),
+                },
+                sender_digest,
+            )
+            .await?
+            .value;
         ctx.actor = ActorRef::Agent {
-            agent: AgentRef::from(&agent),
-            token_digest: digest,
+            agent: AgentRef::from(&sender),
+            token_digest: sender_digest,
         };
         store
             .send_message(

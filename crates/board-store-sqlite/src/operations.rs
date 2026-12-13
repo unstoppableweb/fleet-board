@@ -215,7 +215,7 @@ fn resolve_mention_target(
     let Some((data, state, expires_at)) = row else {
         return Ok(Err(board_core::UnresolvedMentionReason::Unknown));
     };
-    if state != "active" || expires_at.is_some_and(|at| at <= m.ctx.now.0) {
+    if state != "active" || expires_at.is_some_and(|at| at <= m.now_at_write.0) {
         return Ok(Err(board_core::UnresolvedMentionReason::Disabled));
     }
     let agent: board_core::Agent = db::decode(&data)?;
@@ -1465,7 +1465,7 @@ fn copy_duplicate_subscribers(
             continue;
         }
         let reason =
-            if agent_is_active(m.conn, candidate.id, m.ctx.now)? {
+            if agent_is_active(m.conn, candidate.id, m.now_at_write)? {
                 let is_member: bool = m
                 .conn
                 .query_row(
@@ -2589,15 +2589,20 @@ fn guard_last_admin_change(
     if current_role != BoardRole::Admin {
         return Ok(());
     }
-    let target_is_active: bool = m
+    // An expired admin that the sweep has not disabled still holds the role:
+    // the sweep finds the board through it and hands the role to an active
+    // member.
+    let target_holds_role: bool = m
         .conn
         .query_row(
-            "SELECT state='active' AND (expires_at IS NULL OR expires_at>?) FROM agents WHERE id=?",
-            params![m.ctx.now.0, agent.to_string()],
+            "SELECT state='active' FROM agents WHERE id=?",
+            params![agent.to_string()],
             |row| row.get(0),
         )
         .map_err(db::error)?;
-    if target_is_active && active_admin_count(m.conn, board, m.ctx.now)? <= 1 {
+    let other_admins = active_admin_count(m.conn, board, m.now_at_write)?
+        .saturating_sub(u64::from(agent_is_active(m.conn, agent, m.now_at_write)?));
+    if target_holds_role && other_admins == 0 {
         return Err(StoreError::Conflict(ConflictReason::LastAdmin { board }));
     }
     Ok(())
@@ -2683,14 +2688,14 @@ fn promote_admins_after_disable(m: &mut Mutation<'_>, disabled: AgentId) -> Resu
         .collect::<Result<Vec<_>>>()?
     };
     for board in boards {
-        if active_admin_count(m.conn, board, m.ctx.now)? != 0 {
+        if active_admin_count(m.conn, board, m.now_at_write)? != 0 {
             continue;
         }
         let successor: Option<String> = m
             .conn
             .query_row(
                 "SELECT m.agent_id FROM board_members m JOIN agents a ON a.id=m.agent_id WHERE m.board_id=? AND a.state='active' AND (a.expires_at IS NULL OR a.expires_at>?) ORDER BY m.joined_at,m.agent_id LIMIT 1",
-                params![board.to_string(), m.ctx.now.0],
+                params![board.to_string(), m.now_at_write.0],
                 |row| row.get(0),
             )
             .optional()
@@ -2994,7 +2999,9 @@ fn move_item_board(
         }
         let agent: board_core::Agent = db::one(m.conn, "agents", agent_id, "agent")?;
         if agent.state != board_core::AgentState::Active
-            || agent.expires_at.is_some_and(|expires| expires <= m.ctx.now)
+            || agent
+                .expires_at
+                .is_some_and(|expires| expires <= m.now_at_write)
         {
             continue;
         }
@@ -3903,7 +3910,7 @@ impl Store for SqliteStore {
             let parent = new
                 .parent
                 .as_ref()
-                .map(|lookup| resolve_parent(m.conn, lookup, m.ctx.now))
+                .map(|lookup| resolve_parent(m.conn, lookup, m.now_at_write))
                 .transpose()?;
             let expires_at = new
                 .ttl_secs
@@ -4985,7 +4992,7 @@ impl Store for SqliteStore {
             if agent_record.state != board_core::AgentState::Active
                 || agent_record
                     .expires_at
-                    .is_some_and(|expires_at| expires_at <= m.ctx.now)
+                    .is_some_and(|expires_at| expires_at <= m.now_at_write)
             {
                 return Err(StoreError::Invalid(
                     "only active agents can be added".into(),

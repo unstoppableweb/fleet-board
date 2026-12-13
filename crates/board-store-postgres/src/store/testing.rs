@@ -199,6 +199,59 @@ pub fn workspaces_are_isolated(new: NewFixture<'_>) -> TestResult {
             second.list_agents(PageRequest::first()).await?.items,
             Vec::new()
         );
+        let identity = ctx.actor.id().ok_or(StoreError::Unauthorized)?;
+        let label = first
+            .create_label(
+                &ctx,
+                created,
+                board_core::NewLabel {
+                    name: board_core::LabelName::parse("Isolated")?,
+                    color: None,
+                    description: None,
+                    group: None,
+                    applies_to: board_core::LabelAppliesTo::Any,
+                },
+            )
+            .await?
+            .value;
+        first
+            .watch_board(&ctx, created, board_core::BoardWatchLevel::All)
+            .await?;
+        first
+            .set_settings(
+                &admin(3),
+                board_core::SettingsPatch {
+                    inbox: board_core::InboxSettingsPatch {
+                        notify_self: Some(true),
+                        read_retention: None,
+                    },
+                    ..Default::default()
+                },
+            )
+            .await?;
+        let denied = second.list_members(created, PageRequest::first()).await;
+        expect!(denied, Err(StoreError::NotFound { what: "board" }));
+        let denied = second
+            .resolve_label(created, &board_core::LabelRef::Id(label.id))
+            .await;
+        expect!(denied, Err(StoreError::NotFound { .. }));
+        assert_eq!(
+            second
+                .list_board_watches(identity, PageRequest::first())
+                .await?
+                .items,
+            Vec::new()
+        );
+        assert!(
+            second
+                .agents_sharing_a_board(identity, &[identity])
+                .await?
+                .is_empty()
+        );
+        assert_eq!(
+            second.get_settings().await?.value,
+            board_core::Settings::default()
+        );
         assert_eq!(second.head().await?.seq, Seq::ZERO);
         Ok(())
     })
@@ -327,6 +380,282 @@ pub fn two_writers_keep_one_event_order(new: NewFixture<'_>) -> TestResult {
             seqs,
             (from..from + u64::try_from(seqs.len())?).collect::<Vec<_>>()
         );
+        Ok(())
+    })
+}
+
+/// An administrator session that holds the workspace write lock row, and
+/// a second session that observes the runtime role waiting on it.
+struct WorkspaceWriteBlocker {
+    locker: Arc<Mutex<postgres::Client>>,
+    observer: Arc<Mutex<postgres::Client>>,
+    lock: String,
+    waiting: String,
+}
+
+impl WorkspaceWriteBlocker {
+    fn new(workspace: &Fixture) -> Result<Self, Box<dyn Error>> {
+        let mut locker = workspace.admin.connect(NoTls)?;
+        let blocker: i32 = locker
+            .query_one("SELECT pg_backend_pid()", &[])?
+            .try_get(0)?;
+        let role = workspace.runtime.get_user().ok_or("no runtime user")?;
+        Ok(Self {
+            locker: Arc::new(Mutex::new(locker)),
+            observer: Arc::new(Mutex::new(workspace.admin.connect(NoTls)?)),
+            waiting: format!(
+                "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE usename='{role}' \
+                 AND {blocker}=ANY(pg_blocking_pids(pid)))"
+            ),
+            lock: format!(
+                "BEGIN; SELECT true FROM {}.settings WHERE key='{}' FOR UPDATE",
+                workspace.schema,
+                super::db::WRITE_LOCK,
+            ),
+        })
+    }
+
+    /// Holds the workspace write lock until `expiry` passes while `write`
+    /// waits for it. The blocking clients stay with `self` and drop outside
+    /// the runtime.
+    async fn hold_through_expiry<T>(
+        &self,
+        expiry: Timestamp,
+        write: impl Future<Output = T>,
+    ) -> Result<T, Box<dyn Error>> {
+        use std::time::Duration;
+
+        assert!(as_admin(&self.locker, self.lock.clone()).await?);
+        let (written, unlocked) = tokio::join!(write, async {
+            let waited = tokio::time::timeout(Duration::from_secs(2), async {
+                while !as_admin(&self.observer, self.waiting.clone()).await? {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                let observed = Timestamp::now();
+                if observed >= expiry {
+                    return Err("delegate expires before the lock wait is observed".into());
+                }
+                Ok::<_, Box<dyn Error>>(observed)
+            })
+            .await;
+            if let Ok(Ok(observed)) = &waited {
+                let remaining = u64::try_from(expiry.0 - observed.0)?;
+                tokio::time::sleep(Duration::from_millis(remaining + 1)).await;
+            }
+            let unlocked = as_admin(&self.locker, "ROLLBACK".into()).await;
+            waited??;
+            assert!(
+                Timestamp::now() >= expiry,
+                "delegate expires during the lock wait"
+            );
+            unlocked
+        });
+        unlocked?;
+        Ok(written)
+    }
+}
+
+/// Registers a delegate of `parent` whose credential expires in about
+/// three seconds.
+async fn register_delegate_near_expiry(
+    store: &PgStore,
+    parent: board_core::AgentId,
+    digest: TokenDigest,
+) -> Result<board_core::Agent, Box<dyn Error>> {
+    Ok(store
+        .register_agent(
+            &admin(Timestamp::now().0 - 57_000),
+            NewAgent {
+                name: AgentName::parse("queued-delegate")?,
+                parent: Some(board_core::AgentLookup::Id(parent)),
+                ttl_secs: Some(60),
+                kind: AgentKind::Agent,
+                display_name: None,
+                harness: None,
+                harness_ref: None,
+                delivery_channels: Vec::new(),
+            },
+            digest,
+        )
+        .await?
+        .value)
+}
+
+/// A queued delegate write checks credential expiry under the workspace lock.
+pub fn queued_delegate_write_checks_expiry(new: NewFixture<'_>) -> TestResult {
+    let (workspace, store) = workspace(new)?;
+    let blocker = WorkspaceWriteBlocker::new(&workspace)?;
+    run(async {
+        let parent = agent(&store, "expiry-parent").await?;
+        let parent_id = parent.actor.id().ok_or(StoreError::Unauthorized)?;
+        let digest = TokenDigest::new([81; 32]);
+        let delegate = register_delegate_near_expiry(&store, parent_id, digest).await?;
+        let expiry = delegate.expires_at.ok_or("delegate expiry missing")?;
+        let before = store.head().await?;
+        let ctx = WriteCtx {
+            actor: ActorRef::Agent {
+                agent: (&delegate).into(),
+                token_digest: digest,
+            },
+            ..admin(Timestamp::now().0)
+        };
+        let patch = board_core::AgentPatch {
+            display_name: Some(Some("Queued profile".into())),
+            ..Default::default()
+        };
+        let simulated_expiry = WriteCtx {
+            now: expiry,
+            ..ctx.clone()
+        };
+        let future_write = store
+            .update_agent(&simulated_expiry, delegate.id, patch.clone())
+            .await;
+        expect!(future_write, Err(StoreError::Unauthorized));
+        let written = blocker
+            .hold_through_expiry(expiry, store.update_agent(&ctx, delegate.id, patch))
+            .await?;
+        expect!(written, Err(StoreError::Unauthorized));
+        assert_eq!(store.head().await?, before);
+        let current = store
+            .get_agent(&board_core::AgentLookup::Id(delegate.id))
+            .await?;
+        assert_eq!(current, delegate);
+        Ok(())
+    })
+}
+
+/// Admin eligibility uses the time under the workspace lock.
+pub fn queued_demotion_checks_backup_admin_expiry(new: NewFixture<'_>) -> TestResult {
+    use board_core::{AgentLookup, BoardRole};
+
+    let (workspace, store) = workspace(new)?;
+    let blocker = WorkspaceWriteBlocker::new(&workspace)?;
+    run(async {
+        let mut owner = agent(&store, "last-admin-owner").await?;
+        let board = store_board(&store, &owner, "queued-demotion").await?;
+        let owner_id = owner.actor.id().ok_or(StoreError::Unauthorized)?;
+        let delegate =
+            register_delegate_near_expiry(&store, owner_id, TokenDigest::new([82; 32])).await?;
+        let expiry = delegate.expires_at.ok_or("delegate expiry missing")?;
+        owner.now = Timestamp::now();
+        store
+            .add_member(
+                &owner,
+                board,
+                AgentLookup::Id(delegate.id),
+                Some(BoardRole::Admin),
+            )
+            .await?;
+        let before = store.list_members(board, PageRequest::first()).await?;
+        let demoted = blocker
+            .hold_through_expiry(
+                expiry,
+                store.set_member_role(&owner, board, AgentLookup::Id(owner_id), BoardRole::Member),
+            )
+            .await?;
+        expect!(demoted, Err(StoreError::Conflict(ConflictReason::LastAdmin { board: denied })) if *denied == board);
+        let after = store.list_members(board, PageRequest::first()).await?;
+        assert_eq!(after, before);
+        Ok(())
+    })
+}
+
+/// A queued member add and a queued delegate registration check the target
+/// and the parent at the time under the workspace lock.
+pub fn queued_add_and_registration_check_expiry(new: NewFixture<'_>) -> TestResult {
+    use board_core::{AgentLookup, BoardRole};
+
+    let (workspace, store) = workspace(new)?;
+    let blocker = WorkspaceWriteBlocker::new(&workspace)?;
+    run(async {
+        let mut owner = agent(&store, "eligibility-owner").await?;
+        let owner_id = owner.actor.id().ok_or(StoreError::Unauthorized)?;
+        let board = store_board(&store, &owner, "queued-add").await?;
+        let delegate =
+            register_delegate_near_expiry(&store, owner_id, TokenDigest::new([84; 32])).await?;
+        let expiry = delegate.expires_at.ok_or("delegate expiry missing")?;
+        owner.now = Timestamp::now();
+        let local = admin(Timestamp::now().0);
+        let child = NewAgent {
+            name: AgentName::parse("queued-child")?,
+            parent: Some(AgentLookup::Id(delegate.id)),
+            ttl_secs: Some(60),
+            kind: AgentKind::Agent,
+            display_name: None,
+            harness: None,
+            harness_ref: None,
+            delivery_channels: Vec::new(),
+        };
+        let before = store.head().await?;
+        let (added, registered) = blocker
+            .hold_through_expiry(expiry, async {
+                tokio::join!(
+                    store.add_member(
+                        &owner,
+                        board,
+                        AgentLookup::Id(delegate.id),
+                        Some(BoardRole::Member),
+                    ),
+                    store.register_agent(&local, child, TokenDigest::new([85; 32])),
+                )
+            })
+            .await?;
+        expect!(added, Err(StoreError::Invalid(_)));
+        expect!(registered, Err(StoreError::Invalid(_)));
+        assert_eq!(store.head().await?, before);
+        Ok(())
+    })
+}
+
+/// A queued removal of a sole admin that expires during the lock wait keeps
+/// the admin role, and the sweep hands the role to an active member.
+pub fn queued_removal_keeps_expired_sole_admin(new: NewFixture<'_>) -> TestResult {
+    use board_core::{AgentLookup, BoardRole};
+
+    let (workspace, store) = workspace(new)?;
+    let blocker = WorkspaceWriteBlocker::new(&workspace)?;
+    run(async {
+        let parent = agent(&store, "sole-parent").await?;
+        let parent_id = parent.actor.id().ok_or(StoreError::Unauthorized)?;
+        let member = agent(&store, "sole-admin-member").await?;
+        let member_id = member.actor.id().ok_or(StoreError::Unauthorized)?;
+        let digest = TokenDigest::new([83; 32]);
+        let delegate = register_delegate_near_expiry(&store, parent_id, digest).await?;
+        let expiry = delegate.expires_at.ok_or("delegate expiry missing")?;
+        let delegate_ctx = WriteCtx {
+            actor: ActorRef::Agent {
+                agent: (&delegate).into(),
+                token_digest: digest,
+            },
+            now: Timestamp::now(),
+            idempotency: None,
+            surface: None,
+        };
+        let board = store_board(&store, &delegate_ctx, "queued-sole-admin").await?;
+        store.join_board(&member, board).await?;
+        let before = store.list_members(board, PageRequest::first()).await?;
+        let local = admin(Timestamp::now().0);
+        let removed = blocker
+            .hold_through_expiry(
+                expiry,
+                store.remove_member(&local, board, AgentLookup::Id(delegate.id), false),
+            )
+            .await?;
+        expect!(removed, Err(StoreError::Conflict(ConflictReason::LastAdmin { board: denied })) if *denied == board);
+        assert_eq!(
+            store.list_members(board, PageRequest::first()).await?,
+            before
+        );
+        let swept = store.expire_agents(&admin(Timestamp::now().0), 10).await?;
+        assert!(swept.value.contains(&delegate.id));
+        let roles = store
+            .list_members(board, PageRequest::first())
+            .await?
+            .items
+            .iter()
+            .map(|row| (row.agent.id, row.role))
+            .collect::<Vec<_>>();
+        assert_eq!(roles, vec![(member_id, BoardRole::Admin)]);
         Ok(())
     })
 }
@@ -1330,4 +1659,196 @@ pub fn hosted_results_refuse_plain_readers(new: NewFixture<'_>) -> TestResult {
     );
     workspace.admin.connect(NoTls)?.batch_execute(&bare)?;
     plain_readers()
+}
+
+pub fn agents_contract(new: NewFixture<'_>) -> TestResult {
+    conformance_case(new, conformance::agents_contract)
+}
+
+pub fn shared_board_members_contract(new: NewFixture<'_>) -> TestResult {
+    conformance_case(new, conformance::shared_board_members_contract)
+}
+
+pub fn write_time_expiry_contract(new: NewFixture<'_>) -> TestResult {
+    conformance_case(new, conformance::write_time_expiry_contract)
+}
+
+pub fn member_board_reads_contract(new: NewFixture<'_>) -> TestResult {
+    conformance_case(new, conformance::member_board_reads_contract)
+}
+
+pub fn released_alias_keyed_retry_contract(new: NewFixture<'_>) -> TestResult {
+    conformance_case(new, conformance::released_alias_keyed_retry_contract)
+}
+
+pub fn board_roles_last_admin_contract(new: NewFixture<'_>) -> TestResult {
+    conformance_case(new, conformance::board_roles_last_admin_contract)
+}
+
+pub fn board_watch_membership_cleanup_contract(new: NewFixture<'_>) -> TestResult {
+    conformance_case(new, conformance::board_watch_membership_cleanup_contract)
+}
+
+pub fn label_catalog_contract(new: NewFixture<'_>) -> TestResult {
+    conformance_case(new, conformance::label_catalog_contract)
+}
+
+pub fn board_alias_release_contract(new: NewFixture<'_>) -> TestResult {
+    conformance_case(new, conformance::board_alias_release_contract)
+}
+
+pub fn settings_patch_contract(new: NewFixture<'_>) -> TestResult {
+    conformance_case(new, conformance::settings_patch_contract)
+}
+
+/// Independent pools share the write lock, event log, and replay ledger.
+pub fn membership_and_watches_across_pools(new: NewFixture<'_>) -> TestResult {
+    use board_core::{AgentLookup, BoardRole, BoardWatchLevel};
+    use board_store::write_scope::{Target, run as scoped};
+
+    let (workspace, left) = workspace(new)?;
+    let right = PgStore::open(
+        &workspace.runtime,
+        NoTls,
+        &workspace.schema,
+        Some(left.store_id()),
+    )?;
+    run(async {
+        let owner = agent(&left, "pool-owner").await?;
+        let admin = agent(&left, "pool-second-admin").await?;
+        let mut watcher = agent(&left, "pool-watcher").await?;
+        let board = store_board(&left, &owner, "pool-members").await?;
+        let owner_id = owner.actor.id().ok_or(StoreError::Unauthorized)?;
+        let admin_id = admin.actor.id().ok_or(StoreError::Unauthorized)?;
+        let watcher_id = watcher.actor.id().ok_or(StoreError::Unauthorized)?;
+        left.add_member(
+            &owner,
+            board,
+            AgentLookup::Id(admin_id),
+            Some(BoardRole::Admin),
+        )
+        .await?;
+        left.add_member(&owner, board, AgentLookup::Id(watcher_id), None)
+            .await?;
+        let (a, b) = tokio::join!(
+            left.set_member_role(&owner, board, AgentLookup::Id(owner_id), BoardRole::Member),
+            right.set_member_role(&admin, board, AgentLookup::Id(admin_id), BoardRole::Member),
+        );
+        let winner = match (a, b) {
+            (
+                Ok(changed),
+                Err(StoreError::Conflict(ConflictReason::LastAdmin { board: denied })),
+            ) if denied == board => {
+                assert_eq!(changed.events.len(), 1);
+                &admin
+            }
+            (
+                Err(StoreError::Conflict(ConflictReason::LastAdmin { board: denied })),
+                Ok(changed),
+            ) if denied == board => {
+                assert_eq!(changed.events.len(), 1);
+                &owner
+            }
+            results => return Err(format!("unexpected role race: {results:?}").into()),
+        };
+        watcher.idempotency = Some(Idempotency {
+            key: IdempotencyKey::parse("watch-once")?,
+            method: "watch_board".into(),
+            fingerprint: Fingerprint::from_bytes([26; 32]),
+        });
+        left.set_admin_grants_only(true);
+        right.set_admin_grants_only(true);
+        let target = || Target::Board(BoardRef::Id(board));
+        let before = right.head().await?;
+        let (one, two) = tokio::join!(
+            scoped(
+                watcher_id,
+                "watch_board",
+                target(),
+                left.watch_board(&watcher, board, BoardWatchLevel::All)
+            ),
+            scoped(
+                watcher_id,
+                "watch_board",
+                target(),
+                right.watch_board(&watcher, board, BoardWatchLevel::All)
+            ),
+        );
+        let (one, two) = (one?, two?);
+        assert_ne!(one.replayed, two.replayed);
+        assert_eq!(one.cursor, two.cursor);
+        assert_eq!(one.value, two.value);
+        let persisted = right
+            .events_after(&before, &EventFilter::default(), 5)
+            .await?;
+        assert_eq!(persisted.len(), 1);
+        assert!(matches!(
+            &persisted[0].body,
+            EventBody::BoardWatchChanged {
+                level: Some(BoardWatchLevel::All),
+                ..
+            }
+        ));
+        let unkeyed = WriteCtx {
+            idempotency: None,
+            ..watcher.clone()
+        };
+        let unwatched = scoped(
+            watcher_id,
+            "unwatch_board",
+            target(),
+            right.unwatch_board(&unkeyed, board),
+        )
+        .await?;
+        assert!(matches!(
+            &unwatched.events[0].body,
+            EventBody::BoardWatchChanged { level: None, .. }
+        ));
+        assert_eq!(
+            scoped(
+                watcher_id,
+                "unwatch_board",
+                target(),
+                left.unwatch_board(&unkeyed, board)
+            )
+            .await?
+            .events,
+            Vec::new()
+        );
+        scoped(
+            watcher_id,
+            "watch_board",
+            target(),
+            left.watch_board(&unkeyed, board, BoardWatchLevel::None),
+        )
+        .await?;
+        let winner_id = winner.actor.id().ok_or(StoreError::Unauthorized)?;
+        scoped(
+            winner_id,
+            "remove_member",
+            Target::AdminBoard(BoardRef::Id(board)),
+            left.remove_member(winner, board, AgentLookup::Id(watcher_id), false),
+        )
+        .await?;
+        let replay = scoped(
+            watcher_id,
+            "watch_board",
+            target(),
+            right.watch_board(&watcher, board, BoardWatchLevel::All),
+        )
+        .await;
+        expect!(replay, Err(StoreError::NotFound { what: "board" }));
+        let hidden = right
+            .list_members_scoped(board, PageRequest::first(), Some(watcher_id))
+            .await;
+        expect!(hidden, Err(StoreError::NotFound { what: "board" }));
+        assert_eq!(
+            right
+                .list_board_watches(watcher_id, PageRequest::first())
+                .await?
+                .items,
+            Vec::new()
+        );
+        Ok(())
+    })
 }

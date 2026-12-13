@@ -79,14 +79,14 @@ pub use inbox::{
     comment_threads_contract, inbox_board_access_contract, inbox_board_access_local_contract,
     inbox_direct_contract, inbox_keyed_replay_and_settings_patch_contract,
     inbox_notifications_contract, inbox_overflow_contract, inbox_races_contract,
-    inbox_retention_horizon_contract, structured_wait_answer_race_contract,
-    structured_wait_contract, wait_answered_comment_delete_contract,
-    wait_lookup_ignores_custom_field_contract, wait_reactivate_attachment_context_board_contract,
-    wait_reactivate_concurrency_contract, wait_reactivate_contract,
-    wait_reactivate_duplicate_active_contract, wait_reactivate_stored_text_contract,
-    wait_target_expired_concurrency_contract, wait_target_expired_contract,
-    wait_target_expired_delivery_contract, wait_target_expired_stored_text_contract,
-    waiting_on_contract,
+    inbox_retention_horizon_contract, settings_patch_contract,
+    structured_wait_answer_race_contract, structured_wait_contract,
+    wait_answered_comment_delete_contract, wait_lookup_ignores_custom_field_contract,
+    wait_reactivate_attachment_context_board_contract, wait_reactivate_concurrency_contract,
+    wait_reactivate_contract, wait_reactivate_duplicate_active_contract,
+    wait_reactivate_stored_text_contract, wait_target_expired_concurrency_contract,
+    wait_target_expired_contract, wait_target_expired_delivery_contract,
+    wait_target_expired_stored_text_contract, waiting_on_contract,
 };
 mod history;
 pub use history::{
@@ -104,11 +104,12 @@ pub use estimates::{
 };
 mod boards_items;
 pub use boards_items::{
-    atomic_key_replay_contract, board_aliases_contract, board_move_policy_contract,
-    board_roles_admin_operations_contract, board_roles_last_admin_contract, bounds_contract,
-    claim_next_filters_contract, label_membership_counter_races_contract, labels_contract,
+    atomic_key_replay_contract, board_alias_release_contract, board_aliases_contract,
+    board_move_policy_contract, board_roles_admin_operations_contract,
+    board_roles_last_admin_contract, bounds_contract, claim_next_filters_contract,
+    label_catalog_contract, label_membership_counter_races_contract, labels_contract,
     membership_ownership_contract, projects_messages_instructions_contract,
-    status_category_completion_contract,
+    released_alias_keyed_retry_contract, status_category_completion_contract,
 };
 mod board_watches;
 pub use board_watches::{
@@ -119,8 +120,8 @@ pub use board_watches::{
 mod agents;
 pub use agents::{
     agents_contract, agents_sharing_a_board_contract, delegate_expiry_contract,
-    identity_attribution_contract, list_boards_member_filter_contract,
-    stale_credential_writes_contract,
+    identity_attribution_contract, list_boards_member_filter_contract, member_board_reads_contract,
+    shared_board_members_contract, stale_credential_writes_contract, write_time_expiry_contract,
 };
 mod unified;
 pub use unified::unified_column_contract;
@@ -3138,11 +3139,16 @@ where
     board_roles_last_admin_contract(factory().await).await?;
     admin_on_behalf_of_event_and_self_notice_contract(factory().await).await?;
     projects_messages_instructions_contract(factory().await).await?;
+    label_catalog_contract(factory().await).await?;
     labels_contract(factory().await).await?;
     stale_credential_writes_contract(factory().await).await?;
+    shared_board_members_contract(factory().await).await?;
+    member_board_reads_contract(factory().await).await?;
+    released_alias_keyed_retry_contract(factory().await).await?;
     list_boards_member_filter_contract(factory().await).await?;
     agents_contract(factory().await).await?;
     delegate_expiry_contract(factory().await).await?;
+    write_time_expiry_contract(factory().await).await?;
     identity_attribution_contract(factory().await).await?;
     move_rerank_old_rank_contract(factory().await).await?;
     item_page_status_anchor_contract(factory().await).await?;
@@ -3992,6 +3998,13 @@ macro_rules! __conformance_tests {
                 $crate::conformance::projects_messages_instructions_contract($store).await
             }
             #[tokio::test(flavor = "multi_thread")]
+            async fn label_catalog() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::label_catalog_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
             async fn labels() -> Result<(), $crate::StoreError> {
                 let factory = $factory;
                 let $pattern = factory().await;
@@ -4020,6 +4033,30 @@ macro_rules! __conformance_tests {
                 let factory = $factory;
                 let $pattern = factory().await;
                 $crate::conformance::delegate_expiry_contract($store).await
+            }
+            #[tokio::test(flavor = "multi_thread")]
+            async fn write_time_expiry() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::write_time_expiry_contract($store).await
+            }
+            #[tokio::test(flavor = "multi_thread")]
+            async fn shared_board_members() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::shared_board_members_contract($store).await
+            }
+            #[tokio::test(flavor = "multi_thread")]
+            async fn member_board_reads() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::member_board_reads_contract($store).await
+            }
+            #[tokio::test(flavor = "multi_thread")]
+            async fn released_alias_keyed_retry() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::released_alias_keyed_retry_contract($store).await
             }
             #[tokio::test(flavor = "multi_thread")]
             async fn identity_attribution() -> Result<(), $crate::StoreError> {
