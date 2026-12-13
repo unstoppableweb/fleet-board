@@ -152,7 +152,7 @@ impl Workspace {
             .map_err(safe("grant runtime access"))
     }
 
-    /// Grants the runtime role the table writes that `PgStore` makes so far.
+    /// Grants the runtime role the table writes that `PgStore` makes.
     pub(crate) fn grant_store_access(&self) -> Result<(), String> {
         self.grant_runtime_access()?;
         self.migrator()?
@@ -164,7 +164,8 @@ impl Workspace {
                  GRANT INSERT, UPDATE ON {schema}.agents, {schema}.boards, {schema}.settings \
                      TO {runtime}; \
                  GRANT INSERT, DELETE ON {schema}.board_aliases, {schema}.idempotency TO {runtime}; \
-                 GRANT INSERT, UPDATE, DELETE ON {schema}.board_members, {schema}.statuses \
+                 GRANT INSERT, UPDATE, DELETE ON {schema}.board_members, {schema}.statuses, \
+                     {schema}.board_watches, {schema}.labels \
                      TO {runtime};",
                 schema = self.schema,
                 runtime = self.runtime,

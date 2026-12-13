@@ -2861,30 +2861,70 @@ pub async fn projects_messages_instructions_contract(store: Arc<dyn Store>) -> C
 }
 
 /// Catalog identity, grouping, applicability, transactional creation and deletion history.
-pub async fn labels_contract(store: Arc<dyn Store>) -> CaseResult {
+/// Catalog mutations and paging also work without item applications.
+pub async fn label_catalog_contract(store: Arc<dyn Store>) -> CaseResult {
     let ctx = context(store.as_ref(), 1).await?;
-    let b = make_board(&store, "labels", 1).await?;
-    let group = store
-        .create_label(&ctx, b.board.id, label("Type")?)
-        .await?
-        .value;
+    let board = make_board(&store, "label-catalog", 1).await?.board.id;
+    let (group, bug, feature) = label_catalog_setup(store.as_ref(), &ctx, board).await?;
+    let first = store
+        .list_labels(board, PageRequest::new(Some(1), None)?)
+        .await?;
+    assert_eq!(first.items, vec![bug.clone()]);
+    let rest = store
+        .list_labels(board, PageRequest::new(Some(3), first.next)?)
+        .await?;
+    assert_eq!(rest.items.first(), Some(&feature));
+    assert_eq!(rest.items.get(1), Some(&group));
+    assert_eq!(rest.items.len(), 3);
+    assert_eq!(rest.cursor, first.cursor);
+    let renamed = store
+        .update_label(
+            &ctx,
+            bug.id,
+            LabelPatch {
+                name: Some(LabelName::parse("Defect")?),
+                ..LabelPatch::default()
+            },
+        )
+        .await?;
+    assert_eq!(renamed.value.version, bug.version + 1);
+    assert!(
+        matches!(&renamed.events[0].body, EventBody::LabelUpdated { label } if label == &renamed.value)
+    );
+    let deleted = store.delete_label(&ctx, group.id).await?;
+    assert_eq!(deleted.events.len(), 3);
+    assert!(
+        matches!(&deleted.events[2].body, EventBody::LabelDeleted { label_id } if *label_id == group.id)
+    );
+    let labels = store.list_labels(board, PageRequest::first()).await?;
+    assert_eq!(labels.cursor, deleted.cursor);
+    assert!(labels.items.iter().all(|label| label.group.is_none()));
+    Ok(())
+}
+
+async fn label_catalog_setup(
+    store: &dyn Store,
+    ctx: &WriteCtx,
+    board: BoardId,
+) -> CaseResult<(board_core::Label, board_core::Label, board_core::Label)> {
+    let group = store.create_label(ctx, board, label("Type")?).await?.value;
     let mut bug = label("Bug")?;
     bug.group = Some(group.id);
     bug.applies_to = LabelAppliesTo::Task;
-    let bug = store.create_label(&ctx, b.board.id, bug).await?.value;
+    let bug = store.create_label(ctx, board, bug).await?.value;
     let mut feature = label("Feature")?;
     feature.group = Some(group.id);
-    let feature = store.create_label(&ctx, b.board.id, feature).await?.value;
+    let feature = store.create_label(ctx, board, feature).await?.value;
     let mut nested = label("nested")?;
     nested.group = Some(bug.id);
     assert!(matches!(
-        store.create_label(&ctx, b.board.id, nested).await,
+        store.create_label(ctx, board, nested).await,
         Err(StoreError::Invalid(_))
     ));
     assert!(matches!(
         store
             .update_label(
-                &ctx,
+                ctx,
                 group.id,
                 LabelPatch {
                     group: Some(Some(group.id)),
@@ -2895,20 +2935,27 @@ pub async fn labels_contract(store: Arc<dyn Store>) -> CaseResult {
         Err(StoreError::Invalid(_))
     ));
     let unicode = store
-        .create_label(&ctx, b.board.id, label("Änderung")?)
+        .create_label(ctx, board, label("Änderung")?)
         .await?
         .value;
     assert_eq!(
         store
-            .resolve_label(b.board.id, &LabelRef::parse("änderung")?)
+            .resolve_label(board, &LabelRef::parse("änderung")?)
             .await?,
         unicode.id
     );
 
     assert!(matches!(
-        store.create_label(&ctx, b.board.id, label("BUG")?).await,
+        store.create_label(ctx, board, label("BUG")?).await,
         Err(StoreError::Conflict(ConflictReason::NameTaken))
     ));
+    Ok((group, bug, feature))
+}
+
+pub async fn labels_contract(store: Arc<dyn Store>) -> CaseResult {
+    let ctx = context(store.as_ref(), 1).await?;
+    let b = make_board(&store, "labels", 1).await?;
+    let (group, bug, feature) = label_catalog_setup(store.as_ref(), &ctx, b.board.id).await?;
     let mut new = item_input(b.board.id, None, "labels", Position::Bottom, None, None)?;
     new.labels = vec![LabelRef::Id(bug.id), LabelRef::Id(feature.id)];
     let item = store.create_item(&ctx, new, None).await?.value.item;
@@ -4078,12 +4125,17 @@ pub async fn board_aliases_contract(store: Arc<dyn Store>) -> CaseResult {
             .create_board(&ctx, super::board_input(slug, None)?)
             .await?;
     }
-    board_alias_release_contract(&store, &ctx).await?;
+    exercise_board_alias_release(&store, &ctx).await?;
     board_alias_cap_contract(&store, &ctx).await?;
     slug_create_rename_races(&store, &ctx).await
 }
 
-async fn board_alias_release_contract(store: &Arc<dyn Store>, ctx: &WriteCtx) -> CaseResult {
+pub async fn board_alias_release_contract(store: Arc<dyn Store>) -> CaseResult {
+    let ctx = context(store.as_ref(), 1).await?;
+    exercise_board_alias_release(&store, &ctx).await
+}
+
+async fn exercise_board_alias_release(store: &Arc<dyn Store>, ctx: &WriteCtx) -> CaseResult {
     let board = make_board(store, "release-a", 1).await?.board;
     let other = make_board(store, "release-other", 1).await?.board;
     store

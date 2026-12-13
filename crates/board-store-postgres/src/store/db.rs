@@ -360,7 +360,7 @@ pub(super) fn write_once<T: Serialize>(
             ctx,
             events: Vec::new(),
             admin_grants_only,
-            admin_boards: Vec::new(),
+            checked_boards: Vec::new(),
         };
         let value = f(&mut m).map_err(|error| match hosted {
             Some((member, _)) => hosted::error(&mut m.c, member, error),
@@ -372,7 +372,7 @@ pub(super) fn write_once<T: Serialize>(
         if let Some(idem) = &ctx.idempotency {
             let agent = ctx.actor.id().ok_or(StoreError::Unauthorized)?;
             let stored = match proof {
-                Some(proof) => hosted::remember(proof, &m.admin_boards, value.clone())?,
+                Some(proof) => hosted::remember(proof, m.checked_boards, value.clone())?,
                 None => encode(&value)?,
             };
             #[rustfmt::skip]
@@ -461,9 +461,9 @@ pub(crate) struct Mutation<'a, 'c> {
     pub(crate) c: Conn<'a, 'c>,
     pub(crate) ctx: &'a WriteCtx,
     pub(crate) events: Vec<Arc<Event>>,
-    /// Hosted mode: enrollment needs a grant, and admin checks are proof.
+    /// Board grants checked by the operation, with `true` for admin checks.
     pub(crate) admin_grants_only: bool,
-    pub(crate) admin_boards: Vec<BoardId>,
+    pub(crate) checked_boards: Vec<(BoardId, bool)>,
 }
 
 impl Mutation<'_, '_> {

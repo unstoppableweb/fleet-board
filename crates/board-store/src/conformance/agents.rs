@@ -986,6 +986,15 @@ pub async fn list_boards_member_filter_contract(store: Arc<dyn Store>) -> CaseRe
 /// (the local administrator, or an agent that shares a board with the
 /// member), and the plain member list carries none.
 pub async fn agents_sharing_a_board_contract(store: Arc<dyn Store>) -> CaseResult {
+    exercise_shared_board_members(store, true).await
+}
+
+/// Board sharing and summary visibility for members without delivery channels.
+pub async fn shared_board_members_contract(store: Arc<dyn Store>) -> CaseResult {
+    exercise_shared_board_members(store, false).await
+}
+
+async fn exercise_shared_board_members(store: Arc<dyn Store>, with_channel: bool) -> CaseResult {
     use crate::DeliveryReader;
     use board_core::{DeliveryReach, ReachState};
     use std::collections::HashSet;
@@ -1071,34 +1080,40 @@ pub async fn agents_sharing_a_board_contract(store: Arc<dyn Store>) -> CaseResul
         HashSet::from([second_id])
     );
 
-    // Member lists carry the summary of each member's channels.
-    store
-        .update_agent(
-            &admin(),
-            second_id,
-            AgentPatch {
-                delivery_channels: Some(vec![board_core::DeliveryChannelRegistration::Exec {
-                    argv: vec!["/unused/share-relay".to_owned()],
-                    cwd: None,
-                    timeout_secs: 30,
-                    env: vec![],
-                    content: board_core::DeliveryContent::Notice,
-                    escalate_to: None,
-                }]),
-                ..AgentPatch::default()
-            },
-        )
-        .await?;
+    if with_channel {
+        // Member lists carry the summary of each member's channels.
+        store
+            .update_agent(
+                &admin(),
+                second_id,
+                AgentPatch {
+                    delivery_channels: Some(vec![board_core::DeliveryChannelRegistration::Exec {
+                        argv: vec!["/unused/share-relay".to_owned()],
+                        cwd: None,
+                        timeout_secs: 30,
+                        env: vec![],
+                        content: board_core::DeliveryContent::Notice,
+                        escalate_to: None,
+                    }]),
+                    ..AgentPatch::default()
+                },
+            )
+            .await?;
+    }
     let no_channel = Some(DeliveryReach {
         reachable: false,
         state: ReachState::NoChannel,
         last: None,
     });
-    let healthy = Some(DeliveryReach {
-        reachable: true,
-        state: ReachState::Ok,
-        last: None,
-    });
+    let peer_reach = if with_channel {
+        Some(DeliveryReach {
+            reachable: true,
+            state: ReachState::Ok,
+            last: None,
+        })
+    } else {
+        no_channel
+    };
     // The plain member list has no reader, so no member has a summary.
     let members = store
         .list_members(second.board.id, PageRequest::first())
@@ -1107,8 +1122,7 @@ pub async fn agents_sharing_a_board_contract(store: Arc<dyn Store>) -> CaseResul
     assert_eq!(members.len(), 2);
     assert!(members.iter().all(|member| member.delivery.is_none()));
 
-    // The second board has the caller (no channel) and the second peer (a
-    // healthy channel). Each member's summary as `reader` reads the page.
+    // Each member's summary as `reader` reads the page.
     let second_board = second.board.id;
     let summaries = |reader: DeliveryReader| {
         let store = Arc::clone(&store);
@@ -1135,13 +1149,16 @@ pub async fn agents_sharing_a_board_contract(store: Arc<dyn Store>) -> CaseResul
         }
     };
     // The local administrator reads every member's summary.
-    assert_eq!(summaries(DeliveryReader::All).await?, (no_channel, healthy));
+    assert_eq!(
+        summaries(DeliveryReader::All).await?,
+        (no_channel, peer_reach)
+    );
     // No reader: none.
     assert_eq!(summaries(DeliveryReader::Nobody).await?, (None, None));
     // A member of the board reads every member's summary.
     assert_eq!(
         summaries(DeliveryReader::SharedWith(caller_id)).await?,
-        (no_channel, healthy)
+        (no_channel, peer_reach)
     );
     // A reader that is not a member of the board, and shares no board with
     // either member, reads none (the first peer left the only board it

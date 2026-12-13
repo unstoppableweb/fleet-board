@@ -133,12 +133,14 @@ pub(crate) fn authorize(c: &mut Conn<'_, '_>, member: AgentId, scope: &Scope) ->
 /// The stored form of a keyed hosted result: the payload and its proof.
 pub(crate) fn remember(
     mut proof: Proof,
-    admin_boards: &[BoardId],
+    checked_boards: Vec<(BoardId, bool)>,
     payload: Value,
 ) -> Result<String> {
-    proof
-        .boards
-        .extend(admin_boards.iter().map(|board| (*board, true)));
+    for grant in checked_boards {
+        if !proof.boards.contains(&grant) {
+            proof.boards.push(grant);
+        }
+    }
     let ledger = Ledger {
         hosted_scope: proof,
         payload,

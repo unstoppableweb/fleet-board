@@ -199,6 +199,59 @@ pub fn workspaces_are_isolated(new: NewFixture<'_>) -> TestResult {
             second.list_agents(PageRequest::first()).await?.items,
             Vec::new()
         );
+        let identity = ctx.actor.id().ok_or(StoreError::Unauthorized)?;
+        let label = first
+            .create_label(
+                &ctx,
+                created,
+                board_core::NewLabel {
+                    name: board_core::LabelName::parse("Isolated")?,
+                    color: None,
+                    description: None,
+                    group: None,
+                    applies_to: board_core::LabelAppliesTo::Any,
+                },
+            )
+            .await?
+            .value;
+        first
+            .watch_board(&ctx, created, board_core::BoardWatchLevel::All)
+            .await?;
+        first
+            .set_settings(
+                &admin(3),
+                board_core::SettingsPatch {
+                    inbox: board_core::InboxSettingsPatch {
+                        notify_self: Some(true),
+                        read_retention: None,
+                    },
+                    ..Default::default()
+                },
+            )
+            .await?;
+        let denied = second.list_members(created, PageRequest::first()).await;
+        expect!(denied, Err(StoreError::NotFound { what: "board" }));
+        let denied = second
+            .resolve_label(created, &board_core::LabelRef::Id(label.id))
+            .await;
+        expect!(denied, Err(StoreError::NotFound { .. }));
+        assert_eq!(
+            second
+                .list_board_watches(identity, PageRequest::first())
+                .await?
+                .items,
+            Vec::new()
+        );
+        assert!(
+            second
+                .agents_sharing_a_board(identity, &[identity])
+                .await?
+                .is_empty()
+        );
+        assert_eq!(
+            second.get_settings().await?.value,
+            board_core::Settings::default()
+        );
         assert_eq!(second.head().await?.seq, Seq::ZERO);
         Ok(())
     })
@@ -1330,4 +1383,184 @@ pub fn hosted_results_refuse_plain_readers(new: NewFixture<'_>) -> TestResult {
     );
     workspace.admin.connect(NoTls)?.batch_execute(&bare)?;
     plain_readers()
+}
+
+pub fn agents_contract(new: NewFixture<'_>) -> TestResult {
+    conformance_case(new, conformance::agents_contract)
+}
+
+pub fn shared_board_members_contract(new: NewFixture<'_>) -> TestResult {
+    conformance_case(new, conformance::shared_board_members_contract)
+}
+
+pub fn board_roles_last_admin_contract(new: NewFixture<'_>) -> TestResult {
+    conformance_case(new, conformance::board_roles_last_admin_contract)
+}
+
+pub fn board_watch_membership_cleanup_contract(new: NewFixture<'_>) -> TestResult {
+    conformance_case(new, conformance::board_watch_membership_cleanup_contract)
+}
+
+pub fn label_catalog_contract(new: NewFixture<'_>) -> TestResult {
+    conformance_case(new, conformance::label_catalog_contract)
+}
+
+pub fn board_alias_release_contract(new: NewFixture<'_>) -> TestResult {
+    conformance_case(new, conformance::board_alias_release_contract)
+}
+
+pub fn settings_patch_contract(new: NewFixture<'_>) -> TestResult {
+    conformance_case(new, conformance::settings_patch_contract)
+}
+
+/// Independent pools share the write lock, event log, and replay ledger.
+pub fn membership_and_watches_across_pools(new: NewFixture<'_>) -> TestResult {
+    use board_core::{AgentLookup, BoardRole, BoardWatchLevel};
+    use board_store::write_scope::{Target, run as scoped};
+
+    let (workspace, left) = workspace(new)?;
+    let right = PgStore::open(
+        &workspace.runtime,
+        NoTls,
+        &workspace.schema,
+        Some(left.store_id()),
+    )?;
+    run(async {
+        let owner = agent(&left, "pool-owner").await?;
+        let admin = agent(&left, "pool-second-admin").await?;
+        let mut watcher = agent(&left, "pool-watcher").await?;
+        let board = store_board(&left, &owner, "pool-members").await?;
+        let owner_id = owner.actor.id().ok_or(StoreError::Unauthorized)?;
+        let admin_id = admin.actor.id().ok_or(StoreError::Unauthorized)?;
+        let watcher_id = watcher.actor.id().ok_or(StoreError::Unauthorized)?;
+        left.add_member(
+            &owner,
+            board,
+            AgentLookup::Id(admin_id),
+            Some(BoardRole::Admin),
+        )
+        .await?;
+        left.add_member(&owner, board, AgentLookup::Id(watcher_id), None)
+            .await?;
+        let (a, b) = tokio::join!(
+            left.set_member_role(&owner, board, AgentLookup::Id(owner_id), BoardRole::Member),
+            right.set_member_role(&admin, board, AgentLookup::Id(admin_id), BoardRole::Member),
+        );
+        let winner = match (a, b) {
+            (
+                Ok(changed),
+                Err(StoreError::Conflict(ConflictReason::LastAdmin { board: denied })),
+            ) if denied == board => {
+                assert_eq!(changed.events.len(), 1);
+                &admin
+            }
+            (
+                Err(StoreError::Conflict(ConflictReason::LastAdmin { board: denied })),
+                Ok(changed),
+            ) if denied == board => {
+                assert_eq!(changed.events.len(), 1);
+                &owner
+            }
+            results => return Err(format!("unexpected role race: {results:?}").into()),
+        };
+        watcher.idempotency = Some(Idempotency {
+            key: IdempotencyKey::parse("watch-once")?,
+            method: "watch_board".into(),
+            fingerprint: Fingerprint::from_bytes([26; 32]),
+        });
+        left.set_admin_grants_only(true);
+        right.set_admin_grants_only(true);
+        let target = || Target::Board(BoardRef::Id(board));
+        let before = right.head().await?;
+        let (one, two) = tokio::join!(
+            scoped(
+                watcher_id,
+                "watch_board",
+                target(),
+                left.watch_board(&watcher, board, BoardWatchLevel::All)
+            ),
+            scoped(
+                watcher_id,
+                "watch_board",
+                target(),
+                right.watch_board(&watcher, board, BoardWatchLevel::All)
+            ),
+        );
+        let (one, two) = (one?, two?);
+        assert_ne!(one.replayed, two.replayed);
+        assert_eq!(one.cursor, two.cursor);
+        assert_eq!(one.value, two.value);
+        let persisted = right
+            .events_after(&before, &EventFilter::default(), 5)
+            .await?;
+        assert_eq!(persisted.len(), 1);
+        assert!(matches!(
+            &persisted[0].body,
+            EventBody::BoardWatchChanged {
+                level: Some(BoardWatchLevel::All),
+                ..
+            }
+        ));
+        let unkeyed = WriteCtx {
+            idempotency: None,
+            ..watcher.clone()
+        };
+        let unwatched = scoped(
+            watcher_id,
+            "unwatch_board",
+            target(),
+            right.unwatch_board(&unkeyed, board),
+        )
+        .await?;
+        assert!(matches!(
+            &unwatched.events[0].body,
+            EventBody::BoardWatchChanged { level: None, .. }
+        ));
+        assert_eq!(
+            scoped(
+                watcher_id,
+                "unwatch_board",
+                target(),
+                left.unwatch_board(&unkeyed, board)
+            )
+            .await?
+            .events,
+            Vec::new()
+        );
+        scoped(
+            watcher_id,
+            "watch_board",
+            target(),
+            left.watch_board(&unkeyed, board, BoardWatchLevel::None),
+        )
+        .await?;
+        let winner_id = winner.actor.id().ok_or(StoreError::Unauthorized)?;
+        scoped(
+            winner_id,
+            "remove_member",
+            Target::AdminBoard(BoardRef::Id(board)),
+            left.remove_member(winner, board, AgentLookup::Id(watcher_id), false),
+        )
+        .await?;
+        let replay = scoped(
+            watcher_id,
+            "watch_board",
+            target(),
+            right.watch_board(&watcher, board, BoardWatchLevel::All),
+        )
+        .await;
+        expect!(replay, Err(StoreError::NotFound { what: "board" }));
+        let hidden = right
+            .list_members_scoped(board, PageRequest::first(), Some(watcher_id))
+            .await;
+        expect!(hidden, Err(StoreError::NotFound { what: "board" }));
+        assert_eq!(
+            right
+                .list_board_watches(watcher_id, PageRequest::first())
+                .await?
+                .items,
+            Vec::new()
+        );
+        Ok(())
+    })
 }

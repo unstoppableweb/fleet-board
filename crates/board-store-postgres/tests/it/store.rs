@@ -48,4 +48,6 @@ cases! {
     sessions_close_after_the_store, host_lists_follow_the_driver_rules,
     refused_writes_release_the_write_lock, failed_writer_checks_close_the_session,
     hosted_results_refuse_plain_readers,
+    agents_contract, shared_board_members_contract, board_roles_last_admin_contract,
+    board_watch_membership_cleanup_contract, label_catalog_contract, board_alias_release_contract, settings_patch_contract, membership_and_watches_across_pools,
 }

@@ -1920,8 +1920,9 @@ Download: `GET /api/v1/attachments/{id}/content`, 200 with the bytes streamed.
     check never passes. `presign_get` returns no URL, the store identity calls
     keep their defaults, and the token is static. The backend is not wired into
     `boardd`. PostgreSQL migration 0005 provides the per-digest blob state and
-    pending-erasure tables. Store integration for same-generation reuse and
-    removal, and real-bucket verification, are still pending under the
+    pending-erasure tables. The backend is not ready for production use while
+    store integration for same-generation reuse and removal and real-bucket
+    verification are pending under the
     [hosted storage decision](decisions/0004-hosted-federation.md#blob-changes-and-erasure).
   - **Restore prerequisites (staging).** Restore the database and the bucket
     objects of each workspace from one recovery point, and verify them
@@ -4902,7 +4903,7 @@ using the index. The foreign key gives each attachment one state row, and the
 attachment digest must match the key. Attachment changes and pending-erasure
 changes go through the same lock. `blob_erasures` holds the specific
 generation that a pending delete targets and `blob_erasure_sources` keeps
-the originating comment IDs after those comments are gone. Under the lock,
+the delete source ID (comment, item, or board). Under the lock,
 a retry rechecks the object generation and valid references before it calls
 conditional delete. A stale erasure record can survive a generation change
 until the retry reconciles it.

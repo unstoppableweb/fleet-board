@@ -448,7 +448,8 @@ pub async fn board_watch_membership_cleanup_contract(store: Arc<dyn Store>) -> C
     let expires_at = delegate
         .expires_at
         .ok_or_else(|| StoreError::Internal("delegate expiry missing".into()))?;
-    store
+    assert_eq!(store.next_agent_expiry().await?, Some(expires_at));
+    let expired = store
         .expire_agents(
             &WriteCtx {
                 actor: ActorRef::LocalAdmin,
@@ -459,6 +460,8 @@ pub async fn board_watch_membership_cleanup_contract(store: Arc<dyn Store>) -> C
             10,
         )
         .await?;
+    assert_eq!(expired.value, vec![delegate.id]);
+    assert_eq!(store.next_agent_expiry().await?, None);
     assert_eq!(
         store
             .list_board_watches(delegate.id, PageRequest::first())
