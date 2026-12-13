@@ -6,6 +6,7 @@ import { COMMENT_PAGE, HISTORY_PAGE, ItemController, MAX_PENDING, PROJECT_COMMEN
 import { DraftKey } from "../draftKey";
 import { blankAfterSave, editReplyDraft, saveReplyDraft, sendQuickReply, waitIdentity } from "./quickReply";
 import { replyDrafts } from "../views/waitingState";
+import type { ThreadEnv } from "../views/threadRoot";
 import { BoardController } from "./controller";
 import { mergeFeed } from "./feed";
 
@@ -637,6 +638,47 @@ describe("ItemController: replies and resolutions", () => {
     expect(c.store.threadComplete("cmt_r")).toBe(true);
   });
 
+  it("pauses thread demand, late pages and scheduled retries during hosted access loss", async () => {
+    let blocked = false;
+    let answer: (value: unknown) => void = () => undefined;
+    const timers: (() => void)[] = [];
+    const fake = fakeRpc({
+      get_item: () => ({ item: detail(1, "", { comment_count: 5000 }), cursor: cursor(5) }),
+      get_board: () => boardInfo,
+      list_comments: () => page([comment("cmt_r", 1)], 5, "c2"),
+      item_history: () => page([], 5, "h2"),
+      list_thread: (_params, call) => {
+        if (call === 1) throw new Error("temporary");
+        if (call === 2) return new Promise((resolve) => (answer = resolve));
+        return page([], 7);
+      },
+    });
+    const c = new ItemController(fake.rpc, `${boardId}#4`, boardId, {
+      requiresGrant: true,
+      writesBlocked: () => blocked,
+      setTimer: (fn) => timers.push(fn),
+    });
+    const reads = () => fake.calls.filter(({ method }) => method === "list_thread");
+    await c.load();
+    c.wantThread("cmt_retry");
+    await vi.waitFor(() => expect(timers).toHaveLength(1));
+    c.wantThread("cmt_r");
+    await vi.waitFor(() => expect(reads()).toHaveLength(2));
+    blocked = true;
+    c.wantThread("cmt_blocked");
+    timers[0]?.();
+    answer(page([{ ...comment("cmt_late", 2), reply_to: "cmt_r" }], 6, "next"));
+    await settle();
+    expect(reads()).toHaveLength(2);
+    expect(c.store.threads.repliesOf("cmt_r")).toEqual([]);
+
+    await c.load();
+    blocked = false;
+    c.wantThread("cmt_r");
+    await vi.waitFor(() => expect(reads()).toHaveLength(3));
+    c.dispose();
+  });
+
   it("reads the threads asked after a reload when a comment page from before it settles late", async () => {
     let late: (value: unknown) => void = () => undefined;
     const { c, fake } = await loaded({
@@ -701,6 +743,118 @@ describe("ItemController: replies and resolutions", () => {
     expect(sent.at(-1)?.idempotency_key).toBe("file-key");
     expect(later.calls.filter((x) => x.method === "get_attachment").map((x) => x.params)).toEqual([{ attachment: "att_one" }]);
     expect(next.store.attachments.forComment("cmt_mine")).toEqual([]);
+  });
+
+  it("resumes owed reply files with their original idempotency keys", async () => {
+    // Import the upload logic without registering DOM listeners for the view.
+    vi.doMock("solid-js/web", async (load) => ({
+      ...(await load<typeof import("solid-js/web")>()),
+      delegateEvents: () => undefined,
+    }));
+    const { payOwed } = await import("../views/Threads").finally(() => vi.doUnmock("solid-js/web"));
+    const { keptThreadUi, releaseThreadUis } = await import("../views/threadRoot");
+    const controller = new ItemController(fakeRpc({}).rpc, `${boardId}#4`, boardId);
+    const upload = vi.spyOn(controller, "uploadAttachments").mockResolvedValue({ attached: [], failed: [] });
+    const key = "owed-reply-test";
+    const ui = keptThreadUi(key);
+    const file = new File(["one"], "one.txt");
+    ui.owed.push({ reply: "cmt_mine", files: [{ file, key: "original-file-key" }] });
+    let frozen = true;
+    const noop = () => undefined;
+    const env: ThreadEnv = {
+      controller, frozen: () => frozen, track: noop, now: () => 9,
+      attach: { controller, track: noop, now: () => 9, self: human.id, admin: () => false, setNotice: noop, handled: () => false, preview: noop },
+      write: async () => false, mayResolve: () => false, presence: null, directory: undefined,
+      waitingOn: noop, self: () => human, ui: () => ui, body: (entry) => entry.body, namer: (agent) => agent.name, agent: noop,
+    };
+
+    try {
+      await payOwed(env, ui);
+      expect(upload).not.toHaveBeenCalled();
+      frozen = false;
+      await payOwed(env, ui);
+      expect(upload).toHaveBeenCalledExactlyOnceWith([{ name: "one.txt", blob: file, key: "original-file-key" }], "cmt_mine");
+      expect(ui.owed).toEqual([]);
+    } finally {
+      ui.owed.length = 0;
+      releaseThreadUis(new Map([[key, ui]]));
+      controller.dispose();
+    }
+  });
+
+  it.each(["item", "board"])("leaves queued files unsent when the hosted %s becomes unavailable during an upload", async (scope) => {
+    const missing = new ApiError({ code: "not_found", message: "not found", retryable: false }, 404);
+    let blocked = false;
+    const fake = fakeRpc({
+      get_item: () => {
+        if (blocked && scope === "item") throw missing;
+        return { item: detail(1, ""), cursor: cursor(5) };
+      },
+      get_board: () => boardInfo,
+      list_comments: () => page([], 5),
+      item_history: () => page([], 5),
+      list_attachments: () => page([], 5),
+    });
+    const attachment: Attachment = { id: "att_one", board_id: boardId, item_id: itemId, name: "one.txt", size: 3, content_type: "text/plain", sha256: "0".repeat(64), uploader: human, created_at: 9 };
+    const written = { attachment, cursor: cursor(9), replayed: false };
+    let complete = (): void => undefined;
+    const upload = vi.fn<AttachmentTransport["upload"]>(async () => written).mockImplementationOnce(
+      () => new Promise((resolve) => { complete = () => resolve(written); }),
+    );
+    const c = new ItemController(fake.rpc, `${boardId}#4`, boardId, {
+      attachments: { upload, download: () => Promise.reject(new Error("unused")) },
+      requiresGrant: true,
+      writesBlocked: () => scope === "board" && blocked,
+    });
+    await c.load();
+    const files = ["one.txt", "two.txt", "three.txt"].map((name) => ({ name, blob: new Blob(["one"]), key: name }));
+    const uploading = c.uploadAttachments(files);
+    expect(c.uploadCount).toBe(3);
+    blocked = true;
+    if (scope === "item") await expect(c.load()).rejects.toBe(missing);
+    complete();
+
+    const outcome = await uploading;
+    expect(upload.mock.calls.map(([meta]) => meta.name)).toEqual(["one.txt"]);
+    expect(outcome.attached).toEqual([attachment]);
+    expect(outcome.failed.map(({ name }) => name)).toEqual(["two.txt", "three.txt"]);
+    expect(c.uploadCount).toBe(0);
+    c.dispose();
+  });
+
+  it.each([false, true])("continues queued uploads during an ordinary reload (hosted: %s)", async (requiresGrant) => {
+    const detailPage = { item: detail(1, ""), cursor: cursor(5) };
+    let finishReload = (): void => undefined;
+    const fake = fakeRpc({
+      get_item: (_params, n) => n === 1 ? detailPage : new Promise((resolve) => { finishReload = () => resolve(detailPage); }),
+      get_board: () => boardInfo,
+      list_comments: () => page([], 5),
+      item_history: () => page([], 5),
+      list_attachments: () => page([], 5),
+    });
+    const attachment: Attachment = { id: "att_one", board_id: boardId, item_id: itemId, name: "one.txt", size: 3, content_type: "text/plain", sha256: "0".repeat(64), uploader: human, created_at: 9 };
+    const written = { attachment, cursor: cursor(9), replayed: false };
+    let finishUpload = (): void => undefined;
+    const upload = vi.fn<AttachmentTransport["upload"]>(async () => written).mockImplementationOnce(
+      () => new Promise((resolve) => { finishUpload = () => resolve(written); }),
+    );
+    const c = new ItemController(fake.rpc, `${boardId}#4`, boardId, {
+      attachments: { upload, download: () => Promise.reject(new Error("unused")) },
+      requiresGrant,
+    });
+    await c.load();
+    const uploading = c.uploadAttachments(["one.txt", "two.txt"].map((name) => ({ name, blob: new Blob(["one"]) })));
+    const reloading = c.load();
+    expect(c.reloading).toBe(true);
+    finishUpload();
+    const outcome = await uploading;
+    finishReload();
+    await reloading;
+
+    expect(upload.mock.calls.map(([meta]) => meta.name)).toEqual(["one.txt", "two.txt"]);
+    expect(outcome.attached).toHaveLength(2);
+    expect(outcome.failed).toEqual([]);
+    c.dispose();
   });
 });
 
@@ -1611,6 +1765,88 @@ describe("ItemController: reload after a gap (findings 2-4)", () => {
     await c.load();
     await c.repull();
     expect(c.store.deleted).toBe(true);
+  });
+
+  it("reports fresh adoption only to the load that adopted the snapshot", async () => {
+    let answer: (value: unknown) => void = () => undefined;
+    const unavailable = new Error("temporarily unavailable");
+    let reads = 0;
+    const fresh = { item: detail(10, "ten"), cursor: cursor(50) };
+    const fake = reloadable(() => {
+      reads += 1;
+      if (reads === 1) return new Promise((resolve) => (answer = resolve));
+      if (reads === 2) throw unavailable;
+      return fresh;
+    });
+    const c = new ItemController(fake.rpc, `${boardId}#4`, boardId, { requiresGrant: true });
+    await c.load();
+
+    const older = c.load();
+    await expect(c.load()).rejects.toBe(unavailable);
+    answer(fresh);
+    await expect(older).resolves.toBeUndefined();
+    expect(c.store.description).toBe("ten");
+    await expect(c.load()).resolves.toBe(true);
+    c.dispose();
+  });
+
+  it.each(["reload", "re-pull"] as const)("blocks writes after a hosted %s returns not_found", async (read) => {
+    const missing = new ApiError({ code: "not_found", message: "not found", retryable: false }, 404);
+    const fake = reloadable(() => { throw missing; });
+    const c = new ItemController(fake.rpc, `${boardId}#4`, boardId, { requiresGrant: true });
+    await c.load();
+
+    if (read === "reload") await expect(c.load()).rejects.toBe(missing);
+    else await expect(c.repull()).resolves.toBe(false);
+    expect(c.loadError).toBe(missing);
+    expect(c.store.deleted).toBe(false);
+    expect(c.isDisposed).toBe(false);
+    await expect(c.addComment("draft", "comment")).rejects.toThrow("the item is closed");
+    await expect(c.setPriority("high", "priority", 10)).rejects.toThrow("the item is closed");
+    expect(fake.calls.filter(({ method }) => method === "add_comment" || method === "update_item")).toEqual([]);
+    c.dispose();
+  });
+
+  it.each([
+    ["description", "reload"], ["description", "re-pull"],
+    ["title", "reload"], ["title", "re-pull"],
+  ] as const)("keeps the %s draft when a hosted %s fails during a version retry", async (field, read) => {
+    const missing = new ApiError({ code: "not_found", message: "not found", retryable: false }, 404);
+    let rejectRead = (_error: unknown): void => undefined;
+    let rejectWrite = (_error: unknown): void => undefined;
+    const fake = fakeRpc({
+      get_item: (_params, n) => n === 2
+        ? new Promise((_, reject) => (rejectRead = reject))
+        : { item: detail(3, "before"), cursor: cursor(5) },
+      get_board: () => boardInfo,
+      list_comments: () => page([], 5),
+      item_history: () => page([], 5),
+      update_item: (_params, n) => n === 1
+        ? new Promise((_, reject) => (rejectWrite = reject))
+        : { item: card(4), cursor: cursor(6) },
+    });
+    const c = new ItemController(fake.rpc, `${boardId}#4`, boardId, { requiresGrant: true });
+    await c.load();
+    const draft = "my draft";
+    const save = () => field === "title"
+      ? c.saveTitle(draft, c.titleBase()!)
+      : c.saveDescription(draft, c.editBase()!);
+
+    const saving = save();
+    const reloading = read === "reload" ? expect(c.load()).rejects.toBe(missing) : undefined;
+    rejectWrite(conflict("version_mismatch"));
+    await settle();
+    expect(fake.calls.filter(({ method }) => method === "get_item")).toHaveLength(2);
+    rejectRead(missing);
+    await reloading;
+    expect(await saving).toEqual({ ok: false, conflict: false, error: missing });
+    const updates = () => fake.calls.filter(({ method }) => method === "update_item").map(({ params }) => params[field]);
+    expect(updates()).toEqual([draft]);
+
+    await c.load();
+    expect(await save()).toEqual({ ok: true });
+    expect(updates()).toEqual([draft, draft]);
+    c.dispose();
   });
 
   it("keeps the old item and its events on a transient reload failure", async () => {

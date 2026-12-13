@@ -17,13 +17,14 @@ export interface TriageRow {
 const newest = (a: ItemCard, b: ItemCard): number => (b.waiting_since ?? 0) - (a.waiting_since ?? 0);
 
 /** The rows: the list read's items, plus the address card when the list lacks its item or holds an older card of it. Newest wait first. */
-export const rowsOf = (items: readonly ItemCard[], extra: ItemCard | null): TriageRow[] => {
+export const rowsOf = (items: readonly ItemCard[], extra: ItemCard | null, prior?: ReadonlyMap<string, number>): TriageRow[] => {
   const cards = new Map(items.map((card) => [card.id, card]));
   if (extra !== null) {
     const listed = cards.get(extra.id);
     if (listed === undefined || listed.version < extra.version) cards.set(extra.id, extra);
   }
-  return [...cards.values()].sort(newest).map((card) => ({ card }));
+  const position = (card: ItemCard): number => prior?.get(card.id) ?? (prior?.size ?? 0);
+  return [...cards.values()].sort((a, b) => newest(a, b) || position(a) - position(b)).map((card) => ({ card }));
 };
 
 /** The selected row `id` left the list: the row now at its place (the next one), else the one above, else none. */
@@ -56,7 +57,7 @@ const KINDS: readonly ItemKind[] = ["task", "project"];
  * is one read after it). Null until the first read: the feed's page shows meanwhile.
  * shortcut: a re-read costs one request per kept page; read only the changed pages, or ask the daemon for waiting_since order, if lists reach the cap often.
  */
-export class WaitingPages {
+export class WaitingPages<Before = undefined> {
   /** The kept pages' items, newest wait first; null until the first read. */
   items: ItemCard[] | null = null;
   /** More items wait than the kept pages hold. */
@@ -75,7 +76,8 @@ export class WaitingPages {
   constructor(
     private readonly rpc: Rpc,
     /** Told after each read (not after `dispose`): `ok` is false when it failed (the items stay as they were). */
-    private readonly changed: (ok: boolean) => void,
+    private readonly changed: (ok: boolean, before: Before | undefined) => void,
+    private readonly starting?: () => Before,
   ) {}
 
   onInboxReset = (): void => {
@@ -120,6 +122,7 @@ export class WaitingPages {
     }
     this.state = "running";
     const mine = ++this.started;
+    const before = this.starting?.();
     const epoch = this.epoch;
     let ok = false;
     try {
@@ -155,7 +158,7 @@ export class WaitingPages {
       if (!this.abort.signal.aborted) {
         // The queued read starts first, so `busy` tells the listener that newer items follow.
         if (again) void this.read();
-        if (epoch === this.epoch) this.changed(ok);
+        if (epoch === this.epoch) this.changed(ok, before);
       }
     }
   }

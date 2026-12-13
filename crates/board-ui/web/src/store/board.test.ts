@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type {
   Board,
   BoardView,
@@ -17,7 +17,7 @@ import type {
   StatusId,
 } from "../api/types";
 import { BoardController, PAGE_RETRIES, type ControllerOptions } from "./controller";
-import { provisionalRank } from "./board";
+import { BoardStore, provisionalRank } from "./board";
 import { PRESENCE_BATCH, PresenceCache } from "./presence";
 import { StatusSets } from "./statuses";
 import { MembersList } from "./members";
@@ -2435,6 +2435,43 @@ describe("BoardController membership and instructions", () => {
     fake.resolve("list_members", { items: [{ ...member(self), role: "member" }], cursor: cursor(boardA, 2) });
     await flush();
     expect(controller.store.admin).toBe(false);
+  });
+
+  it("starts a new timeline and clears membership and role after lost access", () => {
+    const store = new BoardStore(undefined, "task", self, true);
+    store.applySnapshot(snapshot(boardA, 5, []));
+    store.applyMembership(true, 5, "admin");
+    const timeline = store.timeline;
+    expect(store.member).toBe(true);
+    expect(store.admin).toBe(true);
+
+    store.applySnapshot(snapshot(boardA, 6, []), "unavailable");
+
+    expect(store.timeline).toBe(timeline + 1);
+    expect(store.member).toBeNull();
+    expect(store.admin).toBeNull();
+  });
+
+  it("reports a hosted board loss and keeps its recovery mode through reset", async () => {
+    const fake = deferredRpc();
+    const onUnavailable = vi.fn();
+    const controller = await loadedController(fake, snapshot(boardA, 1, []), { onUnavailable });
+    const applied = vi.spyOn(controller.store, "applySnapshot");
+    const losingAccess = controller.reset();
+    fake.reject("get_board_view", { code: "not_found", message: "not found", retryable: false });
+    await losingAccess;
+
+    expect(onUnavailable).toHaveBeenCalledOnce();
+    expect(controller.store.boardDeleted).toBe(false);
+    expect(controller.isDisposed).toBe(false);
+
+    const recovered = snapshot(boardA, 2, []);
+    const retry = controller.reset();
+    fake.resolve("get_board_view", recovered);
+    await retry;
+
+    expect(applied).toHaveBeenCalledExactlyOnceWith(recovered, "unavailable");
+    controller.dispose();
   });
 
   it("a reset snapshot's failed re-read is reported; another store's snapshot forgets the role", async () => {

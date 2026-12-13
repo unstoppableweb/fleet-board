@@ -42,6 +42,7 @@ export interface PropertyTarget {
   rpc: Rpc;
   /** The signed-in agent's id ("Assign to me"), null when signed out. */
   self: string | null;
+  unavailable?(): boolean;
   write: PropertyWrites;
   notify(text: string): void;
   /** Shows a refused write of `prop` in the surface's words. */
@@ -77,6 +78,7 @@ export async function createLabel(target: PropertyTarget, parsed: NewLabel, ifVe
     return label;
   };
   const ensure = async (name: string, group?: LabelId): Promise<Label> => {
+    if (target.unavailable?.()) throw new Error("The board is unavailable.");
     const known = labelByName(target.labels(), name);
     if (known) return fits(known, group);
     try {
@@ -91,6 +93,7 @@ export async function createLabel(target: PropertyTarget, parsed: NewLabel, ifVe
   };
   const group = await ensure(parsed.group);
   const label = await ensure(parsed.name, group.id);
+  if (target.unavailable?.()) return;
   return send({ add: [label.id], remove: [] }, ifVersion, fresh);
 }
 
@@ -137,6 +140,7 @@ export function cardTarget(ctx: BoardCtx, id: string): PropertyTarget {
     slugOf: (boardId) => (boardId === ctx.store.board()?.id ? ctx.slug() : ctx.boardSlug(boardId)),
     rpc: ctx.rpc,
     self: ctx.self,
+    unavailable: ctx.unavailable,
     notify,
     report: (error, prop) => {
       const reason = isApiError(error) ? (error.details as { reason?: string } | undefined)?.reason : undefined;
