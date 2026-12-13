@@ -35,8 +35,9 @@ what you touched: `cargo test -p <crate> --lib <filter>` or
 
 Never use `--all-features`: it turns on the test-only features
 `board-store/conformance` and the `test-support` features of `board-http`,
-`board-store-sqlite` and `board-ui`, which crates enable only in their
-dev-dependencies. A release or pilot build with it would hold
+`board-mcp`, `board-store-sqlite` and `board-ui`, which crates enable only
+in their dev-dependencies (`board-mcp`'s through `board-http`'s). A
+release or pilot build with it would hold
 test hooks; `cargo install` builds no dev-dependencies, so the pilot binary
 does not.
 

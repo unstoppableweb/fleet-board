@@ -92,10 +92,27 @@ struct Wire {
 }
 
 /// The open-gap mark: it flips the UUID version of the store id in `pos`
-/// from 7, the version of every store id, to 15. A decoder without the mark
-/// reads a cursor of another store, which the daemon answers with
+/// from 7, the version of a generated store id, to 15. A decoder without
+/// the mark reads a cursor of another store, which the daemon answers with
 /// `snapshot_required`.
 const GAP_MARK: u8 = 0x80;
+
+/// The UUID version of a store id that can carry the open-gap mark.
+const MARKABLE_VERSION: usize = 7;
+
+/// The UUID version of a store id that carries the open-gap mark.
+const MARKED_VERSION: usize = 15;
+
+/// `pos` with the open-gap mark, for a store id that can carry it. A store
+/// id of another UUID version stays as it is: its cursor has no open-gap
+/// state.
+fn mark_gap(pos: Cursor) -> Cursor {
+    if pos.store_id.as_uuid().get_version_num() == MARKABLE_VERSION {
+        flip_gap_mark(pos)
+    } else {
+        pos
+    }
+}
 
 /// `pos` with the open-gap mark of its store id flipped.
 fn flip_gap_mark(pos: Cursor) -> Cursor {
@@ -113,7 +130,7 @@ fn flip_gap_mark(pos: Cursor) -> Cursor {
 
 /// Whether `pos` carries the open-gap mark.
 fn gap_marked(pos: &Cursor) -> bool {
-    pos.store_id.as_uuid().as_bytes()[6] >> 4 == 0xf
+    pos.store_id.as_uuid().get_version_num() == MARKED_VERSION
 }
 
 /// A decoded, checked event cursor.
@@ -212,7 +229,7 @@ impl EventCursor {
             filter: self.filter.clone(),
             targets: self.targets.clone(),
             pos: if self.gap {
-                flip_gap_mark(self.pos)
+                mark_gap(self.pos)
             } else {
                 self.pos
             },
@@ -318,7 +335,7 @@ mod tests {
     use super::{EventCursor, Stream, Targets, VERSION};
     use crate::events::catalog::Subscription;
     use board_core::{AgentId, Cursor, EventTag, Seq, StoreId};
-    use data_encoding::BASE64URL_NOPAD;
+    use data_encoding::{BASE32HEX_NOPAD, BASE64URL_NOPAD};
     use serde::Deserialize;
 
     /// The cursor wire of a decoder without open-gap state.
@@ -366,6 +383,44 @@ mod tests {
             assert_eq!(plain.pos.store_id == store_id, !gap);
             let version = plain.pos.store_id.as_uuid().get_version_num();
             assert_eq!(version, if gap { 15 } else { 7 });
+        }
+    }
+
+    /// A store id with the UUID version `version` and the other bits of a
+    /// generated store id.
+    fn store_id_of_version(version: u8) -> StoreId {
+        let mut bytes = *StoreId::new().as_uuid().as_bytes();
+        bytes[6] = (bytes[6] & 0x0f) | (version << 4);
+        let text = format!(
+            "{}{}",
+            StoreId::PREFIX,
+            BASE32HEX_NOPAD.encode(&bytes).to_ascii_lowercase()
+        );
+        text.parse().unwrap()
+    }
+
+    #[test]
+    fn only_a_v7_store_id_carries_the_open_gap_mark() {
+        let parsed = Subscription::parse("fleet_board.board_event", Some(serde_json::json!({})))
+            .unwrap()
+            .unwrap();
+        for (version, marked) in [(7, true), (4, false), (8, false), (0, false)] {
+            let store_id = store_id_of_version(version);
+            assert_eq!(store_id.as_uuid().get_version_num(), usize::from(version));
+            let pos = Cursor {
+                store_id,
+                seq: Seq(0x2a),
+                tag: EventTag(7),
+            };
+            let cursor = EventCursor::new(Stream::Board, None, &parsed, Targets::default(), pos);
+            let text = cursor.in_gap(pos).encode();
+            let decoded = EventCursor::decode(&text, Stream::Board, None, &parsed).unwrap();
+            assert_eq!((decoded.pos, decoded.gap_open()), (pos, marked));
+            let plain: PlainWire =
+                serde_json::from_slice(&BASE64URL_NOPAD.decode(text.as_bytes()).unwrap()).unwrap();
+            let wire = plain.pos.store_id.as_uuid().get_version_num();
+            assert_eq!(wire, if marked { 15 } else { usize::from(version) });
+            assert_eq!(plain.pos.store_id == store_id, !marked);
         }
     }
 }

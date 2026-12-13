@@ -3239,6 +3239,14 @@ appends `comment_revisions_purged` when it removed anything.
   watch registered before the snapshot. The wake after a heartbeat resumes
   there only with the same grants and no ended grant of the caller since
   the snapshot. Any other wake starts again at the stream's cursor.
+  A hosted wake scan reads the log head before its first read. A scan
+  that reaches the end of the log with no authorized row keeps that
+  pre-scan head as its position, bound to the same log watch, grant
+  snapshot and grant watch, when the head is not before the durable
+  position that the scan resumed after. The wake after a heartbeat
+  starts at that head under the same conditions. An event that commits
+  after the head read is after the head, and a scan from the head reads
+  it. A local stream reads no head and keeps no end-of-log position.
   The hosted Unified view uses all-board SSE and
   polling above 200 loaded boards. It checks the grant list every 15 s
   while that fallback runs and reloads a board on a new grant for the viewer. An inbox stream reads only the authenticated

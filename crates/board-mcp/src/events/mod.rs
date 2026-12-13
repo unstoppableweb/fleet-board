@@ -11,6 +11,8 @@ mod catalog;
 mod cursor;
 pub(crate) mod stream;
 
+#[cfg(feature = "test-support")]
+pub use stream::ManualHeartbeat;
 pub use stream::StreamTiming;
 mod time;
 

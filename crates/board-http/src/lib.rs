@@ -2346,6 +2346,7 @@ pub mod test_support {
     }
 
     pub use super::mcp::McpTuning;
+    pub use super::mcp::{WakeOutcome as McpWakeOutcome, WakeRead as McpWakeRead};
 
     /// The `/mcp` `events/stream` egress gate, made as a request makes it
     /// (it notes the redaction generation when it is made), so a test can
@@ -2556,6 +2557,17 @@ pub mod test_support {
         /// Hears each `/mcp` stream frame that starts to wait at the
         /// credential lock: `true` for a frame that ends the stream.
         at_lock: std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedSender<bool>>>,
+        /// A pause of the next `/mcp` wake scan before its head read and its
+        /// first read.
+        wake_scan: std::sync::Mutex<Option<ReplyHold>>,
+        /// A pause of the next `/mcp` wake scan before its grant watch and
+        /// its grant snapshot.
+        wake_grants: std::sync::Mutex<Option<ReplyHold>>,
+        /// A pause of the next `/mcp` wake scan after its head read and
+        /// before its first read.
+        wake_after_head: std::sync::Mutex<Option<ReplyHold>>,
+        /// Hears each read of each `/mcp` wake scan.
+        wake_reads: std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedSender<McpWakeRead>>>,
         /// First-run replies that this server's request guard withheld.
         withheld: std::sync::atomic::AtomicU64,
         /// The next unread-count read in the request guard fails, once.
@@ -2595,6 +2607,10 @@ pub mod test_support {
                     queued_log: std::sync::Mutex::new(Vec::new()),
                     store_check: std::sync::Mutex::new(None),
                     at_lock: std::sync::Mutex::new(None),
+                    wake_scan: std::sync::Mutex::new(None),
+                    wake_reads: std::sync::Mutex::new(None),
+                    wake_grants: std::sync::Mutex::new(None),
+                    wake_after_head: std::sync::Mutex::new(None),
                     withheld: std::sync::atomic::AtomicU64::new(0),
                     unread_fault: std::sync::atomic::AtomicBool::new(false),
                 }),
@@ -2671,6 +2687,82 @@ pub mod test_support {
                 .as_ref()
             {
                 let _ = sender.send(ends);
+            }
+        }
+
+        /// Pauses the next `/mcp` wake scan, once, inside the stream's log
+        /// watch: after its grant snapshot and before its head read and its
+        /// first read. The stream's own page reads never reach this pause.
+        /// As [`Self::hold_next_reply`].
+        #[must_use]
+        pub fn pause_next_wake_scan(
+            &self,
+        ) -> (
+            tokio::sync::oneshot::Receiver<()>,
+            tokio::sync::oneshot::Sender<()>,
+        ) {
+            Self::arm(&self.wake_scan)
+        }
+
+        pub(crate) async fn at_wake_scan(&self) {
+            Self::held(&self.wake_scan).await;
+        }
+
+        /// Pauses the next `/mcp` wake scan, once, inside the stream's log
+        /// watch: before its grant watch and its grant snapshot. As
+        /// [`Self::hold_next_reply`].
+        #[must_use]
+        pub fn pause_next_wake_grants(
+            &self,
+        ) -> (
+            tokio::sync::oneshot::Receiver<()>,
+            tokio::sync::oneshot::Sender<()>,
+        ) {
+            Self::arm(&self.wake_grants)
+        }
+
+        pub(crate) async fn at_wake_grants(&self) {
+            Self::held(&self.wake_grants).await;
+        }
+
+        /// Pauses the next `/mcp` wake scan, once, inside the stream's log
+        /// watch: after its head read and before its first read. As
+        /// [`Self::hold_next_reply`].
+        #[must_use]
+        pub fn pause_next_wake_after_head(
+            &self,
+        ) -> (
+            tokio::sync::oneshot::Receiver<()>,
+            tokio::sync::oneshot::Sender<()>,
+        ) {
+            Self::arm(&self.wake_after_head)
+        }
+
+        pub(crate) async fn at_wake_after_head(&self) {
+            Self::held(&self.wake_after_head).await;
+        }
+
+        /// Reports each read of each `/mcp` wake scan after this call, in
+        /// order. Only the stream's log watch reports a read: the stream's
+        /// own page reads are not wake reads.
+        #[must_use]
+        pub fn watch_wake_reads(&self) -> tokio::sync::mpsc::UnboundedReceiver<McpWakeRead> {
+            let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+            *self
+                .wake_reads
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(sender);
+            receiver
+        }
+
+        pub(crate) fn wake_read(&self, read: McpWakeRead) {
+            if let Some(sender) = self
+                .wake_reads
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_ref()
+            {
+                let _ = sender.send(read);
             }
         }
 
@@ -2979,6 +3071,22 @@ mod test_support {
         }
 
         pub(crate) fn waits_at_lock(&self, _: bool) {
+            match *self {}
+        }
+
+        pub(crate) fn at_wake_scan(&self) -> std::future::Ready<()> {
+            match *self {}
+        }
+
+        pub(crate) fn wake_read(&self, _: super::mcp::WakeRead) {
+            match *self {}
+        }
+
+        pub(crate) fn at_wake_grants(&self) -> std::future::Ready<()> {
+            match *self {}
+        }
+
+        pub(crate) fn at_wake_after_head(&self) -> std::future::Ready<()> {
             match *self {}
         }
     }

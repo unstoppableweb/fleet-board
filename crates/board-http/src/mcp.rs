@@ -1085,6 +1085,42 @@ struct HttpBackend {
     wake_scan: Mutex<Option<WakeScan>>,
 }
 
+/// One read of a wake scan, as a test hears it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WakeRead {
+    /// The log watch's own position.
+    pub after: board_core::Cursor,
+    /// The position that the read starts after.
+    pub from: board_core::Cursor,
+    /// What the read found.
+    pub outcome: WakeOutcome,
+}
+
+/// What one read of a wake scan found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WakeOutcome {
+    /// No row for the caller before the read's deadline: the read gives a
+    /// private position.
+    Stopped,
+    /// A row for the caller.
+    Found,
+    /// No row for the caller up to the end of the log.
+    End,
+    /// An error.
+    Failed,
+}
+
+impl WakeOutcome {
+    fn of(read: &Result<board_store::EventScan, board_store::StoreError>) -> Self {
+        match read {
+            Ok(page) if !page.events.is_empty() => Self::Found,
+            Ok(page) if page.continuation.is_some() => Self::Stopped,
+            Ok(_) => Self::End,
+            Err(_) => Self::Failed,
+        }
+    }
+}
+
 /// A saved wake scan position.
 struct WakeScan {
     /// The log watch of the scan.
@@ -1094,7 +1130,8 @@ struct WakeScan {
     /// Registered before that snapshot: the store sets it before a later
     /// end of any grant of the caller commits.
     revoked: Option<Arc<AtomicBool>>,
-    /// The private position.
+    /// The private position of a scan stopped at its deadline, or the head
+    /// read before a scan that reached the end of the log.
     position: board_core::Cursor,
 }
 
@@ -2115,6 +2152,9 @@ impl Backend for HttpBackend {
                 let mut filter = self.board.event_filter(boards, &self.auth.actor()).await?;
                 filter.item = item;
                 let mut feed = self.board.store().feed();
+                if let Some(hold) = &self.hold {
+                    hold.at_wake_grants().await;
+                }
                 // Registered before the grant snapshot, so a later end of a
                 // grant sets it before the end commits.
                 let revoked = if let Some(member) = filter.member {
@@ -2150,6 +2190,21 @@ impl Backend for HttpBackend {
                     .wake_scan()
                     .as_ref()
                     .and_then(|scan| scan.resume(&key, grants.as_ref()));
+                if let Some(hold) = &self.hold {
+                    hold.at_wake_scan().await;
+                }
+                // A hosted scan reads the head before its first read. Every
+                // event that commits after this head read is after the head,
+                // so a later scan that starts at the head reads it. A failed
+                // head read gives no head.
+                let head = if filter.member.is_some() {
+                    self.board.store().head().await.ok()
+                } else {
+                    None
+                };
+                if let Some(hold) = &self.hold {
+                    hold.at_wake_after_head().await;
+                }
                 let mut position = saved.unwrap_or(after);
                 let read = loop {
                     let read = self
@@ -2157,6 +2212,13 @@ impl Backend for HttpBackend {
                         .store()
                         .events_after_page(&position, &filter, 1)
                         .await;
+                    if let Some(hold) = &self.hold {
+                        hold.wake_read(WakeRead {
+                            after,
+                            from: position,
+                            outcome: WakeOutcome::of(&read),
+                        });
+                    }
                     match &read {
                         Ok(board_store::EventScan {
                             events,
@@ -2180,6 +2242,24 @@ impl Backend for HttpBackend {
                         _ => break read,
                     }
                 };
+                // A scan that reads every row up to the end of the log keeps
+                // the head as its position, when the head is not before the
+                // durable position that the scan resumed after. That
+                // position is never before the watch's own.
+                if let Ok(page) = &read
+                    && page.events.is_empty()
+                    && page.continuation.is_none()
+                    && let Some(head) = head
+                    && head.store_id == page.durable_after.store_id
+                    && head.seq >= page.durable_after.seq
+                {
+                    *self.wake_scan() = Some(WakeScan {
+                        watch: key.clone(),
+                        grants: grants.clone(),
+                        revoked: revoked.clone(),
+                        position: head,
+                    });
+                }
                 match read {
                     Ok(page) if page.events.is_empty() && page.continuation.is_none() => loop {
                         match feed.recv().await {

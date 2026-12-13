@@ -127,6 +127,10 @@ macro_rules! typed_id {
 
 typed_id!(
     /// The database's stable identity, included in every event cursor.
+    ///
+    /// A store makes its id with [`StoreId::new`], so a generated store id
+    /// is a `UUIDv7`. A store id read back with [`StoreId::from_uuid`] or
+    /// parsed from text keeps the UUID version that it has.
     StoreId, "dbs_", "store_id"
 );
 typed_id!(
