@@ -58,9 +58,10 @@ pub use activity::{
 mod attachments;
 pub use attachments::{
     attachment_comment_limit_contract, attachment_crud_contract, attachment_idempotency_contract,
-    attachment_owner_activity_contract, attachment_permissions_contract, attachment_quota_contract,
-    attachment_quota_race_and_backup_contract, attachment_storage_full_contract,
-    attachment_total_usage_contract, attachment_usage_contract, idempotency_method_contract,
+    attachment_key_contract, attachment_owner_activity_contract, attachment_permissions_contract,
+    attachment_quota_contract, attachment_quota_race_and_backup_contract,
+    attachment_storage_full_contract, attachment_total_usage_contract, attachment_usage_contract,
+    fixture_blob_digest, idempotency_method_contract,
 };
 mod comment_edits;
 pub use comment_edits::{
@@ -3058,6 +3059,7 @@ where
     Fut: Future<Output = Arc<dyn Store>>,
 {
     attachment_crud_contract(factory().await).await?;
+    attachment_key_contract(factory().await).await?;
     attachment_permissions_contract(factory().await).await?;
     attachment_quota_contract(factory().await).await?;
     attachment_comment_limit_contract(factory().await).await?;
@@ -3231,6 +3233,12 @@ macro_rules! __conformance_tests {
                 let factory = $factory;
                 let $pattern = factory().await;
                 $crate::conformance::attachment_crud_contract($store).await
+            }
+            #[tokio::test(flavor = "multi_thread")]
+            async fn attachment_key_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::attachment_key_contract($store).await
             }
             #[tokio::test(flavor = "multi_thread")]
             async fn attachment_permissions_contract() -> Result<(), $crate::StoreError> {

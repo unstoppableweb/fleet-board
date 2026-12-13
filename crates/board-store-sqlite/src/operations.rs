@@ -7506,8 +7506,15 @@ impl Store for SqliteStore {
         ctx: &WriteCtx,
         new: board_store::NewAttachment,
     ) -> Result<Written<board_core::Attachment>> {
-        self.write(ctx, move |mutation| attachments::add(mutation, new))
-            .await
+        self.write(ctx, move |mutation| {
+            if new.blob.key != format!("sha256/{}", new.blob.sha256) {
+                return Err(StoreError::Invalid(
+                    "attachment blob key must match sha256/<digest>".into(),
+                ));
+            }
+            attachments::add(mutation, new)
+        })
+        .await
     }
     async fn delete_attachment(
         &self,

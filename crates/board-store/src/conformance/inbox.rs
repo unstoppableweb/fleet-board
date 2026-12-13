@@ -3480,11 +3480,10 @@ pub async fn structured_wait_contract(store: Arc<dyn Store>) -> CaseResult {
                 crate::NewAttachment {
                     item: attachment_item,
                     comment: None,
-                    blob: board_core::BlobDigest {
-                        key: format!("context-{attachment_item}"),
-                        size: 1,
-                        sha256: board_core::Sha256Hex::parse(&"a".repeat(64))?,
-                    },
+                    blob: super::attachments::fixture_blob_digest(
+                        &format!("context-{attachment_item}"),
+                        1,
+                    )?,
                     name: board_core::AttachmentName::sanitize("context.txt"),
                     content_type: board_core::ContentType::parse("text/plain")?,
                     quota_bytes: u64::MAX,
