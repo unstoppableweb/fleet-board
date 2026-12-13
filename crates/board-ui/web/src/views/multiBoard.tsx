@@ -1,7 +1,7 @@
 // Shared helpers for lazy multi-board views: one multiplexed event stream
 // (`MultiBoardStream`) and the hosted item panel (`MultiBoardItemPanel`).
 import { createMemo, createSignal, type Accessor, type JSX } from "solid-js";
-import { isApiError, type ApiClient } from "../api/client";
+import { errorCode, isApiError, type ApiClient } from "../api/client";
 import { EventStream, type ConnectionState } from "../api/sse";
 import {
   cursorSeq,
@@ -13,6 +13,7 @@ import {
   OWNER_GUARD_FEATURE,
   RELATIONS_FEATURE,
   type Agent,
+  type BoardSummary,
   type EventEnvelope,
   type ItemKind,
   type Rpc,
@@ -48,6 +49,7 @@ export interface MultiBoardStreamOptions<E extends BoardEntry> {
   onUnauthorized: () => void;
   /** View handler after the board controller and before the panel listeners. */
   onEvent: (envelope: EventEnvelope, entry: E | undefined) => void;
+  onBoards?: (boards: BoardSummary[]) => void;
   /** Extra handler after a stream reset has queued every board's controller reset. */
   onReset?: () => void;
 }
@@ -65,7 +67,7 @@ export class MultiBoardStream<E extends BoardEntry> {
   private readonly taps = new Set<(event: EventEnvelope) => void>();
   private readonly reloads = new Map<E, Set<() => void>>();
   private grantCheck?: ReturnType<typeof setTimeout>;
-  private grantedBoards?: Set<string>;
+  private inventory?: Set<string>;
   private restartQueued = false;
   private disposed = false;
 
@@ -77,7 +79,7 @@ export class MultiBoardStream<E extends BoardEntry> {
     return () => this.taps.delete(fn);
   };
 
-  /** Subscribes a panel to reloads of `entry` (after its first snapshot); returns the unsubscribe. */
+  /** Subscribes a panel to snapshots of `entry`; returns the unsubscribe. */
   onReload = (entry: E, fn: () => void): (() => void) => {
     let own = this.reloads.get(entry);
     if (own === undefined) this.reloads.set(entry, (own = new Set()));
@@ -89,7 +91,6 @@ export class MultiBoardStream<E extends BoardEntry> {
   attach(
     entry: E,
     hooks?: {
-      onFirst?: () => void;
       onSubsequent?: () => void;
       onAny?: () => void;
     },
@@ -98,13 +99,9 @@ export class MultiBoardStream<E extends BoardEntry> {
     return entry.controller.onReloaded(() => {
       this.awaiting.delete(entry);
       this.fresh.add(entry);
-      if (first) {
-        first = false;
-        hooks?.onFirst?.();
-      } else {
-        for (const reload of this.reloads.get(entry) ?? []) reload();
-        hooks?.onSubsequent?.();
-      }
+      for (const reload of this.reloads.get(entry) ?? []) reload();
+      if (!first) hooks?.onSubsequent?.();
+      first = false;
       hooks?.onAny?.();
       this.queueRestart();
     });
@@ -143,7 +140,7 @@ export class MultiBoardStream<E extends BoardEntry> {
     if (hosted) this.scheduleGrantCheck();
     const ready: E[] = [];
     for (const entry of entries) {
-      if (!entry.controller.isDisposed && !entry.controller.store.boardDeleted && entry.controller.store.cursor !== null && !this.awaiting.has(entry)) {
+      if (!entry.controller.isDisposed && !entry.controller.store.boardUnavailable && entry.controller.store.cursor !== null && !this.awaiting.has(entry)) {
         ready.push(entry);
       }
     }
@@ -185,9 +182,7 @@ export class MultiBoardStream<E extends BoardEntry> {
             if (hosted && envelope.kind === "member_joined" && self !== undefined &&
                 envelope.seq > entry.controller.store.lastSeq &&
                 (envelope.data as { agent?: { id?: string } } | null)?.agent?.id === self) {
-              const grants = new Set(this.grantedBoards ?? entries.map((entry) => entry.id));
-              grants.add(entry.id);
-              this.applyGrants(grants);
+              this.refreshGrants(entry);
             }
             if (entry.controller.store.cursor !== null) entry.controller.applyEvent(envelope);
           }
@@ -206,9 +201,7 @@ export class MultiBoardStream<E extends BoardEntry> {
           this.position = null;
           this.fresh.clear();
           for (const entry of this.opts.entries.values()) {
-            if (entry.controller.store.boardDeleted && this.grantedBoards?.has(entry.id) === false) continue;
-            this.awaiting.add(entry);
-            void entry.controller.reset().catch(() => undefined);
+            if (!entry.controller.store.boardUnavailable) this.refresh(entry);
           }
           this.opts.onReset?.();
         },
@@ -231,28 +224,50 @@ export class MultiBoardStream<E extends BoardEntry> {
       this.grantCheck = undefined;
       this.scheduleGrantCheck();
       if (boards === undefined) return;
-      const granted = new Set(boards.map((board) => board.id));
-      const previous = this.grantedBoards ?? new Set([...this.opts.entries.values()].map((entry) => entry.id));
-      const changed = granted.size !== previous.size || [...granted].some((id) => !previous.has(id));
-      this.applyGrants(granted, changed);
+      const entries = [...this.opts.entries.values()];
+      const inventory = new Set(boards.map((board) => board.id));
+      const previous = this.inventory ?? new Set(entries.map((entry) => entry.id));
+      const changed = inventory.size !== previous.size || [...inventory].some((id) => !previous.has(id));
+      this.inventory = inventory;
+      if (changed) this.opts.onBoards?.(boards);
+      for (const entry of entries) {
+        if (entry.controller.isDisposed) continue;
+        const unavailable = entry.controller.store.boardUnavailable;
+        const listed = inventory.has(entry.id);
+        if (listed ? changed || unavailable : changed && !unavailable) this.refresh(entry);
+        else if (!listed && !this.awaiting.has(entry)) this.checkOmitted(entry);
+      }
     }, 15_000);
   }
 
-  private applyGrants(granted: Set<string>, changed = true): void {
-    this.grantedBoards = granted;
-    for (const entry of this.opts.entries.values()) {
-      const known = granted.has(entry.id);
-      if (!changed && (!known || !entry.controller.store.boardDeleted)) continue;
-      this.awaiting.add(entry);
-      void entry.controller.reset().then(() => {
-        if (known) return;
-        if (!entry.controller.store.boardDeleted) granted.add(entry.id);
-        this.queueRestart();
-      }, () => undefined);
-    }
-    if (changed) this.queueRestart();
+  load(entry: E, reset = false): Promise<void> {
+    if (entry.controller.isDisposed || this.awaiting.has(entry)) return Promise.resolve();
+    this.awaiting.add(entry);
+    return (reset ? entry.controller.reset() : entry.controller.load()).finally(() => this.awaiting.delete(entry));
   }
 
+  private refresh(entry: E): void {
+    void this.load(entry, true).catch(() => undefined);
+  }
+
+  private refreshGrants(changed: E): void {
+    for (const entry of this.opts.entries.values()) {
+      if (entry === changed || !entry.controller.store.boardUnavailable) this.refresh(entry);
+    }
+  }
+
+  // Scoped reads confirm access for boards outside the capped inventory.
+  private checkOmitted(entry: E): void {
+    const confirmed = (readable: boolean): void => {
+      if (this.disposed || this.opts.entries.get(entry.id) !== entry || this.inventory?.has(entry.id) ||
+          readable !== entry.controller.store.boardUnavailable) return;
+      this.refreshGrants(entry);
+    };
+    void this.opts.client.rpc("get_board", { board: entry.id }).then(
+      () => confirmed(true),
+      (error: unknown) => { if (errorCode(error) === "not_found") confirmed(false); },
+    );
+  }
 }
 
 export function createMultiBoardPanelState(client: ApiClient) {
@@ -296,6 +311,7 @@ export interface MultiBoardItemPanelProps<E extends BoardEntry> {
 export function MultiBoardItemPanel<E extends BoardEntry>(props: MultiBoardItemPanelProps<E>): JSX.Element {
   const manifest = props.client.manifest;
   const store = props.entry.controller.store;
+  const requiresGrant = !allowsBoardSelfJoin(manifest?.features);
   const { joining, setJoining, attachments } = props.state;
   const member = createMemo(() => {
     props.entry.view.board();
@@ -303,13 +319,15 @@ export function MultiBoardItemPanel<E extends BoardEntry>(props: MultiBoardItemP
   });
   const admin = createMemo(() => {
     props.entry.view.board();
-    return store.admin;
+    return store.roles && requiresGrant ? store.admin === true : store.admin;
   });
   return (
     <ItemPanel
       number={props.number}
       mount={props.mount}
       boardId={props.entry.id}
+      boardUnavailable={(props.entry.view.board(), store.boardUnavailable)}
+      retryBoard={() => props.stream.load(props.entry, true)}
       addressBoard={props.addressBoard}
       slug={props.slug}
       estimateScale={() => {

@@ -1,5 +1,6 @@
 import { afterEach, expect, it, vi } from "vitest";
 import type { ApiClient } from "../api/client";
+import type { BoardSummary } from "../api/types";
 import { EventStream, type StreamOptions } from "../api/sse";
 import { MultiBoardStream, type BoardEntry } from "./multiBoard";
 
@@ -21,42 +22,51 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-function hostedStream() {
+function hostedStream(onBoards?: (boards: BoardSummary[]) => void, count = 201) {
   const missing = new Set(["brd_0"]);
   const omitted = new Set<string>();
+  const discovered: BoardSummary[] = [];
   const entries = new Map<string, BoardEntry>();
   const cursor = "dbs_test.1.tag";
-  for (let n = 0; n < 201; n++) {
-    const id = `brd_${n}`;
+  const add = (id: string) => {
     let reloaded: ((cursor: string) => void) | undefined;
     const controller = {
       onReloaded: (listener: (cursor: string) => void) => { reloaded = listener; return () => {}; },
-      store: { cursor, lastSeq: 1, boardDeleted: false },
+      store: { cursor, lastSeq: 1, boardUnavailable: false },
       applyEvent: vi.fn(),
       isDisposed: false,
-      suspendGrant: vi.fn(() => { controller.store.boardDeleted = true; }),
+      suspendGrant: vi.fn(() => { controller.store.boardUnavailable = true; }),
       reset: vi.fn(async () => {
         if (missing.has(id)) {
           controller.suspendGrant();
         } else if (!controller.isDisposed) {
-          controller.store.boardDeleted = false;
+          controller.store.boardUnavailable = false;
           reloaded?.(cursor);
         }
       }),
     };
-    entries.set(id, { id, controller } as unknown as BoardEntry);
+    const entry = { id, controller } as unknown as BoardEntry;
+    entries.set(id, entry);
+    stream.attach(entry);
+    return entry;
   }
-  const rpc = vi.fn().mockImplementation((method) => Promise.resolve(method === "list_boards"
-    ? { items: [...entries.values()].filter(({ id }) => !missing.has(id) && !omitted.has(id)).map(({ id }) => ({ id })) }
-    : { events: [], cursor }));
+  const rpc = vi.fn().mockImplementation(async (method, params) => {
+    if (method === "list_boards") {
+      const held = [...entries.keys()].filter((id) => !missing.has(id) && !omitted.has(id) && !discovered.some((board) => board.id === id));
+      return { items: [...held.map((id) => ({ id })), ...discovered] };
+    }
+    if (method === "get_board" && missing.has(params.board)) throw { code: "not_found" };
+    return { events: [], cursor };
+  });
   const client = { token: "token", agent: { id: "agt_self" }, manifest: { features: ["board.join_requires_grant"] }, rpc } as unknown as ApiClient;
   const stream = new MultiBoardStream({
     client, entries, presence: null, hasInbox: false, poll: true,
     onState: vi.fn(), onUnauthorized: vi.fn(), onEvent: vi.fn(),
+    onBoards,
   });
-  for (const entry of entries.values()) stream.attach(entry);
+  for (let n = 0; n < count; n++) add(`brd_${n}`);
   stream.queueRestart();
-  return { stream, rpc, entries, missing, omitted };
+  return { stream, rpc, entries, missing, omitted, discovered, add };
 }
 
 it("uses the hosted all-board SSE path above 200 loaded boards", async () => {
@@ -114,13 +124,13 @@ it("keeps checking grants and restores a board after dropping from 201 to 200", 
     await Promise.resolve();
     const lost = entries.get("brd_0")?.controller;
     await vi.advanceTimersByTimeAsync(15_000);
-    expect(lost?.store.boardDeleted).toBe(true);
+    expect(lost?.store.boardUnavailable).toBe(true);
     stream.queueRestart();
     await Promise.resolve();
     expect(vi.mocked(EventStream).mock.calls.at(-1)?.[0].path).toBe("/api/v1/events");
     missing.clear();
     await vi.advanceTimersByTimeAsync(15_000);
-    expect(lost?.store.boardDeleted).toBe(false);
+    expect(lost?.store.boardUnavailable).toBe(false);
     expect(lost?.isDisposed).toBe(false);
   } finally {
     stream.dispose();
@@ -137,7 +147,7 @@ it("restores a suspended controller when the inventory stays the same", async ()
     const restored = entries.get("brd_0")?.controller;
     restored?.suspendGrant();
     await vi.advanceTimersByTimeAsync(15_000);
-    expect(restored?.store.boardDeleted).toBe(false);
+    expect(restored?.store.boardUnavailable).toBe(false);
     expect(vi.mocked(EventStream).mock.calls.length).toBeGreaterThan(1);
   } finally {
     stream.dispose();
@@ -153,7 +163,36 @@ it("keeps a readable board omitted by the grant inventory", async () => {
     await vi.advanceTimersByTimeAsync(15_000);
     omitted.add("brd_0");
     await vi.advanceTimersByTimeAsync(15_000);
-    expect(entries.get("brd_0")?.controller.store.boardDeleted).toBe(false);
+    expect(entries.get("brd_0")?.controller.store.boardUnavailable).toBe(false);
+    const retained = entries.get("brd_1")?.controller;
+    expect(retained?.reset).toHaveBeenCalledOnce();
+    const connections = vi.mocked(EventStream).mock.calls.length;
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(retained?.reset).toHaveBeenCalledOnce();
+    expect(vi.mocked(EventStream)).toHaveBeenCalledTimes(connections);
+    missing.add("brd_0");
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(entries.get("brd_0")?.controller.store.boardUnavailable).toBe(true);
+    expect(retained?.reset).toHaveBeenCalledTimes(2);
+  } finally {
+    stream.dispose();
+  }
+});
+
+it("reconciles board summaries discovered after the view opens", async () => {
+  vi.useFakeTimers();
+  const { stream, entries, missing, discovered, add } = hostedStream((boards) => {
+    for (const board of boards) {
+      if (!entries.has(board.id)) void add(board.id).controller.reset();
+    }
+  }, 1);
+  try {
+    missing.clear();
+    await vi.advanceTimersByTimeAsync(15_000);
+    discovered.push({ id: "brd_new", slug: "new", name: "New" } as BoardSummary);
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(entries.get("brd_new")?.controller.reset).toHaveBeenCalledOnce();
+    expect(vi.mocked(EventStream).mock.calls.at(-1)?.[0].path).toBe("/api/v1/events?board=brd_0&board=brd_new");
   } finally {
     stream.dispose();
   }

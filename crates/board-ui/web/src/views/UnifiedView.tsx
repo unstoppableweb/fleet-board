@@ -24,7 +24,7 @@
 // refuses the drop, and its column shows as not droppable while dragging.
 // There is no reordering within a column (rank is per board). Opening a card
 // shows its normal item panel over this view.
-import { createEffect, createMemo, createResource, createSignal, For, onCleanup, onMount, Show, untrack, type JSX } from "solid-js";
+import { createEffect, createMemo, createResource, createSignal, For, getOwner, onCleanup, onMount, runWithOwner, Show, untrack, type JSX } from "solid-js";
 import { relocate } from "../navGuard";
 import { Button } from "../ui/Button";
 import { errorCode, errorReason, isApiError, type ApiClient } from "../api/client";
@@ -176,9 +176,18 @@ function Unified(props: UnifiedViewProps & { boards: readonly BoardSummary[] }):
   let searchField: HTMLInputElement | undefined;
   const filtering = (): boolean => labelName() !== "" || prFilter() !== null || staleMs() > 0 || query().trim() !== "";
 
-  const slugById = new Map(props.boards.map((b) => [b.id, b.slug]));
-  const entries: Entry[] = props.boards.map((summary, order) => {
-    const controller = new BoardController(props.client.rpc, summary.id, { kind: "task", self: props.client.agent?.id ?? null, roles, recoverGrant: !selfJoinAllowed });
+  const slugById = new Map<string, string>();
+  const byId = new Map<string, Entry>();
+  const [entries, setEntries] = createSignal<Entry[]>([]);
+  const owner = getOwner();
+  const makeEntry = (summary: BoardSummary, order: number): Entry => {
+    const controller = new BoardController(props.client.rpc, summary.id, {
+      kind: "task", self: props.client.agent?.id ?? null, roles,
+      onUnavailable: selfJoinAllowed ? undefined : () => {
+        stream.queueRestart();
+        queueServerReset();
+      },
+    });
     const view = bridge(controller.store);
     const entry: Entry = {
       id: summary.id,
@@ -225,18 +234,21 @@ function Unified(props: UnifiedViewProps & { boards: readonly BoardSummary[] }):
       },
     };
     return entry;
-  });
-  const byId = new Map(entries.map((entry) => [entry.id, entry]));
-  onCleanup(propertyShortcuts(picker, (id) => entries.find((entry) => entry.store.card(id) !== undefined)?.ctx));
+  };
+  const visible = (entry: Entry): boolean => {
+    entry.view.board();
+    return !entry.store.boardDeleted && !entry.store.boardUnavailable;
+  };
+  onCleanup(propertyShortcuts(picker, (id) => entryOf(id)?.ctx));
   // A board's current slug wins over another board's original one (renames
   // can hand one board's old slug to another), and a board that still exists
   // over a deleted one (which keeps its last slug).
   const bySlug = (slug: string): Entry | undefined => {
-    const live = entries.filter((entry) => !entry.store.boardDeleted);
+    const live = entries().filter(visible);
     return (
       live.find((entry) => entry.ctx.slug() === slug) ??
       live.find((entry) => entry.slug === slug) ??
-      entries.find((entry) => entry.ctx.slug() === slug || entry.slug === slug)
+      entries().find((entry) => entry.ctx.slug() === slug || entry.slug === slug)
     );
   };
   /** `bySlug`, else a former slug already resolved (`aliases`, below). */
@@ -244,32 +256,27 @@ function Unified(props: UnifiedViewProps & { boards: readonly BoardSummary[] }):
     const alias = aliases().get(slug);
     return bySlug(slug) ?? (alias === undefined ? undefined : byId.get(alias));
   };
+  const listed = createMemo(() => entries().filter(visible));
   /** The boards the Board filter keeps (all of them while it chooses none). */
   const included = createMemo((): Entry[] => {
     const ids = new Set(chosen());
-    return entries.filter((entry) => {
-      entry.view.board();
-      // A deleted board leaves the view (the notice below names it).
-      return !entry.store.boardDeleted && (ids.size === 0 || ids.has(entry.id));
-    });
+    return listed().filter((entry) => ids.size === 0 || ids.has(entry.id));
   });
-  const listed = createMemo(() =>
-    entries.filter((entry) => {
-      entry.view.board();
-      return !entry.store.boardDeleted;
-    }),
-  );
   const deletedBoards = createMemo(() =>
-    entries.filter((entry) => {
+    entries().filter((entry) => {
       entry.view.board();
       return entry.store.boardDeleted;
     }).map((entry) => entry.name),
   );
+  const unavailableBoards = createMemo(() => entries().filter((entry) => {
+    entry.view.board();
+    return entry.store.boardUnavailable;
+  }).map((entry) => entry.name));
   const toggleBoard = (id: string, on: boolean): void => {
     const next = new Set(chosen());
     if (on) next.add(id);
     else next.delete(id);
-    const ids = entries.map((entry) => entry.id).filter((entryId) => next.has(entryId));
+    const ids = entries().map((entry) => entry.id).filter((entryId) => next.has(entryId));
     setChosen(ids);
     writeBoardFilter(ids);
   };
@@ -300,12 +307,13 @@ function Unified(props: UnifiedViewProps & { boards: readonly BoardSummary[] }):
   // Loading, then one stream for every board, resumed from the oldest board's cursor.
   const stream = new MultiBoardStream<Entry>({
     client: props.client,
-    entries: { get: (id) => byId.get(id), values: () => entries },
+    entries: byId,
     presence: props.presence,
     hasInbox: props.inbox !== null,
     poll: true,
     onState: setConn,
     onUnauthorized: props.onUnauthorized,
+    onBoards: (boards) => addBoards(boards),
     onEvent: (envelope, entry) => {
       if (entry !== undefined) serverEvent(entry, envelope);
       props.waiting?.applyBoardEvent(envelope);
@@ -315,26 +323,36 @@ function Unified(props: UnifiedViewProps & { boards: readonly BoardSummary[] }):
   // stream from the oldest loaded cursor, so live updates start with the
   // first board loaded and a slow or failing board holds up no other; a board
   // that loads later, from an older cursor, gets its events replayed.
-  const [loading, setLoading] = createSignal(entries.length);
-  for (const entry of entries) {
-    onCleanup(
+  const [loading, setLoading] = createSignal(0);
+  const addBoards = (boards: readonly BoardSummary[]): void => {
+    const added: Entry[] = [];
+    for (const summary of boards) {
+      if (byId.has(summary.id)) continue;
+      const entry = runWithOwner(owner, () => makeEntry(summary, byId.size))!;
+      slugById.set(entry.id, entry.slug);
+      byId.set(entry.id, entry);
+      added.push(entry);
       stream.attach(entry, {
-        onFirst: () => setLoading((n) => n - 1),
         onSubsequent: () => {
           void props.waiting?.feed.load();
           // The board's store was replaced: the cards its pages held are gone.
           queueServerReset();
         },
-      }),
-    );
-    void entry.controller.load().catch((error: unknown) => {
-      if (isApiError(error) && error.code === "unauthorized") props.onUnauthorized();
-      else setFailed((names) => [...names, entry.name]);
-    });
-  }
+      });
+    }
+    if (added.length === 0) return;
+    setLoading((n) => n + added.length);
+    setEntries((held) => [...held, ...added]);
+    for (const entry of added) {
+      void stream.load(entry).catch((error: unknown) => {
+        if (isApiError(error) && error.code === "unauthorized") props.onUnauthorized();
+        else setFailed((names) => [...names, entry.name]);
+      }).finally(() => setLoading((n) => n - 1));
+    }
+  };
   onCleanup(() => {
     stream.dispose();
-    for (const entry of entries) entry.controller.dispose();
+    for (const entry of byId.values()) entry.controller.dispose();
     disposeToast();
   });
 
@@ -343,7 +361,7 @@ function Unified(props: UnifiedViewProps & { boards: readonly BoardSummary[] }):
   // snapshot would replace the cards a page handed it).
   const server = new Map<Category, ServerColumn>(UNIFIED_CATEGORIES.map((category) => [category, newServerColumn()]));
   const [serverTick, setServerTick] = createSignal(0, { equals: false });
-  const boardsReady = (): boolean => loading() - failed().length <= 0;
+  const boardsReady = (): boolean => loading() === 0;
   /** Whether a column is on the screen now. Without a layout (a unit test), every column is. */
   const columnVisible = (category: string): boolean => {
     const column = root?.querySelector(`[data-status="${category}"]`);
@@ -407,7 +425,7 @@ function Unified(props: UnifiedViewProps & { boards: readonly BoardSummary[] }):
               page,
               (id) => {
                 const entry = byId.get(id);
-                return entry !== undefined && shownIds.has(id) && !entry.store.boardDeleted ? entry : undefined;
+                return entry !== undefined && shownIds.has(id) && visible(entry) ? entry : undefined;
               },
               (board, cards, cursor) => (board as Entry).controller.applyForeignCards(cards, cursor),
             );
@@ -484,7 +502,9 @@ function Unified(props: UnifiedViewProps & { boards: readonly BoardSummary[] }):
   // The columns.
   const columnOf = new Map<StatusCategory, () => readonly string[]>();
   const entryOf = (task: string): Entry | undefined => {
-    for (const entry of entries) if (entry.store.card(task) !== undefined) return entry;
+    for (const entry of entries()) {
+      if (!entry.store.boardDeleted && !entry.store.boardUnavailable && entry.store.card(task) !== undefined) return entry;
+    }
     return undefined;
   };
 
@@ -726,13 +746,15 @@ function Unified(props: UnifiedViewProps & { boards: readonly BoardSummary[] }):
     return current === null ? undefined : `${current.entry.id} ${current.number} ${panelMount()}`;
   };
 
+  addBoards(props.boards);
+  stream.queueRestart();
   return (
     <div class="app">
       <Topbar
         client={props.client}
         identity={props.identity}
         title="Unified"
-        afterTitle={<span class="board-slug">{`${entries.length} ${entries.length === 1 ? "board" : "boards"}`}</span>}
+        afterTitle={<span class="board-slug">{`${entries().length} ${entries().length === 1 ? "board" : "boards"}`}</span>}
         waiting={props.waiting}
         inbox={props.inbox}
         connection={conn()}
@@ -799,9 +821,14 @@ function Unified(props: UnifiedViewProps & { boards: readonly BoardSummary[] }):
           Deleted meanwhile, so no longer shown: {redactText(deletedBoards().join(", "))}.
         </div>
       </Show>
-      <Show when={loading() - failed().length > 0}>
+      <Show when={unavailableBoards().length > 0}>
+        <div class="notice" role="status" data-testid="unified-unavailable">
+          Boards unavailable: {redactText(unavailableBoards().join(", "))}. {boardMembershipGuidance("", false)}
+        </div>
+      </Show>
+      <Show when={loading() > 0}>
         <p class="muted unified-loading" role="status" data-testid="unified-loading">
-          Loading {loading() - failed().length} of {entries.length} boards…
+          Loading {loading()} of {entries().length} boards…
         </p>
       </Show>
       <main ref={root} class="board unified" data-testid="unified" data-kind="task" data-boards={included().length} inert={pageOpen()}>

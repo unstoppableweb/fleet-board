@@ -280,6 +280,7 @@ export class BoardStore {
   private currentLastSeq = 0;
   private currentBoard: Board | null = null;
   private currentBoardDeleted = false;
+  private currentBoardUnavailable = false;
   /** The `instructions_version` the held instructions text belongs to. */
   private instructionsTextVersion = 0;
   private labelById = new Map<LabelId, Label>();
@@ -411,6 +412,7 @@ export class BoardStore {
   get cursor(): Cursor | null { return this.currentCursor; }
   get lastSeq(): number { return this.currentLastSeq; }
   get boardDeleted(): boolean { return this.currentBoardDeleted; }
+  get boardUnavailable(): boolean { return this.currentBoardUnavailable; }
   /** A re-pull of the board failed and is being retried: what is shown may be stale. */
   get outOfSync(): boolean { return this.currentOutOfSync; }
   /** Whether the signed-in agent is a member of the board; null until known. */
@@ -565,6 +567,7 @@ export class BoardStore {
       this.currentCursor = snapshot.cursor;
       this.currentLastSeq = cursorSeq(snapshot.cursor);
       this.currentBoardDeleted = false;
+      this.currentBoardUnavailable = false;
       this.currentOutOfSync = false;
       this.statusById.clear();
       this.statusOrder = [];
@@ -1105,6 +1108,19 @@ export class BoardStore {
     if (this.currentBoardDeleted) return;
     this.batch(() => {
       this.currentBoardDeleted = true;
+      this.changedBoard = true;
+    });
+  }
+
+  /** @internal A scoped read cannot establish access to the board. */
+  markBoardUnavailable(): void {
+    if (this.currentBoardUnavailable) return;
+    this.batch(() => {
+      this.currentBoardUnavailable = true;
+      this.currentMember = null;
+      this.currentRole = null;
+      this.membershipCarried = false;
+      this.currentMembershipFailed = false;
       this.changedBoard = true;
     });
   }

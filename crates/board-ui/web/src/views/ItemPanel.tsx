@@ -73,6 +73,8 @@ export interface ItemPanelProps {
   boardId: string;
   /** Keep the panel's drafts mounted while its board cannot be loaded. */
   hidden?: boolean;
+  boardUnavailable?: boolean;
+  retryBoard?: () => Promise<void>;
   addressBoard?: string;
   slug: () => string;
   /** The board view's kind (links to related items stay in it). */
@@ -291,7 +293,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
   const selfJoinAllowed = (): boolean => !joinRefused() && !requiresGrant;
   const ref = `${props.boardId}#${props.number}`;
   const [check, setCheck] = createSignal<"pending" | "failed">();
-  const hidden = (): boolean => !!props.hidden || !!check();
+  const hidden = (): boolean => !!props.hidden || !!props.boardUnavailable || !!check();
   createEffect(() => { if (props.hidden) setCheck("pending"); });
   const controller = new ItemController(props.rpc, ref, props.boardId, { attachments: props.attachments, requiresGrant, writesBlocked: hidden });
   const store = controller.store;
@@ -329,7 +331,8 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
   const retry = (): void => {
     if (retrying()) return;
     setRetrying(true);
-    void runLoad().then(() => setRetrying(false));
+    const read = props.boardUnavailable ? props.retryBoard ?? runLoad : runLoad;
+    void read().catch(() => undefined).finally(() => setRetrying(false));
   };
   // Another board's dependency or dependent rows (their changes never reach
   // this board's stream) re-read on this clock while the page is visible,
@@ -406,13 +409,13 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
 
   const unavailable = (): boolean => {
     track();
-    return check() === "failed" || (requiresGrant && errorCode(controller.loadError) === "not_found");
+    return props.boardUnavailable || check() === "failed" || (requiresGrant && errorCode(controller.loadError) === "not_found");
   };
   const blocked = createMemo(() => hidden() || unavailable());
   const loadFailed = (): string | null => {
     track();
     const error = controller.loadError;
-    if (unavailable()) return errorCode(error) === "not_found"
+    if (unavailable()) return props.boardUnavailable || errorCode(error) === "not_found"
       ? `This item is unavailable. ${boardMembershipGuidance("", false)}`
       : "This item is unavailable.";
     if (error === null || error === undefined) return null;

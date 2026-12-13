@@ -26,6 +26,7 @@
 import { createEffect, createMemo, createResource, createSignal, For, getOwner, on, onCleanup, Show, untrack, type JSX } from "solid-js";
 import { isApiError, type ApiClient } from "../api/client";
 import type { ConnectionState } from "../api/sse";
+import { allowsBoardSelfJoin } from "../features";
 import { BOARD_ROLES_FEATURE, type EventEnvelope, type ItemCard, type ItemKind, type Paged, type Rpc } from "../api/types";
 import { setHash } from "../egress";
 import { onDraftsChanged, relocate, unsavedPlaces } from "../navGuard";
@@ -579,6 +580,7 @@ export default function WaitingView(props: WaitingViewProps): JSX.Element {
 
   // ---- Boards and their stream ----
   const roles = manifest?.features.includes(BOARD_ROLES_FEATURE) ?? false;
+  const selfJoinAllowed = allowsBoardSelfJoin(manifest?.features);
   /** Each board's entry in its own root: dropping it releases its controller, bridge and listeners. */
   const entries = new Entries<BoardEntry>(owner);
   const [boardsTick, setBoardsTick] = createSignal(0, { equals: false });
@@ -636,11 +638,17 @@ export default function WaitingView(props: WaitingViewProps): JSX.Element {
   /** The board's entry, made (and loaded) the first time one of its items opens here. */
   const entryFor = (id: string): BoardEntry =>
     entries.open(id, () => {
-      const controller = new BoardController(props.client.rpc, id, { kind: "task", self: props.client.agent?.id ?? null, roles });
+      const controller = new BoardController(props.client.rpc, id, {
+        kind: "task", self: props.client.agent?.id ?? null, roles,
+        onUnavailable: selfJoinAllowed ? undefined : () => {
+          stream.queueRestart();
+          rereadAll();
+        },
+      });
       const entry: BoardEntry = { id, controller, view: bridge(controller.store) };
       onCleanup(stream.attach(entry, { onSubsequent: rereadAll, onAny: () => setBoardsTick(0) }));
       onCleanup(() => controller.dispose());
-      void controller.load().catch((error: unknown) => {
+      void stream.load(entry).catch((error: unknown) => {
         if (isApiError(error) && error.code === "unauthorized") props.onUnauthorized();
       });
       return entry;
