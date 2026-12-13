@@ -284,9 +284,12 @@ export function ProjectPage(p: ProjectPageProps): JSX.Element {
   const [jumpBtn, setJumpBtn] = createSignal<HTMLButtonElement>();
   const [jumpFocused, setJumpFocused] = createSignal(false);
   const showJumpNewest = createMemo(() => tab() === "activity" && activityItems().length > 0 && (!newestInView() || jumpFocused()));
+  // Counts the jumps: a Load older page that ends after a jump must not restore the reading position from before it.
+  let jumps = 0;
   const jumpToNewest = (): void => {
     const row = actList?.lastElementChild;
     if (!(row instanceof HTMLElement) || !row.isConnected) return;
+    jumps += 1;
     if (!row.hasAttribute("tabindex")) row.tabIndex = -1;
     row.scrollIntoView({ block: "nearest" });
     row.focus({ preventScroll: true });
@@ -310,40 +313,65 @@ export function ProjectPage(p: ProjectPageProps): JSX.Element {
       btn.removeEventListener("blur", onBlur);
     });
   });
+  // Measures the newest row against the scroll container; the effect below sets it and the rows effect calls it.
+  let refreshNewest: (() => void) | undefined;
+  const hasActivityRows = createMemo(() => tab() === "activity" && activityItems().length > 0);
   createEffect(() => {
-    const items = activityItems();
     const list = actListEl();
-    if (tab() !== "activity" || items.length === 0 || list === undefined || !list.isConnected) {
-      setNewestInView(true);
-      return;
-    }
-    const last = list.lastElementChild;
-    if (last === null) {
+    if (!hasActivityRows() || list === undefined || !list.isConnected) {
       setNewestInView(true);
       return;
     }
     const scroller = list.closest<HTMLElement>(".panel-body");
-    const update = (): void => {
-      if (!last.isConnected) return;
-      setNewestInView(isEntryInView(last, scroller));
+    let frame = 0;
+    let watched: Element | null = null;
+    const measure = (): void => {
+      frame = 0;
+      const last = list.lastElementChild;
+      if (last === null || !last.isConnected) return void setNewestInView(true);
+      // A list that fits the panel is short: it never needs the control, wherever it sits in the panel.
+      const room = scroller ? scroller.clientHeight : window.innerHeight;
+      setNewestInView(list.getBoundingClientRect().height <= room || isEntryInView(last, scroller));
     };
-    update();
-    const target: EventTarget = scroller ?? window;
-    target.addEventListener("scroll", update, { passive: true });
-    window.addEventListener("resize", update, { passive: true });
+    const schedule = (): void => {
+      if (frame === 0) frame = requestAnimationFrame(measure);
+    };
     const observer =
       typeof IntersectionObserver === "undefined"
         ? undefined
-        : new IntersectionObserver(update, { root: scroller, threshold: [0, 0.95, 1] });
-    observer?.observe(last);
+        : new IntersectionObserver(schedule, { root: scroller, threshold: [0, 0.95, 1] });
+    const watch = (): void => {
+      const last = list.lastElementChild;
+      if (last === watched) return;
+      if (watched !== null) observer?.unobserve(watched);
+      watched = last;
+      if (last !== null) observer?.observe(last);
+    };
+    refreshNewest = () => {
+      watch();
+      schedule();
+    };
+    watch();
+    measure();
+    const target: EventTarget = scroller ?? window;
+    target.addEventListener("scroll", schedule, { passive: true });
+    window.addEventListener("resize", schedule, { passive: true });
     onCleanup(() => {
-      target.removeEventListener("scroll", update);
-      window.removeEventListener("resize", update);
+      refreshNewest = undefined;
+      if (frame !== 0) cancelAnimationFrame(frame);
+      target.removeEventListener("scroll", schedule);
+      window.removeEventListener("resize", schedule);
       observer?.disconnect();
     });
   });
+  // The rows changed (a live event, a page, a reload): watch the new newest row and measure once per frame.
+  createEffect(() => {
+    activityItems();
+    refreshNewest?.();
+  });
   const loadOlderActivity = async (from?: HTMLButtonElement): Promise<void> => {
     const beforeFirst = activityItems()[0]?.seq;
+    const jumpsBefore = jumps;
     const anchor = actList?.firstElementChild ?? null;
     let anchorTop = anchor?.getBoundingClientRect().top;
     const scroller = actList?.closest<HTMLElement>(".panel-body") ?? document.scrollingElement;
@@ -366,7 +394,8 @@ export function ProjectPage(p: ProjectPageProps): JSX.Element {
       document.removeEventListener("focusin", onFocusIn, true);
     }
     if (abort.signal.aborted || tab() !== "activity" || !actSection?.isConnected) return;
-    if (scroller && anchor?.isConnected && anchorTop !== undefined) {
+    // A jump while the page loaded already moved the reader: keep it, do not restore the older position.
+    if (jumps === jumpsBefore && scroller && anchor?.isConnected && anchorTop !== undefined) {
       const delta = anchor.getBoundingClientRect().top - anchorTop;
       if (delta !== 0) scroller.scrollTop += delta;
     }
