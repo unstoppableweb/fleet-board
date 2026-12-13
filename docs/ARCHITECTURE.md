@@ -4813,10 +4813,13 @@ one after `connect_timeout`, so a DNS outage holds at most eight threads. A
 lookup that finds eight running waits for a free slot within the same
 `connect_timeout`, and takes no slot after that time.
 A host is looked up only when the attempt reaches it, and the lookup has its
-own `connect_timeout`. Each address of the name then gets its own
-`connect_timeout` (at most the time left until the deadline), in the
-lookup's order, on its own runtime, and the session's setup and checks have
-one more. A budgeted read's session also ends from
+own `connect_timeout`. Each host has a window: its share of the time left,
+in proportion to its lookup and four addresses against the steps that are
+left (its own, those of the later hosts, and the session's setup), so a host
+with many addresses leaves time for the later hosts and the setup. Each
+address of the name then gets its own `connect_timeout` (at most the time
+left in its host's window), in the lookup's order, on its own runtime, and
+the session's setup and checks have one more. A budgeted read's session also ends from
 the client side 250 ms after the read's deadline, its `BEGIN` and `COMMIT`
 too, so a peer that keeps the socket open and never answers cannot keep the
 read's permits. A writer session that fails its health check after a failed

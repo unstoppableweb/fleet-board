@@ -129,6 +129,21 @@ pub(crate) fn budget(hosts: usize, per_address: Duration) -> Duration {
     per_address.saturating_mul(u32::try_from(steps).unwrap_or(u32::MAX))
 }
 
+/// The end of the window of a host with `later` hosts after it: its share of
+/// the time left until `deadline`, for its lookup and [`BUDGETED_ADDRESSES`]
+/// out of the steps that are left, so the later hosts and the session's setup
+/// keep their shares.
+fn host_window(deadline: Instant, later: usize) -> Instant {
+    let now = Instant::now();
+    let own = BUDGETED_ADDRESSES + 1;
+    let left = later
+        .saturating_add(1)
+        .saturating_mul(own)
+        .saturating_add(1);
+    let count = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
+    now + deadline.saturating_duration_since(now) / count(left) * count(own)
+}
+
 /// DNS lookups in this process that have not returned, and the signal of
 /// one that ends.
 static LOOKUPS: Mutex<usize> = Mutex::new(0);
@@ -142,7 +157,9 @@ fn lookup_ended() {
     if let Ok(mut running) = LOOKUPS.lock() {
         *running = running.saturating_sub(1);
     }
-    LOOKUP_ENDED.notify_one();
+    // Every waiter checks its own deadline: one that expired must not take
+    // the only wake-up.
+    LOOKUP_ENDED.notify_all();
 }
 
 /// The addresses of a host name, looked up on a thread of its own. While
@@ -252,7 +269,9 @@ impl PgClient {
     /// Each host name's lookup, each address (TCP, TLS, startup and
     /// authentication) and then the session's setup get their own
     /// `per_address`, and all of them end by `deadline`: no host is looked
-    /// up and no address is tried after it. With no session, `Err(true)` when
+    /// up and no address is tried after it. A host's lookup and addresses
+    /// also end at its window (see [`host_window`]), so a host with many
+    /// addresses leaves time for the later hosts. With no session, `Err(true)` when
     /// any address refused it for the server's connection limit (SQLSTATE
     /// 53300). Until [`Self::ready`], the session
     /// ends at the end of its setup time.
@@ -271,17 +290,26 @@ impl PgClient {
         // Each address attempt has its own runtime, shut down when it fails.
         let until = || deadline.min(Instant::now() + per_address);
         let mut busy = false;
-        let opened = attempt_order(configs)
+        let hosts = attempt_order(configs);
+        let count = hosts.len();
+        let opened = hosts
             .into_iter()
+            .enumerate()
             .take_while(|_| Instant::now() < deadline)
-            .flat_map(|one| targets(one, until()))
+            .flat_map(|(i, one)| {
+                let window = host_window(deadline, count - 1 - i);
+                let lookup = window.min(Instant::now() + per_address);
+                targets(one, lookup).into_iter().map(move |at| (at, window))
+            })
             .take_while(|_| Instant::now() < deadline)
-            .find_map(|one| {
+            // An address past its host's window is skipped: the next host has its own.
+            .filter(|(_, window)| Instant::now() < *window)
+            .find_map(|(one, window)| {
                 let runtime = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
                     .build()
                     .ok()?;
-                let until = until();
+                let until = window.min(Instant::now() + per_address);
                 // A timer is made in the context of the runtime that drives it.
                 let connect = {
                     let _context = runtime.enter();
