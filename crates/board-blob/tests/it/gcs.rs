@@ -63,6 +63,7 @@ struct Bucket {
     token_lifetime: Option<u64>,
     metadata_reply: Option<Value>,
     upload_401s: u8,
+    upload_pause: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
     attempted_uploads: Vec<(bool, Bytes)>,
     objects: BTreeMap<String, (Vec<u8>, u64)>,
     uploads: u64,
@@ -351,16 +352,28 @@ async fn upload(
     if let Some(status) = refused(&state, &bucket, &headers) {
         return status.into_response();
     }
-    {
+    let (rejected, pause) = {
         let mut state = state.lock().expect("bucket lock");
+        let rejected = state.upload_401s > 0;
         if state.metadata_fetches > 0 || state.upload_401s > 0 {
-            let rejected = state.upload_401s > 0;
             state.attempted_uploads.push((rejected, body.clone()));
-            if rejected {
-                state.upload_401s -= 1;
-                return (StatusCode::UNAUTHORIZED, TOKEN).into_response();
-            }
         }
+        if rejected {
+            state.upload_401s -= 1;
+        }
+        let pause = if rejected && state.upload_401s == 0 {
+            state.upload_pause.take()
+        } else {
+            None
+        };
+        (rejected, pause)
+    };
+    if let Some((started, resume)) = pause {
+        started.send(()).expect("signal terminal upload response");
+        resume.await.expect("release terminal upload response");
+    }
+    if rejected {
+        return (StatusCode::UNAUTHORIZED, TOKEN).into_response();
     }
     assert_eq!(query.get("uploadType").map(String::as_str), Some("media"));
     let name = query.get("name").expect("object name").clone();
@@ -1641,7 +1654,7 @@ async fn failed_proactive_refresh_keeps_unexpired_token() -> Result<(), BlobErro
     assert_eq!(server.bucket().metadata_fetches, 2);
 
     assert!(matches!(
-        provider.token(Some(&token)).await,
+        provider.token(Some(token.generation)).await,
         Err(BlobError::Unavailable(_))
     ));
     assert!(matches!(
@@ -1792,8 +1805,10 @@ async fn duplicate_unauthorized_keeps_the_original_cooldown() -> Result<(), Blob
     let server = Server::start().await;
     let provider = GcpMetadataTokenProvider::for_emulator(&server.base).await?;
     let first = provider.token(None).await?;
-    let replacement = provider.token(Some(&first)).await?;
-    provider.invalidate(&replacement).await;
+    let replacement = provider.token(Some(first.generation)).await?;
+    assert_eq!(first.generation, 1);
+    assert_eq!(replacement.generation, 2);
+    provider.invalidate(replacement.generation).await;
     assert!(matches!(
         provider.token(None).await,
         Err(BlobError::Unavailable(_))
@@ -1801,10 +1816,73 @@ async fn duplicate_unauthorized_keeps_the_original_cooldown() -> Result<(), Blob
     assert_eq!(server.bucket().metadata_fetches, 2);
 
     tokio::time::sleep(Duration::from_secs(1)).await;
-    provider.invalidate(&replacement).await;
+    provider.invalidate(replacement.generation).await;
     let current = provider.token(None).await?;
-    assert_ne!(current, replacement);
+    assert_ne!(current.token, replacement.token);
+    assert_eq!(current.generation, 3);
     assert_eq!(server.bucket().metadata_fetches, 3);
+    Ok(())
+}
+
+#[tokio::test]
+async fn superseded_retry_leaves_the_refresh_deadline_in_place() -> Result<(), BlobError> {
+    let server = Server::start().await;
+    let directory = tempfile::tempdir().expect("staging directory");
+    let store = Arc::new(open_configured(&server, directory.path(), true).await?);
+    let (started, paused) = oneshot::channel();
+    let (resume, released) = oneshot::channel();
+    {
+        let mut bucket = server.bucket();
+        bucket.upload_401s = 2;
+        bucket.upload_pause = Some((started, released));
+    }
+    let staged = store.stage(&mut b"paused retry".as_slice(), 64).await?;
+    let retry = tokio::spawn({
+        let store = Arc::clone(&store);
+        async move { store.publish(staged).await }
+    });
+    tokio::time::timeout(Duration::from_secs(5), paused)
+        .await
+        .expect("retry reaches the emulator")
+        .expect("terminal response pauses");
+    assert_eq!(server.bucket().metadata_fetches, 2);
+
+    server.bucket().upload_401s = 1;
+    let (key, _) = created(&store, b"replacement credential").await?;
+    assert_eq!(server.bucket().metadata_fetches, 3);
+
+    {
+        let mut bucket = server.bucket();
+        bucket.upload_401s = 1;
+        bucket.metadata_fails = true;
+    }
+    let staged = store
+        .stage(&mut b"unavailable refresh".as_slice(), 64)
+        .await?;
+    assert!(matches!(
+        store.publish(staged).await,
+        Err(BlobError::Unavailable(_))
+    ));
+    assert_eq!(server.bucket().metadata_fetches, 4);
+    let cooldown = tokio::time::sleep(Duration::from_secs(1));
+
+    server.bucket().metadata_fails = false;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    resume
+        .send(())
+        .expect("release superseded credential response");
+    let error = retry
+        .await
+        .expect("upload task completes")
+        .expect_err("retry returns 401");
+    assert_eq!(
+        error,
+        BlobError::Unavailable("blob storage returned HTTP 401".to_owned())
+    );
+    cooldown.await;
+
+    assert_eq!(store.list(None, 10).await?, vec![key]);
+    assert_eq!(server.bucket().metadata_fetches, 5);
     Ok(())
 }
 

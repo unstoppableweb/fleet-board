@@ -29,7 +29,8 @@ pub use local::{
 };
 
 pub use gcs::{
-    BearerTokenProvider, GcpMetadataTokenProvider, GcsBlobStore, GcsConfig, StaticToken,
+    BearerCredential, BearerTokenProvider, GcpMetadataTokenProvider, GcsBlobStore, GcsConfig,
+    StaticToken,
 };
 pub use local::LocalBlobStore;
 pub use lock::{BlobLock, ExclusiveGuard, SharedGuard};

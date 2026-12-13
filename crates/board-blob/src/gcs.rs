@@ -104,15 +104,32 @@ impl fmt::Debug for GcsConfig {
     }
 }
 
+/// A bearer value and its generation within a provider.
+#[derive(PartialEq, Eq)]
+pub struct BearerCredential {
+    /// The value sent in the authorization header.
+    pub token: Arc<str>,
+    /// The generation attached to requests that use this value.
+    pub generation: u64,
+}
+
+impl fmt::Debug for BearerCredential {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BearerCredential")
+            .field("generation", &self.generation)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Supplies bearer credentials for Cloud Storage requests.
 #[async_trait]
 pub trait BearerTokenProvider: Send + Sync {
-    /// Returns a current credential. After a 401, `rejected` identifies the
-    /// credential that a refreshing provider replaces.
-    async fn token(&self, rejected: Option<&Arc<str>>) -> Result<Arc<str>, BlobError>;
+    /// Returns a current credential. After a 401, `rejected` identifies
+    /// the generation that receives the rejection.
+    async fn token(&self, rejected: Option<u64>) -> Result<BearerCredential, BlobError>;
 
-    /// Records a rejected credential without starting a refresh.
-    async fn invalidate(&self, _rejected: &str) {}
+    /// Records a rejection for a generation without starting a refresh.
+    async fn invalidate(&self, _rejected: u64) {}
 }
 
 /// A fixed bearer credential for fixtures.
@@ -132,8 +149,11 @@ impl fmt::Debug for StaticToken {
 
 #[async_trait]
 impl BearerTokenProvider for StaticToken {
-    async fn token(&self, _: Option<&Arc<str>>) -> Result<Arc<str>, BlobError> {
-        Ok(Arc::clone(&self.0))
+    async fn token(&self, _: Option<u64>) -> Result<BearerCredential, BlobError> {
+        Ok(BearerCredential {
+            token: Arc::clone(&self.0),
+            generation: 0,
+        })
     }
 }
 
@@ -165,21 +185,29 @@ struct CachedToken {
 
 #[derive(Default)]
 struct TokenCache {
+    generation: u64,
     current: Option<CachedToken>,
     retry_at: Option<Instant>,
-    rejected: HashSet<[u8; 32]>,
+    rejected_digest: Option<[u8; 32]>,
 }
 
 impl TokenCache {
-    fn reject(&mut self, rejected: &str, now: Instant) -> bool {
-        let inserted = self
-            .rejected
-            .insert(Sha256::digest(rejected.as_bytes()).into());
-        let removed = self
-            .current
-            .take_if(|current| &*current.token == rejected)
-            .is_some();
-        removed || (inserted && self.valid_at(now).is_none())
+    fn reject(&mut self, generation: u64) -> bool {
+        if generation != self.generation {
+            return false;
+        }
+        let Some(current) = self.current.take() else {
+            return false;
+        };
+        self.rejected_digest = Some(Sha256::digest(current.token.as_bytes()).into());
+        true
+    }
+
+    fn credential(&self, current: &CachedToken) -> BearerCredential {
+        BearerCredential {
+            token: Arc::clone(&current.token),
+            generation: self.generation,
+        }
     }
 
     fn valid_at(&self, now: Instant) -> Option<&CachedToken> {
@@ -278,53 +306,58 @@ impl GcpMetadataTokenProvider {
 
 #[async_trait]
 impl BearerTokenProvider for GcpMetadataTokenProvider {
-    async fn token(&self, rejected: Option<&Arc<str>>) -> Result<Arc<str>, BlobError> {
+    async fn token(&self, rejected: Option<u64>) -> Result<BearerCredential, BlobError> {
         // One task holds the refresh lock for the bounded token request.
         let mut cache = self.cached.lock().await;
         let now = Instant::now();
         if let Some(rejected) = rejected {
-            cache.reject(rejected, now);
+            cache.reject(rejected);
         }
         if let Some(current) = cache.valid_at(now)
             && (rejected.is_some() || now < current.refresh_at)
         {
-            return Ok(Arc::clone(&current.token));
+            return Ok(cache.credential(current));
         }
         if cache.retry_at.is_some_and(|retry_at| now < retry_at) {
             return cache.valid_at(now).map_or_else(
                 || Err(unavailable("the metadata token refresh is in cooldown")),
-                |current| Ok(Arc::clone(&current.token)),
+                |current| Ok(cache.credential(current)),
             );
         }
         let result = self.fetch().await.and_then(|current| {
-            let digest: [u8; 32] = Sha256::digest(current.token.as_bytes()).into();
-            if cache.rejected.contains(&digest) {
+            if cache.rejected_digest.is_some_and(|rejected| {
+                let digest: [u8; 32] = Sha256::digest(current.token.as_bytes()).into();
+                rejected == digest
+            }) {
                 return Err(unavailable("the metadata server returned a rejected token"));
             }
             Ok(current)
         });
         match result {
             Ok(current) => {
-                let token = Arc::clone(&current.token);
+                cache.generation = cache.generation.checked_add(1).ok_or_else(|| {
+                    unavailable("the metadata credential generations are exhausted")
+                })?;
+                let credential = cache.credential(&current);
                 cache.current = Some(current);
                 cache.retry_at = None;
-                cache.rejected.clear();
-                Ok(token)
+                cache.rejected_digest = None;
+                Ok(credential)
             }
             Err(error) => {
                 let now = Instant::now();
                 cache.retry_at = now.checked_add(TOKEN_FAILURE_COOLDOWN);
                 cache
                     .valid_at(now)
-                    .map_or(Err(error), |current| Ok(Arc::clone(&current.token)))
+                    .map_or(Err(error), |current| Ok(cache.credential(current)))
             }
         }
     }
 
-    async fn invalidate(&self, rejected: &str) {
+    async fn invalidate(&self, rejected: u64) {
         let mut cache = self.cached.lock().await;
         let now = Instant::now();
-        if cache.reject(rejected, now) {
+        if cache.reject(rejected) {
             cache.retry_at = now.checked_add(TOKEN_FAILURE_COOLDOWN);
         }
     }
@@ -632,30 +665,33 @@ impl GcsBlobStore {
         let token_error = |_| unavailable("the blob storage credential is unavailable");
         let token = provider.token(None).await.map_err(token_error)?;
         let response = request
-            .bearer_auth(&*token)
+            .bearer_auth(&*token.token)
             .send()
             .await
             .map_err(transport)?;
         if response.status() != StatusCode::UNAUTHORIZED {
             return Ok(response);
         }
-        let replacement = provider.token(Some(&token)).await.map_err(token_error)?;
-        if token == replacement {
+        let replacement = provider
+            .token(Some(token.generation))
+            .await
+            .map_err(token_error)?;
+        if token.token == replacement.token {
             return Ok(response);
         }
         let request = make_request().await?;
         let current = provider.token(None).await.map_err(token_error)?;
-        if token == current {
+        if token.token == current.token {
             return Ok(response);
         }
         drop(response);
         let response = request
-            .bearer_auth(&*current)
+            .bearer_auth(&*current.token)
             .send()
             .await
             .map_err(transport)?;
         if response.status() == StatusCode::UNAUTHORIZED {
-            provider.invalidate(&current).await;
+            provider.invalidate(current.generation).await;
         }
         Ok(response)
     }
@@ -1697,12 +1733,15 @@ mod tests {
             .expect("metadata provider");
         let now = Instant::now();
         let current = Arc::from("fixture-current");
-        provider.cached.lock().await.current = Some(CachedToken {
+        let mut cache = provider.cached.lock().await;
+        cache.generation = 2;
+        cache.current = Some(CachedToken {
             token: Arc::clone(&current),
             refresh_at: now,
             expires_at: now + Duration::from_secs(60),
         });
-        provider.invalidate("fixture-old").await;
+        drop(cache);
+        provider.invalidate(1).await;
         let cache = provider.cached.lock().await;
         assert_eq!(cache.retry_at, None);
         assert_eq!(
