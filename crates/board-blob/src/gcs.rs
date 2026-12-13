@@ -21,13 +21,16 @@ use std::os::unix::fs::{FileExt, MetadataExt, PermissionsExt};
 #[cfg(windows)]
 use std::os::windows::fs::FileExt;
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fmt,
     fs::File as StdFile,
     io,
     net::{IpAddr, Ipv4Addr},
-    path::PathBuf,
-    sync::Arc,
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -46,7 +49,7 @@ use sha2::{Digest, Sha256};
 use tokio::{
     fs::File,
     io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
-    sync::Mutex,
+    sync::{Mutex, watch},
 };
 use tokio_util::io::StreamReader;
 use url::{Host, Url};
@@ -162,12 +165,16 @@ const METADATA_FLAVOR: &str = "metadata-flavor";
 const MAX_TOKEN_REPLY: usize = 8 * 1024;
 const TOKEN_REFRESH_MARGIN: Duration = Duration::from_secs(30);
 const TOKEN_FAILURE_COOLDOWN: Duration = Duration::from_secs(1);
+const MAX_TOKEN_GENERATIONS: usize = 128;
 
 /// Refreshes credentials for the instance's default GCP service account.
+#[derive(Clone)]
 pub struct GcpMetadataTokenProvider {
     client: Client,
     endpoint: Url,
-    cached: Mutex<TokenCache>,
+    cached: Arc<Mutex<TokenCache>>,
+    #[cfg(feature = "conformance")]
+    clock: Option<Arc<dyn Fn() -> Instant + Send + Sync>>,
 }
 
 impl fmt::Debug for GcpMetadataTokenProvider {
@@ -179,8 +186,15 @@ impl fmt::Debug for GcpMetadataTokenProvider {
 
 struct CachedToken {
     token: Arc<str>,
+    digest: [u8; 32],
     refresh_at: Instant,
     expires_at: Instant,
+}
+
+struct IssuedToken {
+    digest: [u8; 32],
+    expires_at: Instant,
+    rejected: bool,
 }
 
 #[derive(Default)]
@@ -188,19 +202,71 @@ struct TokenCache {
     generation: u64,
     current: Option<CachedToken>,
     retry_at: Option<Instant>,
-    rejected_digest: Option<[u8; 32]>,
+    issued: HashMap<u64, IssuedToken>,
+    refresh: Option<watch::Receiver<Option<&'static str>>>,
 }
 
 impl TokenCache {
-    fn reject(&mut self, generation: u64) -> bool {
-        if generation != self.generation {
-            return false;
-        }
-        let Some(current) = self.current.take() else {
+    fn reject(&mut self, generation: u64, at: Instant) -> bool {
+        let Some(entry) = self.issued.get(&generation) else {
             return false;
         };
-        self.rejected_digest = Some(Sha256::digest(current.token.as_bytes()).into());
-        true
+        if entry.rejected || entry.expires_at <= at {
+            return false;
+        }
+        let digest = entry.digest;
+        for entry in self
+            .issued
+            .values_mut()
+            .filter(|entry| entry.digest == digest)
+        {
+            entry.rejected = true;
+        }
+        if self
+            .current
+            .as_ref()
+            .is_some_and(|token| token.digest == digest)
+        {
+            self.current = None;
+            return true;
+        }
+        false
+    }
+
+    fn install(&mut self, token: CachedToken, at: Instant) -> Result<(), &'static str> {
+        if token.expires_at <= at {
+            return Err("the metadata server sent an invalid token lifetime");
+        }
+        if self
+            .issued
+            .values()
+            .any(|entry| entry.rejected && entry.digest == token.digest)
+        {
+            return Err("the metadata server returned a rejected token");
+        }
+        if self
+            .current
+            .as_ref()
+            .is_none_or(|current| current.token != token.token)
+        {
+            if self.issued.len() == MAX_TOKEN_GENERATIONS {
+                return Err("the metadata credential cache is full");
+            }
+            self.generation = self
+                .generation
+                .checked_add(1)
+                .ok_or("the metadata credential generations are exhausted")?;
+        }
+        self.issued
+            .entry(self.generation)
+            .and_modify(|entry| entry.expires_at = entry.expires_at.max(token.expires_at))
+            .or_insert(IssuedToken {
+                digest: token.digest,
+                expires_at: token.expires_at,
+                rejected: false,
+            });
+        self.current = Some(token);
+        Ok(())
     }
 
     fn credential(&self, current: &CachedToken) -> BearerCredential {
@@ -216,7 +282,6 @@ impl TokenCache {
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct TokenReply {
     access_token: String,
     expires_in: u64,
@@ -255,28 +320,50 @@ impl GcpMetadataTokenProvider {
         Ok(Self {
             client,
             endpoint,
-            cached: Mutex::default(),
+            cached: Arc::default(),
+            #[cfg(feature = "conformance")]
+            clock: None,
         })
     }
 
-    async fn fetch(&self) -> Result<CachedToken, BlobError> {
-        let started = Instant::now();
+    /// Uses a fixture clock for credential lifetimes and cooldowns.
+    #[cfg(feature = "conformance")]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_clock(mut self, clock: impl Fn() -> Instant + Send + Sync + 'static) -> Self {
+        self.clock = Some(Arc::new(clock));
+        self
+    }
+
+    fn time(&self) -> Instant {
+        #[cfg(feature = "conformance")]
+        if let Some(clock) = &self.clock {
+            return clock();
+        }
+        Instant::now()
+    }
+
+    async fn fetch(&self) -> Result<CachedToken, &'static str> {
+        let started = self.time();
         let response = self
             .client
             .get(self.endpoint.clone())
             .header(METADATA_FLAVOR, "Google")
             .send()
             .await
-            .map_err(|_| unavailable("the metadata token request failed"))?;
+            .map_err(|_| "the metadata token request failed")?;
         let mut flavors = response.headers().get_all(METADATA_FLAVOR).iter();
         if response.status() != StatusCode::OK
             || !matches!((flavors.next(), flavors.next()), (Some(value), None) if value == "Google")
         {
-            return Err(unavailable("the metadata server refused the token request"));
+            return Err("the metadata server refused the token request");
         }
-        let body = bounded_body(response, MAX_TOKEN_REPLY).await?;
+        let body = bounded_body(response, MAX_TOKEN_REPLY)
+            .await
+            .map_err(|_| "the metadata token response could not be read")?;
+        let received = self.time();
         let Obj(reply) = serde_json::from_slice::<Obj<TokenReply>>(&body)
-            .map_err(|_| unavailable("the metadata server sent an invalid token reply"))?;
+            .map_err(|_| "the metadata server sent an invalid token reply")?;
         let token = reply.access_token.trim_end_matches('=');
         if !reply.token_type.eq_ignore_ascii_case("Bearer")
             || token.is_empty()
@@ -284,92 +371,94 @@ impl GcpMetadataTokenProvider {
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || b"-._~+/".contains(&byte))
         {
-            return Err(unavailable("the metadata server sent an invalid token"));
+            return Err("the metadata server sent an invalid token");
         }
-        let lifetime = Duration::from_secs(reply.expires_in);
-        let margin = TOKEN_REFRESH_MARGIN.min(lifetime / 2);
-        let invalid_lifetime = || unavailable("the metadata server sent an invalid token lifetime");
         let expires_at = started
-            .checked_add(lifetime)
-            .filter(|expiry| *expiry > Instant::now())
-            .ok_or_else(invalid_lifetime)?;
+            .checked_add(Duration::from_secs(reply.expires_in))
+            .filter(|expiry| *expiry > received)
+            .ok_or("the metadata server sent an invalid token lifetime")?;
+        let margin = TOKEN_REFRESH_MARGIN.min((expires_at - received) / 2);
         let refresh_at = expires_at
             .checked_sub(margin)
-            .ok_or_else(invalid_lifetime)?;
+            .ok_or("the metadata server sent an invalid token lifetime")?;
         Ok(CachedToken {
+            digest: Sha256::digest(reply.access_token.as_bytes()).into(),
             token: Arc::from(reply.access_token),
             refresh_at,
             expires_at,
         })
+    }
+
+    fn start_refresh(&self) -> watch::Receiver<Option<&'static str>> {
+        let (complete, pending) = watch::channel(None);
+        let provider = self.clone();
+        tokio::spawn(async move {
+            let result = provider.fetch().await;
+            let mut cache = provider.cached.lock().await;
+            let at = provider.time();
+            cache.issued.retain(|_, entry| entry.expires_at > at);
+            let failure = result.and_then(|token| cache.install(token, at)).err();
+            cache.retry_at = failure.and_then(|_| at.checked_add(TOKEN_FAILURE_COOLDOWN));
+            cache.refresh = None;
+            complete.send_replace(failure);
+        });
+        pending
     }
 }
 
 #[async_trait]
 impl BearerTokenProvider for GcpMetadataTokenProvider {
     async fn token(&self, rejected: Option<u64>) -> Result<BearerCredential, BlobError> {
-        // One task holds the refresh lock for the bounded token request.
-        let mut cache = self.cached.lock().await;
-        let now = Instant::now();
-        if let Some(rejected) = rejected {
-            cache.reject(rejected);
-        }
-        if let Some(current) = cache.valid_at(now)
-            && (rejected.is_some() || now < current.refresh_at)
-        {
-            return Ok(cache.credential(current));
-        }
-        if cache.retry_at.is_some_and(|retry_at| now < retry_at) {
-            return cache.valid_at(now).map_or_else(
-                || Err(unavailable("the metadata token refresh is in cooldown")),
-                |current| Ok(cache.credential(current)),
-            );
-        }
-        let result = self.fetch().await.and_then(|current| {
-            if cache.rejected_digest.is_some_and(|rejected| {
-                let digest: [u8; 32] = Sha256::digest(current.token.as_bytes()).into();
-                rejected == digest
-            }) {
-                return Err(unavailable("the metadata server returned a rejected token"));
+        let mut refresh = {
+            let mut cache = self.cached.lock().await;
+            let at = self.time();
+            if let Some(rejected) = rejected {
+                cache.reject(rejected, at);
             }
-            Ok(current)
-        });
-        match result {
-            Ok(current) => {
-                if cache
-                    .current
-                    .as_ref()
-                    .is_none_or(|cached| cached.token != current.token)
+            let cooling = cache.retry_at.is_some_and(|retry_at| at < retry_at);
+            if let Some(current) = cache.valid_at(at) {
+                let credential = cache.credential(current);
+                if rejected.is_none()
+                    && at >= current.refresh_at
+                    && !cooling
+                    && cache.refresh.is_none()
                 {
-                    cache.generation = cache.generation.checked_add(1).ok_or_else(|| {
-                        unavailable("the metadata credential generations are exhausted")
-                    })?;
+                    cache.refresh = Some(self.start_refresh());
                 }
-                let credential = cache.credential(&current);
-                cache.current = Some(current);
-                cache.retry_at = None;
-                cache.rejected_digest = None;
-                Ok(credential)
+                return Ok(credential);
             }
-            Err(error) => {
-                let now = Instant::now();
-                cache.retry_at = now.checked_add(TOKEN_FAILURE_COOLDOWN);
-                cache
-                    .valid_at(now)
-                    .map_or(Err(error), |current| Ok(cache.credential(current)))
+            if cooling {
+                return Err(unavailable("the metadata token refresh is in cooldown"));
             }
-        }
+            cache
+                .refresh
+                .get_or_insert_with(|| self.start_refresh())
+                .clone()
+        };
+        let _ = refresh.changed().await;
+        let cache = self.cached.lock().await;
+        cache.valid_at(self.time()).map_or_else(
+            || {
+                Err(unavailable(
+                    refresh
+                        .borrow()
+                        .unwrap_or("the metadata credential is unavailable"),
+                ))
+            },
+            |current| Ok(cache.credential(current)),
+        )
     }
 
     async fn invalidate(&self, rejected: u64) {
         let mut cache = self.cached.lock().await;
-        let now = Instant::now();
-        if cache.reject(rejected) {
-            cache.retry_at = now.checked_add(TOKEN_FAILURE_COOLDOWN);
+        let at = self.time();
+        if cache.reject(rejected, at) {
+            cache.retry_at = at.checked_add(TOKEN_FAILURE_COOLDOWN);
         }
     }
 }
 
-const STAGING_CHUNK: usize = 8 * 1024;
+const STAGING_CHUNK: usize = 256 * 1024;
 #[cfg(unix)]
 const STAGING_MODE: u32 = 0o600;
 
@@ -378,7 +467,6 @@ struct GcsStaged {
     bucket: String,
     workspace: WorkspaceId,
     file: Arc<StdFile>,
-    crc32c: u32,
 }
 
 /// The most listing pages that one post-delete check reads.
@@ -656,17 +744,24 @@ impl GcsBlobStore {
     }
 
     async fn send(&self, method: Method, url: Url) -> Result<Response, BlobError> {
-        self.send_with(|| std::future::ready(Ok(self.client.request(method.clone(), url.clone()))))
-            .await
+        let (response, ()) = self
+            .send_with(|| {
+                std::future::ready(Ok((self.client.request(method.clone(), url.clone()), ())))
+            })
+            .await?;
+        Ok(response)
     }
 
-    async fn send_with<F>(&self, make_request: impl Fn() -> F + Send) -> Result<Response, BlobError>
+    async fn send_with<F, T: Send>(
+        &self,
+        make_request: impl Fn() -> F + Send,
+    ) -> Result<(Response, T), BlobError>
     where
-        F: Future<Output = Result<RequestBuilder, BlobError>> + Send,
+        F: Future<Output = Result<(RequestBuilder, T), BlobError>> + Send,
     {
-        let request = make_request().await?;
+        let (request, attempt) = make_request().await?;
         let Some(provider) = &self.config.tokens else {
-            return request.send().await.map_err(transport);
+            return Ok((request.send().await.map_err(transport)?, attempt));
         };
         let token_error = |_| unavailable("the blob storage credential is unavailable");
         let token = provider.token(None).await.map_err(token_error)?;
@@ -676,19 +771,19 @@ impl GcsBlobStore {
             .await
             .map_err(transport)?;
         if response.status() != StatusCode::UNAUTHORIZED {
-            return Ok(response);
+            return Ok((response, attempt));
         }
         let replacement = provider
             .token(Some(token.generation))
             .await
             .map_err(token_error)?;
         if token.token == replacement.token {
-            return Ok(response);
+            return Ok((response, attempt));
         }
-        let request = make_request().await?;
+        let (request, retry) = make_request().await?;
         let current = provider.token(None).await.map_err(token_error)?;
         if token.token == current.token {
-            return Ok(response);
+            return Ok((response, attempt));
         }
         drop(response);
         let response = request
@@ -699,7 +794,7 @@ impl GcsBlobStore {
         if response.status() == StatusCode::UNAUTHORIZED {
             provider.invalidate(current.generation).await;
         }
-        Ok(response)
+        Ok((response, retry))
     }
 
     /// Requests one page of the bucket's object listing.
@@ -890,11 +985,9 @@ impl BlobStore for GcsBlobStore {
     ) -> Result<Staged, BlobError> {
         let directory = self.config.staging_dir.clone();
         let file = tokio::task::spawn_blocking(move || {
-            let file = match directory {
-                Some(directory) => tempfile::tempfile_in(directory),
-                None => tempfile::tempfile(),
-            }
-            .map_err(|_| unavailable("blob staging file creation failed"))?;
+            let directory = directory.unwrap_or_else(tempfile::env::temp_dir);
+            let file = open_staging_file(&directory)
+                .map_err(|_| unavailable("blob staging file creation failed"))?;
             #[cfg(unix)]
             prepare_staging_file(&file)?;
             Ok::<_, BlobError>(file)
@@ -907,10 +1000,9 @@ impl BlobStore for GcsBlobStore {
         let mut file = File::from_std(file);
         let mut reader = body.take(max_bytes.saturating_add(1));
         let mut hasher = Sha256::new();
-        let mut crc32c = !0_u32;
         let mut size = 0_u64;
         let mut head = Vec::with_capacity(512);
-        let mut buffer = [0_u8; STAGING_CHUNK];
+        let mut buffer = vec![0; STAGING_CHUNK];
         loop {
             let read = reader
                 .read(&mut buffer)
@@ -928,7 +1020,6 @@ impl BlobStore for GcsBlobStore {
                 .await
                 .map_err(|_| unavailable("blob staging write failed"))?;
             hasher.update(chunk);
-            crc32c = crc32c_update(crc32c, chunk);
             head.extend_from_slice(&chunk[..read.min(512 - head.len())]);
         }
         file.flush()
@@ -940,7 +1031,6 @@ impl BlobStore for GcsBlobStore {
             bucket: self.config.bucket.clone(),
             workspace: self.config.workspace.clone(),
             file: Arc::new(file.into_std().await),
-            crc32c: !crc32c,
         };
         Ok(Staged::new(size, sha256, head, staged))
     }
@@ -958,7 +1048,6 @@ impl BlobStore for GcsBlobStore {
             bucket,
             workspace,
             file,
-            crc32c,
         } = *staged;
         // The staged bytes belong to one endpoint, bucket and workspace.
         if endpoint != self.config.endpoint
@@ -972,7 +1061,6 @@ impl BlobStore for GcsBlobStore {
             size,
             sha256,
         };
-        let crc32c = crc32c_base64(crc32c);
         let name = self.object_name(&blob.key);
         let mut url = self.url(&["upload", "storage", "v1", "b", &self.config.bucket, "o"]);
         url.query_pairs_mut()
@@ -980,18 +1068,27 @@ impl BlobStore for GcsBlobStore {
             .append_pair("name", &name)
             .append_pair("ifGenerationMatch", "0")
             .append_pair("fields", "name,generation,size,crc32c");
-        let response = self
+        let (response, (yielded, crc32c)) = self
             .send_with(|| {
                 let (file, blob, url) = (Arc::clone(&file), &blob, url.clone());
                 async move {
-                    verify_stage(Arc::clone(&file), blob).await?;
+                    let crc32c = verify_stage(Arc::clone(&file), blob).await?;
                     self.check_permanent_erasure().await.map_err(retryable)?;
-                    Ok(self
+                    let yielded = Arc::new(AtomicU64::new(0));
+                    let chunks = staged_chunks(file, size).inspect_ok({
+                        let yielded = Arc::clone(&yielded);
+                        move |chunk| {
+                            yielded.fetch_add(chunk.len() as u64, Ordering::Relaxed);
+                        }
+                    });
+                    let request = self
                         .client
                         .post(url)
                         .header(CONTENT_TYPE, "application/octet-stream")
                         .header(CONTENT_LENGTH, size)
-                        .body(reqwest::Body::wrap_stream(staged_chunks(file, size))))
+                        .header("x-goog-hash", format!("crc32c={crc32c}"))
+                        .body(reqwest::Body::wrap_stream(chunks));
+                    Ok((request, (yielded, crc32c)))
                 }
             })
             .await?;
@@ -1007,6 +1104,11 @@ impl BlobStore for GcsBlobStore {
                 return Ok(PublishOutcome::Existed { blob, generation });
             }
             status => return Err(retryable(status_error(status))),
+        }
+        if yielded.load(Ordering::Relaxed) != size {
+            return Err(unavailable(
+                "the upload stream did not yield the staged size",
+            ));
         }
         let reply: UploadReply = parse(response).await?;
         if reply.name != name || reply.size != size || reply.crc32c != crc32c {
@@ -1507,6 +1609,39 @@ fn modification_time<'de, D: Deserializer<'de>>(input: D) -> Result<SystemTime, 
 }
 
 #[cfg(unix)]
+fn open_staging_file(directory: &Path) -> io::Result<StdFile> {
+    #[cfg(target_os = "linux")]
+    {
+        use nix::libc::{EISDIR, ENOENT, EOPNOTSUPP, O_TMPFILE};
+        use std::os::unix::fs::OpenOptionsExt;
+
+        match StdFile::options()
+            .read(true)
+            .write(true)
+            .mode(STAGING_MODE)
+            .custom_flags(O_TMPFILE)
+            .open(directory)
+        {
+            Err(error) if matches!(error.raw_os_error(), Some(EISDIR | ENOENT | EOPNOTSUPP)) => {}
+            result => return result,
+        }
+    }
+    let (file, mut path) = tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(STAGING_MODE))
+        .tempfile_in(directory)?
+        .into_parts();
+    // The path guard retries cleanup if unlink returns an error.
+    std::fs::remove_file(&path)?;
+    path.disable_cleanup(true);
+    Ok(file)
+}
+
+#[cfg(not(unix))]
+fn open_staging_file(directory: &Path) -> io::Result<StdFile> {
+    tempfile::tempfile_in(directory)
+}
+
+#[cfg(unix)]
 fn prepare_staging_file(file: &StdFile) -> Result<(), BlobError> {
     file.set_permissions(std::fs::Permissions::from_mode(STAGING_MODE))
         .map_err(|_| unavailable("blob staging file permission change failed"))?;
@@ -1560,10 +1695,11 @@ fn staged_chunks(file: Arc<StdFile>, limit: u64) -> impl Stream<Item = io::Resul
     })
 }
 
-async fn verify_stage(file: Arc<StdFile>, blob: &BlobRef) -> Result<(), BlobError> {
+async fn verify_stage(file: Arc<StdFile>, blob: &BlobRef) -> Result<String, BlobError> {
     let chunks = staged_chunks(file, blob.size.saturating_add(1));
     pin_mut!(chunks);
     let mut hasher = Sha256::new();
+    let mut crc32c = !0_u32;
     let mut size = 0_u64;
     while let Some(chunk) = chunks
         .try_next()
@@ -1572,11 +1708,12 @@ async fn verify_stage(file: Arc<StdFile>, blob: &BlobRef) -> Result<(), BlobErro
     {
         size += chunk.len() as u64;
         hasher.update(&chunk);
+        crc32c = crc32c_update(crc32c, &chunk);
     }
     if size != blob.size || lower_hex(&hasher.finalize()) != blob.sha256 {
         return Err(BlobError::Corrupt("invalid staged blob".to_owned()));
     }
-    Ok(())
+    Ok(crc32c_base64(!crc32c))
 }
 
 /// Gives conformance fixtures a weak reference to the staged file handle.
@@ -1731,25 +1868,33 @@ mod tests {
             time::{Duration, Instant},
         };
 
-        use super::{BearerTokenProvider, CachedToken, GcpMetadataTokenProvider};
+        use super::{BearerTokenProvider, CachedToken, Digest, GcpMetadataTokenProvider, Sha256};
 
         let endpoint = "http://127.0.0.1/".parse().expect("metadata endpoint");
         let provider = GcpMetadataTokenProvider::for_emulator(&endpoint)
             .await
             .expect("metadata provider");
         let now = Instant::now();
-        let current = Arc::from("fixture-current");
+        let current: Arc<str> = Arc::from("fixture-current");
         let mut cache = provider.cached.lock().await;
-        cache.generation = 2;
-        cache.current = Some(CachedToken {
-            token: Arc::clone(&current),
-            refresh_at: now,
-            expires_at: now + Duration::from_secs(60),
-        });
+        for token in [Arc::from("fixture-first"), Arc::clone(&current)] {
+            cache
+                .install(
+                    CachedToken {
+                        digest: Sha256::digest(token.as_bytes()).into(),
+                        token,
+                        refresh_at: now,
+                        expires_at: now + Duration::from_secs(60),
+                    },
+                    now,
+                )
+                .expect("install fixture credential");
+        }
         drop(cache);
         provider.invalidate(1).await;
         let cache = provider.cached.lock().await;
         assert_eq!(cache.retry_at, None);
+        assert!(cache.issued.get(&1).is_some_and(|entry| entry.rejected));
         assert!(
             cache
                 .valid_at(now)

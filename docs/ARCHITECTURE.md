@@ -1813,8 +1813,12 @@ Download: `GET /api/v1/attachments/{id}/content`, 200 with the bytes streamed.
   bounded timeouts and an 8 KiB response cap, with proxies and redirects
   disabled. Both endpoints support the `BlobStore` calls of the attachment
   routes, the collector and `backup`. `open` checks the endpoint and bucket
-  name before it makes a client or a request. It applies Cloud Storage's
-  bucket naming rules and refuses bad input as `Internal`.
+  name before it makes a client or a request. Bucket names use lowercase
+  ASCII letters, digits, hyphens, underscores and dots, with a letter or
+  digit at each end. Names contain 3 to 63 characters, or up to 222 with
+  dots and 1 to 63 characters per component. Validation rejects IPv4
+  forms, the `goog` prefix and the substrings `google` and `g00gle`.
+  Invalid input returns `Internal`.
   - **Workspace keys.** One handle serves one workspace in one bucket. The
     object name is `<workspace>/sha256/<hex>`. A `WorkspaceId` holds only
     ASCII letters, digits, `-` and `_`, and a `BlobKey` is `sha256/` and 64
@@ -1836,15 +1840,19 @@ Download: `GET /api/v1/attachments/{id}/content`, 200 with the bytes streamed.
   - **Create-only publish.** Staging hashes the input as it writes to a
     private temporary file and enforces the byte cap before writing. The
     file uses the configured staging directory or the system temporary
-    directory. On Unix staging sets mode 0600 on the open file and checks
-    its mode and zero links before writing attachment bytes. The file
-    handle closes on cancellation, discard, or completion. Staged bytes are
-    bound to one endpoint, bucket and workspace. `publish_new` verifies
-    the staged size, SHA-256 and bucket settings, then streams the file
-    with `ifGenerationMatch=0`. The service creates the object with a new
-    generation, or refuses with 412 when an object exists.
-    Only 200 is a create, and the reply must name the object and give a
-    generation, the staged `size` and the staged `crc32c`. On 412 the backend
+    directory. Linux uses `O_TMPFILE` on supported filesystems. The
+    Unix named fallback keeps a cleanup guard through unlink. Unix
+    staging sets mode 0600 and checks the mode and zero links before
+    writing attachment bytes. Staging and streaming use chunks of up to
+    256 KiB. The file handle closes on cancellation, discard, or
+    completion. Staged bytes are bound to one endpoint, bucket and
+    workspace. `publish_new` verifies the staged size, SHA-256 and bucket
+    settings, then streams the file with `ifGenerationMatch=0` and
+    sends the verified CRC32C as `x-goog-hash: crc32c=<base64>`. The
+    service creates the object with a new generation, or refuses with
+    412 when an object exists. A create requires HTTP 200, a full byte
+    count from that upload stream, and a reply with the object name,
+    generation, staged `size` and staged `crc32c`. On 412 the backend
     reads the existing object and compares its size and SHA-256 with the
     staged bytes: a match is `Existed` with that object's generation, a
     mismatch is `Corrupt`. It never overwrites existing bytes. A timeout or a
@@ -1920,21 +1928,30 @@ Download: `GET /api/v1/attachments/{id}/content`, 200 with the bytes streamed.
     `169.254.169.254` with `Metadata-Flavor: Google` under the blob I/O
     exception. It disables proxies and redirects, uses a one-second
     connect timeout and a two-second request deadline, and caps the
-    response at 8 KiB. The provider caches the default service account's
-    token and serializes refreshes. It refreshes up to 30 seconds before
-    expiration. A refresh failure pauses metadata requests for one second
-    and preserves an unexpired credential until GCS rejects it. A 401
+    response at 8 KiB. The token reply accepts extra fields and requires
+    one correctly typed `access_token`, `expires_in` and `token_type`
+    field each. The provider caches the default service account's token
+    and owns one in-flight refresh task. Callers use an unexpired cached
+    credential during a proactive refresh. Callers with an empty or
+    expired cache share the in-flight refresh, which completes and
+    updates the cache even if callers cancel. Expiry uses the request
+    start time. The refresh window starts before expiry by the lesser of
+    30 seconds and half the lifetime left when the reply arrives.
+    A refresh failure pauses metadata requests for one second and
+    preserves an unexpired credential until GCS rejects it. A 401
     invalidates the rejected credential and permits one retry with the
     current credential. A second 401 invalidates that credential and ends
     the request. Installing a different bearer value or filling an empty
     cache advances the generation. A refresh with the same bearer value
     updates its expiry and keeps its generation.
-    Only the first rejection of the current generation invalidates the
-    cached credential. Later rejections for that generation and rejections
-    for earlier generations leave the refresh deadline in place. The
-    provider refuses the current generation's rejected digest until it
-    caches a different credential. The upload retry starts at byte zero
-    and resolves the credential after the bucket check.
+    The provider keeps digests for up to 128 unexpired generations and
+    refuses a new generation when the history is full. It records the
+    first rejection of each unexpired bearer and refuses that digest
+    through its validity window, including after a replacement arrives.
+    Duplicate rejections and rejections of a different bearer leave the
+    current credential and refresh deadline in place. The upload retry
+    starts at byte zero and resolves the credential after the bucket
+    check.
     Fixtures can use a static token or an unsigned emulator endpoint.
   - **Secrets.** The backend logs nothing. The bearer token goes only in the
     `Authorization` header, and `Debug` does not show it. An error carries
