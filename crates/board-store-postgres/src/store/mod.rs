@@ -47,9 +47,16 @@ const SEARCH_PATH: &str = "SET search_path TO pg_catalog, pg_temp";
 const RETRY: &str = "PostgreSQL transaction conflict; retry the request";
 /// The `Unavailable` text of a canceled statement (SQLSTATE 57014).
 const CANCELED: &str = "PostgreSQL statement canceled";
+/// The pause before a connect that the server refused for its connection
+/// limit is tried again.
+const LIMIT_RETRY: Duration = Duration::from_millis(100);
 /// The deadline of one session reconnect when the configuration sets no
 /// `connect_timeout`.
 const RECONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long past its deadline a budgeted read's session stays open, so the
+/// server's `statement_timeout` ends a slow statement first and the session
+/// stays in the pool.
+const STALL_GRACE: Duration = Duration::from_millis(250);
 
 /// A committed write: its value as JSON and its events.
 struct Outcome {
@@ -174,17 +181,27 @@ impl PgStore {
         config.target_session_attrs(postgres::config::TargetSessionAttrs::ReadWrite);
         let workspace = schema.to_owned();
         let configs = client::async_configs(&config).ok_or(RuntimeOpenError::Database)?;
-        // An attempt has `connect_timeout` (or the default) for each host.
-        let per_host = config
+        // Each lookup, address and setup has `connect_timeout` (or the
+        // default); an attempt ends by the sum of them.
+        let per_address = config
             .get_connect_timeout()
             .copied()
             .unwrap_or(RECONNECT_TIMEOUT);
-        let attempt = per_host * u32::try_from(configs.len()).unwrap_or(1);
+        let attempt = client::budget(configs.len(), per_address);
         let connect: Connector = Arc::new(
             move |expected: Option<StoreId>, timeout: Option<Duration>| -> Session {
                 let deadline = Instant::now() + timeout.unwrap_or(attempt);
-                let mut client = PgClient::connect(&configs, &tls, per_host, deadline)
-                    .ok_or(RuntimeOpenError::Database)?;
+                // The server can hold a closed session's slot for a moment: a
+                // refusal for its connection limit is tried again until the deadline.
+                let mut client = loop {
+                    match PgClient::connect(&configs, &tls, per_address, deadline) {
+                        Ok(client) => break client,
+                        Err(true) if Instant::now() + LIMIT_RETRY < deadline => {
+                            thread::sleep(LIMIT_RETRY);
+                        }
+                        Err(_) => return Err(RuntimeOpenError::Database),
+                    }
+                };
                 // The server must never log bind values (token digests, text). A
                 // budgeted reconnect bounds every statement, `open_runtime` too.
                 let limit = timeout.map_or(String::new(), |t| {
@@ -225,7 +242,7 @@ impl PgStore {
                 Ok((client, store_id))
             },
         );
-        let (mut writer, store_id) = connect.as_ref()(expected, None)?;
+        let (writer, store_id) = connect.as_ref()(expected, None)?;
         let readers = (0..READERS)
             .map(|_| {
                 connect.as_ref()(Some(store_id), None)
@@ -240,21 +257,29 @@ impl PgStore {
         let writer = thread::Builder::new()
             .name("board-postgres-writer".into())
             .spawn(move || {
-                let mut stale = false;
+                let mut writer = Some(writer);
                 while let Some(job) = receiver.blocking_recv() {
                     // A write that lost its session is never run again here:
                     // its commit outcome is unknown. The next job reconnects.
-                    if stale || writer.is_closed() {
-                        match reconnect.as_ref()(Some(store_id), Some(attempt)) {
-                            Ok((client, _)) => writer = client,
+                    let open = writer.take().filter(|client| !client.is_closed());
+                    let mut client = match open {
+                        Some(client) => client,
+                        None => match reconnect.as_ref()(Some(store_id), Some(attempt)) {
+                            Ok((client, _)) => client,
                             Err(error) => {
                                 let _ = job.reply.send(Err(lost(error)));
                                 continue;
                             }
-                        }
+                        },
+                    };
+                    let result = (job.work)(&mut client);
+                    // A lost session closes at once, before the reply, so it
+                    // holds no server connection that the reconnect needs.
+                    if lost_session(&result, &mut client) {
+                        client.abort();
+                    } else {
+                        writer = Some(client);
                     }
-                    let result = (job.work)(&mut writer);
-                    stale = lost_session(&result, &mut writer);
                     if let Ok(outcome) = &result {
                         for event in &outcome.events {
                             let _ = publisher.send(Arc::clone(event));
@@ -336,8 +361,16 @@ impl PgStore {
                 }
                 None => None,
             };
+            // The client also ends the whole transaction, a little after the
+            // server's own `statement_timeout`: a peer that keeps the socket
+            // open and never answers cannot keep the permits.
+            if let Some((_, at)) = deadline {
+                client.arm(at + STALL_GRACE);
+            }
             let result = read_once(&mut client, &schema, store_id, timeout_ms, f);
-            let slot = if client.is_closed() || lost_session(&result, &mut client) {
+            let lost = client.is_closed() || lost_session(&result, &mut client);
+            client.ready();
+            let slot = if lost || client.is_closed() {
                 // A dropped client blocks while it closes: never under the pool lock.
                 drop(client);
                 Slot::Empty

@@ -1164,9 +1164,11 @@ Every agent has an **inbox** of **messages** (`msg_…`):
   - a wait is set or replaced → `waiting_on` to the waited-on agent regardless
     of subscription level, and to the owner and `status`/`all` subscribers;
     when cleared, or replaced with another agent, the previous target is
-    also notified unless they are the actor ("No longer waiting on you"), so
-    their "Waiting on you" list never keeps a wait that moved on; a clear
-    notice says who cleared it and whether by comment. `answer_wait` also
+    also notified unless they are the actor ("No longer waiting on you").
+    When item history proves a wait ended, the "Waiting on you" view keeps
+    it dimmed and marks it "Answered" or "Cleared" until Refresh, a reset's
+    reread or leaving the view. A clear notice says who cleared the wait
+    and whether by comment. `answer_wait` also
     notifies the active asker, unless they are the actor or `notify_self` is
     disabled for an actor match, and includes resolved `answers[]` in the
     durable inbox message and private stream summary. When the expiry sweep
@@ -4787,17 +4789,46 @@ holds the store's `store_id`, so a reset or replaced workspace is never served
 by an open session. In hosted mode (`set_admin_grants_only`) the writer checks
 the dispatch's board targets again in its transaction, enrollment needs a
 grant, and a keyed result keeps its proof of access, so its replay is refused
-after the caller lost that access (as in the SQLite store). Expected slug and
+after the caller lost that access (as in the SQLite store). That result is
+stored in `idempotency.result` as the text `hosted:` followed by the JSON
+`{"hosted_scope": proof, "payload": result}`. After a rollback, an older
+build decodes the column as JSON, so it refuses the prefixed text with an
+internal error and never returns the proof; a bare JSON ledger that an older
+build wrote stays readable to that older build. This build's non-hosted
+lookup and replay refuse, with an internal error, both the prefixed text and
+a retained bare JSON ledger (one with `hosted_scope` and `payload`). The
+hosted replay refuses a result stored without the prefix. The SQLite store
+keeps its ledger as bare JSON, and its non-hosted lookup and replay refuse it
+in the same way. Expected slug and
 status-name conflicts are refused before the write, so the server never logs
 the refused row. A read with no live reader reconnects an empty slot, until
-the attempt ends or its deadline (`connect_timeout`, else 10 s, per host)
-passes; no read waits past either deadline. Sessions run on `tokio-postgres`
-behind a blocking wrapper: a connect, its setup and its checks that a peer
-never answers end at that deadline and close the socket; at most five
-attempts run at once, and polls reconnect at most two slots. Each host
-attempt runs on its own runtime; failover between the addresses of one
-DNS name and DNS lookups that never return during a full DNS outage are
-outside this store so far. The feed carries only
+the attempt ends or its deadline passes; no read waits past either
+deadline. The deadline allows `connect_timeout` (else 10 s) for each host's
+lookup, for four addresses of each host, and for the session's setup; after
+it, no host is looked up and no address is tried. Sessions run on `tokio-postgres` behind a blocking wrapper: a
+connect, its setup and its checks that a peer never answers end at that
+deadline and close the socket; at most five attempts run at once, and polls
+reconnect at most two slots. The store looks up a host name on a thread of
+its own, at most eight lookups at a time in a process, and stops waiting for
+one after `connect_timeout`, so a DNS outage holds at most eight threads. A
+lookup that finds eight running waits for a free slot within the same
+`connect_timeout`, and takes no slot after that time.
+A host is looked up only when the attempt reaches it, and the lookup has its
+own `connect_timeout`. Each host has a window: its share of the time left,
+in proportion to its lookup and four addresses against the steps that are
+left (its own, those of the later hosts, and the session's setup), so a host
+with many addresses leaves time for the later hosts and the setup. Each
+address of the name then gets its own `connect_timeout` (at most the time
+left in its host's window), in the lookup's order, on its own runtime, and
+the session's setup and checks have one more. A budgeted read's session also ends from
+the client side 250 ms after the read's deadline, its `BEGIN` and `COMMIT`
+too, so a peer that keeps the socket open and never answers cannot keep the
+read's permits. A writer session that fails its health check after a failed
+write closes at once (no graceful close) before that write's reply, and the next write opens a new one,
+so a role connection limit that fits the pool is enough. The server can hold
+a closed session's slot for a moment, so a connect that it refuses for its
+connection limit (SQLSTATE 53300) is tried again every 100 ms until the
+attempt's deadline. The feed carries only
 the events of the same handle until `LISTEN/NOTIFY` is added.
 
 Performance runbook (before `PgStore` is wired): on a disposable PostgreSQL
@@ -5290,17 +5321,25 @@ Decision record: `docs/decisions/0001-web-ui-stack.md`.
   typical task open (160 KB: the first load, the board view, the task panel,
   its lazy sections and the comment box, measured by a Playwright case in
   CI, never listed). Two more guard growth: each lazy chunk stays ≤ 40 KB,
-  and the total JS and CSS stays at or below 303,277 B (about 296.2 KB)
+  and the total JS and CSS stays at or below 307,517 B (about 300.3 KB)
   (`scripts/check-ui-budget.sh`). The total is only a growth alarm: it
   counts code no session loads at once and the overhead of splitting (the
   same code as one bundle measured 205,674 B against 230,954 B split), so it
   does not measure what a user loads. The first-load cap is the owner's; the
-  total cap is the fleet-board lead's, each raise sent to the orchestrator
-  first (the previous 302,862 B cap for the "Waiting on you" view: the
-  2026-12-11 main measurement of 294,429 B, plus 8,333 B, plus
-  100 B of room; 288 KB from 2026-11-15, the UI budget plan, for
+  total cap is the fleet-board lead's, set by the cap rule in docs/agents/web.md.
+  The current cap is main's CI-measured total (305,297 B), plus the
+  CI-measured increase for hosted unavailable states (2,120 B), plus 100 B
+  of room. The cap before it (305,397 B) was 305,046 B, plus 251 B for the
+  picker cancel, plus 100 B of room. The cap before that (305,146 B) was
+  main's total after the wait marks (305,095 B), minus 49 B
+  that the caret fix saves, plus 100 B of room. The one before that (305,195 B)
+  was 303,177 B, plus 1,918 B for the wait marks, plus 100 B of room. The cap
+  before that (303,277 B) was 302,862 B plus 315 B plus 100 B of room; 302,862 B
+  for the "Waiting on you" view was the 2026-12-11 main measurement of
+  294,429 B, plus 8,333 B, plus 100 B of room. The UI budget plan set 288 KB
+  on 2026-11-15 for
   Linear Visual Parity's phases 2 and 3, with main at 231,132 B; earlier
-  144, 160, 168, 184, 192, 208 and 240 KB as features landed). A
+  144, 160, 168, 184, 192, 208 and 240 KB as features landed. A
   new
   rarely opened panel is lazy too. A 5,000-card board renders its first
   frame in < 200 ms on a laptop; applying an event touches O(1) DOM nodes.

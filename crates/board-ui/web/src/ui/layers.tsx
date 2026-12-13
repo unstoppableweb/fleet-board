@@ -8,6 +8,9 @@ import { uid } from "./ids";
 /** The layer a component renders inside, if any: a popover opened there is its child. */
 export const LayerContext = createContext<string | undefined>(undefined);
 
+/** Tells portaled popovers when their host is hidden. */
+export const HiddenDialog = createContext<() => boolean>();
+
 /** Each open layer's parent, to tell a press inside a child from an outside press. */
 export const parents = new Map<string, string | undefined>();
 

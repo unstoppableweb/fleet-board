@@ -11,8 +11,8 @@
 // Owner, and SelectMany (checkbox rows, led by a label's dot) for Labels and
 // Subscribers. Cancel shows Esc and Create shows Ctrl/⌘ Enter
 // (docs/design/buttons.md, "Dialog actions").
-import { wrapTab } from "../ui/Popover";
-import { createMemo, createSignal, onCleanup, onMount, Show, type Accessor, type JSX } from "solid-js";
+import { HiddenDialog, wrapTab } from "../ui/Popover";
+import { createEffect, createMemo, createSignal, onCleanup, Show, type Accessor, type JSX } from "solid-js";
 import { Button } from "../ui/Button";
 import { TextArea, TextField } from "../ui/Field";
 import { Select, SelectMany, type SelectManyOption, type SelectOption } from "../ui/Select";
@@ -31,6 +31,7 @@ import "./panelStyles";
 import "../styles/properties.css";
 
 export interface CreateItemFormProps {
+  hidden?: boolean;
   kind: ItemKind;
   /** The kind's columns, in board order (the Duplicate status excluded). */
   statuses: readonly Status[];
@@ -87,12 +88,12 @@ export function CreateItemForm(props: CreateItemFormProps): JSX.Element {
   // A form closed while its create is in flight (the view navigated away)
   // ignores the answer: it must not close a later form or open the panel.
   let alive = true;
-  onMount(() => titleInput?.focus());
+  createEffect(() => { if (!props.hidden) titleInput?.focus(); });
   // Mod+Enter creates from anywhere in the form, an open picker's menu included: that menu is
   // portaled out of the dialog, so its keys never reach the dialog's own handler (#130 review).
   // The description (the kit TextArea) submits on its own: one submit per press.
   const onModEnter = (e: KeyboardEvent): void => {
-    if (e.key !== "Enter" || !(e.metaKey || e.ctrlKey) || e.defaultPrevented || dialog === undefined) return;
+    if (props.hidden || e.key !== "Enter" || !(e.metaKey || e.ctrlKey) || e.defaultPrevented || dialog === undefined) return;
     const target = e.target;
     if (!(target instanceof Element) || (!dialog.contains(target) && target.closest("[data-ui-layer]") === null)) return;
     e.preventDefault();
@@ -152,7 +153,7 @@ export function CreateItemForm(props: CreateItemFormProps): JSX.Element {
     };
   };
   const submit = (): void => {
-    if (busy()) return;
+    if (props.hidden || busy()) return;
     const next = draft();
     if (next.title === "") {
       setError(`A ${noun} needs a title.`);
@@ -187,6 +188,7 @@ export function CreateItemForm(props: CreateItemFormProps): JSX.Element {
     });
   };
   const onKeyDown = (e: KeyboardEvent): void => {
+    if (props.hidden) return;
     if (e.key === "Escape") {
       e.preventDefault();
       e.stopPropagation();
@@ -199,13 +201,13 @@ export function CreateItemForm(props: CreateItemFormProps): JSX.Element {
     }
   };
 
-  return (
-    <div class="dialog-backdrop" onMouseDown={(e) => e.target === e.currentTarget && !busy() && props.onCancel()}>
+  return <HiddenDialog.Provider value={() => !!props.hidden}>{
+    <div class="dialog-backdrop" hidden={props.hidden} inert={props.hidden} onMouseDown={(e) => e.target === e.currentTarget && !props.hidden && !busy() && props.onCancel()}>
       <form
         ref={(el) => countEdits((dialog = el))}
         class="dialog create-dialog"
         role="dialog"
-        aria-modal="true"
+        aria-modal={props.hidden ? undefined : "true"}
         aria-labelledby="create-item-title"
         data-testid="create-item"
         data-kind={props.kind}
@@ -282,7 +284,7 @@ export function CreateItemForm(props: CreateItemFormProps): JSX.Element {
         </div>
       </form>
     </div>
-  );
+  }</HiddenDialog.Provider>;
 }
 
 export default CreateItemForm;
