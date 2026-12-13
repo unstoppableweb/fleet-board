@@ -167,6 +167,8 @@ const METADATA_REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 const TOKEN_REFRESH_MARGIN: Duration = Duration::from_secs(30);
 const TOKEN_FAILURE_COOLDOWN: Duration = Duration::from_secs(1);
 const MAX_TOKEN_GENERATIONS: usize = 128;
+/// The most refreshes that one caller waits for.
+const MAX_REFRESH_WAITS: usize = 3;
 
 /// Refreshes credentials for the instance's default GCP service account.
 #[derive(Clone)]
@@ -220,6 +222,9 @@ struct TokenCache {
     current: Option<CachedToken>,
     retry_at: Option<Instant>,
     issued: HashMap<u64, IssuedToken>,
+    /// The digest of the last rejected current bearer. Pruning keeps it,
+    /// and it stays until the cache installs a different bearer.
+    last_rejected: Option<[u8; 32]>,
     refresh: Option<watch::Receiver<Option<&'static str>>>,
 }
 
@@ -247,6 +252,7 @@ impl TokenCache {
             .is_some_and(|token| token.digest == digest)
         {
             self.current = None;
+            self.last_rejected = Some(digest);
             return true;
         }
         false
@@ -256,10 +262,11 @@ impl TokenCache {
         if token.expires_at <= at {
             return Err("the metadata server sent an invalid token lifetime");
         }
-        if self
-            .issued
-            .values()
-            .any(|entry| entry.rejected && entry.digest == token.digest)
+        if self.last_rejected == Some(token.digest)
+            || self
+                .issued
+                .values()
+                .any(|entry| entry.rejected && entry.digest == token.digest)
         {
             return Err("the metadata server returned a rejected token");
         }
@@ -285,6 +292,7 @@ impl TokenCache {
                 retain_until: token.expires_at,
                 rejected: false,
             });
+        self.last_rejected = None;
         self.current = Some(token);
         Ok(())
     }
@@ -464,18 +472,22 @@ impl BearerTokenProvider for GcpMetadataTokenProvider {
                 self.start_refresh(&mut cache, at)
             }
         };
-        let _ = refresh.changed().await;
-        let cache = self.cached.lock().await;
-        cache.valid_at(self.clock.time()).map_or_else(
-            || {
-                Err(unavailable(
-                    refresh
-                        .borrow()
-                        .unwrap_or("the metadata credential is unavailable"),
-                ))
-            },
-            |current| Ok(cache.credential(current)),
-        )
+        for _ in 0..MAX_REFRESH_WAITS {
+            let _ = refresh.changed().await;
+            let cache = self.cached.lock().await;
+            if let Some(current) = cache.valid_at(self.clock.time()) {
+                return Ok(cache.credential(current));
+            }
+            match &cache.refresh {
+                Some(next) if !next.same_channel(&refresh) => refresh = next.clone(),
+                _ => break,
+            }
+        }
+        Err(unavailable(
+            refresh
+                .borrow()
+                .unwrap_or("the metadata credential is unavailable"),
+        ))
     }
 
     async fn invalidate(&self, rejected: u64) {

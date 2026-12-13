@@ -1933,7 +1933,9 @@ Download: `GET /api/v1/attachments/{id}/content`, 200 with the bytes streamed.
     field each. The provider caches the default service account's token
     and owns one in-flight refresh task. Callers use an unexpired cached
     credential during a proactive refresh. Callers with an empty or
-    expired cache share the in-flight refresh, including during cooldown.
+    expired cache share the in-flight refresh, including during cooldown,
+    and a waiter that finds no valid credential when its refresh ends
+    joins a newer active refresh, for at most three refreshes in total.
     The refresh updates the cache even if callers cancel. Expiry uses the
     request start time. The refresh window starts before expiry by the
     lesser of 30 seconds and half the lifetime left when the reply arrives.
@@ -1948,7 +1950,8 @@ Download: `GET /api/v1/attachments/{id}/content`, 200 with the bytes streamed.
     refuses a new generation when the history is full. It records the
     first rejection of a tracked bearer even after local expiry. Rejected
     digests stay through expiry or two seconds after rejection, whichever
-    is later. An active refresh checks the history before installation.
+    is later, and the digest of the last rejected current bearer stays
+    until the provider installs a different bearer. An active refresh checks the history before installation.
     Duplicate rejections and rejections of a different bearer leave the
     current credential and refresh deadline in place. The upload retry
     starts at byte zero and resolves the credential after the bucket

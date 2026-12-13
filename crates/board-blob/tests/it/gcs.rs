@@ -1824,6 +1824,71 @@ async fn metadata_cooldown_joins_an_active_refresh() -> Result<(), BlobError> {
     Ok(())
 }
 
+#[tokio::test]
+async fn metadata_keeps_the_last_rejected_bearer_until_a_new_one() -> Result<(), BlobError> {
+    let server = Server::start().await;
+    let clock = MetadataClock::default();
+    server.bucket().token_lifetime = Some(4);
+    let provider = clock.provider(&server).await?;
+    let rejected = provider.token(None).await?;
+    server.bucket().pinned_metadata_generation = Some(1);
+    assert!(matches!(
+        provider.token(Some(rejected.generation)).await,
+        Err(BlobError::Unavailable(_))
+    ));
+    assert_eq!(server.bucket().metadata_fetches, 2);
+
+    for (step, fetches) in [(Duration::from_secs(5), 3), (Duration::from_secs(3600), 4)] {
+        clock.advance(step);
+        assert!(
+            matches!(provider.token(None).await, Err(BlobError::Unavailable(_))),
+            "the refresh refuses the last rejected bearer"
+        );
+        assert_eq!(server.bucket().metadata_fetches, fetches);
+    }
+
+    server.bucket().pinned_metadata_generation = None;
+    clock.advance(Duration::from_secs(2));
+    let accepted = provider.token(None).await?;
+    assert!(accepted.token != rejected.token, "a different bearer");
+    assert_eq!(accepted.generation, rejected.generation + 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn metadata_waiter_joins_a_replacement_refresh() -> Result<(), BlobError> {
+    let server = Server::start().await;
+    let provider = MetadataClock::default().provider(&server).await?;
+    let (requested, resume) = server.pause_metadata();
+    let waiter = provider.token(None);
+    tokio::pin!(waiter);
+    assert!(futures::poll!(&mut waiter).is_pending());
+    metadata_requested(requested).await;
+    let installed = provider
+        .fixture_refresh_completion()
+        .await
+        .expect("active refresh");
+    resume.send(()).expect("release metadata reply");
+    installed.await;
+
+    let first = provider.token(None).await?;
+    assert_eq!(first.generation, 1);
+    let (requested, resume) = server.pause_metadata();
+    let rejecting = provider.token(Some(first.generation));
+    tokio::pin!(rejecting);
+    assert!(futures::poll!(&mut rejecting).is_pending());
+    metadata_requested(requested).await;
+    assert!(
+        futures::poll!(&mut waiter).is_pending(),
+        "the woken waiter joins the replacement refresh"
+    );
+    resume.send(()).expect("release metadata reply");
+    assert_eq!(waiter.await?.generation, 2);
+    assert_eq!(rejecting.await?.generation, 2);
+    assert_eq!(server.bucket().metadata_fetches, 2);
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn metadata_proactive_refresh_serves_the_cached_bearer() -> Result<(), BlobError> {
     let server = Server::start().await;
