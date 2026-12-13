@@ -17,7 +17,7 @@
 //! token, a URL, a response body or the text of an I/O error.
 
 #[cfg(unix)]
-use std::os::unix::fs::FileExt;
+use std::os::unix::fs::{FileExt, MetadataExt, PermissionsExt};
 #[cfg(windows)]
 use std::os::windows::fs::FileExt;
 use std::{
@@ -108,9 +108,11 @@ impl fmt::Debug for GcsConfig {
 #[async_trait]
 pub trait BearerTokenProvider: Send + Sync {
     /// Returns a current credential. After a 401, `rejected` identifies the
-    /// credential used by that request. A provider refreshes it or returns
-    /// the current credential if a refresh is unavailable.
+    /// credential that a refreshing provider replaces.
     async fn token(&self, rejected: Option<&Arc<str>>) -> Result<Arc<str>, BlobError>;
+
+    /// Records a rejected credential without starting a refresh.
+    async fn invalidate(&self, _rejected: &str) {}
 }
 
 /// A fixed bearer credential for fixtures.
@@ -165,9 +167,16 @@ struct CachedToken {
 struct TokenCache {
     current: Option<CachedToken>,
     retry_at: Option<Instant>,
+    rejected: HashSet<[u8; 32]>,
 }
 
 impl TokenCache {
+    fn reject(&mut self, rejected: &str) {
+        self.rejected
+            .insert(Sha256::digest(rejected.as_bytes()).into());
+        self.current.take_if(|current| &*current.token == rejected);
+    }
+
     fn valid_at(&self, now: Instant) -> Option<&CachedToken> {
         self.current.as_ref().filter(|token| now < token.expires_at)
     }
@@ -267,9 +276,9 @@ impl BearerTokenProvider for GcpMetadataTokenProvider {
     async fn token(&self, rejected: Option<&Arc<str>>) -> Result<Arc<str>, BlobError> {
         // One task holds the refresh lock for the bounded token request.
         let mut cache = self.cached.lock().await;
-        cache
-            .current
-            .take_if(|current| rejected.is_some_and(|rejected| *rejected == current.token));
+        if let Some(rejected) = rejected {
+            cache.reject(rejected);
+        }
         let now = Instant::now();
         if let Some(current) = cache.valid_at(now)
             && (rejected.is_some() || now < current.refresh_at)
@@ -283,7 +292,8 @@ impl BearerTokenProvider for GcpMetadataTokenProvider {
             );
         }
         let result = self.fetch().await.and_then(|current| {
-            if rejected.is_some_and(|rejected| *rejected == current.token) {
+            let digest: [u8; 32] = Sha256::digest(current.token.as_bytes()).into();
+            if cache.rejected.contains(&digest) {
                 return Err(unavailable("the metadata server returned a rejected token"));
             }
             Ok(current)
@@ -293,6 +303,7 @@ impl BearerTokenProvider for GcpMetadataTokenProvider {
                 let token = Arc::clone(&current.token);
                 cache.current = Some(current);
                 cache.retry_at = None;
+                cache.rejected.clear();
                 Ok(token)
             }
             Err(error) => {
@@ -304,9 +315,17 @@ impl BearerTokenProvider for GcpMetadataTokenProvider {
             }
         }
     }
+
+    async fn invalidate(&self, rejected: &str) {
+        let mut cache = self.cached.lock().await;
+        cache.reject(rejected);
+        cache.retry_at = Instant::now().checked_add(TOKEN_FAILURE_COOLDOWN);
+    }
 }
 
 const STAGING_CHUNK: usize = 8 * 1024;
+#[cfg(unix)]
+const STAGING_MODE: u32 = 0o600;
 
 struct GcsStaged {
     endpoint: Url,
@@ -623,11 +642,15 @@ impl GcsBlobStore {
             return Ok(response);
         }
         drop(response);
-        request
+        let response = request
             .bearer_auth(&*current)
             .send()
             .await
-            .map_err(transport)
+            .map_err(transport)?;
+        if response.status() == StatusCode::UNAUTHORIZED {
+            provider.invalidate(&current).await;
+        }
+        Ok(response)
     }
 
     /// Requests one page of the bucket's object listing.
@@ -817,13 +840,18 @@ impl BlobStore for GcsBlobStore {
         max_bytes: u64,
     ) -> Result<Staged, BlobError> {
         let directory = self.config.staging_dir.clone();
-        let file = tokio::task::spawn_blocking(move || match directory {
-            Some(directory) => tempfile::tempfile_in(directory),
-            None => tempfile::tempfile(),
+        let file = tokio::task::spawn_blocking(move || {
+            let file = match directory {
+                Some(directory) => tempfile::tempfile_in(directory),
+                None => tempfile::tempfile(),
+            }
+            .map_err(|_| unavailable("blob staging file creation failed"))?;
+            #[cfg(unix)]
+            prepare_staging_file(&file)?;
+            Ok::<_, BlobError>(file)
         })
         .await
-        .map_err(|_| unavailable("blob staging task failed"))?
-        .map_err(|_| unavailable("blob staging file creation failed"))?;
+        .map_err(|_| unavailable("blob staging task failed"))??;
         let mut file = File::from_std(file);
         let mut reader = body.take(max_bytes.saturating_add(1));
         let mut hasher = Sha256::new();
@@ -1426,6 +1454,26 @@ fn modification_time<'de, D: Deserializer<'de>>(input: D) -> Result<SystemTime, 
     time.ok_or_else(|| de::Error::custom("invalid object modification time"))
 }
 
+#[cfg(unix)]
+fn prepare_staging_file(file: &StdFile) -> Result<(), BlobError> {
+    file.set_permissions(std::fs::Permissions::from_mode(STAGING_MODE))
+        .map_err(|_| unavailable("blob staging file permission change failed"))?;
+    verify_staging_file(file)
+}
+
+#[cfg(unix)]
+fn verify_staging_file(file: &StdFile) -> Result<(), BlobError> {
+    let meta = file
+        .metadata()
+        .map_err(|_| unavailable("blob staging file metadata read failed"))?;
+    if meta.nlink() != 0 || meta.mode() & 0o777 != STAGING_MODE {
+        return Err(unavailable(
+            "blob staging file has invalid permissions or links",
+        ));
+    }
+    Ok(())
+}
+
 /// Reads from byte zero with an independent offset for each stream.
 fn staged_chunks(file: Arc<StdFile>, limit: u64) -> impl Stream<Item = io::Result<Vec<u8>>> {
     stream::try_unfold((file, 0_u64), move |(file, offset)| async move {
@@ -1568,6 +1616,33 @@ mod tests {
         soft_delete_policy_required, unix_nanos, validate_bucket, validate_endpoint,
     };
     use serde_json::json;
+
+    #[cfg(unix)]
+    #[test]
+    fn staging_guard_requires_unlinked_owner_only_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let linked = tempfile::NamedTempFile::new().expect("linked file");
+        linked
+            .as_file()
+            .set_permissions(std::fs::Permissions::from_mode(0o600))
+            .expect("owner-only mode");
+        let anonymous = tempfile::tempfile().expect("anonymous file");
+        anonymous
+            .set_permissions(std::fs::Permissions::from_mode(0o644))
+            .expect("readable mode");
+        let outcomes = [
+            super::verify_staging_file(linked.as_file()),
+            super::verify_staging_file(&anonymous),
+        ];
+        assert_eq!(
+            outcomes.map(|result| matches!(result, Err(crate::BlobError::Unavailable(_)))),
+            [true, true]
+        );
+
+        assert_eq!(super::prepare_staging_file(&anonymous), Ok(()));
+        assert_eq!(super::verify_staging_file(&anonymous), Ok(()));
+    }
 
     #[test]
     fn replies_are_objects_with_one_strict_generation_parser() {

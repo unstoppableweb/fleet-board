@@ -1836,7 +1836,8 @@ Download: `GET /api/v1/attachments/{id}/content`, 200 with the bytes streamed.
   - **Create-only publish.** Staging hashes the input as it writes to a
     private temporary file and enforces the byte cap before writing. The
     file uses the configured staging directory or the system temporary
-    directory. On Unix it has mode 0600 and no directory entry. The file
+    directory. On Unix staging sets mode 0600 on the open file and checks
+    its mode and zero links before writing attachment bytes. The file
     handle closes on cancellation, discard, or completion. Staged bytes are
     bound to one endpoint, bucket and workspace. `publish_new` verifies
     the staged size, SHA-256 and bucket settings, then streams the file
@@ -1924,8 +1925,11 @@ Download: `GET /api/v1/attachments/{id}/content`, 200 with the bytes streamed.
     expiration. A refresh failure pauses metadata requests for one second
     and preserves an unexpired credential until GCS rejects it. A 401
     invalidates the rejected credential and permits one retry with the
-    current credential. The upload retry starts at byte zero and resolves
-    the credential after the bucket check.
+    current credential. A second 401 invalidates that credential, pauses
+    refreshes and ends the request. The provider refuses credentials
+    matching a rejected digest and clears those digests when it caches a
+    different credential. The upload retry starts at byte zero and
+    resolves the credential after the bucket check.
     Fixtures can use a static token or an unsigned emulator endpoint.
   - **Secrets.** The backend logs nothing. The bearer token goes only in the
     `Authorization` header, and `Debug` does not show it. An error carries

@@ -56,6 +56,7 @@ struct Bucket {
     unauthenticated: bool,
     metadata_fetches: u64,
     metadata_generation: u64,
+    pinned_metadata_generation: Option<u64>,
     metadata_fails: bool,
     metadata_pause: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
     policy_401_generation: Option<u64>,
@@ -1455,7 +1456,9 @@ async fn metadata_token(State(state): State<Shared>, headers: HeaderMap) -> Resp
     if bucket.metadata_fails {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     }
-    bucket.metadata_generation = bucket.metadata_fetches;
+    bucket.metadata_generation = bucket
+        .pinned_metadata_generation
+        .unwrap_or(bucket.metadata_fetches);
     let reply = bucket.metadata_reply.clone().unwrap_or_else(|| {
         json!({
             "access_token": format!("{TOKEN}-{}", bucket.metadata_generation),
@@ -1723,6 +1726,78 @@ async fn upload_replays_from_start_after_one_unauthorized() -> Result<(), BlobEr
     assert_eq!(server.bucket().metadata_fetches, 3);
     assert_eq!(server.bucket().attempted_uploads.len(), 4);
     assert_eq!(staged_files(directory.path()), Vec::<path::PathBuf>::new());
+    Ok(())
+}
+
+#[tokio::test]
+async fn ordinary_refresh_refuses_a_rejected_token() -> Result<(), BlobError> {
+    let server = Server::start().await;
+    server.bucket().pinned_metadata_generation = Some(1);
+    let directory = tempfile::tempdir().expect("staging directory");
+    let store = open_configured(&server, directory.path(), true).await?;
+    server.bucket().upload_401s = 1;
+    let staged = store.stage(&mut b"rejected token".as_slice(), 64).await?;
+    assert!(matches!(
+        store.publish(staged).await,
+        Err(BlobError::Unavailable(_))
+    ));
+    let requests = {
+        let bucket = server.bucket();
+        assert_eq!(bucket.metadata_fetches, 2);
+        assert_eq!(bucket.attempted_uploads.len(), 1);
+        bucket.requests
+    };
+
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let listed = store.list(None, 1).await;
+    assert_eq!(server.bucket().requests, requests);
+    assert!(matches!(listed, Err(BlobError::Unavailable(_))));
+    assert_eq!(server.bucket().metadata_fetches, 3);
+
+    server.bucket().pinned_metadata_generation = Some(2);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(store.list(None, 1).await?, Vec::<BlobKey>::new());
+    let bucket = server.bucket();
+    assert_eq!(bucket.requests, requests + 1);
+    assert_eq!(bucket.metadata_fetches, 4);
+    Ok(())
+}
+
+#[tokio::test]
+async fn retry_unauthorized_invalidates_the_replacement() -> Result<(), BlobError> {
+    let server = Server::start().await;
+    let directory = tempfile::tempdir().expect("staging directory");
+    let store = open_configured(&server, directory.path(), true).await?;
+    server.bucket().upload_401s = 2;
+    let staged = store
+        .stage(&mut b"rejected replacement".as_slice(), 64)
+        .await?;
+    let error = store
+        .publish(staged)
+        .await
+        .expect_err("both attempts return 401");
+    assert_eq!(
+        error,
+        BlobError::Unavailable("blob storage returned HTTP 401".to_owned())
+    );
+    let requests = {
+        let bucket = server.bucket();
+        assert_eq!(bucket.attempted_uploads.len(), 2);
+        assert_eq!(bucket.metadata_fetches, 2);
+        bucket.requests
+    };
+
+    let listed = store.list(None, 1).await;
+    assert_eq!(server.bucket().requests, requests);
+    assert_eq!(server.bucket().metadata_fetches, 2);
+    assert!(matches!(listed, Err(BlobError::Unavailable(_))));
+
+    server.bucket().pinned_metadata_generation = Some(2);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let listed = store.list(None, 1).await;
+    assert_eq!(server.bucket().requests, requests);
+    assert_eq!(server.bucket().metadata_fetches, 3);
+    assert!(matches!(listed, Err(BlobError::Unavailable(_))));
     Ok(())
 }
 
