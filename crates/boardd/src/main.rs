@@ -428,7 +428,6 @@ async fn run_owned(
     let interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
     let terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let hangup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
-    let collector = spawn_attachment_collector(Arc::clone(&board));
     // The first heartbeat lands before readiness, so a running daemon always
     // has a record.
     let first_beat = Arc::clone(&liveness);
@@ -453,6 +452,7 @@ async fn run_owned(
     tokio::task::spawn_blocking(move || publish_owner.publish(&info_for_publish)).await??;
     startup.ready();
     tracing::info!(pid = info.pid, socket = %info.socket.display(), http_url = ?info.http_url, "daemon.ready");
+    let collector = spawn_attachment_collector(Arc::clone(&board));
     let heartbeat = spawn_heartbeat(&board, Arc::clone(&liveness));
     let signal_board = Arc::clone(&board);
     let watched_home = owner.home().to_path_buf();
@@ -486,15 +486,22 @@ async fn run_owned(
         tracing::info!(cause = "shutdown_request", "daemon.shutdown_requested");
     }
     board.request_shutdown();
-    presence_sweeper.await?;
-    collector
-        .await
-        .context("attachment collector task failed")?;
-    delivery.await?;
-    heartbeat.await?;
+    let presence_result = presence_sweeper.await;
+    let collector_result = collector.await.context("attachment collector task failed");
+    let delivery_result = delivery.await;
+    let heartbeat_result = heartbeat.await;
     signals.abort();
     let _ = signals.await;
+    // Wait for any detached guarded unlink or erasure update before checking
+    // store ownership or releasing the daemon home lock (`RunDir`).
+    if let Some(attachments) = board.attachments() {
+        attachments.drain().await;
+    }
     drop(board);
+    presence_result?;
+    collector_result?;
+    delivery_result?;
+    heartbeat_result?;
     // SSE producers cancel when shutdown is signalled. Give their Drop paths a
     // chance to release store handles before explicitly joining the writer.
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
