@@ -2589,15 +2589,20 @@ fn guard_last_admin_change(
     if current_role != BoardRole::Admin {
         return Ok(());
     }
-    let target_is_active: bool = m
+    // An expired admin that the sweep has not disabled still holds the role:
+    // the sweep finds the board through it and hands the role to an active
+    // member.
+    let target_holds_role: bool = m
         .conn
         .query_row(
-            "SELECT state='active' AND (expires_at IS NULL OR expires_at>?) FROM agents WHERE id=?",
-            params![m.now_at_write.0, agent.to_string()],
+            "SELECT state='active' FROM agents WHERE id=?",
+            params![agent.to_string()],
             |row| row.get(0),
         )
         .map_err(db::error)?;
-    if target_is_active && active_admin_count(m.conn, board, m.now_at_write)? <= 1 {
+    let other_admins = active_admin_count(m.conn, board, m.now_at_write)?
+        .saturating_sub(u64::from(agent_is_active(m.conn, agent, m.now_at_write)?));
+    if target_holds_role && other_admins == 0 {
         return Err(StoreError::Conflict(ConflictReason::LastAdmin { board }));
     }
     Ok(())

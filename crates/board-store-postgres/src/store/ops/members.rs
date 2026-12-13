@@ -197,10 +197,13 @@ fn effective_now(m: &Mutation<'_, '_>) -> Timestamp {
     m.ctx.now.max(Timestamp::now())
 }
 
+/// Refuses to remove or demote the last admin of `board`. An expired admin
+/// that the sweep has not disabled still holds the role: the sweep finds the
+/// board through it and hands the role to an active member.
 fn guard_last_admin(m: &mut Mutation<'_, '_>, board: BoardId, member: &BoardMember) -> Result<()> {
     let effective_now = effective_now(m);
     if member.role == BoardRole::Admin && m.c.flag(
-        &format!("SELECT EXISTS(SELECT 1 {MEMBER_ROWS} WHERE m.board_id=$1 AND a.id=$3 AND {ACTIVE}) \
+        &format!("SELECT EXISTS(SELECT 1 {MEMBER_ROWS} WHERE m.board_id=$1 AND a.id=$3 AND a.state='active') \
          AND NOT EXISTS(SELECT 1 {MEMBER_ROWS} WHERE m.board_id=$1 AND a.id<>$3 AND m.role='admin' AND {ACTIVE})"),
         &[&board.to_string(), &effective_now.0, &member.agent.id.to_string()],
     )? {

@@ -2142,15 +2142,18 @@ pub async fn board_roles_last_admin_contract(store: Arc<dyn Store>) -> CaseResul
             if denied == board.board.id
     ));
 
-    let expiry_admin = context(store.as_ref(), 50_000).await?;
+    // Writes count the store clock as well as `now`. The expiry case starts
+    // at the current time, and its backup admin expires 60 s later.
+    let start = Timestamp::now().0;
+    let expiry_admin = context(store.as_ref(), start).await?;
     let expiring_name = board_core::AgentName::parse("expired-admin-guard")?;
     let expiring_digest = board_core::TokenDigest::new([47; 32]);
-    let expires_at = Timestamp(110_000);
+    let expires_at = Timestamp(start + 60_000);
     let expiring_agent = store
         .register_agent(
             &WriteCtx {
                 actor: board_core::ActorRef::LocalAdmin,
-                now: Timestamp(50_000),
+                now: Timestamp(start),
                 idempotency: None,
                 surface: None,
             },

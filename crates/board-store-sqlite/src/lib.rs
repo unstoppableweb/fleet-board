@@ -615,13 +615,8 @@ impl SqliteStore {
     where
         T: Serialize + DeserializeOwned + Send + 'static,
     {
-        self.write_job(
-            ctx.clone(),
-            false,
-            |conn, ctx, _| db::authorize_write(conn, ctx, ctx.now),
-            f,
-        )
-        .await
+        self.write_job(ctx.clone(), false, db::authorize_write, f)
+            .await
     }
 
     /// A write that commits in a writer batch of its own (see [`Job::alone`]).
@@ -633,13 +628,8 @@ impl SqliteStore {
     where
         T: Serialize + DeserializeOwned + Send + 'static,
     {
-        self.write_job(
-            ctx.clone(),
-            true,
-            |conn, ctx, _| db::authorize_write(conn, ctx, ctx.now),
-            f,
-        )
-        .await
+        self.write_job(ctx.clone(), true, db::authorize_write, f)
+            .await
     }
 
     async fn write_job<T>(

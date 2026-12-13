@@ -18052,6 +18052,153 @@ async fn poll_once<F: std::future::Future + ?Sized>(mut future: std::pin::Pin<&m
     .await;
 }
 
+/// Writes with a request time before a delegate expiry run after the writer
+/// clock passes it: credential and admin checks use the writer clock.
+#[tokio::test(flavor = "multi_thread")]
+async fn queued_writes_check_expiry_at_the_writer_clock() -> TestResult {
+    use board_core::{AgentLookup, AgentPatch, BoardRole, ConflictReason};
+    use std::sync::atomic::{AtomicI64, Ordering};
+
+    let dir = tempfile::tempdir()?;
+    let store = SqliteStore::open(&dir.path().join("writer-clock-expiry.db"))?;
+    let clock = Arc::new(AtomicI64::new(10_000));
+    let reader = Arc::clone(&clock);
+    test_support::set_writer_clock(
+        &store,
+        Arc::new(move || Timestamp(reader.load(Ordering::SeqCst))),
+    );
+    let local = WriteCtx {
+        actor: ActorRef::LocalAdmin,
+        now: Timestamp(10_000),
+        idempotency: None,
+        surface: None,
+    };
+    let mut ctxs = Vec::new();
+    for (name, ttl, byte) in [
+        ("clock-owner", None, 91),
+        ("clock-member", None, 92),
+        ("clock-backup", Some(60), 93),
+    ] {
+        let digest = TokenDigest::new([byte; 32]);
+        let new = NewAgent {
+            name: AgentName::parse(name)?,
+            parent: None,
+            ttl_secs: ttl,
+            kind: AgentKind::Agent,
+            display_name: None,
+            harness: None,
+            harness_ref: None,
+            delivery_channels: Vec::new(),
+        };
+        let agent = store.register_agent(&local, new, digest).await?.value;
+        ctxs.push((
+            agent.id,
+            WriteCtx {
+                actor: ActorRef::Agent {
+                    agent: AgentRef::from(&agent),
+                    token_digest: digest,
+                },
+                ..local.clone()
+            },
+        ));
+    }
+    let [
+        (owner, owner_ctx),
+        (member, member_ctx),
+        (backup, backup_ctx),
+    ] = <[_; 3]>::try_from(ctxs).map_err(|_| "three agents")?;
+    let board = |slug: &str| -> TestResult<NewBoard> {
+        Ok(NewBoard {
+            slug: BoardSlug::parse(slug)?,
+            name: slug.into(),
+            description: String::new(),
+            instructions: board_core::Instructions::empty(),
+            task_statuses: None,
+            project_statuses: None,
+        })
+    };
+    let shared = store
+        .create_board(&owner_ctx, board("clock-shared")?)
+        .await?
+        .value
+        .board
+        .id;
+    store
+        .add_member(
+            &owner_ctx,
+            shared,
+            AgentLookup::Id(backup),
+            Some(BoardRole::Admin),
+        )
+        .await?;
+    let handoff = store
+        .create_board(&backup_ctx, board("clock-handoff")?)
+        .await?
+        .value
+        .board
+        .id;
+    store.join_board(&member_ctx, handoff).await?;
+
+    // The backup expires at 70 000. The request times stay at 10 000.
+    clock.store(80_000, Ordering::SeqCst);
+    let before = store.head().await?;
+    let late = store
+        .update_agent(
+            &backup_ctx,
+            backup,
+            AgentPatch {
+                display_name: Some(Some("too late".into())),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(matches!(late, Err(StoreError::Unauthorized)), "{late:?}");
+    let demoted = store
+        .set_member_role(
+            &owner_ctx,
+            shared,
+            AgentLookup::Id(owner),
+            BoardRole::Member,
+        )
+        .await;
+    assert!(
+        matches!(&demoted, Err(StoreError::Conflict(ConflictReason::LastAdmin { board })) if *board == shared),
+        "{demoted:?}"
+    );
+    let removed = store
+        .remove_member(&local, handoff, AgentLookup::Id(backup), false)
+        .await;
+    assert!(
+        matches!(&removed, Err(StoreError::Conflict(ConflictReason::LastAdmin { board })) if *board == handoff),
+        "{removed:?}"
+    );
+    assert_eq!(
+        store.head().await?,
+        before,
+        "refused writes append no event"
+    );
+
+    let swept = store
+        .expire_agents(
+            &WriteCtx {
+                now: Timestamp(80_000),
+                ..local
+            },
+            10,
+        )
+        .await?;
+    assert!(swept.value.contains(&backup));
+    let roles = store
+        .list_members(handoff, PageRequest::first())
+        .await?
+        .items
+        .iter()
+        .map(|row| (row.agent.id, row.role))
+        .collect::<Vec<_>>();
+    assert_eq!(roles, vec![(member, BoardRole::Admin)]);
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn wait_pick_check_uses_writer_clock() -> TestResult {
     const EXPIRED_TARGET_REFUSAL: &str = "owners, subscribers and waited-on agents must be active";

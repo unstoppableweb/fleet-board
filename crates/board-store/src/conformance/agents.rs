@@ -415,7 +415,9 @@ pub async fn agents_contract(store: Arc<dyn Store>) -> CaseResult {
 
 /// Delegate metadata, event attribution and expiry cleanup are store-atomic.
 pub async fn delegate_expiry_contract(store: Arc<dyn Store>) -> CaseResult {
-    let now = 100;
+    // Writes check credential expiry at the later of `now` and the store
+    // clock. The case starts at the current time.
+    let now = Timestamp::now().0;
     let admin = WriteCtx {
         actor: ActorRef::LocalAdmin,
         now: Timestamp(now),
@@ -705,6 +707,162 @@ pub async fn delegate_expiry_contract(store: Arc<dyn Store>) -> CaseResult {
         "the expired last admin hands the role to the longest-standing active member and leaves"
     );
     assert_eq!(store.next_agent_expiry().await?, None);
+    Ok(())
+}
+
+/// Writes check credential expiry and admin eligibility at the later of the
+/// request time and the store clock under the write lock. Each request time
+/// here is before the delegate expiry, and each store clock read is after
+/// it. An expired admin that the sweep has not disabled keeps its admin
+/// role until the sweep hands the role to an active member.
+pub async fn write_time_expiry_contract(store: Arc<dyn Store>) -> CaseResult {
+    use board_core::BoardRole;
+    // Setup time before the delegate expires.
+    const MARGIN_MS: i64 = 2_000;
+    let start = Timestamp::now().0;
+    let owner = context_as(store.as_ref(), "write-time-owner", start).await?;
+    let member = context_as(store.as_ref(), "write-time-member", start).await?;
+    let owner_id = owner.actor.id().ok_or(StoreError::Unauthorized)?;
+    let member_id = member.actor.id().ok_or(StoreError::Unauthorized)?;
+    let local = WriteCtx {
+        actor: ActorRef::LocalAdmin,
+        now: Timestamp(start),
+        idempotency: None,
+        surface: None,
+    };
+    let mut input = new_agent("write-time-delegate")?;
+    input.parent = Some(AgentLookup::Id(owner_id));
+    input.ttl_secs = Some(60);
+    let digest = TokenDigest::new([67; 32]);
+    let registered = WriteCtx {
+        now: Timestamp(start + MARGIN_MS - 60_000),
+        ..local.clone()
+    };
+    let delegate = store
+        .register_agent(&registered, input, digest)
+        .await?
+        .value;
+    let expires_at = delegate
+        .expires_at
+        .ok_or_else(|| StoreError::Internal("delegate expiry missing".into()))?;
+    let delegate_ctx = WriteCtx {
+        actor: ActorRef::Agent {
+            agent: AgentRef::from(&delegate),
+            token_digest: digest,
+        },
+        ..local.clone()
+    };
+    // The owner has the delegate as a backup admin. The delegate is the
+    // only admin of the board it creates.
+    let shared = store
+        .create_board(&owner, board_input("write-time-shared", None)?)
+        .await?
+        .value
+        .board
+        .id;
+    store
+        .add_member(
+            &owner,
+            shared,
+            AgentLookup::Id(delegate.id),
+            Some(BoardRole::Admin),
+        )
+        .await?;
+    let handoff = store
+        .create_board(&delegate_ctx, board_input("write-time-handoff", None)?)
+        .await?
+        .value
+        .board
+        .id;
+    store.join_board(&member, handoff).await?;
+    if Timestamp::now() >= expires_at {
+        return Err(StoreError::Internal(
+            "the setup took longer than the delegate lifetime".into(),
+        ));
+    }
+    while Timestamp::now() <= expires_at {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+
+    let before = store.head().await?;
+    let shared_members = store.list_members(shared, PageRequest::first()).await?;
+    let handoff_members = store.list_members(handoff, PageRequest::first()).await?;
+    let late = store
+        .update_agent(
+            &delegate_ctx,
+            delegate.id,
+            AgentPatch {
+                display_name: Some(Some("too late".to_owned())),
+                ..AgentPatch::default()
+            },
+        )
+        .await;
+    assert!(
+        matches!(late, Err(StoreError::Unauthorized)),
+        "a delegate write after its expiry: {late:?}"
+    );
+    let demoted = store
+        .set_member_role(&owner, shared, AgentLookup::Id(owner_id), BoardRole::Member)
+        .await;
+    assert!(
+        matches!(&demoted, Err(StoreError::Conflict(ConflictReason::LastAdmin { board })) if *board == shared),
+        "an expired backup admin is not an active admin: {demoted:?}"
+    );
+    let removed = store
+        .remove_member(&local, handoff, AgentLookup::Id(delegate.id), false)
+        .await;
+    assert!(
+        matches!(&removed, Err(StoreError::Conflict(ConflictReason::LastAdmin { board })) if *board == handoff),
+        "an expired sole admin keeps its role until the sweep: {removed:?}"
+    );
+    let demoted = store
+        .set_member_role(
+            &local,
+            handoff,
+            AgentLookup::Id(delegate.id),
+            BoardRole::Member,
+        )
+        .await;
+    assert!(
+        matches!(&demoted, Err(StoreError::Conflict(ConflictReason::LastAdmin { board })) if *board == handoff),
+        "an expired sole admin keeps its role until the sweep: {demoted:?}"
+    );
+    assert_eq!(
+        store.head().await?,
+        before,
+        "refused writes append no event"
+    );
+    assert_eq!(
+        store.list_members(shared, PageRequest::first()).await?,
+        shared_members
+    );
+    assert_eq!(
+        store.list_members(handoff, PageRequest::first()).await?,
+        handoff_members
+    );
+
+    let swept = store
+        .expire_agents(
+            &WriteCtx {
+                now: Timestamp::now(),
+                ..local
+            },
+            10,
+        )
+        .await?;
+    assert!(swept.value.contains(&delegate.id));
+    let handoff_roles = store
+        .list_members(handoff, PageRequest::first())
+        .await?
+        .items
+        .iter()
+        .map(|row| (row.agent.id, row.role))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        handoff_roles,
+        vec![(member_id, BoardRole::Admin)],
+        "the sweep hands the sole admin role to the active member"
+    );
     Ok(())
 }
 

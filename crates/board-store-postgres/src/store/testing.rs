@@ -560,6 +560,59 @@ pub fn queued_demotion_checks_backup_admin_expiry(new: NewFixture<'_>) -> TestRe
     })
 }
 
+/// A queued removal of a sole admin that expires during the lock wait keeps
+/// the admin role, and the sweep hands the role to an active member.
+pub fn queued_removal_keeps_expired_sole_admin(new: NewFixture<'_>) -> TestResult {
+    use board_core::{AgentLookup, BoardRole};
+
+    let (workspace, store) = workspace(new)?;
+    let blocker = WorkspaceWriteBlocker::new(&workspace)?;
+    run(async {
+        let parent = agent(&store, "sole-parent").await?;
+        let parent_id = parent.actor.id().ok_or(StoreError::Unauthorized)?;
+        let member = agent(&store, "sole-admin-member").await?;
+        let member_id = member.actor.id().ok_or(StoreError::Unauthorized)?;
+        let digest = TokenDigest::new([83; 32]);
+        let delegate = register_delegate_near_expiry(&store, parent_id, digest).await?;
+        let expiry = delegate.expires_at.ok_or("delegate expiry missing")?;
+        let delegate_ctx = WriteCtx {
+            actor: ActorRef::Agent {
+                agent: (&delegate).into(),
+                token_digest: digest,
+            },
+            now: Timestamp::now(),
+            idempotency: None,
+            surface: None,
+        };
+        let board = store_board(&store, &delegate_ctx, "queued-sole-admin").await?;
+        store.join_board(&member, board).await?;
+        let before = store.list_members(board, PageRequest::first()).await?;
+        let local = admin(Timestamp::now().0);
+        let removed = blocker
+            .hold_through_expiry(
+                expiry,
+                store.remove_member(&local, board, AgentLookup::Id(delegate.id), false),
+            )
+            .await?;
+        expect!(removed, Err(StoreError::Conflict(ConflictReason::LastAdmin { board: denied })) if *denied == board);
+        assert_eq!(
+            store.list_members(board, PageRequest::first()).await?,
+            before
+        );
+        let swept = store.expire_agents(&admin(Timestamp::now().0), 10).await?;
+        assert!(swept.value.contains(&delegate.id));
+        let roles = store
+            .list_members(board, PageRequest::first())
+            .await?
+            .items
+            .iter()
+            .map(|row| (row.agent.id, row.role))
+            .collect::<Vec<_>>();
+        assert_eq!(roles, vec![(member_id, BoardRole::Admin)]);
+        Ok(())
+    })
+}
+
 /// Runs `sql` as the server administrator, off the runtime threads: true
 /// when a returned row starts with `t`.
 async fn as_admin(
@@ -1567,6 +1620,10 @@ pub fn agents_contract(new: NewFixture<'_>) -> TestResult {
 
 pub fn shared_board_members_contract(new: NewFixture<'_>) -> TestResult {
     conformance_case(new, conformance::shared_board_members_contract)
+}
+
+pub fn write_time_expiry_contract(new: NewFixture<'_>) -> TestResult {
+    conformance_case(new, conformance::write_time_expiry_contract)
 }
 
 pub fn board_roles_last_admin_contract(new: NewFixture<'_>) -> TestResult {

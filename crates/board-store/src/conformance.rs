@@ -120,7 +120,7 @@ mod agents;
 pub use agents::{
     agents_contract, agents_sharing_a_board_contract, delegate_expiry_contract,
     identity_attribution_contract, list_boards_member_filter_contract,
-    shared_board_members_contract, stale_credential_writes_contract,
+    shared_board_members_contract, stale_credential_writes_contract, write_time_expiry_contract,
 };
 mod unified;
 pub use unified::unified_column_contract;
@@ -3097,9 +3097,11 @@ where
     label_catalog_contract(factory().await).await?;
     labels_contract(factory().await).await?;
     stale_credential_writes_contract(factory().await).await?;
+    shared_board_members_contract(factory().await).await?;
     list_boards_member_filter_contract(factory().await).await?;
     agents_contract(factory().await).await?;
     delegate_expiry_contract(factory().await).await?;
+    write_time_expiry_contract(factory().await).await?;
     identity_attribution_contract(factory().await).await?;
     move_rerank_old_rank_contract(factory().await).await?;
     item_page_status_anchor_contract(factory().await).await?;
@@ -3978,6 +3980,18 @@ macro_rules! __conformance_tests {
                 let factory = $factory;
                 let $pattern = factory().await;
                 $crate::conformance::delegate_expiry_contract($store).await
+            }
+            #[tokio::test(flavor = "multi_thread")]
+            async fn write_time_expiry() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::write_time_expiry_contract($store).await
+            }
+            #[tokio::test(flavor = "multi_thread")]
+            async fn shared_board_members() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::shared_board_members_contract($store).await
             }
             #[tokio::test(flavor = "multi_thread")]
             async fn identity_attribution() -> Result<(), $crate::StoreError> {
