@@ -1933,21 +1933,22 @@ Download: `GET /api/v1/attachments/{id}/content`, 200 with the bytes streamed.
     field each. The provider caches the default service account's token
     and owns one in-flight refresh task. Callers use an unexpired cached
     credential during a proactive refresh. Callers with an empty or
-    expired cache share the in-flight refresh, which completes and
-    updates the cache even if callers cancel. Expiry uses the request
-    start time. The refresh window starts before expiry by the lesser of
-    30 seconds and half the lifetime left when the reply arrives.
-    A refresh failure pauses metadata requests for one second and
+    expired cache share the in-flight refresh, including during cooldown.
+    The refresh updates the cache even if callers cancel. Expiry uses the
+    request start time. The refresh window starts before expiry by the
+    lesser of 30 seconds and half the lifetime left when the reply arrives.
+    A refresh failure pauses new metadata requests for one second and
     preserves an unexpired credential until GCS rejects it. A 401
     invalidates the rejected credential and permits one retry with the
     current credential. A second 401 invalidates that credential and ends
     the request. Installing a different bearer value or filling an empty
     cache advances the generation. A refresh with the same bearer value
     updates its expiry and keeps its generation.
-    The provider keeps digests for up to 128 unexpired generations and
+    The provider keeps digests for up to 128 credential generations and
     refuses a new generation when the history is full. It records the
-    first rejection of each unexpired bearer and refuses that digest
-    through its validity window, including after a replacement arrives.
+    first rejection of a tracked bearer even after local expiry. Rejected
+    digests stay through expiry or two seconds after rejection, whichever
+    is later. An active refresh checks the history before installation.
     Duplicate rejections and rejections of a different bearer leave the
     current credential and refresh deadline in place. The upload retry
     starts at byte zero and resolves the credential after the bucket

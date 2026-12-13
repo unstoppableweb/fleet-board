@@ -163,6 +163,7 @@ impl BearerTokenProvider for StaticToken {
 const METADATA_TOKEN_PATH: &str = "computeMetadata/v1/instance/service-accounts/default/token";
 const METADATA_FLAVOR: &str = "metadata-flavor";
 const MAX_TOKEN_REPLY: usize = 8 * 1024;
+const METADATA_REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 const TOKEN_REFRESH_MARGIN: Duration = Duration::from_secs(30);
 const TOKEN_FAILURE_COOLDOWN: Duration = Duration::from_secs(1);
 const MAX_TOKEN_GENERATIONS: usize = 128;
@@ -173,8 +174,24 @@ pub struct GcpMetadataTokenProvider {
     client: Client,
     endpoint: Url,
     cached: Arc<Mutex<TokenCache>>,
+    clock: MetadataClock,
+}
+
+#[derive(Clone)]
+enum MetadataClock {
+    System,
     #[cfg(feature = "conformance")]
-    clock: Option<Arc<dyn Fn() -> Instant + Send + Sync>>,
+    Fixture(Arc<dyn Fn() -> Instant + Send + Sync>),
+}
+
+impl MetadataClock {
+    fn time(&self) -> Instant {
+        match self {
+            Self::System => Instant::now(),
+            #[cfg(feature = "conformance")]
+            Self::Fixture(clock) => clock(),
+        }
+    }
 }
 
 impl fmt::Debug for GcpMetadataTokenProvider {
@@ -193,7 +210,7 @@ struct CachedToken {
 
 struct IssuedToken {
     digest: [u8; 32],
-    expires_at: Instant,
+    retain_until: Instant,
     rejected: bool,
 }
 
@@ -211,16 +228,18 @@ impl TokenCache {
         let Some(entry) = self.issued.get(&generation) else {
             return false;
         };
-        if entry.rejected || entry.expires_at <= at {
+        if entry.rejected {
             return false;
         }
         let digest = entry.digest;
+        let retain_until = at.checked_add(METADATA_REQUEST_TIMEOUT).unwrap_or(at);
         for entry in self
             .issued
             .values_mut()
             .filter(|entry| entry.digest == digest)
         {
             entry.rejected = true;
+            entry.retain_until = entry.retain_until.max(retain_until);
         }
         if self
             .current
@@ -244,6 +263,7 @@ impl TokenCache {
         {
             return Err("the metadata server returned a rejected token");
         }
+        self.issued.retain(|_, entry| entry.retain_until > at);
         if self
             .current
             .as_ref()
@@ -259,10 +279,10 @@ impl TokenCache {
         }
         self.issued
             .entry(self.generation)
-            .and_modify(|entry| entry.expires_at = entry.expires_at.max(token.expires_at))
+            .and_modify(|entry| entry.retain_until = entry.retain_until.max(token.expires_at))
             .or_insert(IssuedToken {
                 digest: token.digest,
-                expires_at: token.expires_at,
+                retain_until: token.expires_at,
                 rejected: false,
             });
         self.current = Some(token);
@@ -314,15 +334,14 @@ impl GcpMetadataTokenProvider {
         let client = build_client(|builder| {
             builder
                 .connect_timeout(Duration::from_secs(1))
-                .timeout(Duration::from_secs(2))
+                .timeout(METADATA_REQUEST_TIMEOUT)
         })
         .await?;
         Ok(Self {
             client,
             endpoint,
             cached: Arc::default(),
-            #[cfg(feature = "conformance")]
-            clock: None,
+            clock: MetadataClock::System,
         })
     }
 
@@ -331,20 +350,22 @@ impl GcpMetadataTokenProvider {
     #[doc(hidden)]
     #[must_use]
     pub fn with_clock(mut self, clock: impl Fn() -> Instant + Send + Sync + 'static) -> Self {
-        self.clock = Some(Arc::new(clock));
+        self.clock = MetadataClock::Fixture(Arc::new(clock));
         self
     }
 
-    fn time(&self) -> Instant {
-        #[cfg(feature = "conformance")]
-        if let Some(clock) = &self.clock {
-            return clock();
-        }
-        Instant::now()
+    /// Returns a completion future for the active fixture refresh.
+    #[cfg(feature = "conformance")]
+    #[doc(hidden)]
+    pub async fn fixture_refresh_completion(&self) -> Option<impl Future<Output = ()>> {
+        let mut refresh = self.cached.lock().await.refresh.clone()?;
+        Some(async move {
+            let _ = refresh.changed().await;
+        })
     }
 
     async fn fetch(&self) -> Result<CachedToken, &'static str> {
-        let started = self.time();
+        let started = self.clock.time();
         let response = self
             .client
             .get(self.endpoint.clone())
@@ -361,7 +382,7 @@ impl GcpMetadataTokenProvider {
         let body = bounded_body(response, MAX_TOKEN_REPLY)
             .await
             .map_err(|_| "the metadata token response could not be read")?;
-        let received = self.time();
+        let received = self.clock.time();
         let Obj(reply) = serde_json::from_slice::<Obj<TokenReply>>(&body)
             .map_err(|_| "the metadata server sent an invalid token reply")?;
         let token = reply.access_token.trim_end_matches('=');
@@ -389,14 +410,22 @@ impl GcpMetadataTokenProvider {
         })
     }
 
-    fn start_refresh(&self) -> watch::Receiver<Option<&'static str>> {
+    fn start_refresh(
+        &self,
+        cache: &mut TokenCache,
+        at: Instant,
+    ) -> watch::Receiver<Option<&'static str>> {
+        let current = cache.current.as_ref().map(|_| cache.generation);
+        cache
+            .issued
+            .retain(|generation, entry| Some(*generation) == current || entry.retain_until > at);
         let (complete, pending) = watch::channel(None);
+        cache.refresh = Some(pending.clone());
         let provider = self.clone();
         tokio::spawn(async move {
             let result = provider.fetch().await;
             let mut cache = provider.cached.lock().await;
-            let at = provider.time();
-            cache.issued.retain(|_, entry| entry.expires_at > at);
+            let at = provider.clock.time();
             let failure = result.and_then(|token| cache.install(token, at)).err();
             cache.retry_at = failure.and_then(|_| at.checked_add(TOKEN_FAILURE_COOLDOWN));
             cache.refresh = None;
@@ -411,7 +440,7 @@ impl BearerTokenProvider for GcpMetadataTokenProvider {
     async fn token(&self, rejected: Option<u64>) -> Result<BearerCredential, BlobError> {
         let mut refresh = {
             let mut cache = self.cached.lock().await;
-            let at = self.time();
+            let at = self.clock.time();
             if let Some(rejected) = rejected {
                 cache.reject(rejected, at);
             }
@@ -423,21 +452,21 @@ impl BearerTokenProvider for GcpMetadataTokenProvider {
                     && !cooling
                     && cache.refresh.is_none()
                 {
-                    cache.refresh = Some(self.start_refresh());
+                    self.start_refresh(&mut cache, at);
                 }
                 return Ok(credential);
             }
-            if cooling {
+            if let Some(refresh) = &cache.refresh {
+                refresh.clone()
+            } else if cooling {
                 return Err(unavailable("the metadata token refresh is in cooldown"));
+            } else {
+                self.start_refresh(&mut cache, at)
             }
-            cache
-                .refresh
-                .get_or_insert_with(|| self.start_refresh())
-                .clone()
         };
         let _ = refresh.changed().await;
         let cache = self.cached.lock().await;
-        cache.valid_at(self.time()).map_or_else(
+        cache.valid_at(self.clock.time()).map_or_else(
             || {
                 Err(unavailable(
                     refresh
@@ -451,7 +480,7 @@ impl BearerTokenProvider for GcpMetadataTokenProvider {
 
     async fn invalidate(&self, rejected: u64) {
         let mut cache = self.cached.lock().await;
-        let at = self.time();
+        let at = self.clock.time();
         if cache.reject(rejected, at) {
             cache.retry_at = at.checked_add(TOKEN_FAILURE_COOLDOWN);
         }
