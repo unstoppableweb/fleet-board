@@ -1,9 +1,10 @@
 //! The hosted write scope for board targets, as in the SQLite store: the
 //! targets of a dispatch are checked again in the write transaction, and a
-//! keyed result keeps the proof of access, so its replay is refused after
-//! the caller lost that access. Item targets come with the items.
+//! keyed result keeps the proof of access, so its replay is refused when
+//! the caller does not hold that access. Item targets and the items that a request
+//! resolved are checked for the member, and a keyed replay checks them again.
 
-use board_core::{AgentId, BoardId, BoardRef, ConflictReason, ItemId};
+use board_core::{AgentId, BoardId, BoardRef, CommentId, ConflictReason, ItemId, ItemRef};
 use board_store::{
     ForbiddenReason, StoreError, StoredResult, WriteCtx,
     write_scope::{Scope, Target},
@@ -13,7 +14,7 @@ use serde_json::Value;
 
 use super::{
     Conn, Result,
-    db::{col, decode, deferred, encode, invalid},
+    db::{col, decode, encode, invalid},
     ops,
 };
 
@@ -141,19 +142,80 @@ pub(crate) fn authorize(c: &mut Conn<'_, '_>, member: AgentId, scope: &Scope) ->
         Target::Global => {}
         Target::Board(board) => bind(c, member, board, false, &mut proof)?,
         Target::AdminBoard(board) => bind(c, member, board, true, &mut proof)?,
-        _ => return Err(deferred("hosted item targets")),
+        Target::Item(item, comment) => bind_item(c, member, item, *comment, &mut proof)?,
+        Target::Relation(item, other) => {
+            bind_item(c, member, item, None, &mut proof)?;
+            bind_item(c, member, other, None, &mut proof)?;
+        }
+        Target::Move(item, board) => {
+            bind_item(c, member, item, None, &mut proof)?;
+            bind(c, member, board, false, &mut proof)?;
+        }
+        Target::Comment(comment, secondary) => {
+            let item = ItemRef::Id(parent(c, "comments", &comment.to_string())?);
+            bind_item(c, member, &item, *secondary, &mut proof)?;
+        }
+        Target::Attachment(attachment) => {
+            let item = ItemRef::Id(parent(c, "attachments", &attachment.to_string())?);
+            bind_item(c, member, &item, None, &mut proof)?;
+        }
     }
     let references = scope.references();
-    if !references.items.is_empty() {
-        return Err(deferred("hosted item targets"));
-    }
     for (reference, id) in references.boards {
         if board(c, &reference, member)? != id {
             return Err(StoreError::NotFound { what: "board" });
         }
         proof.boards.push((id, false));
     }
+    for (reference, id) in references.items {
+        if ops::items::member_item(c, &reference, member)? != id {
+            return Err(item_missing());
+        }
+        bind_item(c, member, &reference, None, &mut proof)?;
+    }
     Ok(proof)
+}
+
+fn item_missing() -> StoreError {
+    StoreError::NotFound { what: "item" }
+}
+
+/// The item of a comment or an attachment.
+fn parent(c: &mut Conn<'_, '_>, table: &str, id: &str) -> Result<ItemId> {
+    let sql = format!("SELECT item_id FROM @.{table} WHERE id=$1");
+    let row = c.opt(&sql, &[&id])?.ok_or_else(item_missing)?;
+    col::<&str>(&row, 0)?.parse().map_err(invalid)
+}
+
+/// Checks an item target for the member: the item (and a comment on it),
+/// the board that its reference names and the item's own board.
+fn bind_item(
+    c: &mut Conn<'_, '_>,
+    member: AgentId,
+    item: &ItemRef,
+    comment: Option<CommentId>,
+    proof: &mut Proof,
+) -> Result<()> {
+    let id = ops::items::member_item(c, item, member)?;
+    if let Some(comment) = comment
+        && parent(c, "comments", &comment.to_string())? != id
+    {
+        return Err(item_missing());
+    }
+    if let ItemRef::Number(board, _) | ItemRef::Key(board, _) = item {
+        bind(c, member, board, false, proof)?;
+    }
+    let row = c.row(
+        "SELECT board_id FROM @.items WHERE id=$1",
+        &[&id.to_string()],
+    )?;
+    proof
+        .boards
+        .push((col::<&str>(&row, 0)?.parse().map_err(invalid)?, false));
+    if !proof.items.contains(&id) {
+        proof.items.push(id);
+    }
+    Ok(())
 }
 
 /// The stored form of a keyed hosted result: the payload and its proof.
@@ -193,13 +255,31 @@ pub(crate) fn replay(
         method == scope.method && col::<&str>(&row, 1)? == identity.fingerprint.to_string();
     // The first write freed the alias that a matched retry names. The retry
     // checks the boards of the saved proof and does not resolve the alias.
-    let current = if matched && method == "release_board_alias" {
+    // A matched retry of a write that removes its own target checks the
+    // saved proof and does not resolve the target again.
+    let removed = matches!(
+        method,
+        "release_board_alias" | "delete_item" | "delete_attachment"
+    );
+    let current = if matched && removed {
         None
     } else {
         Some(authorize(c, member, scope)?)
     };
     // A result written without a hosted scope has no proof: refused.
-    let saved = ledger(col(&row, 2)?).ok_or(StoreError::NotFound { what: "board" })?;
+    let mut saved = ledger(col(&row, 2)?).ok_or(StoreError::NotFound { what: "board" })?;
+    // A keyed create's proof holds the item that it created: a retry that
+    // resolves the item by its key matches, and the grant check below
+    // covers that item too.
+    let created = saved.payload.pointer("/item/id").and_then(Value::as_str);
+    if method == "create_item"
+        && let Some(item) = created
+    {
+        saved
+            .hosted_scope
+            .items
+            .push(item.parse().map_err(invalid)?);
+    }
     if matched
         && let Some(current) = &current
         && !current
@@ -209,10 +289,24 @@ pub(crate) fn replay(
     {
         return Err(StoreError::NotFound { what: "board" });
     }
+    if matched
+        && let Some(current) = &current
+        && !current
+            .items
+            .iter()
+            .all(|item| saved.hosted_scope.items.contains(item))
+    {
+        return Err(item_missing());
+    }
     for (board, admin) in &saved.hosted_scope.boards {
         ops::require_member(c, *board, member).map_err(hidden)?;
         if *admin {
             ops::require_board_admin(c, *board, member)?;
+        }
+    }
+    if method != "delete_item" {
+        for item in &saved.hosted_scope.items {
+            ops::items::member_item(c, &ItemRef::Id(*item), member)?;
         }
     }
     if !matched {

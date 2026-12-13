@@ -37,7 +37,7 @@ use super::{
     PgStore, Result,
     db::{self, deferred},
     hosted,
-    ops::{self, agents, labels, members},
+    ops::{self, agents, items, labels, members},
 };
 
 #[async_trait]
@@ -253,7 +253,7 @@ impl Store for PgStore {
     ) -> Result<Written<BoardWithStatuses>> {
         self.write(ctx, board, |m, board| {
             let agent = m.ctx.actor.id().ok_or(StoreError::Unauthorized)?;
-            ops::join(m, board, agent)?;
+            ops::join(m, board, agent, false)?;
             ops::board_with_statuses(&mut m.c, board)
         })
         .await
@@ -277,16 +277,17 @@ impl Store for PgStore {
     async fn next_agent_expiry(&self) -> Result<Option<Timestamp>> {
         self.read(|c, _| agents::next_agent_expiry(c)).await
     }
+    /// Telemetry only: the writer takes the workspace write lock and checks
+    /// the workspace, then writes one row. No credential check, ledger
+    /// retention pass, replay lookup or event.
+    #[rustfmt::skip]
     async fn touch_agent(&self, agent: AgentId, now: Timestamp) -> Result<()> {
-        let ctx = WriteCtx {
-            actor: board_core::ActorRef::LocalAdmin,
-            now,
-            idempotency: None,
-            surface: None,
-        };
-        self.write(&ctx, agent, agents::touch_agent)
-            .await
-            .map(|written| written.value)
+        let (schema, store_id) = (Arc::clone(&self.schema), self.store_id);
+        let work: super::Work = Box::new(move |client| super::retried(|| touch_once(client, &schema, store_id, agent, now)));
+        let (reply, receive) = tokio::sync::oneshot::channel();
+        let sender = self.sender.as_ref().ok_or_else(|| StoreError::Unavailable("writer closed".into()))?;
+        sender.send(super::Job { work, reply }).await.map_err(|e| StoreError::Unavailable(e.to_string()))?;
+        receive.await.map_err(|e| StoreError::Unavailable(e.to_string()))?.map(|_| ())
     }
     async fn update_agent(
         &self,
@@ -460,6 +461,54 @@ impl Store for PgStore {
         self.write(ctx, label, labels::delete_label).await
     }
 
+    // A hosted dispatch resolves for its member only and records the item.
+    #[rustfmt::skip]    async fn resolve_item(&self, item: &ItemRef) -> Result<ItemId> { let (reference, member) = (item.clone(), write_scope::agent()); let id = self.read(move |c, _| items::resolve_item(c, &reference, member)).await?; if member.is_some() { write_scope::record_item(item.clone(), id); } Ok(id) }
+    #[rustfmt::skip]    async fn get_item(&self, item: ItemId) -> Result<Snapshot<ItemDetail>> { let member = write_scope::agent(); self.read(move |c, store| items::item_snapshot(c, store, item, member)).await }
+    // A hosted reader resolves, checks and reads in one snapshot; an item or
+    // board outside its grants is missing.
+    #[rustfmt::skip]    async fn resolve_item_for_member(&self, item: &ItemRef, member: AgentId) -> Result<ItemId> { let item = item.clone(); self.read(move |c, _| items::member_item(c, &item, member)).await }
+    #[rustfmt::skip]    async fn get_item_for_member(&self, item: &ItemRef, member: AgentId) -> Result<Snapshot<ItemDetail>> { self.get_item_and_statuses_for_member(item, [None; 2], member).await.map(|(detail, _)| detail) }
+    #[rustfmt::skip]
+    async fn get_item_and_statuses_for_member(&self, item: &ItemRef, statuses: [Option<&StatusRef>; 2], member: AgentId) -> Result<(Snapshot<ItemDetail>, [Option<StatusId>; 2])> {
+        let (item, [to, expected]) = (item.clone(), statuses.map(Option::<&StatusRef>::cloned));
+        self.read(move |c, store| {
+            let id = items::member_item(c, &item, member)?;
+            let snapshot = items::item_snapshot(c, store, id, Some(member))?;
+            let (board, kind) = (snapshot.value.card.board_id, snapshot.value.card.kind);
+            let mut status = |s: Option<StatusRef>| s.map(|s| ops::resolve_status(c, board, kind, &s)).transpose();
+            Ok((snapshot, [status(to)?, status(expected)?]))
+        }).await
+    }
+    #[rustfmt::skip]    async fn list_items_for_member(&self, query: ItemQuery, refs: board_store::ItemListRefs, page: PageRequest, member: AgentId) -> Result<Page<ItemCard>> { self.read(move |c, store| items::member_list(c, store, (query, refs, member), &page)).await }
+    #[rustfmt::skip]    async fn get_board_view_for_member(&self, board: BoardId, kind: ItemKind, per_status: u32, member: AgentId) -> Result<BoardView> { self.read(move |c, store| { hosted::board(c, &BoardRef::Id(board), member)?; items::board_view(c, store, board, kind, per_status) }).await }
+    #[rustfmt::skip]    async fn get_description_revision_for_member(&self, item: &ItemRef, revision: u64, member: AgentId) -> Result<Snapshot<DescriptionRevision>> { let item = item.clone(); self.read(move |c, store| { let id = items::member_item(c, &item, member)?; items::description_revision(c, store, id, revision) }).await }
+    #[rustfmt::skip]    async fn list_items(&self, query: ItemQuery, page: PageRequest) -> Result<Page<ItemCard>> { self.read(move |c, store| items::list_items(c, store, &query, &page)).await }
+    #[rustfmt::skip]    async fn get_board_view(&self, board: BoardId, kind: ItemKind, per_status: u32) -> Result<BoardView> { self.read(move |c, store| items::board_view(c, store, board, kind, per_status)).await }
+    #[rustfmt::skip]    async fn get_description_revision(&self, item: ItemId, revision: u64) -> Result<Snapshot<DescriptionRevision>> { self.read(move |c, store| items::description_revision(c, store, item, revision)).await }
+    #[rustfmt::skip]
+    async fn create_item(&self, ctx: &WriteCtx, item: NewItem, key_fingerprint: Option<Fingerprint>) -> Result<Written<ItemCreated>> {
+        let mut written = self.write(ctx, (item, key_fingerprint), items::create_item).await?;
+        written.replayed |= !written.value.created;
+        Ok(written)
+    }
+    #[rustfmt::skip]    async fn replay_item_key(&self, ctx: &WriteCtx, board: BoardId, key: board_core::ItemKey, fingerprint: Fingerprint) -> Result<Written<ItemCreated>> { let mut written = self.write(ctx, (board, key, fingerprint), items::replay_item_key).await?; written.replayed = true; Ok(written) }
+    #[rustfmt::skip]    async fn update_item(&self, ctx: &WriteCtx, item: ItemId, patch: ItemPatch, precondition: Precondition) -> Result<Written<ItemUpdated>> { self.write(ctx, (item, patch, precondition), items::update_item).await }
+    #[rustfmt::skip]    async fn purge_description_revisions(&self, ctx: &WriteCtx, item: ItemId) -> Result<Written<()>> { self.write(ctx, item, items::purge_description_revisions).await }
+
+    // Cross-board moves, moves, claims and owner changes are not in this backend.
+    #[rustfmt::skip]    async fn move_item(&self, _ctx: &WriteCtx, _item: ItemId, _to: MoveTo, _message: Option<StatusMessage>, _precondition: Precondition) -> Result<Written<ItemTransition>> { Err(deferred("move_item")) }
+    #[rustfmt::skip]    async fn set_owner(&self, _ctx: &WriteCtx, _item: ItemId, _set: SetOwner, _pre: Precondition) -> Result<Written<ItemCard>> { Err(deferred("set_owner")) }
+    #[rustfmt::skip]    async fn claim_item(&self, _ctx: &WriteCtx, _item: ItemId, _claim: ClaimItem, _precondition: Precondition) -> Result<Written<ItemTransition>> { Err(deferred("claim_item")) }
+    #[rustfmt::skip]    async fn claim_next_task(&self, _ctx: &WriteCtx, _claim: ClaimNext) -> Result<Written<Option<ItemTransition>>> { Err(deferred("claim_next_task")) }
+    #[rustfmt::skip]    async fn release_item(&self, _ctx: &WriteCtx, _item: ItemId, _release: ReleaseItem, _precondition: Precondition) -> Result<Written<ItemTransition>> { Err(deferred("release_item")) }
+    #[rustfmt::skip]    async fn heartbeat_item(&self, _ctx: &WriteCtx, _item: ItemId) -> Result<Written<ItemCard>> { Err(deferred("heartbeat_item")) }
+    #[rustfmt::skip]    async fn move_item_board(&self, _ctx: &WriteCtx, _item: ItemId, _to_board: BoardId, _status: Option<StatusRef>, _project: Option<ProjectId>, _message: Option<StatusMessage>, _precondition: Precondition, _attachment_quota_bytes: u64) -> Result<Written<ItemBoardMoved>> { Err(deferred("move_item_board")) }
+    // Item and board deletes redact stored text in place (events, keyed
+    // results, instruction revisions). The runtime role only appends events
+    // and cannot delete boards, so these wait for that privilege change.
+    #[rustfmt::skip]    async fn delete_item(&self, _ctx: &WriteCtx, _item: ItemId, _cascade: bool, _detach: bool, _precondition: Precondition) -> Result<Written<u64>> { Err(deferred("delete_item")) }
+    #[rustfmt::skip]    async fn delete_board(&self, _ctx: &WriteCtx, _board: BoardId) -> Result<Written<u64>> { Err(deferred("delete_board")) }
+
     // Operations outside the PostgreSQL store surface.
     #[rustfmt::skip]    async fn claim_delivery(&self, _now: Timestamp, _excluded: &ChannelExclusion) -> Result<Option<DeliveryBatch>> { Err(deferred("claim_delivery")) }
     #[rustfmt::skip]    async fn finish_delivery_with_failure(&self, _batch: &DeliveryBatch, _outcome: DeliveryOutcome, _failure: Option<board_core::DeliveryFailure>, _now: Timestamp) -> Result<()> { Err(deferred("finish_delivery_with_failure")) }
@@ -484,9 +533,6 @@ impl Store for PgStore {
     #[rustfmt::skip]    async fn repoint_fleet_channel(&self, _ctx: &WriteCtx, _agent: AgentId, _channel: String, _session: String) -> Result<Written<Agent>> { Err(deferred("repoint_fleet_channel")) }
     #[rustfmt::skip]    async fn accept_fleet_repoint(&self, _agent: AgentId, _channel: String, _pending_session: String, _now: Timestamp) -> Result<bool> { Err(deferred("accept_fleet_repoint")) }
     #[rustfmt::skip]    async fn refuse_fleet_repoint(&self, _agent: AgentId, _channel: String, _pending_session: String, _reason: board_core::RepointRefusedReason, _now: Timestamp) -> Result<bool> { Err(deferred("refuse_fleet_repoint")) }
-    #[rustfmt::skip]    async fn resolve_item(&self, _item: &ItemRef) -> Result<ItemId> { Err(deferred("resolve_item")) }
-    #[rustfmt::skip]    async fn delete_board(&self, _ctx: &WriteCtx, _board: BoardId) -> Result<Written<u64>> { Err(deferred("delete_board")) }
-    #[rustfmt::skip]    async fn set_owner(&self, _ctx: &WriteCtx, _item: ItemId, _set: SetOwner, _pre: Precondition) -> Result<Written<ItemCard>> { Err(deferred("set_owner")) }
     #[rustfmt::skip]    async fn add_subscribers(&self, _ctx: &WriteCtx, _item: ItemId, _agents: Vec<AgentId>, _level: Option<board_core::SubscriptionLevel>, _pre: Precondition) -> Result<Written<ItemCard>> { Err(deferred("add_subscribers")) }
     #[rustfmt::skip]    async fn set_subscription_level(&self, _ctx: &WriteCtx, _item: ItemId, _agent: AgentId, _level: board_core::SubscriptionLevel, _pre: Precondition) -> Result<Written<ItemCard>> { Err(deferred("set_subscription_level")) }
     #[rustfmt::skip]    async fn set_waiting(&self, _ctx: &WriteCtx, _item: ItemId, _waiting: board_core::SetWaiting, _pre: Precondition) -> Result<Written<ItemCard>> { Err(deferred("set_waiting")) }
@@ -498,7 +544,6 @@ impl Store for PgStore {
     #[rustfmt::skip]    async fn mark_duplicate(&self, _ctx: &WriteCtx, _item: ItemId, _of: ItemId, _options: MarkDuplicate) -> Result<Written<MarkDuplicateResult>> { Err(deferred("mark_duplicate")) }
     #[rustfmt::skip]    async fn relate_items(&self, _ctx: &WriteCtx, _a: ItemId, _b: ItemId) -> Result<Written<RelationRecord>> { Err(deferred("relate_items")) }
     #[rustfmt::skip]    async fn unrelate_items(&self, _ctx: &WriteCtx, _a: ItemId, _b: ItemId) -> Result<Written<Option<RelationRecord>>> { Err(deferred("unrelate_items")) }
-    #[rustfmt::skip]    async fn get_item(&self, _item: ItemId) -> Result<Snapshot<ItemDetail>> { Err(deferred("get_item")) }
     #[rustfmt::skip]    async fn find_items(&self, _query: FindItemsQuery, _page: PageRequest) -> Result<Page<ItemCard>> { Err(deferred("find_items")) }
     #[rustfmt::skip]    async fn query_items(&self, _query: FilterQuery, _page: PageRequest) -> Result<Page<ItemCard>> { Err(deferred("query_items")) }
     #[rustfmt::skip]    async fn query_groups(&self, _query: GroupQuery, _page: PageRequest) -> Result<board_core::filter::GroupedPage> { Err(deferred("query_groups")) }
@@ -509,24 +554,10 @@ impl Store for PgStore {
     #[rustfmt::skip]    async fn facet_counts_in_scope(&self, _scope: CatalogQuery, _resolve: FacetResolver) -> Result<board_core::filter::FacetCounts, ScopedQueryError> { Err(deferred("facet_counts_in_scope").into()) }
     #[rustfmt::skip]    async fn filter_catalog(&self, _query: CatalogQuery) -> Result<ScopeCatalog> { Err(deferred("filter_catalog")) }
     #[rustfmt::skip]    async fn mentions_of(&self, _agent: AgentId, _page: PageRequest) -> Result<Page<MentionListItem>> { Err(deferred("mentions_of")) }
-    #[rustfmt::skip]    async fn list_items(&self, _query: ItemQuery, _page: PageRequest) -> Result<Page<ItemCard>> { Err(deferred("list_items")) }
-    #[rustfmt::skip]    async fn get_board_view(&self, _board: BoardId, _kind: ItemKind, _per_status: u32) -> Result<BoardView> { Err(deferred("get_board_view")) }
-    #[rustfmt::skip]    async fn create_item(&self, _ctx: &WriteCtx, _item: NewItem, _key_fingerprint: Option<Fingerprint>) -> Result<Written<ItemCreated>> { Err(deferred("create_item")) }
-    #[rustfmt::skip]    async fn replay_item_key(&self, _ctx: &WriteCtx, _board: BoardId, _key: board_core::ItemKey, _fingerprint: Fingerprint) -> Result<Written<ItemCreated>> { Err(deferred("replay_item_key")) }
-    #[rustfmt::skip]    async fn update_item(&self, _ctx: &WriteCtx, _item: ItemId, _patch: ItemPatch, _precondition: Precondition) -> Result<Written<ItemUpdated>> { Err(deferred("update_item")) }
-    #[rustfmt::skip]    async fn move_item(&self, _ctx: &WriteCtx, _item: ItemId, _to: MoveTo, _message: Option<StatusMessage>, _precondition: Precondition) -> Result<Written<ItemTransition>> { Err(deferred("move_item")) }
-    #[rustfmt::skip]    async fn move_item_board(&self, _ctx: &WriteCtx, _item: ItemId, _to_board: BoardId, _status: Option<StatusRef>, _project: Option<ProjectId>, _message: Option<StatusMessage>, _precondition: Precondition, _attachment_quota_bytes: u64) -> Result<Written<ItemBoardMoved>> { Err(deferred("move_item_board")) }
-    #[rustfmt::skip]    async fn claim_item(&self, _ctx: &WriteCtx, _item: ItemId, _claim: ClaimItem, _precondition: Precondition) -> Result<Written<ItemTransition>> { Err(deferred("claim_item")) }
-    #[rustfmt::skip]    async fn claim_next_task(&self, _ctx: &WriteCtx, _claim: ClaimNext) -> Result<Written<Option<ItemTransition>>> { Err(deferred("claim_next_task")) }
-    #[rustfmt::skip]    async fn release_item(&self, _ctx: &WriteCtx, _item: ItemId, _release: ReleaseItem, _precondition: Precondition) -> Result<Written<ItemTransition>> { Err(deferred("release_item")) }
-    #[rustfmt::skip]    async fn heartbeat_item(&self, _ctx: &WriteCtx, _item: ItemId) -> Result<Written<ItemCard>> { Err(deferred("heartbeat_item")) }
-    #[rustfmt::skip]    async fn delete_item(&self, _ctx: &WriteCtx, _item: ItemId, _cascade: bool, _detach: bool, _precondition: Precondition) -> Result<Written<u64>> { Err(deferred("delete_item")) }
     #[rustfmt::skip]    async fn item_history(&self, _item: ItemId, _page: PageRequest) -> Result<Page<Event>> { Err(deferred("item_history")) }
     #[rustfmt::skip]    async fn item_history_since(&self, _item: ItemId, _since: Option<ActivitySince>, _page: PageRequest) -> Result<Page<Event>> { Err(deferred("item_history_since")) }
     #[rustfmt::skip]    async fn item_history_newest_first(&self, _item: ItemId, _since: Option<ActivitySince>, _page: PageRequest) -> Result<Page<Event>> { Err(deferred("item_history_newest_first")) }
     #[rustfmt::skip]    async fn activity(&self, _query: ActivityQuery, _page: PageRequest) -> Result<Page<Event>> { Err(deferred("activity")) }
-    #[rustfmt::skip]    async fn get_description_revision(&self, _item: ItemId, _revision: u64) -> Result<Snapshot<DescriptionRevision>> { Err(deferred("get_description_revision")) }
-    #[rustfmt::skip]    async fn purge_description_revisions(&self, _ctx: &WriteCtx, _item: ItemId) -> Result<Written<()>> { Err(deferred("purge_description_revisions")) }
     #[rustfmt::skip]    async fn add_comment(&self, _ctx: &WriteCtx, _item: ItemId, _body: CommentBody, _kind: CommentKind, _reply_to: Option<CommentId>, _pre: Precondition) -> Result<Written<CommentAdded>> { Err(deferred("add_comment")) }
     #[rustfmt::skip]    async fn list_comments(&self, _item: ItemId, _page: PageRequest) -> Result<Page<Comment>> { Err(deferred("list_comments")) }
     #[rustfmt::skip]    async fn list_comments_newest_first(&self, _item: ItemId, _page: PageRequest) -> Result<Page<Comment>> { Err(deferred("list_comments_newest_first")) }
@@ -542,4 +573,39 @@ impl Store for PgStore {
     #[rustfmt::skip]    async fn get_comment(&self, _comment: CommentId) -> Result<Comment> { Err(deferred("get_comment")) }
     #[rustfmt::skip]    async fn get_live_comment_body(&self, _comment: CommentId) -> Result<Option<CommentBody>> { Err(deferred("get_live_comment_body")) }
     #[rustfmt::skip]    async fn backup(&self, _dest: &Path) -> Result<Vec<BlobDigest>> { Err(deferred("backup")) }
+}
+
+/// One telemetry transaction (see `touch_agent`).
+fn touch_once(
+    client: &mut super::client::PgClient,
+    schema: &str,
+    store_id: StoreId,
+    agent: AgentId,
+    now: Timestamp,
+) -> Result<super::Outcome> {
+    use crate::open::Sql;
+    let mut tx = client
+        .transaction(postgres::IsolationLevel::ReadCommitted, false)
+        .map_err(db::error)?;
+    tx.batch_execute("SET LOCAL lock_timeout = '5s'")
+        .map_err(db::error)?;
+    let mut c = db::Conn::new(&mut tx, schema);
+    // Migration 0005 creates the lock row, so a workspace without it is refused.
+    let lock = format!(
+        "SELECT 1 FROM @.settings WHERE key='{}' FOR UPDATE",
+        db::WRITE_LOCK
+    );
+    c.opt(&lock, &[])?
+        .ok_or_else(|| StoreError::Internal("write lock row missing".into()))?;
+    db::same_workspace(&mut c, store_id)?;
+    agents::touch_agent(&mut c, agent, now)?;
+    let cursor = db::head(&mut c, store_id)?;
+    tx.commit().map_err(db::error)?;
+    Ok(super::Outcome {
+        value: serde_json::Value::Null,
+        events: Vec::new(),
+        cursor,
+        inbox_cursor: None,
+        replayed: false,
+    })
 }
