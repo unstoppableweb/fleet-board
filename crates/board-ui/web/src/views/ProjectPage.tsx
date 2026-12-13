@@ -284,14 +284,19 @@ export function ProjectPage(p: ProjectPageProps): JSX.Element {
   const [jumpBtn, setJumpBtn] = createSignal<HTMLButtonElement>();
   const [jumpFocused, setJumpFocused] = createSignal(false);
   const showJumpNewest = createMemo(() => tab() === "activity" && activityItems().length > 0 && (!newestInView() || jumpFocused()));
-  // Counts the jumps: a Load older page that ends after a jump must not restore the reading position from before it.
-  let jumps = 0;
+  // Set while a Load older request runs: measures the saved reading position again, so a jump that moves the
+  // panel before the page arrives keeps the reader where the jump put them.
+  let rebaseReading: (() => void) | undefined;
   const jumpToNewest = (): void => {
     const row = actList?.lastElementChild;
     if (!(row instanceof HTMLElement) || !row.isConnected) return;
-    jumps += 1;
-    if (!row.hasAttribute("tabindex")) row.tabIndex = -1;
+    if (!row.hasAttribute("tabindex")) {
+      row.tabIndex = -1;
+      // The attribute is only for the jump: a later click on the row must not focus it.
+      row.addEventListener("blur", () => row.removeAttribute("tabindex"), { once: true });
+    }
     row.scrollIntoView({ block: "nearest" });
+    rebaseReading?.();
     row.focus({ preventScroll: true });
     setJumpFocused(false);
     setNewestInView(isEntryInView(row, actList?.closest<HTMLElement>(".panel-body") ?? null));
@@ -340,6 +345,10 @@ export function ProjectPage(p: ProjectPageProps): JSX.Element {
       typeof IntersectionObserver === "undefined"
         ? undefined
         : new IntersectionObserver(schedule, { root: scroller, threshold: [0, 0.95, 1] });
+    // The panel can change size without a window resize (a header that wraps), and the list can change height.
+    const resizer = typeof ResizeObserver === "undefined" ? undefined : new ResizeObserver(schedule);
+    resizer?.observe(list);
+    if (scroller) resizer?.observe(scroller);
     const watch = (): void => {
       const last = list.lastElementChild;
       if (last === watched) return;
@@ -362,6 +371,7 @@ export function ProjectPage(p: ProjectPageProps): JSX.Element {
       target.removeEventListener("scroll", schedule);
       window.removeEventListener("resize", schedule);
       observer?.disconnect();
+      resizer?.disconnect();
     });
   });
   // The rows changed (a live event, a page, a reload): watch the new newest row and measure once per frame.
@@ -371,7 +381,6 @@ export function ProjectPage(p: ProjectPageProps): JSX.Element {
   });
   const loadOlderActivity = async (from?: HTMLButtonElement): Promise<void> => {
     const beforeFirst = activityItems()[0]?.seq;
-    const jumpsBefore = jumps;
     const anchor = actList?.firstElementChild ?? null;
     let anchorTop = anchor?.getBoundingClientRect().top;
     const scroller = actList?.closest<HTMLElement>(".panel-body") ?? document.scrollingElement;
@@ -380,6 +389,7 @@ export function ProjectPage(p: ProjectPageProps): JSX.Element {
     const onScroll = (): void => {
       anchorTop = anchor?.getBoundingClientRect().top;
     };
+    rebaseReading = onScroll;
     scrollTarget?.addEventListener("scroll", onScroll, { passive: true });
     const trigger = from ?? actMore;
     let keepFocus = trigger !== undefined && document.activeElement === trigger;
@@ -390,12 +400,12 @@ export function ProjectPage(p: ProjectPageProps): JSX.Element {
     try {
       await (tasksFeed.error !== null ? tasksFeed.retry() : tasksFeed.loadMore());
     } finally {
+      if (rebaseReading === onScroll) rebaseReading = undefined;
       scrollTarget?.removeEventListener("scroll", onScroll);
       document.removeEventListener("focusin", onFocusIn, true);
     }
     if (abort.signal.aborted || tab() !== "activity" || !actSection?.isConnected) return;
-    // A jump while the page loaded already moved the reader: keep it, do not restore the older position.
-    if (jumps === jumpsBefore && scroller && anchor?.isConnected && anchorTop !== undefined) {
+    if (scroller && anchor?.isConnected && anchorTop !== undefined) {
       const delta = anchor.getBoundingClientRect().top - anchorTop;
       if (delta !== 0) scroller.scrollTop += delta;
     }
