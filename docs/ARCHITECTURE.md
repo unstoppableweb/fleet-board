@@ -3089,9 +3089,10 @@ appends `comment_revisions_purged` when it removed anything.
 
 - A **cursor** is `<store_id>.<seq>.<tag>` everywhere (responses, SSE ids,
   `--after`), opaque to clients; `<store_id>.0.0` means "from the
-  beginning". `store_id` is a random id created with the database; `tag` is
-  a random 32-bit value stored on each event row when it is written. A
-  cursor is **self-verifying**: it is answered with `snapshot_required` when
+  beginning". `store_id` is a random id created with the database. In a
+  durable event cursor, `tag` is a random 32-bit value stored on the event
+  row when it is written. A durable cursor is **self-verifying**: it is
+  answered with `snapshot_required` when
   its `store_id` differs (another or recreated database), when no event has
   its `seq` (the log is behind: a restored backup), or when the event at its
   `seq` has a different `tag` (the log was rewound and the seq range reused:
@@ -3125,8 +3126,12 @@ appends `comment_revisions_purged` when it removed anything.
   RPC page. Hosted callers receive no daemon-wide events or payloads that
   reference an ungranted board. The server omits historical dependency counts
   from permitted events and marks those cards with `dependency_counts_omitted`.
-  Clients keep the last scoped counts until they can refresh the snapshot.
-  The log skips events that only record a recount before it computes the page.
+  In hosted mode a count-only recount keeps the dependent's item version.
+  The event records the boards that caused the recount in
+  `dependency_recount_boards`. A cross-board move records its origin and
+  destination. The viewer must hold grants on those boards and the
+  dependent's board. A recount that predates this field is skipped. The web store refreshes permitted counts from
+  `get_item` and reads new partial cards before it displays them.
   If a withheld cross-board event concerns a visible board, SSE sends a
   `snapshot_required` reset and closes. The reset carries no board or item
   identifiers. A stream also resets or closes when access to a selected board
@@ -3134,14 +3139,44 @@ appends `comment_revisions_purged` when it removed anything.
   The store registers a scoped watch before each check and flags matching
   grant losses before commit. A flagged watch closes the stream or withholds
   the RPC event page, including a page read by stdio MCP. Hosted
-  `activity` and `item_history` apply event access checks before pagination.
+  `activity` and `item_history` check the current board and filter events in
+  the page's read transaction. SQLite applies a server-side time budget
+  to hosted replay, polling, activity, and history. The store reads the SQL
+  selectors in windows of at most 1,024 candidate rows and applies the grant
+  predicate inside each window, before it decodes candidates. So a long
+  withheld range costs bounded work per statement. A poll, activity or history page
+  continues when another authorized row follows. It also continues when the
+  deadline stops the scan after it examined rows: the page keeps the
+  authorized rows that it read, and its private continuation resumes after
+  the last examined row. A scan that examined no row fails as `query_budget`.
+  Replay retains ordinary partial-scope events for the transport's snapshot
+  decision. SSE replay that stops as `query_busy` or `query_budget` sends a
+  `snapshot_required` reset. When an MCP poll ends at a withheld event at the
+  end of the log, its gap ends at the head that it reads after the scan.
+  SQLite issues private scan continuations for these pages. The token binds
+  the authenticated caller and the selectors, including order, kinds and
+  bounds where applicable. The token keeps the existing cursor format and
+  holds a random position identifier. The process-local cache keeps the
+  actual event position so neither its sequence nor its validation tag is
+  encoded in the token. The cache reuses a token for the same scoped position.
+  The per-caller limit is 32 positions, and the cache holds up to 128 callers.
+  A caller evicts its own oldest positions. At the caller limit, admission
+  evicts the least recently used caller slot.
+  An evicted token, a restart, or a scope mismatch returns `snapshot_required`.
+  Re-read a snapshot for polling, or restart activity or history at the first
+  page. Keep polling with a private cursor until a durable cursor is available
+  for `Last-Event-ID`. If a private poll reaches the end with no events, its
+  response returns the last durable cursor that the server delivered.
   A hosted `events_after` reply can include `snapshot_required: true`: reload
-  the snapshot before applying events. `has_more` signals that the store page
-  may have more rows, even if the response has no visible events. Use the
-  returned cursor to continue scans. Filtered gaps do not invalidate a cursor.
+  the snapshot before applying events. Use the returned cursor with the same
+  selectors when `has_more` is true.
   The live hub skips events on boards outside the caller's grants before
   it queues frames. HTTP MCP checks selected boards before it resumes a
-  stream. An inbox stream reads only the authenticated agent's inbox.
+  stream. Its all-board wake filter uses a grant snapshot and updates it
+  from membership events. The hosted Unified view uses all-board SSE and
+  polling above 200 loaded boards. It checks the grant list every 15 s
+  while that fallback runs and reloads a board on a new grant for the viewer. An inbox stream reads only the authenticated
+  agent's inbox.
   Each hosted agent can open up to 16 SSE streams across both listeners
   and both event routes. A disconnect frees one slot.
   In local mode, `?presence=1` adds global `event: presence` frames without
@@ -5321,17 +5356,19 @@ Decision record: `docs/decisions/0001-web-ui-stack.md`.
   typical task open (160 KB: the first load, the board view, the task panel,
   its lazy sections and the comment box, measured by a Playwright case in
   CI, never listed). Two more guard growth: each lazy chunk stays ≤ 40 KB,
-  and the total JS and CSS stays at or below 308,222 B (about 301.0 KB)
+  and the total JS and CSS stays at or below 308,980 B (about 301.7 KB)
   (`scripts/check-ui-budget.sh`). The total is only a growth alarm: it
   counts code no session loads at once and the overhead of splitting (the
   same code as one bundle measured 205,674 B against 230,954 B split), so it
   does not measure what a user loads. The first-load cap is the owner's; the
   total cap is the fleet-board lead's, set by the cap rule in docs/agents/web.md.
-  The current cap is main's CI-measured total after the hosted unavailable
-  states (307,417 B), plus 705 B for the Jump to newest control, plus 100 B
-  of room. The cap before it (307,517 B) was main's total (305,297 B), plus
-  the CI-measured increase for hosted unavailable states (2,120 B), plus
-  100 B of room. The one before that (305,397 B) was 305,046 B, plus 251 B for the
+  The current cap is main's CI-measured total after the Jump to newest
+  control (308,122 B), plus 758 B for the hosted event and history follow-ups,
+  plus 100 B of room. The cap before it (308,222 B) was main's total after the
+  hosted unavailable states (307,417 B), plus 705 B for the Jump to newest
+  control, plus 100 B of room. The one before that (307,517 B) was main's
+  total (305,297 B), plus the CI-measured increase for hosted unavailable
+  states (2,120 B), plus 100 B of room. The one before that (305,397 B) was 305,046 B, plus 251 B for the
   picker cancel, plus 100 B of room. The cap before that (305,146 B) was
   main's total after the wait marks (305,095 B), minus 49 B
   that the caret fix saves, plus 100 B of room. The one before that (305,195 B)

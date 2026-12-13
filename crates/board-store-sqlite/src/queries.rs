@@ -1,4 +1,9 @@
-use crate::{Result, attachments, db};
+use crate::{
+    Result, attachments,
+    budget::{Deadline, Step},
+    continuations::{Continuations, Scope},
+    db,
+};
 use board_core::{
     ActivityKind, ActivityQuery, ActivityScope, ActivitySince, AgentId, AgentRef, Board, BoardId,
     BoardRef, BoardSlug, Comment, CommentId, Cursor, DescriptionRevision, Event, EventBody,
@@ -10,8 +15,8 @@ use board_core::{
     ItemChange, ItemSort, OwnerFilter, WaitId, WaitRead, WaitState, WaitView, WaitingSnapshot,
 };
 use board_store::{
-    BoardColumn, BoardView, BoardWithStatuses, EventFilter, FindItemsQuery, FindItemsSelector,
-    ItemSearch, Snapshot, StoreError,
+    BoardColumn, BoardView, BoardWithStatuses, EventFilter, EventScan, FindItemsQuery,
+    FindItemsSelector, ItemSearch, Snapshot, StoreError,
 };
 use rusqlite::{Connection, OptionalExtension, types::Value};
 use serde::{Serialize, de::DeserializeOwned};
@@ -1182,17 +1187,21 @@ pub(crate) fn thread(
 
 pub(crate) fn events(
     conn: &Connection,
-    after: u64,
+    cursor: Cursor,
     filter: &EventFilter,
     limit: u32,
-) -> Result<Vec<Arc<Event>>> {
+    deadline: Option<&Deadline>,
+    lookahead: bool,
+) -> Result<EventScan> {
     if limit == 0 || limit > 500 {
         return Err(StoreError::Invalid("event limit must be 1 to 500".into()));
     }
     let mut sql = String::from(
         "SELECT seq,tag,at,board_id,item_id,actor,actor_name,actor_parent,via,surface,redacted,kind,data FROM events WHERE seq>?",
     );
-    let mut values = vec![Value::Integer(i64::try_from(after).map_err(db::invalid)?)];
+    let mut values = vec![Value::Integer(
+        i64::try_from(cursor.seq.0).map_err(db::invalid)?,
+    )];
     if !filter.boards.is_empty() {
         sql.push_str(" AND board_id IN (");
         sql.push_str(&vec!["?"; filter.boards.len()].join(","));
@@ -1203,38 +1212,40 @@ pub(crate) fn events(
         sql.push_str(" AND item_id=?");
         values.push(item.to_string().into());
     }
-    if let Some(member) = filter.member {
-        sql.push_str(" AND board_id IN (SELECT board_id FROM board_members WHERE agent_id=?)");
-        sql.push_str(" AND (kind<>'item_updated' OR json_array_length(board_event_scope(board_id,kind,data))>0)");
-        values.push(member.to_string().into());
-    }
     sql.push_str(" ORDER BY seq LIMIT ?");
-    values.push(i64::from(limit).into());
-    let mut statement = conn.prepare(&sql).map_err(db::error)?;
-    let rows = statement
-        .query_map(rusqlite::params_from_iter(values), |r| {
-            Ok((
-                db::unsigned(r, 0)?,
-                r.get::<_, u32>(1)?,
-                r.get::<_, i64>(2)?,
-                r.get::<_, Option<String>>(3)?,
-                r.get::<_, Option<String>>(4)?,
-                r.get::<_, Option<String>>(5)?,
-                r.get::<_, String>(6)?,
-                r.get::<_, Option<String>>(7)?,
-                r.get::<_, Option<String>>(8)?,
-                r.get::<_, Option<String>>(9)?,
-                r.get::<_, bool>(10)?,
-                r.get::<_, String>(11)?,
-                r.get::<_, String>(12)?,
-            ))
-        })
-        .map_err(db::error)?;
-    let mut events = rows
-        .map(|row| event(row.map_err(db::error)?))
-        .collect::<Result<Vec<_>>>()?;
-    attachments::hydrate_comment_events(conn, &mut events, None)?;
-    Ok(events.into_iter().map(Arc::new).collect())
+    let read = limit + u32::from(lookahead && filter.member.is_some());
+    let (mut events, resume) = read_event_rows(
+        conn,
+        read,
+        filter.member,
+        true,
+        false,
+        deadline,
+        |position, batch| {
+            let mut values = values.clone();
+            if let Some(position) = position {
+                values[0] = db::integer(position)?.into();
+            }
+            values.push(batch.into());
+            Ok((sql.clone(), values))
+        },
+    )?;
+    // A scan that stopped at its deadline resumes after the last row it examined.
+    let continuation = if events.len() > limit as usize {
+        events.pop();
+        events.last().map(|event| (event.seq, event.tag))
+    } else {
+        resume
+    }
+    .map(|(seq, tag)| Cursor { seq, tag, ..cursor });
+    if filter.member.is_none() {
+        attachments::hydrate_comment_events(conn, &mut events, None)?;
+    }
+    Ok(EventScan {
+        events: events.into_iter().map(Arc::new).collect(),
+        continuation,
+        durable_after: cursor,
+    })
 }
 
 /// The latest wait of an item that is not active: the wait and the event
@@ -1448,43 +1459,234 @@ fn event_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<EventRow> {
     ))
 }
 
-const EVENT_SCOPE_PREDICATE: &str =
-    " AND board_id IN (SELECT board_id FROM board_members WHERE agent_id=?)
-    AND (SELECT COALESCE(MIN(value IN (SELECT board_id FROM board_members WHERE agent_id=?)),0)
-         FROM json_each(board_event_scope(board_id,kind,data)))";
-
-pub(crate) fn register_event_scope(conn: &Connection) -> Result<()> {
-    use rusqlite::functions::FunctionFlags;
-    fn scope(
-        board: &str,
-        kind: &str,
-        data: &str,
-    ) -> std::result::Result<String, Box<dyn std::error::Error + Send + Sync>> {
-        let body =
-            EventBody::decode(kind, serde_json::from_str(data)?)?.ok_or("unknown stored event")?;
-        Ok(serde_json::to_string(
-            &body.board_scope(Some(board.parse()?)),
-        )?)
-    }
-    conn.create_scalar_function(
-        "board_event_scope",
-        3,
-        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
-        |ctx| {
-            scope(
-                ctx.get::<String>(0)?.as_str(),
-                ctx.get::<String>(1)?.as_str(),
-                ctx.get::<String>(2)?.as_str(),
+// Use the indexed grants to discard recounts before decoding their cards.
+// The Rust check also covers any additional board references in the payload.
+const EVENT_MEMBER_PREDICATE: &str = "
+    AND events.board_id IN (SELECT board_id FROM board_members WHERE agent_id=?)
+    AND CASE
+        WHEN events.kind<>'item_updated' THEN 1
+        WHEN json_array_length(events.data,'$.dependency_recount_boards')>0 THEN NOT EXISTS(
+            SELECT 1 FROM (
+                SELECT value AS board FROM json_each(events.data,'$.dependency_recount_boards')
+                UNION ALL SELECT json_extract(events.data,'$.item.board_id')
+                UNION ALL SELECT json_extract(events.data,'$.item.duplicate_of.board_id')
+            ) AS scope
+            WHERE scope.board IS NOT NULL AND NOT EXISTS(
+                SELECT 1 FROM board_members WHERE board_id=scope.board AND agent_id=?
             )
-            .map_err(rusqlite::Error::UserFunctionError)
-        },
-    )
-    .map_err(db::error)
-}
+        )
+        WHEN json_array_length(events.data,'$.fields')>0
+             AND COALESCE(json_array_length(events.data,'$.changes'),0)=0
+             AND NOT EXISTS(
+                 SELECT 1 FROM json_each(events.data,'$.fields') AS field
+                 WHERE field.value NOT IN ('dep_count','open_deps')
+             ) THEN 0
+        ELSE 1
+    END";
 
-fn scope_params(values: &mut Vec<Value>, member: AgentId) {
+fn bind_event_member(values: &mut Vec<Value>, member: AgentId) {
     let member = member.to_string();
     values.extend([member.clone().into(), member.into()]);
+}
+
+fn event_sql_limit(limit: u32, member: Option<AgentId>) -> i64 {
+    // The project query merges at most two of these batches.
+    i64::from(if member.is_some() {
+        limit.min(128)
+    } else {
+        limit
+    })
+}
+
+/// The candidate rows that one hosted statement reads before it applies the
+/// grant predicate, so a long withheld range costs bounded work per statement.
+const SCAN_WINDOW: i64 = 1024;
+
+/// The sequence and tag of an examined event row.
+type EventPosition = (Seq, EventTag);
+
+/// Read small, ordered batches. Only rows that pass the full grant check
+/// count towards the result. Replay preserves ordinary partial-scope rows
+/// so the transport can request a snapshot.
+///
+/// `query` returns the cheap selectors in scan order, with a final `LIMIT ?`.
+/// A hosted read applies the grant predicate to one window of at most
+/// [`SCAN_WINDOW`] of those rows per statement. When the deadline stops a
+/// hosted read after it examined rows, the read keeps the authorized rows
+/// and returns the last examined position, which a private continuation
+/// resumes after.
+fn read_event_rows(
+    conn: &Connection,
+    limit: u32,
+    member: Option<AgentId>,
+    replay: bool,
+    newest_first: bool,
+    deadline: Option<&Deadline>,
+    query: impl Fn(Option<u64>, i64) -> Result<(String, Vec<Value>)>,
+) -> Result<(Vec<Event>, Option<EventPosition>)> {
+    let batch = event_sql_limit(limit, member);
+    let (order, edge) = if newest_first {
+        (" DESC", "min")
+    } else {
+        ("", "max")
+    };
+    let mut position = None;
+    let mut examined = None;
+    let mut events = Vec::new();
+    let mut grants = HashMap::new();
+    let scan = (|| -> Result<()> {
+        loop {
+            if let Some(deadline) = deadline {
+                deadline.check(Step::EventScan, conn)?;
+            }
+            let start = position;
+            let (sql, values) = if let Some(member) = member {
+                let (window, mut values) = query(start, SCAN_WINDOW)?;
+                bind_event_member(&mut values, member);
+                values.push(batch.into());
+                (
+                    format!(
+                        "SELECT * FROM ({window}) AS events WHERE 1{EVENT_MEMBER_PREDICATE} ORDER BY seq{order} LIMIT ?"
+                    ),
+                    values,
+                )
+            } else {
+                query(start, batch)?
+            };
+            let mut statement = conn.prepare_cached(&sql).map_err(db::error)?;
+            let mut rows = statement
+                .query(rusqlite::params_from_iter(values))
+                .map_err(db::error)?;
+            let mut seen = 0;
+            while let Some(row) = rows.next().map_err(db::error)? {
+                if let Some(deadline) = deadline {
+                    deadline.check(Step::EventScan, conn)?;
+                }
+                let mut event = event(event_row(row).map_err(db::error)?)?;
+                seen += 1;
+                // A row counts as examined once it is skipped or kept.
+                let done = (event.seq, event.tag);
+                if let Some(member) = member {
+                    if (!replay || event.body.is_dependency_recount())
+                        && !event_scope_visible(conn, &event, member, &mut grants)?
+                    {
+                        (position, examined) = (Some(done.0.0), Some(done));
+                        continue;
+                    }
+                    attachments::hydrate_comment_events(
+                        conn,
+                        std::slice::from_mut(&mut event),
+                        (!replay).then_some(member),
+                    )?;
+                }
+                events.push(event);
+                (position, examined) = (Some(done.0.0), Some(done));
+                if events.len() == limit as usize {
+                    return Ok(());
+                }
+            }
+            if seen == batch {
+                continue;
+            }
+            if member.is_none() {
+                return Ok(());
+            }
+            // Every authorized row of the window is read: continue after its last candidate.
+            if let Some(deadline) = deadline {
+                deadline.check(Step::EventScan, conn)?;
+            }
+            let (window, values) = query(start, SCAN_WINDOW)?;
+            let (count, end, tag) = conn
+                .prepare_cached(&format!("SELECT count(*),{edge}(seq),tag FROM ({window})"))
+                .map_err(db::error)?
+                .query_row(rusqlite::params_from_iter(values), |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, Option<i64>>(1)?,
+                        row.get::<_, Option<u32>>(2)?,
+                    ))
+                })
+                .map_err(db::error)?;
+            if let (Some(end), Some(tag)) = (end, tag) {
+                let end = u64::try_from(end).map_err(db::invalid)?;
+                position = Some(end);
+                examined = Some((Seq(end), EventTag(tag)));
+            }
+            if count < SCAN_WINDOW {
+                return Ok(());
+            }
+        }
+    })();
+    let mut resume = None;
+    if let Err(error) = scan {
+        let error = if let Some(deadline) = deadline {
+            deadline.explain(error)
+        } else {
+            error
+        };
+        if member.is_none() || examined.is_none() || !matches!(error, StoreError::QueryBudget(_)) {
+            return Err(error);
+        }
+        resume = examined;
+    }
+    if member.is_some()
+        && examined.is_some()
+        && let Some(deadline) = deadline
+    {
+        deadline.retain_event_progress();
+    }
+    Ok((events, resume))
+}
+
+fn event_scope_visible(
+    conn: &Connection,
+    event: &Event,
+    member: AgentId,
+    grants: &mut HashMap<BoardId, bool>,
+) -> Result<bool> {
+    let scope = event.board_scope();
+    if scope.is_empty() {
+        return Ok(false);
+    }
+    for board in scope {
+        let granted = match grants.entry(board) {
+            Entry::Occupied(entry) => *entry.get(),
+            Entry::Vacant(entry) => *entry.insert(db::is_board_member(conn, board, member)?),
+        };
+        if !granted {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+type ScopedEventRead<'a> = (AgentId, &'a Deadline, &'a Continuations);
+
+fn event_page_token(
+    items: &mut Vec<Event>,
+    request: &PageRequest,
+    resume: Option<EventPosition>,
+    encode_visible: impl FnOnce(u64) -> Result<String>,
+    scoped: Option<(&Continuations, Scope, StoreId)>,
+) -> Result<Option<PageToken>> {
+    let (seq, tag) = if items.len() > request.limit as usize {
+        items.truncate(request.limit as usize);
+        let Some(event) = items.last() else {
+            return Ok(None);
+        };
+        (event.seq, event.tag)
+    } else if let Some(resume) = resume {
+        resume
+    } else {
+        return Ok(None);
+    };
+    let token = if let Some((scans, scope, store_id)) = scoped {
+        let position = Cursor { store_id, seq, tag };
+        db::encode(&scans.issue(position, position, scope)?)?
+    } else {
+        encode_visible(seq.0)?
+    };
+    Ok(Some(PageToken(token)))
 }
 
 pub(crate) fn history(
@@ -1521,12 +1723,7 @@ pub(crate) fn history_newest_first(
 /// The statement of [`history_page`]. Newest first orders by `seq`
 /// descending; a continuation (newest first only) also bounds `seq`; a time
 /// `since` also bounds `at`.
-pub(crate) fn history_sql(
-    newest_first: bool,
-    continuation: bool,
-    since_at: bool,
-    member: Option<AgentId>,
-) -> String {
+pub(crate) fn history_sql(newest_first: bool, continuation: bool, since_at: bool) -> String {
     let mut sql = String::from(
         "SELECT seq,tag,at,board_id,item_id,actor,actor_name,actor_parent,via,surface,redacted,kind,data FROM events WHERE item_id=? AND seq>? AND kind<>'owner_activity' AND NOT (kind='item_board_changed' AND json_extract(data,'$.departure')=1)",
     );
@@ -1535,9 +1732,6 @@ pub(crate) fn history_sql(
     }
     if since_at {
         sql.push_str(" AND at>=?");
-    }
-    if member.is_some() {
-        sql.push_str(EVENT_SCOPE_PREDICATE);
     }
     sql.push_str(if newest_first {
         " ORDER BY seq DESC LIMIT ?"
@@ -1554,16 +1748,31 @@ pub(crate) fn history_page(
     since: Option<ActivitySince>,
     request: &PageRequest,
     newest_first: bool,
-    member: Option<AgentId>,
+    access: Option<ScopedEventRead<'_>>,
 ) -> Result<Page<Event>> {
+    let member = access.map(|(member, _, _)| member);
     if let Some(member) = member {
-        item_for_member(conn, &ItemRef::Id(item), member)?;
+        hosted_item(conn, &ItemRef::Id(item), member)?;
     }
     let bound = since.as_ref().map(|since| match since {
         ActivitySince::Cursor(cursor) => NewestSince::Cursor(*cursor),
         ActivitySince::Timestamp(at) => NewestSince::At(at.0),
     });
-    let token_seq: Option<u64> = if newest_first {
+    let scoped = access.map(|(member, _, scans)| {
+        (
+            scans,
+            Scope::History(member, item, since, newest_first),
+            timeline,
+        )
+    });
+    let private = scoped
+        .as_ref()
+        .map(|(scans, scope, _)| scans.page_after(conn, timeline, request, scope))
+        .transpose()?
+        .flatten();
+    let token_seq: Option<u64> = if private.is_some() {
+        private
+    } else if newest_first {
         newest_token(request, NewestRead::History, item, bound)?
     } else {
         token(request)?
@@ -1578,70 +1787,64 @@ pub(crate) fn history_page(
         Some(ActivitySince::Timestamp(at)) => since_at = Some(at.0),
         None => {}
     }
-    let after = if newest_first {
-        since_seq
-    } else {
-        token_seq.unwrap_or(0).max(since_seq)
-    };
-    let sql = history_sql(
-        newest_first,
-        newest_first && token_seq.is_some(),
-        since_at.is_some(),
+    let head = db::head(conn, timeline)?;
+    let (mut items, resume) = read_event_rows(
+        conn,
+        request.limit + 1,
         member,
-    );
-    let mut values: Vec<Value> = vec![
-        item.to_string().into(),
-        i64::try_from(after).map_err(db::invalid)?.into(),
-    ];
-    if newest_first && let Some(before) = token_seq {
-        values.push(i64::try_from(before).map_err(db::invalid)?.into());
+        false,
+        newest_first,
+        access.map(|(_, deadline, _)| deadline),
+        |position, batch| {
+            let after = if newest_first {
+                since_seq
+            } else {
+                position.or(token_seq).unwrap_or(0).max(since_seq)
+            };
+            let before = newest_first.then(|| position.or(token_seq)).flatten();
+            let sql = history_sql(newest_first, before.is_some(), since_at.is_some());
+            let mut values: Vec<Value> = vec![item.to_string().into(), db::integer(after)?.into()];
+            if let Some(before) = before {
+                values.push(db::integer(before)?.into());
+            }
+            if let Some(at) = since_at {
+                values.push(at.into());
+            }
+            values.push(batch.into());
+            Ok((sql, values))
+        },
+    )?;
+    if member.is_none() {
+        attachments::hydrate_comment_events(conn, &mut items, None)?;
     }
-    if let Some(at) = since_at {
-        values.push(at.into());
-    }
-    if let Some(member) = member {
-        scope_params(&mut values, member);
-    }
-    values.push(i64::from(request.limit + 1).into());
-    let mut statement = conn.prepare(&sql).map_err(db::error)?;
-    let rows = statement
-        .query_map(rusqlite::params_from_iter(values), event_row)
-        .map_err(db::error)?;
-    let mut items = rows
-        .map(|row| event(row.map_err(db::error)?))
-        .collect::<Result<Vec<_>>>()?;
-    attachments::hydrate_comment_events(conn, &mut items, member)?;
-    let more = items.len() > usize::try_from(request.limit).map_err(db::invalid)?;
-    items.truncate(usize::try_from(request.limit).map_err(db::invalid)?);
-    let next = if more {
-        items
-            .last()
-            .map(|event| {
-                if newest_first {
-                    db::encode(&newest(event.seq.0, NewestRead::History, item, bound))
-                } else {
-                    db::encode(&event.seq.0)
-                }
-                .map(PageToken)
-            })
-            .transpose()?
-    } else {
-        None
-    };
+    let next = event_page_token(
+        &mut items,
+        request,
+        resume,
+        |seq| {
+            if newest_first {
+                db::encode(&newest(seq, NewestRead::History, item, bound))
+            } else {
+                db::encode(&seq)
+            }
+        },
+        scoped,
+    )?;
     Ok(Page {
         items,
         next,
-        cursor: db::head(conn, timeline)?,
+        cursor: head,
     })
 }
 
 pub(crate) fn activity(
     conn: &Connection,
     timeline: StoreId,
-    query: &ActivityQuery,
+    mut query: ActivityQuery,
     request: &PageRequest,
-    member: Option<AgentId>,
+    access: Option<ScopedEventRead<'_>>,
 ) -> Result<Page<Event>> {
+    let member = access.map(|(member, _, _)| member);
     if let Some(member) = member {
         match query.scope {
             ActivityScope::Board(board) => {
@@ -1650,14 +1853,27 @@ pub(crate) fn activity(
                 }
             }
             ActivityScope::Item(item) => {
-                item_for_member(conn, &ItemRef::Id(item), member)?;
+                hosted_item(conn, &ItemRef::Id(item), member)?;
             }
             ActivityScope::Project(project) => {
-                item_for_member(conn, &ItemRef::Id(ItemId::Project(project)), member)?;
+                hosted_item(conn, &ItemRef::Id(ItemId::Project(project)), member)?;
             }
         }
     }
-    let after: Option<u64> = token(request)?;
+    query.kinds.sort_unstable_by_key(|kind| *kind as u8);
+    query.kinds.dedup();
+    let scoped =
+        access.map(|(member, _, scans)| (scans, Scope::Activity(member, query.clone()), timeline));
+    let private = scoped
+        .as_ref()
+        .map(|(scans, scope, _)| scans.page_after(conn, timeline, request, scope))
+        .transpose()?
+        .flatten();
+    let after: Option<u64> = if private.is_some() {
+        private
+    } else {
+        token(request)?
+    };
     let mut since_seq = 0;
     let mut since_at = None;
     match query.since {
@@ -1726,39 +1942,35 @@ pub(crate) fn activity(
         mentions: include_mentions,
         waiting: include_waiting,
         relations: include_relations,
-        member,
     };
-    let (sql, values) = activity_sql(
-        query,
-        after,
-        since_seq,
-        since_at,
-        &kinds,
-        extra_filters,
+    let head = db::head(conn, timeline)?;
+    let (mut items, resume) = read_event_rows(
+        conn,
         request.limit + 1,
+        member,
+        false,
+        true,
+        access.map(|(_, deadline, _)| deadline),
+        |position, batch| {
+            activity_sql(
+                &query,
+                position.or(after),
+                since_seq,
+                since_at,
+                &kinds,
+                extra_filters,
+                batch,
+            )
+        },
     )?;
-    let mut statement = conn.prepare(&sql).map_err(db::error)?;
-    let rows = statement
-        .query_map(rusqlite::params_from_iter(values), event_row)
-        .map_err(db::error)?;
-    let mut items = rows
-        .map(|row| event(row.map_err(db::error)?))
-        .collect::<Result<Vec<_>>>()?;
-    attachments::hydrate_comment_events(conn, &mut items, member)?;
-    let more = items.len() > usize::try_from(request.limit).map_err(db::invalid)?;
-    items.truncate(usize::try_from(request.limit).map_err(db::invalid)?);
-    let next = if more {
-        items
-            .last()
-            .map(|event| db::encode(&event.seq.0).map(PageToken))
-            .transpose()?
-    } else {
-        None
-    };
+    if member.is_none() {
+        attachments::hydrate_comment_events(conn, &mut items, None)?;
+    }
+    let next = event_page_token(&mut items, request, resume, |seq| db::encode(&seq), scoped)?;
     Ok(Page {
         items,
         next,
-        cursor: db::head(conn, timeline)?,
+        cursor: head,
     })
 }
 
@@ -1773,7 +1985,6 @@ struct ActivityExtraFilters {
     mentions: bool,
     waiting: bool,
     relations: bool,
-    member: Option<AgentId>,
 }
 
 fn activity_sql(
@@ -1783,19 +1994,15 @@ fn activity_sql(
     since_at: Option<i64>,
     kinds: &[&str],
     extra_filters: ActivityExtraFilters,
-    fetch_limit: u32,
+    fetch_limit: i64,
 ) -> Result<(String, Vec<Value>)> {
     const PROJECTION: &str =
         "seq,tag,at,board_id,item_id,actor,actor_name,actor_parent,via,surface,redacted,kind,data";
     let mut sql;
     let mut values;
     let limit = |sql: &mut String, values: &mut Vec<Value>| {
-        if let Some(member) = extra_filters.member {
-            sql.push_str(EVENT_SCOPE_PREDICATE);
-            scope_params(values, member);
-        }
         sql.push_str(" ORDER BY seq DESC LIMIT ?");
-        values.push(i64::from(fetch_limit).into());
+        values.push(fetch_limit.into());
     };
     match &query.scope {
         ActivityScope::Board(board) => {
@@ -1857,7 +2064,7 @@ fn activity_sql(
                 "WITH matching AS (SELECT * FROM ({project_arm}) UNION SELECT * FROM ({from_project_arm})) SELECT {PROJECTION} FROM matching ORDER BY seq DESC LIMIT ?"
             );
             project_values.extend(from_project_values);
-            project_values.push(i64::from(fetch_limit).into());
+            project_values.push(fetch_limit.into());
             values = project_values;
         }
     }
@@ -2684,6 +2891,6 @@ pub fn activity_sql_without_extra_filters(
         since_at,
         kinds,
         ActivityExtraFilters::default(),
-        fetch_limit,
+        i64::from(fetch_limit),
     )
 }

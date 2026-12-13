@@ -877,6 +877,28 @@ async fn member_scoped_reads(store: &Arc<dyn Store>) -> CaseResult {
     }
     store.set_admin_grants_only(false);
     assert_scoped_reads_denied(store.as_ref(), target, &item_ref, member).await;
+    for newest_first in [false, true] {
+        assert_opaque(
+            &store
+                .item_history_for_member(item.id, None, PageRequest::first(), newest_first, member)
+                .await,
+            "item",
+        );
+    }
+    assert_opaque(
+        &store
+            .activity_for_member(
+                board_core::ActivityQuery {
+                    scope: board_core::ActivityScope::Item(item.id),
+                    kinds: Vec::new(),
+                    since: None,
+                },
+                PageRequest::first(),
+                member,
+            )
+            .await,
+        "item",
+    );
     assert_remaining_reads_denied(store.as_ref(), target, attachment.id, member).await;
     for (newest_first, page) in continuations {
         assert_opaque(&page_for(&item_ref, page, newest_first).await, "item");
@@ -3406,6 +3428,7 @@ pub async fn status_category_completion_contract(store: Arc<dyn Store>) -> CaseR
             item,
             fields,
             changes,
+            ..
         } if item.id == open.id && fields == &["status_category"] => Some((item, changes)),
         _ => None,
     });
@@ -3434,6 +3457,7 @@ pub async fn status_category_completion_contract(store: Arc<dyn Store>) -> CaseR
                 item,
                 fields,
                 changes,
+                ..
             } if fields == &["status_category"] => Some((item, fields, changes)),
             _ => None,
         })
@@ -3471,6 +3495,7 @@ pub async fn status_category_completion_contract(store: Arc<dyn Store>) -> CaseR
                 item,
                 fields,
                 changes,
+                ..
             } if item.id == open.id && fields == &["status_category"] => Some((item, changes)),
             _ => None,
         });
@@ -3496,7 +3521,7 @@ pub async fn status_category_completion_contract(store: Arc<dyn Store>) -> CaseR
     assert_eq!(review_card.version, reopened.version);
     assert!(category_only.events.iter().any(|event| matches!(
         &event.body,
-        EventBody::ItemUpdated { item, fields, changes: None }
+        EventBody::ItemUpdated { item, fields, changes: None, .. }
             if item.id == open.id
                 && item.version == reopened.version
                 && item.status_category == Some(StatusCategory::Review)
@@ -3631,7 +3656,7 @@ pub async fn status_category_completion_contract(store: Arc<dyn Store>) -> CaseR
         EventBody::ItemUpdated {
             item,
             fields,
-            changes: Some(changes),
+            changes: Some(changes), ..
         } if item.id == relation_duplicate.id
             && item.completed_at.is_none()
             && fields == &["status_category", "completed_at", "relations"]

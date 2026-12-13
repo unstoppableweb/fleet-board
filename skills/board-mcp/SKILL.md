@@ -56,6 +56,13 @@ A toolset decides only what is listed. It grants nothing: the daemon checks ever
   and event streams show only events covered by your current board grants.
   HTTP MCP task waits and board statistics remain unavailable.
 
+- The budgeted hosted MCP reads are `board_events_after` (`events_after`),
+  `board_item_history` (`item_history`), and `board_activity` (`activity`).
+  If `details.reason` is `query_busy`, wait briefly and retry the same read.
+  If it is `query_budget`, start a narrower read. Limit polling to a board
+  or item, or give history or activity a more recent `since` bound.
+  If an older-page token returns `snapshot_required`, restart at the first page.
+
 - A tool's structured result is exactly the daemon's RPC result (what `board --json` prints), including `cursor` and `replayed`. The text content is the same JSON.
 - **When you have unread messages**, a result also carries `board: N unread messages; call board_inbox_list` and `_meta["dev.fleet-board/unread"]`. Nothing is marked read until you read it. The notice is best effort: when the count is slow or fails, a result comes without it, and a later result carries it.
 - A daemon refusal is a **tool error** (`isError: true`) whose structured content is `{error: {code, message, details, retryable}}`: `invalid_request`, `unauthorized`, `forbidden`, `not_found`, `conflict` (with `details.reason`), `snapshot_required`, `rate_limited`, `timeout`, `unavailable`. `retryable: true` means try again (with the same `idempotency_key`). `unavailable` with `details.read_first: true` (and `retryable: false`) means a delete removed or replaced the stored result of your keyed retry: read the current state before you call again, because a resend can create again what the delete removed. `timeout` means the outcome is unknown: retry with the same key, or check state first.
@@ -108,7 +115,7 @@ A daemon started with `boardd --mcp-events` also serves the MCP Events draft (pi
 If `board_events_after` returns `snapshot_required: true`, read a new snapshot before you apply more events. A hosted HTTP `events/stream` can close when board access changes. Reconnect with the last cursor and read a new snapshot if the response reports a gap.
 If a selected board grant ends, a hosted HTTP stream resume returns `not_found` before it activates.
 
-For `board_events_after`, use `has_more` when the reply includes it. If it is true, call again with the returned cursor, even if `events` is empty. If it is absent, use the full-page rule. For `events/poll`, use `hasMore` even if the page is empty.
+For `board_events_after`, use `has_more` when the reply includes it. If it is true, call again with the returned cursor and the same selectors. If it is absent, use the full-page rule. For `events/poll`, use `hasMore` even if the page is empty.
 Board event polling and streaming accept up to 200 board selectors, including repeats.
 
 `board_events_after` (board events) and `board_inbox_after` (your private inbox events) page through changes after a cursor, for clients that cannot hold a wait open. Keep the returned cursor. `board_inbox_after` skips event kinds that the daemon does not know, so a batch can be empty and still move the cursor. When the result has `more: true`, call again at once with the returned cursor. `more` has a meaning only when the daemon's manifest announces the feature `inbox.more`: then, when `more` is absent, you read to the end, so wait before the next poll. A daemon without that feature never sends `more`: after a full page (as many events as your `limit`, 100 when you give none), call again at once, because more events can follow; wait only after a page that is not full. `snapshot_required` means the log behind the cursor is gone: re-read state and use its new cursor.

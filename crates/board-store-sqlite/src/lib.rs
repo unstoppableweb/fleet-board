@@ -6,6 +6,7 @@
 mod attachments;
 mod budget;
 mod comment_edits;
+mod continuations;
 mod db;
 mod delivery;
 mod group;
@@ -301,6 +302,7 @@ pub struct SqliteStore {
     feed: broadcast::Sender<Arc<Event>>,
     inbox_feed: broadcast::Sender<Arc<board_core::InboxEvent>>,
     readers: Arc<Mutex<Vec<Connection>>>,
+    scan_continuations: Arc<continuations::Continuations>,
     permits: Arc<Semaphore>,
     /// A budgeted page holds one of these and one of `permits`.
     query_permits: Arc<Semaphore>,
@@ -393,7 +395,6 @@ impl SqliteStore {
             read.execute_batch("PRAGMA foreign_keys=ON;")
                 .map_err(db::error)?;
             query::register_functions(&read)?;
-            queries::register_event_scope(&read)?;
             readers.push(read);
         }
         let (feed, _) = broadcast::channel(board_store::EVENT_FEED_CAPACITY);
@@ -459,6 +460,7 @@ impl SqliteStore {
             inbox_feed,
             admin_grants_only,
             readers: Arc::new(Mutex::new(readers)),
+            scan_continuations: Arc::default(),
             permits: Arc::new(Semaphore::new(READERS)),
             query_permits: Arc::new(Semaphore::new(QUERY_READERS)),
             stats_permits: Arc::new(Semaphore::new(STATS_READERS)),
@@ -564,7 +566,7 @@ impl SqliteStore {
         let readers = Arc::clone(&self.readers);
         let store_id = self.store_id;
         let expiry = deadline.expiry();
-        let value = tokio::task::spawn_blocking(move || -> Result<T> {
+        let (value, progress) = tokio::task::spawn_blocking(move || -> Result<(T, bool)> {
             let _permits = (permit, query_permit);
             let connection = readers
                 .lock()
@@ -584,18 +586,24 @@ impl SqliteStore {
             let mut armed = budget::Armed::install(connection, &deadline)?;
             let tx = armed.connection().transaction().map_err(db::error)?;
             let value = f(&tx, store_id, &deadline).map_err(|e| deadline.explain(e))?;
-            // A page that ends after its deadline fails too: the handler
-            // does not see short statements or the card decode.
-            deadline.check(budget::Step::End, &tx)?;
+            // A hosted event page can keep the rows it finished authorizing and hydrating.
+            let progress = deadline.has_event_progress();
+            let end = deadline.check(budget::Step::End, &tx);
+            if !progress {
+                end?;
+            }
             tx.commit().map_err(db::error)?;
-            // The commit can be late too: no success after the deadline.
-            deadline.check(budget::Step::Commit, armed.connection())?;
-            Ok(value)
+            let commit = deadline.check(budget::Step::Commit, armed.connection());
+            if !progress {
+                commit?;
+            }
+            Ok((value, progress))
         })
         .await
         .map_err(|e| StoreError::Internal(e.to_string()))??;
-        // So can the hand-back from the blocking thread.
-        expiry.check()?;
+        if !progress {
+            expiry.check()?;
+        }
         Ok(value)
     }
 
@@ -1526,7 +1534,7 @@ pub mod test_support {
 
     /// The statement of an item history read, for the plan test.
     pub fn history_sql(newest_first: bool, continuation: bool, since_at: bool) -> String {
-        crate::queries::history_sql(newest_first, continuation, since_at, None)
+        crate::queries::history_sql(newest_first, continuation, since_at)
     }
     pub use rusqlite::Connection;
     pub use rusqlite::hooks::{AuthAction, AuthContext, Authorization};

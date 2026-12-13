@@ -232,6 +232,10 @@ pub fn concurrent_event_order_contract(new: NewFixture<'_>) -> TestResult {
     conformance_case(new, conformance::concurrent_event_order_contract)
 }
 
+pub fn hosted_event_scan_continuation_contract(new: NewFixture<'_>) -> TestResult {
+    conformance_case(new, conformance::hosted_event_scan_continuation_contract)
+}
+
 /// Two handles on one workspace stand for two processes. A test trigger
 /// stops each writer at its board's first event, before its commit, on its
 /// own advisory lock (4242 for `race-one`, 4243 for `race-two`). Writer 2
@@ -419,6 +423,23 @@ pub fn lost_sessions_reconnect_and_revalidate(new: NewFixture<'_>) -> TestResult
         expect!(write, Err(StoreError::Unavailable(text)) if text.contains("store_id"));
         let read = until_ok(7, || store.head()).await;
         expect!(read, Err(StoreError::Unavailable(text)) if text.contains("store_id"));
+        Ok(())
+    })
+}
+
+/// Both event readers refuse a membership predicate until PostgreSQL can apply it.
+pub fn member_event_filter_fails_closed(new: NewFixture<'_>) -> TestResult {
+    let (_workspace, store) = workspace(new)?;
+    let start = board_core::Cursor::start(store.store_id());
+    let filter = EventFilter {
+        member: Some(board_core::AgentId::new()),
+        ..EventFilter::default()
+    };
+    run(async {
+        let plain = store.events_after(&start, &filter, 10).await;
+        expect!(plain, Err(StoreError::Unavailable(_)));
+        let budgeted = store.events_after_budgeted(&start, &filter, 10).await;
+        expect!(budgeted, Err(StoreError::Unavailable(_)));
         Ok(())
     })
 }

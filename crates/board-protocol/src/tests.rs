@@ -1680,6 +1680,7 @@ fn event_envelopes() -> Vec<EventEnvelope> {
                     target_expired: true,
                 },
             ]),
+            dependency_recount_boards: Vec::new(),
         },
         EventBody::ItemMoved {
             item: card.clone(),

@@ -8,7 +8,7 @@ use std::{
     },
 };
 
-use board_core::{BoardId, Cursor, Event, EventBody, Seq, StoreId};
+use board_core::{BoardId, Cursor, Event, Seq, StoreId};
 use board_store::{EventFeed, EventFilter, FeedError, Store, StoreError};
 use futures::{Stream, StreamExt, stream};
 
@@ -227,7 +227,11 @@ impl Subscription {
                         let page_size = usize::try_from(REPLAY_PAGE_SIZE).unwrap_or(usize::MAX);
                         self.replay.extend(events.into_iter().take(page_size));
                     }
-                    Err(StoreError::SnapshotRequired) => {
+                    Err(
+                        StoreError::SnapshotRequired
+                        | StoreError::QueryBudget(_)
+                        | StoreError::QueryBusy(_),
+                    ) => {
                         return self.reset_to_head("head_after_replay_reset").await;
                     }
                     Err(error) => {
@@ -262,19 +266,7 @@ impl Subscription {
                         return Some(HubItem::Reset(self.cursor));
                     }
                     if let Some(grants) = &mut self.grants {
-                        match &event.body {
-                            EventBody::MemberJoined {
-                                board_id, agent, ..
-                            } if Some(agent.id) == self.filter.member => {
-                                grants.insert(*board_id);
-                            }
-                            EventBody::MemberLeft {
-                                board_id, agent, ..
-                            } if Some(agent.id) == self.filter.member => {
-                                grants.remove(board_id);
-                            }
-                            _ => {}
-                        }
+                        self.filter.update_grants(grants, &event);
                         if event.board.is_none_or(|board| !grants.contains(&board)) {
                             continue;
                         }
@@ -520,6 +512,7 @@ mod tests {
         events: Mutex<Vec<Arc<Event>>>,
         replay_gates: Mutex<VecDeque<Arc<ReplayGate>>>,
         head_gates: Mutex<VecDeque<Arc<HeadGate>>>,
+        replay_errors: Mutex<VecDeque<StoreError>>,
     }
 
     impl fmt::Debug for TestStore {
@@ -540,7 +533,15 @@ mod tests {
                 events: Mutex::new(Vec::new()),
                 replay_gates: Mutex::new(VecDeque::new()),
                 head_gates: Mutex::new(VecDeque::new()),
+                replay_errors: Mutex::new(VecDeque::new()),
             }
+        }
+
+        fn fail_replay(&self, error: StoreError) {
+            self.replay_errors
+                .lock()
+                .expect("replay error lock is not poisoned")
+                .push_back(error);
         }
 
         fn arm_replay(&self, gate: Arc<ReplayGate>) {
@@ -1619,6 +1620,14 @@ mod tests {
             }
 
             self.check_cursor(cursor).await?;
+            if let Some(error) = self
+                .replay_errors
+                .lock()
+                .expect("replay error lock is not poisoned")
+                .pop_front()
+            {
+                return Err(error);
+            }
             let limit = usize::try_from(limit).expect("u32 fits usize on supported targets");
             Ok(self
                 .events
@@ -1768,6 +1777,29 @@ mod tests {
         }
         assert!(subscription.next().await.is_none());
         assert_eq!(hub.subscribers(), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn replay_read_limits_emit_one_reset_then_close() {
+        for error in [
+            StoreError::QueryBusy("no query permit".into()),
+            StoreError::QueryBudget("query budget used".into()),
+        ] {
+            let store = Arc::new(TestStore::new());
+            store.append(None, None);
+            store.fail_replay(error);
+            let hub = EventHub::new(store.clone());
+            let mut subscription = Box::pin(
+                hub.subscribe(EventFilter::default(), Some(Cursor::start(store.store_id))),
+            );
+
+            match subscription.next().await {
+                Some(HubItem::Reset(cursor)) => assert_eq!(cursor, store.current_head()),
+                other => panic!("expected one reset, got {other:?}"),
+            }
+            assert!(subscription.next().await.is_none());
+            assert_eq!(hub.subscribers(), 0);
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -83,6 +83,31 @@ describe("EventStream", () => {
     }
   });
 
+  it("keeps polling with a private cursor until it has a durable event cursor", async () => {
+    vi.useFakeTimers();
+    const privateCursor = "dbs_a.9223372036854775808.t";
+    const durable = "dbs_a.5.t";
+    const request = vi.fn(async (name: string, _options: LockOptions, use: LockGrantedCallback<Promise<boolean>>) =>
+      use(Date.now() >= 5000 ? { name, mode: "exclusive" } : null));
+    vi.setSystemTime(0);
+    vi.stubGlobal("navigator", { locks: { request } });
+    const poll = vi.fn(async () => ({ events: [], cursor: Date.now() < 9000 ? privateCursor : durable }));
+    const fetch = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) => new Response(": heartbeat\n\n"));
+    const handlers = { event: vi.fn(), reset: vi.fn(), state: vi.fn(), unauthorized: vi.fn() };
+    const stream = new EventStream({ token: "test", after: "dbs_a.3.t", poll, fetch, handlers });
+    try {
+      await vi.advanceTimersByTimeAsync(8000);
+      expect(fetch).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(10000);
+      expect(fetch.mock.calls.length).toBeGreaterThan(0);
+      expect(vi.mocked(fetch).mock.calls[0]?.[1]?.headers).toMatchObject({ "Last-Event-ID": durable });
+    } finally {
+      stream.close();
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("releases its stream slot and polls from the last event after SSE stops", async () => {
     let held = false;
     const request = vi.fn(async (name: string, _options: LockOptions, use: LockGrantedCallback<Promise<boolean>>) => {

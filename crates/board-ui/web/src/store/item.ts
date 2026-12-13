@@ -297,6 +297,7 @@ export class ItemStore {
   private levelsWanted = -1;
   /** The cursor seq and item version of the read the dependency (and dependent) rows came from (-1: none). */
   private depsSeq = -1;
+  private depCountSeq = -1;
   private depsVersion = -1;
   /** The title and description mentions as read, with the texts they are for. */
   private mentionTitle = "";
@@ -422,6 +423,7 @@ export class ItemStore {
     this.filesCount = item.attachment_count ?? 0;
     this.filesCountSeq = cursorSeq(cursor);
     this.activitySeq = cursorSeq(cursor);
+    this.depCountSeq = this.activitySeq;
     this.comments.reset();
     this.history.reset();
     this.attachments.reset();
@@ -642,6 +644,8 @@ export class ItemStore {
    * show a stale title or status: the controller re-reads the item).
    */
   concernsDependency(event: EventEnvelope): boolean {
+    const data = event.data;
+    if (event.item === this.id && isRecord(data) && Array.isArray(data.dependency_recount_boards)) return true;
     const id = this.dependencyEventItem(event);
     if (id === undefined) return false;
     if (this.listsDependency(id)) return true;
@@ -672,7 +676,7 @@ export class ItemStore {
       if (card !== undefined && card.id === this.id) {
         const fields = Array.isArray(data.fields) ? data.fields : [];
         if (event.kind === "item_updated" && isCategoryOnly(fields)) this.mergeCategory(card);
-        else this.mergeCard(card, event.seq);
+        else this.mergeCard(card, event.seq, data.dependency_counts_omitted === true);
         if (event.kind === "item_updated" && fields.some((field) => DETAIL_FIELDS.has(String(field))) && card.version > this.textVersion) {
           this.textWanted = Math.max(this.textWanted, card.version);
         }
@@ -841,13 +845,21 @@ export class ItemStore {
    * source about the same owner stays (it moves without a version bump);
    * an equal or older version can still bring a newer `owner_active_at`.
    */
-  private mergeCard(card: ItemCard, seq?: number): void {
-    const held = this.currentCard;
+  private mergeCard(card: ItemCard, seq?: number, omitted = false): void {
+    let held = this.currentCard;
+    if (!omitted && seq !== undefined && seq > this.depCountSeq) {
+      this.depCountSeq = seq;
+      if (held !== null && (held.dep_count !== card.dep_count || held.open_deps !== card.open_deps)) {
+        this.currentCard = held = { ...held, dep_count: card.dep_count, open_deps: card.open_deps };
+      }
+    } else if (held !== null) {
+      card = { ...card, dep_count: held.dep_count, open_deps: held.open_deps };
+    }
     const sameOwner = held !== null && card.owner !== undefined && held.owner?.id === card.owner.id;
     if (held === null || card.version > held.version) {
       // Counters are not part of the version: keep the freshest count.
       let next = card;
-      if (sameOwner && held.owner_active_at !== undefined) {
+      if (sameOwner && held?.owner_active_at !== undefined) {
         const keep = seq === undefined ? (card.owner_active_at ?? 0) < held.owner_active_at : this.activitySeq > seq;
         if (keep) next = { ...card, owner_active_at: held.owner_active_at };
       }

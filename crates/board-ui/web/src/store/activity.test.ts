@@ -106,6 +106,22 @@ describe("ActivityFeed", () => {
     expect(calls).toHaveLength(2);
   });
 
+  it("retries expired activity pagination from the first page", async () => {
+    const { rpc, calls } = fakeRpc();
+    const feed = new ActivityFeed(rpc, "brd_b");
+    const initial = feed.load();
+    calls[0]?.resolve(page([event(3, "item_updated")], 3, "expired"));
+    await initial;
+    const older = feed.loadMore();
+    calls[1]?.reject(new ApiError({ code: "snapshot_required", message: "Reload", retryable: false }, 410));
+    await older;
+    const retry = feed.retry();
+    expect(calls[2]?.params.after).toBeUndefined();
+    calls[2]?.resolve(page([event(4, "item_moved")], 4));
+    await retry;
+    expect(seqs(feed)).toEqual([4]);
+  });
+
   it("sends the kind filter and starts over when it changes; an older epoch's answer is dropped", async () => {
     const { rpc, calls } = fakeRpc();
     const feed = new ActivityFeed(rpc, "brd_b");

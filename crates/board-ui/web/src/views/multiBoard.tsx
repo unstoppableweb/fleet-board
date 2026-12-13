@@ -5,6 +5,7 @@ import { isApiError, type ApiClient } from "../api/client";
 import { EventStream, type ConnectionState } from "../api/sse";
 import {
   cursorSeq,
+  isPrivateCursor,
   CROSS_BOARD_DEPENDENCIES_FEATURE,
   ITEM_DUE_FEATURE,
   ITEM_FIELDS_FEATURE,
@@ -20,6 +21,7 @@ import { allowsBoardSelfJoin, hasAttachments, hasDependencies, hasSubscriptionLe
 import { waitingEntry, type Identity } from "../session";
 import type { BoardController } from "../store/controller";
 import { ItemPanel } from "./BoardView";
+import { allBoards } from "./BoardPicker";
 import type { View } from "./bridge";
 import type { PageWalk } from "./itemOpener";
 import type { PresenceUi } from "./Presence";
@@ -62,6 +64,8 @@ export class MultiBoardStream<E extends BoardEntry> {
   private readonly awaiting = new Set<E>();
   private readonly taps = new Set<(event: EventEnvelope) => void>();
   private readonly reloads = new Map<E, Set<() => void>>();
+  private grantCheck?: ReturnType<typeof setTimeout>;
+  private grantedBoards?: Set<string>;
   private restartQueued = false;
   private disposed = false;
 
@@ -125,6 +129,7 @@ export class MultiBoardStream<E extends BoardEntry> {
 
   dispose(): void {
     this.disposed = true;
+    this.cancelGrantChecks();
     this.stream?.close();
     this.stream = null;
   }
@@ -133,31 +138,38 @@ export class MultiBoardStream<E extends BoardEntry> {
     if (this.stream !== null) this.position = this.stream.resumePoint;
     this.stream?.close();
     this.stream = null;
+    const entries = [...this.opts.entries.values()];
+    const hosted = this.opts.poll && !allowsBoardSelfJoin(this.opts.client.manifest?.features);
+    if (hosted) this.scheduleGrantCheck();
     const ready: E[] = [];
-    for (const entry of this.opts.entries.values()) {
+    for (const entry of entries) {
       if (!entry.controller.isDisposed && !entry.controller.store.boardDeleted && entry.controller.store.cursor !== null && !this.awaiting.has(entry)) {
         ready.push(entry);
       }
     }
     let after = this.position;
+    // A private polling continuation has no comparable event sequence.
+    const rewind = this.fresh.size > 0 && after !== null && isPrivateCursor(after);
+    if (rewind) after = null;
     for (const entry of ready) {
       const cursor = entry.controller.store.cursor;
-      if (cursor !== null && (after === null || (this.fresh.has(entry) && cursorSeq(cursor) < cursorSeq(after)))) after = cursor;
+      if (cursor !== null && (after === null || ((rewind || this.fresh.has(entry)) && cursorSeq(cursor) < cursorSeq(after)))) after = cursor;
     }
     this.fresh.clear();
     if (ready.length === 0 || after === null) return;
     this.position = after;
-    const boards = ready.map((entry) => entry.id);
-    // The daemon accepts at most 200 selectors. Local views can filter the all-board stream.
-    const localFilter = boards.length > 200 && allowsBoardSelfJoin(this.opts.client.manifest?.features) ? new Set(boards) : null;
-    const query = localFilter === null ? boards.map((id) => `board=${encodeURIComponent(id)}`).join("&") : "";
+    const possible = hosted ? entries : ready;
+    // The daemon scopes an unfiltered hosted stream to current grants.
+    const boards = possible.length > 200 ? [] : ready.map((entry) => entry.id);
+    const localFilter = boards.length === 0 ? new Set(possible.map((entry) => entry.id)) : null;
+    const query = boards.map((id) => `board=${encodeURIComponent(id)}`).join("&");
     const presenceStream = this.opts.presence !== null && !this.opts.hasInbox;
     this.stream = new EventStream({
       token: this.opts.client.token,
       resetOnSelectorNotFound: true,
       path: query === "" ? "/api/v1/events" : `/api/v1/events?${query}`,
       after,
-      ...(this.opts.poll ? { poll: (cursor: string, limit: number, signal: AbortSignal) => this.opts.client.rpc("events_after", { after: cursor, boards: localFilter === null ? boards : [], limit, budgeted: true }, signal) } : {}),
+      ...(this.opts.poll ? { poll: (cursor: string, limit: number, signal: AbortSignal) => this.opts.client.rpc("events_after", { after: cursor, boards, limit, budgeted: true }, signal) } : {}),
       presence: presenceStream,
       handlers: {
         ...(presenceStream && this.opts.presence !== null ? this.opts.presence.handlers : {}),
@@ -168,7 +180,17 @@ export class MultiBoardStream<E extends BoardEntry> {
         event: (envelope) => {
           if (localFilter !== null && (envelope.board === undefined || !localFilter.has(envelope.board))) return;
           const entry = envelope.board === undefined ? undefined : this.opts.entries.get(envelope.board);
-          if (entry !== undefined) entry.controller.applyEvent(envelope);
+          if (entry !== undefined) {
+            const self = this.opts.client.agent?.id;
+            if (hosted && envelope.kind === "member_joined" && self !== undefined &&
+                envelope.seq > entry.controller.store.lastSeq &&
+                (envelope.data as { agent?: { id?: string } } | null)?.agent?.id === self) {
+              const grants = new Set(this.grantedBoards ?? entries.map((entry) => entry.id));
+              grants.add(entry.id);
+              this.applyGrants(grants);
+            }
+            if (entry.controller.store.cursor !== null) entry.controller.applyEvent(envelope);
+          }
           this.opts.onEvent(envelope, entry);
           for (const tap of this.taps) {
             try {
@@ -184,6 +206,7 @@ export class MultiBoardStream<E extends BoardEntry> {
           this.position = null;
           this.fresh.clear();
           for (const entry of this.opts.entries.values()) {
+            if (entry.controller.store.boardDeleted && this.grantedBoards?.has(entry.id) === false) continue;
             this.awaiting.add(entry);
             void entry.controller.reset().catch(() => undefined);
           }
@@ -194,6 +217,42 @@ export class MultiBoardStream<E extends BoardEntry> {
       },
     });
   }
+  private cancelGrantChecks(): void {
+    clearTimeout(this.grantCheck);
+    this.grantCheck = undefined;
+  }
+
+  // All-board subscriptions cannot report loss of a specific selector.
+  private scheduleGrantCheck(): void {
+    this.grantCheck ??= setTimeout(async () => {
+      const check = this.grantCheck;
+      const boards = await allBoards(this.opts.client).catch(() => undefined);
+      if (this.grantCheck !== check) return;
+      this.grantCheck = undefined;
+      this.scheduleGrantCheck();
+      if (boards === undefined) return;
+      const granted = new Set(boards.map((board) => board.id));
+      const previous = this.grantedBoards ?? new Set([...this.opts.entries.values()].map((entry) => entry.id));
+      const changed = granted.size !== previous.size || [...granted].some((id) => !previous.has(id));
+      this.applyGrants(granted, changed);
+    }, 15_000);
+  }
+
+  private applyGrants(granted: Set<string>, changed = true): void {
+    this.grantedBoards = granted;
+    for (const entry of this.opts.entries.values()) {
+      const known = granted.has(entry.id);
+      if (!changed && (!known || !entry.controller.store.boardDeleted)) continue;
+      this.awaiting.add(entry);
+      void entry.controller.reset().then(() => {
+        if (known) return;
+        if (!entry.controller.store.boardDeleted) granted.add(entry.id);
+        this.queueRestart();
+      }, () => undefined);
+    }
+    if (changed) this.queueRestart();
+  }
+
 }
 
 export function createMultiBoardPanelState(client: ApiClient) {

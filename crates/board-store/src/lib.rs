@@ -582,6 +582,17 @@ pub struct EventFilter {
     pub member: Option<AgentId>,
 }
 
+/// An event page and a scoped continuation when another authorized row follows.
+#[derive(Debug)]
+pub struct EventScan {
+    /// Events retained by the store's filters.
+    pub events: Vec<Arc<Event>>,
+    /// An opaque continuation for this caller and its selectors.
+    pub continuation: Option<Cursor>,
+    /// The durable cursor that the supplied cursor resumes after.
+    pub durable_after: Cursor,
+}
+
 impl EventFilter {
     /// Whether this event invalidates a hosted subscription's selected boards.
     #[must_use]
@@ -595,6 +606,26 @@ impl EventFilter {
                 board_id, agent, ..
             } => agent.id == member && self.boards.contains(board_id),
             _ => false,
+        }
+    }
+
+    /// Updates the live membership snapshot used by all-board subscriptions.
+    pub fn update_grants(&self, grants: &mut HashSet<BoardId>, event: &Event) {
+        match &event.body {
+            board_core::EventBody::MemberJoined {
+                board_id, agent, ..
+            } if Some(agent.id) == self.member => {
+                grants.insert(*board_id);
+            }
+            board_core::EventBody::MemberLeft {
+                board_id, agent, ..
+            } if Some(agent.id) == self.member => {
+                grants.remove(board_id);
+            }
+            board_core::EventBody::BoardDeleted { board_id } => {
+                grants.remove(board_id);
+            }
+            _ => {}
         }
     }
 }
@@ -2422,6 +2453,29 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         filter: &EventFilter,
         limit: u32,
     ) -> Result<Vec<Arc<Event>>, StoreError>;
+
+    /// Reads a budgeted event page and its continuation.
+    async fn events_after_page(
+        &self,
+        cursor: &Cursor,
+        filter: &EventFilter,
+        limit: u32,
+    ) -> Result<EventScan, StoreError> {
+        Ok(EventScan {
+            events: self.events_after_budgeted(cursor, filter, limit).await?,
+            continuation: None,
+            durable_after: *cursor,
+        })
+    }
+    /// Binds a continuation to the last durable cursor in the response.
+    fn event_delivery_cursor(
+        &self,
+        continuation: Cursor,
+        _filter: &EventFilter,
+        _delivered: Cursor,
+    ) -> Result<Cursor, StoreError> {
+        Ok(continuation)
+    }
 }
 
 /// One selector for cross-board pull-request search.

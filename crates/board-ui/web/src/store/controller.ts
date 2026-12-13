@@ -32,6 +32,8 @@ export interface ControllerOptions {
   roles?: boolean;
   /** Task view: also keep the board's projects, for the project filter. */
   projectList?: boolean;
+  /** A missing board can become readable again in hosted Unified. */
+  recoverGrant?: boolean;
   /** Hosted board reads use the same not_found for a missing board and a missing grant. */
   onUnavailable?: () => void;
   /** Clock and timers, injectable for tests. */
@@ -143,6 +145,7 @@ export class BoardController {
    */
   private board: string;
   readonly kind: ItemKind;
+  private readonly recoverGrant: boolean;
   private readonly projectList: boolean;
   private readonly onUnavailable: (() => void) | undefined;
   private readonly now: () => number;
@@ -166,6 +169,7 @@ export class BoardController {
   constructor(private readonly rpc: Rpc, board: string, options: ControllerOptions = {}) {
     this.board = board;
     this.kind = options.kind ?? "task";
+    this.recoverGrant = options.recoverGrant ?? false;
     this.projectList = (options.projectList ?? false) && this.kind === "task";
     this.onUnavailable = options.onUnavailable;
     this.perStatus = options.perStatus ?? 50;
@@ -204,6 +208,15 @@ export class BoardController {
     this.resources.clear();
     this.reloadListeners.clear();
     this.moveListeners.clear();
+  }
+
+  /** Hides a board and invalidates in-flight reads until its next snapshot. */
+  suspendGrant(): void {
+    if (this.disposed) return;
+    this.epoch += 1;
+    this.snapshotLoading = false;
+    this.bufferedEvents = [];
+    this.store.markBoardDeleted();
   }
 
   /** Closes `resource` on `dispose` (at once if already disposed). */
@@ -275,7 +288,10 @@ export class BoardController {
       });
       if (epoch !== this.epoch) return;
       if (!this.acceptCursor(page.cursor, epoch)) return;
-      if (this.store.applyPage(status, request.generation, page)) this.reloadOnOverflow();
+      if (this.store.applyPage(status, request.generation, page)) {
+        this.reloadOnOverflow();
+        this.repullIncomplete(epoch, true);
+      }
     } catch (error) {
       if (epoch !== this.epoch) return;
       if (hasCode(error, "snapshot_required")) {
@@ -492,10 +508,11 @@ export class BoardController {
    * when the cursor is another store's (which reloads the board).
    */
   applyForeignCards(cards: readonly ItemCard[], cursor: Cursor): boolean {
-    if (this.disposed || this.snapshotLoading || this.store.storeId === null) return false;
+    if (this.disposed || this.store.boardDeleted || this.snapshotLoading || this.store.storeId === null) return false;
     if (!this.acceptCursor(cursor, this.epoch)) return false;
     for (const card of cards) this.store.applyHeldCard(card, cursor);
     this.reloadOnOverflow();
+    this.repullIncomplete(this.epoch, true);
     return true;
   }
 
@@ -593,11 +610,9 @@ export class BoardController {
         this.onUnavailable();
         return;
       }
-      // The id resolved once and no longer does: the board was deleted.
       if (hasCode(error, "not_found") && this.store.board() !== null) {
-        this.snapshotLoading = false;
-        this.store.markBoardDeleted();
-        this.dispose();
+        this.suspendGrant();
+        if (!this.recoverGrant) this.dispose();
         return;
       }
       if (isPermanent(error)) {
@@ -633,7 +648,12 @@ export class BoardController {
     if (effect.refreshBoard) void this.refreshBoard(this.epoch);
     if (effect.rerank !== undefined) void this.reloadRerankedColumn(effect.rerank.status, effect.rerank.generation, this.epoch);
     if (effect.reload || this.store.takeReloadRequest()) void this.startLoad().catch(() => undefined);
-    for (const id of this.store.takeIncomplete()) void this.repullConflictedItem(id, this.epoch, true);
+    const scoped = isRecord(event.data) && event.data.dependency_counts_omitted === true;
+    this.repullIncomplete(this.epoch, scoped);
+  }
+
+  private repullIncomplete(epoch: number, scoped: boolean): void {
+    for (const id of this.store.takeIncomplete()) void this.repullConflictedItem(id, epoch, true, scoped);
   }
 
   /**
@@ -652,7 +672,10 @@ export class BoardController {
       });
       if (epoch !== this.epoch) return;
       if (!this.acceptCursor(page.cursor, epoch)) return;
-      if (this.store.applyPage(status, generation, page)) this.reloadOnOverflow();
+      if (this.store.applyPage(status, generation, page)) {
+        this.reloadOnOverflow();
+        this.repullIncomplete(epoch, true);
+      }
     } catch (error) {
       if (epoch !== this.epoch) return;
       if (hasCode(error, "snapshot_required")) {
@@ -761,7 +784,7 @@ export class BoardController {
    * only by the strictly-newer version rule. Otherwise it is dropped: the
    * conflicting change's own event, and the columns' fresh pages, decide.
    */
-  private async repullConflictedItem(item: ItemId, epoch: number, incomplete = false): Promise<void> {
+  private async repullConflictedItem(item: ItemId, epoch: number, incomplete = false, scoped = false): Promise<void> {
     const mark = this.store.generationMark;
     // A read for an incomplete event is dropped only when the column that receives the card changed meanwhile.
     const columns = incomplete ? this.store.columnGenerations() : undefined;
@@ -779,7 +802,9 @@ export class BoardController {
       this.store.applyFetchedItem(result.item, result.cursor);
       this.reloadOnOverflow();
     } catch (error) {
-      if (epoch === this.epoch && hasCode(error, "snapshot_required")) await this.resetQuietly();
+      if (epoch !== this.epoch || this.disposed) return;
+      if (hasCode(error, "snapshot_required")) await this.resetQuietly();
+      else if (scoped && !isPermanent(error)) await this.startLoad().catch(() => undefined);
     }
   }
 

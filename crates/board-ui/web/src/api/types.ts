@@ -1598,3 +1598,8 @@ export function cursorSeq(cursor: Cursor): number {
   const seq = Number(parts[1]);
   return Number.isSafeInteger(seq) && seq >= 0 ? seq : 0;
 }
+
+/** Private scan cursors reserve the high bit outside the durable SQLite sequence. */
+export function isPrivateCursor(cursor: Cursor): boolean {
+  return Number(cursor.split(".")[1]) >= 2 ** 63;
+}
