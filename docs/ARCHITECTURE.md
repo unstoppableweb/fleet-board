@@ -1805,16 +1805,16 @@ Download: `GET /api/v1/attachments/{id}/content`, 200 with the bytes streamed.
   `attachment_board_quota_bytes`, `attachment_total_bytes` and
   `presence_window_secs` when configured (§3).
 - **Hosted object storage** (`GcsBlobStore` in `board-blob`). This backend
-  uses the Google Cloud Storage JSON API over HTTPS. It accepts plain HTTP
-  only for a loopback host, for tests. Its calls are blob I/O under the
-  exception above: they go only to the endpoint and bucket that the operator
-  configures, and only through the `BlobStore` calls of the attachment
-  routes, the collector and `backup`. `boardd` does not wire or open this
-  backend yet, and it is not ready for production use until the store-side
-  wiring, state-row guards, and real-bucket verification land. `open`
-  checks the endpoint and the bucket name (the Cloud Storage rules, also no
-  IPv4 address form, no `goog` prefix and no `google`) before it
-  makes a client or a request, and refuses bad input as `Internal`.
+  uses the Google Cloud Storage JSON API over HTTPS and permits loopback
+  HTTP for storage fixtures. The blob I/O exception covers storage requests
+  to the operator's configured endpoint and bucket and the default GCP
+  credential request to the fixed link-local address `169.254.169.254` over
+  plain HTTP with `Metadata-Flavor: Google`. The credential request uses
+  bounded timeouts and an 8 KiB response cap, with proxies and redirects
+  disabled. Both endpoints support the `BlobStore` calls of the attachment
+  routes, the collector and `backup`. `open` checks the endpoint and bucket
+  name before it makes a client or a request. It applies Cloud Storage's
+  bucket naming rules and refuses bad input as `Internal`.
   - **Workspace keys.** One handle serves one workspace in one bucket. The
     object name is `<workspace>/sha256/<hex>`. A `WorkspaceId` holds only
     ASCII letters, digits, `-` and `_`, and a `BlobKey` is `sha256/` and 64
@@ -1833,11 +1833,16 @@ Download: `GET /api/v1/attachments/{id}/content`, 200 with the bytes streamed.
     `retentionPolicy(retentionPeriod,isLocked)`), so fields such as
     `lockedTime` stay out. Times are RFC 3339 with `Z` or a numeric offset,
     checked against the calendar and compared in UTC to the nanosecond.
-  - **Create-only publish.** Staged bytes are bound to one endpoint, bucket
-    and workspace; another handle refuses them as `Corrupt` before any
-    request. `publish_new` checks the staged size and digest and the bucket
-    settings, then uploads with `ifGenerationMatch=0`. The service creates the
-    object with a new generation, or refuses with 412 when an object exists.
+  - **Create-only publish.** Staging hashes the input as it writes to a
+    private temporary file and enforces the byte cap before writing. The
+    file uses the configured staging directory or the system temporary
+    directory. On Unix staging sets mode 0600 on the open file and checks
+    its mode and zero links before writing attachment bytes. The file
+    handle closes on cancellation, discard, or completion. Staged bytes are
+    bound to one endpoint, bucket and workspace. `publish_new` verifies
+    the staged size, SHA-256 and bucket settings, then streams the file
+    with `ifGenerationMatch=0`. The service creates the object with a new
+    generation, or refuses with 412 when an object exists.
     Only 200 is a create, and the reply must name the object and give a
     generation, the staged `size` and the staged `crc32c`. On 412 the backend
     reads the existing object and compares its size and SHA-256 with the
@@ -1908,21 +1913,41 @@ Download: `GET /api/v1/attachments/{id}/content`, 200 with the bytes streamed.
     a `Content-Range` fails. The size comes from the metadata of the same
     generation; a `Content-Length`, when sent, must equal it. A body shorter
     or longer than the size ends the read with an invalid-data error, which
-    `copy_to_dir` reports as `Corrupt`.
+    `copy_to_dir` reports as `Corrupt`. Object metadata and workspace
+    listings require a valid RFC 3339 `updated`. `stat` returns it as the
+    modification time for the collector's age check. `list` returns keys.
+  - **Bearer credentials.** The GCP metadata provider sends plain HTTP to
+    `169.254.169.254` with `Metadata-Flavor: Google` under the blob I/O
+    exception. It disables proxies and redirects, uses a one-second
+    connect timeout and a two-second request deadline, and caps the
+    response at 8 KiB. The provider caches the default service account's
+    token and serializes refreshes. It refreshes up to 30 seconds before
+    expiration. A refresh failure pauses metadata requests for one second
+    and preserves an unexpired credential until GCS rejects it. A 401
+    invalidates the rejected credential and permits one retry with the
+    current credential. A second 401 invalidates that credential and ends
+    the request. Installing a different bearer value or filling an empty
+    cache advances the generation. A refresh with the same bearer value
+    updates its expiry and keeps its generation.
+    Only the first rejection of the current generation invalidates the
+    cached credential. Later rejections for that generation and rejections
+    for earlier generations leave the refresh deadline in place. The
+    provider refuses the current generation's rejected digest until it
+    caches a different credential. The upload retry starts at byte zero
+    and resolves the credential after the bucket check.
+    Fixtures can use a static token or an unsigned emulator endpoint.
   - **Secrets.** The backend logs nothing. The bearer token goes only in the
     `Authorization` header, and `Debug` does not show it. An error carries
     fixed text or the HTTP status only, never a response body, a token, a URL
     or the text of an I/O or transport error. The same holds for
     `copy_to_dir`, which keeps the `Corrupt` and `Unavailable` classes.
     Redirects and proxies are off.
-  - **Current limits.** Staged bytes stay in memory, so the file cap bounds
-    each upload. `stat` returns no modification time, so the collector's age
-    check never passes. `presign_get` returns no URL, the store identity calls
-    keep their defaults, and the token is static. The backend is not wired into
-    `boardd`. PostgreSQL migration 0005 provides the per-digest blob state and
-    pending-erasure tables. The backend is not ready for production use while
-    store integration for same-generation reuse and removal and real-bucket
-    verification are pending under the
+  - **Current limits.** `presign_get` returns no URL, and the store identity
+    calls keep their defaults. The backend is not wired into `boardd` and
+    is not ready for production use. PostgreSQL migration 0005 provides the
+    per-digest blob state and pending-erasure tables. Production readiness
+    requires store integration for same-generation reuse and removal and
+    conformance against a disposable Cloud Storage bucket under the
     [hosted storage decision](decisions/0004-hosted-federation.md#blob-changes-and-erasure).
   - **Restore prerequisites (staging).** Restore the database and the bucket
     objects of each workspace from one recovery point, and verify them
@@ -3135,7 +3160,8 @@ appends `comment_revisions_purged` when it removed anything.
   `get_item` and reads new partial cards before it displays them.
   If a withheld cross-board event concerns a visible board, SSE sends a
   `snapshot_required` reset and closes. The reset carries no board or item
-  identifiers. A stream also resets or closes when access to a selected board
+  identifiers. Its cursor is a head read after the grant check, not the
+  cursor of the withheld event. A stream also resets or closes when access to a selected board
   ends. SSE and HTTP MCP check selected and referenced boards before handoff.
   The store registers a scoped watch before each check and flags matching
   grant losses before commit. A flagged watch closes the stream or withholds
@@ -3154,6 +3180,13 @@ appends `comment_revisions_purged` when it removed anything.
   decision. SSE replay that stops as `query_busy` or `query_budget` sends a
   `snapshot_required` reset. When an MCP poll ends at a withheld event at the
   end of the log, its gap ends at the head that it reads after the scan.
+  When more pages follow the gap, the MCP cursor keeps the gap open until a
+  page delivers an event, also when a stream starts from that cursor. A
+  page of an open gap that reaches the end of the log with no event moves
+  to a head that it reads before the scan, never back before the withheld
+  event. The MCP cursor keeps its version 1 fields: the open gap is a mark
+  in the store id of `pos`. A decoder without the mark reads a cursor of
+  another store, which the daemon answers with `snapshot_required`.
   SQLite issues private scan continuations for these pages. The token binds
   the authenticated caller and the selectors, including order, kinds and
   bounds where applicable. The token keeps the existing cursor format and
@@ -3164,6 +3197,10 @@ appends `comment_revisions_purged` when it removed anything.
   A caller evicts its own oldest positions. At the caller limit, admission
   evicts the least recently used caller slot.
   An evicted token, a restart, or a scope mismatch returns `snapshot_required`.
+  When eviction removes a page's own token before the response, a page that
+  delivered events and withheld none returns its last delivered durable
+  cursor. Any other page returns `snapshot_required`. A replay scan that stops at
+  its deadline issues no token.
   Re-read a snapshot for polling, or restart activity or history at the first
   page. Keep polling with a private cursor until a durable cursor is available
   for `Last-Event-ID`. If a private poll reaches the end with no events, its
@@ -3173,8 +3210,15 @@ appends `comment_revisions_purged` when it removed anything.
   selectors when `has_more` is true.
   The live hub skips events on boards outside the caller's grants before
   it queues frames. HTTP MCP checks selected boards before it resumes a
-  stream. Its all-board wake filter uses a grant snapshot and updates it
-  from membership events. The hosted Unified view uses all-board SSE and
+  stream. Its wake filter uses a grant snapshot and updates it from
+  membership events, for all-board and selected-board streams. A wake read
+  that stops at its deadline with no authorized row continues from its
+  private position, so an idle stream does not wake for withheld rows. The
+  stream keeps that position with the caller's grant snapshot and a grant
+  watch registered before the snapshot. The wake after a heartbeat resumes
+  there only with the same grants and no ended grant of the caller since
+  the snapshot. Any other wake starts again at the stream's cursor.
+  The hosted Unified view uses all-board SSE and
   polling above 200 loaded boards. It checks the grant list every 15 s
   while that fallback runs and reloads a board on a new grant for the viewer. An inbox stream reads only the authenticated
   agent's inbox.
@@ -5373,17 +5417,20 @@ Decision record: `docs/decisions/0001-web-ui-stack.md`.
   typical task open (160 KB: the first load, the board view, the task panel,
   its lazy sections and the comment box, measured by a Playwright case in
   CI, never listed). Two more guard growth: each lazy chunk stays ≤ 40 KB,
-  and the total JS and CSS stays at or below 308,980 B (about 301.7 KB)
+  and the total JS and CSS stays at or below 310,417 B (about 303.1 KB)
   (`scripts/check-ui-budget.sh`). The total is only a growth alarm: it
   counts code no session loads at once and the overhead of splitting (the
   same code as one bundle measured 205,674 B against 230,954 B split), so it
   does not measure what a user loads. The first-load cap is the owner's; the
   total cap is the fleet-board lead's, set by the cap rule in docs/agents/web.md.
-  The current cap is main's CI-measured total after the Jump to newest
-  control (308,122 B), plus 758 B for the hosted event and history follow-ups,
-  plus 100 B of room. The cap before it (308,222 B) was main's total after the
-  hosted unavailable states (307,417 B), plus 705 B for the Jump to newest
-  control, plus 100 B of room. The one before that (307,517 B) was main's
+  The current cap is main's CI-measured total after the hosted event and
+  history follow-ups (308,880 B), plus 1,437 B for hosted board grant
+  recovery in multi-board views, plus 100 B of room. The cap before it
+  (308,980 B) was main's total after the Jump to newest control (308,122 B),
+  plus 758 B for the hosted event and history follow-ups, plus 100 B of room.
+  The one before that (308,222 B) was main's total after the hosted
+  unavailable states (307,417 B), plus 705 B for the Jump to newest control,
+  plus 100 B of room. The one before that (307,517 B) was main's
   total (305,297 B), plus the CI-measured increase for hosted unavailable
   states (2,120 B), plus 100 B of room. The one before that (305,397 B) was 305,046 B, plus 251 B for the
   picker cancel, plus 100 B of room. The cap before that (305,146 B) was

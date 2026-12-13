@@ -1844,6 +1844,17 @@ pub mod test_support {
         }
     }
 
+    /// The private scan positions that the store's continuation cache holds.
+    pub fn scan_continuations(store: &crate::SqliteStore) -> usize {
+        store.scan_continuations.len()
+    }
+
+    /// Drops every private scan position from the continuation cache, as
+    /// eviction does.
+    pub fn evict_scan_continuations(store: &crate::SqliteStore) {
+        store.scan_continuations.clear();
+    }
+
     /// The open receivers of the store's event feed. A task wait that
     /// waits for the next event holds one, so a test
     /// waits for the count to grow, to know that the waits are open.

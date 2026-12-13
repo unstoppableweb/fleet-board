@@ -365,6 +365,7 @@ export class ItemController {
   private readonly historyPage: number | undefined;
   private uploading = 0;
   private failedLoad: unknown = null;
+  private revalidation = false;
   private readonly requiresGrant: boolean;
   private readonly writesBlocked: (() => boolean) | undefined;
   /** The dependency-row re-read: none, one in flight, or one in flight with another owed after it. */
@@ -430,6 +431,7 @@ export class ItemController {
    * set and when it clears.
    */
   get loadError(): unknown { return this.failedLoad; }
+  get revalidating(): boolean { return this.revalidation; }
   get commentsLoading(): boolean { return this.commentsEpoch === this.epoch; }
   get historyLoading(): boolean { return this.historyEpoch === this.epoch; }
   /** The last comment page request's failure, until a retry succeeds. */
@@ -458,6 +460,20 @@ export class ItemController {
     // A save waiting for the reload stops waiting (it then finds the item closed).
     this.reloadPending = false;
     this.settleReload();
+  }
+
+  /** Invalidates reads and blocks writes until a fresh item load succeeds. */
+  suspendForRevalidation(): void {
+    this.epoch += 1;
+    this.loaded = false;
+    this.revalidation = true;
+    this.pending = [];
+    this.pendingOverflowed = false;
+    this.recoveryOwed = false;
+    if (this.recoveryTimer !== null) this.clearTimer(this.recoveryTimer);
+    this.recoveryTimer = null;
+    if (this.reloadPending) this.endReloadPending();
+    else this.store.touch();
   }
 
   statusName(id: string): string | undefined {
@@ -527,16 +543,18 @@ export class ItemController {
         if (!recover) this.endReloadPending();
       }
       this.everLoaded = true;
+      const hadError = this.failedLoad !== null;
+      this.failedLoad = null;
       if (!recover) {
         // This read started after any earlier overflow and lost nothing itself.
         this.recoveryOwed = false;
         this.recoveryFailures = 0;
-      }
-      if (this.failedLoad !== null) {
-        this.failedLoad = null;
-        this.store.touch();
-      }
-      if (!recover) this.replayPending();
+        if (this.revalidation || hadError) {
+          this.revalidation = false;
+          this.store.touch();
+        }
+        this.replayPending();
+      } else if (hadError) this.store.touch();
     } catch (error) {
       if (epoch !== this.epoch) return;
       if (!first) this.endReloadPending();
@@ -546,7 +564,7 @@ export class ItemController {
       }
       // Keep grant guidance if a retry fails for a different reason.
       if (this.requiresGrant && errorCode(this.failedLoad) === "not_found") throw error;
-      if (first) {
+      if (first || this.revalidation) {
         this.failedLoad = error;
         this.store.touch();
         if (this.recoveryOwed) this.scheduleRecovery();
@@ -1618,7 +1636,7 @@ export class ItemController {
   }
 
   private get unavailable(): boolean {
-    return this.disposed || this.failedLoad !== null || !!this.writesBlocked?.();
+    return this.disposed || this.revalidation || this.failedLoad !== null || !!this.writesBlocked?.();
   }
 
   /** An upload already in progress can continue through an ordinary reload. */

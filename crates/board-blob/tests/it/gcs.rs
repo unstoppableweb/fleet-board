@@ -10,7 +10,11 @@
 
 use std::{
     collections::{BTreeMap, HashMap},
+    io, path,
+    pin::Pin,
     sync::{Arc, Mutex},
+    task::{Context, Poll},
+    time::{Duration, UNIX_EPOCH},
 };
 
 use axum::{
@@ -22,16 +26,25 @@ use axum::{
     routing::{get, post},
 };
 use board_blob::{
-    BlobError, BlobKey, BlobStore, DeleteOutcome, GcsBlobStore, Generation, PublishOutcome,
-    conformance,
+    BearerTokenProvider, BlobError, BlobKey, BlobStore, DeleteOutcome, GcpMetadataTokenProvider,
+    GcsBlobStore, GcsConfig, Generation, PublishOutcome, StaticToken, conformance,
+    fixture_gcs_staged_file,
 };
 use serde_json::{Value, json};
-use tokio::{io::AsyncReadExt, net::TcpListener, sync::oneshot, task::JoinHandle};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWriteExt, ReadBuf, Repeat, SeekFrom, Take},
+    net::TcpListener,
+    sync::oneshot,
+    task::JoinHandle,
+};
 
 const BUCKET: &str = "fixture-bucket";
 const OTHER_BUCKET: &str = "fixture-bucket-2";
 const CREATED: &str = "2026-01-01T00:00:00Z";
 const TOKEN: &str = "fixture-token";
+const AUTH_ERROR_BODY: &str = "fixture unauthorized response";
+const UPDATED: &str = "2026-01-02T01:00:00.123456789+01:00";
+const METADATA_PATH: &str = "computeMetadata/v1/instance/service-accounts/default/token";
 /// A page holds at most this many names, so listing must follow page tokens.
 const PAGE: usize = 2;
 
@@ -40,6 +53,19 @@ type Params = Query<HashMap<String, String>>;
 
 #[derive(Default)]
 struct Bucket {
+    updated: Option<Value>,
+    unauthenticated: bool,
+    metadata_fetches: u64,
+    metadata_generation: u64,
+    pinned_metadata_generation: Option<u64>,
+    metadata_fails: bool,
+    metadata_pause: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
+    policy_401_generation: Option<u64>,
+    token_lifetime: Option<u64>,
+    metadata_reply: Option<Value>,
+    upload_401s: u8,
+    upload_pause: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
+    attempted_uploads: Vec<(bool, Bytes)>,
     objects: BTreeMap<String, (Vec<u8>, u64)>,
     uploads: u64,
     fault: Option<Fault>,
@@ -167,6 +193,7 @@ impl Server {
     async fn start() -> Self {
         let state = Shared::default();
         let app = Router::new()
+            .route(&format!("/{METADATA_PATH}"), get(metadata_token))
             .route("/storage/v1/b/{bucket}", get(bucket_policy))
             .route("/upload/storage/v1/b/{bucket}/o", post(upload))
             .route("/storage/v1/b/{bucket}/o", get(list))
@@ -186,7 +213,9 @@ impl Server {
 
     async fn try_open(&self, workspace: &str) -> Result<GcsBlobStore, BlobError> {
         let workspace: board_blob::WorkspaceId = workspace.parse().expect("workspace");
-        GcsBlobStore::open(self.base.clone(), BUCKET, workspace, Some(TOKEN.to_owned())).await
+        let config = GcsConfig::without_auth(self.base.clone(), BUCKET, workspace)
+            .with_token_provider(Arc::new(StaticToken::new(TOKEN)));
+        GcsBlobStore::open(config).await
     }
 
     async fn open(&self, workspace: &str) -> GcsBlobStore {
@@ -222,13 +251,20 @@ impl Server {
 }
 
 fn refused(state: &Shared, bucket: &str, headers: &HeaderMap) -> Option<StatusCode> {
-    state.lock().expect("bucket lock").requests += 1;
-    let expected = format!("Bearer {TOKEN}");
-    if headers
-        .get(header::AUTHORIZATION)
-        .map(axum::http::HeaderValue::as_bytes)
-        != Some(expected.as_bytes())
-    {
+    let mut state = state.lock().expect("bucket lock");
+    state.requests += 1;
+    let expected = if state.metadata_generation > 0 {
+        format!("Bearer {TOKEN}-{}", state.metadata_generation)
+    } else {
+        format!("Bearer {TOKEN}")
+    };
+    let authorization = headers.get(header::AUTHORIZATION);
+    let accepted = if state.unauthenticated {
+        authorization.is_none()
+    } else {
+        authorization.is_some_and(|value| value.as_bytes() == expected.as_bytes())
+    };
+    if !accepted {
         return Some(StatusCode::UNAUTHORIZED);
     }
     (bucket != BUCKET && bucket != OTHER_BUCKET).then_some(StatusCode::NOT_FOUND)
@@ -243,7 +279,7 @@ fn precondition(query: &HashMap<String, String>) -> Option<u64> {
 fn meta(query: &HashMap<String, String>, name: &str, bytes: &[u8], generation: u64) -> Value {
     let fields = query.get("fields").map(String::as_str);
     let upload = match fields {
-        Some("name,generation,size") => false,
+        Some("name,generation,size" | "name,generation,size,updated") => false,
         Some("name,generation,size,crc32c") => true,
         other => panic!("unexpected object fields {other:?}"),
     };
@@ -291,7 +327,11 @@ async fn bucket_policy(
         query.contains_key("fields"),
         "a JSON request names its fields"
     );
-    let bucket = state.lock().expect("bucket lock");
+    let mut bucket = state.lock().expect("bucket lock");
+    if bucket.policy_401_generation == Some(bucket.metadata_generation) {
+        bucket.policy_401_generation = None;
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
     let mut dates = HeaderMap::new();
     for date in if bucket.dates.is_empty() {
         &[DATE][..]
@@ -312,6 +352,29 @@ async fn upload(
 ) -> Response {
     if let Some(status) = refused(&state, &bucket, &headers) {
         return status.into_response();
+    }
+    let (rejected, pause) = {
+        let mut state = state.lock().expect("bucket lock");
+        let rejected = state.upload_401s > 0;
+        if state.metadata_fetches > 0 || state.upload_401s > 0 {
+            state.attempted_uploads.push((rejected, body.clone()));
+        }
+        if rejected {
+            state.upload_401s -= 1;
+        }
+        let pause = if rejected && state.upload_401s == 0 {
+            state.upload_pause.take()
+        } else {
+            None
+        };
+        (rejected, pause)
+    };
+    if let Some((started, resume)) = pause {
+        started.send(()).expect("signal terminal upload response");
+        resume.await.expect("release terminal upload response");
+    }
+    if rejected {
+        return (StatusCode::UNAUTHORIZED, AUTH_ERROR_BODY).into_response();
     }
     assert_eq!(query.get("uploadType").map(String::as_str), Some("media"));
     let name = query.get("name").expect("object name").clone();
@@ -402,6 +465,7 @@ async fn read(
         (header, Body::from_stream(futures::stream::iter(chunks))).into_response()
     } else {
         let mut response = meta(&query, &object, bytes, *generation);
+        add_updated(&query, &bucket, &mut response);
         if bucket.meta_extra {
             response["error"] = json!({ "code": 500 });
         }
@@ -543,7 +607,11 @@ async fn list(
         .objects
         .keys()
         .filter(|name| name.starts_with(&prefix) && **name >= start)
-        .map(|name| json!({ "name": name }))
+        .map(|name| {
+            let mut item = json!({ "name": name });
+            add_updated(&query, &bucket, &mut item);
+            item
+        })
         .collect();
     page(&items, token.parse().unwrap_or(0), max.min(PAGE))
 }
@@ -738,7 +806,9 @@ async fn chunked_media_uses_the_metadata_size() -> Result<(), BlobError> {
 
 async fn open_at(endpoint: url::Url, bucket: &str) -> Result<GcsBlobStore, BlobError> {
     let workspace: board_blob::WorkspaceId = "first".parse().expect("workspace");
-    GcsBlobStore::open(endpoint, bucket, workspace, Some(TOKEN.to_owned())).await
+    let config = GcsConfig::without_auth(endpoint, bucket, workspace)
+        .with_token_provider(Arc::new(StaticToken::new(TOKEN)));
+    GcsBlobStore::open(config).await
 }
 
 async fn created(store: &GcsBlobStore, bytes: &[u8]) -> Result<(BlobKey, Generation), BlobError> {
@@ -1165,10 +1235,8 @@ async fn unexpected_statuses_fail_closed_without_the_token() -> Result<(), BlobE
         "{deleted:?}"
     );
     let wrong = GcsBlobStore::open(
-        server.base.clone(),
-        BUCKET,
-        "first".parse()?,
-        Some("x".into()),
+        GcsConfig::without_auth(server.base.clone(), BUCKET, "first".parse()?)
+            .with_token_provider(Arc::new(StaticToken::new("x"))),
     );
     errors.push(format!(
         "{:?} {store:?}",
@@ -1176,7 +1244,7 @@ async fn unexpected_statuses_fail_closed_without_the_token() -> Result<(), BlobE
     ));
     assert!(
         errors.iter().all(|error| !error.contains(TOKEN)),
-        "{errors:?}"
+        "error output omits the bearer value"
     );
     Ok(())
 }
@@ -1366,6 +1434,564 @@ async fn listings_stop_without_progress() -> Result<(), BlobError> {
             "{kind}: {result:?}"
         );
         assert_eq!(server.bucket().listings[kind], requests, "{kind}");
+    }
+    Ok(())
+}
+
+fn add_updated(query: &HashMap<String, String>, bucket: &Bucket, item: &mut Value) {
+    if query
+        .get("fields")
+        .is_some_and(|fields| fields.contains("updated"))
+    {
+        let updated = bucket.updated.clone().unwrap_or_else(|| json!(UPDATED));
+        if updated != OMIT {
+            item["updated"] = updated;
+        }
+    }
+}
+
+async fn metadata_token(State(state): State<Shared>, headers: HeaderMap) -> Response {
+    assert!(
+        headers
+            .get("metadata-flavor")
+            .is_some_and(|value| value == "Google")
+    );
+    assert!(!headers.contains_key(header::AUTHORIZATION));
+    let pause = {
+        let mut bucket = state.lock().expect("bucket lock");
+        bucket.metadata_fetches += 1;
+        bucket.metadata_pause.take()
+    };
+    if let Some((started, resume)) = pause {
+        started.send(()).expect("signal metadata request");
+        resume.await.expect("resume metadata request");
+    }
+    let mut bucket = state.lock().expect("bucket lock");
+    if bucket.metadata_fails {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+    bucket.metadata_generation = bucket
+        .pinned_metadata_generation
+        .unwrap_or(bucket.metadata_fetches);
+    let reply = bucket.metadata_reply.clone().unwrap_or_else(|| {
+        json!({
+            "access_token": format!("{TOKEN}-{}", bucket.metadata_generation),
+            "expires_in": bucket.token_lifetime.unwrap_or(3600),
+            "token_type": "Bearer",
+        })
+    });
+    ([("metadata-flavor", "Google")], Json(reply)).into_response()
+}
+
+async fn open_configured(
+    server: &Server,
+    staging_dir: &path::Path,
+    metadata: bool,
+) -> Result<GcsBlobStore, BlobError> {
+    let config = GcsConfig::without_auth(server.base.clone(), BUCKET, "first".parse()?)
+        .with_staging_dir(staging_dir);
+    let config = if metadata {
+        let provider = GcpMetadataTokenProvider::for_emulator(&server.base).await?;
+        config.with_token_provider(Arc::new(provider))
+    } else {
+        config
+    };
+    GcsBlobStore::open(config).await
+}
+
+fn staged_files(directory: &path::Path) -> Vec<path::PathBuf> {
+    std::fs::read_dir(directory)
+        .expect("staging directory")
+        .map(|entry| entry.expect("staged file").path())
+        .collect()
+}
+
+#[tokio::test]
+async fn stage_uses_private_file_and_cleans_up() -> Result<(), BlobError> {
+    struct Generated(Take<Repeat>);
+
+    impl AsyncRead for Generated {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buffer: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            assert!(buffer.remaining() <= 8 * 1024);
+            Pin::new(&mut self.0).poll_read(cx, buffer)
+        }
+    }
+
+    let server = Server::start().await;
+    server.bucket().unauthenticated = true;
+    let directory = tempfile::tempdir().expect("staging directory");
+    let store = open_configured(&server, directory.path(), false).await?;
+    let files = || staged_files(directory.path());
+    let bytes = b"private staged bytes".repeat(4096);
+    let cap = bytes.len() as u64;
+    let generated_size = 4 * 1024 * 1024;
+    let mut generated = Generated(tokio::io::repeat(b'p').take(generated_size));
+    let staged = store.stage(&mut generated, generated_size).await?;
+    let weak = fixture_gcs_staged_file(&staged).expect("staging handle");
+    let metadata = weak
+        .upgrade()
+        .expect("staged file")
+        .metadata()
+        .expect("file metadata");
+    assert_eq!(metadata.len(), generated_size);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        assert_eq!(files(), Vec::<path::PathBuf>::new());
+        assert_eq!(metadata.nlink(), 0);
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+    }
+    assert_eq!(staged.head(), &[b'p'; 512]);
+    drop(staged);
+    assert!(weak.upgrade().is_none());
+    assert_eq!(files(), Vec::<path::PathBuf>::new());
+
+    let mut body = bytes.as_slice();
+    let result = store.stage(&mut body, 4).await;
+    assert!(matches!(result, Err(BlobError::TooLarge { limit: 4 })));
+    assert_eq!(body.len(), bytes.len() - 5);
+    assert_eq!(files(), Vec::<path::PathBuf>::new());
+
+    let staged = store.stage(&mut bytes.as_slice(), cap).await?;
+    let weak = fixture_gcs_staged_file(&staged).expect("staging handle");
+    store.discard(staged).await;
+    assert!(weak.upgrade().is_none());
+    assert_eq!(files(), Vec::<path::PathBuf>::new());
+
+    let staged = store.stage(&mut bytes.as_slice(), cap).await?;
+    let blob = store.publish(staged).await?;
+    assert_eq!(server.raw("first", &blob.key).expect("published").0, bytes);
+    assert_eq!(files(), Vec::<path::PathBuf>::new());
+
+    let staged = store.stage(&mut bytes.as_slice(), cap).await?;
+    let weak = fixture_gcs_staged_file(&staged).expect("staging handle");
+    let file = weak
+        .upgrade()
+        .expect("staged file")
+        .try_clone()
+        .expect("clone staging handle");
+    let mut file = tokio::fs::File::from_std(file);
+    file.seek(SeekFrom::Start(0))
+        .await
+        .expect("seek to staged bytes");
+    file.write_all(&[0]).await.expect("alter staged bytes");
+    file.flush().await.expect("flush staged bytes");
+    drop(file);
+    assert!(matches!(
+        store.publish(staged).await,
+        Err(BlobError::Corrupt(_))
+    ));
+    assert!(weak.upgrade().is_none());
+    assert_eq!(server.bucket().posts, 1);
+    assert_eq!(files(), Vec::<path::PathBuf>::new());
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn metadata_refreshes_at_expiry_with_one_fetch() -> Result<(), BlobError> {
+    let server = Server::start().await;
+    let (key, _) = created(&server.open("first").await, b"token expiry").await?;
+    server.bucket().token_lifetime = Some(1);
+    let directory = tempfile::tempdir().expect("staging directory");
+    let store = open_configured(&server, directory.path(), true).await?;
+    assert_eq!(server.bucket().metadata_fetches, 1);
+    server.bucket().token_lifetime = Some(3600);
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    let (stat, list) = tokio::join!(store.stat(&key), store.list(None, 3));
+    assert!(stat.is_ok());
+    assert_eq!(list?, vec![key]);
+    assert_eq!(server.bucket().metadata_fetches, 2);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_metadata_refresh_is_shared() -> Result<(), BlobError> {
+    let server = Server::start().await;
+    let (started, requested) = oneshot::channel();
+    let (resume, paused) = oneshot::channel();
+    {
+        let mut bucket = server.bucket();
+        bucket.metadata_fails = true;
+        bucket.metadata_pause = Some((started, paused));
+    }
+    let provider = GcpMetadataTokenProvider::for_emulator(&server.base).await?;
+    let calls = futures::future::join_all((0..50).map(|_| provider.token(None)));
+    let (results, ()) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(calls, async {
+            requested
+                .await
+                .expect("first metadata request reaches emulator");
+            resume.send(()).expect("release failing response");
+        })
+    })
+    .await
+    .expect("all callers finish within one request deadline");
+    assert!(
+        results
+            .iter()
+            .all(|result| matches!(result, Err(BlobError::Unavailable(_))))
+    );
+    assert_eq!(server.bucket().metadata_fetches, 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn failed_proactive_refresh_keeps_unexpired_token() -> Result<(), BlobError> {
+    let server = Server::start().await;
+    server.bucket().token_lifetime = Some(10);
+    let provider = GcpMetadataTokenProvider::for_emulator(&server.base).await?;
+    let token = provider.token(None).await?;
+    server.bucket().metadata_fails = true;
+
+    // A ten-second token enters its refresh window after five seconds.
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let (first, second) = tokio::join!(provider.token(None), provider.token(None));
+    assert_eq!(first?, token);
+    assert_eq!(second?, token);
+    assert_eq!(server.bucket().metadata_fetches, 2);
+
+    assert!(matches!(
+        provider.token(Some(token.generation)).await,
+        Err(BlobError::Unavailable(_))
+    ));
+    assert!(matches!(
+        provider.token(None).await,
+        Err(BlobError::Unavailable(_))
+    ));
+    assert_eq!(server.bucket().metadata_fetches, 2);
+    Ok(())
+}
+
+#[tokio::test]
+async fn upload_retry_uses_token_from_bucket_check() -> Result<(), BlobError> {
+    let server = Server::start().await;
+    let directory = tempfile::tempdir().expect("staging directory");
+    let store = open_configured(&server, directory.path(), true).await?;
+    {
+        let mut bucket = server.bucket();
+        bucket.upload_401s = 1;
+        bucket.policy_401_generation = Some(2);
+    }
+    let bytes = b"upload with current token".repeat(4096);
+    let staged = store
+        .stage(&mut bytes.as_slice(), bytes.len() as u64)
+        .await?;
+    let blob = store.publish(staged).await?;
+    assert_eq!(server.raw("first", &blob.key).expect("published").0, bytes);
+    let bucket = server.bucket();
+    assert_eq!(bucket.metadata_fetches, 3);
+    assert_eq!(bucket.policy_401_generation, None);
+    assert_eq!(bucket.attempted_uploads.len(), 2);
+    assert_eq!(bucket.attempted_uploads[1].1.as_ref(), bytes);
+    Ok(())
+}
+
+#[tokio::test]
+async fn upload_replays_from_start_after_one_unauthorized() -> Result<(), BlobError> {
+    let server = Server::start().await;
+    let directory = tempfile::tempdir().expect("staging directory");
+    let store = open_configured(&server, directory.path(), true).await?;
+    let bytes = b"retry sees the entire staged file".repeat(4096);
+    let cap = bytes.len() as u64;
+    server.bucket().upload_401s = 1;
+    let staged = store.stage(&mut bytes.as_slice(), cap).await?;
+    let blob = store.publish(staged).await?;
+    assert_eq!(server.raw("first", &blob.key).expect("published").0, bytes);
+    assert_eq!(staged_files(directory.path()), Vec::<path::PathBuf>::new());
+    {
+        let bucket = server.bucket();
+        assert_eq!(bucket.metadata_fetches, 2);
+        assert_eq!(bucket.attempted_uploads.len(), 2);
+        for (index, (rejected, body)) in bucket.attempted_uploads.iter().enumerate() {
+            assert_eq!(*rejected, index == 0);
+            assert_eq!(body.as_ref(), bytes);
+        }
+    }
+
+    server.bucket().upload_401s = 2;
+    let staged = store.stage(&mut bytes.as_slice(), cap).await?;
+    let error = store
+        .publish(staged)
+        .await
+        .expect_err("second 401 ends the request");
+    let diagnostic = format!("{store:?} {error:?} {error}");
+    assert!(
+        !diagnostic.contains(TOKEN) && !diagnostic.contains(AUTH_ERROR_BODY),
+        "diagnostic omits the bearer value and response body"
+    );
+    assert_eq!(
+        error,
+        BlobError::Unavailable("blob storage returned HTTP 401".to_owned())
+    );
+    assert_eq!(server.bucket().metadata_fetches, 3);
+    assert_eq!(server.bucket().attempted_uploads.len(), 4);
+    assert_eq!(staged_files(directory.path()), Vec::<path::PathBuf>::new());
+    Ok(())
+}
+
+#[tokio::test]
+async fn ordinary_refresh_refuses_a_rejected_token() -> Result<(), BlobError> {
+    let server = Server::start().await;
+    server.bucket().pinned_metadata_generation = Some(1);
+    let directory = tempfile::tempdir().expect("staging directory");
+    let store = open_configured(&server, directory.path(), true).await?;
+    server.bucket().upload_401s = 1;
+    let staged = store.stage(&mut b"rejected token".as_slice(), 64).await?;
+    assert!(matches!(
+        store.publish(staged).await,
+        Err(BlobError::Unavailable(_))
+    ));
+    let requests = {
+        let bucket = server.bucket();
+        assert_eq!(bucket.metadata_fetches, 2);
+        assert_eq!(bucket.attempted_uploads.len(), 1);
+        bucket.requests
+    };
+
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let listed = store.list(None, 1).await;
+    assert_eq!(server.bucket().requests, requests);
+    assert!(matches!(listed, Err(BlobError::Unavailable(_))));
+    assert_eq!(server.bucket().metadata_fetches, 3);
+
+    server.bucket().pinned_metadata_generation = Some(2);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(store.list(None, 1).await?, Vec::<BlobKey>::new());
+    let bucket = server.bucket();
+    assert_eq!(bucket.requests, requests + 1);
+    assert_eq!(bucket.metadata_fetches, 4);
+    Ok(())
+}
+
+#[tokio::test]
+async fn retry_unauthorized_invalidates_the_replacement() -> Result<(), BlobError> {
+    let server = Server::start().await;
+    let directory = tempfile::tempdir().expect("staging directory");
+    let store = open_configured(&server, directory.path(), true).await?;
+    server.bucket().upload_401s = 2;
+    let staged = store
+        .stage(&mut b"rejected replacement".as_slice(), 64)
+        .await?;
+    let error = store
+        .publish(staged)
+        .await
+        .expect_err("both attempts return 401");
+    assert_eq!(
+        error,
+        BlobError::Unavailable("blob storage returned HTTP 401".to_owned())
+    );
+    let requests = {
+        let bucket = server.bucket();
+        assert_eq!(bucket.attempted_uploads.len(), 2);
+        assert_eq!(bucket.metadata_fetches, 2);
+        bucket.requests
+    };
+
+    let listed = store.list(None, 1).await;
+    assert_eq!(server.bucket().requests, requests);
+    assert_eq!(server.bucket().metadata_fetches, 2);
+    assert!(matches!(listed, Err(BlobError::Unavailable(_))));
+
+    server.bucket().pinned_metadata_generation = Some(2);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let listed = store.list(None, 1).await;
+    assert_eq!(server.bucket().requests, requests);
+    assert_eq!(server.bucket().metadata_fetches, 3);
+    assert!(matches!(listed, Err(BlobError::Unavailable(_))));
+    Ok(())
+}
+
+#[tokio::test]
+async fn duplicate_unauthorized_keeps_the_original_cooldown() -> Result<(), BlobError> {
+    let server = Server::start().await;
+    let provider = GcpMetadataTokenProvider::for_emulator(&server.base).await?;
+    let first = provider.token(None).await?;
+    let replacement = provider.token(Some(first.generation)).await?;
+    assert_eq!(first.generation, 1);
+    assert_eq!(replacement.generation, 2);
+    provider.invalidate(replacement.generation).await;
+    assert!(matches!(
+        provider.token(None).await,
+        Err(BlobError::Unavailable(_))
+    ));
+    assert_eq!(server.bucket().metadata_fetches, 2);
+
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    provider.invalidate(replacement.generation).await;
+    let current = provider.token(None).await?;
+    assert!(
+        current.token.ne(&replacement.token),
+        "replacement bearer differs"
+    );
+    assert_eq!(current.generation, 3);
+    assert_eq!(server.bucket().metadata_fetches, 3);
+    Ok(())
+}
+
+#[tokio::test]
+async fn superseded_retry_leaves_the_refresh_deadline_in_place() -> Result<(), BlobError> {
+    let server = Server::start().await;
+    let directory = tempfile::tempdir().expect("staging directory");
+    let store = Arc::new(open_configured(&server, directory.path(), true).await?);
+    let (started, paused) = oneshot::channel();
+    let (resume, released) = oneshot::channel();
+    {
+        let mut bucket = server.bucket();
+        bucket.upload_401s = 2;
+        bucket.upload_pause = Some((started, released));
+    }
+    let staged = store.stage(&mut b"paused retry".as_slice(), 64).await?;
+    let retry = tokio::spawn({
+        let store = Arc::clone(&store);
+        async move { store.publish(staged).await }
+    });
+    tokio::time::timeout(Duration::from_secs(5), paused)
+        .await
+        .expect("retry reaches the emulator")
+        .expect("terminal response pauses");
+    assert_eq!(server.bucket().metadata_fetches, 2);
+
+    server.bucket().upload_401s = 1;
+    let (key, _) = created(&store, b"replacement credential").await?;
+    assert_eq!(server.bucket().metadata_fetches, 3);
+
+    {
+        let mut bucket = server.bucket();
+        bucket.upload_401s = 1;
+        bucket.metadata_fails = true;
+    }
+    let staged = store
+        .stage(&mut b"unavailable refresh".as_slice(), 64)
+        .await?;
+    assert!(matches!(
+        store.publish(staged).await,
+        Err(BlobError::Unavailable(_))
+    ));
+    assert_eq!(server.bucket().metadata_fetches, 4);
+    let cooldown = tokio::time::sleep(Duration::from_secs(1));
+
+    server.bucket().metadata_fails = false;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    resume
+        .send(())
+        .expect("release superseded credential response");
+    let error = retry
+        .await
+        .expect("upload task completes")
+        .expect_err("retry returns 401");
+    assert_eq!(
+        error,
+        BlobError::Unavailable("blob storage returned HTTP 401".to_owned())
+    );
+    cooldown.await;
+
+    assert_eq!(store.list(None, 10).await?, vec![key]);
+    assert_eq!(server.bucket().metadata_fetches, 5);
+    Ok(())
+}
+
+#[tokio::test]
+async fn same_value_refresh_preserves_pending_rejection() -> Result<(), BlobError> {
+    let server = Server::start().await;
+    {
+        let mut bucket = server.bucket();
+        bucket.token_lifetime = Some(4);
+        bucket.pinned_metadata_generation = Some(1);
+    }
+    let directory = tempfile::tempdir().expect("staging directory");
+    let store = Arc::new(open_configured(&server, directory.path(), true).await?);
+    let (started, paused) = oneshot::channel();
+    let (resume, released) = oneshot::channel();
+    {
+        let mut bucket = server.bucket();
+        bucket.upload_401s = 1;
+        bucket.upload_pause = Some((started, released));
+    }
+    let staged = store
+        .stage(&mut b"upload during refresh".as_slice(), 64)
+        .await?;
+    let upload = tokio::spawn({
+        let store = Arc::clone(&store);
+        async move { store.publish(staged).await }
+    });
+    tokio::time::timeout(Duration::from_secs(5), paused)
+        .await
+        .expect("upload reaches the emulator")
+        .expect("unauthorized response pauses");
+    assert_eq!(server.bucket().metadata_fetches, 1);
+
+    server.bucket().token_lifetime = Some(3600);
+    let original_expiry = tokio::time::sleep(Duration::from_secs(4));
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(store.list(None, 10).await?, Vec::<BlobKey>::new());
+    assert_eq!(server.bucket().metadata_fetches, 2);
+    original_expiry.await;
+    assert_eq!(store.list(None, 10).await?, Vec::<BlobKey>::new());
+    assert_eq!(server.bucket().metadata_fetches, 2);
+
+    server.bucket().pinned_metadata_generation = Some(2);
+    resume
+        .send(())
+        .expect("release first unauthorized response");
+    let published = upload.await.expect("upload task completes");
+    let listed = store.list(None, 10).await?;
+    let (fetches, generation) = {
+        let bucket = server.bucket();
+        (bucket.metadata_fetches, bucket.metadata_generation)
+    };
+    assert_eq!((published.is_ok(), fetches, generation), (true, 3, 2));
+    assert_eq!(listed, vec![published?.key]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn metadata_response_has_a_size_limit() {
+    let server = Server::start().await;
+    server.bucket().metadata_reply = Some(json!({
+        "access_token": TOKEN.repeat(2048),
+        "expires_in": 3600,
+        "token_type": "Bearer",
+    }));
+    let directory = tempfile::tempdir().expect("staging directory");
+    let error = open_configured(&server, directory.path(), true)
+        .await
+        .expect_err("oversized token response");
+    for marker in [TOKEN, "127.0.0.1", "access_token"] {
+        assert!(!format!("{error:?} {error}").contains(marker));
+    }
+    assert_eq!(server.bucket().requests, 0);
+}
+
+#[tokio::test]
+async fn updated_controls_collector_metadata() -> Result<(), BlobError> {
+    let server = Server::start().await;
+    let store = server.open("first").await;
+    let (key, generation) = created(&store, b"collector metadata").await?;
+    let expected = UNIX_EPOCH + Duration::new(1_767_312_000, 123_456_789);
+    let (stat, observed) = store.stat_generation(&key).await?;
+    assert_eq!(stat.modified, Some(expected));
+    assert_eq!(observed, generation);
+    assert_eq!(store.stat(&key).await?, stat);
+    assert_eq!(store.list(None, 10).await?, vec![key.clone()]);
+    for updated in [
+        json!(OMIT),
+        Value::Null,
+        json!("2026-02-30T00:00:00Z"),
+        json!("2026-01-02T00:00:00"),
+    ] {
+        server.bucket().updated = Some(updated);
+        assert!(matches!(
+            store.stat(&key).await,
+            Err(BlobError::Unavailable(_))
+        ));
+        assert!(matches!(
+            store.list(None, 10).await,
+            Err(BlobError::Unavailable(_))
+        ));
     }
     Ok(())
 }

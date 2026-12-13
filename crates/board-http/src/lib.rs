@@ -1886,8 +1886,7 @@ async fn events(
                             let boards = event.board_scope();
                             if boards.is_empty() { continue; }
                             let envelope = EventEnvelope::from_hosted_event(store_id, &event);
-                            let reconcile = event.board.filter(|_| !event.body.is_dependency_recount())
-                                .map(|board| (board, envelope.cursor));
+                            let reconcile = event.board.filter(|_| !event.body.is_dependency_recount());
                             (envelope, Some(HostedEvent { boards, reconcile }))
                         } else {
                             (EventEnvelope::from_event(store_id, &event), None)
@@ -2080,7 +2079,8 @@ struct EgressChunk {
 
 struct HostedEvent {
     boards: Vec<BoardId>,
-    reconcile: Option<(BoardId, Cursor)>,
+    /// The visible board of a partial-scope event, which resets the stream.
+    reconcile: Option<BoardId>,
 }
 
 struct HostedSse {
@@ -2172,15 +2172,17 @@ async fn hosted_egress(
             if !hosted.selected.iter().all(|board| granted.contains(board)) {
                 Some(store.head().await.map_err(|_| ())?)
             } else if !boards.iter().all(|board| granted.contains(board)) {
-                let Some((_, cursor)) = chunk
+                if !chunk
                     .access
                     .as_ref()
                     .and_then(|event| event.reconcile)
-                    .filter(|(board, _)| granted.contains(board))
-                else {
+                    .is_some_and(|board| granted.contains(&board))
+                {
                     return Ok(None);
-                };
-                Some(cursor)
+                }
+                // The reset names a head read after the grant check, never
+                // the cursor of the withheld event.
+                Some(store.head().await.map_err(|_| ())?)
             } else {
                 None
             }

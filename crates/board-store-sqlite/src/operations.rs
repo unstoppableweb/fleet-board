@@ -3498,10 +3498,14 @@ impl SqliteStore {
             };
             let mut page = queries::events(c, cursor, filter, limit, Some(deadline), lookahead)?;
             page.durable_after = durable_after;
-            page.continuation = page
-                .continuation
-                .map(|position| scans.issue(position, durable_after, scope))
-                .transpose()?;
+            // Without a lookahead row the caller reports a continuation as a
+            // deadline stop and never resumes it, so it takes no cache slot.
+            if lookahead {
+                page.continuation = page
+                    .continuation
+                    .map(|position| scans.issue(position, durable_after, scope))
+                    .transpose()?;
+            }
             Ok(page)
         })
         .await
@@ -7513,8 +7517,15 @@ impl Store for SqliteStore {
         ctx: &WriteCtx,
         new: board_store::NewAttachment,
     ) -> Result<Written<board_core::Attachment>> {
-        self.write(ctx, move |mutation| attachments::add(mutation, new))
-            .await
+        self.write(ctx, move |mutation| {
+            if new.blob.key != format!("sha256/{}", new.blob.sha256) {
+                return Err(StoreError::Invalid(
+                    "attachment blob key must match sha256/<digest>".into(),
+                ));
+            }
+            attachments::add(mutation, new)
+        })
+        .await
     }
     async fn delete_attachment(
         &self,

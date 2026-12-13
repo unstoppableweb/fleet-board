@@ -58,9 +58,10 @@ pub use activity::{
 mod attachments;
 pub use attachments::{
     attachment_comment_limit_contract, attachment_crud_contract, attachment_idempotency_contract,
-    attachment_owner_activity_contract, attachment_permissions_contract, attachment_quota_contract,
-    attachment_quota_race_and_backup_contract, attachment_storage_full_contract,
-    attachment_total_usage_contract, attachment_usage_contract, idempotency_method_contract,
+    attachment_key_contract, attachment_owner_activity_contract, attachment_permissions_contract,
+    attachment_quota_contract, attachment_quota_race_and_backup_contract,
+    attachment_storage_full_contract, attachment_total_usage_contract, attachment_usage_contract,
+    fixture_blob_digest, idempotency_method_contract,
 };
 mod comment_edits;
 pub use comment_edits::{
@@ -2803,6 +2804,49 @@ pub async fn hosted_event_scan_continuation_contract(store: Arc<dyn Store>) -> C
         );
         assert!(next.continuation.is_none());
     }
+
+    // A continuation that the caller's own later scans evict before its
+    // delivery cursor is bound has no delivery cursor. The page's delivered
+    // durable cursor still resumes the scan.
+    let page = store.events_after_page(&from, &filter, 1).await?;
+    let token = page
+        .continuation
+        .ok_or_else(|| StoreError::Internal("missing event continuation".into()))?;
+    let delivered = page
+        .events
+        .last()
+        .map_or(page.durable_after, |event| Cursor {
+            store_id: store.store_id(),
+            seq: event.seq,
+            tag: event.tag,
+        });
+    let mut crowd = filter.clone();
+    for _ in 0..40 {
+        crowd.boards = vec![visible.board.id, BoardId::new()];
+        assert!(
+            store
+                .events_after_page(&from, &crowd, 1)
+                .await?
+                .continuation
+                .is_some()
+        );
+    }
+    assert!(matches!(
+        store.events_after_page(&token, &filter, 10).await,
+        Err(StoreError::SnapshotRequired)
+    ));
+    assert!(matches!(
+        store.event_delivery_cursor(token, &filter, delivered),
+        Err(StoreError::SnapshotRequired)
+    ));
+    let next = store.events_after_page(&delivered, &filter, 10).await?;
+    assert_eq!(
+        next.events
+            .iter()
+            .map(|event| event.seq)
+            .collect::<Vec<_>>(),
+        vec![visible_events[1]]
+    );
     Ok(())
 }
 
@@ -3059,6 +3103,7 @@ where
     Fut: Future<Output = Arc<dyn Store>>,
 {
     attachment_crud_contract(factory().await).await?;
+    attachment_key_contract(factory().await).await?;
     attachment_permissions_contract(factory().await).await?;
     attachment_quota_contract(factory().await).await?;
     attachment_comment_limit_contract(factory().await).await?;
@@ -3237,6 +3282,12 @@ macro_rules! __conformance_tests {
                 let factory = $factory;
                 let $pattern = factory().await;
                 $crate::conformance::attachment_crud_contract($store).await
+            }
+            #[tokio::test(flavor = "multi_thread")]
+            async fn attachment_key_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::attachment_key_contract($store).await
             }
             #[tokio::test(flavor = "multi_thread")]
             async fn attachment_permissions_contract() -> Result<(), $crate::StoreError> {

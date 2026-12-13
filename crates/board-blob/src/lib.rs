@@ -21,14 +21,17 @@ pub mod sniff;
 #[cfg(feature = "conformance")]
 pub mod conformance;
 #[cfg(feature = "conformance")]
-pub use gcs::fixture_crc32c;
+pub use gcs::{fixture_crc32c, fixture_gcs_staged_file};
 #[cfg(feature = "conformance")]
 pub use local::{
     after_leaf_check, after_marker_parse, directory_syncs, fail_directory_sync, fail_marker_sync,
     last_directory_sync, links_unsupported, shard_reads, short_marker_write, sync_clock,
 };
 
-pub use gcs::GcsBlobStore;
+pub use gcs::{
+    BearerCredential, BearerTokenProvider, GcpMetadataTokenProvider, GcsBlobStore, GcsConfig,
+    StaticToken,
+};
 pub use local::LocalBlobStore;
 pub use lock::{BlobLock, ExclusiveGuard, SharedGuard};
 pub use model::{

@@ -158,6 +158,24 @@ impl Continuations {
         Ok(token)
     }
 
+    #[cfg(feature = "test-support")]
+    pub(crate) fn len(&self) -> usize {
+        self.0.lock().map_or(0, |cache| {
+            cache
+                .callers
+                .values()
+                .map(|caller| caller.entries.len())
+                .sum()
+        })
+    }
+
+    #[cfg(feature = "test-support")]
+    pub(crate) fn clear(&self) {
+        if let Ok(mut cache) = self.0.lock() {
+            cache.callers.clear();
+        }
+    }
+
     pub(crate) fn page_after(
         &self,
         conn: &Connection,

@@ -670,7 +670,8 @@ async fn member_scoped_reads(store: &Arc<dyn Store>) -> CaseResult {
         .attachment_blob_for_member(attachment_id, member)
         .await?;
     assert_eq!(metadata.value, attachment);
-    assert_eq!(blob.value, (attachment.clone(), "scoped-blob".to_owned()));
+    let expected_key = super::attachments::fixture_blob_digest("scoped-blob", 5)?.key;
+    assert_eq!(blob.value, (attachment.clone(), expected_key));
     assert_scoped_item_links(store, source, target, member, &admin).await?;
 
     let mut comments = Vec::new();
