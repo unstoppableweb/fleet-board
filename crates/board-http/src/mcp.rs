@@ -421,6 +421,7 @@ async fn serve_request(
         calls: Arc::clone(&calls),
         hosted_stream,
         unread,
+        wake_scan: Mutex::new(None),
     };
     // Built per request: the server is bound to this request's agent.
     let backend = Mutex::new(Some(backend));
@@ -1079,6 +1080,9 @@ struct HttpBackend {
     hosted_stream: bool,
     /// The reply's unread budget, shared with the guard (R1-D01).
     unread: crate::UnreadBudget,
+    /// The last private position of this stream's wake scan, and the watch
+    /// it scans for. A later wake of the same watch resumes there.
+    wake_scan: Mutex<Option<(LogWatch, board_core::Cursor)>>,
 }
 
 /// What the calls of one `/mcp` request did: a keyed replay, a write (a
@@ -1164,6 +1168,13 @@ impl Drop for ReadsUnlessEnded<'_> {
 }
 
 impl HttpBackend {
+    /// The saved position of this stream's wake scan.
+    fn wake_scan(&self) -> std::sync::MutexGuard<'_, Option<(LogWatch, board_core::Cursor)>> {
+        self.wake_scan
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     /// A typed read through [`Backend::call`].
     async fn read<M: Method>(&self, params: M::Params) -> Result<M::Result, ApiError> {
         let body = serde_json::from_value(json!({ "method": M::NAME, "params": params }))
@@ -2059,6 +2070,7 @@ impl Backend for HttpBackend {
     async fn log_moved(&self, watch: LogWatch) -> Result<(), ApiError> {
         // The hub is pull-based: a stream that waits here, or that stops
         // reading, never holds up a writer or another subscriber.
+        let key = watch.clone();
         let moved = match watch {
             LogWatch::Board {
                 after,
@@ -2087,25 +2099,37 @@ impl Backend for HttpBackend {
                 };
                 // A scan that stops at its deadline inside withheld rows goes
                 // on from its private position: the stream wakes only for a
-                // row that it can read, never for the same withheld rows.
-                let mut after = after;
+                // row that it can read. The stream keeps the position, and
+                // the wake after a heartbeat resumes the scan there.
+                let saved = self
+                    .wake_scan()
+                    .as_ref()
+                    .filter(|(watched, _)| *watched == key)
+                    .map(|(_, position)| *position);
+                let mut position = saved.unwrap_or(after);
                 let read = loop {
                     let read = self
                         .board
                         .store()
-                        .events_after_page(&after, &filter, 1)
+                        .events_after_page(&position, &filter, 1)
                         .await;
-                    if let Ok(board_store::EventScan {
-                        events,
-                        continuation: Some(next),
-                        ..
-                    }) = &read
-                        && events.is_empty()
-                    {
-                        after = *next;
-                        continue;
+                    match &read {
+                        Ok(board_store::EventScan {
+                            events,
+                            continuation: Some(next),
+                            ..
+                        }) if events.is_empty() => {
+                            position = *next;
+                            *self.wake_scan() = Some((key.clone(), position));
+                        }
+                        // The cache does not hold the saved position: the
+                        // scan starts again at the watch's own position.
+                        Err(board_store::StoreError::SnapshotRequired) if position != after => {
+                            position = after;
+                            *self.wake_scan() = None;
+                        }
+                        _ => break read,
                     }
-                    break read;
                 };
                 match read {
                     Ok(page) if page.events.is_empty() && page.continuation.is_none() => loop {

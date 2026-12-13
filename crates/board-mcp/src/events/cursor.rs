@@ -168,6 +168,14 @@ impl EventCursor {
         }
     }
 
+    /// The same subscription at the same position, with the same open gap.
+    pub(crate) fn resumed(&self) -> Self {
+        Self {
+            gap: self.gap,
+            ..self.at(self.pos)
+        }
+    }
+
     /// Whether a reported gap is still open at this cursor.
     pub(crate) fn gap_open(&self) -> bool {
         self.gap

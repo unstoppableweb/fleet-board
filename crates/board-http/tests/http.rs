@@ -2986,6 +2986,84 @@ async fn hosted_mcp_poll_ends_a_withheld_gap_at_the_log_end() -> TestResult {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_mcp_stream_resumes_an_open_gap_cursor() -> TestResult {
+    let tuning = board_http::test_support::McpTuning {
+        stream_timing: board_mcp::StreamTiming {
+            heartbeat: Duration::from_millis(200),
+            ..board_mcp::StreamTiming::default()
+        },
+        ..board_http::test_support::McpTuning::default()
+    };
+    let h = Harness::start_gated(
+        None,
+        None,
+        "127.0.0.1:0",
+        McpMode::EventsTuned(tuning),
+        None,
+        true,
+    )
+    .await?;
+    let token = event_test_boards(&h, &["granted", "other", "hidden"]).await?;
+    event_test_write(&h, "granted").await?;
+    let poll = |cursor: Value| {
+        mcp_events(
+            1,
+            "events/poll",
+            &json!({"name":"fleet_board.board_event","cursor":cursor,"maxEvents":1}),
+        )
+    };
+    let opened = h.mcp(true, Some(&token), &poll(Value::Null)).await?;
+    let (status, _) = h
+        .rpc(json!({"method":"move_item_board","params":{"item":"granted#1","to_board":"hidden"}}))
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    event_test_write(&h, "other").await?;
+    let gap = h
+        .mcp(true, Some(&token), &poll(opened.rpc_ok()["cursor"].clone()))
+        .await?;
+    let gap = gap.rpc_ok();
+    assert_eq!(gap["truncated"], true);
+    assert_eq!(gap["hasMore"], true);
+    let (status, _) = h
+        .rpc(json!({"method":"remove_member","params":{"board":"other","agent":"event-reader"}}))
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    // A stream that starts from the open-gap cursor reads its last page.
+    let mut stream = h
+        .open_stream(
+            &token,
+            &json!({"name":"fleet_board.board_event","cursor":gap["cursor"]}),
+        )
+        .await?;
+    let active = stream
+        .next_where(|message| notification(message) == "notifications/events/active")
+        .await?;
+    assert_eq!(active["params"]["truncated"], false);
+    // Up to the first heartbeat the stream reports no second gap.
+    let beat = stream
+        .next_where(|message| {
+            notification(message) == "notifications/events/heartbeat"
+                || message["params"]["truncated"] == true
+        })
+        .await?;
+    assert_eq!(
+        notification(&beat),
+        "notifications/events/heartbeat",
+        "the gap must not repeat: {beat}"
+    );
+    drop(stream);
+    let mut cursor = beat["params"]["cursor"].clone();
+    for _ in 0..2 {
+        let page = h.mcp(true, Some(&token), &poll(cursor)).await?;
+        let page = page.rpc_ok();
+        assert_eq!(page["events"], json!([]));
+        assert_eq!(page["truncated"], false, "the gap must not repeat");
+        cursor = page["cursor"].clone();
+    }
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hosted_mcp_poll_gap_with_more_pages_does_not_repeat() -> TestResult {
     let h = Harness::start_gated(None, None, "127.0.0.1:0", McpMode::Events, None, true).await?;
     let token = event_test_boards(&h, &["granted", "other", "hidden"]).await?;
@@ -3706,6 +3784,14 @@ async fn assert_hosted_mcp_idle_wake(arguments: Value) -> TestResult {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hosted_mcp_idle_stream_settles_after_a_withheld_backlog() -> TestResult {
+    // The default heartbeat, and one shorter than the wake's backlog scan.
+    for heartbeat in [None, Some(Duration::from_millis(250))] {
+        assert_idle_stream_settles(heartbeat).await?;
+    }
+    Ok(())
+}
+
+async fn assert_idle_stream_settles(heartbeat: Option<Duration>) -> TestResult {
     use board_store_sqlite::test_support::{Step, set_query_budget, set_query_probe};
     use std::{
         cell::Cell,
@@ -3715,7 +3801,16 @@ async fn hosted_mcp_idle_stream_settles_after_a_withheld_backlog() -> TestResult
         static CHECKS: Cell<usize> = const { Cell::new(0) };
     }
 
-    let h = Harness::start_gated(None, None, "127.0.0.1:0", McpMode::Events, None, true).await?;
+    let mode = heartbeat.map_or(McpMode::Events, |heartbeat| {
+        McpMode::EventsTuned(board_http::test_support::McpTuning {
+            stream_timing: board_mcp::StreamTiming {
+                heartbeat,
+                ..board_mcp::StreamTiming::default()
+            },
+            ..board_http::test_support::McpTuning::default()
+        })
+    });
+    let h = Harness::start_gated(None, None, "127.0.0.1:0", mode, None, true).await?;
     let token = event_test_boards(&h, &["granted", "hidden"]).await?;
     let opened = h
         .mcp(
@@ -3740,22 +3835,20 @@ async fn hosted_mcp_idle_stream_settles_after_a_withheld_backlog() -> TestResult
     )?;
     drop(db);
     // Each read stops at its deadline after its first withheld window.
-    let reads = Arc::new(AtomicUsize::new(0));
+    let stops = Arc::new(AtomicUsize::new(0));
     set_query_budget(&h.sqlite, Duration::from_millis(100));
     set_query_probe(
         &h.sqlite,
         Some(Arc::new({
-            let reads = Arc::clone(&reads);
+            let stops = Arc::clone(&stops);
             move |step, _| match step {
                 Step::EventScan => {
                     if CHECKS.with(|checks| checks.replace(checks.get() + 1)) == 2 {
+                        stops.fetch_add(1, SeqCst);
                         std::thread::sleep(Duration::from_millis(110));
                     }
                 }
-                Step::End => {
-                    CHECKS.with(|checks| checks.set(0));
-                    reads.fetch_add(1, SeqCst);
-                }
+                Step::End => CHECKS.with(|checks| checks.set(0)),
                 _ => {}
             }
         })),
@@ -3769,11 +3862,12 @@ async fn hosted_mcp_idle_stream_settles_after_a_withheld_backlog() -> TestResult
     stream
         .next_where(|message| notification(message) == "notifications/events/active")
         .await?;
+    // The scans settle when no read stops inside the backlog any more.
     let settled = tokio::time::timeout(Duration::from_secs(15), async {
-        let mut last = reads.load(SeqCst);
+        let mut last = stops.load(SeqCst);
         loop {
             tokio::time::sleep(Duration::from_millis(600)).await;
-            let now = reads.load(SeqCst);
+            let now = stops.load(SeqCst);
             if now == last {
                 return now;
             }
@@ -3782,8 +3876,8 @@ async fn hosted_mcp_idle_stream_settles_after_a_withheld_backlog() -> TestResult
     })
     .await;
     set_query_probe(&h.sqlite, None);
-    let reads = settled.map_err(|_| "an idle stream keeps reading a withheld backlog")?;
-    assert!(reads > 1, "the backlog took {reads} reads");
+    let stops = settled.map_err(|_| "an idle stream keeps scanning a withheld backlog")?;
+    assert!(stops > 1, "the backlog took {stops} deadline stops");
     let next = event_test_write(&h, "granted").await?;
     stream
         .next_where(|message| message["params"]["data"]["cursor"] == next)
