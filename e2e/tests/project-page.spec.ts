@@ -48,6 +48,10 @@ test("a project page keeps its tab in the address, counts its tasks, draws the b
   await expect(projectPage.getByTestId("project-progress")).toBeVisible();
   const feed = page.getByTestId("project-activity");
   await expect(feed).toHaveAttribute("data-loaded", "true");
+  await expect(feed.getByRole("heading", { name: "Task Activity", exact: true })).toBeVisible();
+  const entries = feed.getByTestId("activity-entry");
+  await expect(entries.first()).toHaveAttribute("data-kind", "item_created");
+  await expect(entries.last()).toHaveAttribute("data-kind", "comment_added");
   const commentRow = feed.locator('[data-kind="comment_added"]');
   await expect(commentRow).toHaveCount(1);
   await expect(commentRow.getByText(owners[1].agent.name, { exact: true })).toBeVisible();
@@ -63,6 +67,7 @@ test("a project page keeps its tab in the address, counts its tasks, draws the b
   await expect(activity.getByTestId("comment")).toHaveCount(2);
   await expect(activity.getByTestId("comment").first()).toBeVisible();
   await expect(activity.getByTestId("comment-form")).toBeVisible();
+  expect((await activity.getByTestId("feed").boundingBox())!.y).toBeLessThan((await activity.getByTestId("comment-form").boundingBox())!.y);
 
   const reads = taskActivityReads;
   const taskComments = await rpc(state, "list_comments", { item: `${board}#${first.number}` }, owners[1]);

@@ -1,5 +1,5 @@
 use board_core::{
-    ActorRef, AgentKind, AgentName, AgentRef, BoardSlug, CommentBody, CommentKind, Cursor,
+    ActorRef, AgentKind, AgentName, AgentRef, BoardId, BoardSlug, CommentBody, CommentKind, Cursor,
     Description, ItemKey, ItemKind, ItemTitle, NewAgent, PageRequest, Priority, StatusCategory,
     StatusName, Timestamp, TokenDigest,
     input::{
@@ -7,7 +7,9 @@ use board_core::{
         Precondition, SetOwner,
     },
 };
-use board_store::{EventFilter, Idempotency, Store, StoreError, WriteCtx};
+use board_store::{
+    EventFilter, Idempotency, Store, StoreError, WriteCtx, conformance::fixture_blob_digest,
+};
 use board_store_sqlite::{
     SCHEMA_VERSION, SqliteStore,
     test_support::{self, CompactionCounts},
@@ -15,7 +17,7 @@ use board_store_sqlite::{
 use rusqlite::{Connection, params};
 use std::sync::Arc;
 
-type TestResult = Result<(), Box<dyn std::error::Error>>;
+type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
 /// Undoes `0014` (item fields) and `0013` (subscription levels); every
 /// downgrade below version 13 runs it after the newer migrations.
@@ -487,6 +489,16 @@ async fn queued_agent(
     name: &str,
     digest: u8,
 ) -> Result<board_core::AgentId, Box<dyn std::error::Error>> {
+    queued_agent_with(store, name, digest, 1).await
+}
+
+/// A registered agent with an exec channel and `messages` queued messages.
+async fn queued_agent_with(
+    store: &SqliteStore,
+    name: &str,
+    digest: u8,
+    messages: u8,
+) -> Result<board_core::AgentId, Box<dyn std::error::Error>> {
     use board_core::{DeliveryChannelRegistration, DeliveryContent, MessageBody};
     use board_store::SendMessage;
 
@@ -514,23 +526,25 @@ async fn queued_agent(
             },
         )
         .await?;
-    store
-        .send_message(
-            &WriteCtx {
-                actor,
-                now: Timestamp(2),
-                idempotency: None,
-                surface: None,
-            },
-            SendMessage {
-                recipients: vec![agent],
-                subject: None,
-                body: MessageBody::parse("row isolation")?,
-                reference: None,
-                urgent: false,
-            },
-        )
-        .await?;
+    for number in 0..messages {
+        store
+            .send_message(
+                &WriteCtx {
+                    actor: actor.clone(),
+                    now: Timestamp(2),
+                    idempotency: None,
+                    surface: None,
+                },
+                SendMessage {
+                    recipients: vec![agent],
+                    subject: None,
+                    body: MessageBody::parse(&format!("row isolation {number}"))?,
+                    reference: None,
+                    urgent: false,
+                },
+            )
+            .await?;
+    }
     Ok(agent)
 }
 
@@ -541,9 +555,20 @@ async fn delivery_row(
     digest: u8,
     claimed_at: i64,
 ) -> Result<DeliveryRow, Box<dyn std::error::Error>> {
+    delivery_row_with(store, name, digest, claimed_at, 1).await
+}
+
+/// The same with `messages` messages, so the batch has that many rows.
+async fn delivery_row_with(
+    store: &SqliteStore,
+    name: &str,
+    digest: u8,
+    claimed_at: i64,
+    messages: u8,
+) -> Result<DeliveryRow, Box<dyn std::error::Error>> {
     use board_store::ChannelExclusion;
 
-    let agent = queued_agent(store, name, digest).await?;
+    let agent = queued_agent_with(store, name, digest, messages).await?;
     let batch = store
         .claim_delivery(Timestamp(claimed_at), &ChannelExclusion::new())
         .await?
@@ -861,6 +886,390 @@ async fn a_damaged_head_row_does_not_stop_the_claim_loop() -> TestResult {
         }
     }
     assert!(claimed.contains(&sound), "the healthy channel is claimed");
+    store.close().await?;
+    Ok(())
+}
+
+/// Two claimed batches of two channels that carry one batch key.
+async fn two_claimed_with_one_key(
+    store: &SqliteStore,
+    path: &std::path::Path,
+) -> Result<(DeliveryRow, DeliveryRow), Box<dyn std::error::Error>> {
+    let first = delivery_row(store, "key-first", 71, 3).await?;
+    let mut second = delivery_row(store, "key-second", 72, 4).await?;
+    Connection::open(path)?.execute(
+        "UPDATE deliveries SET batch_key=? WHERE batch_key=?",
+        params![first.batch, second.batch],
+    )?;
+    // The claimed copy follows the key that the rows now carry.
+    second.batch.clone_from(&first.batch);
+    second.claimed.key.clone_from(&first.batch);
+    Ok((first, second))
+}
+
+/// The state and the failing time of the rows of one channel.
+fn rows_of_channel(
+    path: &std::path::Path,
+    row: &DeliveryRow,
+) -> Result<Vec<(String, i64, Option<i64>)>, rusqlite::Error> {
+    let conn = Connection::open(path)?;
+    let mut statement = conn.prepare(
+        "SELECT state,failing_ms,started_at FROM deliveries WHERE channel_id=? ORDER BY seq",
+    )?;
+    statement
+        .query_map([&row.claimed.channel.id], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })?
+        .collect()
+}
+
+/// A finish reads and changes the rows of its own channel only, also when
+/// another channel carries the same batch key.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_finish_leaves_the_batch_of_another_channel_with_the_same_key_alone() -> TestResult {
+    use board_store::DeliveryOutcome;
+
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("delivery-finish-scope.db");
+    let store = SqliteStore::open(&path)?;
+    let (first, second) = two_claimed_with_one_key(&store, &path).await?;
+    Connection::open(&path)?.execute(
+        "UPDATE deliveries SET interval_at=NULL WHERE channel_id=?",
+        params![second.claimed.channel.id],
+    )?;
+    // The second batch finishes while the first is still in flight: it has no
+    // interval start, so its failing time counts from its own start (4), and
+    // the first batch stays as it was.
+    store
+        .finish_delivery(
+            &second.claimed,
+            DeliveryOutcome::Retry {
+                next_at: Timestamp(100),
+            },
+            Timestamp(10),
+        )
+        .await?;
+    let rows = rows_of_channel(&path, &second)?;
+    assert_eq!((rows[0].0.as_str(), rows[0].1), ("retrying", 6));
+    assert_eq!(rows_of_channel(&path, &first)?[0].0, "in_flight");
+    store
+        .finish_delivery(&first.claimed, DeliveryOutcome::Delivered, Timestamp(11))
+        .await?;
+    assert_eq!(rows_of_channel(&path, &first)?[0].0, "delivered");
+    assert_eq!(rows_of_channel(&path, &second)?[0].0, "retrying");
+    store.close().await?;
+    Ok(())
+}
+
+/// A renew reads and changes the rows of its own channel only.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_renew_leaves_the_batch_of_another_channel_with_the_same_key_alone() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("delivery-renew-scope.db");
+    let store = SqliteStore::open(&path)?;
+    let (first, second) = two_claimed_with_one_key(&store, &path).await?;
+    let started = rows_of_channel(&path, &first)?[0].2;
+    assert!(store.renew_delivery(&second.claimed, Timestamp(7)).await?);
+    assert_eq!(rows_of_channel(&path, &first)?[0].2, started);
+    assert_eq!(rows_of_channel(&path, &second)?[0].2, Some(7));
+    Connection::open(&path)?.execute(
+        "UPDATE delivery_channels SET state='degraded' WHERE id=?",
+        params![second.claimed.channel.id],
+    )?;
+    assert!(!store.renew_delivery(&second.claimed, Timestamp(8)).await?);
+    assert_eq!(rows_of_channel(&path, &second)?[0].0, "retrying");
+    assert_eq!(rows_of_channel(&path, &first)?[0].0, "in_flight");
+    store.close().await?;
+    Ok(())
+}
+
+/// A batch is current by its own rows: a row of another channel with the same
+/// key does not make a finished batch current.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_batch_is_not_current_because_another_channel_has_its_key() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("delivery-current-scope.db");
+    let store = SqliteStore::open(&path)?;
+    let (first, _second) = two_claimed_with_one_key(&store, &path).await?;
+    assert!(store.delivery_is_current(&first.claimed).await?);
+    Connection::open(&path)?.execute(
+        "UPDATE deliveries SET state='delivered',started_at=NULL WHERE channel_id=?",
+        params![first.claimed.channel.id],
+    )?;
+    assert!(!store.delivery_is_current(&first.claimed).await?);
+    store.close().await?;
+    Ok(())
+}
+
+/// A batch record whose attempt differs from the attempt column is skipped.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_batch_record_with_another_attempt_is_skipped() -> TestResult {
+    pass_over_damage("batch-other-attempt", |conn, damaged, _| {
+        conn.execute(
+            "UPDATE deliveries SET batch_data=json_set(batch_data,'$.attempt',9) WHERE batch_key=?",
+            params![damaged.batch],
+        )?;
+        Ok(())
+    })
+    .await
+}
+
+/// A batch record whose payload names another recipient than the owner of the
+/// channel is skipped.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_batch_record_for_another_recipient_is_skipped() -> TestResult {
+    pass_over_damage("batch-other-recipient", |conn, damaged, sound| {
+        conn.execute(
+            "UPDATE deliveries SET batch_data=json_set(batch_data,'$.payload.agent.id',?) WHERE batch_key=?",
+            params![sound.agent.to_string(), damaged.batch],
+        )?;
+        Ok(())
+    })
+    .await
+}
+
+/// A probe claim skips a channel whose record names another channel and
+/// still claims the others; it writes nothing for the skipped one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_probe_claim_skips_a_channel_whose_record_names_another_channel() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("delivery-probe-claim.db");
+    let store = SqliteStore::open(&path)?;
+    let damaged = queued_agent(&store, "probe-damaged", 73).await?;
+    let sound = queued_agent(&store, "probe-sound", 74).await?;
+    let conn = Connection::open(&path)?;
+    conn.execute("UPDATE delivery_channels SET state='degraded'", [])?;
+    conn.execute(
+        "UPDATE delivery_channels SET data=(SELECT data FROM delivery_channels WHERE agent=?) WHERE agent=?",
+        params![sound.to_string(), damaged.to_string()],
+    )?;
+    let before: (String, Option<i64>) = conn.query_row(
+        "SELECT data,next_probe_at FROM delivery_channels WHERE agent=?",
+        params![damaged.to_string()],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    let probes = store.claim_channel_probes(Timestamp(10), None, 10).await?;
+    assert_eq!(probes.len(), 1, "one channel is claimed");
+    assert_eq!(probes[0].agent.id, sound);
+    let after: (String, Option<i64>) = conn.query_row(
+        "SELECT data,next_probe_at FROM delivery_channels WHERE agent=?",
+        params![damaged.to_string()],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    assert_eq!(before, after, "the skipped channel is not written");
+    store.close().await?;
+    Ok(())
+}
+
+/// A batch with a member of another attempt stays whole: no member changes
+/// and no notice is sent for it; the sound batch is reclaimed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_batch_with_a_member_of_another_attempt_stays_intact_in_recovery() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("delivery-member-attempt.db");
+    let store = SqliteStore::open(&path)?;
+    let damaged = delivery_row_with(&store, "row-damaged", 61, 3, 2).await?;
+    let sound = delivery_row(&store, "row-sound", 62, 4).await?;
+    store.close().await?;
+    let store = SqliteStore::open(&path)?;
+    let conn = Connection::open(&path)?;
+    conn.execute(
+        "UPDATE deliveries SET started_at=1 WHERE batch_key=?",
+        params![damaged.batch],
+    )?;
+    conn.execute(
+        "UPDATE deliveries SET attempt=9 WHERE batch_key=? AND batch_data IS NULL",
+        params![damaged.batch],
+    )?;
+    store.maintain_deliveries(Timestamp(200_000)).await?;
+    let members: Vec<(String, i64)> = conn
+        .prepare("SELECT state,attempt FROM deliveries WHERE batch_key=? ORDER BY seq")?
+        .query_map(params![damaged.batch], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    assert_eq!(
+        members,
+        vec![("in_flight".to_owned(), 1), ("in_flight".to_owned(), 9)]
+    );
+    assert_eq!(maybe_started_notices(&store, damaged.agent).await?, 0);
+    assert_eq!(delivery_state(&path, &sound.batch)?, "retrying");
+    assert_eq!(maybe_started_notices(&store, sound.agent).await?, 1);
+    store.close().await?;
+    Ok(())
+}
+
+/// A probe claim goes on past the channels it skips until it has claimed the
+/// number asked for, in due order; the skipped channels are not written.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_probe_claim_goes_on_past_skipped_channels_to_the_number_asked_for() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("delivery-probe-limit.db");
+    let store = SqliteStore::open(&path)?;
+    let bad_first = queued_agent(&store, "probe-bad-first", 75).await?;
+    let bad_second = queued_agent(&store, "probe-bad-second", 76).await?;
+    let good_first = queued_agent(&store, "probe-good-first", 77).await?;
+    let good_second = queued_agent(&store, "probe-good-second", 78).await?;
+    let good_third = queued_agent(&store, "probe-good-third", 79).await?;
+    let conn = Connection::open(&path)?;
+    conn.execute("UPDATE delivery_channels SET state='degraded'", [])?;
+    for (due, agent) in [
+        (1, bad_first),
+        (2, bad_second),
+        (3, good_first),
+        (4, good_second),
+        (5, good_third),
+    ] {
+        conn.execute(
+            "UPDATE delivery_channels SET next_probe_at=? WHERE agent=?",
+            params![due, agent.to_string()],
+        )?;
+    }
+    for agent in [bad_first, bad_second] {
+        conn.execute(
+            "UPDATE delivery_channels SET data=(SELECT data FROM delivery_channels WHERE agent=?) WHERE agent=?",
+            params![good_first.to_string(), agent.to_string()],
+        )?;
+    }
+    let skipped_rows = |conn: &Connection| -> Result<Vec<(String, Option<i64>)>, rusqlite::Error> {
+        conn.prepare("SELECT data,next_probe_at FROM delivery_channels WHERE agent IN (?,?) ORDER BY next_probe_at")?
+            .query_map(
+                params![bad_first.to_string(), bad_second.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?
+            .collect()
+    };
+    let before = skipped_rows(&conn)?;
+    let probes = store.claim_channel_probes(Timestamp(10), None, 2).await?;
+    let claimed: Vec<_> = probes.iter().map(|probe| probe.agent.id).collect();
+    assert_eq!(claimed, vec![good_first, good_second]);
+    assert_eq!(skipped_rows(&conn)?, before);
+    // The third sound channel is past the number asked for: it is not touched,
+    // and the next claim takes it.
+    let third_due: Option<i64> = conn.query_row(
+        "SELECT next_probe_at FROM delivery_channels WHERE agent=?",
+        params![good_third.to_string()],
+        |row| row.get(0),
+    )?;
+    assert_eq!(third_due, Some(5));
+    let next = store.claim_channel_probes(Timestamp(10), None, 2).await?;
+    let claimed: Vec<_> = next.iter().map(|probe| probe.agent.id).collect();
+    assert_eq!(claimed, vec![good_third]);
+    store.close().await?;
+    Ok(())
+}
+
+/// A probe claim reads the due channels page by page: damaged channels that
+/// fill more than a page, one with an id that cannot be read, do not keep the
+/// sound channels behind them from being claimed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_probe_claim_goes_on_past_a_page_of_skipped_channels() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("delivery-probe-pages.db");
+    let store = SqliteStore::open(&path)?;
+    let mut bad = Vec::new();
+    for number in 0..34_u8 {
+        bad.push(queued_agent(&store, &format!("probe-page-bad-{number}"), 100 + number).await?);
+    }
+    let good_first = queued_agent(&store, "probe-page-good-first", 150).await?;
+    let good_second = queued_agent(&store, "probe-page-good-second", 151).await?;
+    let conn = Connection::open(&path)?;
+    conn.execute("UPDATE delivery_channels SET state='degraded'", [])?;
+    for (due, agent) in bad.iter().enumerate() {
+        conn.execute(
+            "UPDATE delivery_channels SET next_probe_at=? WHERE agent=?",
+            params![i64::try_from(due)? + 1, agent.to_string()],
+        )?;
+        // Every damaged channel carries the record of a sound one, so its own
+        // id does not match; the first one has an id that is not text.
+        conn.execute(
+            "UPDATE delivery_channels SET data=(SELECT data FROM delivery_channels WHERE agent=?) WHERE agent=?",
+            params![good_first.to_string(), agent.to_string()],
+        )?;
+    }
+    // A hand-damaged database does not keep its references: the id of the
+    // first damaged channel is set to bytes that are not text.
+    conn.execute_batch("PRAGMA foreign_keys=OFF")?;
+    conn.execute(
+        "UPDATE delivery_channels SET id=CAST(x'ff' AS BLOB) WHERE agent=?",
+        params![bad[0].to_string()],
+    )?;
+    for (due, agent) in [(100, good_first), (101, good_second)] {
+        conn.execute(
+            "UPDATE delivery_channels SET next_probe_at=? WHERE agent=?",
+            params![due, agent.to_string()],
+        )?;
+    }
+    let probes = store.claim_channel_probes(Timestamp(200), None, 2).await?;
+    let claimed: Vec<_> = probes.iter().map(|probe| probe.agent.id).collect();
+    assert_eq!(claimed, vec![good_first, good_second]);
+    store.close().await?;
+    Ok(())
+}
+
+/// A sound channel at the end of a page and one at the start of the next page
+/// are both claimed, behind damaged channels that were read before them: the
+/// next page starts after the skipped channels, not after every channel read.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_probe_claim_pages_on_after_a_claim_at_the_end_of_a_page() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("delivery-probe-boundary.db");
+    let store = SqliteStore::open(&path)?;
+    let mut bad = Vec::new();
+    for number in 0..31_u8 {
+        bad.push(queued_agent(&store, &format!("probe-edge-bad-{number}"), 100 + number).await?);
+    }
+    let good_first = queued_agent(&store, "probe-edge-good-first", 150).await?;
+    let good_second = queued_agent(&store, "probe-edge-good-second", 151).await?;
+    let conn = Connection::open(&path)?;
+    conn.execute("UPDATE delivery_channels SET state='degraded'", [])?;
+    for (due, agent) in bad.iter().enumerate() {
+        conn.execute(
+            "UPDATE delivery_channels SET next_probe_at=? WHERE agent=?",
+            params![i64::try_from(due)? + 1, agent.to_string()],
+        )?;
+        conn.execute(
+            "UPDATE delivery_channels SET data=(SELECT data FROM delivery_channels WHERE agent=?) WHERE agent=?",
+            params![good_first.to_string(), agent.to_string()],
+        )?;
+    }
+    // 31 damaged channels, then the first sound one is the 32nd row of the
+    // first page and the second sound one the first row of the next page.
+    for (due, agent) in [(32, good_first), (33, good_second)] {
+        conn.execute(
+            "UPDATE delivery_channels SET next_probe_at=? WHERE agent=?",
+            params![due, agent.to_string()],
+        )?;
+    }
+    let probes = store.claim_channel_probes(Timestamp(200), None, 2).await?;
+    let claimed: Vec<_> = probes.iter().map(|probe| probe.agent.id).collect();
+    assert_eq!(claimed, vec![good_first, good_second]);
+    store.close().await?;
+    Ok(())
+}
+
+/// A scheduled claim at the last timestamp, where a claimed channel stays due,
+/// returns each channel once, also over more than one page.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_probe_claim_at_the_last_timestamp_returns_each_channel_once() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("delivery-probe-last-time.db");
+    let store = SqliteStore::open(&path)?;
+    let mut agents = Vec::new();
+    for number in 0..34_u8 {
+        agents.push(queued_agent(&store, &format!("probe-late-{number}"), 100 + number).await?);
+    }
+    let conn = Connection::open(&path)?;
+    conn.execute("UPDATE delivery_channels SET state='degraded'", [])?;
+    for (due, agent) in agents.iter().enumerate() {
+        conn.execute(
+            "UPDATE delivery_channels SET next_probe_at=? WHERE agent=?",
+            params![i64::try_from(due)? + 1, agent.to_string()],
+        )?;
+    }
+    let probes = store
+        .claim_channel_probes(Timestamp(i64::MAX), None, 40)
+        .await?;
+    let claimed: Vec<_> = probes.iter().map(|probe| probe.agent.id).collect();
+    assert_eq!(claimed, agents);
     store.close().await?;
     Ok(())
 }
@@ -1297,8 +1706,8 @@ fn clear_event_answers_is_idempotent() {
     assert!(plain_map.get("answers").is_none());
 }
 
-#[test]
-fn item_searches_use_their_lookup_indexes() -> TestResult {
+#[tokio::test]
+async fn item_searches_use_their_lookup_indexes() -> TestResult {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("search-plan.db");
     let store = SqliteStore::open(&path)?;
@@ -1430,6 +1839,34 @@ fn item_searches_use_their_lookup_indexes() -> TestResult {
             "{name} search did not use {index}: {plan}"
         );
         assert!(!plan.contains("TEMP B-TREE"), "{name} search sorts: {plan}");
+    }
+    let reader = fixture_actor(&store, "title-reader", 22, 10).await?;
+    let member = reader.id().ok_or("missing reader")?;
+    let admin = WriteCtx {
+        actor: test_actor(&store).await?,
+        now: Timestamp(10),
+        idempotency: None,
+        surface: None,
+    };
+    let board = scoped_fixture_board(&store, &admin, "title-visible").await?;
+    scoped_fixture_board(&store, &admin, "title-private").await?;
+    for granted in [false, true] {
+        if granted {
+            store
+                .add_member(&admin, board, board_core::AgentLookup::Id(member), None)
+                .await?;
+        }
+        let plan = test_support::hosted_title_plan(&connection, member)?;
+        assert!(plan[0].contains("board_members_agent"), "{plan:?}");
+        assert!(
+            plan.iter()
+                .any(|step| step.contains("SEARCH i ") && step.contains("(board_id=?)")),
+            "{plan:?}"
+        );
+        assert!(
+            !plan.iter().any(|step| step.contains("SCAN i ")),
+            "{plan:?}"
+        );
     }
     drop(store);
     Ok(())
@@ -2650,6 +3087,285 @@ pub(crate) fn board_input(slug: &str) -> Result<NewBoard, Box<dyn std::error::Er
     })
 }
 
+struct ScopedReadFixture {
+    dir: tempfile::TempDir,
+    store: SqliteStore,
+    admin: WriteCtx,
+}
+
+impl ScopedReadFixture {
+    async fn new() -> TestResult<Self> {
+        let dir = tempfile::tempdir()?;
+        let store = SqliteStore::open(&dir.path().join("board.db"))?;
+        let admin = WriteCtx {
+            actor: test_actor(&store).await?,
+            now: Timestamp(10),
+            idempotency: None,
+            surface: None,
+        };
+        Ok(Self { dir, store, admin })
+    }
+}
+
+async fn scoped_fixture_board(
+    store: &SqliteStore,
+    admin: &WriteCtx,
+    slug: &str,
+) -> TestResult<BoardId> {
+    Ok(store
+        .create_board(admin, board_input(slug)?)
+        .await?
+        .value
+        .board
+        .id)
+}
+
+#[tokio::test]
+async fn hosted_activation_preserves_only_memberships_left_after_audit() -> TestResult {
+    let ScopedReadFixture { dir, store, admin } = ScopedReadFixture::new().await?;
+    let path = dir.path().join("board.db");
+    let board = scoped_fixture_board(&store, &admin, "audited").await?;
+    let other = scoped_fixture_board(&store, &admin, "other").await?;
+    let retained = fixture_actor(&store, "retained", 12, 10).await?;
+    let removed = fixture_actor(&store, "removed", 13, 10).await?;
+    for actor in [&retained, &removed] {
+        store
+            .join_board(
+                &WriteCtx {
+                    actor: actor.clone(),
+                    ..admin.clone()
+                },
+                board,
+            )
+            .await?;
+    }
+    let retained = retained.id().ok_or("missing retained agent")?;
+    let removed = removed.id().ok_or("missing removed agent")?;
+    board_store::conformance::inbox_board_access_contract(&store, &admin, board, other, removed)
+        .await?;
+    let cursor = store.head().await?;
+    store.close().await?;
+
+    let store = SqliteStore::open(&path)?;
+    store.set_admin_grants_only(true);
+    assert_eq!(store.head().await?, cursor);
+    assert_eq!(
+        store
+            .get_board_for_member(board, retained)
+            .await?
+            .value
+            .board
+            .id,
+        board
+    );
+    assert!(matches!(
+        store.get_board_for_member(board, removed).await,
+        Err(StoreError::NotFound { what: "board" })
+    ));
+    board_store::conformance::inbox_board_access_contract(&store, &admin, board, other, removed)
+        .await?;
+    store.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn scoped_detail_rebuilds_dependencies_from_legacy_saved_data() -> TestResult {
+    let fixture = ScopedReadFixture::new().await?;
+    let path = fixture.dir.path().join("board.db");
+    let ScopedReadFixture { store, admin, .. } = fixture;
+    let visible = scoped_fixture_board(&store, &admin, "visible").await?;
+    let private = scoped_fixture_board(&store, &admin, "private").await?;
+    let reader = fixture_actor(&store, "saved-reader", 12, 10)
+        .await?
+        .id()
+        .ok_or("missing reader")?;
+    for board in [visible, private] {
+        store
+            .add_member(&admin, board, board_core::AgentLookup::Id(reader), None)
+            .await?;
+    }
+    let blocker = store
+        .create_item(&admin, task_input(private, "Private blocker")?, None)
+        .await?
+        .value
+        .item
+        .id;
+    let mut parent = blocker;
+    for (board, title) in [(visible, "Visible task"), (private, "Private dependent")] {
+        let mut task = task_input(board, title)?;
+        task.dependencies.push(parent.to_string().parse()?);
+        parent = store.create_item(&admin, task, None).await?.value.item.id;
+    }
+    let item = store.resolve_item(&"visible#1".parse()?).await?;
+
+    let legacy = store.get_item(item).await?.value;
+    assert_eq!(legacy.dependencies.len(), 1);
+    assert_eq!(legacy.dependents.len(), 1);
+    assert_eq!(
+        Connection::open(&path)?.execute(
+            "UPDATE items SET data=?1 WHERE id=?2",
+            params![serde_json::to_string(&legacy)?, item.to_string()],
+        )?,
+        1
+    );
+    let reference = board_core::ItemRef::Id(item);
+    let before = store.get_item_for_member(&reference, reader).await?.value;
+    assert_eq!(before.dependencies, legacy.dependencies);
+    assert_eq!(before.dependents, legacy.dependents);
+
+    store
+        .remove_member(&admin, private, board_core::AgentLookup::Id(reader), false)
+        .await?;
+    let after = store.get_item_for_member(&reference, reader).await?.value;
+    assert_eq!(after.card.id, item);
+    assert_eq!(after.dependencies, [] as [board_core::DependencyRef; 0]);
+    assert_eq!(after.dependents, [] as [board_core::DependencyRef; 0]);
+    assert_eq!((after.card.dep_count, after.card.open_deps), (None, None));
+
+    let patch = ItemPatch {
+        title: Some(ItemTitle::parse("Renamed task")?),
+        ..ItemPatch::default()
+    };
+    store
+        .update_item(&admin, item, patch, Precondition::default())
+        .await?;
+    let data: String = Connection::open(&path)?.query_row(
+        "SELECT data FROM items WHERE id=?1",
+        [item.to_string()],
+        |row| row.get(0),
+    )?;
+    let saved: board_core::ItemDetail = serde_json::from_str(&data)?;
+    assert_eq!(saved.dependencies, [] as [board_core::DependencyRef; 0]);
+    assert_eq!(saved.dependents, [] as [board_core::DependencyRef; 0]);
+    store.close().await?;
+    Ok(())
+}
+
+#[test]
+fn hosted_gate_refuses_unknown_methods_and_malformed_results() -> TestResult {
+    let conn = Connection::open_in_memory()?;
+    for method in ["unknown", "create_item", "read_messages"] {
+        assert!(matches!(
+            test_support::hosted_reply(&conn, method, serde_json::Value::Null),
+            Err(StoreError::Internal(_))
+        ));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn scoped_reads_keep_one_snapshot_during_revocation_and_move() -> TestResult {
+    let fixture = ScopedReadFixture::new().await?;
+    let ScopedReadFixture { store, admin, .. } = fixture;
+    let board = scoped_fixture_board(&store, &admin, "before-move").await?;
+    let destination = scoped_fixture_board(&store, &admin, "after-move").await?;
+    let reader = fixture_actor(&store, "snapshot-reader", 12, 10)
+        .await?
+        .id()
+        .ok_or("missing reader")?;
+    store
+        .add_member(&admin, board, board_core::AgentLookup::Id(reader), None)
+        .await?;
+    let item = store
+        .create_item(&admin, task_input(board, "Before move")?, None)
+        .await?
+        .value
+        .item;
+    let alias = format!("before-move#{}", item.number).parse()?;
+    for body in ["First", "Second"] {
+        store
+            .add_comment(
+                &admin,
+                item.id,
+                CommentBody::parse(body)?,
+                CommentKind::Comment,
+                None,
+                Precondition::default(),
+            )
+            .await?;
+    }
+    let first = store
+        .list_comments_for_member(&alias, PageRequest::new(Some(1), None)?, false, reader)
+        .await?;
+    let page = PageRequest::new(Some(1), first.next)?;
+    let (item_ready, recv_item) = tokio::sync::oneshot::channel();
+    let (comments_ready, recv_comments) = tokio::sync::oneshot::channel();
+    let (release_item, wait_item) = std::sync::mpsc::channel();
+    let (release_comments, wait_comments) = std::sync::mpsc::channel();
+    let probe = |ready: tokio::sync::oneshot::Sender<()>,
+                 wait: std::sync::mpsc::Receiver<()>|
+     -> Arc<dyn Fn() + Send + Sync> {
+        let gate = std::sync::Mutex::new(Some((ready, wait)));
+        Arc::new(move || {
+            let Ok(mut gate) = gate.lock() else {
+                return;
+            };
+            if let Some((ready, wait)) = gate.take() {
+                let _ = ready.send(());
+                let _ = wait.recv_timeout(std::time::Duration::from_secs(10));
+            }
+        })
+    };
+    let statuses = ["Done".parse()?, "Queued".parse()?];
+    let resolve = |status| store.resolve_status(board, ItemKind::Task, status);
+    let expected = [resolve(&statuses[0]).await?, resolve(&statuses[1]).await?];
+    let prepared = test_support::interleave_member_read(
+        probe(item_ready, wait_item),
+        store.get_item_and_statuses_for_member(&alias, statuses.each_ref().map(Some), reader),
+    );
+    let project_page = test_support::interleave_member_read(
+        probe(comments_ready, wait_comments),
+        store.list_comments_for_member(&alias, page.clone(), false, reader),
+    );
+    let revoke_and_move = async {
+        recv_item.await?;
+        recv_comments.await?;
+        store
+            .remove_member(&admin, board, board_core::AgentLookup::Id(reader), false)
+            .await?;
+        store
+            .move_item_board(
+                &admin,
+                item.id,
+                destination,
+                None,
+                None,
+                None,
+                Precondition::default(),
+                u64::MAX,
+            )
+            .await?;
+        for (id, name) in expected.into_iter().zip(["Renamed done", "Renamed queued"]) {
+            let patch = board_core::input::StatusPatch {
+                name: Some(name.parse()?),
+                ..Default::default()
+            };
+            store.update_status(&admin, id, patch).await?;
+        }
+        release_item.send(())?;
+        release_comments.send(())?;
+        Ok::<_, Box<dyn std::error::Error>>(())
+    };
+    let (prepared, comments, changed) = tokio::join!(prepared, project_page, revoke_and_move);
+    changed?;
+    assert_eq!(comments?.items.len(), 1);
+    let (prepared, resolved) = prepared?;
+    assert_eq!(prepared.value.card.board_id, board);
+    assert_eq!(resolved, expected.map(Some));
+    assert!(matches!(
+        store.get_item_for_member(&alias, reader).await,
+        Err(StoreError::NotFound { what: "item" })
+    ));
+    assert!(matches!(
+        store
+            .list_comments_for_member(&alias, page, false, reader)
+            .await,
+        Err(StoreError::NotFound { what: "item" })
+    ));
+    store.close().await?;
+    Ok(())
+}
+
 /// SQL itself keeps a board's current slug from being another board's alias:
 /// writes that bypass `save_board` are refused, and a
 /// clash on the alias primary key maps to `slug_reserved`, never `internal`.
@@ -3332,6 +4048,7 @@ async fn v23_upgrade_adds_event_attribution_preserving_data_and_store_id() -> Te
             &EventFilter {
                 boards: vec![board.id],
                 item: None,
+                member: None,
             },
             20,
         )
@@ -3359,6 +4076,7 @@ async fn v23_upgrade_adds_event_attribution_preserving_data_and_store_id() -> Te
             &EventFilter {
                 boards: vec![board.id],
                 item: None,
+                member: None,
             },
             20,
         )
@@ -4524,8 +5242,10 @@ async fn query_budget_stops_at_each_check_and_leaves_every_connection_clean() ->
         .query_items_in_scope(
             board_store::CatalogQuery {
                 boards: None,
+                member: None,
                 statuses: false,
                 labels: false,
+                item_names: std::collections::BTreeSet::new(),
             },
             Box::new(move |scope| {
                 Ok(board_store::FilterQuery {
@@ -5386,8 +6106,10 @@ async fn grouped_reads_stop_at_each_check_and_take_a_query_permit() -> TestResul
     // The catalog read of each scoped read is inside the budget.
     let every_board = board_store::CatalogQuery {
         boards: None,
+        member: None,
         statuses: false,
         labels: false,
+        item_names: std::collections::BTreeSet::new(),
     };
     let (seen, probe) = watch(Step::Catalog, 1, PAUSE);
     test_support::set_query_probe(&store, Some(probe));
@@ -5626,6 +6348,56 @@ async fn a_budgeted_replay_waits_for_a_query_permit_within_its_budget() -> TestR
         store.events_after_budgeted(&start, &filter, 10).await?,
         store.events_after(&start, &filter, 10).await?
     );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn hosted_event_reads_require_a_budget_without_client_opt_in() -> TestResult {
+    use board_store_sqlite::test_support;
+    use std::time::Duration;
+
+    let dir = tempfile::tempdir()?;
+    let store = SqliteStore::open(&dir.path().join("hosted-replay.db"))?;
+    let board = budget_fixture(&store, "hosted-replay", 3).await?;
+    let member = board_core::AgentId::new();
+    let start = board_core::Cursor::start(store.store_id());
+    let filter = EventFilter {
+        member: Some(member),
+        ..EventFilter::default()
+    };
+    test_support::set_query_budget(&store, Duration::from_millis(50));
+    let held = test_support::hold_query_permits(&store).await?;
+    assert!(matches!(
+        store.events_after(&start, &filter, 10).await,
+        Err(StoreError::QueryBusy(_))
+    ));
+    assert!(matches!(
+        store
+            .item_history_for_member(
+                board_core::ItemId::Task(board_core::TaskId::new()),
+                None,
+                PageRequest::first(),
+                true,
+                member
+            )
+            .await,
+        Err(StoreError::QueryBusy(_))
+    ));
+    assert!(matches!(
+        store
+            .activity_for_member(
+                board_core::ActivityQuery {
+                    scope: board_core::ActivityScope::Board(board),
+                    kinds: Vec::new(),
+                    since: None,
+                },
+                PageRequest::first(),
+                member
+            )
+            .await,
+        Err(StoreError::QueryBusy(_))
+    ));
+    drop(held);
     Ok(())
 }
 
@@ -5894,8 +6666,10 @@ async fn query_items_scope_reads_no_board_record() -> TestResult {
 
     let scoped = |boards: Option<Vec<board_core::BoardRef>>| board_store::CatalogQuery {
         boards,
+        member: None,
         statuses: true,
         labels: true,
+        item_names: std::collections::BTreeSet::new(),
     };
     let resolve = || -> board_store::ScopeResolver {
         Box::new(|scope| {
@@ -6995,6 +7769,7 @@ async fn failed_jobs_do_not_abort_other_jobs_or_leave_sequence_gaps() -> TestRes
             &board_store::EventFilter {
                 boards: vec![],
                 item: None,
+                member: None,
             },
             500,
         )
@@ -9580,6 +10355,7 @@ async fn v32_upgrade_backfills_open_child_count() -> TestResult {
             &EventFilter {
                 boards: vec![board.board.id],
                 item: None,
+                member: None,
             },
             100,
         )
@@ -9699,7 +10475,8 @@ async fn v32_upgrade_backfills_open_child_count() -> TestResult {
                 &Cursor::start(store_id),
                 &EventFilter {
                     boards: vec![board.board.id],
-                    item: None
+                    item: None,
+                    member: None,
                 },
                 100
             )
@@ -9792,6 +10569,7 @@ async fn v33_upgrade_adds_event_surface_preserving_data_and_store_id() -> TestRe
     let filter = EventFilter {
         boards: vec![board.id],
         item: None,
+        member: None,
     };
     let events = store
         .events_after(&Cursor::start(store_id), &filter, 20)
@@ -9932,6 +10710,7 @@ async fn v35_upgrade_adds_item_estimate_preserving_data_and_store_id() -> TestRe
     let filter = EventFilter {
         boards: vec![board.id],
         item: None,
+        member: None,
     };
     let events = store
         .events_after(&Cursor::start(store_id), &filter, 20)
@@ -10106,6 +10885,7 @@ async fn v38_upgrade_adds_item_due_preserving_data_and_store_id() -> TestResult 
     let filter = EventFilter {
         boards: vec![board.id],
         item: None,
+        member: None,
     };
     let events = store
         .events_after(&Cursor::start(store_id), &filter, 20)
@@ -10115,6 +10895,7 @@ async fn v38_upgrade_adds_item_due_preserving_data_and_store_id() -> TestResult 
 
     // Back to version 38: the documented 40 → 39 and 39 → 38 downgrades,
     // read from ARCHITECTURE (no `due` column or indexes).
+    fixture_at_v43(&path)?;
     run_in_sqlite3_shell(&path, &runbook_43_to_42()?)?;
     Connection::open(&path)?.execute_batch(&runbook_42_to_41()?)?;
     Connection::open(&path)?.execute_batch(&runbook_41_to_40()?)?;
@@ -10468,6 +11249,91 @@ async fn estimate_column_follows_the_card_through_every_write() -> TestResult {
         (None, None),
         "after a move that clears it"
     );
+    store.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn legacy_attachment_blob_key_survives_store_operations() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("board.db");
+    let store = SqliteStore::open(&path)?;
+    let ctx = WriteCtx {
+        actor: named_actor(&store, "legacy-uploader", 12).await?,
+        now: Timestamp(10),
+        idempotency: None,
+        surface: None,
+    };
+    let board = store
+        .create_board(&ctx, board_input("legacy")?)
+        .await?
+        .value;
+    let task = task_input(board.board.id, "Legacy attachment")?;
+    let item = store.create_item(&ctx, task, None).await?.value.item.id;
+    let keyed = WriteCtx {
+        idempotency: Some(Idempotency {
+            key: board_core::IdempotencyKey::parse("legacy-upload")?,
+            method: "attachment.add".into(),
+            fingerprint: board_core::Fingerprint::from_bytes([1; 32]),
+        }),
+        ..ctx.clone()
+    };
+    let mut input = board_store::NewAttachment {
+        item,
+        comment: None,
+        blob: fixture_blob_digest("legacy-file", 4)?,
+        name: board_core::AttachmentName::sanitize("file.bin"),
+        content_type: board_core::ContentType::parse("application/octet-stream")?,
+        quota_bytes: u64::MAX,
+        total_quota_bytes: u64::MAX,
+        if_owner: None,
+    };
+    let written = store.add_attachment(&keyed, input.clone()).await?;
+    let attachment = written.value;
+    store.close().await?;
+
+    let legacy = "legacy-key".to_owned();
+    assert_eq!(Connection::open(&path)?.execute(
+        "INSERT OR REPLACE INTO attachments
+         (id,board_id,item_id,comment_id,blob_key,name,size,content_type,sha256,uploader,uploader_name,created_at)
+         SELECT id,board_id,item_id,comment_id,?1,name,size,content_type,sha256,uploader,uploader_name,created_at
+         FROM attachments WHERE id=?2",
+        params![legacy, attachment.id.to_string()],
+    )?, 1);
+    let store = SqliteStore::open(&path)?;
+    assert_eq!(store.get_attachment(attachment.id).await?.value, attachment);
+    let listed = store
+        .list_attachments(item, None, PageRequest::first())
+        .await?;
+    assert_eq!(listed.items.as_slice(), std::slice::from_ref(&attachment));
+    assert_eq!(
+        store.attachment_blob(attachment.id).await?.value,
+        (attachment.clone(), legacy.clone())
+    );
+    let keys = std::slice::from_ref(&legacy);
+    assert_eq!(
+        store.attachment_keys_referenced(keys).await?,
+        [legacy.clone()].into()
+    );
+
+    input.blob.key = legacy.clone();
+    let replay = store.add_attachment(&keyed, input).await?;
+    assert!(replay.replayed);
+    assert_eq!(replay.cursor, written.cursor);
+    assert_eq!(replay.value, attachment);
+
+    let deleted = store.delete_attachment(&ctx, attachment.id, None).await?;
+    assert_eq!(deleted.value, attachment);
+    assert_eq!(
+        store.attachment_keys_referenced(keys).await?,
+        std::collections::BTreeSet::new()
+    );
+    store.record_blob_erasure(legacy.clone()).await?;
+    assert_eq!(store.pending_blob_erasures().await?, vec![legacy.clone()]);
+    store
+        .finish_blob_erasures(vec![board_store::BlobErasure::Erased(legacy)])
+        .await?;
+    assert_eq!(store.pending_blob_erasures().await?, Vec::<String>::new());
     store.close().await?;
     Ok(())
 }
@@ -10831,11 +11697,7 @@ async fn deleted_comment_text_is_in_no_table_or_file_byte() -> TestResult {
         Ok(board_store::NewAttachment {
             item: item.id,
             comment: Some(comment.id),
-            blob: board_core::BlobDigest {
-                key: "lvp08-secret-blob".to_owned(),
-                size: 4,
-                sha256: board_core::Sha256Hex::parse(&"b".repeat(64))?,
-            },
+            blob: fixture_blob_digest("lvp08-secret-blob", 4)?,
             name: board_core::AttachmentName::sanitize(FILE_NAME),
             content_type: board_core::ContentType::parse("text/plain")?,
             quota_bytes: u64::MAX,
@@ -11489,6 +12351,7 @@ async fn deleted_item_and_board_text_is_in_no_table_or_file_byte() -> TestResult
             Timestamp(10),
         )
         .await?;
+    let exclusive_key = fixture_blob_digest("item112-exclusive-blob", 4)?.key;
     // Two attachments: an exclusive file, and a file that a remaining item
     // on another board also uses (D5).
     let other = store
@@ -11498,16 +12361,12 @@ async fn deleted_item_and_board_text_is_in_no_table_or_file_byte() -> TestResult
         .item;
     let attachment = |item: board_core::ItemId,
                       comment: Option<board_core::CommentId>,
-                      key: &str|
+                      label: &str|
      -> Result<board_store::NewAttachment, Box<dyn std::error::Error>> {
         Ok(board_store::NewAttachment {
             item,
             comment,
-            blob: board_core::BlobDigest {
-                key: key.to_owned(),
-                size: 4,
-                sha256: board_core::Sha256Hex::parse(&"c".repeat(64))?,
-            },
+            blob: fixture_blob_digest(label, 4)?,
             name: board_core::AttachmentName::sanitize(FILE_NAME),
             content_type: board_core::ContentType::parse("text/plain")?,
             quota_bytes: u64::MAX,
@@ -11657,13 +12516,13 @@ async fn deleted_item_and_board_text_is_in_no_table_or_file_byte() -> TestResult
     // shared file stays.
     assert_eq!(
         store.pending_blob_erasures().await?,
-        vec!["item112-exclusive-blob".to_owned()]
+        vec![exclusive_key.clone()]
     );
     assert_eq!(
         store
             .delete_blob_erasures(board_store::ErasureSource::Item(item.id))
             .await?,
-        vec!["item112-exclusive-blob".to_owned()]
+        vec![exclusive_key.clone()]
     );
     // R1-D01: a reopen of the duplicate after the delete clears the
     // relation and writes its transfer record into a new event.
@@ -11687,10 +12546,7 @@ async fn deleted_item_and_board_text_is_in_no_table_or_file_byte() -> TestResult
 
     // The record survives a restart (the daemon erases it at its start).
     let store = SqliteStore::open(&path)?;
-    assert_eq!(
-        store.pending_blob_erasures().await?,
-        vec!["item112-exclusive-blob".to_owned()]
-    );
+    assert_eq!(store.pending_blob_erasures().await?, vec![exclusive_key]);
     // D2: a board delete removes the board's text and its items' text.
     let remaining = store
         .create_item(&author, task_input(board.id, OTHER_TITLE)?, None)
@@ -12618,6 +13474,7 @@ async fn v39_upgrade_replaces_the_owner_count_index_preserving_data_and_store_id
     };
     // Back to version 39: the documented 40 → 39 downgrade, read from
     // ARCHITECTURE.
+    fixture_at_v43(&path)?;
     run_in_sqlite3_shell(&path, &runbook_43_to_42()?)?;
     Connection::open(&path)?.execute_batch(&runbook_42_to_41()?)?;
     Connection::open(&path)?.execute_batch(&runbook_41_to_40()?)?;
@@ -12787,6 +13644,7 @@ async fn v40_upgrade_adds_the_waiting_order_index_preserving_data_and_store_id()
             |row| row.get(0),
         )
     };
+    fixture_at_v43(&path)?;
     run_in_sqlite3_shell(&path, &runbook_43_to_42()?)?;
     // The documented 41 → 40 downgrade, read from ARCHITECTURE. The step
     // refuses unless the store is at exactly 41: a store above 41 must run
@@ -12963,6 +13821,7 @@ async fn v42_upgrade_adds_delivery_lanes_preserving_data_and_store_id() -> TestR
     }
     store.close().await?;
     // One row waits in the digest lane.
+    fixture_at_v43(&path)?;
     Connection::open(&path)?.execute(
         "UPDATE deliveries SET lane='digest',next_at=9000000 WHERE message_id=?",
         [sent[1].to_string()],
@@ -13056,6 +13915,7 @@ async fn v42_upgrade_adds_delivery_lanes_preserving_data_and_store_id() -> TestR
         .ok_or("no immediate batch to freeze")?;
     assert_eq!(batch.payload.message_ids, [sent[0]]);
     frozen.close().await?;
+    fixture_at_v43(&notices)?;
     let row = |path: &std::path::Path| -> Result<(String, String, String), rusqlite::Error> {
         Connection::open(path)?.query_row(
             "SELECT state,lane,batch_data FROM deliveries WHERE message_id=?",
@@ -13107,6 +13967,7 @@ async fn v42_upgrade_adds_delivery_lanes_preserving_data_and_store_id() -> TestR
         .await?;
     assert!(marked.value == [sent[0]], "notice_marked_read=false");
     recipient_store.close().await?;
+    fixture_at_v43(&notices)?;
     run_in_sqlite3_shell(&notices, &runbook_43_to_42()?)?;
     assert_eq!(version(&notices)?, 42);
     assert!(!has_lane(&notices)?);
@@ -13139,6 +14000,7 @@ async fn v42_upgrade_adds_delivery_lanes_preserving_data_and_store_id() -> TestR
                 .update_agent(&ctx, agent, prefs(digest_topics))
                 .await?;
             store.close().await?;
+            fixture_at_v43(&path)?;
             Ok::<_, Box<dyn std::error::Error>>(())
         }
     };
@@ -13192,6 +14054,7 @@ async fn v42_upgrade_adds_delivery_lanes_preserving_data_and_store_id() -> TestR
             .await?;
         store.close().await?;
     }
+    fixture_at_v43(&behind)?;
     let queue =
         |path: &std::path::Path| -> Result<Vec<(String, String, Option<String>)>, rusqlite::Error> {
             Connection::open(path)?
@@ -13225,6 +14088,7 @@ async fn v42_upgrade_adds_delivery_lanes_preserving_data_and_store_id() -> TestR
         let store = SqliteStore::open(&path)?;
         let head = store.head().await?;
         store.close().await?;
+        fixture_at_v43(&path)?;
         head
     };
 
@@ -13527,6 +14391,195 @@ fn runbook_40_to_39() -> Result<String, Box<dyn std::error::Error>> {
     runbook_step("  -- 40 → 39: put back the 0037 count index.")
 }
 
+fn fixture_at_v43(path: &std::path::Path) -> TestResult {
+    let connection = Connection::open(path)?;
+    for table in ["wiki_revisions", "wiki_pages", "wiki_vault_usage"] {
+        let count: i64 =
+            connection.query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                row.get(0)
+            })?;
+        assert_eq!(count, 0, "historical fixture contains {table} data");
+    }
+    connection.execute_batch(
+        "BEGIN; DROP TABLE wiki_revisions; DROP TABLE wiki_pages;
+         DROP TABLE wiki_vault_usage; PRAGMA user_version=43; COMMIT;",
+    )?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn wiki_v43_upgrade_preserves_board_and_cursor() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("wiki-upgrade.db");
+    let store = SqliteStore::open(&path)?;
+    let ctx = WriteCtx {
+        actor: test_actor(&store).await?,
+        now: Timestamp(1),
+        idempotency: None,
+        surface: None,
+    };
+    let board = store
+        .create_board(
+            &ctx,
+            NewBoard {
+                slug: BoardSlug::parse("wiki-upgrade")?,
+                name: "Wiki upgrade fixture".into(),
+                description: String::new(),
+                instructions: board_core::Instructions::empty(),
+                task_statuses: None,
+                project_statuses: None,
+            },
+        )
+        .await?
+        .value
+        .board;
+    let head = store.head().await?;
+    store.close().await?;
+    let downgrade = runbook_44_to_43()?;
+    run_in_sqlite3_shell(&path, &downgrade)?;
+    refused_44_to_43(&path, &downgrade, "this step needs user_version 44", 43)?;
+    let count = board_store_sqlite::token_pass::count(&path, &std::fs::metadata(&path)?)?;
+    assert_eq!(count.schema_version, 43);
+
+    let upgraded = SqliteStore::open(&path)?;
+    assert_eq!(upgraded.store_id(), head.store_id);
+    assert_eq!(upgraded.head().await?, head);
+    upgraded.check_cursor(&head).await?;
+    assert_eq!(upgraded.get_board(board.id).await?.value.board, board);
+    let created = upgraded
+        .create_wiki_page(
+            &ctx,
+            board.id,
+            board_core::WikiPath::parse("test.md")?,
+            "original".into(),
+            board_core::WikiLimits::default(),
+        )
+        .await?;
+    assert_eq!(created.value.revision, 1);
+    upgraded.close().await?;
+    let connection = Connection::open(&path)?;
+    assert_eq!(
+        connection.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))?,
+        44
+    );
+    assert!(
+        directory
+            .path()
+            .join("wiki-upgrade.db.pre-44.bak")
+            .is_file()
+    );
+    Ok(())
+}
+
+fn runbook_44_to_43() -> Result<String, Box<dyn std::error::Error>> {
+    runbook_step("  -- 44 → 43: remove the empty wiki tables.")
+}
+
+fn refused_44_to_43(
+    path: &std::path::Path,
+    step: &str,
+    constraint: &str,
+    version: i64,
+) -> TestResult {
+    for session in ["", "PRAGMA ignore_check_constraints=ON;\n"] {
+        let error = run_in_sqlite3_shell(path, &format!("{session}{step}"))
+            .err()
+            .ok_or_else(|| format!("constraint={constraint}: refused=false"))?;
+        assert!(
+            error.to_string().contains(constraint),
+            "expected {constraint}: {error}"
+        );
+        let connection = Connection::open(path)?;
+        assert_eq!(
+            connection.pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?,
+            version
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn wiki_v44_downgrade_refuses_data_events_and_keys() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("wiki-downgrade.db");
+    let store = SqliteStore::open(&path)?;
+    let mut ctx = WriteCtx {
+        actor: test_actor(&store).await?,
+        now: Timestamp(1),
+        idempotency: None,
+        surface: None,
+    };
+    let board = store
+        .create_board(
+            &ctx,
+            NewBoard {
+                slug: BoardSlug::parse("wiki-downgrade")?,
+                name: "Wiki downgrade fixture".into(),
+                description: String::new(),
+                instructions: board_core::Instructions::empty(),
+                task_statuses: None,
+                project_statuses: None,
+            },
+        )
+        .await?
+        .value
+        .board
+        .id;
+    let limits = board_core::WikiLimits::default();
+    let page = store
+        .create_wiki_page(
+            &ctx,
+            board,
+            board_core::WikiPath::parse("test.md")?,
+            "original".into(),
+            limits,
+        )
+        .await?
+        .value;
+    ctx.idempotency = Some(Idempotency {
+        key: board_core::IdempotencyKey::parse("wiki-downgrade-edit")?,
+        method: "wiki.update".into(),
+        fingerprint: board_core::Fingerprint::from_bytes([23; 32]),
+    });
+    store
+        .update_wiki_page(&ctx, board, page.id, 1, "replacement".into(), limits)
+        .await?;
+    store.close().await?;
+
+    let step = runbook_44_to_43()?;
+    let connection = Connection::open(&path)?;
+    let counts = || {
+        connection.query_row(
+            "SELECT (SELECT count(*) FROM wiki_pages),
+                (SELECT count(*) FROM wiki_revisions),
+                (SELECT count(*) FROM wiki_vault_usage),
+                (SELECT count(*) FROM events WHERE kind GLOB 'wiki_*'),
+                (SELECT count(*) FROM idempotency WHERE method GLOB 'wiki.*')",
+            [],
+            |row| {
+                Ok([
+                    row.get::<_, i64>(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ])
+            },
+        )
+    };
+    refused_44_to_43(&path, &step, "wiki data must be absent", 44)?;
+    assert_eq!(counts()?, [1, 1, 1, 2, 1]);
+    connection.execute_batch(
+        "DELETE FROM wiki_revisions; DELETE FROM wiki_pages; DELETE FROM wiki_vault_usage;",
+    )?;
+    refused_44_to_43(&path, &step, "wiki events must be absent", 44)?;
+    assert_eq!(counts()?, [0, 0, 0, 2, 1]);
+    connection.execute("DELETE FROM events WHERE kind GLOB 'wiki_*'", [])?;
+    refused_44_to_43(&path, &step, "wiki retry results must be absent", 44)?;
+    assert_eq!(counts()?, [0, 0, 0, 0, 1]);
+    Ok(())
+}
+
 /// The 43 → 42 step (delivery lanes), which runs before 42 → 41.
 fn runbook_43_to_42() -> Result<String, Box<dyn std::error::Error>> {
     runbook_step("  -- 43 → 42: release digest rows and remove the delivery lane.")
@@ -13559,6 +14612,95 @@ fn runbook_41_to_40() -> Result<String, Box<dyn std::error::Error>> {
 /// The 42 → 41 step, which runs before 41 → 40.
 fn runbook_42_to_41() -> Result<String, Box<dyn std::error::Error>> {
     runbook_step("  -- 42 → 41: only version-41 inbox kinds; set the version back.")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stored_legacy_channels_remain_readable() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("legacy-channel.db");
+    let store = SqliteStore::open(&path)?;
+    let actor = test_actor(&store).await?;
+    let agent = actor.id().ok_or("the test actor is an agent")?;
+    let mut ctx = WriteCtx {
+        actor,
+        now: Timestamp(10),
+        idempotency: None,
+        surface: None,
+    };
+    let sent = store
+        .send_message(
+            &ctx,
+            board_store::SendMessage {
+                recipients: vec![agent],
+                subject: None,
+                body: board_core::MessageBody::parse("stored message")?,
+                reference: Some(board_core::MessageRef {
+                    channel: Some("chn_123".into()),
+                    ..board_core::MessageRef::default()
+                }),
+                urgent: false,
+            },
+        )
+        .await?;
+    let [id] = sent.value.ids.as_slice() else {
+        return Err("expected one sent message".into());
+    };
+    store.close().await?;
+
+    let channel = "chn_\0\nbad";
+    let json = serde_json::to_string(channel)?;
+    {
+        let conn = Connection::open(&path)?;
+        assert_eq!(
+            conn.execute(
+                "UPDATE messages SET data=json_set(data,'$.ref.channel',json(?1)) WHERE id=?2",
+                params![json, id.to_string()],
+            )?,
+            1
+        );
+        assert_eq!(
+            conn.execute(
+                "UPDATE inbox_events SET data=json_set(data,'$.data.message.ref.channel',json(?1)) \
+                 WHERE recipient=?2 AND kind='message_received'",
+                params![json, agent.to_string()],
+            )?,
+            1
+        );
+    }
+
+    let store = SqliteStore::open(&path)?;
+    let page = store
+        .list_inbox(
+            agent,
+            board_store::InboxFilter::default(),
+            PageRequest::first(),
+        )
+        .await?;
+    let [listed] = page.items.as_slice() else {
+        return Err("expected one listed message".into());
+    };
+    let has_legacy_channel = |reference: Option<&board_core::MessageRef>| {
+        reference.and_then(|reference| reference.channel.as_deref()) == Some(channel)
+    };
+    assert!(listed.id == *id && has_legacy_channel(listed.reference.as_ref()));
+
+    ctx.now = Timestamp(11);
+    let read = store.read_messages(&ctx, vec![*id]).await?;
+    let [message] = read.value.as_slice() else {
+        return Err("expected one read message".into());
+    };
+    assert!(message.id == *id && has_legacy_channel(message.reference.as_ref()));
+
+    let replay = store
+        .inbox_after(agent, &Cursor::start(store.store_id()), 10)
+        .await?;
+    assert!(replay.iter().any(|event| matches!(
+        &event.body,
+        board_core::InboxEventBody::MessageReceived { message }
+            if message.id == *id && has_legacy_channel(message.reference.as_ref())
+    )));
+    store.close().await?;
+    Ok(())
 }
 
 /// Version 41 to 42 changes only the version, and keeps the data, the store
@@ -13598,6 +14740,7 @@ async fn v41_upgrade_raises_the_version_for_inbox_kinds_preserving_data_and_stor
     let kept = store.inbox_after(agent, &start, 10).await?;
     assert_eq!(kept.len(), 1);
     store.close().await?;
+    fixture_at_v43(&path)?;
     let connection = Connection::open(&path)?;
     let user_version = |path: &std::path::Path| -> Result<u32, rusqlite::Error> {
         Connection::open(path)?.pragma_query_value(None, "user_version", |row| row.get(0))
@@ -13822,6 +14965,7 @@ async fn the_38_to_37_downgrade_refuses_lvp08_data() -> TestResult {
         store.close().await?;
         // The runbook steps down newest first: 43 → 42, 42 → 41, 41 → 40,
         // 40 → 39, then 39 → 38 (due dates), before 38 → 37.
+        fixture_at_v43(&path)?;
         run_in_sqlite3_shell(&path, &runbook_43_to_42()?)?;
         Connection::open(&path)?.execute_batch(&runbook_42_to_41()?)?;
         Connection::open(&path)?.execute_batch(&runbook_41_to_40()?)?;
@@ -14356,11 +15500,7 @@ async fn redaction_sweep_steps(seed: u64) -> TestResult {
                         board_store::NewAttachment {
                             item: item.id,
                             comment: Some(comment.id),
-                            blob: board_core::BlobDigest {
-                                key: format!("sweep-{seed}-blob-{key}"),
-                                size: 4,
-                                sha256: board_core::Sha256Hex::parse(&"d".repeat(64))?,
-                            },
+                            blob: fixture_blob_digest(&format!("sweep-{seed}-blob-{key}"), 4)?,
                             name: board_core::AttachmentName::sanitize(&format!(
                                 "{}.txt",
                                 markers.text(doomed)
@@ -15430,11 +16570,7 @@ async fn renumbered_rowids_break_no_reference() -> TestResult {
                     board_store::NewAttachment {
                         item,
                         comment: Some(comment),
-                        blob: board_core::BlobDigest {
-                            key: format!("rowid-blob-{n}-{k}"),
-                            size: 4,
-                            sha256: board_core::Sha256Hex::parse(&"e".repeat(64))?,
-                        },
+                        blob: fixture_blob_digest(&format!("rowid-blob-{n}-{k}"), 4)?,
                         name: board_core::AttachmentName::sanitize(&format!("f{n}{k}.txt")),
                         content_type: board_core::ContentType::parse("text/plain")?,
                         quota_bytes: u64::MAX,
@@ -17390,6 +18526,226 @@ async fn poll_once<F: std::future::Future + ?Sized>(mut future: std::pin::Pin<&m
         std::task::Poll::Ready(())
     }))
     .await;
+}
+
+/// Writes queue behind a held writer while the writer clock is before a
+/// delegate expiry. The clock then passes the expiry, and the writer runs
+/// them: credential, admin, member and parent checks use the writer clock.
+#[tokio::test(flavor = "multi_thread")]
+async fn queued_writes_check_expiry_at_the_writer_clock() -> TestResult {
+    use board_core::{AgentLookup, AgentPatch, BoardRole, ConflictReason};
+    use std::future::Future;
+    use std::sync::atomic::{AtomicI64, Ordering};
+    use std::sync::{Mutex, mpsc};
+
+    let dir = tempfile::tempdir()?;
+    let store = Arc::new(SqliteStore::open(
+        &dir.path().join("writer-clock-expiry.db"),
+    )?);
+    let clock = Arc::new(AtomicI64::new(10_000));
+    let reader = Arc::clone(&clock);
+    test_support::set_writer_clock(
+        &store,
+        Arc::new(move || Timestamp(reader.load(Ordering::SeqCst))),
+    );
+    let local = WriteCtx {
+        actor: ActorRef::LocalAdmin,
+        now: Timestamp(10_000),
+        idempotency: None,
+        surface: None,
+    };
+    let mut ctxs = Vec::new();
+    for (name, ttl, byte) in [
+        ("clock-owner", None, 91),
+        ("clock-member", None, 92),
+        ("clock-backup", Some(60), 93),
+    ] {
+        let digest = TokenDigest::new([byte; 32]);
+        let new = NewAgent {
+            name: AgentName::parse(name)?,
+            parent: None,
+            ttl_secs: ttl,
+            kind: AgentKind::Agent,
+            display_name: None,
+            harness: None,
+            harness_ref: None,
+            delivery_channels: Vec::new(),
+        };
+        let agent = store.register_agent(&local, new, digest).await?.value;
+        ctxs.push((
+            agent.id,
+            WriteCtx {
+                actor: ActorRef::Agent {
+                    agent: AgentRef::from(&agent),
+                    token_digest: digest,
+                },
+                ..local.clone()
+            },
+        ));
+    }
+    let [
+        (owner, owner_ctx),
+        (member, member_ctx),
+        (backup, backup_ctx),
+    ] = <[_; 3]>::try_from(ctxs).map_err(|_| "three agents")?;
+    let board = |slug: &str| -> TestResult<NewBoard> {
+        Ok(NewBoard {
+            slug: BoardSlug::parse(slug)?,
+            name: slug.into(),
+            description: String::new(),
+            instructions: board_core::Instructions::empty(),
+            task_statuses: None,
+            project_statuses: None,
+        })
+    };
+    let shared = store
+        .create_board(&owner_ctx, board("clock-shared")?)
+        .await?
+        .value
+        .board
+        .id;
+    store
+        .add_member(
+            &owner_ctx,
+            shared,
+            AgentLookup::Id(backup),
+            Some(BoardRole::Admin),
+        )
+        .await?;
+    let handoff = store
+        .create_board(&backup_ctx, board("clock-handoff")?)
+        .await?
+        .value
+        .board
+        .id;
+    store.join_board(&member_ctx, handoff).await?;
+    let third = store
+        .create_board(&owner_ctx, board("clock-third")?)
+        .await?
+        .value
+        .board
+        .id;
+
+    // The next commit holds the writer thread until the test releases it.
+    let (entered, held) = mpsc::channel::<()>();
+    let (release, released) = mpsc::channel::<()>();
+    let gate = Arc::new(Mutex::new(Some((entered, released))));
+    {
+        let gate = Arc::clone(&gate);
+        test_support::set_commit_probe(
+            &store,
+            Some(Arc::new(move |_, _| {
+                let taken = gate.lock().ok().and_then(|mut slot| slot.take());
+                if let Some((entered, released)) = taken {
+                    let _ = entered.send(());
+                    let _ = released.recv();
+                }
+            })),
+        );
+    }
+    let holder = {
+        let (store, ctx) = (Arc::clone(&store), owner_ctx.clone());
+        tokio::spawn(async move {
+            store
+                .update_agent(
+                    &ctx,
+                    owner,
+                    AgentPatch {
+                        display_name: Some(Some("holds the writer".into())),
+                        ..Default::default()
+                    },
+                )
+                .await
+        })
+    };
+    tokio::task::spawn_blocking(move || held.recv()).await??;
+    let before = store.head().await?;
+    let child = NewAgent {
+        name: AgentName::parse("clock-child")?,
+        parent: Some(AgentLookup::Id(backup)),
+        ttl_secs: Some(60),
+        kind: AgentKind::Agent,
+        display_name: None,
+        harness: None,
+        harness_ref: None,
+        delivery_channels: Vec::new(),
+    };
+    let (late, demoted, removed, added, registered) = {
+        let queued = async {
+            tokio::join!(
+                store.update_agent(
+                    &backup_ctx,
+                    backup,
+                    AgentPatch {
+                        display_name: Some(Some("too late".into())),
+                        ..Default::default()
+                    },
+                ),
+                store.set_member_role(
+                    &owner_ctx,
+                    shared,
+                    AgentLookup::Id(owner),
+                    BoardRole::Member,
+                ),
+                store.remove_member(&local, handoff, AgentLookup::Id(backup), false),
+                store.add_member(&owner_ctx, third, AgentLookup::Id(backup), None),
+                store.register_agent(&local, child, TokenDigest::new([94; 32])),
+            )
+        };
+        let mut queued = std::pin::pin!(queued);
+        // One poll sends each write to the writer queue, at writer clock
+        // 10 000.
+        std::future::poll_fn(|cx| {
+            assert!(queued.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        // The backup expires at 70 000. The request times stay at 10 000.
+        clock.store(80_000, Ordering::SeqCst);
+        release.send(())?;
+        holder.await??;
+        queued.await
+    };
+    test_support::set_commit_probe(&store, None);
+    assert!(matches!(late, Err(StoreError::Unauthorized)), "{late:?}");
+    assert!(
+        matches!(&demoted, Err(StoreError::Conflict(ConflictReason::LastAdmin { board })) if *board == shared),
+        "{demoted:?}"
+    );
+    assert!(
+        matches!(&removed, Err(StoreError::Conflict(ConflictReason::LastAdmin { board })) if *board == handoff),
+        "{removed:?}"
+    );
+    assert!(matches!(added, Err(StoreError::Invalid(_))), "{added:?}");
+    assert!(
+        matches!(registered, Err(StoreError::Invalid(_))),
+        "{registered:?}"
+    );
+    assert_eq!(
+        store.head().await?,
+        before,
+        "refused writes append no event"
+    );
+
+    let swept = store
+        .expire_agents(
+            &WriteCtx {
+                now: Timestamp(80_000),
+                ..local
+            },
+            10,
+        )
+        .await?;
+    assert!(swept.value.contains(&backup));
+    let roles = store
+        .list_members(handoff, PageRequest::first())
+        .await?
+        .items
+        .iter()
+        .map(|row| (row.agent.id, row.role))
+        .collect::<Vec<_>>();
+    assert_eq!(roles, vec![(member, BoardRole::Admin)]);
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread")]

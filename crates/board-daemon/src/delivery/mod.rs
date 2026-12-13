@@ -9,8 +9,8 @@ pub(crate) use channels::Stale;
 pub use channels::{Attempt, DeliveryChannel, ExecChannel, FleetChannel, WebhookChannel};
 
 use board_core::{
-    AgentId, AgentRef, DeliveryChannelRegistration, DeliveryFailureReason, DeliveryPayload,
-    Timestamp,
+    AgentId, AgentRef, DeliveryChannelRegistration, DeliveryContent, DeliveryFailureReason,
+    DeliveryPayload, Timestamp, Topic,
 };
 use board_protocol::{
     ApiError,
@@ -132,6 +132,7 @@ async fn attempt(
         agent,
         payload,
         key,
+        None,
         check,
     )
     .await
@@ -184,6 +185,7 @@ async fn attempt_checked(
     agent: &AgentRef,
     payload: &DeliveryPayload,
     key: &str,
+    mention_source: Option<&str>,
     check: &SendCheck<'_>,
 ) -> Result<Attempt, Halt> {
     if registration.validate().is_err() {
@@ -215,7 +217,7 @@ async fn attempt_checked(
             // older-fleet fallback runs `session show` first).
             DeliveryChannelRegistration::Fleet { .. } => {
                 fleet
-                    .deliver_checked(registration, channel_id, payload, check)
+                    .deliver_checked(registration, channel_id, payload, mention_source, check)
                     .await
             }
         }
@@ -672,6 +674,20 @@ async fn deliver_batch(
                 Ok(None) | Err(_) => return None,
             }
         }
+        let mention_source = if matches!(
+            batch.channel.registration,
+            DeliveryChannelRegistration::Fleet {
+                content: DeliveryContent::Summary,
+                format_json: false,
+                ..
+            }
+        ) && let Some((_, comment)) =
+            batch.payload.newest_summary_comment(Topic::Mentioned)
+        {
+            store.get_live_comment_body(comment).await.ok().flatten()
+        } else {
+            None
+        };
         // A stale attempt and the settle wait can outlast the claim: before
         // each retry, renew the lease (the renewal also checks that the
         // batch is still in flight on an active channel of an active agent)
@@ -730,6 +746,7 @@ async fn deliver_batch(
             &batch.agent,
             &batch.payload,
             &batch.key,
+            mention_source.as_ref().map(board_core::CommentBody::as_str),
             &check,
         )
         .await

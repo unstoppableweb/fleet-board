@@ -1,0 +1,115 @@
+// The Waiting on you view's list: the newest successful list read (every
+// page up to the cap), the address item's own read when the list lacks it,
+// the selection's move when the selected row leaves, and the boards the view
+// drops. Read ordering, tombstones and reset generations are race-sensitive,
+// so committed (AGENTS.md, "Test policy" 3).
+import { describe, expect, it } from "vitest";
+import type { ItemCard, Rpc } from "../api/types";
+import { PAGE_CAP, rowsOf, WaitingPages } from "./triage";
+
+const card = (i: number, since = i, version = 1): ItemCard =>
+  ({ id: `itm_${i}`, board_id: "brd_a", number: i + 1, title: `t${i}`, version, waiting_since: since }) as unknown as ItemCard;
+const ids = (cards: readonly { card: ItemCard }[]): string[] => cards.map((row) => row.card.id);
+const flush = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 0));
+
+/**
+ * A `query_items` of `all` (tasks; no projects), newest wait first as the daemon's `waiting_desc`, one page of 50
+ * per call; each task answer waits until `release` while `hold` is on. `reads` counts the task pages.
+ */
+const pagedRpc = (all: () => ItemCard[]) => {
+  const pending: Array<() => void> = [];
+  let hold = false;
+  let reads = 0;
+  const rpc = ((_method: string, params: { after?: string; limit: number; kind: string }) => {
+    if (params.kind === "project") return Promise.resolve({ items: [], cursor: "c" });
+    reads++;
+    const from = params.after === undefined ? 0 : Number(params.after);
+    const items = [...all()].sort((a, b) => (b.waiting_since ?? 0) - (a.waiting_since ?? 0));
+    const next = from + params.limit < items.length ? String(from + params.limit) : undefined;
+    const page = { items: items.slice(from, from + params.limit), cursor: "c", ...(next === undefined ? {} : { next }) };
+    return hold ? new Promise((resolve) => pending.push(() => resolve(page))) : Promise.resolve(page);
+  }) as unknown as Rpc;
+  return { rpc, reads: () => reads, setHold: (on: boolean) => (hold = on), release: () => pending.splice(0).forEach((go) => go()) };
+};
+
+describe("WaitingPages", () => {
+  it("reads the newest waits up to the cap across boards, newest first, and says more wait past it", async () => {
+    const fake = pagedRpc(() => Array.from({ length: 520 }, (_, i) => card(i)));
+    let ok: boolean | null = null;
+    const pages = new WaitingPages(fake.rpc, (r) => (ok = r));
+    pages.refresh();
+    await expect.poll(() => ok).toBe(true);
+    expect(pages.items).toHaveLength(PAGE_CAP * 50);
+    expect(pages.more).toBe(true);
+    // The newest 500 of all 520: the cap cuts the oldest, not the last boards' pages.
+    expect(pages.items?.[0]?.id).toBe("itm_519");
+    expect(pages.items?.at(-1)?.id).toBe("itm_20");
+    expect(fake.reads()).toBe(PAGE_CAP);
+    expect(pages.items).toHaveLength(500);
+    pages.dispose();
+  });
+
+  it.each(["board", "inbox"] as const)("a read that started before a %s reset never publishes after it; the read after the reset does", async (stream) => {
+    let list = [card(1), card(2)];
+    const fake = pagedRpc(() => list);
+    const told: boolean[] = [];
+    const pages = new WaitingPages(fake.rpc, (ok) => told.push(ok));
+    fake.setHold(true);
+    pages.refresh();
+    await flush();
+    // The reset: the old timeline's read is in flight; a new read is asked for.
+    list = [card(3)];
+    if (stream === "inbox") pages.onInboxReset();
+    else {
+      pages.clear();
+      pages.refresh();
+    }
+    fake.release();
+    await flush();
+    expect(pages.items).toBeNull();
+    expect(told).toEqual([]);
+    fake.setHold(false);
+    fake.release();
+    await expect.poll(() => told.length).toBe(1);
+    expect(pages.items?.map((c) => c.id)).toEqual(["itm_3"]);
+    pages.dispose();
+  });
+
+  it("a read that started before an item_deleted cannot bring the deleted row back", async () => {
+    let list = [card(1, 10), card(2, 20)];
+    const fake = pagedRpc(() => list);
+    const told: boolean[] = [];
+    const pages = new WaitingPages(fake.rpc, (ok) => told.push(ok));
+    fake.setHold(true);
+    pages.refresh();
+    await flush();
+    // Delete arrives while the first read (which already captured both cards) is still in flight.
+    list = [card(1, 10)];
+    pages.noteDeleted("itm_2");
+    pages.refresh();
+    expect(pages.isDeleted("itm_2")).toBe(true);
+    // Release the pre-delete read: it must not republish itm_2.
+    fake.release();
+    await expect.poll(() => told.length).toBe(1);
+    expect(pages.items?.map((c) => c.id)).toEqual(["itm_1"]);
+    expect(pages.isDeleted("itm_2")).toBe(true);
+    // Release the post-delete read: list stays without itm_2 and the tombstone retires.
+    fake.setHold(false);
+    fake.release();
+    await expect.poll(() => told.length).toBe(2);
+    expect(pages.items?.map((c) => c.id)).toEqual(["itm_1"]);
+    expect(pages.isDeleted("itm_2")).toBe(false);
+    pages.dispose();
+  });
+});
+
+describe("rows", () => {
+  it("the address card adds a row only when the list lacks its item, or holds an older card of it", () => {
+    const listed = [card(1, 10), card(2, 20)];
+    expect(ids(rowsOf(listed, null))).toEqual(["itm_2", "itm_1"]);
+    expect(ids(rowsOf(listed, card(9, 30)))).toEqual(["itm_9", "itm_2", "itm_1"]);
+    // An older address card does not replace the listed one; a newer one does.
+    expect(rowsOf(listed, card(1, 5, 0)).find((r) => r.card.id === "itm_1")?.card.waiting_since).toBe(10);
+    expect(rowsOf(listed, card(1, 40, 2)).find((r) => r.card.id === "itm_1")?.card.waiting_since).toBe(40);
+  });
+});

@@ -256,6 +256,30 @@ impl AttachmentService {
         surface: Option<board_core::Surface>,
         body: &mut (dyn AsyncRead + Send + Unpin),
     ) -> Result<AttachmentUploaded, ApiError> {
+        if let board_core::ActorRef::Agent { agent, .. } = actor
+            && self.store.admin_grants_only()
+        {
+            let target =
+                board_store::write_scope::Target::Item(request.item.clone(), request.comment);
+            board_store::write_scope::run(
+                agent.id,
+                "attachment.add",
+                target,
+                self.upload_inner(request, actor, surface, body),
+            )
+            .await
+        } else {
+            self.upload_inner(request, actor, surface, body).await
+        }
+    }
+
+    async fn upload_inner(
+        &self,
+        request: UploadRequest,
+        actor: &board_core::ActorRef,
+        surface: Option<board_core::Surface>,
+        body: &mut (dyn AsyncRead + Send + Unpin),
+    ) -> Result<AttachmentUploaded, ApiError> {
         let uploader = actor
             .id()
             .ok_or_else(|| ApiError::unauthorized("an agent token is required to upload"))?;
@@ -398,17 +422,20 @@ impl AttachmentService {
             .await
             .map_err(|_| ApiError::internal("attachment admission gate closed"))?;
         if let Some(identity) = &idempotency {
-            match self
-                .store
-                .lookup_idempotency(
-                    uploader,
-                    &identity.key,
-                    &identity.method,
-                    &identity.fingerprint,
-                    now,
-                )
-                .await
-            {
+            let stored = if board_store::write_scope::agent().is_some() {
+                self.store.lookup_scoped_idempotency(&ctx).await
+            } else {
+                self.store
+                    .lookup_idempotency(
+                        uploader,
+                        &identity.key,
+                        &identity.method,
+                        &identity.fingerprint,
+                        now,
+                    )
+                    .await
+            };
+            match stored {
                 Ok(Some(stored)) => {
                     self.blobs.discard(staged).await;
                     return replayed_upload(stored);
@@ -493,9 +520,10 @@ impl AttachmentService {
         // A spawned task is outside the caller's commit note scope: the
         // write records its commit in a scope of its own, which goes back
         // with the result.
+        let scope = board_store::write_scope::capture();
         let (written, note) = tokio::spawn(async move {
-            let (result, note) =
-                board_store::commit_note::scope(store.add_attachment(&ctx, new)).await;
+            let write = board_store::write_scope::resume(scope, store.add_attachment(&ctx, new));
+            let (result, note) = board_store::commit_note::scope(write).await;
             if result.is_err()
                 && let Err(error) = store.record_blob_erasure(key).await
             {
@@ -540,14 +568,13 @@ impl AttachmentService {
         })
     }
 
-    /// Opens stored content after reading its metadata and private blob key.
-    pub async fn download(&self, id: AttachmentId) -> Result<(Attachment, BlobObject), ApiError> {
-        let snapshot = self
-            .store
-            .attachment_blob(id)
-            .await
-            .map_err(map_store_error)?;
-        let (attachment, key) = snapshot.value;
+    /// Opens stored content after the daemon checks access to the attachment.
+    pub(crate) async fn download(
+        &self,
+        attachment: Attachment,
+        key: &str,
+    ) -> Result<(Attachment, BlobObject), ApiError> {
+        let id = attachment.id;
         let key = key
             .parse::<BlobKey>()
             .map_err(|_| ApiError::internal("stored attachment blob key was invalid"))?;
@@ -993,9 +1020,15 @@ impl AttachmentService {
             .map_err(map_store_error)?;
         let board = admission.card.board_id;
         if !admission.member {
+            if board_store::write_scope::agent().is_some() {
+                return Err(ApiError::not_found("item not found"));
+            }
             return Err(ApiError::conflict(ConflictReason::NotAMember { board }));
         }
         if !admission.comment_on_item {
+            if board_store::write_scope::agent().is_some() {
+                return Err(ApiError::not_found("item not found"));
+            }
             return Err(ApiError::invalid_request("comment must belong to the item"));
         }
         if admission.comment_deleted {
@@ -1022,7 +1055,9 @@ impl AttachmentService {
             || requested_bytes > self.limits.total_quota_bytes.saturating_sub(total_used)
         {
             return Err(ApiError::conflict(ConflictReason::StorageFull {
-                used: total_used,
+                used: board_store::write_scope::agent()
+                    .is_none()
+                    .then_some(total_used),
                 limit: self.limits.total_quota_bytes,
             }));
         }
