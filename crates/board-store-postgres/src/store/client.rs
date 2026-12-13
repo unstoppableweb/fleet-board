@@ -235,10 +235,9 @@ pub(super) fn resolve(name: &str, port: u16, until: Instant) -> Vec<IpAddr> {
     })
 }
 
-/// The time allotted to one address out of those left in the host window.
-fn address_window(start: Instant, window: Instant, count: usize, per_address: Duration) -> Instant {
-    let count = u32::try_from(count).unwrap_or(u32::MAX);
-    start + (window.saturating_duration_since(start) / count).min(per_address)
+/// The time allotted to one address in the host window.
+fn address_share(start: Instant, window: Instant, count: usize) -> Duration {
+    window.saturating_duration_since(start) / u32::try_from(count).unwrap_or(u32::MAX)
 }
 
 fn limit(window: Instant, duration: Duration) -> Instant {
@@ -298,9 +297,10 @@ enum ConnectFailure {
 
 impl PgClient {
     /// Tries addresses in host order until primary and workspace checks pass.
-    /// Each host shares its time among its addresses. The final address can
-    /// also use the setup share. A setup transport failure advances to the
-    /// next address; a workspace or policy failure ends the attempt.
+    /// Each address shares its time between startup and setup. The final
+    /// address can use the attempt deadline for setup. A failed primary
+    /// probe or setup transport failure advances to the next address.
+    /// Workspace and policy failures end the attempt.
     pub(super) fn connect<T, S>(
         configs: &[tokio_postgres::Config],
         tls: &T,
@@ -342,7 +342,13 @@ impl PgClient {
                 if start >= window {
                     break;
                 }
-                let until = address_window(start, window, remaining, per_address);
+                let share = address_share(start, window, remaining);
+                let (startup, setup_end) = if remaining == 1 && later == 0 {
+                    (share, deadline)
+                } else {
+                    (share / 2, start + share)
+                };
+                let until = start + startup.min(per_address);
                 let mut target = one.clone();
                 if let Some(ip) = ips.as_mut().and_then(Iterator::next) {
                     target.hostaddr(ip);
@@ -365,25 +371,16 @@ impl PgClient {
                 let Ok(mut client) = opened else {
                     continue;
                 };
-                let setup_end = if remaining == 1 && later == 0 {
-                    deadline
-                } else {
-                    until
-                };
                 if Instant::now() >= setup_end {
                     client.abort();
                     continue;
                 }
                 client.arm(limit(setup_end, per_address));
-                let checked = match client.is_read_write() {
-                    Ok(true) => setup(&mut client),
-                    Ok(false) => {
-                        client.abort();
-                        continue;
-                    }
-                    Err(_) => Err(RuntimeOpenError::Database),
-                };
-                match checked {
+                if !matches!(client.is_read_write(), Ok(true)) {
+                    client.abort();
+                    continue;
+                }
+                match setup(&mut client) {
                     Ok(value) => {
                         client.ready();
                         return Ok((client, value));
@@ -652,13 +649,10 @@ mod tests {
         assert_eq!(deadline - second, per_address);
         let after_dns = start + per_address;
         assert_eq!(
-            address_window(after_dns, first, 8, per_address) - after_dns,
+            address_share(after_dns, first, 8),
             Duration::from_millis(500)
         );
-        assert_eq!(
-            address_window(after_dns, first, 1, per_address),
-            start + per_address * 2
-        );
+        assert_eq!(address_share(after_dns, first, 1), Duration::from_secs(4));
         assert_eq!(host_window(deadline, start, 1), deadline);
         assert_eq!(budget(usize::MAX, Duration::MAX), Duration::MAX);
     }

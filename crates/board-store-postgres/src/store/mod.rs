@@ -19,7 +19,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use board_core::{Cursor, Event, StoreId, Timestamp};
+use board_core::{Cursor, Event, StoreId};
 use board_store::{StoreError, WriteCtx, Written};
 use postgres::{
     Config, IsolationLevel, Socket,
@@ -350,6 +350,7 @@ impl PgStore {
         };
         let permit = acquire(&self.permits, deadline).await?;
         let (readers, connect) = (Arc::clone(&self.readers), Arc::clone(&self.reconnect));
+        let clock = Arc::clone(&self.test_clock);
         let schema = Arc::clone(&self.schema);
         let store_id = self.store_id;
         // The worker owns the permits until it returns its connection, also
@@ -381,7 +382,7 @@ impl PgStore {
             if let Some((_, at)) = deadline {
                 client.arm(at + STALL_GRACE);
             }
-            let result = read_once(&mut client, &schema, store_id, timeout_ms, f);
+            let result = read_once(&mut client, &schema, store_id, timeout_ms, &clock, f);
             let lost = client.is_closed() || lost_session(&result, &mut client);
             client.ready();
             let slot = if lost || client.is_closed() {
@@ -454,10 +455,7 @@ impl PgStore {
                     client,
                     (&schema, store_id),
                     context,
-                    || {
-                        let time = clock.load(Ordering::Relaxed);
-                        (time != i64::MIN).then_some(Timestamp(time))
-                    },
+                    || db::clock_override(&clock),
                     |m| f(m, input.clone()),
                 ) {
                     Err(StoreError::Unavailable(text))
@@ -685,6 +683,7 @@ fn read_once<T>(
     schema: &str,
     store_id: StoreId,
     timeout_ms: Option<u128>,
+    clock: &AtomicI64,
     f: impl FnOnce(&mut Conn<'_, '_>, StoreId) -> Result<T>,
 ) -> Result<T> {
     let mut tx = client
@@ -695,8 +694,9 @@ fn read_once<T>(
             .map_err(db::error)?;
     }
     // Under the bound: a locked `meta` must not hold a budgeted reader.
-    db::same_workspace(&mut Conn::new(&mut tx, schema), store_id)?;
-    let value = f(&mut Conn::new(&mut tx, schema), store_id)?;
+    let mut conn = Conn::new(&mut tx, schema).with_test_clock(clock);
+    db::same_workspace(&mut conn, store_id)?;
+    let value = f(&mut conn, store_id)?;
     tx.commit().map_err(db::error)?;
     Ok(value)
 }

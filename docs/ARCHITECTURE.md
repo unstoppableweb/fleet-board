@@ -4896,9 +4896,10 @@ SQLite writes the bare JSON form. In both stores a result written in hosted
 mode requires scoped replay for its retention period. Turning off hosted
 mode still leaves those results subject to that contract. Plain lookup and
 plain keyed retries return an internal error for such rows.
-Both backends check retry credentials at the later of the request timestamp
-and the store clock. PostgreSQL reads `clock_timestamp()` on its database
-server under the workspace write lock for write-time eligibility checks.
+Both backends check write-time eligibility at the later of the request
+timestamp and the store host clock read under the workspace write lock.
+Scoped replay lookup checks credentials against the later of the request
+timestamp and the store host clock in its read transaction.
 Expected slug and status-name conflicts are refused before the write, so
 the server never logs the refused row.
 
@@ -4908,10 +4909,12 @@ budgets `connect_timeout` (default 10 s) for each host's lookup and four
 addresses, plus one setup share. Each host gets a window in proportion to
 its share of that budget. DNS takes at most eight worker threads per
 process. Waiting for a slot and waiting for a result share the lookup
-deadline. Each address gets a share of the host's time after lookup, capped
-at `connect_timeout`. The final address can also use the setup share.
-Primary and workspace checks run under the driver that discards server
-notices. A setup transport failure advances to the next address within the
+deadline. Each address gets a share of the host window after lookup.
+Nonfinal addresses reserve half of their share for setup. Startup and
+setup each use at most `connect_timeout`. The final address can use the
+attempt deadline for setup. Primary and workspace checks run under the
+driver that discards server notices. An unsuccessful primary probe or
+a setup transport failure advances to the next address within the
 deadline. Workspace and logging-policy failures end the attempt.
 A connection-limit refusal (SQLSTATE 53300) permits one retry on the same
 address, with jitter. Queued writes share a recent writer reconnect failure.

@@ -216,9 +216,11 @@ describe("the unified view's model", () => {
     expect(ids()).toEqual(["tsk_6", "tsk_5", "tsk_4", "tsk_3", "tsk_1", "tsk_2"]);
 
     resetServerColumn(column);
-    page([other], 5);
+    page([], 5);
+    const fresh = card(a.id, "tsk_10", aActive.id, "c0");
+    controllerA.applyEvent(event(6, a.id, "item_created", { item: fresh }));
+    expect(ids()).toContain(fresh.id);
     expect(serverHasMore(column)).toBe(false);
-    expect(column.through).toBeNull();
-    expect(ids()).toEqual([]);
+    expect(column.through).toBeUndefined();
   });
 });

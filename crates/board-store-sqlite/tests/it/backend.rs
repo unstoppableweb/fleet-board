@@ -19933,99 +19933,15 @@ async fn wait_marker_checks_each_wait_row() -> TestResult {
 async fn hosted_keyed_retry_checks_expiry_at_the_store_clock() -> TestResult {
     use std::sync::atomic::{AtomicI64, Ordering};
 
-    use board_core::{BoardRef, Fingerprint, IdempotencyKey, input::BoardPatch};
-    use board_store::write_scope::{Target, run as scoped};
-
     let dir = tempfile::tempdir()?;
-    let store = SqliteStore::open(&dir.path().join("board.db"))?;
-    let start = Timestamp(10_000);
-    let clock = Arc::new(AtomicI64::new(start.0));
+    let store = Arc::new(SqliteStore::open(&dir.path().join("board.db"))?);
+    let clock = Arc::new(AtomicI64::new(0));
     let reader = Arc::clone(&clock);
     test_support::set_writer_clock(
         &store,
         Arc::new(move || Timestamp(reader.load(Ordering::Relaxed))),
     );
-    let token_digest = TokenDigest::new([97; 32]);
-    let actor = store
-        .register_agent(
-            &WriteCtx {
-                actor: ActorRef::LocalAdmin,
-                now: start,
-                idempotency: None,
-                surface: None,
-            },
-            NewAgent {
-                name: AgentName::parse("keyed-retry-agent")?,
-                parent: None,
-                ttl_secs: Some(60),
-                kind: AgentKind::Agent,
-                display_name: None,
-                harness: None,
-                harness_ref: None,
-                delivery_channels: Vec::new(),
-            },
-            token_digest,
-        )
-        .await?
-        .value;
-    let mut ctx = WriteCtx {
-        actor: ActorRef::Agent {
-            agent: (&actor).into(),
-            token_digest,
-        },
-        now: start,
-        idempotency: None,
-        surface: None,
-    };
-    let board = store
-        .create_board(
-            &ctx,
-            NewBoard {
-                slug: BoardSlug::parse("expiry-replay")?,
-                name: "Expiry replay".into(),
-                description: String::new(),
-                instructions: board_core::Instructions::empty(),
-                task_statuses: None,
-                project_statuses: None,
-            },
-        )
-        .await?
-        .value
-        .board
-        .id;
-    ctx.idempotency = Some(Idempotency {
-        method: "update_board".into(),
-        key: IdempotencyKey::parse("expiry-replay")?,
-        fingerprint: Fingerprint::from_bytes([97; 32]),
-    });
-    store.set_admin_grants_only(true);
-    let target = || Target::Board(BoardRef::Id(board));
-    scoped(
-        actor.id,
-        "update_board",
-        target(),
-        store.update_board(&ctx, board, BoardPatch::default()),
-    )
-    .await?;
-    let lookup = |ctx| {
-        scoped(
-            actor.id,
-            "update_board",
-            target(),
-            store.lookup_scoped_idempotency(ctx),
-        )
-    };
-    assert!(lookup(&ctx).await?.is_some());
-    let expiry = actor.expires_at.ok_or("delegate expiry missing")?;
-    let future = WriteCtx {
-        now: expiry,
-        ..ctx.clone()
-    };
-    assert!(matches!(
-        lookup(&future).await,
-        Err(StoreError::Unauthorized)
-    ));
-    clock.store(expiry.0, Ordering::Relaxed);
-    assert!(matches!(lookup(&ctx).await, Err(StoreError::Unauthorized)));
+    let store: Arc<dyn Store> = store;
+    board_store::conformance::write_time_expiry_contract((store, clock)).await?;
     Ok(())
 }

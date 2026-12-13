@@ -740,15 +740,16 @@ impl From<(Arc<dyn Store>, Arc<std::sync::atomic::AtomicI64>)> for WriteTimeExpi
 pub async fn write_time_expiry_contract(fixture: impl Into<WriteTimeExpiryCase>) -> CaseResult {
     use std::sync::atomic::Ordering;
 
-    use board_core::BoardRole;
+    use board_core::{BoardRef, BoardRole, input::BoardPatch};
+
+    use crate::write_scope::{Target, run as scoped};
 
     let WriteTimeExpiryCase { store, clock } = fixture.into();
-    let start = if let Some(clock) = &clock {
-        clock.store(10_000, Ordering::Relaxed);
-        Timestamp(10_000)
-    } else {
-        Timestamp::now()
-    };
+    let mut start = Timestamp::now();
+    if let Some(clock) = &clock {
+        start.0 += 60_000;
+        clock.store(start.0, Ordering::Relaxed);
+    }
     let mut owner = context_as(store.as_ref(), "write-time-owner", start.0).await?;
     let member = context_as(store.as_ref(), "write-time-member", start.0).await?;
     let owner_id = owner.actor.id().ok_or(StoreError::Unauthorized)?;
@@ -803,13 +804,53 @@ pub async fn write_time_expiry_contract(fixture: impl Into<WriteTimeExpiryCase>)
         .value
         .board
         .id;
+    let keyed = WriteCtx {
+        idempotency: Some(Idempotency {
+            key: IdempotencyKey::parse("write-time-replay")?,
+            method: "update_board".into(),
+            fingerprint: Fingerprint::from_bytes([69; 32]),
+        }),
+        ..delegate_ctx.clone()
+    };
+    store.set_admin_grants_only(true);
+    let target = || Target::Board(BoardRef::Id(handoff));
+    scoped(
+        delegate.id,
+        "update_board",
+        target(),
+        store.update_board(&keyed, handoff, BoardPatch::default()),
+    )
+    .await?;
+    let lookup = |ctx| {
+        scoped(
+            delegate.id,
+            "update_board",
+            target(),
+            store.lookup_scoped_idempotency(ctx),
+        )
+    };
+    assert!(lookup(&keyed).await?.is_some());
+    let future = WriteCtx {
+        now: expires_at,
+        ..keyed.clone()
+    };
+    assert!(matches!(
+        lookup(&future).await,
+        Err(StoreError::Unauthorized)
+    ));
     if let Some(clock) = clock {
         clock.store(expires_at.0, Ordering::Relaxed);
+        let expired = lookup(&keyed).await;
+        assert!(
+            matches!(expired, Err(StoreError::Unauthorized)),
+            "scoped replay checks the store clock"
+        );
     } else {
         local.now = expires_at;
         owner.now = expires_at;
         delegate_ctx.now = expires_at;
     }
+    store.set_admin_grants_only(false);
 
     let before = store.head().await?;
     let shared_members = store.list_members(shared, PageRequest::first()).await?;
