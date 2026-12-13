@@ -13,7 +13,7 @@
 import { createEffect, createSignal, onCleanup, Show, useContext, type JSX } from "solid-js";
 import { Portal } from "solid-js/web";
 import { uid } from "./ids";
-import { LayerContext, parents, within } from "./layers";
+import { HiddenDialog, LayerContext, parents, within } from "./layers";
 import { place, type Placement, type Rect } from "./place";
 import "./popover.css";
 
@@ -74,9 +74,17 @@ export function wrapTab(e: KeyboardEvent, dialog: HTMLElement, selector = FOCUSA
   }
 }
 
+export { HiddenDialog } from "./layers";
+
 export function Popover(props: PopoverProps): JSX.Element {
+  const hidden = useContext(HiddenDialog);
+  if (hidden !== undefined) {
+    createEffect(() => {
+      if (hidden() && props.open) props.onClose("outside");
+    });
+  }
   return (
-    <Show when={props.open}>
+    <Show when={props.open && !hidden?.()}>
       <Layer {...props} />
     </Show>
   );

@@ -44,6 +44,7 @@ for filename in board.png board-live-update.png board-after-drag.png board-label
   item-cross-board-deps.png item-cross-board-deps-dark.png \
   item-subscription-level.png item-subscription-level-dark.png \
   waiting-on-you.png item-waiting.png waiting-on-you-dark.png item-waiting-dark.png \
+  waiting-view.png waiting-view-dark.png waiting-view-narrow.png waiting-view-narrow-item.png \
   item-attachments.png item-comment-files.png item-attachments-dark.png item-comment-files-dark.png \
   item-attachment-preview.png item-attachment-preview-dark.png \
   item-comment-mention-menu.png item-comment-mention.png item-comment-mention-menu-dark.png item-comment-mention-dark.png \

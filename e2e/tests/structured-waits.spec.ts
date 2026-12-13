@@ -81,11 +81,12 @@ test("a structured wait: the panel's form answers every question at once, and a 
   const item = (await rpc(state, "get_item", { item: ref })).item as { waiting_on?: unknown };
   expect(item.waiting_on).toBeUndefined();
 
-  // The other tab: its form closes and says who answered; nothing more can be sent there.
+  // The other tab shows who answered, without the untouched questions or a Submit button.
   const otherForm = other.locator('[data-testid="waiting-questions-form"]');
   await expect(otherForm).toHaveAttribute("data-state", "closed");
   await expect(otherForm.locator('[data-testid="question-form-status"]')).toHaveText(`Answered by @${state.agent.name}.`);
-  await expect(otherForm.locator('[data-testid="question-form-submit"]')).toBeDisabled();
+  await expect(otherForm.locator('[data-testid="question"]')).toHaveCount(0);
+  await expect(otherForm.locator('[data-testid="question-form-submit"]')).toHaveCount(0);
   await other.close();
   expect(errors).toEqual([]);
 });

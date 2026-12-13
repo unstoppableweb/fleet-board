@@ -65,8 +65,12 @@ export interface ProjectOption {
 }
 
 /** Counters carry absolute values and never bump `version` (ARCHITECTURE §5). */
-export type CounterName = "comment_count" | "child_count" | "open_child_count" | "task_count" | "open_task_count" | "attachment_count";
-const COUNTERS: readonly CounterName[] = ["comment_count", "child_count", "open_child_count", "task_count", "open_task_count", "attachment_count"];
+export type CounterName = "comment_count" | "child_count" | "open_child_count" | "task_count" | "open_task_count" | "attachment_count" | "dep_count" | "open_deps";
+const COUNTERS: readonly CounterName[] = ["comment_count", "child_count", "open_child_count", "task_count", "open_task_count", "attachment_count", "dep_count", "open_deps"];
+
+function dependencyCounter(counter: CounterName): counter is "dep_count" | "open_deps" {
+  return counter === "dep_count" || counter === "open_deps";
+}
 
 export interface MoveTicket {
   readonly token: symbol;
@@ -134,7 +138,7 @@ type CounterEntry = Partial<Record<CounterName, { value: number; seq: number }>>
 type CardCounterSeq = Record<CounterName, number>;
 
 function counterSeqs(seq: number): CardCounterSeq {
-  return { comment_count: seq, child_count: seq, open_child_count: seq, task_count: seq, open_task_count: seq, attachment_count: seq };
+  return { comment_count: seq, child_count: seq, open_child_count: seq, task_count: seq, open_task_count: seq, attachment_count: seq, dep_count: seq, open_deps: seq };
 }
 
 /** An `owner_activity` event for an item whose card is not held yet. */
@@ -276,6 +280,7 @@ export class BoardStore {
   private currentLastSeq = 0;
   private currentBoard: Board | null = null;
   private currentBoardDeleted = false;
+  private currentBoardUnavailable = false;
   /** The `instructions_version` the held instructions text belongs to. */
   private instructionsTextVersion = 0;
   private labelById = new Map<LabelId, Label>();
@@ -313,6 +318,7 @@ export class BoardStore {
   private columns = new Map<StatusId, ColumnState>();
   private cards = new Map<ItemId, ItemCard>();
   private cardCounterSeq = new Map<ItemId, CardCounterSeq>();
+  private readonly recountSeq = new Map<ItemId, number>();
   private tombstones = new Set<ItemId>();
   /**
    * Tasks that moved to another board (`item_board_changed`'s departure), by
@@ -406,6 +412,7 @@ export class BoardStore {
   get cursor(): Cursor | null { return this.currentCursor; }
   get lastSeq(): number { return this.currentLastSeq; }
   get boardDeleted(): boolean { return this.currentBoardDeleted; }
+  get boardUnavailable(): boolean { return this.currentBoardUnavailable; }
   /** A re-pull of the board failed and is being retried: what is shown may be stale. */
   get outOfSync(): boolean { return this.currentOutOfSync; }
   /** Whether the signed-in agent is a member of the board; null until known. */
@@ -525,23 +532,20 @@ export class BoardStore {
   get timeline(): number { return this.currentTimeline; }
 
   /** @internal `reset`: taken after a stream reset or `snapshot_required`, so possibly another timeline of the same store. */
-  applySnapshot(snapshot: BoardView, reset = false): void {
+  applySnapshot(snapshot: BoardView, reset: boolean | "unavailable" = false): void {
     this.batch(() => {
-      for (const id of this.cards.keys()) this.changedCards.add(id);
-      for (const id of this.columns.keys()) this.changedColumns.add(id);
-      this.changedBoard = true;
-      this.changedLabels = true;
-      this.changedProjects = true;
+      this.clearBoardData();
       const storeId = cursorStoreId(snapshot.cursor);
       // Membership seqs are comparable only within one timeline, so a new
       // one forgets them. The membership and role themselves survive a reset
       // snapshot of the same store, carried until the read that follows every
       // snapshot (or an event of the new timeline) confirms or replaces them:
       // a transient re-read must not make a known admin's role unknown (the
-      // settings page would close its editors). Another store forgets them.
+      // settings page would close its editors). Another store or lost access
+      // needs fresh membership proof instead.
       if (storeId !== this.currentStoreId || reset) {
         this.currentTimeline += 1;
-        if (storeId !== this.currentStoreId) {
+        if (storeId !== this.currentStoreId || reset === "unavailable") {
           this.currentMember = null;
           this.currentRole = null;
           this.membershipCarried = false;
@@ -551,45 +555,15 @@ export class BoardStore {
         this.memberSeq = -1;
         this.roleSeq = -1;
       }
-      // The snapshot says which labels exist (like the item tombstones below).
-      this.labelGone.clear();
       this.currentBoard = snapshot.board;
       this.instructionsTextVersion = snapshot.board.instructions_version;
       this.currentStoreId = storeId;
       this.currentCursor = snapshot.cursor;
       this.currentLastSeq = cursorSeq(snapshot.cursor);
       this.currentBoardDeleted = false;
+      this.currentBoardUnavailable = false;
       this.currentOutOfSync = false;
-      this.statusById.clear();
-      this.statusOrder = [];
-      this.columns.clear();
-      this.cards.clear();
-      this.cardCounterSeq.clear();
-      this.tombstones.clear();
-      this.departed.clear();
-      this.staleRank.clear();
-      this.counters.clear();
-      this.activitySeq.clear();
-      this.pendingActivity.clear();
-      this.unplacedById.clear();
-      this.unplacedByStatus.clear();
-      this.overlays.clear();
-      this.overlaySeqs = [];
-      this.overlaysBySeq.clear();
-      this.overlayTotals.clear();
-      this.pendingByTask.clear();
-      this.provisional.clear();
-      this.priorityShown.clear();
-      this.labelById.clear();
       for (const label of snapshot.labels ?? []) this.labelById.set(label.id, label);
-      this.labelOrder = null;
-      // The task view re-reads the board's projects after every snapshot.
-      this.projectById.clear();
-      this.projectTombstones.clear();
-      this.projectOrder = null;
-      this.overflow = false;
-      this.incomplete.clear();
-      this.floor.clear();
 
       const ordered = [...snapshot.columns].sort((a, b) => a.status.position - b.status.position);
       for (const column of ordered) {
@@ -614,6 +588,45 @@ export class BoardStore {
         this.changedColumns.add(column.status.id);
       }
     });
+  }
+
+  private clearBoardData(): void {
+    for (const id of this.cards.keys()) this.changedCards.add(id);
+    for (const id of this.columns.keys()) this.changedColumns.add(id);
+    this.changedBoard = true;
+    this.changedLabels = true;
+    this.changedProjects = true;
+    this.labelGone.clear();
+    this.statusById.clear();
+    this.statusOrder = [];
+    this.columns.clear();
+    this.cards.clear();
+    this.cardCounterSeq.clear();
+    this.recountSeq.clear();
+    this.tombstones.clear();
+    this.departed.clear();
+    this.staleRank.clear();
+    this.counters.clear();
+    this.activitySeq.clear();
+    this.pendingActivity.clear();
+    this.unplacedById.clear();
+    this.unplacedByStatus.clear();
+    this.overlays.clear();
+    this.overlaySeqs = [];
+    this.overlaysBySeq.clear();
+    this.overlayTotals.clear();
+    this.pendingByTask.clear();
+    this.provisional.clear();
+    this.priorityShown.clear();
+    this.labelById.clear();
+    this.labelOrder = null;
+    // The task view re-reads the board's projects after every snapshot.
+    this.projectById.clear();
+    this.projectTombstones.clear();
+    this.projectOrder = null;
+    this.overflow = false;
+    this.incomplete.clear();
+    this.floor.clear();
   }
 
   /**
@@ -771,6 +784,19 @@ export class BoardStore {
       this.currentLastSeq = event.seq;
       this.forceNotify = true;
       const data = isRecord(event.data) ? event.data : {};
+      const partialCounts = data.dependency_counts_omitted === true;
+      const eventCard = () => readItem(data.item);
+      const needsCounts = (item: ItemCard) => partialCounts && item.kind === "task" && !this.cards.has(item.id);
+      const readCard = (item: ItemCard) => {
+        if (!this.mayHold(item)) return;
+        this.incomplete.add(item.id);
+        this.floor.set(item.id, Math.max(this.floor.get(item.id) ?? 0, item.version));
+        if (this.floor.size > this.mapLimit) this.overflow = true;
+      };
+      const mergeReady = (item: ItemCard) => {
+        if (needsCounts(item)) readCard(item);
+        else this.mergeCard(item, event.seq, false, true, partialCounts);
+      };
       /** Whether an item of `kind` belongs to this view; the other kind's items only feed the project list. */
       const ours = (kind: unknown): boolean => kind === undefined || kind === this.kind;
 
@@ -842,11 +868,11 @@ export class BoardStore {
           break;
         }
         case "item_created": {
-          const item = readItem(data.item);
+          const item = eventCard();
           if (item !== undefined && !ours(item.kind)) this.mergeProject(item);
           else if (item !== undefined) {
             this.adjustTotal(item.status_id, 1);
-            this.mergeCard(item, event.seq);
+            mergeReady(item);
           }
           break;
         }
@@ -855,32 +881,38 @@ export class BoardStore {
         case "subscribers_changed":
         // Carries the card when its `duplicate_of` changed (re-pointed, its canonical deleted): by version.
         case "relations_changed": {
-          const item = readItem(data.item);
+          const item = eventCard();
+          if (partialCounts && item !== undefined && ours(item.kind) && Array.isArray(data.dependency_recount_boards)) {
+            if (!this.mayHold(item)) break;
+            this.recountSeq.set(item.id, event.seq);
+            if (this.recountSeq.size > this.mapLimit) this.overflow = true;
+            if (this.cards.has(item.id) || this.floor.has(item.id)) readCard(item);
+            break;
+          }
+          if (partialCounts && (event.kind === "relations_changed" || (Array.isArray(data.fields) && data.fields.includes("dependencies")))) reload = true;
           if (item !== undefined && !ours(item.kind)) this.mergeProject(item);
-          else if (item !== undefined && event.kind === "item_updated" && isCategoryOnly(Array.isArray(data.fields) ? data.fields : [])) {
-            this.applyCategory(item, event.seq);
+          else if (item !== undefined && !needsCounts(item) && event.kind === "item_updated" && isCategoryOnly(Array.isArray(data.fields) ? data.fields : [])) {
+            this.applyCategory(item, event.seq, partialCounts);
           } else if (item !== undefined && event.kind === "item_updated" && item.status_category === undefined && !this.cards.has(item.id)) {
             // A card without a status category is incomplete: a card that is not held is read, not stored from this event.
-            if (this.mayHold(item)) {
-              this.incomplete.add(item.id);
-              this.floor.set(item.id, Math.max(this.floor.get(item.id) ?? 0, item.version));
-              if (this.floor.size > this.mapLimit) this.overflow = true;
-            }
-          } else if (item !== undefined) this.mergeCard(item, event.seq);
+            readCard(item);
+          } else if (item !== undefined) mergeReady(item);
           break;
         }
         case "item_moved":
         case "item_claimed":
         case "item_released": {
-          const item = readItem(data.item);
+          const item = eventCard();
           const fromStatus = stringField(data, "from_status");
+          if (partialCounts && item?.kind === "task" && fromStatus !== undefined
+            && (this.status(fromStatus)?.category === "done") !== (this.status(item.status_id)?.category === "done")) reload = true;
           if (item !== undefined && !ours(item.kind)) this.mergeProject(item);
           else if (item !== undefined) {
             if (fromStatus !== undefined && fromStatus !== item.status_id) {
               this.adjustTotal(fromStatus, -1);
               this.adjustTotal(item.status_id, 1);
             }
-            this.mergeCard(item, event.seq);
+            mergeReady(item);
             if (fromStatus !== undefined) this.resolveMoveFromEvent(item.id, item.status_id, fromStatus, event.seq);
           }
           break;
@@ -914,7 +946,7 @@ export class BoardStore {
             // holds it already; a total read after it comes with a cursor
             // past this row, which the seq rule above then skips.
             if (this.mayHold(item)) this.adjustTotal(item.status_id, 1);
-            this.mergeCard(item, event.seq);
+            mergeReady(item);
           }
           break;
         }
@@ -1080,6 +1112,23 @@ export class BoardStore {
     this.batch(() => {
       this.currentBoardDeleted = true;
       this.changedBoard = true;
+    });
+  }
+
+  /** @internal A scoped read cannot establish access to the board. */
+  markBoardUnavailable(): void {
+    if (this.currentBoardUnavailable) return;
+    this.batch(() => {
+      this.clearBoardData();
+      this.currentBoardUnavailable = true;
+      this.currentBoard = null;
+      this.currentCursor = null;
+      this.instructionsTextVersion = 0;
+      this.currentOutOfSync = false;
+      this.currentMember = null;
+      this.currentRole = null;
+      this.membershipCarried = false;
+      this.currentMembershipFailed = false;
     });
   }
 
@@ -1493,6 +1542,7 @@ export class BoardStore {
       this.changedCards.add(id);
     }
     this.floor.delete(id);
+    this.recountSeq.delete(id);
     this.activitySeq.delete(id);
     this.pendingActivity.delete(id);
     this.removeUnplaced(id);
@@ -1514,10 +1564,10 @@ export class BoardStore {
    * card shown elsewhere (an optimistic move) keeps its own; a newer
    * version merges as usual.
    */
-  private applyCategory(card: ItemCard, sourceSeq: number): void {
+  private applyCategory(card: ItemCard, sourceSeq: number, partialCounts: boolean): void {
     const held = this.cards.get(card.id);
     if (held === undefined || card.version !== held.version) {
-      this.mergeCard(card, sourceSeq);
+      this.mergeCard(card, sourceSeq, false, true, partialCounts);
       return;
     }
     if (this.tombstones.has(card.id) || this.provisional.has(card.id) || held.status_id !== card.status_id) return;
@@ -1529,13 +1579,20 @@ export class BoardStore {
     this.changedCards.add(card.id);
   }
 
-  private mergeCard(card: ItemCard, sourceSeq: number, allowEqual = false, place = true): boolean {
+  private mergeCard(card: ItemCard, sourceSeq: number, allowEqual = false, place = true, partialCounts = false): boolean {
     // Deleted, moved away (and not back since), or on another board now
     // (an answer read through an old number's alias).
     if (!this.mayHold(card)) return false;
     if (this.currentBoard !== null && card.board_id !== undefined && card.board_id !== this.currentBoard.id) return false;
     this.departed.delete(card.id);
     const previous = this.cards.get(card.id);
+    if (!partialCounts && this.recountSeq.has(card.id)) {
+      if (sourceSeq < (this.recountSeq.get(card.id) ?? 0)) {
+        if (previous === undefined) this.incomplete.add(card.id);
+        return false;
+      }
+      this.recountSeq.delete(card.id);
+    }
     if (previous === undefined) {
       const seen = this.floor.get(card.id);
       if (seen !== undefined) {
@@ -1544,11 +1601,11 @@ export class BoardStore {
       }
     }
     if (previous !== undefined && (allowEqual ? card.version < previous.version : card.version <= previous.version)) {
-      this.mergeIncomingCounters(previous, card, sourceSeq);
+      this.mergeIncomingCounters(previous, card, sourceSeq, partialCounts);
       return false;
     }
     const previousSeq = this.cardCounterSeq.get(card.id);
-    const patched = this.patchFromCounterMap(card, sourceSeq, previous === undefined ? undefined : { card: previous, seq: previousSeq });
+    const patched = this.patchFromCounterMap(card, sourceSeq, previous === undefined ? undefined : { card: previous, seq: previousSeq }, partialCounts);
     this.reconcileActivity(patched, sourceSeq, previous);
     const shown = this.priorityShown.get(card.id);
     if (shown !== undefined) {
@@ -1570,7 +1627,7 @@ export class BoardStore {
     this.cards.set(card.id, patched);
     this.staleRank.delete(card.id);
     this.provisional.delete(card.id);
-    this.cardCounterSeq.set(card.id, this.freshestCounterSeqs(card.id, sourceSeq, previousSeq));
+    this.cardCounterSeq.set(card.id, this.freshestCounterSeqs(card, sourceSeq, previousSeq, partialCounts));
     if (placementChanged) {
       if (place) this.placeCard(patched);
       else this.addUnplaced(card.id, patched.status_id);
@@ -1579,26 +1636,28 @@ export class BoardStore {
     return true;
   }
 
-  private patchFromCounterMap(card: ItemCard, sourceSeq: number, previous?: { card: ItemCard; seq: CardCounterSeq | undefined }): ItemCard {
+  private patchFromCounterMap(card: ItemCard, sourceSeq: number, previous?: { card: ItemCard; seq: CardCounterSeq | undefined }, partialCounts = false): ItemCard {
     const entry = this.counters.get(card.id);
     const previousSeq = previous?.seq;
     const patched: ItemCard = { ...card };
     for (const counter of COUNTERS) {
       let value = card[counter];
-      // The held card's count is newer than this source's.
-      if (previous !== undefined && previousSeq !== undefined && previousSeq[counter] > sourceSeq) value = previous.card[counter];
+      const omitted = partialCounts && dependencyCounter(counter) && value === undefined;
+      const incomingSeq = omitted ? -1 : sourceSeq;
+      if (previous !== undefined && (omitted || (previousSeq?.[counter] ?? -1) > incomingSeq)) value = previous.card[counter];
       // The counter map's event is newer than both.
       const mapped = entry?.[counter];
-      if (mapped !== undefined && mapped.seq > Math.max(sourceSeq, previousSeq?.[counter] ?? -1)) value = mapped.value;
+      if (mapped !== undefined && mapped.seq > Math.max(incomingSeq, previousSeq?.[counter] ?? -1)) value = mapped.value;
       if (value !== undefined) patched[counter] = value;
+      else if (dependencyCounter(counter)) delete patched[counter];
     }
     return patched;
   }
 
-  private mergeIncomingCounters(previous: ItemCard, incoming: ItemCard, sourceSeq: number): void {
+  private mergeIncomingCounters(previous: ItemCard, incoming: ItemCard, sourceSeq: number, partialCounts: boolean): void {
     const freshness = this.cardCounterSeq.get(previous.id);
-    const patched = this.patchFromCounterMap(incoming, sourceSeq, { card: previous, seq: freshness });
-    this.cardCounterSeq.set(previous.id, this.freshestCounterSeqs(previous.id, sourceSeq, freshness));
+    const patched = this.patchFromCounterMap(incoming, sourceSeq, { card: previous, seq: freshness }, partialCounts);
+    this.cardCounterSeq.set(previous.id, this.freshestCounterSeqs(incoming, sourceSeq, freshness, partialCounts));
     // Not newer by version, but possibly newer by seq in `owner_active_at`
     // (a heartbeat or an owner's comment bumps no version).
     const activity = this.newerActivity(previous, incoming, sourceSeq);
@@ -1607,6 +1666,7 @@ export class BoardStore {
     for (const counter of COUNTERS) {
       const value = patched[counter];
       if (value !== undefined) next[counter] = value;
+      else if (dependencyCounter(counter)) delete next[counter];
     }
     if (activity !== undefined) {
       next.owner_active_at = activity;
@@ -1670,9 +1730,12 @@ export class BoardStore {
     this.changedCards.add(item);
   }
 
-  private freshestCounterSeqs(item: ItemId, sourceSeq: number, previous?: CardCounterSeq): CardCounterSeq {
-    const entry = this.counters.get(item);
-    const freshest = (counter: CounterName): number => Math.max(sourceSeq, previous?.[counter] ?? -1, entry?.[counter]?.seq ?? -1);
+  private freshestCounterSeqs(card: ItemCard, sourceSeq: number, previous: CardCounterSeq | undefined, partialCounts: boolean): CardCounterSeq {
+    const entry = this.counters.get(card.id);
+    const freshest = (counter: CounterName): number => {
+      const omitted = partialCounts && dependencyCounter(counter) && card[counter] === undefined;
+      return Math.max(omitted ? -1 : sourceSeq, previous?.[counter] ?? -1, entry?.[counter]?.seq ?? -1);
+    };
     return {
       comment_count: freshest("comment_count"),
       child_count: freshest("child_count"),
@@ -1680,6 +1743,8 @@ export class BoardStore {
       task_count: freshest("task_count"),
       open_task_count: freshest("open_task_count"),
       attachment_count: freshest("attachment_count"),
+      dep_count: freshest("dep_count"),
+      open_deps: freshest("open_deps"),
     };
   }
 

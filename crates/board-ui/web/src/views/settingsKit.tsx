@@ -17,6 +17,7 @@ export const ROLE_UNKNOWN = "Your role on this board isn't confirmed yet, so thi
 
 export interface SettingsCtx {
   store: BoardStore;
+  selfJoinAllowed: boolean;
   view: View;
   statuses: StatusSets;
   /** The board's id (requests name it, so a rename never breaks them). */

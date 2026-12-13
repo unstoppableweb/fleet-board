@@ -153,32 +153,22 @@ const PAGE = 500;
  * member limit allows): the daemon decides.
  */
 export async function isMember(rpc: Rpc, board: string, self: string, signal?: AbortSignal): Promise<boolean | undefined> {
-  try {
-    let after: string | undefined;
-    for (let page = 0; page < MAX_PAGES; page += 1) {
-      const result = await rpc("list_members", { board, limit: PAGE, ...(after !== undefined ? { after } : {}) }, signal);
-      if (result.items.some((member) => member.agent.id === self)) return true;
-      if (result.next === undefined) return false;
-      after = result.next;
-    }
-  } catch {
-    return undefined;
-  }
-  return undefined;
+  return (await allMembers(rpc, board, signal, self))?.has(self);
 }
 
-/** Every member of `board` (at most the member limit, two pages); undefined when the read failed. */
-export async function allMembers(rpc: Rpc, board: string, signal?: AbortSignal): Promise<Set<string> | undefined> {
+/** Reads the board's members, or stops once it finds the requested agent. */
+export async function allMembers(rpc: Rpc, board: string, signal?: AbortSignal, stopAt?: string): Promise<Set<string> | undefined> {
   try {
     const ids = new Set<string>();
     let after: string | undefined;
     for (let page = 0; page < MAX_PAGES; page += 1) {
+      signal?.throwIfAborted();
       const result = await rpc("list_members", { board, limit: PAGE, ...(after !== undefined ? { after } : {}) }, signal);
       for (const member of result.items) ids.add(member.agent.id);
-      if (result.next === undefined) return ids;
+      if (result.next === undefined || (stopAt !== undefined && ids.has(stopAt))) return ids;
       after = result.next;
     }
-    return ids;
+    return stopAt === undefined ? ids : undefined;
   } catch {
     return undefined;
   }
@@ -201,15 +191,15 @@ export function hasMemberBoards(features: readonly string[] | undefined): boolea
 const MAX_BOARD_PAGES = 4;
 
 /**
- * The boards the caller is a member of, but `exclude` (the task's board), in
- * one paged `list_boards { member: true }` read (with `MEMBER_BOARDS_FEATURE`):
- * no per-board membership reads. A failed page throws (the dialog offers Retry).
+ * The boards other than the task's board. Filter by membership when the
+ * daemon supports it. A failed page throws so the dialog can offer Retry.
  */
-export async function memberBoards(rpc: Rpc, exclude: string, signal?: AbortSignal): Promise<BoardSummary[]> {
+export async function moveBoards(rpc: Rpc, exclude: string, member: boolean, signal: AbortSignal): Promise<BoardSummary[]> {
   const boards: BoardSummary[] = [];
   let after: string | undefined;
   for (let page = 0; page < MAX_BOARD_PAGES; page += 1) {
-    const result = await rpc("list_boards", { member: true, limit: PAGE, ...(after !== undefined ? { after } : {}) }, signal);
+    signal.throwIfAborted();
+    const result = await rpc("list_boards", { ...(member ? { member } : {}), limit: PAGE, ...(after !== undefined ? { after } : {}) }, signal);
     boards.push(...result.items.filter((board) => board.id !== exclude));
     if (result.next === undefined) break;
     after = result.next;
@@ -221,7 +211,7 @@ export async function memberBoards(rpc: Rpc, exclude: string, signal?: AbortSign
 const MAX_PROJECT_PAGES = 40;
 
 /** Every project of `board`, paged until the cursor ends; what was read so far when a page fails. */
-export async function allProjects(rpc: Rpc, board: string, signal?: AbortSignal): Promise<ItemCard[]> {
+export async function allProjects(rpc: Rpc, board: string, signal?: AbortSignal, strict = false): Promise<ItemCard[]> {
   const projects: ItemCard[] = [];
   let after: string | undefined;
   try {
@@ -231,7 +221,8 @@ export async function allProjects(rpc: Rpc, board: string, signal?: AbortSignal)
       if (result.next === undefined) break;
       after = result.next;
     }
-  } catch {
+  } catch (error) {
+    if (strict) throw error;
     // The picker offers what was read; "No project" always works.
   }
   return projects;

@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import type {
   Board,
   BoardView,
@@ -17,7 +17,7 @@ import type {
   StatusId,
 } from "../api/types";
 import { BoardController, PAGE_RETRIES, type ControllerOptions } from "./controller";
-import { provisionalRank } from "./board";
+import { BoardStore, provisionalRank } from "./board";
 import { PRESENCE_BATCH, PresenceCache } from "./presence";
 import { StatusSets } from "./statuses";
 import { MembersList } from "./members";
@@ -165,6 +165,114 @@ async function loadedController(
 }
 
 describe("BoardController reconciliation", () => {
+  it("keeps scoped dependency counts until a dependency update reloads them", async () => {
+    const fake = deferredRpc();
+    const task = card("tsk_1", todo, "a0", 1, { dep_count: 2, open_deps: 1 });
+    const controller = await loadedController(fake, snapshot(boardA, 1, [
+      { status: status(todo, 0), items: [task], total: 1 },
+    ]));
+    const item = card(task.id, todo, "a0", 2, { title: "Renamed" });
+    const data = { item, dependency_counts_omitted: true };
+    controller.applyEvent(event(boardA, 2, "item_updated", { ...data, fields: ["title"] }));
+    expect(controller.store.card(task.id)).toMatchObject({ title: "Renamed", dep_count: 2, open_deps: 1 });
+    expect(controller.store.applyEvent(event(boardA, 3, "item_updated", {
+      ...data, item: { ...item, version: 3, open_deps: 0 }, fields: ["dependencies"],
+    })).reload).toBe(true);
+    expect(controller.store.card(task.id)?.open_deps).toBe(0);
+  });
+
+  it.each(["item_created", "item_board_changed", "item_moved", "item_updated"])(
+    "reads a partial %s card before displaying it",
+    async (kind) => {
+      const fake = deferredRpc();
+      const task = card("tsk_partial", todo, "a0", 1, { status_category: "active" });
+      const controller = await loadedController(fake, snapshot(boardA, 1, [
+        { status: status(todo, 0), items: [], total: 0 },
+      ]));
+      controller.applyEvent(event(boardA, 2, kind, { item: task, dependency_counts_omitted: true }));
+      expect(controller.store.card(task.id)).toBeUndefined();
+      fake.resolve("get_item", { item: { ...task, dep_count: 1, open_deps: 1 }, cursor: cursor(boardA, 2) });
+      await Promise.resolve();
+      expect(controller.store.card(task.id)?.open_deps).toBe(1);
+    },
+  );
+
+  it("refreshes scoped dependency counts at an unchanged item version", async () => {
+    const fake = deferredRpc();
+    const task = card("tsk_recount", todo, "a0", 1, { dep_count: 1, open_deps: 1 });
+    const controller = await loadedController(fake, snapshot(boardA, 1, [
+      { status: status(todo, 0), items: [task], total: 1 },
+    ]));
+    controller.applyEvent(event(boardA, 2, "item_updated", {
+      item: card(task.id, todo, "a0"), fields: [], dependency_counts_omitted: true,
+      dependency_recount_boards: ["brd_other"],
+    }));
+    fake.resolve("get_item", { item: { ...task, open_deps: 0 }, cursor: cursor(boardA, 2) });
+    await Promise.resolve();
+    expect(controller.store.card(task.id)).toMatchObject({ version: 1, open_deps: 0 });
+  });
+
+  it("refreshes an unloaded card before accepting a page older than its recount", async () => {
+    const fake = deferredRpc();
+    const task = card("tsk_recount", todo, "a0", 1, { dep_count: 1, open_deps: 1 });
+    const controller = await loadedController(fake, snapshot(boardA, 1, [
+      { status: status(todo, 0), items: [], total: 1, next: "more" },
+    ]));
+    const loading = controller.loadMore(todo);
+    controller.applyEvent(event(boardA, 3, "item_updated", {
+      item: card(task.id, todo, "a0"), fields: [], dependency_counts_omitted: true,
+      dependency_recount_boards: ["brd_other"],
+    }));
+    fake.resolve("list_items", page(boardA, 2, [task]));
+    await loading;
+    expect(controller.store.card(task.id)).toBeUndefined();
+    fake.resolve("get_item", { item: { ...task, open_deps: 0 }, cursor: cursor(boardA, 3) });
+    await Promise.resolve();
+    expect(controller.store.card(task.id)?.open_deps).toBe(0);
+  });
+
+  it("accepts scoped counts read before a newer event omitted them", async () => {
+    const fake = deferredRpc();
+    const task = card("tsk_recount", todo, "a0", 1, { dep_count: 1, open_deps: 1 });
+    const controller = await loadedController(fake, snapshot(boardA, 1, [
+      { status: status(todo, 0), items: [task], total: 1 },
+    ]));
+    controller.applyEvent(event(boardA, 3, "item_updated", {
+      item: card(task.id, todo, "a0", 2), fields: ["title"], dependency_counts_omitted: true,
+    }));
+    controller.store.applyFetchedItem({ ...task, open_deps: 0 }, cursor(boardA, 2));
+    expect(controller.store.card(task.id)).toMatchObject({ version: 2, open_deps: 0 });
+  });
+
+  it("keeps cleared dependency counts when an older list page arrives", async () => {
+    const fake = deferredRpc();
+    const task = card("tsk_clear", todo, "a0", 1, { dep_count: 1, open_deps: 1 });
+    const controller = await loadedController(fake, snapshot(boardA, 1, [
+      { status: status(todo, 0), items: [task], total: 1, next: "more" },
+    ]));
+    const loading = controller.loadMore(todo);
+    controller.store.applyFetchedItem(card(task.id, todo, "a0", 2), cursor(boardA, 3));
+    fake.resolve("list_items", page(boardA, 2, [task]));
+    await loading;
+    expect(controller.store.card(task.id)?.dep_count).toBeUndefined();
+    expect(controller.store.card(task.id)?.open_deps).toBeUndefined();
+  });
+
+  it("refreshes the board after a transient read failure for a partial arrival", async () => {
+    const fake = deferredRpc();
+    const task = card("tsk_arrival", todo, "a0");
+    const initial = snapshot(boardA, 1, [{ status: status(todo, 0), items: [], total: 0 }]);
+    const controller = await loadedController(fake, initial);
+    controller.applyEvent(event(boardA, 2, "item_created", { item: task, dependency_counts_omitted: true }));
+    fake.reject("get_item", { code: "unavailable" });
+    await Promise.resolve();
+    fake.resolve("get_board_view", snapshot(boardA, 2, [
+      { status: status(todo, 0), items: [{ ...task, dep_count: 1, open_deps: 1 }], total: 1 },
+    ]));
+    await Promise.resolve();
+    expect(controller.store.card(task.id)?.open_deps).toBe(1);
+  });
+
   it("does not resurrect a task from a page delayed past task_deleted or change totals from that page", async () => {
     const fake = deferredRpc();
     const doomed = card("tsk_2", todo, "a1");
@@ -2327,6 +2435,87 @@ describe("BoardController membership and instructions", () => {
     fake.resolve("list_members", { items: [{ ...member(self), role: "member" }], cursor: cursor(boardA, 2) });
     await flush();
     expect(controller.store.admin).toBe(false);
+  });
+
+  it("starts a new timeline and clears membership and role after lost access", () => {
+    const store = new BoardStore(undefined, "task", self, true);
+    store.applySnapshot(snapshot(boardA, 5, []));
+    store.applyMembership(true, 5, "admin");
+    const timeline = store.timeline;
+    expect(store.member).toBe(true);
+    expect(store.admin).toBe(true);
+
+    store.applySnapshot(snapshot(boardA, 6, []), "unavailable");
+
+    expect(store.timeline).toBe(timeline + 1);
+    expect(store.member).toBeNull();
+    expect(store.admin).toBeNull();
+  });
+
+  it("reports a hosted board loss and keeps its recovery mode through reset", async () => {
+    const fake = deferredRpc();
+    const onUnavailable = vi.fn();
+    const controller = await loadedController(fake, snapshot(boardA, 1, []), { onUnavailable });
+    const applied = vi.spyOn(controller.store, "applySnapshot");
+    const losingAccess = controller.reset();
+    fake.reject("get_board_view", { code: "not_found", message: "not found", retryable: false });
+    await losingAccess;
+
+    expect(onUnavailable).toHaveBeenCalledOnce();
+    expect(controller.store.boardDeleted).toBe(false);
+    expect(controller.store).toHaveProperty("boardUnavailable", true);
+    expect(controller.isDisposed).toBe(false);
+
+    const recovered = snapshot(boardA, 2, []);
+    const retry = controller.reset();
+    fake.resolve("get_board_view", recovered);
+    await retry;
+
+    expect(applied).toHaveBeenCalledExactlyOnceWith(recovered, "unavailable");
+    expect(controller.store).toHaveProperty("boardUnavailable", false);
+    controller.dispose();
+  });
+
+  it("requires fresh membership proof after a suspended grant recovers", async () => {
+    const fake = deferredRpc();
+    const controller = await loadedController(fake, snapshot(boardA, 1, []), { self, roles: true });
+    fake.resolve("list_members", { items: [{ ...member(self), role: "admin" }], cursor: cursor(boardA, 1) });
+    await flush();
+    expect(controller.store.admin).toBe(true);
+
+    controller.suspendGrant();
+    const recovery = controller.reset();
+    fake.resolve("get_board_view", snapshot(boardA, 2, []));
+    await recovery;
+    expect(controller.store.member).toBeNull();
+    expect(controller.store.admin).toBeNull();
+
+    fake.reject("list_members", unavailable);
+    await flush();
+    expect(controller.store.membershipFailed).toBe(true);
+    expect(controller.store.admin).toBeNull();
+    controller.retryMembership();
+    fake.resolve("list_members", { items: [{ ...member(self), role: "member" }], cursor: cursor(boardA, 2) });
+    await flush();
+    expect(controller.store.member).toBe(true);
+    expect(controller.store.admin).toBe(false);
+    controller.dispose();
+  });
+
+  it("releases the board snapshot and its cards on grant suspension", async () => {
+    const fake = deferredRpc();
+    const task = card("tsk_1", todo, "a0", 1);
+    const controller = await loadedController(fake, snapshot(boardA, 1, [
+      { status: status(todo, 0), items: [task], total: 1 },
+    ]));
+    expect(controller.store.card(task.id)).toBeDefined();
+    controller.suspendGrant();
+    expect(controller.store.board()).toBeNull();
+    expect(controller.store.card(task.id)).toBeUndefined();
+    expect(controller.store.columnIds(todo)).toEqual([]);
+    expect(controller.store.cursor).toBeNull();
+    expect(controller.isDisposed).toBe(false);
+    controller.dispose();
   });
 
   it("a reset snapshot's failed re-read is reported; another store's snapshot forgets the role", async () => {

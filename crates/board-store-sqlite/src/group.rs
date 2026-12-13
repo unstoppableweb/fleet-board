@@ -24,10 +24,10 @@
 //!   ([`Step::GroupPage`]). Each page also checks the deadline at its own
 //!   steps.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 
 use board_core::{
-    BoardId, PageRequest, Priority, StoreId,
+    AgentId, PageRequest, Priority, StoreId,
     filter::{
         FacetCounts, FacetValue, GroupedPage, Grouping, ItemGroup, NONE_KEY, ResolvedCondition,
         ResolvedFilter, ResolvedTerm, other_filters,
@@ -38,7 +38,7 @@ use board_store::{FilterQuery, GroupQuery, StoreError};
 use rusqlite::{Connection, types::Value};
 
 use crate::budget::{Deadline, Step};
-use crate::query::{self, Compile, Scope, Segment, Sql};
+use crate::query::{self, BoardScope, Compile, Scope, Segment, Sql};
 use crate::{Result, db};
 
 /// Most ids one name lookup binds.
@@ -108,6 +108,7 @@ fn status_key(grouping: &Grouping, segment: &Segment) -> Option<String> {
 fn counts(
     conn: &Connection,
     query: &FilterQuery,
+    member: Option<AgentId>,
     statuses: &[Segment],
     levels: &[&Grouping],
     deadline: &Deadline,
@@ -143,7 +144,7 @@ fn counts(
     sql.push(&format!(" WHERE items.status_id IN {list}"));
     query::compile_terms(
         &query.filter.all,
-        Compile::for_counts(Scope::Item, query),
+        Compile::for_counts(Scope::Item, query).for_member(member),
         |term| !query::status_level(term),
         &mut sql,
     )?;
@@ -363,7 +364,7 @@ fn narrowed(query: &FilterQuery, extra: &[ResolvedCondition]) -> FilterQuery {
 fn group(
     conn: &Connection,
     query: &FilterQuery,
-    boards: &BTreeSet<BoardId>,
+    boards: &BoardScope,
     page: &PageRequest,
     (key, name): GroupValue,
     total: u64,
@@ -404,13 +405,22 @@ pub(crate) fn query_groups(
     page: &PageRequest,
     deadline: &Deadline,
     small_set_cap: usize,
+    member: Option<AgentId>,
 ) -> Result<GroupedPage> {
     request.validate(page)?;
     let query = &request.query;
-    let boards = query::scope(conn, query)?;
+    let boards = query::scope(conn, query, member)?;
     let statuses = query::statuses(conn, query, &boards)?;
     let by = &request.group_by;
-    let totals = counts(conn, query, &statuses, &[by], deadline, Step::GroupCount)?;
+    let totals = counts(
+        conn,
+        query,
+        member,
+        &statuses,
+        &[by],
+        deadline,
+        Step::GroupCount,
+    )?;
     let keys: HashSet<String> = totals
         .keys()
         .filter_map(|key| key.first().cloned())
@@ -447,6 +457,7 @@ pub(crate) fn query_groups(
     let pairs = counts(
         conn,
         query,
+        member,
         &statuses,
         &[by, sub],
         deadline,
@@ -518,16 +529,22 @@ pub(crate) fn query_groups(
 fn total(
     conn: &Connection,
     query: &FilterQuery,
-    boards: &BTreeSet<BoardId>,
+    boards: &BoardScope,
     deadline: &Deadline,
 ) -> Result<u64> {
     let statuses = query::statuses(conn, query, boards)?;
-    Ok(
-        counts(conn, query, &statuses, &[], deadline, Step::FacetCount)?
-            .get(&Vec::new())
-            .copied()
-            .unwrap_or(0),
-    )
+    Ok(counts(
+        conn,
+        query,
+        boards.member,
+        &statuses,
+        &[],
+        deadline,
+        Step::FacetCount,
+    )?
+    .get(&Vec::new())
+    .copied()
+    .unwrap_or(0))
 }
 
 /// `facet_counts`: the count for each value of `property` under the other
@@ -538,12 +555,13 @@ pub(crate) fn facet_counts(
     query: &FilterQuery,
     property: &Grouping,
     deadline: &Deadline,
+    member: Option<AgentId>,
 ) -> Result<FacetCounts> {
     query.validate(&PageRequest {
         limit: 1,
         after: None,
     })?;
-    let boards = query::scope(conn, query)?;
+    let boards = query::scope(conn, query, member)?;
     let others = FilterQuery {
         filter: other_filters(&query.filter, property),
         ..query.clone()
@@ -552,6 +570,7 @@ pub(crate) fn facet_counts(
     let by_value = counts(
         conn,
         &others,
+        member,
         &statuses,
         &[property],
         deadline,

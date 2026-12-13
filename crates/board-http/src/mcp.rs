@@ -8,8 +8,8 @@
 //! it answers, as `/api/v1/rpc` does. The agent's call and wait caps are
 //! shared across its requests.
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use axum::body::Body;
 use axum::http::{self, StatusCode, header};
@@ -29,7 +29,8 @@ use board_protocol::rpc::{
     ListInboxMethod, ListInboxParams, ListStatusesMethod, ListStatusesParams, Method,
 };
 use board_protocol::{
-    ApiError, ErrorCode, InboxEventEnvelope, Manifest, Request, RequestBody, RequestMeta,
+    ApiError, ErrorCode, EventEnvelope, InboxEventEnvelope, Manifest, Request, RequestBody,
+    RequestMeta,
 };
 use board_store::EventFilter;
 use futures::StreamExt as _;
@@ -37,7 +38,7 @@ use rmcp::model::{CancelledNotificationParam, RequestId};
 use rmcp::transport::streamable_http_server::session::never::NeverSessionManager;
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
 use serde_json::{Value, json};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
@@ -337,8 +338,9 @@ async fn serve_request(
     let mut cancels = None;
     let mut events_stream = false;
     if let Ok(Value::Object(message)) = serde_json::from_slice::<Value>(&bytes) {
-        events_stream = message.get("method").and_then(Value::as_str) == Some("events/stream");
-        match message.get("method").and_then(Value::as_str) {
+        let method = message.get("method").and_then(Value::as_str);
+        events_stream = method == Some("events/stream");
+        match method {
             // A poll is cancellable too (ADR 0002, "M2 Events").
             Some("tools/call" | "events/poll") => {
                 // The typed id, as rmcp reads it (`1.0` is `1`), so the
@@ -393,6 +395,7 @@ async fn serve_request(
     // What the calls did, for the reply's last check (ARCHITECTURE §5, the
     // `/mcp` JSON reply).
     let calls = Arc::new(Calls::default());
+    let hosted_stream = events_stream && board.hosted_read_member(&auth.actor()).is_some();
     let shared = limits.for_agent(agent);
     let stream_timing = limits.stream_timing;
     let manifest = board.manifest();
@@ -416,7 +419,9 @@ async fn serve_request(
         credential_wait: limits.credential_wait,
         hold: hold.clone(),
         calls: Arc::clone(&calls),
+        hosted_stream,
         unread,
+        wake_scan: Mutex::new(None),
     };
     // Built per request: the server is bound to this request's agent.
     let backend = Mutex::new(Some(backend));
@@ -466,6 +471,7 @@ async fn serve_request(
     if response.status() == StatusCode::OK && json && !calls.wrote.load(Ordering::Relaxed) {
         response.extensions_mut().insert(LastCheck::Mcp {
             generation: calls.generation(),
+            membership: calls.event_grants.get().cloned(),
             replay: calls.replayed.load(Ordering::Relaxed),
             pending: calls.pending.load(Ordering::Relaxed),
         });
@@ -476,6 +482,11 @@ async fn serve_request(
         .and_then(|value| value.to_str().ok())
         .is_some_and(|value| value.starts_with("text/event-stream"));
     if streamed && events_stream {
+        let gate = if hosted_stream {
+            gate.with_calls(calls, agent)
+        } else {
+            gate
+        };
         response.map(|body| gate.wrap(Body::new(body)))
     } else {
         response.map(Body::new)
@@ -684,6 +695,7 @@ pub(crate) struct EgressGate {
     wait: std::time::Duration,
     /// The redaction generation's `finished` count before the handler ran.
     noted: u64,
+    calls: Option<(Arc<Calls>, AgentId)>,
     store: Arc<dyn board_store::Store>,
     /// A test's hold on the frames before the checks below; `None` in
     /// production.
@@ -711,9 +723,15 @@ impl EgressGate {
             credential,
             wait,
             noted: store.redaction_generation().finished,
+            calls: None,
             store,
             hold,
         }
+    }
+
+    fn with_calls(mut self, calls: Arc<Calls>, agent: AgentId) -> Self {
+        self.calls = Some((calls, agent));
+        self
     }
 
     pub(crate) fn wrap(self, body: Body) -> Body {
@@ -724,6 +742,7 @@ impl EgressGate {
             unknowns,
             wait,
             noted,
+            calls,
             store,
             hold,
         } = self;
@@ -742,6 +761,7 @@ impl EgressGate {
                 let checkpoint = checkpoint.clone();
                 let revoked = revoked.clone();
                 let store = Arc::clone(&store);
+                let calls = calls.clone();
                 async move {
                     // One decision while this frame holds the lock alone; the
                     // guard drops at the end of this block, before the frame
@@ -749,6 +769,23 @@ impl EgressGate {
                     if let Some(hold) = &checkpoint {
                         hold.waits_at_lock(matches!(&frame, Ok(bytes) if ends_the_stream(bytes)));
                     }
+                    let membership = if let Some((calls, agent)) = &calls
+                        && let Some(selected) = calls.event_boards.get()
+                    {
+                        let check = recheck_event_frame(
+                            store.as_ref(),
+                            *agent,
+                            selected,
+                            frame.as_deref().unwrap_or_default(),
+                        );
+                        let Some(watch) = tokio::time::timeout(wait, check).await.ok().flatten()
+                        else {
+                            return (frame, Verdict::End);
+                        };
+                        Some(watch)
+                    } else {
+                        None
+                    };
                     let Some(_decision) = credential.decide(wait).await else {
                         return (frame, Verdict::End);
                     };
@@ -765,6 +802,9 @@ impl EgressGate {
                     if store.redaction_generation().started != noted {
                         #[cfg(feature = "test-support")]
                         ENDED_BY_REDACTION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        return (frame, Verdict::End);
+                    }
+                    if membership.is_some_and(|watch| watch.load(Ordering::Acquire)) {
                         return (frame, Verdict::End);
                     }
                     let keep = match &frame {
@@ -787,6 +827,44 @@ impl EgressGate {
                 std::future::ready((verdict == Verdict::Keep).then_some(frame))
             });
         Body::from_stream(frames)
+    }
+}
+
+async fn recheck_event_frame(
+    store: &dyn board_store::Store,
+    agent: AgentId,
+    selected: &[BoardId],
+    frame: &[u8],
+) -> Option<Arc<AtomicBool>> {
+    let mut boards = selected.to_vec();
+    for line in std::str::from_utf8(frame).ok()?.lines() {
+        let Some(data) = line
+            .strip_prefix("data:")
+            .map(str::trim_start)
+            .filter(|data| !data.is_empty())
+        else {
+            continue;
+        };
+        let message: Value = serde_json::from_str(data).ok()?;
+        if message.get("method").and_then(Value::as_str) == Some("notifications/events/event") {
+            let envelope: EventEnvelope =
+                serde_json::from_value(message.get("params")?.get("data")?.clone()).ok()?;
+            let scope = envelope.body().ok()??.board_scope(envelope.board);
+            if scope.is_empty() {
+                return None;
+            }
+            boards.extend(scope);
+        }
+    }
+    boards.sort_unstable();
+    boards.dedup();
+    let watch = store.watch_event_grants(agent, &boards).await.ok()?;
+    if boards.is_empty()
+        || store.board_memberships(agent, &boards).await.ok()?.len() == boards.len()
+    {
+        Some(watch)
+    } else {
+        None
     }
 }
 
@@ -999,8 +1077,41 @@ struct HttpBackend {
     hold: Option<crate::test_support::Hold>,
     /// What this request's calls did, for its reply's last check.
     calls: Arc<Calls>,
+    hosted_stream: bool,
     /// The reply's unread budget, shared with the guard (R1-D01).
     unread: crate::UnreadBudget,
+    /// The last private position of this stream's wake scan, with the watch,
+    /// the grant snapshot and the grant watch it scans for.
+    wake_scan: Mutex<Option<WakeScan>>,
+}
+
+/// A saved wake scan position.
+struct WakeScan {
+    /// The log watch of the scan.
+    watch: LogWatch,
+    /// The caller's grant snapshot at the start of the scan.
+    grants: Option<HashSet<BoardId>>,
+    /// Registered before that snapshot: the store sets it before a later
+    /// end of any grant of the caller commits.
+    revoked: Option<Arc<AtomicBool>>,
+    /// The private position.
+    position: board_core::Cursor,
+}
+
+impl WakeScan {
+    /// The saved position, for a scan of `watch` with `grants` and no grant
+    /// of the caller ended since the saved scan started.
+    fn resume(
+        &self,
+        watch: &LogWatch,
+        grants: Option<&HashSet<BoardId>>,
+    ) -> Option<board_core::Cursor> {
+        let ended = self
+            .revoked
+            .as_ref()
+            .is_some_and(|revoked| revoked.load(Ordering::Acquire));
+        (self.watch == *watch && self.grants.as_ref() == grants && !ended).then_some(self.position)
+    }
 }
 
 /// What the calls of one `/mcp` request did: a keyed replay, a write (a
@@ -1013,6 +1124,8 @@ pub(crate) struct Calls {
     wrote: std::sync::atomic::AtomicBool,
     /// `u64::MAX` until a read of the reply's data notes its generation.
     floor: AtomicU64,
+    event_grants: OnceLock<Arc<AtomicBool>>,
+    event_boards: OnceLock<Vec<BoardId>>,
     /// A credential check of this request answered the retryable
     /// pending-change error: the reply's last check answers the same, also
     /// when the change has ended since.
@@ -1025,6 +1138,8 @@ impl Default for Calls {
             replayed: std::sync::atomic::AtomicBool::default(),
             wrote: std::sync::atomic::AtomicBool::default(),
             floor: AtomicU64::new(u64::MAX),
+            event_grants: OnceLock::new(),
+            event_boards: OnceLock::new(),
             pending: std::sync::atomic::AtomicBool::default(),
         }
     }
@@ -1082,6 +1197,13 @@ impl Drop for ReadsUnlessEnded<'_> {
 }
 
 impl HttpBackend {
+    /// The saved position of this stream's wake scan.
+    fn wake_scan(&self) -> std::sync::MutexGuard<'_, Option<WakeScan>> {
+        self.wake_scan
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     /// A typed read through [`Backend::call`].
     async fn read<M: Method>(&self, params: M::Params) -> Result<M::Result, ApiError> {
         let body = serde_json::from_value(json!({ "method": M::NAME, "params": params }))
@@ -1870,6 +1992,17 @@ impl Backend for HttpBackend {
         &self.manifest
     }
 
+    async fn note_board_subscription(&self, boards: &[BoardId]) -> Result<(), ApiError> {
+        if self.hosted_stream {
+            let filter = self
+                .board
+                .event_filter(boards.to_vec(), &self.auth.actor())
+                .await?;
+            let _ = self.calls.event_boards.set(filter.boards);
+        }
+        Ok(())
+    }
+
     async fn call(
         &self,
         body: RequestBody,
@@ -1892,6 +2025,19 @@ impl Backend for HttpBackend {
         let body: RequestBody =
             serde_json::from_value(value).map_err(|_| ApiError::malformed_request(None))?;
         let mutates = body.mutates();
+        if !self.hosted_stream
+            && crate::reads_board_events(&body)
+            && self.calls.event_grants.get().is_none()
+            && let Some(agent) = self.board.hosted_read_member(&self.auth.actor())
+        {
+            let watch = self
+                .board
+                .store()
+                .watch_event_grants(agent, &[])
+                .await
+                .map_err(crate::map_store_error)?;
+            let _ = self.calls.event_grants.set(watch);
+        }
         self.calls
             .note(self.board.store().redaction_generation().finished);
         let request = Request {
@@ -1946,12 +2092,14 @@ impl Backend for HttpBackend {
         target: TaskWaitTarget,
         missed: MissedFlag,
     ) -> Result<TaskWaitEnd, ApiError> {
+        self.board.require_unscoped_read(&self.auth.actor())?;
         self.while_valid(self.task_match(target, missed)).await
     }
 
     async fn log_moved(&self, watch: LogWatch) -> Result<(), ApiError> {
         // The hub is pull-based: a stream that waits here, or that stops
         // reading, never holds up a writer or another subscriber.
+        let key = watch.clone();
         let moved = match watch {
             LogWatch::Board {
                 after,
@@ -1964,18 +2112,97 @@ impl Backend for HttpBackend {
                 // that commits after that read is in the feed (R3-D03). A
                 // lagged feed wakes the stream, and its budgeted page read
                 // catches up.
-                let filter = EventFilter { boards, item };
+                let mut filter = self.board.event_filter(boards, &self.auth.actor()).await?;
+                filter.item = item;
                 let mut feed = self.board.store().feed();
-                match self
-                    .board
-                    .store()
-                    .events_after_budgeted(&after, &filter, 1)
-                    .await
-                {
-                    Ok(events) if events.is_empty() => loop {
+                // Registered before the grant snapshot, so a later end of a
+                // grant sets it before the end commits.
+                let revoked = if let Some(member) = filter.member {
+                    Some(
+                        self.board
+                            .store()
+                            .watch_event_grants(member, &[])
+                            .await
+                            .map_err(wake_error)?,
+                    )
+                } else {
+                    None
+                };
+                let mut grants = if let Some(member) = filter.member {
+                    Some(
+                        self.board
+                            .store()
+                            .board_memberships(member, &[])
+                            .await
+                            .map_err(wake_error)?,
+                    )
+                } else {
+                    None
+                };
+                // A scan that stops at its deadline inside withheld rows goes
+                // on from its private position: the stream wakes only for a
+                // row that it can read. The stream keeps the position, and
+                // the wake after a heartbeat resumes the scan there while the
+                // grant snapshot is the same and no grant of the caller ended.
+                // Any other wake starts the scan again at the watch's own
+                // position.
+                let saved = self
+                    .wake_scan()
+                    .as_ref()
+                    .and_then(|scan| scan.resume(&key, grants.as_ref()));
+                let mut position = saved.unwrap_or(after);
+                let read = loop {
+                    let read = self
+                        .board
+                        .store()
+                        .events_after_page(&position, &filter, 1)
+                        .await;
+                    match &read {
+                        Ok(board_store::EventScan {
+                            events,
+                            continuation: Some(next),
+                            ..
+                        }) if events.is_empty() => {
+                            position = *next;
+                            *self.wake_scan() = Some(WakeScan {
+                                watch: key.clone(),
+                                grants: grants.clone(),
+                                revoked: revoked.clone(),
+                                position,
+                            });
+                        }
+                        // The cache does not hold the saved position: the
+                        // scan starts again at the watch's own position.
+                        Err(board_store::StoreError::SnapshotRequired) if position != after => {
+                            position = after;
+                            *self.wake_scan() = None;
+                        }
+                        _ => break read,
+                    }
+                };
+                match read {
+                    Ok(page) if page.events.is_empty() && page.continuation.is_none() => loop {
                         match feed.recv().await {
-                            Ok(event) if wakes(&filter, &event) => break true,
-                            Ok(_) => {}
+                            Ok(event) if filter.matches_access_loss(&event) => break true,
+                            Ok(event) => {
+                                if let Some(grants) = &mut grants {
+                                    filter.update_grants(grants, &event);
+                                    if event.board.is_none_or(|board| !grants.contains(&board)) {
+                                        continue;
+                                    }
+                                    if event.body.is_dependency_recount() {
+                                        let scope = event.board_scope();
+                                        if scope.is_empty()
+                                            || !scope.iter().all(|board| grants.contains(board))
+                                        {
+                                            continue;
+                                        }
+                                    }
+                                }
+                                if wakes(&filter, &event) {
+                                    break true;
+                                }
+                            }
                             Err(board_store::FeedError::Lagged(_)) => break true,
                             Err(board_store::FeedError::Closed) => break false,
                         }

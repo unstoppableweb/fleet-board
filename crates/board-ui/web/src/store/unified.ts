@@ -177,18 +177,25 @@ export interface ServerColumn {
   generation: number;
   /** See `ColumnSource`. */
   through: UnifiedKey | null | undefined;
-  next: PageToken | undefined;
+  /** Null starts a first page. Undefined marks the end. */
+  next: PageToken | null | undefined;
   loading: boolean;
   failed: boolean;
 }
 
-export function newServerColumn(generation = 0): ServerColumn {
-  return { generation, through: null, next: undefined, loading: false, failed: false };
+export function newServerColumn(): ServerColumn {
+  return { generation: 0, through: null, next: null, loading: false, failed: false };
+}
+
+export function resetServerColumn(column: ServerColumn): void {
+  column.generation += 1;
+  column.next = null;
+  column.loading = column.failed = false;
 }
 
 /** Whether the column has (or, before its first page, may have) more pages. */
 export function serverHasMore(column: ServerColumn): boolean {
-  return column.through === null || column.next !== undefined;
+  return column.next !== undefined;
 }
 
 /**

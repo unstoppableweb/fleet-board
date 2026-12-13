@@ -7,8 +7,22 @@ use board_core::{
     input::{Position, Precondition, SetOwner},
 };
 
+use sha2::{Digest, Sha256};
+
 use super::{CaseResult, context, context_as, item_input, make_board, make_item};
 use crate::{BlobErasure, Idempotency, NewAttachment, Store, StoreError, WriteCtx};
+
+/// Builds a deterministic attachment fixture from a label.
+#[doc(hidden)]
+pub fn fixture_blob_digest(label: &str, size: u64) -> CaseResult<BlobDigest> {
+    let digest = board_core::Fingerprint::from_bytes(Sha256::digest(label).into());
+    let sha256 = Sha256Hex::parse(&digest.to_string())?;
+    Ok(BlobDigest {
+        key: format!("sha256/{sha256}"),
+        size,
+        sha256,
+    })
+}
 
 #[expect(
     clippy::option_option,
@@ -17,30 +31,51 @@ use crate::{BlobErasure, Idempotency, NewAttachment, Store, StoreError, WriteCtx
 pub(super) fn attachment_input(
     item: ItemId,
     comment: Option<CommentId>,
-    blob_key: &str,
+    blob_label: &str,
     name: &str,
     size: u64,
     quota_bytes: u64,
     if_owner: Option<Option<AgentId>>,
 ) -> CaseResult<NewAttachment> {
-    let sha256 = Sha256Hex::parse(&"a".repeat(64))
-        .map_err(|error| StoreError::Invalid(error.to_string()))?;
     let content_type = ContentType::parse("application/octet-stream")
         .map_err(|error| StoreError::Invalid(error.to_string()))?;
     Ok(NewAttachment {
         item,
         comment,
-        blob: BlobDigest {
-            key: blob_key.to_owned(),
-            size,
-            sha256,
-        },
+        blob: fixture_blob_digest(blob_label, size)?,
         name: AttachmentName::sanitize(name),
         content_type,
         quota_bytes,
         total_quota_bytes: u64::MAX,
         if_owner,
     })
+}
+
+/// Requires new attachment keys to encode the supplied SHA-256 digest.
+#[doc(hidden)]
+pub async fn attachment_key_contract(store: Arc<dyn Store>) -> CaseResult {
+    let board = make_board(&store, "attachment-keys", 1).await?;
+    let actor = context(store.as_ref(), 2).await?;
+    let item = make_item(&store, board.board.id, None, "attachment keys", 3)
+        .await?
+        .item;
+    for key in [
+        "invalid-key".to_owned(),
+        fixture_blob_digest("different-blob", 1)?.key,
+    ] {
+        let mut new = attachment_input(item.id, None, "key-check", "file.bin", 1, 100, None)?;
+        new.blob.key = key.clone();
+        let result = store.add_attachment(&actor, new).await;
+        assert!(
+            matches!(result, Err(StoreError::Invalid(_))),
+            "key {key}: {result:?}"
+        );
+    }
+    let listed = store
+        .list_attachments(item.id, None, PageRequest::first())
+        .await?;
+    assert_eq!(listed.items, Vec::<board_core::Attachment>::new());
+    Ok(())
 }
 
 /// Pins daemon-wide attachment accounting across boards and deletion.
@@ -143,12 +178,27 @@ pub async fn attachment_storage_full_contract(store: Arc<dyn Store>) -> CaseResu
         ..attachment_input(item.id, None, "storage-full-over", "over.bin", 1, 100, None)?
     };
     assert!(matches!(
-        store.add_attachment(&actor, over).await,
+        store.add_attachment(&actor, over.clone()).await,
         Err(StoreError::Conflict(ConflictReason::StorageFull {
-            used: 10,
+            used: Some(10),
             limit: 10,
         }))
     ));
+    store.set_admin_grants_only(true);
+    assert!(matches!(
+        crate::write_scope::run(
+            agent_id(&actor)?,
+            "attachment.add",
+            crate::write_scope::Target::Item(board_core::ItemRef::Id(item.id), None),
+            store.add_attachment(&actor, over)
+        )
+        .await,
+        Err(StoreError::Conflict(ConflictReason::StorageFull {
+            used: None,
+            limit: 10
+        }))
+    ));
+    store.set_admin_grants_only(false);
     assert_eq!(store.attachment_bytes_total().await?, 10);
     Ok(())
 }
@@ -356,14 +406,15 @@ pub async fn attachment_usage_contract(store: Arc<dyn Store>) -> CaseResult {
     // A delete records each blob that no attachment uses any more,
     // for the daemon to erase: an exclusive key, never a shared one.
     let owner = add_comment(store.as_ref(), &actor, item.id, 13).await?;
-    for (key, name) in [
-        ("usage-exclusive", "exclusive.bin"),
-        ("usage-second", "shared.bin"),
+    let exclusive_key = fixture_blob_digest("usage-exclusive", 3)?.key;
+    for (label, name, size) in [
+        ("usage-exclusive", "exclusive.bin", 3),
+        ("usage-second", "shared.bin", 11),
     ] {
         store
             .add_attachment(
                 &actor,
-                attachment_input(item.id, Some(owner), key, name, 3, 100, None)?,
+                attachment_input(item.id, Some(owner), label, name, size, 100, None)?,
             )
             .await?;
     }
@@ -371,16 +422,16 @@ pub async fn attachment_usage_contract(store: Arc<dyn Store>) -> CaseResult {
     store.delete_comment(&actor, owner).await?;
     assert_eq!(
         store.pending_blob_erasures().await?,
-        vec!["usage-exclusive".to_owned()]
+        vec![exclusive_key.clone()]
     );
     // The record names the delete that made it, so that delete
     // alone answers for it.
     assert_eq!(
         store.comment_blob_erasures(owner).await?,
-        vec!["usage-exclusive".to_owned()]
+        vec![exclusive_key.clone()]
     );
     store
-        .finish_blob_erasures(vec![BlobErasure::Erased("usage-exclusive".to_owned())])
+        .finish_blob_erasures(vec![BlobErasure::Erased(exclusive_key)])
         .await?;
     assert_eq!(store.pending_blob_erasures().await?, Vec::<String>::new());
     assert_eq!(
@@ -391,6 +442,7 @@ pub async fn attachment_usage_contract(store: Arc<dyn Store>) -> CaseResult {
     // A stale acknowledgement: the daemon found the key in use
     // again, and before it acknowledged that, a delete removed the key's
     // last use. The record is now the newer delete's obligation and stays.
+    let reused_key = fixture_blob_digest("usage-reused", 3)?.key;
     let first = add_comment(store.as_ref(), &actor, item.id, 14).await?;
     store
         .add_attachment(
@@ -401,7 +453,7 @@ pub async fn attachment_usage_contract(store: Arc<dyn Store>) -> CaseResult {
     store.delete_comment(&actor, first).await?;
     assert_eq!(
         store.pending_blob_erasures().await?,
-        vec!["usage-reused".to_owned()]
+        vec![reused_key.clone()]
     );
     let reuser = add_comment(store.as_ref(), &actor, item.id, 15).await?;
     store
@@ -413,18 +465,18 @@ pub async fn attachment_usage_contract(store: Arc<dyn Store>) -> CaseResult {
     // The daemon's check sees the key in use; the delete lands first.
     store.delete_comment(&actor, reuser).await?;
     store
-        .finish_blob_erasures(vec![BlobErasure::InUse("usage-reused".to_owned())])
+        .finish_blob_erasures(vec![BlobErasure::InUse(reused_key.clone())])
         .await?;
     assert_eq!(
         store.pending_blob_erasures().await?,
-        vec!["usage-reused".to_owned()],
+        vec![reused_key.clone()],
         "a stale in-use acknowledgement left the newer obligation"
     );
     // One record, owned by both deletes: each one answers for it.
     for deleted in [first, reuser] {
         assert_eq!(
             store.comment_blob_erasures(deleted).await?,
-            vec!["usage-reused".to_owned()]
+            vec![reused_key.clone()]
         );
     }
     // An in-use acknowledgement while the key is still used removes it.
@@ -436,15 +488,16 @@ pub async fn attachment_usage_contract(store: Arc<dyn Store>) -> CaseResult {
         )
         .await?;
     store
-        .finish_blob_erasures(vec![BlobErasure::InUse("usage-reused".to_owned())])
+        .finish_blob_erasures(vec![BlobErasure::InUse(reused_key)])
         .await?;
     assert_eq!(store.pending_blob_erasures().await?, Vec::<String>::new());
 
     // A published file whose attachment commit failed is recorded
     // once, with no event.
     let head = store.head().await?;
-    store.record_blob_erasure("usage-orphan".to_owned()).await?;
-    store.record_blob_erasure("usage-orphan".to_owned()).await?;
+    let orphan_key = fixture_blob_digest("usage-orphan", 0)?.key;
+    store.record_blob_erasure(orphan_key.clone()).await?;
+    store.record_blob_erasure(orphan_key.clone()).await?;
     // No delete owns it, so no delete answers for it.
     assert_eq!(
         store.comment_blob_erasures(owner).await?,
@@ -452,11 +505,11 @@ pub async fn attachment_usage_contract(store: Arc<dyn Store>) -> CaseResult {
     );
     assert_eq!(
         store.pending_blob_erasures().await?,
-        vec!["usage-orphan".to_owned()]
+        vec![orphan_key.clone()]
     );
     assert_eq!(store.head().await?, head, "bookkeeping writes no event");
     store
-        .finish_blob_erasures(vec![BlobErasure::Erased("usage-orphan".to_owned())])
+        .finish_blob_erasures(vec![BlobErasure::Erased(orphan_key)])
         .await?;
     assert_eq!(store.pending_blob_erasures().await?, Vec::<String>::new());
     Ok(())
@@ -613,7 +666,7 @@ pub async fn attachment_crud_contract(store: Arc<dyn Store>) -> CaseResult {
     assert_eq!(read.value, item_attachment.value);
     let blob = store.attachment_blob(item_attachment.value.id).await?;
     assert_eq!(blob.value.0, item_attachment.value);
-    assert_eq!(blob.value.1, "crud-item-blob");
+    assert_eq!(blob.value.1, fixture_blob_digest("crud-item-blob", 5)?.key);
 
     let activity = store
         .activity(
@@ -719,6 +772,26 @@ pub async fn attachment_permissions_contract(store: Arc<dyn Store>) -> CaseResul
         )
         .await?
         .value;
+    assert!(matches!(
+        store
+            .list_attachments_for_member(
+                &board_core::ItemRef::Id(item.id),
+                None,
+                PageRequest::first(),
+                agent_id(&outsider)?
+            )
+            .await,
+        Err(StoreError::NotFound { what: "item" })
+    ));
+    let visible = store
+        .list_attachments_for_member(
+            &board_core::ItemRef::Id(item.id),
+            None,
+            PageRequest::first(),
+            agent_id(&member)?,
+        )
+        .await?;
+    assert_eq!(visible.items.as_slice(), std::slice::from_ref(&attachment));
     let wrong_owner_guard = store
         .add_attachment(
             &uploader,
@@ -993,7 +1066,7 @@ pub async fn attachment_quota_contract(store: Arc<dyn Store>) -> CaseResult {
     ));
     assert!(
         store
-            .attachment_keys_referenced(&["board-delete-blob".to_owned()])
+            .attachment_keys_referenced(&[fixture_blob_digest("board-delete-blob", 1)?.key])
             .await?
             .is_empty()
     );
@@ -1079,13 +1152,13 @@ pub async fn attachment_idempotency_contract(store: Arc<dyn Store>) -> CaseResul
     let name = AttachmentName::sanitize("retry.bin");
     let content_type = ContentType::parse("application/octet-stream")
         .map_err(|error| StoreError::Invalid(error.to_string()))?;
-    let sha256 = Sha256Hex::parse(&"a".repeat(64))
-        .map_err(|error| StoreError::Invalid(error.to_string()))?;
+    let blob = fixture_blob_digest("idempotent-blob", 8)?;
+    let sha256 = &blob.sha256;
     let fingerprint =
-        crate::attachment_add_fingerprint(item.id, None, &name, Some(&content_type), &sha256, 8);
+        crate::attachment_add_fingerprint(item.id, None, &name, Some(&content_type), sha256, 8);
     assert_ne!(
         fingerprint,
-        crate::attachment_add_fingerprint(item.id, None, &name, None, &sha256, 8)
+        crate::attachment_add_fingerprint(item.id, None, &name, None, sha256, 8)
     );
     actor.idempotency = Some(Idempotency {
         key: IdempotencyKey::parse("attachment-retry")?,
@@ -1095,11 +1168,7 @@ pub async fn attachment_idempotency_contract(store: Arc<dyn Store>) -> CaseResul
     let new = NewAttachment {
         item: item.id,
         comment: None,
-        blob: BlobDigest {
-            key: "idempotent-blob".to_owned(),
-            size: 8,
-            sha256,
-        },
+        blob,
         name,
         content_type,
         quota_bytes: 100,
