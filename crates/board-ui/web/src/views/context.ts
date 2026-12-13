@@ -20,6 +20,7 @@ export interface BoardCtx {
   view: View;
   kind: ItemKind;
   selfJoinAllowed: boolean;
+  unavailable?(): boolean;
   /** The session's presence (manifest feature `presence`), null without. */
   presence: PresenceUi | null;
   slug(): string;

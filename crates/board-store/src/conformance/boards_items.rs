@@ -279,7 +279,89 @@ pub async fn membership_ownership_contract(store: Arc<dyn Store>) -> CaseResult 
             .await,
         Err(StoreError::Invalid(_))
     ));
-    Box::pin(member_scoped_reads(&store)).await
+    Box::pin(member_scoped_reads(&store)).await?;
+    Box::pin(membership_snapshot(&store, &admin)).await
+}
+
+async fn membership_snapshot(store: &Arc<dyn Store>, admin: &WriteCtx) -> CaseResult {
+    let member = id(&context_as(store.as_ref(), "snapshot-reader", 27).await?)?;
+    let lookup = AgentLookup::Id(member);
+    let left = make_board(store, "snapshot-left", 1).await?.board.id;
+    let right = make_board(store, "snapshot-right", 1).await?.board.id;
+    let boards = [left, right].repeat(128);
+    store.add_member(admin, left, lookup.clone(), None).await?;
+    assert_eq!(
+        store
+            .board_memberships(member, &[left, right, left, BoardId::new()])
+            .await?,
+        [left].into_iter().collect()
+    );
+    let switch = async {
+        for _ in 0..64 {
+            for (before, after) in [(left, right), (right, left)] {
+                store
+                    .remove_member(admin, before, lookup.clone(), false)
+                    .await?;
+                store.add_member(admin, after, lookup.clone(), None).await?;
+            }
+        }
+        Ok::<_, StoreError>(())
+    };
+    let read = async {
+        for _ in 0..16 {
+            let granted = store.board_memberships(member, &boards).await?;
+            if granted.len() > 1 {
+                return Ok::<_, StoreError>(false);
+            }
+        }
+        Ok(true)
+    };
+    let ((), consistent) = tokio::try_join!(switch, read)?;
+    assert!(consistent, "the agent never had both grants at once");
+    store.add_member(admin, right, lookup, None).await?;
+    assert_eq!(
+        store.board_memberships(member, &[]).await?,
+        [left, right].into_iter().collect()
+    );
+    assert_eq!(
+        store.board_memberships(member, &boards).await?,
+        [left, right].into_iter().collect()
+    );
+    Box::pin(event_grant_watches(store, admin, member, left, right)).await
+}
+
+async fn event_grant_watches(
+    store: &Arc<dyn Store>,
+    admin: &WriteCtx,
+    agent: AgentId,
+    left: BoardId,
+    right: BoardId,
+) -> CaseResult {
+    let left_watch = store.watch_event_grants(agent, &[left]).await?;
+    let all_watch = store.watch_event_grants(agent, &[]).await?;
+    let private = make_board(store, "snapshot-private", 1).await?.board.id;
+    store.delete_board(admin, private).await?;
+    assert!(!all_watch.load(Ordering::Acquire));
+
+    let other = id(&context_as(store.as_ref(), "snapshot-other", 28).await?)?;
+    let other_lookup = AgentLookup::Id(other);
+    store
+        .add_member(admin, left, other_lookup.clone(), None)
+        .await?;
+    store
+        .remove_member(admin, left, other_lookup, false)
+        .await?;
+    assert!(!left_watch.load(Ordering::Acquire));
+    assert!(!all_watch.load(Ordering::Acquire));
+
+    let right_watch = store.watch_event_grants(agent, &[right]).await?;
+    store.delete_board(admin, right).await?;
+    assert!(right_watch.load(Ordering::Acquire));
+    assert!(all_watch.load(Ordering::Acquire));
+    assert!(!left_watch.load(Ordering::Acquire));
+    store.disable_agent(admin, agent).await?;
+    assert!(left_watch.load(Ordering::Acquire));
+    Ok(())
 }
 
 fn assert_opaque<T>(result: &CaseResult<T>, what: &'static str) {
@@ -588,7 +670,8 @@ async fn member_scoped_reads(store: &Arc<dyn Store>) -> CaseResult {
         .attachment_blob_for_member(attachment_id, member)
         .await?;
     assert_eq!(metadata.value, attachment);
-    assert_eq!(blob.value, (attachment.clone(), "scoped-blob".to_owned()));
+    let expected_key = super::attachments::fixture_blob_digest("scoped-blob", 5)?.key;
+    assert_eq!(blob.value, (attachment.clone(), expected_key));
     assert_scoped_item_links(store, source, target, member, &admin).await?;
 
     let mut comments = Vec::new();
@@ -760,7 +843,7 @@ async fn member_scoped_reads(store: &Arc<dyn Store>) -> CaseResult {
     .await?;
     store.remove_member(&local, target, lookup, false).await?;
     store.set_admin_grants_only(false);
-    store
+    let destination_edit = store
         .update_item(
             &admin,
             item.id,
@@ -770,7 +853,9 @@ async fn member_scoped_reads(store: &Arc<dyn Store>) -> CaseResult {
             },
             Precondition::default(),
         )
-        .await?;
+        .await?
+        .cursor
+        .seq;
     store.set_admin_grants_only(true);
     for name in ["Queued", "Absent"] {
         let status = name.parse()?;
@@ -793,6 +878,28 @@ async fn member_scoped_reads(store: &Arc<dyn Store>) -> CaseResult {
     }
     store.set_admin_grants_only(false);
     assert_scoped_reads_denied(store.as_ref(), target, &item_ref, member).await;
+    for newest_first in [false, true] {
+        assert_opaque(
+            &store
+                .item_history_for_member(item.id, None, PageRequest::first(), newest_first, member)
+                .await,
+            "item",
+        );
+    }
+    assert_opaque(
+        &store
+            .activity_for_member(
+                board_core::ActivityQuery {
+                    scope: board_core::ActivityScope::Item(item.id),
+                    kinds: Vec::new(),
+                    since: None,
+                },
+                PageRequest::first(),
+                member,
+            )
+            .await,
+        "item",
+    );
     assert_remaining_reads_denied(store.as_ref(), target, attachment.id, member).await;
     for (newest_first, page) in continuations {
         assert_opaque(&page_for(&item_ref, page, newest_first).await, "item");
@@ -825,6 +932,7 @@ async fn member_scoped_reads(store: &Arc<dyn Store>) -> CaseResult {
     for alias in &aliases {
         assert_scoped_reads_denied(store.as_ref(), source, alias, member).await;
     }
+    Box::pin(scoped_event_pages(store, item.id, member, destination_edit)).await?;
     Box::pin(scoped_item_relations(store, source, target, &admin, member)).await
 }
 
@@ -923,6 +1031,58 @@ async fn scoped_item_relations(
     let duplicate = get(&duplicate_ref).await?.value;
     assert!(duplicate.card.duplicate_of.is_none());
     assert!(duplicate.relations.duplicate_of.is_none());
+    Ok(())
+}
+
+async fn scoped_event_pages(
+    store: &Arc<dyn Store>,
+    item: ItemId,
+    member: AgentId,
+    destination_edit: board_core::Seq,
+) -> CaseResult {
+    // The current grant covers the edit made before the regrant.
+    for newest_first in [false, true] {
+        let page = store
+            .item_history_for_member(
+                item,
+                None,
+                PageRequest {
+                    limit: 1,
+                    after: None,
+                },
+                newest_first,
+                member,
+            )
+            .await?;
+        assert_eq!(
+            page.items.iter().map(|event| event.seq).collect::<Vec<_>>(),
+            vec![destination_edit]
+        );
+        assert!(page.next.is_none());
+    }
+    let activity = store
+        .activity_for_member(
+            board_core::ActivityQuery {
+                scope: board_core::ActivityScope::Item(item),
+                kinds: Vec::new(),
+                since: None,
+            },
+            PageRequest {
+                limit: 1,
+                after: None,
+            },
+            member,
+        )
+        .await?;
+    assert_eq!(
+        activity
+            .items
+            .iter()
+            .map(|event| event.seq)
+            .collect::<Vec<_>>(),
+        vec![destination_edit]
+    );
+    assert!(activity.next.is_none());
     Ok(())
 }
 
@@ -1983,15 +2143,18 @@ pub async fn board_roles_last_admin_contract(store: Arc<dyn Store>) -> CaseResul
             if denied == board.board.id
     ));
 
-    let expiry_admin = context(store.as_ref(), 50_000).await?;
+    // Writes count the store clock as well as `now`. The expiry case starts
+    // at the current time, and its backup admin expires 60 s later.
+    let start = Timestamp::now().0;
+    let expiry_admin = context(store.as_ref(), start).await?;
     let expiring_name = board_core::AgentName::parse("expired-admin-guard")?;
     let expiring_digest = board_core::TokenDigest::new([47; 32]);
-    let expires_at = Timestamp(110_000);
+    let expires_at = Timestamp(start + 60_000);
     let expiring_agent = store
         .register_agent(
             &WriteCtx {
                 actor: board_core::ActorRef::LocalAdmin,
-                now: Timestamp(50_000),
+                now: Timestamp(start),
                 idempotency: None,
                 surface: None,
             },
@@ -2702,30 +2865,70 @@ pub async fn projects_messages_instructions_contract(store: Arc<dyn Store>) -> C
 }
 
 /// Catalog identity, grouping, applicability, transactional creation and deletion history.
-pub async fn labels_contract(store: Arc<dyn Store>) -> CaseResult {
+/// Catalog mutations and paging also work without item applications.
+pub async fn label_catalog_contract(store: Arc<dyn Store>) -> CaseResult {
     let ctx = context(store.as_ref(), 1).await?;
-    let b = make_board(&store, "labels", 1).await?;
-    let group = store
-        .create_label(&ctx, b.board.id, label("Type")?)
-        .await?
-        .value;
+    let board = make_board(&store, "label-catalog", 1).await?.board.id;
+    let (group, bug, feature) = label_catalog_setup(store.as_ref(), &ctx, board).await?;
+    let first = store
+        .list_labels(board, PageRequest::new(Some(1), None)?)
+        .await?;
+    assert_eq!(first.items, vec![bug.clone()]);
+    let rest = store
+        .list_labels(board, PageRequest::new(Some(3), first.next)?)
+        .await?;
+    assert_eq!(rest.items.first(), Some(&feature));
+    assert_eq!(rest.items.get(1), Some(&group));
+    assert_eq!(rest.items.len(), 3);
+    assert_eq!(rest.cursor, first.cursor);
+    let renamed = store
+        .update_label(
+            &ctx,
+            bug.id,
+            LabelPatch {
+                name: Some(LabelName::parse("Defect")?),
+                ..LabelPatch::default()
+            },
+        )
+        .await?;
+    assert_eq!(renamed.value.version, bug.version + 1);
+    assert!(
+        matches!(&renamed.events[0].body, EventBody::LabelUpdated { label } if label == &renamed.value)
+    );
+    let deleted = store.delete_label(&ctx, group.id).await?;
+    assert_eq!(deleted.events.len(), 3);
+    assert!(
+        matches!(&deleted.events[2].body, EventBody::LabelDeleted { label_id } if *label_id == group.id)
+    );
+    let labels = store.list_labels(board, PageRequest::first()).await?;
+    assert_eq!(labels.cursor, deleted.cursor);
+    assert!(labels.items.iter().all(|label| label.group.is_none()));
+    Ok(())
+}
+
+async fn label_catalog_setup(
+    store: &dyn Store,
+    ctx: &WriteCtx,
+    board: BoardId,
+) -> CaseResult<(board_core::Label, board_core::Label, board_core::Label)> {
+    let group = store.create_label(ctx, board, label("Type")?).await?.value;
     let mut bug = label("Bug")?;
     bug.group = Some(group.id);
     bug.applies_to = LabelAppliesTo::Task;
-    let bug = store.create_label(&ctx, b.board.id, bug).await?.value;
+    let bug = store.create_label(ctx, board, bug).await?.value;
     let mut feature = label("Feature")?;
     feature.group = Some(group.id);
-    let feature = store.create_label(&ctx, b.board.id, feature).await?.value;
+    let feature = store.create_label(ctx, board, feature).await?.value;
     let mut nested = label("nested")?;
     nested.group = Some(bug.id);
     assert!(matches!(
-        store.create_label(&ctx, b.board.id, nested).await,
+        store.create_label(ctx, board, nested).await,
         Err(StoreError::Invalid(_))
     ));
     assert!(matches!(
         store
             .update_label(
-                &ctx,
+                ctx,
                 group.id,
                 LabelPatch {
                     group: Some(Some(group.id)),
@@ -2736,20 +2939,27 @@ pub async fn labels_contract(store: Arc<dyn Store>) -> CaseResult {
         Err(StoreError::Invalid(_))
     ));
     let unicode = store
-        .create_label(&ctx, b.board.id, label("Änderung")?)
+        .create_label(ctx, board, label("Änderung")?)
         .await?
         .value;
     assert_eq!(
         store
-            .resolve_label(b.board.id, &LabelRef::parse("änderung")?)
+            .resolve_label(board, &LabelRef::parse("änderung")?)
             .await?,
         unicode.id
     );
 
     assert!(matches!(
-        store.create_label(&ctx, b.board.id, label("BUG")?).await,
+        store.create_label(ctx, board, label("BUG")?).await,
         Err(StoreError::Conflict(ConflictReason::NameTaken))
     ));
+    Ok((group, bug, feature))
+}
+
+pub async fn labels_contract(store: Arc<dyn Store>) -> CaseResult {
+    let ctx = context(store.as_ref(), 1).await?;
+    let b = make_board(&store, "labels", 1).await?;
+    let (group, bug, feature) = label_catalog_setup(store.as_ref(), &ctx, b.board.id).await?;
     let mut new = item_input(b.board.id, None, "labels", Position::Bottom, None, None)?;
     new.labels = vec![LabelRef::Id(bug.id), LabelRef::Id(feature.id)];
     let item = store.create_item(&ctx, new, None).await?.value.item;
@@ -3269,6 +3479,7 @@ pub async fn status_category_completion_contract(store: Arc<dyn Store>) -> CaseR
             item,
             fields,
             changes,
+            ..
         } if item.id == open.id && fields == &["status_category"] => Some((item, changes)),
         _ => None,
     });
@@ -3297,6 +3508,7 @@ pub async fn status_category_completion_contract(store: Arc<dyn Store>) -> CaseR
                 item,
                 fields,
                 changes,
+                ..
             } if fields == &["status_category"] => Some((item, fields, changes)),
             _ => None,
         })
@@ -3334,6 +3546,7 @@ pub async fn status_category_completion_contract(store: Arc<dyn Store>) -> CaseR
                 item,
                 fields,
                 changes,
+                ..
             } if item.id == open.id && fields == &["status_category"] => Some((item, changes)),
             _ => None,
         });
@@ -3359,7 +3572,7 @@ pub async fn status_category_completion_contract(store: Arc<dyn Store>) -> CaseR
     assert_eq!(review_card.version, reopened.version);
     assert!(category_only.events.iter().any(|event| matches!(
         &event.body,
-        EventBody::ItemUpdated { item, fields, changes: None }
+        EventBody::ItemUpdated { item, fields, changes: None, .. }
             if item.id == open.id
                 && item.version == reopened.version
                 && item.status_category == Some(StatusCategory::Review)
@@ -3494,7 +3707,7 @@ pub async fn status_category_completion_contract(store: Arc<dyn Store>) -> CaseR
         EventBody::ItemUpdated {
             item,
             fields,
-            changes: Some(changes),
+            changes: Some(changes), ..
         } if item.id == relation_duplicate.id
             && item.completed_at.is_none()
             && fields == &["status_category", "completed_at", "relations"]
@@ -3916,12 +4129,146 @@ pub async fn board_aliases_contract(store: Arc<dyn Store>) -> CaseResult {
             .create_board(&ctx, super::board_input(slug, None)?)
             .await?;
     }
-    board_alias_release_contract(&store, &ctx).await?;
+    exercise_board_alias_release(&store, &ctx).await?;
     board_alias_cap_contract(&store, &ctx).await?;
     slug_create_rename_races(&store, &ctx).await
 }
 
-async fn board_alias_release_contract(store: &Arc<dyn Store>, ctx: &WriteCtx) -> CaseResult {
+pub async fn board_alias_release_contract(store: Arc<dyn Store>) -> CaseResult {
+    let ctx = context(store.as_ref(), 1).await?;
+    exercise_board_alias_release(&store, &ctx).await
+}
+
+/// An exact keyed retry of a released alias returns the stored result while
+/// the caller is an admin of the board, with the alias free or naming
+/// another board. A retry after the caller lost the admin role, and a
+/// different request with the same key, are refused. The refusal for a
+/// board the caller cannot see is not found.
+pub async fn released_alias_keyed_retry_contract(store: Arc<dyn Store>) -> CaseResult {
+    use crate::write_scope::{Target, run};
+    use board_core::BoardRef;
+
+    async fn retry(
+        store: &Arc<dyn Store>,
+        member: AgentId,
+        ctx: &WriteCtx,
+        target: BoardRef,
+    ) -> CaseResult<Option<crate::StoredResult>> {
+        run(
+            member,
+            "release_board_alias",
+            Target::AdminBoard(target),
+            store.lookup_scoped_idempotency(ctx),
+        )
+        .await
+    }
+
+    let owner = context_as(store.as_ref(), "retry-owner", 1).await?;
+    let backup = context_as(store.as_ref(), "retry-backup", 2).await?;
+    let rival = context_as(store.as_ref(), "retry-rival", 3).await?;
+    let owner_id = id(&owner)?;
+    let local = WriteCtx {
+        actor: board_core::ActorRef::LocalAdmin,
+        ..owner.clone()
+    };
+    let board = store
+        .create_board(&owner, super::board_input("retry-alias", None)?)
+        .await?
+        .value
+        .board
+        .id;
+    store
+        .update_board(
+            &owner,
+            board,
+            BoardPatch {
+                slug: Some("retry-board".parse()?),
+                ..BoardPatch::default()
+            },
+        )
+        .await?;
+    store
+        .add_member(
+            &owner,
+            board,
+            AgentLookup::Id(id(&backup)?),
+            Some(BoardRole::Admin),
+        )
+        .await?;
+    store
+        .create_board(&rival, super::board_input("retry-hidden", None)?)
+        .await?;
+    let mut keyed = owner.clone();
+    keyed.idempotency = Some(super::Idempotency {
+        key: "release-retry".parse()?,
+        method: "release_board_alias".into(),
+        fingerprint: Fingerprint::from_bytes([108; 32]),
+    });
+    let alias: BoardRef = "retry-alias".parse()?;
+
+    store.set_admin_grants_only(true);
+    let first = run(
+        owner_id,
+        "release_board_alias",
+        Target::AdminBoard(alias.clone()),
+        async {
+            let resolved = store.resolve_board(&alias).await?;
+            store
+                .release_board_alias(&keyed, resolved, "retry-alias".parse()?)
+                .await
+        },
+    )
+    .await?;
+    assert!(!first.replayed);
+    let stored = |result: Option<crate::StoredResult>| -> CaseResult {
+        let result =
+            result.ok_or_else(|| StoreError::Internal("the keyed result is missing".into()))?;
+        assert_eq!(result.cursor, first.cursor);
+        assert_eq!(result.value["board"]["id"], board.to_string());
+        Ok(())
+    };
+    // The released alias is free.
+    stored(retry(&store, owner_id, &keyed, alias.clone()).await?)?;
+    let mut other = keyed.clone();
+    if let Some(identity) = &mut other.idempotency {
+        identity.fingerprint = Fingerprint::from_bytes([109; 32]);
+    }
+    assert!(matches!(
+        retry(&store, owner_id, &other, BoardRef::Id(board)).await,
+        Err(StoreError::Conflict(ConflictReason::IdempotencyKeyReused))
+    ));
+    assert!(matches!(
+        retry(&store, owner_id, &other, "retry-hidden".parse()?).await,
+        Err(StoreError::NotFound { what: "board" })
+    ));
+    store.set_admin_grants_only(false);
+
+    // The released alias names another board that the caller can see.
+    let reassigned = store
+        .create_board(&rival, super::board_input("retry-alias", None)?)
+        .await?
+        .value
+        .board
+        .id;
+    store.join_board(&owner, reassigned).await?;
+    store.set_admin_grants_only(true);
+    stored(retry(&store, owner_id, &keyed, alias.clone()).await?)?;
+    store.set_admin_grants_only(false);
+
+    store
+        .set_member_role(&local, board, AgentLookup::Id(owner_id), BoardRole::Member)
+        .await?;
+    store.set_admin_grants_only(true);
+    assert!(matches!(
+        retry(&store, owner_id, &keyed, alias).await,
+        Err(StoreError::Forbidden(crate::ForbiddenReason::AdminRequired { board: denied }))
+            if denied == board
+    ));
+    store.set_admin_grants_only(false);
+    Ok(())
+}
+
+async fn exercise_board_alias_release(store: &Arc<dyn Store>, ctx: &WriteCtx) -> CaseResult {
     let board = make_board(store, "release-a", 1).await?.board;
     let other = make_board(store, "release-other", 1).await?.board;
     store

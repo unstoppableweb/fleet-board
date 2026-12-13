@@ -1,4 +1,4 @@
-import { createEffect, createMemo, createResource, createSignal, For, onCleanup, onMount, Show, untrack, type Accessor, type JSX } from "solid-js";
+import { createEffect, createMemo, createResource, createSignal, For, onCleanup, Show, untrack, type Accessor, type JSX } from "solid-js";
 import { countEdits, registerDraft, relocate } from "../navGuard";
 import { errorReason, isApiError, type ApiClient } from "../api/client";
 import { createBoardSlugs } from "./boardSlugs";
@@ -8,6 +8,7 @@ import { attachDnd } from "../dnd/dnd";
 import { boardHash, hashQuery, itemHash, parseRoute, settingsHash, withQuery } from "../route";
 import type { KnownCard, PaletteKit, PaletteProvider } from "../search/providers";
 import { SearchField } from "../ui/SearchField";
+import { Button } from "../ui/Button";
 import { itemOpener, type Openable } from "./itemOpener";
 import { createViewSearch, modalOpen } from "../search/viewSearch";
 import { readPreference, readSettings, writePreference, writeSettings, type Settings } from "../settings";
@@ -125,26 +126,27 @@ export interface PendingDrop {
   to: string;
 }
 
-export function DropMessage(props: { drop: PendingDrop; confirm: (message: string) => void; cancel: () => void }): JSX.Element {
+export function DropMessage(props: { drop: PendingDrop; hidden?: boolean; confirm: (message: string) => void; cancel: () => void }): JSX.Element {
   const [message, setMessage] = createSignal("");
   // A move message typed and not sent asks before a move or a session switch drops it (`navGuard.ts`).
   onCleanup(registerDraft("a move message", () => message().trim() !== ""));
   let text: HTMLTextAreaElement | undefined;
-  onMount(() => text?.focus());
+  createEffect(() => { if (!props.hidden) text?.focus(); });
   return (
-    <div class="dialog-backdrop">
+    <div class="dialog-backdrop" hidden={props.hidden} inert={props.hidden}>
       <form
         ref={countEdits}
         class="dialog"
         role="dialog"
-        aria-modal="true"
+        aria-modal={props.hidden ? undefined : "true"}
         aria-labelledby="drop-message-title"
         data-testid="drop-message"
         onSubmit={(e) => {
           e.preventDefault();
-          props.confirm(message());
+          if (!props.hidden) props.confirm(message());
         }}
         onKeyDown={(e) => {
+          if (props.hidden) return;
           if (e.key === "Escape") {
             e.preventDefault();
             props.cancel();
@@ -203,7 +205,10 @@ export function BoardView(props: {
   onUnauthorized: () => void;
 }): JSX.Element {
   const kind = props.kind;
-  const [selfJoinAllowed, setSelfJoinAllowed] = createSignal(allowsBoardSelfJoin(props.client.manifest?.features));
+  const manifestAllowsSelfJoin = allowsBoardSelfJoin(props.client.manifest?.features);
+  const [selfJoinAllowed, setSelfJoinAllowed] = createSignal(manifestAllowsSelfJoin);
+  const [unavailable, setUnavailable] = createSignal(false);
+  const [retrying, setRetrying] = createSignal(false);
   const presence = props.presence ?? null;
   const section = (): string | null => props.settings?.() ?? null;
   const settingsOpen = (): boolean => section() !== null;
@@ -212,6 +217,11 @@ export function BoardView(props: {
     self: props.client.agent?.id ?? null,
     roles: props.client.manifest?.features.includes(BOARD_ROLES_FEATURE) ?? false,
     projectList: kind === "task",
+    onUnavailable: manifestAllowsSelfJoin ? undefined : () => {
+      closeStream();
+      setError(null);
+      setUnavailable(true);
+    },
   });
   const store = controller.store;
   const view = bridge(store);
@@ -229,7 +239,7 @@ export function BoardView(props: {
   /** "" for every status category, else one category (the card's `status_category`, else its status's). */
   const [categoryFilter, setCategoryFilter] = createSignal<StatusCategory | "">("");
   /** The omni-search's text: filters the cards in place, kept in the address as `?q=`. */
-  const { query, setQuery, queryFilter, notice: searchNotice } = createViewSearch(() => settingsOpen() || deleted());
+  const { query, setQuery, queryFilter, notice: searchNotice } = createViewSearch(() => settingsOpen() || deleted() || unavailable());
   const [paletteOpen, setPaletteOpen] = createSignal(false);
   let searchField: HTMLInputElement | undefined;
   const prFeature = hasPullRequests(props.client.manifest);
@@ -297,6 +307,7 @@ export function BoardView(props: {
     kind,
     presence,
     get selfJoinAllowed() { return selfJoinAllowed(); },
+    unavailable,
     create: (status) => openCreate(status),
     pickPriority: (id, anchor) => picker.pick("priority", ctx, id, anchor),
     rpc: props.client.rpc,
@@ -322,8 +333,8 @@ export function BoardView(props: {
     },
   };
 
-  const picker = propertyPicker((text) => notify(text), () => props.onUnauthorized(), (status) => ctx.ids(status));
-  onCleanup(propertyShortcuts(picker, (id) => (store.card(id) ? ctx : undefined)));
+  const picker = propertyPicker((text) => notify(text), () => props.onUnauthorized(), (status) => ctx.ids(status), unavailable);
+  onCleanup(propertyShortcuts(picker, (id) => (!unavailable() && store.card(id) ? ctx : undefined)));
 
   const fail = (e: unknown): void => {
     if (isApiError(e) && e.code === "unauthorized") return props.onUnauthorized();
@@ -332,16 +343,20 @@ export function BoardView(props: {
   };
 
   let untrackStream = (): void => undefined;
-  const startStream = (cursor: string): void => {
+  const closeStream = (): void => {
     stream?.close();
     untrackStream();
     stream = null;
+  };
+  const startStream = (cursor: string): void => {
+    closeStream();
     if (store.boardDeleted || controller.isDisposed) return;
     const board = store.board();
     if (!board) return;
     stream = new EventStream({
       token: props.client.token,
       board: board.id,
+      resetOnSelectorNotFound: true,
       after: cursor,
       poll: (after, limit, signal) => props.client.rpc("events_after", { after, boards: [board.id], limit, budgeted: true }, signal),
       // Presence frames are global, so one stream per session carries them:
@@ -382,6 +397,7 @@ export function BoardView(props: {
     const first = !loaded();
     setLoaded(true);
     setError(null);
+    setUnavailable(false);
     startStream(cursor);
     // Events between the old stream and this snapshot are not replayed: the
     // item panel re-reads its item.
@@ -391,6 +407,11 @@ export function BoardView(props: {
     }
   });
   void controller.load().catch(fail);
+  const retryUnavailable = (): void => {
+    if (retrying()) return;
+    setRetrying(true);
+    void controller.reset().catch(fail).finally(() => setRetrying(false));
+  };
 
   // Unmounting (navigation, or a new session's token) ends every request,
   // retry timer and the stream of this view.
@@ -420,7 +441,7 @@ export function BoardView(props: {
   );
   const board = createMemo(() => {
     view.board();
-    return store.board();
+    return unavailable() ? null : store.board();
   });
   const deleted = createMemo(() => {
     view.board();
@@ -469,12 +490,12 @@ export function BoardView(props: {
   });
   const labelOptions = createMemo((): Label[] => {
     view.labels();
-    return store.labels().filter((label) => label.applies_to !== (kind === "task" ? "project" : "task"));
+    return unavailable() ? [] : store.labels().filter((label) => label.applies_to !== (kind === "task" ? "project" : "task"));
   });
   const groupName = (label: Label): string | undefined => (label.group ? store.label(label.group)?.name : undefined);
   const projectOptions = createMemo(() => {
     view.projects();
-    return store.projects().slice();
+    return unavailable() ? [] : store.projects().slice();
   });
 
   // Follow a rename: requests already use the board's id; keep the address
@@ -563,7 +584,7 @@ export function BoardView(props: {
       setHash(withQuery(itemHash(slug(), kind, number), query()));
     },
   });
-  const openerBusy = (): boolean => settingsOpen() || creating() !== null || pendingDrop() !== null || modalOpen();
+  const openerBusy = (): boolean => unavailable() || settingsOpen() || creating() !== null || pendingDrop() !== null || modalOpen();
   const [listOrder, setListOrder] = createSignal<() => Iterable<string>>();
   const opener = itemOpener({
     root: () => root,
@@ -585,14 +606,14 @@ export function BoardView(props: {
     close: () => closeItem(),
     busy: openerBusy,
   });
-  const pageOpen = opener.pageOpen;
+  const pageOpen = (): boolean => !unavailable() && opener.pageOpen();
   const openItem = (number: number): void => opener.open(openable(number));
   const layoutAvailable = (): boolean => !!viewKey() && !openerBusy() && props.item() === null && dragging() === null;
   onCleanup(registerShortcut({ id: "board.layout", key: "v", scope: "board", label: "Switch board layout", when: layoutAvailable, run: () => changeLayout(!listKey()) }));
   const layoutKey = shortcutKey("board.layout");
   // `/` goes to the search field; ⌘K / Ctrl+K opens quick open (also from a field).
-  onCleanup(registerShortcut({ id: "search.focus", key: "/", scope: "board", label: "Search", when: () => !pageOpen(), run: () => searchField?.focus() }));
-  onCleanup(registerShortcut({ ...QUICK_OPEN, when: () => !settingsOpen() && creating() === null && pendingDrop() === null && !modalOpen(), run: () => setPaletteOpen(true) }));
+  onCleanup(registerShortcut({ id: "search.focus", key: "/", scope: "board", label: "Search", when: () => !unavailable() && !pageOpen(), run: () => searchField?.focus() }));
+  onCleanup(registerShortcut({ ...QUICK_OPEN, when: () => !openerBusy(), run: () => setPaletteOpen(true) }));
   /** What quick open lists: this board's loaded cards (fuzzy), then the daemon's title search. */
   const paletteProviders = ({ loadedCards, titleSearch }: PaletteKit): PaletteProvider[] => {
     const describe = (card: ItemCard, slug?: string): { detail: string; open: () => void } => {
@@ -621,7 +642,7 @@ export function BoardView(props: {
   };
   /** Opens the create form (from a column's "+", with its status preset). */
   const openCreate = (preset?: StatusId): void => {
-    if (settingsOpen() || creating() !== null || pendingDrop() !== null || store.board() === null || store.boardDeleted) return;
+    if (settingsOpen() || creating() !== null || pendingDrop() !== null || board() === null || store.boardDeleted) return;
     setAgentsWanted(true);
     setCreating(preset === undefined ? {} : { preset });
   };
@@ -673,6 +694,7 @@ export function BoardView(props: {
   };
 
   const drop = (task: string, status: string, index: number): void => {
+    if (unavailable()) return;
     const card = store.card(task);
     const label = card ? `${ctx.slug()}#${card.number}` : kind === "project" ? "Project" : "Task";
     let position: Position;
@@ -721,8 +743,8 @@ export function BoardView(props: {
 
   let root: HTMLElement | undefined;
   let suppressClick = false;
-  onMount(() => {
-    if (!root) return;
+  createEffect(() => {
+    if (unavailable() || !root) return;
     const detach = attachDnd({
       root,
       row: ROW,
@@ -895,9 +917,9 @@ export function BoardView(props: {
         }
         waiting={props.waiting}
         inbox={props.inbox}
-        connection={outOfSync() ? "offline" : conn()}
+        connection={unavailable() ? undefined : outOfSync() ? "offline" : conn()}
       />
-      <div class="toolbar" hidden={settingsOpen()} inert={pageOpen()}>
+      <div class="toolbar" hidden={settingsOpen() || unavailable()} inert={pageOpen() || unavailable()}>
         <Show when={board() && !deleted()}>
           <button
             type="button"
@@ -946,7 +968,7 @@ export function BoardView(props: {
         {searchNotice()}
         <label class="filter">
           <span>Label</span>
-          <select data-testid="label-filter" value={labelFilter()} onChange={(e) => setLabelFilter(e.currentTarget.value)}>
+          <select data-testid="label-filter" ref={(el) => createEffect(() => { labelOptions(); el.value = labelFilter(); })} onChange={(e) => setLabelFilter(e.currentTarget.value)}>
             <option value="">All labels</option>
             <For each={labelOptions()}>
               {(label) => (
@@ -958,7 +980,7 @@ export function BoardView(props: {
         <Show when={kind === "task"}>
           <label class="filter">
             <span>Project</span>
-            <select data-testid="project-filter" value={projectFilter()} onChange={(e) => setProjectFilter(e.currentTarget.value)}>
+            <select data-testid="project-filter" ref={(el) => createEffect(() => { projectOptions(); el.value = projectFilter(); })} onChange={(e) => setProjectFilter(e.currentTarget.value)}>
               <option value="">All projects</option>
               <option value="none">No project</option>
               <For each={projectOptions()}>
@@ -1038,14 +1060,16 @@ export function BoardView(props: {
           </button>
         </Show>
       </div>
-      <Show when={error()}>
-        {(message) => (
-          <div class="notice error" role="alert">
-            {redactText(message())} <a href="#/">All boards</a>
-          </div>
-        )}
+      <Show when={unavailable() || error()}>
+        <div class="notice error" role="alert" data-testid={unavailable() ? "board-unavailable" : undefined}>
+          <Show when={unavailable()} fallback={redactText(error() ?? "")}>
+            This board is unavailable. {boardMembershipGuidance("", false)}{" "}
+            <Button variant="link" testid="board-retry" busy={retrying()} onClick={retryUnavailable}>Retry</Button>
+          </Show>{" "}
+          <a href="#/">All boards</a>
+        </div>
       </Show>
-      <Show when={outOfSync() && !deleted()}>
+      <Show when={outOfSync() && !deleted() && !unavailable()}>
         <div class="notice error" role="status" data-testid="out-of-sync">
           {loaded() ? (
             "Lost contact; retrying. The board may be out of date."
@@ -1064,7 +1088,7 @@ export function BoardView(props: {
           This board was deleted. <a href="#/">All boards</a>
         </div>
       </Show>
-      <Show when={membershipFailed() && !deleted() && !settingsOpen()}>
+      <Show when={membershipFailed() && !deleted() && !unavailable() && !settingsOpen()}>
         <div class="notice error" role="status" data-testid="membership-error" inert={pageOpen()}>
           Couldn't check your membership of this board.{" "}
           <button type="button" class="tool" data-testid="membership-retry" onClick={() => controller.retryMembership()}>
@@ -1103,18 +1127,19 @@ export function BoardView(props: {
         data-member={member() === null ? "unknown" : member() ? "true" : "false"}
         data-admin={admin() === null ? "unknown" : admin() ? "true" : "false"}
         data-move-policy={movePolicy()}
-        hidden={settingsOpen()}
+        hidden={settingsOpen() || unavailable()}
         inert={pageOpen()}
       >
-        <Show when={!deleted()}>
+        <Show when={!deleted() && !unavailable()}>
           <Show when={listKey()} fallback={<For each={shownStatuses()}>{(status) => <Column status={status} ctx={ctx} />}</For>} keyed>
             {(key) => <ListView ctx={ctx} viewKey={key} statuses={shownStatuses} onOrder={(order) => setListOrder(() => order)} open={openItem} item={props.item} keyboard={layoutAvailable} />}
           </Show>
         </Show>
       </main>
-      <Show when={settingsOpen() && loaded() && !deleted() && board()}>
+      <Show when={settingsOpen() && loaded() && !deleted()}>
         <BoardSettings
           section={() => section() ?? ""}
+          hidden={unavailable()}
           client={props.client}
           controller={controller}
           view={view}
@@ -1209,12 +1234,13 @@ export function BoardView(props: {
           />
         )}
       </Show>
-      <Show when={loaded() && !deleted() && board() && props.item() !== null ? `${props.item()} ${panelMount()}` : null} keyed>
+      <Show when={loaded() && !deleted() && props.item() !== null ? `${props.item()} ${panelMount()}` : null} keyed>
         {(key) => (
           <ItemPanel
             number={Number(key.split(" ")[0])}
             mount={Number(key.split(" ")[1])}
-            boardId={board()?.id ?? props.slug}
+            boardId={store.board()?.id ?? props.slug}
+            hidden={unavailable()}
             slug={slug}
             kind={kind}
             rpc={props.client.rpc}
@@ -1275,6 +1301,7 @@ export function BoardView(props: {
       <Show when={creating()}>
         {(open) => (
           <CreateItemForm
+            hidden={unavailable()}
             kind={kind}
             statuses={createStatuses()}
             preset={open().preset}
@@ -1307,6 +1334,7 @@ export function BoardView(props: {
       <Show when={pendingDrop()}>
         {(drop) => (
           <DropMessage
+            hidden={unavailable()}
             drop={drop()}
             cancel={() => setPendingDrop(null)}
             confirm={(message) => {
@@ -1317,7 +1345,7 @@ export function BoardView(props: {
           />
         )}
       </Show>
-      <Show when={paletteOpen()}>
+      <Show when={!unavailable() && paletteOpen()}>
         <Palette providers={paletteProviders} placeholder={kind === "project" ? "Find a project" : "Find a task"} onClose={() => setPaletteOpen(false)} />
       </Show>
       {picker.menu()}

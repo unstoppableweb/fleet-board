@@ -1680,6 +1680,7 @@ fn event_envelopes() -> Vec<EventEnvelope> {
                     target_expired: true,
                 },
             ]),
+            dependency_recount_boards: Vec::new(),
         },
         EventBody::ItemMoved {
             item: card.clone(),
@@ -3077,6 +3078,8 @@ fn results() -> Vec<(String, Value)> {
             serde_json::to_value(EventBatch {
                 events: vec![event],
                 cursor: cursor(),
+                has_more: None,
+                snapshot_required: Some(true),
             })
             .unwrap(),
         ),
@@ -3346,6 +3349,17 @@ where
 
 #[test]
 fn wire_contract_golden_snapshots_and_round_trips() {
+    let old_batch = json!({"events":[],"cursor":cursor()});
+    let mut batch: EventBatch = serde_json::from_value(old_batch.clone()).unwrap();
+    assert_eq!(batch.has_more, None);
+    assert_eq!(batch.snapshot_required, None);
+    assert_eq!(serde_json::to_value(&batch).unwrap(), old_batch);
+    for has_more in [true, false] {
+        batch.has_more = Some(has_more);
+        let wire = serde_json::to_value(&batch).unwrap();
+        assert_eq!(wire["has_more"], has_more);
+        assert_eq!(serde_json::from_value::<EventBatch>(wire).unwrap(), batch);
+    }
     // A newer client still accepts schema-32 mutation acknowledgements.
     let old_thread_ack: ThreadWritten = serde_json::from_value(json!({
         "cursor": cursor(), "replayed": false

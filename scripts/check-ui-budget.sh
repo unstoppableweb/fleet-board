@@ -23,15 +23,30 @@
 # - each lazy chunk: every JS or CSS file that index.html doesn't reference,
 #   at most UI_CHUNK_BUDGET_KB (default 40), so no one surface grows too big;
 # - total: every JS and CSS file in dist, at most UI_TOTAL_BUDGET_KB (default
-#   unset: 302,862 B, about 295.8 KB). This is only a growth alarm: it
+#   unset: 310,417 B, about 303.1 KB). This is only a growth alarm: it
 #   counts code no user loads at once, and the overhead of splitting (each
 #   chunk compresses alone and carries import glue: the same code as one
 #   bundle measured 205,674 B against 230,954 B split, on 2026-11-15). It
 #   does not measure what a user loads.
 #
-# The current total cap is the 2026-12-11 main measurement (294,429 B), plus
-# the measured increase of the "Waiting on you" view (8,333 B), plus 100 B
-# of room. Before it: the UI budget plan (agreed by the orchestrator
+# The current total cap is main's CI-measured total after the hosted event
+# and history follow-ups (308,880 B), plus 1,437 B for hosted board grant
+# recovery in multi-board views, plus 100 B of room. The cap before it
+# (308,980 B) was main's total after the Jump to newest control (308,122 B),
+# plus 758 B for the hosted event and history follow-ups, plus 100 B of
+# room. The one before that (308,222 B) was main's total after the hosted
+# unavailable states (307,417 B), plus 705 B for the Jump to newest control,
+# plus 100 B of room. The one before that (307,517 B) was main's
+# total (305,297 B), plus the CI-measured increase for hosted unavailable
+# states (2,120 B), plus 100 B of room. The one before that (305,397 B) was
+# 305,046 B, plus 251 B for the picker cancel, plus 100 B of room. The cap
+# before that (305,146 B) was main's total after the wait marks
+# (305,095 B), minus 49 B that the caret fix saves, plus 100 B of room.
+# The one before that (305,195 B) was 303,177 B, plus 1,918 B for the wait
+# marks, plus 100 B of room. The one before that (303,277 B) allowed 315 B above the cap before that
+# (302,862 B), plus 100 B of room. That one was the 2026-12-11 main
+# measurement (294,429 B), plus the measured increase of the "Waiting on
+# you" view (8,333 B), plus 100 B of room. Before them: the UI budget plan (agreed by the orchestrator
 # 2026-11-15) set 288 KB (294,912 B) from 2026-11-15, raised once
 # for Linear Visual Parity's phases 2 and 3 (about 40 KB), with main at
 # 231,132 B (first load 69,487 B; a typical task open 154,751 B; largest
@@ -137,7 +152,8 @@ fi
 
 limit=$((budget_kb * 1024))
 # The default uses exact bytes. UI_TOTAL_BUDGET_KB overrides it in whole kilobytes.
-total_limit=$((${total_budget_kb:-0} > 0 ? total_budget_kb * 1024 : 302862))
+# Main's CI-measured total (308,880 B) plus 1,437 B plus 100 B of room.
+total_limit=$((${total_budget_kb:-0} > 0 ? total_budget_kb * 1024 : 310417))
 echo "UI first load: $first_total B gzipped JS + CSS (budget $limit B = $budget_kb KB)"
 echo "UI lazy chunks: $lazy_total B gzipped"
 echo "UI total: $all_total B gzipped JS + CSS (cap $total_limit B)"

@@ -292,6 +292,11 @@ impl Staged {
         &self.sha256
     }
 
+    #[cfg(feature = "conformance")]
+    pub(crate) fn backend_ref<T: Any>(&self) -> Option<&T> {
+        self.backend.downcast_ref()
+    }
+
     pub(crate) fn into_backend<T: Any + Send>(self) -> Result<(u64, String, Box<T>), BlobError> {
         let Self {
             size,

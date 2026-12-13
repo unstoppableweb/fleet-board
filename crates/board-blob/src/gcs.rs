@@ -16,18 +16,26 @@
 //! logs nothing, and its errors carry fixed text only: never the bearer
 //! token, a URL, a response body or the text of an I/O error.
 
+#[cfg(unix)]
+use std::os::unix::fs::{FileExt, MetadataExt, PermissionsExt};
+#[cfg(windows)]
+use std::os::windows::fs::FileExt;
 use std::{
     collections::HashSet,
-    fmt, io,
+    fmt,
+    fs::File as StdFile,
+    io,
     net::{IpAddr, Ipv4Addr},
-    time::Duration,
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use async_trait::async_trait;
-use futures::stream;
+use futures::{Stream, TryStreamExt, pin_mut, stream};
 use reqwest::{
-    Client, RequestBuilder, Response, StatusCode,
-    header::{CONTENT_RANGE, CONTENT_TYPE, DATE},
+    Client, ClientBuilder, Method, RequestBuilder, Response, StatusCode,
+    header::{CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, DATE},
 };
 use serde::{
     Deserialize, Deserializer,
@@ -35,7 +43,11 @@ use serde::{
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::{
+    fs::File,
+    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
+    sync::Mutex,
+};
 use tokio_util::io::StreamReader;
 use url::{Host, Url};
 
@@ -47,19 +59,326 @@ use crate::{
 /// A [`BlobStore`] for one workspace in a Google Cloud Storage bucket.
 pub struct GcsBlobStore {
     client: Client,
+    config: GcsConfig,
+}
+
+/// Configuration for one workspace in a Cloud Storage bucket.
+#[must_use]
+pub struct GcsConfig {
     endpoint: Url,
     bucket: String,
     workspace: WorkspaceId,
-    token: Option<String>,
+    tokens: Option<Arc<dyn BearerTokenProvider>>,
+    staging_dir: Option<PathBuf>,
 }
 
-// shortcut: staged bytes stay in memory, so the file cap bounds memory per
-// upload; stage to a temporary file before hosted caps go above the default.
+impl GcsConfig {
+    /// Uses an unsigned service endpoint, for example a loopback emulator.
+    pub fn without_auth(endpoint: Url, bucket: impl Into<String>, workspace: WorkspaceId) -> Self {
+        Self {
+            endpoint,
+            bucket: bucket.into(),
+            workspace,
+            tokens: None,
+            staging_dir: None,
+        }
+    }
+
+    /// Uses the provider to authorize requests to this endpoint.
+    pub fn with_token_provider(mut self, provider: Arc<dyn BearerTokenProvider>) -> Self {
+        self.tokens = Some(provider);
+        self
+    }
+
+    /// Stages files in an existing directory. The default is the system
+    /// temporary directory.
+    pub fn with_staging_dir(mut self, path: impl Into<PathBuf>) -> Self {
+        self.staging_dir = Some(path.into());
+        self
+    }
+}
+
+impl fmt::Debug for GcsConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GcsConfig").finish_non_exhaustive()
+    }
+}
+
+/// A bearer value and its generation within a provider.
+#[derive(PartialEq, Eq)]
+pub struct BearerCredential {
+    /// The value sent in the authorization header.
+    pub token: Arc<str>,
+    /// The generation attached to requests that use this value.
+    pub generation: u64,
+}
+
+impl fmt::Debug for BearerCredential {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BearerCredential")
+            .field("generation", &self.generation)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Supplies bearer credentials for Cloud Storage requests.
+#[async_trait]
+pub trait BearerTokenProvider: Send + Sync {
+    /// Returns a current credential. After a 401, `rejected` identifies
+    /// the generation that receives the rejection.
+    async fn token(&self, rejected: Option<u64>) -> Result<BearerCredential, BlobError>;
+
+    /// Records a rejection for a generation without starting a refresh.
+    async fn invalidate(&self, _rejected: u64) {}
+}
+
+/// A fixed bearer credential for fixtures.
+pub struct StaticToken(Arc<str>);
+
+impl StaticToken {
+    pub fn new(token: impl Into<Arc<str>>) -> Self {
+        Self(token.into())
+    }
+}
+
+impl fmt::Debug for StaticToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StaticToken").finish_non_exhaustive()
+    }
+}
+
+#[async_trait]
+impl BearerTokenProvider for StaticToken {
+    async fn token(&self, _: Option<u64>) -> Result<BearerCredential, BlobError> {
+        Ok(BearerCredential {
+            token: Arc::clone(&self.0),
+            generation: 0,
+        })
+    }
+}
+
+const METADATA_TOKEN_PATH: &str = "computeMetadata/v1/instance/service-accounts/default/token";
+const METADATA_FLAVOR: &str = "metadata-flavor";
+const MAX_TOKEN_REPLY: usize = 8 * 1024;
+const TOKEN_REFRESH_MARGIN: Duration = Duration::from_secs(30);
+const TOKEN_FAILURE_COOLDOWN: Duration = Duration::from_secs(1);
+
+/// Refreshes credentials for the instance's default GCP service account.
+pub struct GcpMetadataTokenProvider {
+    client: Client,
+    endpoint: Url,
+    cached: Mutex<TokenCache>,
+}
+
+impl fmt::Debug for GcpMetadataTokenProvider {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GcpMetadataTokenProvider")
+            .finish_non_exhaustive()
+    }
+}
+
+struct CachedToken {
+    token: Arc<str>,
+    refresh_at: Instant,
+    expires_at: Instant,
+}
+
+#[derive(Default)]
+struct TokenCache {
+    generation: u64,
+    current: Option<CachedToken>,
+    retry_at: Option<Instant>,
+    rejected_digest: Option<[u8; 32]>,
+}
+
+impl TokenCache {
+    fn reject(&mut self, generation: u64) -> bool {
+        if generation != self.generation {
+            return false;
+        }
+        let Some(current) = self.current.take() else {
+            return false;
+        };
+        self.rejected_digest = Some(Sha256::digest(current.token.as_bytes()).into());
+        true
+    }
+
+    fn credential(&self, current: &CachedToken) -> BearerCredential {
+        BearerCredential {
+            token: Arc::clone(&current.token),
+            generation: self.generation,
+        }
+    }
+
+    fn valid_at(&self, now: Instant) -> Option<&CachedToken> {
+        self.current.as_ref().filter(|token| now < token.expires_at)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TokenReply {
+    access_token: String,
+    expires_in: u64,
+    token_type: String,
+}
+
+impl GcpMetadataTokenProvider {
+    /// Uses the link-local GCP metadata server.
+    pub async fn new() -> Result<Self, BlobError> {
+        let base = Url::parse("http://169.254.169.254/")
+            .map_err(|_| unavailable("invalid metadata server endpoint"))?;
+        Self::from_base(&base).await
+    }
+
+    /// Uses a loopback metadata-server emulator.
+    pub async fn for_emulator(base: &Url) -> Result<Self, BlobError> {
+        validate_endpoint(base)?;
+        if !loopback_host(base) {
+            return Err(unavailable(
+                "the metadata emulator must use a loopback host",
+            ));
+        }
+        Self::from_base(base).await
+    }
+
+    async fn from_base(base: &Url) -> Result<Self, BlobError> {
+        let endpoint = base
+            .join(METADATA_TOKEN_PATH)
+            .map_err(|_| unavailable("invalid metadata server endpoint"))?;
+        let client = build_client(|builder| {
+            builder
+                .connect_timeout(Duration::from_secs(1))
+                .timeout(Duration::from_secs(2))
+        })
+        .await?;
+        Ok(Self {
+            client,
+            endpoint,
+            cached: Mutex::default(),
+        })
+    }
+
+    async fn fetch(&self) -> Result<CachedToken, BlobError> {
+        let started = Instant::now();
+        let response = self
+            .client
+            .get(self.endpoint.clone())
+            .header(METADATA_FLAVOR, "Google")
+            .send()
+            .await
+            .map_err(|_| unavailable("the metadata token request failed"))?;
+        let mut flavors = response.headers().get_all(METADATA_FLAVOR).iter();
+        if response.status() != StatusCode::OK
+            || !matches!((flavors.next(), flavors.next()), (Some(value), None) if value == "Google")
+        {
+            return Err(unavailable("the metadata server refused the token request"));
+        }
+        let body = bounded_body(response, MAX_TOKEN_REPLY).await?;
+        let Obj(reply) = serde_json::from_slice::<Obj<TokenReply>>(&body)
+            .map_err(|_| unavailable("the metadata server sent an invalid token reply"))?;
+        let token = reply.access_token.trim_end_matches('=');
+        if !reply.token_type.eq_ignore_ascii_case("Bearer")
+            || token.is_empty()
+            || !token
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"-._~+/".contains(&byte))
+        {
+            return Err(unavailable("the metadata server sent an invalid token"));
+        }
+        let lifetime = Duration::from_secs(reply.expires_in);
+        let margin = TOKEN_REFRESH_MARGIN.min(lifetime / 2);
+        let invalid_lifetime = || unavailable("the metadata server sent an invalid token lifetime");
+        let expires_at = started
+            .checked_add(lifetime)
+            .filter(|expiry| *expiry > Instant::now())
+            .ok_or_else(invalid_lifetime)?;
+        let refresh_at = expires_at
+            .checked_sub(margin)
+            .ok_or_else(invalid_lifetime)?;
+        Ok(CachedToken {
+            token: Arc::from(reply.access_token),
+            refresh_at,
+            expires_at,
+        })
+    }
+}
+
+#[async_trait]
+impl BearerTokenProvider for GcpMetadataTokenProvider {
+    async fn token(&self, rejected: Option<u64>) -> Result<BearerCredential, BlobError> {
+        // One task holds the refresh lock for the bounded token request.
+        let mut cache = self.cached.lock().await;
+        let now = Instant::now();
+        if let Some(rejected) = rejected {
+            cache.reject(rejected);
+        }
+        if let Some(current) = cache.valid_at(now)
+            && (rejected.is_some() || now < current.refresh_at)
+        {
+            return Ok(cache.credential(current));
+        }
+        if cache.retry_at.is_some_and(|retry_at| now < retry_at) {
+            return cache.valid_at(now).map_or_else(
+                || Err(unavailable("the metadata token refresh is in cooldown")),
+                |current| Ok(cache.credential(current)),
+            );
+        }
+        let result = self.fetch().await.and_then(|current| {
+            if cache.rejected_digest.is_some_and(|rejected| {
+                let digest: [u8; 32] = Sha256::digest(current.token.as_bytes()).into();
+                rejected == digest
+            }) {
+                return Err(unavailable("the metadata server returned a rejected token"));
+            }
+            Ok(current)
+        });
+        match result {
+            Ok(current) => {
+                if cache
+                    .current
+                    .as_ref()
+                    .is_none_or(|cached| cached.token != current.token)
+                {
+                    cache.generation = cache.generation.checked_add(1).ok_or_else(|| {
+                        unavailable("the metadata credential generations are exhausted")
+                    })?;
+                }
+                let credential = cache.credential(&current);
+                cache.current = Some(current);
+                cache.retry_at = None;
+                cache.rejected_digest = None;
+                Ok(credential)
+            }
+            Err(error) => {
+                let now = Instant::now();
+                cache.retry_at = now.checked_add(TOKEN_FAILURE_COOLDOWN);
+                cache
+                    .valid_at(now)
+                    .map_or(Err(error), |current| Ok(cache.credential(current)))
+            }
+        }
+    }
+
+    async fn invalidate(&self, rejected: u64) {
+        let mut cache = self.cached.lock().await;
+        let now = Instant::now();
+        if cache.reject(rejected) {
+            cache.retry_at = now.checked_add(TOKEN_FAILURE_COOLDOWN);
+        }
+    }
+}
+
+const STAGING_CHUNK: usize = 8 * 1024;
+#[cfg(unix)]
+const STAGING_MODE: u32 = 0o600;
+
 struct GcsStaged {
     endpoint: Url,
     bucket: String,
     workspace: WorkspaceId,
-    bytes: Vec<u8>,
+    file: Arc<StdFile>,
+    crc32c: u32,
 }
 
 /// The most listing pages that one post-delete check reads.
@@ -122,7 +441,7 @@ struct RetentionPolicy {
     is_locked: Option<bool>,
 }
 
-/// Object metadata for `fields=name,generation,size`.
+/// Object metadata for `fields=name,generation,size,updated`.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ObjectMeta {
@@ -131,6 +450,8 @@ struct ObjectMeta {
     generation: Generation,
     #[serde(deserialize_with = "decimal")]
     size: u64,
+    #[serde(deserialize_with = "modification_time")]
+    updated: SystemTime,
 }
 
 /// An upload reply for `fields=name,generation,size,crc32c`.
@@ -161,8 +482,10 @@ struct Page<T> {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Named {
+struct ListedObject {
     name: String,
+    #[serde(rename = "updated", deserialize_with = "modification_time")]
+    _updated: SystemTime,
 }
 
 /// An item of the `versions=true` listing.
@@ -278,40 +601,18 @@ impl Pages {
 }
 
 impl GcsBlobStore {
-    /// Opens a handle for `workspace` in `bucket`.
-    ///
-    /// `endpoint` is the service root, for example
-    /// `https://storage.googleapis.com/`. It must use HTTPS, except a loopback
-    /// host may use HTTP. `token` is sent as a bearer token and is never
-    /// logged or shown by `Debug`.
-    pub async fn open(
-        endpoint: Url,
-        bucket: &str,
-        workspace: WorkspaceId,
-        token: Option<String>,
-    ) -> Result<Self, BlobError> {
-        // Both checks come before any client or request.
-        validate_endpoint(&endpoint)?;
-        validate_bucket(bucket)?;
-        // TLS trust initialization can perform blocking OS I/O.
-        let client = tokio::task::spawn_blocking(|| {
-            Client::builder()
-                .no_proxy()
-                .redirect(reqwest::redirect::Policy::none())
+    /// Opens a workspace handle and checks the bucket's privacy and erasure
+    /// settings. The service endpoint uses HTTPS or loopback HTTP.
+    pub async fn open(config: GcsConfig) -> Result<Self, BlobError> {
+        validate_endpoint(&config.endpoint)?;
+        validate_bucket(&config.bucket)?;
+        let client = build_client(|builder| {
+            builder
                 .connect_timeout(Duration::from_secs(10))
                 .read_timeout(Duration::from_secs(60))
-                .build()
         })
-        .await
-        .map_err(|_| BlobError::Internal("blob storage client setup failed".to_owned()))?
-        .map_err(|_| BlobError::Internal("blob storage client setup failed".to_owned()))?;
-        let store = Self {
-            client,
-            endpoint,
-            bucket: bucket.to_owned(),
-            workspace,
-            token,
-        };
+        .await?;
+        let store = Self { client, config };
         store.check_permanent_erasure().await?;
         Ok(store)
     }
@@ -319,9 +620,9 @@ impl GcsBlobStore {
     /// Reads the bucket settings and refuses a bucket that keeps or holds
     /// deleted bytes, or that is not private (see `bucket_settings`).
     async fn check_permanent_erasure(&self) -> Result<bool, BlobError> {
-        let mut url = self.url(&["storage", "v1", "b", &self.bucket]);
+        let mut url = self.url(&["storage", "v1", "b", &self.config.bucket]);
         url.query_pairs_mut().append_pair("fields", BUCKET_FIELDS);
-        let response = self.send(self.client.get(url)).await?;
+        let response = self.send(Method::GET, url).await?;
         if response.status() != StatusCode::OK {
             return Err(status_error(response.status()));
         }
@@ -336,11 +637,11 @@ impl GcsBlobStore {
     }
 
     fn object_name(&self, key: &BlobKey) -> String {
-        format!("{}/{key}", self.workspace)
+        format!("{}/{key}", self.config.workspace)
     }
 
     fn url(&self, segments: &[&str]) -> Url {
-        let mut url = self.endpoint.clone();
+        let mut url = self.config.endpoint.clone();
         // `open` refuses an endpoint that cannot be a base. Each segment is
         // percent-encoded, `/` included.
         if let Ok(mut path) = url.path_segments_mut() {
@@ -351,15 +652,54 @@ impl GcsBlobStore {
 
     fn object_url(&self, key: &BlobKey) -> Url {
         let name = self.object_name(key);
-        self.url(&["storage", "v1", "b", &self.bucket, "o", &name])
+        self.url(&["storage", "v1", "b", &self.config.bucket, "o", &name])
     }
 
-    async fn send(&self, request: RequestBuilder) -> Result<Response, BlobError> {
-        let request = match &self.token {
-            Some(token) => request.bearer_auth(token),
-            None => request,
+    async fn send(&self, method: Method, url: Url) -> Result<Response, BlobError> {
+        self.send_with(|| std::future::ready(Ok(self.client.request(method.clone(), url.clone()))))
+            .await
+    }
+
+    async fn send_with<F>(&self, make_request: impl Fn() -> F + Send) -> Result<Response, BlobError>
+    where
+        F: Future<Output = Result<RequestBuilder, BlobError>> + Send,
+    {
+        let request = make_request().await?;
+        let Some(provider) = &self.config.tokens else {
+            return request.send().await.map_err(transport);
         };
-        request.send().await.map_err(transport)
+        let token_error = |_| unavailable("the blob storage credential is unavailable");
+        let token = provider.token(None).await.map_err(token_error)?;
+        let response = request
+            .bearer_auth(&*token.token)
+            .send()
+            .await
+            .map_err(transport)?;
+        if response.status() != StatusCode::UNAUTHORIZED {
+            return Ok(response);
+        }
+        let replacement = provider
+            .token(Some(token.generation))
+            .await
+            .map_err(token_error)?;
+        if token.token == replacement.token {
+            return Ok(response);
+        }
+        let request = make_request().await?;
+        let current = provider.token(None).await.map_err(token_error)?;
+        if token.token == current.token {
+            return Ok(response);
+        }
+        drop(response);
+        let response = request
+            .bearer_auth(&*current.token)
+            .send()
+            .await
+            .map_err(transport)?;
+        if response.status() == StatusCode::UNAUTHORIZED {
+            provider.invalidate(current.generation).await;
+        }
+        Ok(response)
     }
 
     /// Requests one page of the bucket's object listing.
@@ -368,7 +708,7 @@ impl GcsBlobStore {
         query: &[(&str, &str)],
         page_token: Option<&str>,
     ) -> Result<Response, BlobError> {
-        let mut url = self.url(&["storage", "v1", "b", &self.bucket, "o"]);
+        let mut url = self.url(&["storage", "v1", "b", &self.config.bucket, "o"]);
         {
             let mut pairs = url.query_pairs_mut();
             pairs.extend_pairs(query);
@@ -376,7 +716,7 @@ impl GcsBlobStore {
                 pairs.append_pair("pageToken", token);
             }
         }
-        self.send(self.client.get(url)).await
+        self.send(Method::GET, url).await
     }
 
     /// Reads one listing page: its items and the token of the next page.
@@ -480,7 +820,7 @@ impl GcsBlobStore {
     async fn media(&self, key: &BlobKey) -> Result<(Response, u64, Generation), BlobError> {
         let mut url = self.object_url(key);
         url.query_pairs_mut().append_pair("alt", "media");
-        let response = self.send(self.client.get(url)).await?;
+        let response = self.send(Method::GET, url).await?;
         match response.status() {
             StatusCode::OK => {}
             StatusCode::NOT_FOUND => return Err(BlobError::NotFound),
@@ -535,8 +875,8 @@ impl fmt::Debug for GcsBlobStore {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("GcsBlobStore")
-            .field("bucket", &self.bucket)
-            .field("workspace", &self.workspace)
+            .field("bucket", &self.config.bucket)
+            .field("workspace", &self.config.workspace)
             .finish_non_exhaustive()
     }
 }
@@ -548,22 +888,59 @@ impl BlobStore for GcsBlobStore {
         body: &mut (dyn AsyncRead + Send + Unpin),
         max_bytes: u64,
     ) -> Result<Staged, BlobError> {
-        let mut bytes = Vec::new();
-        body.take(max_bytes.saturating_add(1))
-            .read_to_end(&mut bytes)
-            .await
-            .map_err(|_| unavailable("blob staging read failed"))?;
-        let size = bytes.len() as u64;
-        if size > max_bytes {
-            return Err(BlobError::TooLarge { limit: max_bytes });
+        let directory = self.config.staging_dir.clone();
+        let file = tokio::task::spawn_blocking(move || {
+            let file = match directory {
+                Some(directory) => tempfile::tempfile_in(directory),
+                None => tempfile::tempfile(),
+            }
+            .map_err(|_| unavailable("blob staging file creation failed"))?;
+            #[cfg(unix)]
+            prepare_staging_file(&file)?;
+            Ok::<_, BlobError>(file)
+        })
+        .await
+        .map_err(|_| unavailable("blob staging task failed"))??;
+        #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+        let _ = tests::STAGING_INODE
+            .try_with(|inode| inode.set(file.metadata().ok().map(|meta| meta.ino())));
+        let mut file = File::from_std(file);
+        let mut reader = body.take(max_bytes.saturating_add(1));
+        let mut hasher = Sha256::new();
+        let mut crc32c = !0_u32;
+        let mut size = 0_u64;
+        let mut head = Vec::with_capacity(512);
+        let mut buffer = [0_u8; STAGING_CHUNK];
+        loop {
+            let read = reader
+                .read(&mut buffer)
+                .await
+                .map_err(|_| unavailable("blob staging read failed"))?;
+            if read == 0 {
+                break;
+            }
+            size = size
+                .checked_add(read as u64)
+                .filter(|size| *size <= max_bytes)
+                .ok_or(BlobError::TooLarge { limit: max_bytes })?;
+            let chunk = &buffer[..read];
+            file.write_all(chunk)
+                .await
+                .map_err(|_| unavailable("blob staging write failed"))?;
+            hasher.update(chunk);
+            crc32c = crc32c_update(crc32c, chunk);
+            head.extend_from_slice(&chunk[..read.min(512 - head.len())]);
         }
-        let sha256 = lower_hex(&Sha256::digest(&bytes));
-        let head = bytes[..bytes.len().min(512)].to_vec();
+        file.flush()
+            .await
+            .map_err(|_| unavailable("blob staging write failed"))?;
+        let sha256 = lower_hex(&hasher.finalize());
         let staged = GcsStaged {
-            endpoint: self.endpoint.clone(),
-            bucket: self.bucket.clone(),
-            workspace: self.workspace.clone(),
-            bytes,
+            endpoint: self.config.endpoint.clone(),
+            bucket: self.config.bucket.clone(),
+            workspace: self.config.workspace.clone(),
+            file: Arc::new(file.into_std().await),
+            crc32c: !crc32c,
         };
         Ok(Staged::new(size, sha256, head, staged))
     }
@@ -580,14 +957,13 @@ impl BlobStore for GcsBlobStore {
             endpoint,
             bucket,
             workspace,
-            bytes,
+            file,
+            crc32c,
         } = *staged;
         // The staged bytes belong to one endpoint, bucket and workspace.
-        if endpoint != self.endpoint
-            || bucket != self.bucket
-            || workspace != self.workspace
-            || size != bytes.len() as u64
-            || sha256 != lower_hex(&Sha256::digest(&bytes))
+        if endpoint != self.config.endpoint
+            || bucket != self.config.bucket
+            || workspace != self.config.workspace
         {
             return Err(BlobError::Corrupt("invalid staged blob".to_owned()));
         }
@@ -596,22 +972,29 @@ impl BlobStore for GcsBlobStore {
             size,
             sha256,
         };
-        // The bucket settings can change after `open`: check them before each upload.
-        self.check_permanent_erasure().await.map_err(retryable)?;
-        let crc32c = crc32c_base64(&bytes);
+        let crc32c = crc32c_base64(crc32c);
         let name = self.object_name(&blob.key);
-        let mut url = self.url(&["upload", "storage", "v1", "b", &self.bucket, "o"]);
+        let mut url = self.url(&["upload", "storage", "v1", "b", &self.config.bucket, "o"]);
         url.query_pairs_mut()
             .append_pair("uploadType", "media")
             .append_pair("name", &name)
             .append_pair("ifGenerationMatch", "0")
             .append_pair("fields", "name,generation,size,crc32c");
-        let request = self
-            .client
-            .post(url)
-            .header(CONTENT_TYPE, "application/octet-stream")
-            .body(bytes);
-        let response = self.send(request).await?;
+        let response = self
+            .send_with(|| {
+                let (file, blob, url) = (Arc::clone(&file), &blob, url.clone());
+                async move {
+                    verify_stage(Arc::clone(&file), blob).await?;
+                    self.check_permanent_erasure().await.map_err(retryable)?;
+                    Ok(self
+                        .client
+                        .post(url)
+                        .header(CONTENT_TYPE, "application/octet-stream")
+                        .header(CONTENT_LENGTH, size)
+                        .body(reqwest::Body::wrap_stream(staged_chunks(file, size))))
+                }
+            })
+            .await?;
         // An upload has no bucket-settings precondition, so each path checks
         // the settings again after the request. A failure leaves the object
         // for the store's reconciliation: another caller may already use it.
@@ -682,8 +1065,8 @@ impl BlobStore for GcsBlobStore {
     async fn stat_generation(&self, key: &BlobKey) -> Result<(BlobStat, Generation), BlobError> {
         let mut url = self.object_url(key);
         url.query_pairs_mut()
-            .append_pair("fields", "name,generation,size");
-        let response = self.send(self.client.get(url)).await?;
+            .append_pair("fields", "name,generation,size,updated");
+        let response = self.send(Method::GET, url).await?;
         match response.status() {
             StatusCode::OK => {}
             StatusCode::NOT_FOUND => return Err(BlobError::NotFound),
@@ -693,11 +1076,9 @@ impl BlobStore for GcsBlobStore {
         if reply.name != self.object_name(key) {
             return Err(unavailable("blob storage sent invalid object metadata"));
         }
-        // shortcut: no modification time, so the collector's age check never
-        // passes; parse `updated` when the hosted collector is wired.
         let stat = BlobStat {
             size: reply.size,
-            modified: None,
+            modified: Some(reply.updated),
         };
         Ok((stat, reply.generation))
     }
@@ -720,7 +1101,7 @@ impl BlobStore for GcsBlobStore {
         let mut url = self.object_url(key);
         url.query_pairs_mut()
             .append_pair("ifGenerationMatch", &generation.to_string());
-        let response = self.send(self.client.delete(url)).await?;
+        let response = self.send(Method::DELETE, url).await?;
         let outcome = match response.status() {
             StatusCode::NO_CONTENT => DeleteOutcome::Deleted,
             StatusCode::NOT_FOUND => DeleteOutcome::Gone,
@@ -747,7 +1128,7 @@ impl BlobStore for GcsBlobStore {
     }
 
     async fn list(&self, after: Option<&BlobKey>, limit: u32) -> Result<Vec<BlobKey>, BlobError> {
-        let workspace_prefix = format!("{}/", self.workspace);
+        let workspace_prefix = format!("{}/", self.config.workspace);
         let prefix = format!("{workspace_prefix}sha256/");
         let start = after.map(|key| self.object_name(key));
         let mut keys: Vec<BlobKey> = Vec::new();
@@ -756,7 +1137,7 @@ impl BlobStore for GcsBlobStore {
         let mut query = vec![
             ("prefix", prefix.as_str()),
             ("maxResults", max_results.as_str()),
-            ("fields", "nextPageToken,items(name)"),
+            ("fields", "nextPageToken,items(name,updated)"),
         ];
         if let Some(start) = &start {
             query.push(("startOffset", start.as_str()));
@@ -764,7 +1145,7 @@ impl BlobStore for GcsBlobStore {
         // The service may return a short page before the end; follow its token.
         while keys.len() < limit as usize {
             let (items, next) = self
-                .list_page::<Named>(&query, page_token.as_deref())
+                .list_page::<ListedObject>(&query, page_token.as_deref())
                 .await?;
             // `startOffset` is inclusive; unexpected names are skipped.
             keys.extend(
@@ -817,16 +1198,38 @@ fn validate_bucket(name: &str) -> Result<(), BlobError> {
     }
 }
 
-/// Accepts an HTTPS service root, or HTTP to a loopback host for tests, with
-/// no credentials, query or fragment.
-fn validate_endpoint(endpoint: &Url) -> Result<(), BlobError> {
-    let loopback = match endpoint.host() {
+async fn build_client(
+    configure: impl FnOnce(ClientBuilder) -> ClientBuilder + Send + 'static,
+) -> Result<Client, BlobError> {
+    // TLS trust initialization can perform blocking OS I/O.
+    let result = tokio::task::spawn_blocking(move || {
+        configure(
+            Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none()),
+        )
+        .build()
+    })
+    .await;
+    let setup_failed = || BlobError::Internal("blob storage client setup failed".to_owned());
+    result
+        .map_err(|_| setup_failed())?
+        .map_err(|_| setup_failed())
+}
+
+fn loopback_host(endpoint: &Url) -> bool {
+    match endpoint.host() {
         Some(Host::Domain(host)) => host == "localhost",
         Some(Host::Ipv4(address)) => IpAddr::V4(address).is_loopback(),
         Some(Host::Ipv6(address)) => IpAddr::V6(address).is_loopback(),
         None => false,
-    };
-    if !(endpoint.scheme() == "https" || (endpoint.scheme() == "http" && loopback))
+    }
+}
+
+/// Accepts an HTTPS service root or loopback HTTP, with no credentials, query
+/// or fragment.
+fn validate_endpoint(endpoint: &Url) -> Result<(), BlobError> {
+    if !(endpoint.scheme() == "https" || (endpoint.scheme() == "http" && loopback_host(endpoint)))
         || endpoint.cannot_be_a_base()
         || endpoint.query().is_some()
         || endpoint.fragment().is_some()
@@ -1093,16 +1496,104 @@ fn unix_nanos(text: &str) -> Option<u128> {
     Some(u128::try_from(local - offset).ok()? * 1_000_000_000 + nanos)
 }
 
+fn modification_time<'de, D: Deserializer<'de>>(input: D) -> Result<SystemTime, D::Error> {
+    let text = String::deserialize(input)?;
+    let time = unix_nanos(&text).and_then(|nanos| {
+        let seconds = u64::try_from(nanos / 1_000_000_000).ok()?;
+        let subsecond = u32::try_from(nanos % 1_000_000_000).ok()?;
+        UNIX_EPOCH.checked_add(Duration::new(seconds, subsecond))
+    });
+    time.ok_or_else(|| de::Error::custom("invalid object modification time"))
+}
+
+#[cfg(unix)]
+fn prepare_staging_file(file: &StdFile) -> Result<(), BlobError> {
+    file.set_permissions(std::fs::Permissions::from_mode(STAGING_MODE))
+        .map_err(|_| unavailable("blob staging file permission change failed"))?;
+    verify_staging_file(file)
+}
+
+#[cfg(unix)]
+fn verify_staging_file(file: &StdFile) -> Result<(), BlobError> {
+    let meta = file
+        .metadata()
+        .map_err(|_| unavailable("blob staging file metadata read failed"))?;
+    if meta.nlink() != 0 || meta.mode() & 0o777 != STAGING_MODE {
+        return Err(unavailable(
+            "blob staging file has invalid permissions or links",
+        ));
+    }
+    Ok(())
+}
+
+/// Reads from byte zero with an independent offset for each stream.
+fn staged_chunks(file: Arc<StdFile>, limit: u64) -> impl Stream<Item = io::Result<Vec<u8>>> {
+    stream::try_unfold((file, 0_u64), move |(file, offset)| async move {
+        if offset == limit {
+            return Ok(None);
+        }
+        let count = usize::try_from(limit - offset)
+            .unwrap_or(usize::MAX)
+            .min(STAGING_CHUNK);
+        let (file, bytes) = tokio::task::spawn_blocking(move || {
+            let mut bytes = vec![0; count];
+            let read = loop {
+                #[cfg(unix)]
+                let result = file.read_at(&mut bytes, offset);
+                #[cfg(windows)]
+                let result = file.seek_read(&mut bytes, offset);
+                match result {
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                    result => break result?,
+                }
+            };
+            bytes.truncate(read);
+            Ok::<_, io::Error>((file, bytes))
+        })
+        .await
+        .map_err(|_| io::Error::other("blob staging task failed"))??;
+        if bytes.is_empty() {
+            return Ok(None);
+        }
+        let next = offset + bytes.len() as u64;
+        Ok(Some((bytes, (file, next))))
+    })
+}
+
+async fn verify_stage(file: Arc<StdFile>, blob: &BlobRef) -> Result<(), BlobError> {
+    let chunks = staged_chunks(file, blob.size.saturating_add(1));
+    pin_mut!(chunks);
+    let mut hasher = Sha256::new();
+    let mut size = 0_u64;
+    while let Some(chunk) = chunks
+        .try_next()
+        .await
+        .map_err(|_| unavailable("blob staging read failed"))?
+    {
+        size += chunk.len() as u64;
+        hasher.update(&chunk);
+    }
+    if size != blob.size || lower_hex(&hasher.finalize()) != blob.sha256 {
+        return Err(BlobError::Corrupt("invalid staged blob".to_owned()));
+    }
+    Ok(())
+}
+
+/// Gives conformance fixtures a weak reference to the staged file handle.
+#[cfg(feature = "conformance")]
+pub fn fixture_gcs_staged_file(staged: &Staged) -> Option<std::sync::Weak<StdFile>> {
+    staged
+        .backend_ref::<GcsStaged>()
+        .map(|staged| Arc::downgrade(&staged.file))
+}
+
 /// The `crc32c` value that Cloud Storage reports for `bytes`, for fixtures.
 #[cfg(feature = "conformance")]
 pub fn fixture_crc32c(bytes: &[u8]) -> String {
-    crc32c_base64(bytes)
+    crc32c_base64(!crc32c_update(!0_u32, bytes))
 }
 
-/// Returns the base64 CRC32C (Castagnoli) of `bytes`, big-endian, as Cloud
-/// Storage reports it in `crc32c`.
-fn crc32c_base64(bytes: &[u8]) -> String {
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+fn crc32c_update(state: u32, bytes: &[u8]) -> u32 {
     const TABLE: [u32; 256] = {
         let mut table = [0_u32; 256];
         let mut index = 0_u32;
@@ -1122,9 +1613,14 @@ fn crc32c_base64(bytes: &[u8]) -> String {
         }
         table
     };
-    let crc = !bytes.iter().fold(!0_u32, |crc, &byte| {
+    bytes.iter().fold(state, |crc, &byte| {
         TABLE[((crc ^ u32::from(byte)) & 0xff) as usize] ^ (crc >> 8)
-    });
+    })
+}
+
+/// Encodes the big-endian Castagnoli checksum in the form Cloud Storage uses.
+fn crc32c_base64(crc: u32) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     crc.to_be_bytes()
         .chunks(3)
         .flat_map(|chunk| {
@@ -1168,21 +1664,139 @@ fn transport(error: reqwest::Error) -> BlobError {
 mod tests {
     use super::{
         BucketReply, Generation, Obj, ObjectMeta, Page, UploadReply, Version, bucket_settings,
-        crc32c_base64, http_date_nanos, parse_generation, soft_delete_policy_required, unix_nanos,
-        validate_bucket, validate_endpoint,
+        crc32c_base64, crc32c_update, http_date_nanos, parse_generation,
+        soft_delete_policy_required, unix_nanos, validate_bucket, validate_endpoint,
     };
     use serde_json::json;
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    tokio::task_local! {
+        pub(super) static STAGING_INODE: std::cell::Cell<Option<u64>>;
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn open_staging_handles(inode: u64) -> usize {
+        use std::os::unix::fs::MetadataExt;
+
+        std::fs::read_dir("/dev/fd")
+            .expect("open descriptors")
+            .filter_map(Result::ok)
+            .filter_map(|entry| entry.path().metadata().ok())
+            .filter(|meta| meta.is_file() && meta.nlink() == 0 && meta.ino() == inode)
+            .count()
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn cancelled_stage_releases_its_open_handle() {
+        use std::{cell::Cell, time::Duration};
+
+        use tokio::io::AsyncWriteExt;
+
+        let store = super::GcsBlobStore {
+            client: reqwest::Client::new(),
+            config: super::GcsConfig::without_auth(
+                "https://example.invalid/".parse().expect("endpoint"),
+                "fixture-bucket",
+                "workspace".parse().expect("workspace"),
+            ),
+        };
+        let (mut writer, mut reader) = tokio::io::duplex(16);
+        STAGING_INODE.scope(Cell::new(None), async {
+            let mut stage = Box::pin(crate::BlobStore::stage(&store, &mut reader, 64));
+            tokio::select! {
+                result = &mut stage => panic!("staging completed: {result:?}"),
+                written = tokio::time::timeout(Duration::from_secs(5), writer.write_all(&[0; 32])) => {
+                    written.expect("staging reads the input").expect("write to reader");
+                }
+            }
+            let inode = STAGING_INODE.with(|inode| inode.get().expect("staging inode"));
+            assert_eq!(open_staging_handles(inode), 1);
+            drop(stage);
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while open_staging_handles(inode) != 0 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("cancelled staging releases its file");
+            assert_eq!(open_staging_handles(inode), 0);
+        }).await;
+    }
+
+    #[tokio::test]
+    async fn stale_unauthorized_does_not_pause_refresh_for_the_current_token() {
+        use std::{
+            sync::Arc,
+            time::{Duration, Instant},
+        };
+
+        use super::{BearerTokenProvider, CachedToken, GcpMetadataTokenProvider};
+
+        let endpoint = "http://127.0.0.1/".parse().expect("metadata endpoint");
+        let provider = GcpMetadataTokenProvider::for_emulator(&endpoint)
+            .await
+            .expect("metadata provider");
+        let now = Instant::now();
+        let current = Arc::from("fixture-current");
+        let mut cache = provider.cached.lock().await;
+        cache.generation = 2;
+        cache.current = Some(CachedToken {
+            token: Arc::clone(&current),
+            refresh_at: now,
+            expires_at: now + Duration::from_secs(60),
+        });
+        drop(cache);
+        provider.invalidate(1).await;
+        let cache = provider.cached.lock().await;
+        assert_eq!(cache.retry_at, None);
+        assert!(
+            cache
+                .valid_at(now)
+                .is_some_and(|token| token.token == current),
+            "cached bearer stays the same"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn staging_guard_requires_unlinked_owner_only_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let linked = tempfile::NamedTempFile::new().expect("linked file");
+        linked
+            .as_file()
+            .set_permissions(std::fs::Permissions::from_mode(0o600))
+            .expect("owner-only mode");
+        let anonymous = tempfile::tempfile().expect("anonymous file");
+        anonymous
+            .set_permissions(std::fs::Permissions::from_mode(0o644))
+            .expect("readable mode");
+        let outcomes = [
+            super::verify_staging_file(linked.as_file()),
+            super::verify_staging_file(&anonymous),
+        ];
+        assert_eq!(
+            outcomes.map(|result| matches!(result, Err(crate::BlobError::Unavailable(_)))),
+            [true, true]
+        );
+
+        assert_eq!(super::prepare_staging_file(&anonymous), Ok(()));
+        assert_eq!(super::verify_staging_file(&anonymous), Ok(()));
+    }
 
     #[test]
     fn replies_are_objects_with_one_strict_generation_parser() {
         let meta = |body: &[u8]| serde_json::from_slice::<Obj<ObjectMeta>>(body).is_ok();
-        assert!(meta(br#"{"name":"n","generation":"7","size":"1"}"#));
+        assert!(meta(
+            br#"{"name":"n","generation":"7","size":"1","updated":"2026-01-01T00:00:00Z"}"#
+        ));
         for body in [
-            &br#"["n","7","1"]"#[..],
-            br#"{"name":"n","name":"n","generation":"7","size":"1"}"#,
-            br#"{"name":"n","generation":"7","size":"1","crc32c":"AAAAAA=="}"#,
-            br#"{"name":"n","generation":"0","size":"1"}"#,
-            br#"{"name":"n","generation":"+7","size":"1"}"#,
+            &br#"["n","7","1","2026-01-01T00:00:00Z"]"#[..],
+            br#"{"name":"n","name":"n","generation":"7","size":"1","updated":"2026-01-01T00:00:00Z"}"#,
+            br#"{"name":"n","generation":"7","size":"1","updated":"2026-01-01T00:00:00Z","crc32c":"AAAAAA=="}"#,
+            br#"{"name":"n","generation":"0","size":"1","updated":"2026-01-01T00:00:00Z"}"#,
+            br#"{"name":"n","generation":"+7","size":"1","updated":"2026-01-01T00:00:00Z"}"#,
         ] {
             assert!(!meta(body), "{}", String::from_utf8_lossy(body));
         }
@@ -1284,7 +1898,10 @@ mod tests {
         ] {
             assert_eq!(unix_nanos(text), None, "{text}");
         }
-        assert_eq!(crc32c_base64(b"123456789"), "4waSgw==");
+        assert_eq!(
+            crc32c_base64(!crc32c_update(!0_u32, b"123456789")),
+            "4waSgw=="
+        );
         let now = at("2026-06-01T00:00:00Z");
         let settings = |created: &str, effective: &str| {
             let bucket: BucketReply = serde_json::from_value(json!({ "timeCreated": created,

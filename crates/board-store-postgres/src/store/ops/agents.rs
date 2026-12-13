@@ -1,0 +1,179 @@
+use board_core::{
+    Agent, AgentId, AgentKind, AgentLookup, AgentPatch, AgentRef, AgentState,
+    DeliveryChannelRegistration, EventBody, Timestamp,
+};
+use board_store::StoreError;
+
+use super::{Conn, Mutation, Result, get_agent, members};
+use crate::store::db::{col, deferred, encode, enum_text, invalid};
+
+pub(super) fn is_active(agent: &Agent, at: Timestamp) -> bool {
+    agent.state == AgentState::Active && agent.expires_at.is_none_or(|expiry| expiry > at)
+}
+
+pub(super) fn resolve_parent(
+    c: &mut Conn<'_, '_>,
+    lookup: &AgentLookup,
+    at: Timestamp,
+) -> Result<AgentRef> {
+    let invalid_parent = || invalid("parent must name an existing active agent");
+    let agent = get_agent(c, lookup).map_err(|err| match err {
+        StoreError::NotFound { .. } => invalid_parent(),
+        other => other,
+    })?;
+    if !is_active(&agent, at) {
+        return Err(invalid_parent());
+    }
+    Ok(AgentRef::from(&agent))
+}
+
+pub(super) fn expiry(at: Timestamp, ttl_secs: u64) -> Result<Timestamp> {
+    let lifetime = i64::try_from(ttl_secs)
+        .ok()
+        .and_then(|ttl| ttl.checked_mul(1_000))
+        .ok_or_else(|| invalid("ttl_secs is too large"))?;
+    at.0.checked_add(lifetime)
+        .map(Timestamp)
+        .ok_or_else(|| invalid("expires_at is out of range"))
+}
+
+fn save_agent(c: &mut Conn<'_, '_>, agent: &Agent) -> Result<()> {
+    c.exec(
+        "UPDATE @.agents SET display_name=$2,harness=$3,harness_ref=$4,state=$5,last_seen_at=$6,data=$7 WHERE id=$1",
+        &[&agent.id.to_string(), &agent.display_name, &agent.harness.map(|h| enum_text(&h)).transpose()?,
+          &agent.harness_ref.as_ref().map(String::as_bytes), &enum_text(&agent.state)?,
+          &agent.last_seen_at.map(|at| at.0), &encode(agent)?],
+    )?;
+    Ok(())
+}
+
+pub(in crate::store) fn next_agent_expiry(c: &mut Conn<'_, '_>) -> Result<Option<Timestamp>> {
+    let row = c.row(
+        "SELECT min(expires_at) FROM @.agents WHERE state='active' AND expires_at IS NOT NULL",
+        &[],
+    )?;
+    Ok(col::<Option<i64>>(&row, 0)?.map(Timestamp))
+}
+
+pub(in crate::store) fn touch_agent(m: &mut Mutation<'_, '_>, id: AgentId) -> Result<()> {
+    let mut agent: Agent = m.c.data("agents", id, "agent")?;
+    if agent.last_seen_at.is_none_or(|seen| seen < m.ctx.now) {
+        agent.last_seen_at = Some(m.ctx.now);
+        save_agent(&mut m.c, &agent)?;
+    }
+    Ok(())
+}
+
+pub(in crate::store) fn update_agent(
+    m: &mut Mutation<'_, '_>,
+    (id, patch): (AgentId, AgentPatch),
+) -> Result<Agent> {
+    let patch = patch.validate().map_err(invalid)?;
+    let mut agent: Agent = m.c.data("agents", id, "agent")?;
+    let old = agent.clone();
+    if let Some(channels) = patch.delivery_channels {
+        if !m.ctx.actor.is_local_admin() {
+            return Err(invalid("delivery channels require the local administrator"));
+        }
+        if agent
+            .delivery_channels
+            .iter()
+            .map(|channel| &channel.registration)
+            .ne(&channels)
+        {
+            return Err(deferred("delivery channel changes"));
+        }
+    }
+    if let Some(value) = patch.display_name {
+        agent.display_name = value;
+    }
+    if let Some(value) = patch.harness {
+        agent.harness = value;
+    }
+    if let Some(value) = patch.harness_ref {
+        if !m.ctx.actor.is_local_admin()
+            && agent.delivery_channels.iter().any(|channel| {
+                matches!(&channel.registration, DeliveryChannelRegistration::Exec { argv, .. }
+                if argv.iter().any(|arg| arg.contains("{session}")))
+            })
+        {
+            return Err(StoreError::LocalAdminRequired);
+        }
+        agent.harness_ref = value;
+    }
+    if let Some(prefs) = patch.delivery_prefs {
+        agent.delivery_prefs = prefs.apply(&agent.delivery_prefs).map_err(invalid)?;
+        if agent.delivery_prefs.digest_secs != old.delivery_prefs.digest_secs && m.c.flag(
+            "SELECT EXISTS(SELECT 1 FROM @.delivery_channels c JOIN @.deliveries d ON d.channel_id=c.id \
+             WHERE c.agent=$1 AND d.lane='digest' AND d.state='pending' AND d.batch_key IS NULL)",
+            &[&id.to_string()],
+        )? {
+            return Err(deferred("reschedule pending digests"));
+        }
+    }
+    if agent != old {
+        save_agent(&mut m.c, &agent)?;
+        m.emit(
+            None,
+            EventBody::AgentUpdated {
+                agent: agent.clone(),
+            },
+        )?;
+    }
+    Ok(agent)
+}
+
+pub(in crate::store) fn disable_agent(m: &mut Mutation<'_, '_>, id: AgentId) -> Result<Agent> {
+    let mut agent: Agent = m.c.data("agents", id, "agent")?;
+    if agent.state == AgentState::Disabled {
+        return Ok(agent);
+    }
+    let id_text = id.to_string();
+    if m.c.flag(
+        "SELECT EXISTS(SELECT 1 FROM @.items WHERE owner=$1)",
+        &[&id_text],
+    )? {
+        return Err(deferred("release owned items"));
+    }
+    if m.c.flag(
+        "SELECT EXISTS(SELECT 1 FROM @.delivery_channels c JOIN @.deliveries d ON d.channel_id=c.id \
+         WHERE c.agent=$1 AND d.state IN ('pending','retrying','in_flight'))", &[&id_text],
+    )? {
+        return Err(deferred("cancel agent deliveries"));
+    }
+    agent.state = AgentState::Disabled;
+    save_agent(&mut m.c, &agent)?;
+    members::promote_admins(m, id)?;
+    m.emit(
+        None,
+        EventBody::AgentUpdated {
+            agent: agent.clone(),
+        },
+    )?;
+    Ok(agent)
+}
+
+pub(in crate::store) fn expire_agents(
+    m: &mut Mutation<'_, '_>,
+    limit: u32,
+) -> Result<Vec<AgentId>> {
+    let ids = m.c.rows(
+        "SELECT id FROM @.agents WHERE state='active' AND expires_at<=$1 ORDER BY expires_at,id LIMIT $2",
+        &[&m.ctx.now.0, &i64::from(limit)],
+    )?.iter().map(|row| col::<&str>(row, 0)?.parse().map_err(invalid)).collect::<Result<Vec<_>>>()?;
+    for &id in &ids {
+        let agent = disable_agent(m, id)?;
+        if agent.kind != AgentKind::Human
+            && m.c.flag(
+                "SELECT EXISTS(SELECT 1 FROM @.items WHERE waiting_on=$1)",
+                &[&id.to_string()],
+            )?
+        {
+            return Err(deferred("mark expired waits"));
+        }
+        for board in members::agent_boards(&mut m.c, id, false)? {
+            members::remove_membership(m, board, AgentRef::from(&agent), false, false)?;
+        }
+    }
+    Ok(ids)
+}

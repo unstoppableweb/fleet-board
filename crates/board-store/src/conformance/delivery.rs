@@ -1077,7 +1077,13 @@ pub async fn delivery_probe_claim_race_contract(store: Arc<dyn Store>) -> CaseRe
             &admin(2),
             id,
             AgentPatch {
-                delivery_channels: Some(vec![channel(), channel(), channel()]),
+                delivery_channels: Some(vec![
+                    channel(),
+                    channel(),
+                    channel(),
+                    channel(),
+                    channel(),
+                ]),
                 ..AgentPatch::default()
             },
         )
@@ -1086,12 +1092,12 @@ pub async fn delivery_probe_claim_race_contract(store: Arc<dyn Store>) -> CaseRe
         .get_agent(&AgentLookup::Id(id))
         .await?
         .delivery_channels;
-    assert_eq!(channels.len(), 3);
+    assert_eq!(channels.len(), 5);
     for round in 0..3 {
         let now = 10 + round * 10;
         send(store.as_ref(), &at(&owner, now)).await?;
         let mut claimed = std::collections::BTreeSet::new();
-        for _ in 0..3 {
+        for _ in 0..5 {
             let batch = store
                 .claim_delivery(Timestamp(now), &crate::ChannelExclusion::new())
                 .await?
@@ -1101,7 +1107,7 @@ pub async fn delivery_probe_claim_race_contract(store: Arc<dyn Store>) -> CaseRe
                 .finish_delivery(&batch, DeliveryOutcome::Dead, Timestamp(now + 1))
                 .await?;
         }
-        assert_eq!(claimed.len(), 3);
+        assert_eq!(claimed.len(), 5);
     }
     let due = store
         .get_agent(&AgentLookup::Id(id))
@@ -1110,7 +1116,7 @@ pub async fn delivery_probe_claim_race_contract(store: Arc<dyn Store>) -> CaseRe
         .iter()
         .map(|channel| channel.next_probe_at)
         .collect::<Vec<_>>();
-    assert_eq!(due.len(), 3);
+    assert_eq!(due.len(), 5);
     assert!(due.iter().all(Option::is_some));
     let now = due[0]
         .ok_or_else(|| crate::StoreError::Internal("degraded channel has no probe time".into()))?
@@ -1118,16 +1124,18 @@ pub async fn delivery_probe_claim_race_contract(store: Arc<dyn Store>) -> CaseRe
     let mut claimers = tokio::task::JoinSet::new();
     for _ in 0..8 {
         let store = Arc::clone(&store);
-        claimers.spawn(async move { store.claim_channel_probes(Timestamp(now), None, 3).await });
+        claimers.spawn(async move { store.claim_channel_probes(Timestamp(now), None, 2).await });
     }
     let mut claimed = std::collections::BTreeMap::<String, u32>::new();
     while let Some(result) = claimers.join_next().await {
         let probes = result.map_err(|error| crate::StoreError::Internal(error.to_string()))??;
+        // More channels are due than one caller asked for: no caller gets more.
+        assert!(probes.len() <= 2);
         for probe in probes {
             *claimed.entry(probe.channel.id).or_default() += 1;
         }
     }
-    assert_eq!(claimed.len(), 3);
+    assert_eq!(claimed.len(), 5);
     assert!(claimed.values().all(|count| *count == 1));
     Ok(())
 }

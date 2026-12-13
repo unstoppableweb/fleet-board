@@ -74,6 +74,7 @@ impl Workspace {
                  END $$; \
                  ALTER ROLE {runtime} SET log_parameter_max_length = 0; \
                  ALTER ROLE {runtime} SET log_parameter_max_length_on_error = 0; \
+                 ALTER ROLE {runtime} SET debug_print_plan = off; \
                  CREATE SCHEMA {schema} AUTHORIZATION {migrator}; \
                  SET LOCAL ROLE {migrator}; \
                  CREATE TABLE {schema}.migration_lock (); RESET ROLE; \
@@ -108,6 +109,32 @@ impl Workspace {
     /// Grants runtime access to the ported tables after migration. The
     /// runtime role can read `meta` but cannot change it.
     pub(crate) fn grant_runtime_access(&self) -> Result<(), String> {
+        self.grant_v3_runtime_access()?;
+        self.migrator()?
+            .batch_execute(&format!(
+                "GRANT SELECT, INSERT, UPDATE, DELETE ON
+                     {schema}.attachments, {schema}.blob_erasures, {schema}.comments,
+                     {schema}.item_relations, {schema}.item_subscribers, {schema}.items TO {runtime};
+                 GRANT SELECT, INSERT, UPDATE ON
+                     {schema}.blob_states, {schema}.mention_events, {schema}.mention_sources,
+                     {schema}.wiki_pages, {schema}.wiki_vault_usage TO {runtime};
+                 GRANT SELECT, INSERT, DELETE ON
+                     {schema}.comment_reaction_notices, {schema}.comment_reactions,
+                     {schema}.comment_revisions, {schema}.comment_thread_participants,
+                     {schema}.item_description_revisions, {schema}.item_fields, {schema}.item_labels,
+                     {schema}.item_links, {schema}.item_pull_requests, {schema}.mentions,
+                     {schema}.task_deps, {schema}.wiki_revisions TO {runtime};
+                 GRANT SELECT, INSERT ON
+                     {schema}.blob_erasure_sources, {schema}.item_aliases,
+                     {schema}.item_key_aliases TO {runtime};",
+                schema = self.schema,
+                runtime = self.runtime,
+            ))
+            .map_err(safe("grant version 5 runtime access"))
+    }
+
+    /// Grants the runtime access needed by tests that start at version 3 or 4.
+    pub(crate) fn grant_v3_runtime_access(&self) -> Result<(), String> {
         self.migrator()?
             .batch_execute(&format!(
                 "GRANT SELECT ON {schema}.agents, {schema}.board_aliases, {schema}.board_members, \
@@ -125,13 +152,20 @@ impl Workspace {
             .map_err(safe("grant runtime access"))
     }
 
-    /// Grants the runtime role the table writes that `PgStore` makes so far.
+    /// Grants the runtime role the table writes that `PgStore` makes.
     pub(crate) fn grant_store_access(&self) -> Result<(), String> {
         self.grant_runtime_access()?;
         self.migrator()?
             .batch_execute(&format!(
-                "GRANT INSERT, UPDATE, DELETE ON {schema}.settings, {schema}.idempotency, \
-                     {schema}.board_members, {schema}.statuses, {schema}.instruction_revisions \
+                "REVOKE INSERT, UPDATE, DELETE ON {schema}.agents, {schema}.events, \
+                     {schema}.messages, {schema}.inbox_events, {schema}.boards, \
+                     {schema}.board_aliases FROM {runtime}; \
+                 GRANT INSERT ON {schema}.events, {schema}.instruction_revisions TO {runtime}; \
+                 GRANT INSERT, UPDATE ON {schema}.agents, {schema}.boards, {schema}.settings \
+                     TO {runtime}; \
+                 GRANT INSERT, DELETE ON {schema}.board_aliases, {schema}.idempotency TO {runtime}; \
+                 GRANT INSERT, UPDATE, DELETE ON {schema}.board_members, {schema}.statuses, \
+                     {schema}.board_watches, {schema}.labels \
                      TO {runtime};",
                 schema = self.schema,
                 runtime = self.runtime,

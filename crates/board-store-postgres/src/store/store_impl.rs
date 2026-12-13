@@ -1,7 +1,4 @@
-//! `Store` for [`PgStore`]. This backend has agent registration and lookup,
-//! settings reads, boards, statuses, self-membership, the event log and idempotent replay. Every
-//! other method returns `StoreError::Internal` ("not yet implemented") until
-//! a later change adds it.
+//! Store methods run through the PostgreSQL pool and workspace transactions.
 
 use std::{
     collections::{BTreeSet, HashSet},
@@ -13,11 +10,12 @@ use std::{
 use async_trait::async_trait;
 use board_core::{
     ActivityQuery, ActivitySince, Agent, AgentId, AgentLookup, AgentPatch, AnswerWait, Attachment,
-    AttachmentId, BlobDigest, Board, BoardId, BoardRef, BoardSlug, Comment, CommentBody, CommentId,
-    CommentKind, Cursor, DescriptionRevision, Event, Fingerprint, IdempotencyKey, ItemBoardMoved,
-    ItemCard, ItemDetail, ItemId, ItemKind, ItemRef, Label, LabelId, LabelRef, MentionListItem,
-    NewAgent, Page, PageRequest, ProjectId, RelationRecord, Status, StatusId, StatusMessage,
-    StatusRef, StoreId, Timestamp, TokenDigest,
+    AttachmentId, BlobDigest, Board, BoardId, BoardMember, BoardRef, BoardRole, BoardSlug,
+    BoardWatch, BoardWatchLevel, Comment, CommentBody, CommentId, CommentKind, Cursor,
+    DescriptionRevision, Event, Fingerprint, IdempotencyKey, ItemBoardMoved, ItemCard, ItemDetail,
+    ItemId, ItemKind, ItemRef, Label, LabelId, LabelRef, MentionListItem, NewAgent, Page,
+    PageRequest, ProjectId, RelationRecord, Status, StatusId, StatusMessage, StatusRef, StoreId,
+    Timestamp, TokenDigest,
     input::{
         BoardPatch, ClaimItem, ClaimNext, ItemPatch, ItemQuery, LabelPatch, MarkDuplicate, MoveTo,
         NewBoard, NewItem, NewLabel, NewStatus, Precondition, ReleaseItem, SetOwner, StatusPatch,
@@ -33,10 +31,13 @@ use board_store::{
     StoredResult, WaitAnswered, WriteCtx, Written,
 };
 
+use board_store::write_scope;
+
 use super::{
     PgStore, Result,
     db::{self, deferred},
-    ops,
+    hosted,
+    ops::{self, agents, labels, members},
 };
 
 #[async_trait]
@@ -57,6 +58,7 @@ impl Store for PgStore {
         filter: &EventFilter,
         limit: u32,
     ) -> Result<Vec<Arc<Event>>> {
+        db::check_event_filter(filter)?;
         let (cursor, filter) = (*cursor, filter.clone());
         self.read(move |c, store| {
             db::check_cursor(c, store, &cursor)?;
@@ -70,6 +72,7 @@ impl Store for PgStore {
         filter: &EventFilter,
         limit: u32,
     ) -> Result<Vec<Arc<Event>>> {
+        db::check_event_filter(filter)?;
         let (cursor, filter) = (*cursor, filter.clone());
         let budget = Duration::from_millis(board_core::limits::QUERY_PAGE_BUDGET_MS);
         self.lease(Some(budget), move |c, store| {
@@ -86,6 +89,10 @@ impl Store for PgStore {
         fingerprint: &Fingerprint,
         now: Timestamp,
     ) -> Result<Option<StoredResult>> {
+        // Hosted mode: only the scoped lookup, which checks access again.
+        if self.grants_only() {
+            return Err(write_scope::missing_scope());
+        }
         let input = (
             agent,
             key.clone(),
@@ -103,10 +110,32 @@ impl Store for PgStore {
         now: Timestamp,
     ) -> Result<Option<String>> {
         let key = key.clone();
+        let scope = self.scope()?;
         self.read(move |c, _| {
+            if let Some(scope) = &scope {
+                scope.check_agent(agent)?;
+                hosted::authorize(c, agent, scope)?;
+            }
             ops::idempotency_row(c, agent, &key, now)?
                 .map(|row| db::col(&row, 0))
                 .transpose()
+        })
+        .await
+    }
+    fn admin_grants_only(&self) -> bool {
+        self.grants_only()
+    }
+    fn set_admin_grants_only(&self, enabled: bool) {
+        self.set_grants_only(enabled);
+    }
+    async fn lookup_scoped_idempotency(&self, ctx: &WriteCtx) -> Result<Option<StoredResult>> {
+        let ctx = ctx.clone();
+        let scope = write_scope::capture().ok_or_else(write_scope::missing_scope)?;
+        self.read(move |c, _| {
+            db::authorize_write(c, &ctx)?;
+            let member = ctx.actor.id().ok_or(StoreError::Unauthorized)?;
+            scope.check_agent(member)?;
+            hosted::replay(c, member, &ctx, &scope)
         })
         .await
     }
@@ -140,7 +169,22 @@ impl Store for PgStore {
         })
         .await
     }
-    #[rustfmt::skip]    async fn list_agents_filtered(&self, query: AgentListQuery) -> Result<Page<Agent>> { self.read(move |c, store| ops::agent_page(c, store, &query)) .await }
+    async fn list_agents_filtered(&self, query: AgentListQuery) -> Result<Page<Agent>> {
+        self.list_agents_filtered_scoped(query, None).await
+    }
+    async fn list_agents_filtered_scoped(
+        &self,
+        query: AgentListQuery,
+        member: Option<AgentId>,
+    ) -> Result<Page<Agent>> {
+        self.read(move |c, store| {
+            if let (Some(board), Some(member)) = (query.board, member) {
+                hosted::board(c, &BoardRef::Id(board), member)?;
+            }
+            ops::agent_page(c, store, &query)
+        })
+        .await
+    }
     #[rustfmt::skip]    async fn rotate_agent_token(&self, ctx: &WriteCtx, agent: AgentId, digest: TokenDigest) -> Result<Written<Agent>> { self.write(ctx, (agent, digest), ops::rotate_agent_token) .await }
 
     async fn get_settings(&self) -> Result<Snapshot<board_core::Settings>> {
@@ -154,8 +198,24 @@ impl Store for PgStore {
     }
 
     async fn resolve_board(&self, board: &BoardRef) -> Result<BoardId> {
-        let board = board.clone();
-        self.read(move |c, _| ops::resolve_board(c, &board)).await
+        let reference = board.clone();
+        // A hosted dispatch resolves for its member only and records the
+        // binding, which the write checks again.
+        let Some(member) = write_scope::agent() else {
+            return self
+                .read(move |c, _| ops::resolve_board(c, &reference))
+                .await;
+        };
+        let id = self
+            .read(move |c, _| hosted::board(c, &reference, member))
+            .await?;
+        write_scope::record_board(board.clone(), id);
+        Ok(id)
+    }
+    async fn resolve_board_for_member(&self, board: &BoardRef, member: AgentId) -> Result<BoardId> {
+        let reference = board.clone();
+        self.read(move |c, _| hosted::board(c, &reference, member))
+            .await
     }
     async fn resolve_status(
         &self,
@@ -164,8 +224,15 @@ impl Store for PgStore {
         status: &StatusRef,
     ) -> Result<StatusId> {
         let status = status.clone();
-        self.read(move |c, _| ops::resolve_status(c, board, kind, &status))
-            .await
+        let scope = write_scope::capture().zip(write_scope::agent());
+        self.read(move |c, _| {
+            if let Some((scope, member)) = &scope {
+                hosted::authorize(c, *member, scope)?;
+                hosted::board(c, &BoardRef::Id(board), *member)?;
+            }
+            ops::resolve_status(c, board, kind, &status)
+        })
+        .await
     }
     async fn get_board(&self, board: BoardId) -> Result<Snapshot<BoardWithStatuses>> {
         self.read(move |c, store| {
@@ -207,13 +274,193 @@ impl Store for PgStore {
     #[rustfmt::skip]    async fn reorder_statuses(&self, ctx: &WriteCtx, board: BoardId, kind: ItemKind, ids: Vec<StatusId>) -> Result<Written<Vec<Status>>> { self.write(ctx, (board, kind, ids), ops::reorder_statuses) .await }
     #[rustfmt::skip]    async fn delete_status(&self, ctx: &WriteCtx, status: StatusId, move_to: Option<StatusId>) -> Result<Written<u64>> { self.write(ctx, (status, move_to), ops::delete_status).await }
 
-    // --- Not yet implemented in this backend: one line per method. ------
-    #[rustfmt::skip]    async fn list_members(&self, _board: BoardId, _page: PageRequest) -> Result<Page<board_core::BoardMember>> { Err(deferred("list_members")) }
-    #[rustfmt::skip]    async fn next_agent_expiry(&self) -> Result<Option<Timestamp>> { Err(deferred("next_agent_expiry")) }
-    #[rustfmt::skip]    async fn touch_agent(&self, _agent: AgentId, _now: Timestamp) -> Result<()> { Err(deferred("touch_agent")) }
-    #[rustfmt::skip]    async fn update_agent(&self, _ctx: &WriteCtx, _agent: AgentId, _patch: AgentPatch) -> Result<Written<Agent>> { Err(deferred("update_agent")) }
-    #[rustfmt::skip]    async fn release_board_alias(&self, _ctx: &WriteCtx, _board: BoardId, _alias: BoardSlug) -> Result<Written<BoardWithStatuses>> { Err(deferred("release_board_alias")) }
-    #[rustfmt::skip]    async fn set_settings(&self, _ctx: &WriteCtx, _patch: board_core::SettingsPatch) -> Result<Written<board_core::Settings>> { Err(deferred("set_settings")) }
+    async fn next_agent_expiry(&self) -> Result<Option<Timestamp>> {
+        self.read(|c, _| agents::next_agent_expiry(c)).await
+    }
+    async fn touch_agent(&self, agent: AgentId, now: Timestamp) -> Result<()> {
+        let ctx = WriteCtx {
+            actor: board_core::ActorRef::LocalAdmin,
+            now,
+            idempotency: None,
+            surface: None,
+        };
+        self.write(&ctx, agent, agents::touch_agent)
+            .await
+            .map(|written| written.value)
+    }
+    async fn update_agent(
+        &self,
+        ctx: &WriteCtx,
+        agent: AgentId,
+        patch: AgentPatch,
+    ) -> Result<Written<Agent>> {
+        self.write(ctx, (agent, patch), agents::update_agent).await
+    }
+    async fn disable_agent(&self, ctx: &WriteCtx, agent: AgentId) -> Result<Written<Agent>> {
+        self.write(ctx, agent, agents::disable_agent).await
+    }
+    async fn expire_agents(&self, ctx: &WriteCtx, limit: u32) -> Result<Written<Vec<AgentId>>> {
+        self.write(ctx, limit, agents::expire_agents).await
+    }
+    async fn release_board_alias(
+        &self,
+        ctx: &WriteCtx,
+        board: BoardId,
+        alias: BoardSlug,
+    ) -> Result<Written<BoardWithStatuses>> {
+        self.write(ctx, (board, alias), ops::release_board_alias)
+            .await
+    }
+    async fn set_settings(
+        &self,
+        ctx: &WriteCtx,
+        patch: board_core::SettingsPatch,
+    ) -> Result<Written<board_core::Settings>> {
+        self.write(ctx, patch, |m, patch| ops::set_settings(m, &patch))
+            .await
+    }
+    async fn list_members(&self, board: BoardId, page: PageRequest) -> Result<Page<BoardMember>> {
+        self.list_members_scoped(board, page, None).await
+    }
+    async fn list_members_scoped(
+        &self,
+        board: BoardId,
+        page: PageRequest,
+        reader: Option<AgentId>,
+    ) -> Result<Page<BoardMember>> {
+        self.read(move |c, store| members::list_members(c, store, board, &page, reader))
+            .await
+    }
+    async fn add_member(
+        &self,
+        ctx: &WriteCtx,
+        board: BoardId,
+        agent: AgentLookup,
+        role: Option<BoardRole>,
+    ) -> Result<Written<BoardMember>> {
+        self.write(ctx, (board, agent, role), members::add_member)
+            .await
+    }
+    async fn remove_member(
+        &self,
+        ctx: &WriteCtx,
+        board: BoardId,
+        agent: AgentLookup,
+        release: bool,
+    ) -> Result<Written<()>> {
+        self.write(ctx, (board, agent, release), members::remove_member)
+            .await
+    }
+    async fn set_member_role(
+        &self,
+        ctx: &WriteCtx,
+        board: BoardId,
+        agent: AgentLookup,
+        role: BoardRole,
+    ) -> Result<Written<BoardMember>> {
+        self.write(ctx, (board, agent, role), members::set_member_role)
+            .await
+    }
+    async fn agents_sharing_a_board(
+        &self,
+        caller: AgentId,
+        targets: &[AgentId],
+    ) -> Result<HashSet<AgentId>> {
+        if targets.is_empty() {
+            return Ok(HashSet::new());
+        }
+        let targets: Vec<_> = targets.iter().map(ToString::to_string).collect();
+        let budget = Duration::from_millis(board_core::limits::QUERY_PAGE_BUDGET_MS);
+        self.lease(Some(budget), move |c, _| {
+            members::agents_sharing_a_board(c, caller, &targets)
+        })
+        .await
+    }
+    async fn list_members_with_presence(
+        &self,
+        query: MemberListQuery,
+    ) -> Result<Page<BoardMember>> {
+        self.list_members_with_presence_scoped(query, None).await
+    }
+    async fn list_members_with_presence_scoped(
+        &self,
+        query: MemberListQuery,
+        reader: Option<AgentId>,
+    ) -> Result<Page<BoardMember>> {
+        let budget = Duration::from_millis(board_core::limits::QUERY_PAGE_BUDGET_MS);
+        self.lease(Some(budget), move |c, store| {
+            members::list_members_with_presence(c, store, &query, reader)
+        })
+        .await
+    }
+    async fn watch_board(
+        &self,
+        ctx: &WriteCtx,
+        board: BoardId,
+        level: BoardWatchLevel,
+    ) -> Result<Written<BoardWatch>> {
+        self.write(ctx, (board, level), members::watch_board).await
+    }
+    async fn unwatch_board(&self, ctx: &WriteCtx, board: BoardId) -> Result<Written<()>> {
+        self.write(ctx, board, members::unwatch_board).await
+    }
+    async fn list_board_watches(
+        &self,
+        agent: AgentId,
+        page: PageRequest,
+    ) -> Result<Page<BoardWatch>> {
+        self.read(move |c, store| members::list_board_watches(c, store, agent, &page))
+            .await
+    }
+    async fn resolve_label(&self, board: BoardId, label: &LabelRef) -> Result<LabelId> {
+        let label = label.clone();
+        let scope = write_scope::capture().zip(write_scope::agent());
+        self.read(move |c, _| {
+            if let Some((scope, member)) = &scope {
+                hosted::authorize(c, *member, scope)?;
+                hosted::board(c, &BoardRef::Id(board), *member)?;
+            }
+            labels::resolve_label(c, board, &label)
+        })
+        .await
+    }
+    async fn create_label(
+        &self,
+        ctx: &WriteCtx,
+        board: BoardId,
+        label: NewLabel,
+    ) -> Result<Written<Label>> {
+        self.write(ctx, (board, label), labels::create_label).await
+    }
+    async fn list_labels(&self, board: BoardId, page: PageRequest) -> Result<Page<Label>> {
+        self.read(move |c, store| labels::list_labels(c, store, board, &page))
+            .await
+    }
+    async fn list_labels_for_member(
+        &self,
+        board: BoardId,
+        page: PageRequest,
+        member: AgentId,
+    ) -> Result<Page<Label>> {
+        self.read(move |c, store| {
+            hosted::board(c, &BoardRef::Id(board), member)?;
+            labels::list_labels(c, store, board, &page)
+        })
+        .await
+    }
+    async fn update_label(
+        &self,
+        ctx: &WriteCtx,
+        label: LabelId,
+        patch: LabelPatch,
+    ) -> Result<Written<Label>> {
+        self.write(ctx, (label, patch), labels::update_label).await
+    }
+    async fn delete_label(&self, ctx: &WriteCtx, label: LabelId) -> Result<Written<()>> {
+        self.write(ctx, label, labels::delete_label).await
+    }
+
+    // Operations outside the PostgreSQL store surface.
     #[rustfmt::skip]    async fn claim_delivery(&self, _now: Timestamp, _excluded: &ChannelExclusion) -> Result<Option<DeliveryBatch>> { Err(deferred("claim_delivery")) }
     #[rustfmt::skip]    async fn finish_delivery_with_failure(&self, _batch: &DeliveryBatch, _outcome: DeliveryOutcome, _failure: Option<board_core::DeliveryFailure>, _now: Timestamp) -> Result<()> { Err(deferred("finish_delivery_with_failure")) }
     #[rustfmt::skip]    async fn delivery_is_current(&self, _batch: &DeliveryBatch) -> Result<bool> { Err(deferred("delivery_is_current")) }
@@ -234,26 +481,11 @@ impl Store for PgStore {
     #[rustfmt::skip]    async fn unread_count(&self, _agent: AgentId) -> Result<u64> { Err(deferred("unread_count")) }
     #[rustfmt::skip]    async fn inbox_counts(&self, _agent: AgentId) -> Result<InboxCounts> { Err(deferred("inbox_counts")) }
     #[rustfmt::skip]    async fn inbox_after(&self, _agent: AgentId, _cursor: &Cursor, _limit: u32) -> Result<Vec<Arc<board_core::InboxEvent>>> { Err(deferred("inbox_after")) }
-    #[rustfmt::skip]    async fn disable_agent(&self, _ctx: &WriteCtx, _agent: AgentId) -> Result<Written<Agent>> { Err(deferred("disable_agent")) }
-    #[rustfmt::skip]    async fn expire_agents(&self, _ctx: &WriteCtx, _limit: u32) -> Result<Written<Vec<AgentId>>> { Err(deferred("expire_agents")) }
     #[rustfmt::skip]    async fn repoint_fleet_channel(&self, _ctx: &WriteCtx, _agent: AgentId, _channel: String, _session: String) -> Result<Written<Agent>> { Err(deferred("repoint_fleet_channel")) }
     #[rustfmt::skip]    async fn accept_fleet_repoint(&self, _agent: AgentId, _channel: String, _pending_session: String, _now: Timestamp) -> Result<bool> { Err(deferred("accept_fleet_repoint")) }
     #[rustfmt::skip]    async fn refuse_fleet_repoint(&self, _agent: AgentId, _channel: String, _pending_session: String, _reason: board_core::RepointRefusedReason, _now: Timestamp) -> Result<bool> { Err(deferred("refuse_fleet_repoint")) }
     #[rustfmt::skip]    async fn resolve_item(&self, _item: &ItemRef) -> Result<ItemId> { Err(deferred("resolve_item")) }
     #[rustfmt::skip]    async fn delete_board(&self, _ctx: &WriteCtx, _board: BoardId) -> Result<Written<u64>> { Err(deferred("delete_board")) }
-    #[rustfmt::skip]    async fn add_member(&self, _ctx: &WriteCtx, _board: BoardId, _agent: AgentLookup, _role: Option<board_core::BoardRole>) -> Result<Written<board_core::BoardMember>> { Err(deferred("add_member")) }
-    #[rustfmt::skip]    async fn remove_member(&self, _ctx: &WriteCtx, _board: BoardId, _agent: AgentLookup, _release: bool) -> Result<Written<()>> { Err(deferred("remove_member")) }
-    #[rustfmt::skip]    async fn watch_board(&self, _ctx: &WriteCtx, _board: BoardId, _level: board_core::BoardWatchLevel) -> Result<Written<board_core::BoardWatch>> { Err(deferred("watch_board")) }
-    #[rustfmt::skip]    async fn unwatch_board(&self, _ctx: &WriteCtx, _board: BoardId) -> Result<Written<()>> { Err(deferred("unwatch_board")) }
-    #[rustfmt::skip]    async fn list_board_watches(&self, _agent: AgentId, _page: PageRequest) -> Result<Page<board_core::BoardWatch>> { Err(deferred("list_board_watches")) }
-    #[rustfmt::skip]    async fn agents_sharing_a_board(&self, _caller: AgentId, _targets: &[AgentId]) -> Result<HashSet<AgentId>> { Err(deferred("agents_sharing_a_board")) }
-    #[rustfmt::skip]    async fn list_members_with_presence(&self, _query: MemberListQuery) -> Result<Page<board_core::BoardMember>> { Err(deferred("list_members_with_presence")) }
-    #[rustfmt::skip]    async fn set_member_role(&self, _ctx: &WriteCtx, _board: BoardId, _agent: AgentLookup, _role: board_core::BoardRole) -> Result<Written<board_core::BoardMember>> { Err(deferred("set_member_role")) }
-    #[rustfmt::skip]    async fn resolve_label(&self, _board: BoardId, _label: &LabelRef) -> Result<LabelId> { Err(deferred("resolve_label")) }
-    #[rustfmt::skip]    async fn create_label(&self, _ctx: &WriteCtx, _board: BoardId, _label: NewLabel) -> Result<Written<Label>> { Err(deferred("create_label")) }
-    #[rustfmt::skip]    async fn list_labels(&self, _board: BoardId, _page: PageRequest) -> Result<Page<Label>> { Err(deferred("list_labels")) }
-    #[rustfmt::skip]    async fn update_label(&self, _ctx: &WriteCtx, _label: LabelId, _patch: LabelPatch) -> Result<Written<Label>> { Err(deferred("update_label")) }
-    #[rustfmt::skip]    async fn delete_label(&self, _ctx: &WriteCtx, _label: LabelId) -> Result<Written<()>> { Err(deferred("delete_label")) }
     #[rustfmt::skip]    async fn set_owner(&self, _ctx: &WriteCtx, _item: ItemId, _set: SetOwner, _pre: Precondition) -> Result<Written<ItemCard>> { Err(deferred("set_owner")) }
     #[rustfmt::skip]    async fn add_subscribers(&self, _ctx: &WriteCtx, _item: ItemId, _agents: Vec<AgentId>, _level: Option<board_core::SubscriptionLevel>, _pre: Precondition) -> Result<Written<ItemCard>> { Err(deferred("add_subscribers")) }
     #[rustfmt::skip]    async fn set_subscription_level(&self, _ctx: &WriteCtx, _item: ItemId, _agent: AgentId, _level: board_core::SubscriptionLevel, _pre: Precondition) -> Result<Written<ItemCard>> { Err(deferred("set_subscription_level")) }

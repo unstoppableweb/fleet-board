@@ -2771,8 +2771,15 @@ pub struct BackupResult {
 pub struct EventBatch {
     /// Events in sequence order.
     pub events: Vec<EventEnvelope>,
-    /// Last returned event cursor, or requested cursor when empty.
+    /// Last scanned event cursor, or the requested cursor if no row was read.
     pub cursor: Cursor,
+    /// The scan may have more rows, even if none on this page were visible.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub has_more: Option<bool>,
+    /// Some rows concerned a visible board but could not be sent. Read a new
+    /// snapshot before applying further events.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_required: Option<bool>,
 }
 
 method!(

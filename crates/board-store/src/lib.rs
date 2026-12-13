@@ -89,7 +89,7 @@ pub struct NewAttachment {
     pub item: ItemId,
     /// Comment to attach the blob to, when present.
     pub comment: Option<CommentId>,
-    /// Content-addressed blob reference produced by the blob layer.
+    /// Blob reference with a `sha256/<digest>` key for a new write.
     pub blob: BlobDigest,
     /// Sanitised display name.
     pub name: AttachmentName,
@@ -577,6 +577,57 @@ pub struct EventFilter {
     /// If set, include only events for this item.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub item: Option<ItemId>,
+    /// If set, include only events on boards this agent currently belongs to.
+    #[serde(skip)]
+    pub member: Option<AgentId>,
+}
+
+/// An event page and a scoped continuation when another authorized row follows.
+#[derive(Debug)]
+pub struct EventScan {
+    /// Events retained by the store's filters.
+    pub events: Vec<Arc<Event>>,
+    /// An opaque continuation for this caller and its selectors.
+    pub continuation: Option<Cursor>,
+    /// The durable cursor that the supplied cursor resumes after.
+    pub durable_after: Cursor,
+}
+
+impl EventFilter {
+    /// Whether this event invalidates a hosted subscription's selected boards.
+    #[must_use]
+    pub fn matches_access_loss(&self, event: &Event) -> bool {
+        let Some(member) = self.member else {
+            return false;
+        };
+        match &event.body {
+            board_core::EventBody::BoardDeleted { board_id } => self.boards.contains(board_id),
+            board_core::EventBody::MemberLeft {
+                board_id, agent, ..
+            } => agent.id == member && self.boards.contains(board_id),
+            _ => false,
+        }
+    }
+
+    /// Updates the live membership snapshot used by all-board subscriptions.
+    pub fn update_grants(&self, grants: &mut HashSet<BoardId>, event: &Event) {
+        match &event.body {
+            board_core::EventBody::MemberJoined {
+                board_id, agent, ..
+            } if Some(agent.id) == self.member => {
+                grants.insert(*board_id);
+            }
+            board_core::EventBody::MemberLeft {
+                board_id, agent, ..
+            } if Some(agent.id) == self.member => {
+                grants.remove(board_id);
+            }
+            board_core::EventBody::BoardDeleted { board_id } => {
+                grants.remove(board_id);
+            }
+            _ => {}
+        }
+    }
 }
 
 /// A subscriber to the store's bounded event feed.
@@ -928,6 +979,18 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         Err(hosted_read_unavailable())
     }
 
+    /// Watches board grants for a hosted event read. An empty board list
+    /// watches every grant of this agent. Register before reading access or
+    /// payloads and check the flag before handoff.
+    async fn watch_event_grants(
+        &self,
+        agent: AgentId,
+        boards: &[BoardId],
+    ) -> Result<Arc<std::sync::atomic::AtomicBool>, StoreError> {
+        let _ = (agent, boards);
+        Err(hosted_read_unavailable())
+    }
+
     /// Reads a claimed delivery batch again by its key, with the payload as
     /// stored now (a delete rewrites a frozen excerpt); none when no row
     /// holds the batch any more.
@@ -1127,6 +1190,16 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         agent: AgentId,
         page: PageRequest,
     ) -> Result<Page<board_core::BoardWatch>, StoreError>;
+    /// Returns which of the requested boards the agent belongs to in one read
+    /// snapshot. An empty selection returns all board grants for the agent.
+    async fn board_memberships(
+        &self,
+        agent: AgentId,
+        boards: &[BoardId],
+    ) -> Result<HashSet<BoardId>, StoreError> {
+        let _ = (agent, boards);
+        Err(hosted_read_unavailable())
+    }
     /// Lists board members by agent id. It has no reader, so no member
     /// carries a `delivery` summary.
     async fn list_members(
@@ -1770,12 +1843,36 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         page: PageRequest,
     ) -> Result<Page<Event>, StoreError>;
 
+    /// Reads a current member's item history, filtering before pagination.
+    async fn item_history_for_member(
+        &self,
+        item: ItemId,
+        since: Option<ActivitySince>,
+        page: PageRequest,
+        newest_first: bool,
+        member: AgentId,
+    ) -> Result<Page<Event>, StoreError> {
+        let _ = (item, since, page, newest_first, member);
+        Err(hosted_read_unavailable())
+    }
+
     /// Reads item-scoped events newest first for one validated activity scope.
     async fn activity(
         &self,
         query: ActivityQuery,
         page: PageRequest,
     ) -> Result<Page<Event>, StoreError>;
+
+    /// Reads activity for a member, filtering before pagination.
+    async fn activity_for_member(
+        &self,
+        query: ActivityQuery,
+        page: PageRequest,
+        member: AgentId,
+    ) -> Result<Page<Event>, StoreError> {
+        let _ = (query, page, member);
+        Err(hosted_read_unavailable())
+    }
 
     /// Reads one retained description revision and its predecessor's text.
     async fn get_description_revision(
@@ -2127,6 +2224,9 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
     }
 
     /// Atomically records an uploaded blob and updates its item counters/events.
+    /// A new write requires `blob.key` to equal `sha256/` followed by the
+    /// lowercase hexadecimal `blob.sha256`, or returns [`StoreError::Invalid`].
+    /// Idempotency replays return the stored result without validating the key.
     async fn add_attachment(
         &self,
         ctx: &WriteCtx,
@@ -2356,6 +2456,29 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         filter: &EventFilter,
         limit: u32,
     ) -> Result<Vec<Arc<Event>>, StoreError>;
+
+    /// Reads a budgeted event page and its continuation.
+    async fn events_after_page(
+        &self,
+        cursor: &Cursor,
+        filter: &EventFilter,
+        limit: u32,
+    ) -> Result<EventScan, StoreError> {
+        Ok(EventScan {
+            events: self.events_after_budgeted(cursor, filter, limit).await?,
+            continuation: None,
+            durable_after: *cursor,
+        })
+    }
+    /// Binds a continuation to the last durable cursor in the response.
+    fn event_delivery_cursor(
+        &self,
+        continuation: Cursor,
+        _filter: &EventFilter,
+        _delivered: Cursor,
+    ) -> Result<Cursor, StoreError> {
+        Ok(continuation)
+    }
 }
 
 /// One selector for cross-board pull-request search.

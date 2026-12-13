@@ -6,6 +6,7 @@
 mod attachments;
 mod budget;
 mod comment_edits;
+mod continuations;
 mod db;
 mod delivery;
 mod group;
@@ -209,19 +210,26 @@ struct Outcome {
     replayed: bool,
     /// The writer truncates the WAL after this job's commit.
     checkpoint: bool,
-    revoked_agents: Vec<board_core::AgentId>,
+    revoked_agents: Vec<AgentId>,
+    deleted_board_grants: Vec<(AgentId, BoardId)>,
     /// The redaction generation `started` right after this job's commit
     /// (the writer sets it).
     generation: u64,
 }
 
-type AttachmentWatches = tokio::sync::Mutex<Vec<(AttachmentScope, Weak<AtomicBool>)>>;
+type ReadWatches = tokio::sync::Mutex<ReadWatchLists>;
+
+#[derive(Debug, Default)]
+struct ReadWatchLists {
+    attachments: Vec<(AttachmentScope, Weak<AtomicBool>)>,
+    events: Vec<(AgentId, Vec<BoardId>, Weak<AtomicBool>)>,
+}
 
 #[derive(Debug, Clone, Copy)]
 struct AttachmentScope(AgentId, BoardId, ItemId, AttachmentId);
 
 #[derive(Clone, Copy)]
-enum AttachmentRevocation {
+enum ReadRevocation {
     Agent(AgentId),
     Grant(AgentId, BoardId),
     Board(BoardId),
@@ -229,8 +237,11 @@ enum AttachmentRevocation {
     Attachment(AttachmentId),
 }
 
-impl AttachmentRevocation {
-    fn matches(self, AttachmentScope(agent, board, item, attachment): AttachmentScope) -> bool {
+impl ReadRevocation {
+    fn matches_attachment(
+        self,
+        AttachmentScope(agent, board, item, attachment): AttachmentScope,
+    ) -> bool {
         match self {
             Self::Agent(id) => id == agent,
             Self::Grant(id, source) => id == agent && source == board,
@@ -239,15 +250,28 @@ impl AttachmentRevocation {
             Self::Attachment(id) => id == attachment,
         }
     }
+
+    fn matches_events(self, agent: AgentId, boards: &[BoardId]) -> bool {
+        match self {
+            Self::Agent(id) => id == agent,
+            Self::Grant(id, board) => id == agent && (boards.is_empty() || boards.contains(&board)),
+            Self::Board(_) | Self::Item(_) | Self::Attachment(_) => false,
+        }
+    }
 }
 
 impl Outcome {
-    fn attachment_revocations(&self) -> impl Iterator<Item = AttachmentRevocation> + '_ {
-        use AttachmentRevocation as Revoke;
+    fn read_revocations(&self) -> impl Iterator<Item = ReadRevocation> + '_ {
+        use ReadRevocation as Revoke;
         self.revoked_agents
             .iter()
             .copied()
             .map(Revoke::Agent)
+            .chain(
+                self.deleted_board_grants
+                    .iter()
+                    .map(|&(agent, board)| Revoke::Grant(agent, board)),
+            )
             .chain(self.events.iter().filter_map(|event| match &event.body {
                 EventBody::MemberLeft {
                     board_id, agent, ..
@@ -278,6 +302,7 @@ pub struct SqliteStore {
     feed: broadcast::Sender<Arc<Event>>,
     inbox_feed: broadcast::Sender<Arc<board_core::InboxEvent>>,
     readers: Arc<Mutex<Vec<Connection>>>,
+    scan_continuations: Arc<continuations::Continuations>,
     permits: Arc<Semaphore>,
     /// A budgeted page holds one of these and one of `permits`.
     query_permits: Arc<Semaphore>,
@@ -309,7 +334,7 @@ pub struct SqliteStore {
     #[cfg(feature = "test-support")]
     pub(crate) next_events_after_error: Mutex<Option<StoreError>>,
     pub(crate) redaction: Arc<RedactionCounters>,
-    attachment_watches: Arc<AttachmentWatches>,
+    read_watches: Arc<ReadWatches>,
     /// The compaction's counters and hooks (`test_support` reads them).
     #[cfg(feature = "test-support")]
     compaction: Arc<CompactionHooks>,
@@ -385,8 +410,8 @@ impl SqliteStore {
         let commit_probe = writer_probe.clone();
         let redaction = Arc::new(RedactionCounters::default());
         let writer_redaction = Arc::clone(&redaction);
-        let attachment_watches = Arc::new(AttachmentWatches::default());
-        let writer_attachment_watches = Arc::clone(&attachment_watches);
+        let read_watches = Arc::new(ReadWatches::default());
+        let writer_read_watches = Arc::clone(&read_watches);
         let mut writer_compaction = Compaction {
             path: path.to_owned(),
             hooks: Arc::clone(&compaction),
@@ -419,7 +444,7 @@ impl SqliteStore {
                     &inbox_publisher,
                     &writer_probe,
                     &writer_redaction,
-                    &writer_attachment_watches,
+                    &writer_read_watches,
                     &writer_grants,
                     writer_truncate,
                     writer_compaction,
@@ -435,6 +460,7 @@ impl SqliteStore {
             inbox_feed,
             admin_grants_only,
             readers: Arc::new(Mutex::new(readers)),
+            scan_continuations: Arc::default(),
             permits: Arc::new(Semaphore::new(READERS)),
             query_permits: Arc::new(Semaphore::new(QUERY_READERS)),
             stats_permits: Arc::new(Semaphore::new(STATS_READERS)),
@@ -450,7 +476,7 @@ impl SqliteStore {
             #[cfg(feature = "test-support")]
             next_events_after_error: Mutex::new(None),
             redaction,
-            attachment_watches,
+            read_watches,
             #[cfg(feature = "test-support")]
             compaction,
         })
@@ -540,7 +566,7 @@ impl SqliteStore {
         let readers = Arc::clone(&self.readers);
         let store_id = self.store_id;
         let expiry = deadline.expiry();
-        let value = tokio::task::spawn_blocking(move || -> Result<T> {
+        let (value, progress) = tokio::task::spawn_blocking(move || -> Result<(T, bool)> {
             let _permits = (permit, query_permit);
             let connection = readers
                 .lock()
@@ -560,18 +586,24 @@ impl SqliteStore {
             let mut armed = budget::Armed::install(connection, &deadline)?;
             let tx = armed.connection().transaction().map_err(db::error)?;
             let value = f(&tx, store_id, &deadline).map_err(|e| deadline.explain(e))?;
-            // A page that ends after its deadline fails too: the handler
-            // does not see short statements or the card decode.
-            deadline.check(budget::Step::End, &tx)?;
+            // A hosted event page can keep the rows it finished authorizing and hydrating.
+            let progress = deadline.has_event_progress();
+            let end = deadline.check(budget::Step::End, &tx);
+            if !progress {
+                end?;
+            }
             tx.commit().map_err(db::error)?;
-            // The commit can be late too: no success after the deadline.
-            deadline.check(budget::Step::Commit, armed.connection())?;
-            Ok(value)
+            let commit = deadline.check(budget::Step::Commit, armed.connection());
+            if !progress {
+                commit?;
+            }
+            Ok((value, progress))
         })
         .await
         .map_err(|e| StoreError::Internal(e.to_string()))??;
-        // So can the hand-back from the blocking thread.
-        expiry.check()?;
+        if !progress {
+            expiry.check()?;
+        }
         Ok(value)
     }
 
@@ -583,13 +615,8 @@ impl SqliteStore {
     where
         T: Serialize + DeserializeOwned + Send + 'static,
     {
-        self.write_job(
-            ctx.clone(),
-            false,
-            |conn, ctx, _| db::authorize_write(conn, ctx, ctx.now),
-            f,
-        )
-        .await
+        self.write_job(ctx.clone(), false, db::authorize_write, f)
+            .await
     }
 
     /// A write that commits in a writer batch of its own (see [`Job::alone`]).
@@ -601,13 +628,8 @@ impl SqliteStore {
     where
         T: Serialize + DeserializeOwned + Send + 'static,
     {
-        self.write_job(
-            ctx.clone(),
-            true,
-            |conn, ctx, _| db::authorize_write(conn, ctx, ctx.now),
-            f,
-        )
-        .await
+        self.write_job(ctx.clone(), true, db::authorize_write, f)
+            .await
     }
 
     async fn write_job<T>(
@@ -650,6 +672,7 @@ impl SqliteStore {
                         replayed: true,
                         checkpoint: false,
                         revoked_agents: Vec::new(),
+                        deleted_board_grants: Vec::new(),
                         generation: 0,
                     });
                 }
@@ -672,6 +695,7 @@ impl SqliteStore {
                 replayed: false,
                 checkpoint: false,
                 revoked_agents: Vec::new(),
+                deleted_board_grants: Vec::new(),
             };
             let value = f(&mut mutation)
                 .and_then(|value| serde_json::to_value(value).map_err(db::json_error));
@@ -720,6 +744,7 @@ impl SqliteStore {
                 replayed: mutation.replayed,
                 checkpoint: mutation.checkpoint,
                 revoked_agents: mutation.revoked_agents,
+                deleted_board_grants: mutation.deleted_board_grants,
                 generation: 0,
             };
             db::remember(
@@ -783,7 +808,7 @@ fn writer_loop(
     inbox_feed: &broadcast::Sender<Arc<board_core::InboxEvent>>,
     commit_probe: &CommitProbeSlot,
     redaction: &RedactionCounters,
-    attachment_watches: &AttachmentWatches,
+    read_watches: &ReadWatches,
     admin_grants_only: &AtomicBool,
     mut truncate: WalTruncate,
     mut compaction: Compaction,
@@ -906,13 +931,24 @@ fn writer_loop(
         let revocations: Vec<_> = replies
             .iter()
             .filter_map(|(_, result)| result.as_ref().ok())
-            .flat_map(Outcome::attachment_revocations)
+            .flat_map(Outcome::read_revocations)
             .collect();
         // Registration waits for this commit before its first read.
-        let fence = (!revocations.is_empty()).then(|| attachment_watches.blocking_lock());
+        let fence = (!revocations.is_empty()).then(|| read_watches.blocking_lock());
         if let Some(watches) = &fence {
-            for (scope, watch) in watches.iter() {
-                if revocations.iter().any(|change| change.matches(*scope))
+            for (scope, watch) in &watches.attachments {
+                if revocations
+                    .iter()
+                    .any(|change| change.matches_attachment(*scope))
+                    && let Some(watch) = watch.upgrade()
+                {
+                    watch.store(true, Ordering::Release);
+                }
+            }
+            for (agent, boards, watch) in &watches.events {
+                if revocations
+                    .iter()
+                    .any(|change| change.matches_events(*agent, boards))
                     && let Some(watch) = watch.upgrade()
                 {
                     watch.store(true, Ordering::Release);
@@ -1491,6 +1527,7 @@ pub mod test_support {
         crate::queries::history_sql(newest_first, continuation, since_at)
     }
     pub use rusqlite::Connection;
+    pub use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 
     use board_store::StoreError;
     use std::sync::Arc;
@@ -1805,6 +1842,17 @@ pub mod test_support {
         if let Ok(mut next) = store.next_events_after_error.lock() {
             *next = Some(error);
         }
+    }
+
+    /// The private scan positions that the store's continuation cache holds.
+    pub fn scan_continuations(store: &crate::SqliteStore) -> usize {
+        store.scan_continuations.len()
+    }
+
+    /// Drops every private scan position from the continuation cache, as
+    /// eviction does.
+    pub fn evict_scan_continuations(store: &crate::SqliteStore) {
+        store.scan_continuations.clear();
     }
 
     /// The open receivers of the store's event feed. A task wait that

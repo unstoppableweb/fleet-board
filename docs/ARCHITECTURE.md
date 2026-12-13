@@ -286,7 +286,8 @@ messages and enforces ownership.
   check grants before paging, grouping and counting.
 - The global agent directory, presence and recipient-private inbox keep their
   read access rules. A membership removal also removes the board watch. Hosted
-  agents cannot read statistics, history, activity or board event streams.
+  history, activity and event feeds include only events covered by current
+  membership grants. Statistics and HTTP MCP task waits remain unavailable.
   The wiki Store methods have their own access checks and no RPC methods.
 - Making a non-member an item's **owner or subscriber** joins that agent to the
   board automatically. It receives a `board_joined` notification that carries
@@ -1163,9 +1164,11 @@ Every agent has an **inbox** of **messages** (`msg_…`):
   - a wait is set or replaced → `waiting_on` to the waited-on agent regardless
     of subscription level, and to the owner and `status`/`all` subscribers;
     when cleared, or replaced with another agent, the previous target is
-    also notified unless they are the actor ("No longer waiting on you"), so
-    their "Waiting on you" list never keeps a wait that moved on; a clear
-    notice says who cleared it and whether by comment. `answer_wait` also
+    also notified unless they are the actor ("No longer waiting on you").
+    When item history proves a wait ended, the "Waiting on you" view keeps
+    it dimmed and marks it "Answered" or "Cleared" until Refresh, a reset's
+    reread or leaving the view. A clear notice says who cleared the wait
+    and whether by comment. `answer_wait` also
     notifies the active asker, unless they are the actor or `notify_self` is
     disabled for an actor match, and includes resolved `answers[]` in the
     durable inbox message and private stream summary. When the expiry sweep
@@ -1802,16 +1805,16 @@ Download: `GET /api/v1/attachments/{id}/content`, 200 with the bytes streamed.
   `attachment_board_quota_bytes`, `attachment_total_bytes` and
   `presence_window_secs` when configured (§3).
 - **Hosted object storage** (`GcsBlobStore` in `board-blob`). This backend
-  uses the Google Cloud Storage JSON API over HTTPS. It accepts plain HTTP
-  only for a loopback host, for tests. Its calls are blob I/O under the
-  exception above: they go only to the endpoint and bucket that the operator
-  configures, and only through the `BlobStore` calls of the attachment
-  routes, the collector and `backup`. `boardd` does not wire or open this
-  backend yet, and it is not ready for production use until the store-side
-  wiring, state-row guards, and real-bucket verification land. `open`
-  checks the endpoint and the bucket name (the Cloud Storage rules, also no
-  IPv4 address form, no `goog` prefix and no `google`) before it
-  makes a client or a request, and refuses bad input as `Internal`.
+  uses the Google Cloud Storage JSON API over HTTPS and permits loopback
+  HTTP for storage fixtures. The blob I/O exception covers storage requests
+  to the operator's configured endpoint and bucket and the default GCP
+  credential request to the fixed link-local address `169.254.169.254` over
+  plain HTTP with `Metadata-Flavor: Google`. The credential request uses
+  bounded timeouts and an 8 KiB response cap, with proxies and redirects
+  disabled. Both endpoints support the `BlobStore` calls of the attachment
+  routes, the collector and `backup`. `open` checks the endpoint and bucket
+  name before it makes a client or a request. It applies Cloud Storage's
+  bucket naming rules and refuses bad input as `Internal`.
   - **Workspace keys.** One handle serves one workspace in one bucket. The
     object name is `<workspace>/sha256/<hex>`. A `WorkspaceId` holds only
     ASCII letters, digits, `-` and `_`, and a `BlobKey` is `sha256/` and 64
@@ -1830,11 +1833,16 @@ Download: `GET /api/v1/attachments/{id}/content`, 200 with the bytes streamed.
     `retentionPolicy(retentionPeriod,isLocked)`), so fields such as
     `lockedTime` stay out. Times are RFC 3339 with `Z` or a numeric offset,
     checked against the calendar and compared in UTC to the nanosecond.
-  - **Create-only publish.** Staged bytes are bound to one endpoint, bucket
-    and workspace; another handle refuses them as `Corrupt` before any
-    request. `publish_new` checks the staged size and digest and the bucket
-    settings, then uploads with `ifGenerationMatch=0`. The service creates the
-    object with a new generation, or refuses with 412 when an object exists.
+  - **Create-only publish.** Staging hashes the input as it writes to a
+    private temporary file and enforces the byte cap before writing. The
+    file uses the configured staging directory or the system temporary
+    directory. On Unix staging sets mode 0600 on the open file and checks
+    its mode and zero links before writing attachment bytes. The file
+    handle closes on cancellation, discard, or completion. Staged bytes are
+    bound to one endpoint, bucket and workspace. `publish_new` verifies
+    the staged size, SHA-256 and bucket settings, then streams the file
+    with `ifGenerationMatch=0`. The service creates the object with a new
+    generation, or refuses with 412 when an object exists.
     Only 200 is a create, and the reply must name the object and give a
     generation, the staged `size` and the staged `crc32c`. On 412 the backend
     reads the existing object and compares its size and SHA-256 with the
@@ -1905,22 +1913,42 @@ Download: `GET /api/v1/attachments/{id}/content`, 200 with the bytes streamed.
     a `Content-Range` fails. The size comes from the metadata of the same
     generation; a `Content-Length`, when sent, must equal it. A body shorter
     or longer than the size ends the read with an invalid-data error, which
-    `copy_to_dir` reports as `Corrupt`.
+    `copy_to_dir` reports as `Corrupt`. Object metadata and workspace
+    listings require a valid RFC 3339 `updated`. `stat` returns it as the
+    modification time for the collector's age check. `list` returns keys.
+  - **Bearer credentials.** The GCP metadata provider sends plain HTTP to
+    `169.254.169.254` with `Metadata-Flavor: Google` under the blob I/O
+    exception. It disables proxies and redirects, uses a one-second
+    connect timeout and a two-second request deadline, and caps the
+    response at 8 KiB. The provider caches the default service account's
+    token and serializes refreshes. It refreshes up to 30 seconds before
+    expiration. A refresh failure pauses metadata requests for one second
+    and preserves an unexpired credential until GCS rejects it. A 401
+    invalidates the rejected credential and permits one retry with the
+    current credential. A second 401 invalidates that credential and ends
+    the request. Installing a different bearer value or filling an empty
+    cache advances the generation. A refresh with the same bearer value
+    updates its expiry and keeps its generation.
+    Only the first rejection of the current generation invalidates the
+    cached credential. Later rejections for that generation and rejections
+    for earlier generations leave the refresh deadline in place. The
+    provider refuses the current generation's rejected digest until it
+    caches a different credential. The upload retry starts at byte zero
+    and resolves the credential after the bucket check.
+    Fixtures can use a static token or an unsigned emulator endpoint.
   - **Secrets.** The backend logs nothing. The bearer token goes only in the
     `Authorization` header, and `Debug` does not show it. An error carries
     fixed text or the HTTP status only, never a response body, a token, a URL
     or the text of an I/O or transport error. The same holds for
     `copy_to_dir`, which keeps the `Corrupt` and `Unavailable` classes.
     Redirects and proxies are off.
-  - **Current limits.** Staged bytes stay in memory, so the file cap bounds
-    each upload. `stat` returns no modification time, so the collector's age
-    check never passes. `presign_get` returns no URL, the store identity calls
-    keep their defaults, and the token is static. The backend is not wired into
-    `boardd` and is not ready for production use: the PostgreSQL per-key blob
-    state row, same-generation reuse-vs-removal guards, pending-erasure
-    persistence, and real-bucket verification of the
-    [hosted storage decision](decisions/0004-hosted-federation.md#blob-changes-and-erasure)
-    do not exist yet.
+  - **Current limits.** `presign_get` returns no URL, and the store identity
+    calls keep their defaults. The backend is not wired into `boardd` and
+    is not ready for production use. PostgreSQL migration 0005 provides the
+    per-digest blob state and pending-erasure tables. Production readiness
+    requires store integration for same-generation reuse and removal and
+    conformance against a disposable Cloud Storage bucket under the
+    [hosted storage decision](decisions/0004-hosted-federation.md#blob-changes-and-erasure).
   - **Restore prerequisites (staging).** Restore the database and the bucket
     objects of each workspace from one recovery point, and verify them
     together: each referenced key exists with its recorded size and digest.
@@ -3087,9 +3115,10 @@ appends `comment_revisions_purged` when it removed anything.
 
 - A **cursor** is `<store_id>.<seq>.<tag>` everywhere (responses, SSE ids,
   `--after`), opaque to clients; `<store_id>.0.0` means "from the
-  beginning". `store_id` is a random id created with the database; `tag` is
-  a random 32-bit value stored on each event row when it is written. A
-  cursor is **self-verifying**: it is answered with `snapshot_required` when
+  beginning". `store_id` is a random id created with the database. In a
+  durable event cursor, `tag` is a random 32-bit value stored on the event
+  row when it is written. A durable cursor is **self-verifying**: it is
+  answered with `snapshot_required` when
   its `store_id` differs (another or recreated database), when no event has
   its `seq` (the log is behind: a restored backup), or when the event at its
   `seq` has a different `tag` (the log was rewound and the seq range reused:
@@ -3113,7 +3142,94 @@ appends `comment_revisions_purged` when it removed anything.
   {"reason": "snapshot_required", "cursor": "<current>"}`) and closes; the
   client re-pulls and reconnects from the new cursor. `events_after`
   answers the same case with the `snapshot_required` error (HTTP 410).
-  With `?presence=1`, board and inbox streams also carry global `event: presence` frames without `id:`; they are ephemeral, never replayed or written to either event log. A lagged presence receiver stays connected and receives `event: presence_resync`; the Rust client and web cache re-fetch presence with `get_presence`. The Rust client also emits a separate `PresenceResync` item after every successful connection, including the first, so consumers can fetch a coherent snapshot.
+  Board event requests accept up to 200 selectors per list, including repeats.
+  Hosted read scoping requires membership of every explicitly selected board.
+  In hosted mode, the daemon checks all board selector syntax before lookup, then
+  checks the selected boards before item selectors. A denied board selector
+  returns the same `not_found` response as an unknown board.
+  Replay and `events_after` filter by membership before paging. A second check
+  uses one membership snapshot for all boards in each outgoing SSE event or
+  RPC page. Hosted callers receive no daemon-wide events or payloads that
+  reference an ungranted board. The server omits historical dependency counts
+  from permitted events and marks those cards with `dependency_counts_omitted`.
+  In hosted mode a count-only recount keeps the dependent's item version.
+  The event records the boards that caused the recount in
+  `dependency_recount_boards`. A cross-board move records its origin and
+  destination. The viewer must hold grants on those boards and the
+  dependent's board. A recount that predates this field is skipped. The web store refreshes permitted counts from
+  `get_item` and reads new partial cards before it displays them.
+  If a withheld cross-board event concerns a visible board, SSE sends a
+  `snapshot_required` reset and closes. The reset carries no board or item
+  identifiers. Its cursor is a head read after the grant check, not the
+  cursor of the withheld event. A stream also resets or closes when access to a selected board
+  ends. SSE and HTTP MCP check selected and referenced boards before handoff.
+  The store registers a scoped watch before each check and flags matching
+  grant losses before commit. A flagged watch closes the stream or withholds
+  the RPC event page, including a page read by stdio MCP. Hosted
+  `activity` and `item_history` check the current board and filter events in
+  the page's read transaction. SQLite applies a server-side time budget
+  to hosted replay, polling, activity, and history. The store reads the SQL
+  selectors in windows of at most 1,024 candidate rows and applies the grant
+  predicate inside each window, before it decodes candidates. So a long
+  withheld range costs bounded work per statement. A poll, activity or history page
+  continues when another authorized row follows. It also continues when the
+  deadline stops the scan after it examined rows: the page keeps the
+  authorized rows that it read, and its private continuation resumes after
+  the last examined row. A scan that examined no row fails as `query_budget`.
+  Replay retains ordinary partial-scope events for the transport's snapshot
+  decision. SSE replay that stops as `query_busy` or `query_budget` sends a
+  `snapshot_required` reset. When an MCP poll ends at a withheld event at the
+  end of the log, its gap ends at the head that it reads after the scan.
+  When more pages follow the gap, the MCP cursor keeps the gap open until a
+  page delivers an event, also when a stream starts from that cursor. A
+  page of an open gap that reaches the end of the log with no event moves
+  to a head that it reads before the scan, never back before the withheld
+  event. The MCP cursor keeps its version 1 fields: the open gap is a mark
+  in the store id of `pos`. A decoder without the mark reads a cursor of
+  another store, which the daemon answers with `snapshot_required`.
+  SQLite issues private scan continuations for these pages. The token binds
+  the authenticated caller and the selectors, including order, kinds and
+  bounds where applicable. The token keeps the existing cursor format and
+  holds a random position identifier. The process-local cache keeps the
+  actual event position so neither its sequence nor its validation tag is
+  encoded in the token. The cache reuses a token for the same scoped position.
+  The per-caller limit is 32 positions, and the cache holds up to 128 callers.
+  A caller evicts its own oldest positions. At the caller limit, admission
+  evicts the least recently used caller slot.
+  An evicted token, a restart, or a scope mismatch returns `snapshot_required`.
+  When eviction removes a page's own token before the response, a page that
+  delivered events and withheld none returns its last delivered durable
+  cursor. Any other page returns `snapshot_required`. A replay scan that stops at
+  its deadline issues no token.
+  Re-read a snapshot for polling, or restart activity or history at the first
+  page. Keep polling with a private cursor until a durable cursor is available
+  for `Last-Event-ID`. If a private poll reaches the end with no events, its
+  response returns the last durable cursor that the server delivered.
+  A hosted `events_after` reply can include `snapshot_required: true`: reload
+  the snapshot before applying events. Use the returned cursor with the same
+  selectors when `has_more` is true.
+  The live hub skips events on boards outside the caller's grants before
+  it queues frames. HTTP MCP checks selected boards before it resumes a
+  stream. Its wake filter uses a grant snapshot and updates it from
+  membership events, for all-board and selected-board streams. A wake read
+  that stops at its deadline with no authorized row continues from its
+  private position, so an idle stream does not wake for withheld rows. The
+  stream keeps that position with the caller's grant snapshot and a grant
+  watch registered before the snapshot. The wake after a heartbeat resumes
+  there only with the same grants and no ended grant of the caller since
+  the snapshot. Any other wake starts again at the stream's cursor.
+  The hosted Unified view uses all-board SSE and
+  polling above 200 loaded boards. It checks the grant list every 15 s
+  while that fallback runs and reloads a board on a new grant for the viewer. An inbox stream reads only the authenticated
+  agent's inbox.
+  Each hosted agent can open up to 16 SSE streams across both listeners
+  and both event routes. A disconnect frees one slot.
+  In local mode, `?presence=1` adds global `event: presence` frames without
+  `id:` to board and inbox streams. These frames are ephemeral and neither
+  replayed nor stored. A lagged presence receiver stays connected and receives
+  `event: presence_resync`. The Rust client and web cache then call `get_presence`.
+  The Rust client also emits a separate `PresenceResync` item after every
+  successful connection, including the first, to let consumers refresh presence.
 - **Slow subscribers.** If a subscriber lags behind the broadcast buffer, it
   does not block anyone and is not dropped: it re-subscribes to the feed,
   then reads the durable log from its last delivered `seq` until it reaches
@@ -3128,9 +3244,8 @@ appends `comment_revisions_purged` when it removed anything.
 - `get_board_view` and every list return the `cursor` their snapshot is consistent
   with (read in the same read transaction), so "pull, then follow from the
   pull's cursor" never double-applies a change, and misses none unless the
-  stream sends `reset`. A `reset` (a cursor that left the retained log, or a
-  lag the replay cannot cover) is a gap: the client takes a new snapshot and
-  follows again from that snapshot's cursor.
+  stream sends `reset`. A `reset` marks a gap: the client takes a new snapshot
+  and follows again from that snapshot's cursor.
 
 ### Why SSE, not WebSocket
 
@@ -3403,7 +3518,20 @@ fn feed(&self) -> EventFeed;
      reader. For wiki writes and board deletes, sample it after acquiring the
      writer. Check expiry against the later of that time and the request
      timestamp. This prevents a request that waited for a connection from
-     returning wiki text or counts, applying an edit, or replaying after expiry;
+     returning wiki text or counts, applying an edit, or replaying after expiry.
+     Every authenticated write uses the same rule in both backends. After
+     the backend acquires the workspace write lock (the SQLite writer
+     transaction, the PostgreSQL workspace lock row), it reads the store
+     clock. It checks credential expiry at `ctx.now.max(now_at_write)`,
+     the later of the request time and that clock read. The last-admin
+     guard, admin promotion and the active-agent checks of a write (a
+     member add, a delegate parent) use the same time. Recorded
+     timestamps keep `ctx.now`. A
+     write that waits for the lock while its credential or a backup admin
+     expires sees the expiry. An expired admin that the sweep has not
+     disabled still holds its role. The guard refuses to remove or demote
+     it while no other active admin remains, and the sweep hands the role
+     to an active member;
   8. snapshot reads (`get_board_view`, lists) return the cursor they are
      consistent with.
 - **Conformance suite.** `board_store::conformance::run_all(factory)` and
@@ -4749,8 +4877,65 @@ settings it needs. Each write takes a row lock on the workspace's `settings`
 row `postgres_write_lock` before it reads the next `seq` (no table lock, so
 `VACUUM` and `ANALYZE` never wait), and runs again (at most five times) after
 a serialization failure or deadlock. Each read is a read-only `REPEATABLE READ`
-transaction. The feed carries only the events of the same handle until
-`LISTEN/NOTIFY` is added.
+transaction. Every transaction, read or write, first checks that `meta` still
+holds the store's `store_id`, so a reset or replaced workspace is never served
+by an open session. In hosted mode (`set_admin_grants_only`) the writer checks
+the dispatch's board targets again in its transaction, enrollment needs a
+grant, and a keyed result keeps its proof of access, so its replay is refused
+after the caller lost that access (as in the SQLite store). In both stores a
+matched retry of `release_board_alias` checks the boards of that proof and
+does not resolve the released alias again, which the first write freed or
+another board can hold. That result is
+stored in `idempotency.result` as the text `hosted:` followed by the JSON
+`{"hosted_scope": proof, "payload": result}`. After a rollback, an older
+build decodes the column as JSON, so it refuses the prefixed text with an
+internal error and never returns the proof; a bare JSON ledger that an older
+build wrote stays readable to that older build. This build's non-hosted
+lookup and replay refuse, with an internal error, both the prefixed text and
+a retained bare JSON ledger (one with `hosted_scope` and `payload`). The
+hosted replay refuses a result stored without the prefix. The SQLite store
+keeps its ledger as bare JSON, and its non-hosted lookup and replay refuse it
+in the same way. Expected slug and
+status-name conflicts are refused before the write, so the server never logs
+the refused row. A read with no live reader reconnects an empty slot, until
+the attempt ends or its deadline passes; no read waits past either
+deadline. The deadline allows `connect_timeout` (else 10 s) for each host's
+lookup, for four addresses of each host, and for the session's setup; after
+it, no host is looked up and no address is tried. Sessions run on `tokio-postgres` behind a blocking wrapper: a
+connect, its setup and its checks that a peer never answers end at that
+deadline and close the socket; at most five attempts run at once, and polls
+reconnect at most two slots. The store looks up a host name on a thread of
+its own, at most eight lookups at a time in a process, and stops waiting for
+one after `connect_timeout`, so a DNS outage holds at most eight threads. A
+lookup that finds eight running waits for a free slot within the same
+`connect_timeout`, and takes no slot after that time.
+A host is looked up only when the attempt reaches it, and the lookup has its
+own `connect_timeout`. Each host has a window: its share of the time left,
+in proportion to its lookup and four addresses against the steps that are
+left (its own, those of the later hosts, and the session's setup), so a host
+with many addresses leaves time for the later hosts and the setup. Each
+address of the name then gets its own `connect_timeout` (at most the time
+left in its host's window), in the lookup's order, on its own runtime, and
+the session's setup and checks have one more. A budgeted read's session also ends from
+the client side 250 ms after the read's deadline, its `BEGIN` and `COMMIT`
+too, so a peer that keeps the socket open and never answers cannot keep the
+read's permits. A writer session that fails its health check after a failed
+write closes at once (no graceful close) before that write's reply, and the next write opens a new one,
+so a role connection limit that fits the pool is enough. The server can hold
+a closed session's slot for a moment, so a connect that it refuses for its
+connection limit (SQLSTATE 53300) is tried again every 100 ms until the
+attempt's deadline. The feed carries only
+the events of the same handle until `LISTEN/NOTIFY` is added.
+
+Performance runbook (before `PgStore` is wired): on a disposable PostgreSQL
+17 server with the store grants, open one `PgStore` per simulated process and
+measure (1) 50 concurrent writers, each creating boards with idempotency keys
+for 60 s: commits per second, p50 and p99 write latency, and the count of
+serialization retries; and (2) a 10,000-event catch-up: the time for
+`events_after` pages of 500 from the start cursor, and for
+`events_after_budgeted` with the default budget. Record the server version,
+the machine, `shared_buffers`, and the raw numbers with the commit they ran
+on; a regression is a change of more than 20% in either measure.
 
 #### PostgreSQL migrations
 
@@ -4760,6 +4945,44 @@ gets the next number in merge order. Each migration file names the SQLite
 schema version and the tables it matches. A migration is never edited after
 it ships. Each real upgrade gets a test from the previous version once it
 exists, and a clean install is tested from the first migration.
+
+Migration `0005` upgrades workspace schema 4 to 5 and keeps the store ID
+and existing rows. It ports the SQLite 44 item graph, comments, mentions,
+attachments, and wiki tables. The item key triggers serialize reservations
+for each board and exact key, including aliases. When hard deletion clears
+a comment's resolution reference, its trigger clears the same field in the
+stored JSON. Title order uses `lower(title COLLATE pg_catalog."C")` to match
+SQLite's ASCII case folding.
+
+The hosted workspace schema has one `blob_states` row per canonical
+`sha256/<hex>` key. Its nullable `generation` holds a positive unsigned
+64-bit object generation in a `numeric` column. Keep the row when the
+object is absent. Upload, reuse, collection and erasure take a row lock on
+this key. Under that lock, check `attachments.blob_key` for live references
+using the index. The foreign key gives each attachment one state row, and the
+attachment digest must match the key. Attachment changes and pending-erasure
+changes go through the same lock. `blob_erasures` holds the specific
+generation that a pending delete targets and `blob_erasure_sources` keeps
+the delete source ID (comment, item, or board). Under the lock,
+a retry rechecks the object generation and valid references before it calls
+conditional delete. A stale erasure record can survive a generation change
+until the retry reconciles it.
+
+Migration `0005` creates or locks the `settings.postgres_write_lock` row
+before its DDL takes locks on tables used by writers. The store writer
+takes this row lock before it checks workspace identity.
+The `meta_lock_update_delete` statement trigger uses the same atomic
+insert-or-update before an administrative `UPDATE` or `DELETE` on `meta`.
+If the statement acquires no row, the helper raises retryable SQLSTATE
+`40001`. The runtime role has only `SELECT` on `meta`.
+
+Wiki path inserts and changes take the workspace write lock before they
+lock page rows. The `wiki_pages_path_lookup` index uses the board ID and the
+first 256 characters of the path. The row trigger checks equality of the
+full path and reports SQLSTATE `23505` for a duplicate within the board.
+Reads sort the original path under `pg_catalog."C"` for bytewise order.
+Current pages and retained revisions store validated UTF-8 Markdown as
+`bytea`, including any NUL bytes.
 
 ## 7. Agent coordination semantics
 
@@ -5194,17 +5417,32 @@ Decision record: `docs/decisions/0001-web-ui-stack.md`.
   typical task open (160 KB: the first load, the board view, the task panel,
   its lazy sections and the comment box, measured by a Playwright case in
   CI, never listed). Two more guard growth: each lazy chunk stays ≤ 40 KB,
-  and every JS and CSS file together stays ≤ 302,862 B (about 295.8 KB)
+  and the total JS and CSS stays at or below 310,417 B (about 303.1 KB)
   (`scripts/check-ui-budget.sh`). The total is only a growth alarm: it
   counts code no session loads at once and the overhead of splitting (the
   same code as one bundle measured 205,674 B against 230,954 B split), so it
   does not measure what a user loads. The first-load cap is the owner's; the
-  total cap is the fleet-board lead's, each raise sent to the orchestrator
-  first (302,862 B for the "Waiting on you" view: the 2026-12-11 main
-  measurement of 294,429 B, plus the measured increase of 8,333 B, plus
-  100 B of room; 288 KB from 2026-11-15, the UI budget plan, for
+  total cap is the fleet-board lead's, set by the cap rule in docs/agents/web.md.
+  The current cap is main's CI-measured total after the hosted event and
+  history follow-ups (308,880 B), plus 1,437 B for hosted board grant
+  recovery in multi-board views, plus 100 B of room. The cap before it
+  (308,980 B) was main's total after the Jump to newest control (308,122 B),
+  plus 758 B for the hosted event and history follow-ups, plus 100 B of room.
+  The one before that (308,222 B) was main's total after the hosted
+  unavailable states (307,417 B), plus 705 B for the Jump to newest control,
+  plus 100 B of room. The one before that (307,517 B) was main's
+  total (305,297 B), plus the CI-measured increase for hosted unavailable
+  states (2,120 B), plus 100 B of room. The one before that (305,397 B) was 305,046 B, plus 251 B for the
+  picker cancel, plus 100 B of room. The cap before that (305,146 B) was
+  main's total after the wait marks (305,095 B), minus 49 B
+  that the caret fix saves, plus 100 B of room. The one before that (305,195 B)
+  was 303,177 B, plus 1,918 B for the wait marks, plus 100 B of room. The cap
+  before that (303,277 B) was 302,862 B plus 315 B plus 100 B of room; 302,862 B
+  for the "Waiting on you" view was the 2026-12-11 main measurement of
+  294,429 B, plus 8,333 B, plus 100 B of room. The UI budget plan set 288 KB
+  on 2026-11-15 for
   Linear Visual Parity's phases 2 and 3, with main at 231,132 B; earlier
-  144, 160, 168, 184, 192, 208 and 240 KB as features landed). A
+  144, 160, 168, 184, 192, 208 and 240 KB as features landed. A
   new
   rarely opened panel is lazy too. A 5,000-card board renders its first
   frame in < 200 ms on a laptop; applying an event touches O(1) DOM nodes.

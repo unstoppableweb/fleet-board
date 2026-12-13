@@ -156,15 +156,31 @@ user-facing guards. Two growth guards follow:
 
 - **Each lazy chunk ≤ 40 KB** (`UI_CHUNK_BUDGET_KB`): every JS or CSS file
   `index.html` doesn't reference, so no one surface grows too big.
-- **Total ≤ 302,862 B** (about 295.8 KB; `UI_TOTAL_BUDGET_KB` overrides it in whole KB): all JS and CSS in
-  `dist/`, lazy chunks included. Lazy chunks are also listed on their own.
+- **Total at most 310,417 B** (about 303.1 KB) covers all JS and CSS in
+  `dist/`, lazy chunks included. `UI_TOTAL_BUDGET_KB` overrides it in whole
+  KB. Lazy chunks are also listed on their own.
   It is only a growth alarm, not a measure of what a user loads: it counts
   code that no session loads at once, and the overhead of splitting (each
   chunk compresses alone and carries import glue: the same code as one
-  bundle measured 205,674 B against 230,954 B split on 2026-11-15). It is
-  302,862 B for the "Waiting on you" view. The current total cap is the
-  2026-12-11 main measurement (294,429 B), plus the measured increase of the
-  "Waiting on you" view (8,333 B), plus 100 B of room. Before it, the UI
+  bundle measured 205,674 B against 230,954 B split on 2026-11-15). The
+  current cap is main's CI-measured total after the hosted event and history
+  follow-ups (308,880 B), plus 1,437 B for hosted board grant recovery in
+  multi-board views, plus 100 B of room. The cap before it (308,980 B) was
+  main's total after the Jump to newest control (308,122 B), plus 758 B for
+  the hosted event and history follow-ups, plus 100 B of room. The one before
+  that (308,222 B) was main's total after the hosted unavailable states
+  (307,417 B), plus 705 B for the Jump to newest control, plus 100 B of room.
+  The one before that (307,517 B) was main's
+  total (305,297 B), plus the CI-measured increase for hosted unavailable
+  states (2,120 B), plus 100 B of room. The one before that (305,397 B) was 305,046 B, plus 251 B for the
+  picker cancel, plus 100 B of room. The cap before that (305,146 B) was
+  main's total after the wait marks (305,095 B), minus 49 B
+  that the caret fix saves, plus 100 B of room. The one before that (305,195 B)
+  was 303,177 B, plus 1,918 B for the wait marks, plus 100 B of room. The cap
+  before that (303,277 B) allowed 315 B above the cap before that (302,862 B),
+  plus 100 B of room. That one used the 2026-12-11 main measurement
+  (294,429 B), plus the measured increase of the "Waiting on you" view
+  (8,333 B), plus 100 B of room. Before it, the UI
   budget plan (agreed by the orchestrator 2026-11-15) set it to 288 KB in
   one step for Linear Visual Parity's phases 2 and 3, with
   main at 231,132 B (first load 69,487 B, a typical task open 154,751 B).
@@ -173,14 +189,23 @@ user-facing guards. Two growth guards follow:
   kit, mentions, the mention field) made the inbox, the create form, board
   settings or the palette load 19 to 36 KB more, since no two of them have
   the same importers; so `vite.config.ts` merges none. It
-  is measured again before phase 4, and each raise goes to the orchestrator
-  first. Earlier: the owner set 144 KB on 2026-11-13 (from 120 KB); the
+  is measured again before phase 4, and each raise follows the cap rule
+  below. Earlier: the owner set 144 KB on 2026-11-13 (from 120 KB); the
   lead then raised it to 160, 168, 184, 192, 208 and 240 KB as features
   landed. The first load is the limit to watch: the
   entry trim took it from 77,218 B to 69,564 B on main at
   a3815df (see "Entry trim" below), and lazy-loading the Markdown renderer
   (PR #90) took it down to 63,877 B on main at 9b42151. The
   design lint and its ratchet are never traded for budget.
+
+**Setting the total cap** (orchestrator, 2026-12-12). A PR sets the total cap to
+main's CI-measured total when the PR is queued, plus the PR's own
+CI-measured increase, plus 100 B of room. It does so in its own small
+commit after it merges main, in the three places that carry the number:
+`scripts/check-ui-budget.sh`, `docs/ARCHITECTURE.md` and this guide. Post the
+three numbers on the task. Use the CI numbers, not a local build. Ask the
+orchestrator first only when the PR's own increase is over 1,500 B or when
+the PR changes the first-load or the largest-lazy-chunk cap.
 
 **Icons** (`web/public/`, linked from `index.html`) are separate requests
 that the browser makes after the page, so the budget, which counts JS and
@@ -243,7 +268,14 @@ no automatic advance after an external change, so an item whose wait ends
 elsewhere or that is deleted stays open with its note, while the viewer's
 own answer, reply, comment or Clear advances to the next visible row only
 on proof from the item's history that it ended that exact wait, once its
-writes and uploads settle and a list read that started after them lands. During an inbox reset before a paged
+writes and uploads settle and a list read that started after them lands.
+For rows that leave the list, the view runs up to eight item history reads at
+a time, shared with the proof of the viewer's own write, and queues the rest,
+including boards whose panels never opened. A newer clear event
+with the row's wait ID supplies its mark. The viewer's event shows
+"Answered" and another actor's event shows "Cleared". A failed history read
+drops the row. Refresh or a stream reset drops marks on the next successful
+read that started after it. During an inbox reset before a paged
 read has completed, the list drops its feed fallback and shows its loading
 state until a post-reset paged read lands (pre-reset feed reads never publish).
 The route and the header's split entry stay in the entry, and the feed keeps one page), the Members panel (`Members.tsx` with `store/members.ts`; the
@@ -2908,10 +2940,11 @@ decisions:
   of the ref's slug. Opening a card shows its normal item panel over this
   view, at `#/unified/b/<slug>/i/<n>`; closing it returns to `#/unified`.
 - **Data:** each board keeps its own `BoardController` and store, loaded
-  with `get_board_view`. Once every board has loaded, each column asks
-  `get_unified_column { category, boards?, limit: 50, after? }` (`boards`
-  only while the Board filter picks some, at most 200), and near its end the
-  next page. A page's cards go to their boards' stores like fetched items
+  with `get_board_view`. Columns page `get_unified_column { category, boards?,
+  limit: 50, after? }` (up to 200 named boards). Local mode waits for every
+  board and names only explicit subsets. Hosted mode pages as boards load,
+  names ready IDs for explicit selections and resets on first snapshots too.
+  A page's cards go to their boards' stores like fetched items
   (`applyForeignCards`: strictly newer versions, or an equal version
   carrying a fresh rank for a card whose rank a `column_reranked` made
   stale; a card past a loaded column's range is held, not placed), and the

@@ -26,6 +26,14 @@ pub trait Backend: Send + Sync + 'static {
         std::future::ready(self.manifest().clone())
     }
 
+    /// Checks the resolved board selectors before a stream starts.
+    fn note_board_subscription(
+        &self,
+        _boards: &[BoardId],
+    ) -> impl Future<Output = Result<(), ApiError>> + Send {
+        std::future::ready(Ok(()))
+    }
+
     /// Calls one method as the agent and returns its `result` unchanged.
     fn call(
         &self,

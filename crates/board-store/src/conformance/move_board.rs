@@ -6,10 +6,10 @@ use super::{
 };
 use crate::{InboxFilter, NewAttachment, Written};
 use board_core::{
-    ActivityQuery, ActivityScope, AgentKind, AgentName, BlobDigest, BoardId, BoardWatchLevel,
-    ContentType, Fingerprint, ItemChange, ItemId, ItemKind, ItemRef, LabelAppliesTo, LabelName,
-    LabelRef, NewAgent, PageRequest, ProjectId, Sha256Hex, StatusCategory, StatusId, StatusRef,
-    StatusRole, SubscriptionLevel, TokenDigest, Topic,
+    ActivityQuery, ActivityScope, AgentKind, AgentName, BoardId, BoardWatchLevel, ContentType,
+    Fingerprint, ItemChange, ItemId, ItemKind, ItemRef, LabelAppliesTo, LabelName, LabelRef,
+    NewAgent, PageRequest, ProjectId, StatusCategory, StatusId, StatusRef, StatusRole,
+    SubscriptionLevel, TokenDigest, Topic,
     input::{ItemPatch, MarkDuplicate, NewLabel, Position, Precondition, SetOwner, SetWaiting},
 };
 
@@ -65,15 +65,11 @@ async fn project(
     Ok(store.create_item(ctx, input, None).await?.value.item.id)
 }
 
-fn attachment_input(item: ItemId, key: &str, size: u64) -> CaseResult<NewAttachment> {
+fn attachment_input(item: ItemId, label: &str, size: u64) -> CaseResult<NewAttachment> {
     Ok(NewAttachment {
         item,
         comment: None,
-        blob: BlobDigest {
-            key: key.to_owned(),
-            size,
-            sha256: Sha256Hex::parse(&"a".repeat(64))?,
-        },
+        blob: super::attachments::fixture_blob_digest(label, size)?,
         name: board_core::AttachmentName::sanitize("move.bin"),
         content_type: ContentType::parse("application/octet-stream")?,
         quota_bytes: u64::MAX,

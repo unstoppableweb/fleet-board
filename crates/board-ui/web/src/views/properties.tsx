@@ -10,7 +10,7 @@
 // L labels, Shift P project. They act on the focused card; else on the open
 // task when focus is in its panel; else on the hovered card; else on the
 // open task.
-import { createSignal, getOwner, onCleanup, runWithOwner, Show, type JSX } from "solid-js";
+import { createEffect, createSignal, getOwner, onCleanup, runWithOwner, Show, type JSX } from "solid-js";
 import type { ItemId } from "../api/types";
 import { registerShortcut } from "../ui/shortcuts";
 import type { BoardCtx } from "./context";
@@ -46,16 +46,22 @@ const cardEl = (id: string): HTMLElement | null => document.querySelector<HTMLEl
  * order (by its `data-status`), so focus can follow a card that a pick
  * re-sorted out of its column's rendered window.
  */
-export function propertyPicker(notify: (text: string) => void, unauthorized: () => void, ids: (column: string) => readonly string[]): PropertyPicker {
+export function propertyPicker(notify: (text: string) => void, unauthorized: () => void, ids: (column: string) => readonly string[], unavailable?: () => boolean): PropertyPicker {
   const owner = getOwner();
   const [controller, setController] = createSignal<PickerController>();
   // The latest pick: a menu whose chunk arrives after another pick (or none) is wanted no more.
   let wanted = 0;
+  createEffect(() => {
+    if (!unavailable?.()) return;
+    wanted += 1;
+    controller()?.close();
+  });
   onCleanup(() => {
     wanted += 1;
   });
   /** Loads the chunk unless the pick is dismissed meanwhile (Esc, a press) or another comes. */
   const whenLoaded = (id: ItemId, anchor: HTMLElement | undefined, then: (c: PickerController) => void): void => {
+    if (unavailable?.()) return;
     const ticket = (wanted += 1);
     // Where focus was at the pick (a toolbar button, say, for a hovered card): it may stay there.
     const start = document.activeElement;

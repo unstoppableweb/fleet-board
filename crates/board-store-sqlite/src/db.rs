@@ -1731,11 +1731,17 @@ pub(crate) fn authorize_actor(
     }
 }
 
-/// Decodes a stored replay result and refuses an `answer_wait` result whose stored text a new wait
-/// would refuse.
+/// Decodes a stored replay result for a reader with no hosted scope. It refuses a hosted ledger
+/// (it holds the proof of access), and an `answer_wait` result whose stored text a new wait would
+/// refuse.
 pub(crate) fn decode_replayed_result(method: &str, raw: &str) -> Result<serde_json::Value> {
-    let mut value = decode(raw)?;
-    check_replayed_result(method, std::mem::take(crate::hosted::payload(&mut value)))
+    let value = decode(raw)?;
+    if crate::hosted::is_ledger(&value) {
+        return Err(StoreError::Internal(
+            "stored result needs the hosted scope".into(),
+        ));
+    }
+    check_replayed_result(method, value)
 }
 
 pub(crate) fn check_replayed_result(
@@ -1805,6 +1811,7 @@ pub(crate) fn replay(conn: &Connection, ctx: &WriteCtx) -> Result<Option<Outcome
         replayed: true,
         checkpoint: false,
         revoked_agents: Vec::new(),
+        deleted_board_grants: Vec::new(),
         generation: 0,
     }))
 }
@@ -1837,6 +1844,7 @@ pub(crate) struct Mutation<'a> {
     /// compacts the store later.
     pub(crate) checkpoint: bool,
     pub(crate) revoked_agents: Vec<AgentId>,
+    pub(crate) deleted_board_grants: Vec<(AgentId, BoardId)>,
 }
 
 #[derive(Clone, Copy)]

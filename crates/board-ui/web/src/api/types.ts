@@ -1514,7 +1514,7 @@ export interface Methods {
   };
   inbox_counts: { params: Record<string, never>; result: InboxCounts };
   inbox_after: { params: { after: Cursor; limit: number }; result: { events: InboxEventEnvelope[]; cursor: Cursor } };
-  events_after: { params: { after: Cursor; boards: BoardId[]; limit: number; budgeted: true }; result: { events: EventEnvelope[]; cursor: Cursor } };
+  events_after: { params: { after: Cursor; boards: BoardId[]; limit: number; budgeted: true }; result: { events: EventEnvelope[]; cursor: Cursor; has_more?: boolean; snapshot_required?: boolean } };
   /** With `comment` absent: the item's own attachments and its comments', ordered by id (upload order). */
   list_attachments: { params: { item: string; comment?: CommentId; limit?: number; after?: PageToken }; result: Paged<Attachment> };
   get_attachment: { params: { attachment: AttachmentId }; result: { attachment: Attachment; cursor: Cursor } };
@@ -1597,4 +1597,9 @@ export function cursorSeq(cursor: Cursor): number {
   const parts = cursor.split(".");
   const seq = Number(parts[1]);
   return Number.isSafeInteger(seq) && seq >= 0 ? seq : 0;
+}
+
+/** Private scan cursors reserve the high bit outside the durable SQLite sequence. */
+export function isPrivateCursor(cursor: Cursor): boolean {
+  return Number(cursor.split(".")[1]) >= 2 ** 63;
 }

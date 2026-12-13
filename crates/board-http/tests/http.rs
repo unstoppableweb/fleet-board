@@ -1952,6 +1952,2519 @@ async fn sse_replay_live_resume_reset_and_shutdown() -> TestResult {
     h.finish().await
 }
 
+async fn event_test_boards(h: &Harness, slugs: &[&str]) -> TestResult<String> {
+    let (status, registration) = h
+        .rpc_as(
+            false,
+            None,
+            json!({"method":"register_agent","params":{"name":"event-reader"}}),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    let token = registration["result"]["token"]
+        .as_str()
+        .ok_or("missing token")?;
+    for &slug in slugs {
+        h.create_fixture_board(slug).await?;
+        if slug != "hidden" {
+            let (status, _) = h
+                .rpc_as(
+                    false,
+                    None,
+                    json!({"method":"add_member","params":{"board":slug,"agent":"event-reader"}}),
+                )
+                .await?;
+            assert_eq!(status, StatusCode::OK);
+        }
+    }
+    Ok(token.to_owned())
+}
+
+async fn event_test_write(h: &Harness, slug: &str) -> TestResult<String> {
+    let (status, result) = h.rpc(json!({"method":"create_item","params":{"kind":"task","board":slug,"title":"Event test item"}})).await?;
+    assert_eq!(status, StatusCode::OK);
+    Ok(result["result"]["cursor"]
+        .as_str()
+        .ok_or("missing cursor")?
+        .to_owned())
+}
+
+async fn assert_event_reset(body: &mut Incoming) -> TestResult<board_core::Cursor> {
+    let message = next_message(body, &mut SseParser::new()).await?;
+    assert_eq!(message.event.as_deref(), Some("reset"));
+    assert_eq!(message.id, None);
+    let data: Value = serde_json::from_str(&message.data)?;
+    let cursor: board_core::Cursor = serde_json::from_value(data["cursor"].clone())?;
+    assert_eq!(data, json!({"reason":"snapshot_required","cursor":cursor}));
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), body.frame())
+            .await?
+            .is_none()
+    );
+    Ok(cursor)
+}
+
+#[tokio::test]
+async fn local_sse_selector_order_limits_and_item_deduplication() -> TestResult {
+    use board_store_sqlite::test_support::{
+        AuthAction, AuthContext, Authorization, on_every_reader,
+    };
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+    let h = Harness::start().await?;
+    let first = create_item(&h, "select").await?;
+    event_test_write(&h, "select").await?;
+    let probe = Arc::new((AtomicBool::new(false), AtomicUsize::new(0)));
+    let observer = probe.clone();
+    on_every_reader(&h.sqlite, move |conn| {
+        let observer = observer.clone();
+        conn.authorizer(Some(move |ctx: AuthContext<'_>| {
+            if let AuthAction::Read {
+                table_name,
+                column_name,
+            } = ctx.action
+            {
+                match (table_name, column_name) {
+                    ("events", _) if observer.0.load(Relaxed) => return Authorization::Deny,
+                    ("items", "id") => {
+                        observer.1.fetch_add(1, Relaxed);
+                    }
+                    _ => {}
+                }
+            }
+            Authorization::Allow
+        }))
+        .map_err(|error| board_store::StoreError::Internal(error.to_string()))
+    })
+    .await?;
+    let path = format!(
+        "/api/v1/events?item=select%231&item=select%232&item=SELECT%231&after={}.0.0",
+        h.board.store().store_id()
+    );
+    let reply = h.uds(get(&path)?).await?;
+    let message = next_message(&mut reply.into_body(), &mut SseParser::new()).await?;
+    assert_eq!(serde_json::from_str::<Value>(&message.data)?["item"], first);
+    assert_eq!(probe.1.load(Relaxed), 2);
+
+    let malformed = h.uds(get("/api/v1/events?item=&board=missing")?).await?;
+    assert_eq!(malformed.status(), StatusCode::BAD_REQUEST);
+    let error: Value = serde_json::from_slice(&malformed.into_body().collect().await?.to_bytes())?;
+    assert_eq!(error["error"]["code"], "invalid_request");
+    assert_eq!(error["error"]["details"]["field"], "item");
+    let missing = h
+        .uds(get("/api/v1/events?item=select%23999&board=")?)
+        .await?;
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+    let error: Value = serde_json::from_slice(&missing.into_body().collect().await?.to_bytes())?;
+    assert_eq!(error["error"]["code"], "not_found");
+    assert_eq!(error["error"]["message"], "item not found");
+
+    probe.0.store(true, Relaxed);
+    for selector in ["board=select&", "item=select%231&"] {
+        let path = format!("/api/v1/events?{}", selector.repeat(201));
+        let reply = h.uds(get(&path)?).await?;
+        assert_eq!(reply.status(), StatusCode::BAD_REQUEST, "{selector}");
+        let body: Value = serde_json::from_slice(&reply.into_body().collect().await?.to_bytes())?;
+        assert_eq!(body["error"]["code"], "invalid_request");
+    }
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_board_events_authorize_boards_before_items() -> TestResult {
+    let h = Harness::start_gated(None, None, "127.0.0.1:0", McpMode::Off, None, true).await?;
+    let token = event_test_boards(&h, &["granted", "hidden"]).await?;
+    let bearer = format!("Bearer {token}");
+    let auth = [("Authorization", bearer.as_str())];
+    let after = h.board.store().head().await?;
+    let expected = json!({"code":"not_found","message":"board not found","retryable":false});
+    for (boards, expected) in [
+        (vec!["GRANTED", "granted"], StatusCode::OK),
+        (vec!["missing"; 201], StatusCode::BAD_REQUEST),
+    ] {
+        let path = format!("/api/v1/events?board={}", boards.join("&board="));
+        assert_eq!(h.tcp(&path, &auth).await?.status(), expected);
+        let (status, reply) = h
+            .rpc_as(
+                true,
+                Some(&token),
+                json!({
+                    "method":"events_after","params":{"after":after,"boards":boards}
+                }),
+            )
+            .await?;
+        assert_eq!(status, expected);
+        if expected == StatusCode::BAD_REQUEST {
+            assert_eq!(reply["error"]["code"], "invalid_request");
+        }
+    }
+    for board in ["hidden", "missing"] {
+        let malformed = h
+            .tcp(&format!("/api/v1/events?board={board}&board="), &auth)
+            .await?;
+        assert_eq!(malformed.status(), StatusCode::BAD_REQUEST);
+        let reply: Value =
+            serde_json::from_slice(&malformed.into_body().collect().await?.to_bytes())?;
+        assert_eq!(reply["error"]["details"]["field"], "board");
+        let response = h
+            .tcp(
+                &format!("/api/v1/events?item=granted%23999&board=granted&board={board}"),
+                &auth,
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let reply: Value =
+            serde_json::from_slice(&response.into_body().collect().await?.to_bytes())?;
+        assert_eq!(reply["error"], expected);
+        let (status, reply) = h
+            .rpc_as(
+                true,
+                Some(&token),
+                json!({
+                    "method":"events_after",
+                    "params":{"after":after,"boards":["granted",board],"item":"granted#999"}
+                }),
+            )
+            .await?;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(reply["error"], expected);
+    }
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_board_events_partial_move_resets_live_and_replay() -> TestResult {
+    let (gate, mut queued) = board_http::test_support::EgressGate::new();
+    let h = Harness::start_gated(
+        None,
+        None,
+        "127.0.0.1:0",
+        McpMode::Off,
+        Some(Arc::clone(&gate)),
+        true,
+    )
+    .await?;
+    let token = event_test_boards(&h, &["granted", "hidden"]).await?;
+    let bearer = format!("Bearer {token}");
+    let auth = [("Authorization", bearer.as_str())];
+    event_test_write(&h, "granted").await?;
+    let snapshot = h
+        .rpc(json!({"method":"get_item","params":{"item":"granted#1"}}))
+        .await?
+        .1;
+    let item_id = snapshot["result"]["item"]["id"]
+        .as_str()
+        .ok_or("missing item id")?;
+    let path = format!("/api/v1/events?board=granted&item={item_id}");
+    for (round, destination) in ["hidden", "granted"].into_iter().enumerate() {
+        let after = h.board.store().head().await?;
+        let response = h.tcp(&path, &auth).await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut live = response.into_body();
+        let (status, moved) = h
+            .rpc(json!({"method":"move_item_board","params":{"item":item_id,"to_board":destination}}))
+            .await?;
+        assert_eq!(status, StatusCode::OK);
+        let moved: board_core::Cursor = serde_json::from_value(moved["result"]["cursor"].clone())?;
+        if round == 0 {
+            // The held egress decides the frame after a later withheld write.
+            tokio::time::timeout(Duration::from_secs(5), queued.recv())
+                .await?
+                .ok_or("the move was not queued")?;
+        }
+        event_test_write(&h, "hidden").await?;
+        let head = h.board.store().head().await?;
+        gate.open();
+        let reset = assert_event_reset(&mut live).await?;
+        if round == 0 {
+            assert_eq!(
+                reset, head,
+                "a live reset names the head, not the withheld event"
+            );
+        }
+        assert!(reset.seq >= moved.seq);
+        let mut replay = h
+            .tcp(&format!("{path}&after={after}"), &auth)
+            .await?
+            .into_body();
+        let reset = assert_event_reset(&mut replay).await?;
+        assert_eq!(
+            reset, head,
+            "a replay reset names the head, not the withheld event"
+        );
+        assert_ne!(reset, moved);
+        let (status, page) = h.rpc_as(true, Some(&token), json!({
+            "method":"events_after", "params":{"after":after,"boards":["granted"],"item":item_id}
+        })).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(page["result"]["snapshot_required"], true);
+        assert_eq!(page["result"]["events"], json!([]));
+    }
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_history_pages_only_count_granted_events() -> TestResult {
+    let h = Harness::start_gated(None, None, "127.0.0.1:0", McpMode::Off, None, true).await?;
+    let token = event_test_boards(&h, &["granted", "hidden"]).await?;
+    event_test_write(&h, "hidden").await?;
+    assert_eq!(
+        h.rpc(
+            json!({"method":"update_item","params":{"item":"hidden#1","title":"Private history"}})
+        )
+        .await?
+        .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        h.rpc(
+            json!({"method":"move_item_board","params":{"item":"hidden#1","to_board":"granted"}})
+        )
+        .await?
+        .0,
+        StatusCode::OK
+    );
+    for title in ["First visible update", "Second visible update"] {
+        assert_eq!(
+            h.rpc(json!({"method":"update_item","params":{"item":"granted#1","title":title}}))
+                .await?
+                .0,
+            StatusCode::OK
+        );
+    }
+    for (method, newest_first) in [
+        ("item_history", false),
+        ("item_history", true),
+        ("activity", true),
+    ] {
+        let mut params = json!({"item":"granted#1","limit":1});
+        if method == "item_history" {
+            params["newest_first"] = json!(newest_first);
+        }
+        let (status, first) = h
+            .rpc_as(true, Some(&token), json!({"method":method,"params":params}))
+            .await?;
+        assert_eq!(status, StatusCode::OK);
+        let first = &first["result"];
+        assert!(first["next"].is_string());
+        let titles = if newest_first {
+            ["Second visible update", "First visible update"]
+        } else {
+            ["First visible update", "Second visible update"]
+        };
+        assert_eq!(first["items"][0]["data"]["item"]["title"], titles[0]);
+        params["after"] = first["next"].clone();
+        let (status, last) = h
+            .rpc_as(true, Some(&token), json!({"method":method,"params":params}))
+            .await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            last["result"]["items"][0]["data"]["item"]["title"],
+            titles[1]
+        );
+        assert!(
+            last["result"]["next"].is_null(),
+            "a withheld row cannot extend the page walk"
+        );
+    }
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_board_events_reset_for_hidden_links() -> TestResult {
+    assert_hosted_board_event_reset(
+        json!({"method":"mark_duplicate","params":{"item":"granted#1","of":"hidden#1"}}),
+        "duplicate_of",
+    )
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_board_events_keep_updates_without_historical_dependency_counts() -> TestResult {
+    let h = Harness::start_gated(None, None, "127.0.0.1:0", McpMode::Off, None, true).await?;
+    let token = event_test_boards(&h, &["granted", "hidden"]).await?;
+    let bearer = format!("Bearer {token}");
+    let auth = [("Authorization", bearer.as_str())];
+    event_test_write(&h, "hidden").await?;
+    event_test_write(&h, "granted").await?;
+    assert_eq!(
+        h.rpc(json!({"method":"update_item","params":{
+            "item":"granted#1","add_dependencies":["hidden#1"]
+        }}))
+        .await?
+        .0,
+        StatusCode::OK
+    );
+    let (_, snapshot) = h
+        .rpc_as(
+            true,
+            Some(&token),
+            json!({
+                "method":"get_item","params":{"item":"granted#1"}
+            }),
+        )
+        .await?;
+    let version = &snapshot["result"]["item"]["version"];
+    assert!(version.is_number());
+    let after = h.board.store().head().await?;
+    let path = "/api/v1/events?board=granted&item=granted%231";
+    let mut live = h.tcp(path, &auth).await?.into_body();
+    assert_eq!(
+        h.rpc(json!({"method":"move_item","params":{"item":"hidden#1","to":{"status":"Done"}}}))
+            .await?
+            .0,
+        StatusCode::OK
+    );
+    let (status, recount) = h
+        .rpc_as(
+            true,
+            Some(&token),
+            json!({
+                "method":"events_after","params":{"after":after,"boards":["granted"],"limit":1}
+            }),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(recount["result"]["cursor"], json!(after));
+    assert_eq!(recount["result"]["has_more"], false);
+    assert_eq!(recount["result"]["events"], json!([]));
+    assert_eq!(
+        h.rpc_as(
+            true,
+            Some(&token),
+            json!({"method":"update_item","params":{
+                "item":"granted#1","title":"Renamed","if_version":version
+            }})
+        )
+        .await?
+        .0,
+        StatusCode::OK
+    );
+    let store = h.board.store();
+    let raw = store
+        .events_after(&after, &EventFilter::default(), 20)
+        .await?;
+    assert!(raw.iter().any(
+        |event| EventEnvelope::from_event(store.store_id(), event).data["item"]["dep_count"] == 1
+    ));
+    assert!(raw.iter().any(|event| matches!(&event.body, board_core::EventBody::ItemUpdated { fields, .. } if fields == &["open_deps"])));
+    let mut replay = h
+        .tcp(&format!("{path}&after={after}"), &auth)
+        .await?
+        .into_body();
+    let assert_update = |data: &Value| {
+        assert_eq!(data["kind"], "item_updated");
+        assert_eq!(data["data"]["item"]["title"], "Renamed");
+        assert_eq!(data["data"]["dependency_counts_omitted"], true);
+        assert!(data["data"]["item"].get("dep_count").is_none());
+        assert!(data["data"]["item"].get("open_deps").is_none());
+    };
+    for body in [&mut live, &mut replay] {
+        let message = next_message(body, &mut SseParser::new()).await?;
+        assert_eq!(message.event.as_deref(), Some("item_updated"));
+        assert_update(&serde_json::from_str(&message.data)?);
+    }
+    let (status, page) = h
+        .rpc_as(
+            true,
+            Some(&token),
+            json!({"method":"events_after","params":{"after":after,"boards":["granted"]}}),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert!(page["result"]["snapshot_required"].is_null());
+    assert_eq!(page["result"]["events"].as_array().map(Vec::len), Some(1));
+    assert_update(&page["result"]["events"][0]);
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_recount_reaches_a_single_board_subscription_with_both_grants() -> TestResult {
+    let h = Harness::start_gated(None, None, "127.0.0.1:0", McpMode::Off, None, true).await?;
+    let token = event_test_boards(&h, &["granted", "other"]).await?;
+    event_test_write(&h, "other").await?;
+    event_test_write(&h, "granted").await?;
+    assert_eq!(
+        h.rpc(json!({"method":"update_item","params":{
+            "item":"granted#1","add_dependencies":["other#1"]
+        }}))
+        .await?
+        .0,
+        StatusCode::OK
+    );
+    let after = h.board.store().head().await?;
+    let bearer = format!("Bearer {token}");
+    let path = "/api/v1/events?board=granted";
+    let mut live = h
+        .tcp(path, &[("Authorization", &bearer)])
+        .await?
+        .into_body();
+    assert_eq!(
+        h.rpc(json!({"method":"move_item","params":{
+            "item":"other#1","to":{"status":"Done"}
+        }}))
+        .await?
+        .0,
+        StatusCode::OK
+    );
+    let (status, page) = h
+        .rpc_as(
+            true,
+            Some(&token),
+            json!({
+                "method":"events_after","params":{"after":after,"boards":["granted"],"limit":1}
+            }),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    let event = &page["result"]["events"][0];
+    assert_eq!(event["data"]["dependency_counts_omitted"], true);
+    assert_eq!(event["data"]["fields"], json!([]));
+    assert!(event["data"]["item"].get("open_deps").is_none());
+    let mut replay = h
+        .tcp(
+            &format!("{path}&after={after}"),
+            &[("Authorization", &bearer)],
+        )
+        .await?
+        .into_body();
+    for body in [&mut live, &mut replay] {
+        let message = next_message(body, &mut SseParser::new()).await?;
+        assert_eq!(serde_json::from_str::<Value>(&message.data)?, *event);
+    }
+    h.finish().await
+}
+
+async fn assert_hosted_board_event_reset(mutation: Value, raw_field: &str) -> TestResult {
+    let h = Harness::start_gated(None, None, "127.0.0.1:0", McpMode::Off, None, true).await?;
+    let token = event_test_boards(&h, &["granted", "hidden"]).await?;
+    let bearer = format!("Bearer {token}");
+    let auth = [("Authorization", bearer.as_str())];
+    event_test_write(&h, "hidden").await?;
+    event_test_write(&h, "granted").await?;
+    let after = h.board.store().head().await?;
+    let path = "/api/v1/events?board=granted&item=granted%231";
+    let mut live = h.tcp(path, &auth).await?.into_body();
+    assert_eq!(h.rpc(mutation).await?.0, StatusCode::OK);
+    let store = h.board.store();
+    let raw = store
+        .events_after(&after, &EventFilter::default(), 20)
+        .await?;
+    assert!(raw.iter().any(|event| {
+        !EventEnvelope::from_event(store.store_id(), event).data["item"][raw_field].is_null()
+    }));
+    assert_event_reset(&mut live).await?;
+    let mut replay = h
+        .tcp(&format!("{path}&after={after}"), &auth)
+        .await?
+        .into_body();
+    assert_event_reset(&mut replay).await?;
+    let poll = json!({"method":"events_after","params":{"after":after,"boards":["granted"],"item":"granted#1"}});
+    let (status, hosted) = h.rpc_as(true, Some(&token), poll).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(hosted["result"]["snapshot_required"], true);
+    assert_eq!(hosted["result"]["events"], json!([]));
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_activity_continuations_bind_distinct_kinds() -> TestResult {
+    let h = Harness::start_gated(None, None, "127.0.0.1:0", McpMode::Off, None, true).await?;
+    let token = event_test_boards(&h, &["granted", "hidden"]).await?;
+    for board in ["granted", "hidden"] {
+        event_test_write(&h, board).await?;
+    }
+    for title in ["First edit", "Second edit"] {
+        assert_eq!(
+            h.rpc(json!({"method":"update_item","params":{
+                "item":"granted#1","title":title
+            }}))
+            .await?
+            .0,
+            StatusCode::OK
+        );
+    }
+    assert_eq!(
+        h.rpc(json!({"method":"update_item","params":{
+            "item":"granted#1","add_dependencies":["hidden#1"]
+        }}))
+        .await?
+        .0,
+        StatusCode::OK
+    );
+    {
+        let db =
+            board_store_sqlite::test_support::Connection::open(h.temp.path().join("board.db"))?;
+        db.execute(
+            "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<4096)
+             INSERT INTO events(tag,at,board_id,item_id,actor,actor_name,kind,data)
+             SELECT tag,at,board_id,item_id,actor,actor_name,kind,data FROM events,n
+             WHERE seq=(SELECT MAX(seq) FROM events WHERE kind='item_updated')",
+            [],
+        )?;
+    }
+    let read = |kinds: Vec<&'static str>, after: Value| {
+        h.rpc_as(true, Some(&token), json!({
+        "method":"activity","params":{"item":"granted#1","kinds":kinds,"limit":1,"after":after}
+    }))
+    };
+    let mut kinds = vec!["edits"; 1024];
+    kinds.push("deps");
+    let (status, first) = read(kinds, Value::Null).await?;
+    assert_eq!(status, StatusCode::OK);
+    let next = first["result"]["next"].clone();
+    assert!(next.is_string());
+    let (status, _) = read(vec!["deps", "edits"], next.clone()).await?;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "equivalent filters must accept the continuation"
+    );
+    let (status, _) = read(vec!["edits"], next).await?;
+    assert_eq!(
+        status,
+        StatusCode::GONE,
+        "a continuation must bind the event kinds"
+    );
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_poll_exhaustion_returns_its_last_delivered_cursor() -> TestResult {
+    let h = Harness::start_gated(None, None, "127.0.0.1:0", McpMode::Off, None, true).await?;
+    let token = event_test_boards(&h, &["granted", "other"]).await?;
+    event_test_write(&h, "other").await?;
+    event_test_write(&h, "granted").await?;
+    let (status, added) = h
+        .rpc(json!({"method":"update_item","params":{
+            "item":"granted#1","add_dependencies":["other#1"]
+        }}))
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    let poll = |after: Value| {
+        h.rpc_as(
+            true,
+            Some(&token),
+            json!({"method":"events_after","params":{
+                "after":after,"boards":["granted"],"limit":1
+            }}),
+        )
+    };
+    let (status, edit) = h
+        .rpc(json!({"method":"update_item","params":{
+            "item":"granted#1","title":"First visible edit"
+        }}))
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        h.rpc(json!({"method":"move_item","params":{
+            "item":"other#1","to":{"status":"Done"}
+        }}))
+        .await?
+        .0,
+        StatusCode::OK
+    );
+    let (status, first) = poll(added["result"]["cursor"].clone()).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(first["result"]["has_more"], true);
+    assert_eq!(
+        first["result"]["events"][0]["cursor"],
+        edit["result"]["cursor"]
+    );
+    assert_eq!(
+        h.rpc(json!({"method":"remove_member","params":{
+            "board":"other","agent":"event-reader"
+        }}))
+        .await?
+        .0,
+        StatusCode::OK
+    );
+    let (status, end) = poll(first["result"]["cursor"].clone()).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(end["result"]["events"], json!([]));
+    assert_eq!(end["result"]["has_more"], false);
+    assert_eq!(end["result"]["cursor"], edit["result"]["cursor"]);
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_poll_exhaustion_preserves_delivered_position_across_a_gap() -> TestResult {
+    let h = Harness::start_gated(None, None, "127.0.0.1:0", McpMode::Off, None, true).await?;
+    let token = event_test_boards(&h, &["granted", "other", "hidden"]).await?;
+    event_test_write(&h, "granted").await?;
+    let after = h.board.store().head().await?;
+    assert_eq!(
+        h.rpc(json!({"method":"move_item_board","params":{
+            "item":"granted#1","to_board":"hidden"
+        }}))
+        .await?
+        .0,
+        StatusCode::OK
+    );
+    event_test_write(&h, "other").await?;
+    let poll = |after: Value| {
+        h.rpc_as(
+            true,
+            Some(&token),
+            json!({"method":"events_after","params":{
+                "after":after,"limit":1
+            }}),
+        )
+    };
+    let (status, gap) = poll(json!(after)).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(gap["result"]["snapshot_required"], true);
+    assert_eq!(gap["result"]["events"], json!([]));
+    assert_eq!(gap["result"]["has_more"], true);
+    assert_eq!(
+        h.rpc(json!({"method":"remove_member","params":{
+            "board":"other","agent":"event-reader"
+        }}))
+        .await?
+        .0,
+        StatusCode::OK
+    );
+    let (status, end) = poll(gap["result"]["cursor"].clone()).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(end["result"]["events"], json!([]));
+    assert_eq!(end["result"]["has_more"], false);
+    assert_eq!(end["result"]["cursor"], json!(after));
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_event_page_retains_authorized_progress_at_deadline() -> TestResult {
+    use board_store_sqlite::test_support::{Step, set_query_budget, set_query_probe};
+
+    let h = Harness::start_gated(None, None, "127.0.0.1:0", McpMode::Off, None, true).await?;
+    let token = event_test_boards(&h, &["granted", "hidden"]).await?;
+    let after = h.board.store().head().await?;
+    let expected = event_test_write(&h, "granted").await?;
+    set_query_budget(&h.sqlite, Duration::from_millis(100));
+    set_query_probe(
+        &h.sqlite,
+        Some(Arc::new(|step, _| {
+            if step == Step::End {
+                std::thread::sleep(Duration::from_millis(110));
+            }
+        })),
+    );
+    let (status, page) = h
+        .rpc_as(
+            true,
+            Some(&token),
+            json!({"method":"events_after","params":{
+                "after":after,"boards":["granted"]
+            }}),
+        )
+        .await?;
+    set_query_probe(&h.sqlite, None);
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(page["result"]["cursor"], expected);
+    assert_eq!(page["result"]["events"][0]["cursor"], expected);
+    assert_eq!(page["result"]["has_more"], false);
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_event_page_survives_eviction_of_its_continuation() -> TestResult {
+    use board_store_sqlite::test_support::{
+        Step, evict_scan_continuations, set_query_budget, set_query_probe,
+    };
+    use std::cell::Cell;
+    thread_local! {
+        static CHECKS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    let h = Harness::start_gated(None, None, "127.0.0.1:0", McpMode::Off, None, true).await?;
+    let token = event_test_boards(&h, &["granted", "hidden"]).await?;
+    let after = h.board.store().head().await?;
+    let first = event_test_write(&h, "granted").await?;
+    let second = event_test_write(&h, "granted").await?;
+    // The cache drops the page's continuation after the scan issues it.
+    let store = Arc::downgrade(&h.sqlite);
+    set_query_probe(
+        &h.sqlite,
+        Some(Arc::new(move |step, _| {
+            if step == Step::End
+                && let Some(store) = store.upgrade()
+            {
+                evict_scan_continuations(&store);
+            }
+        })),
+    );
+    let poll = |after: Value| {
+        h.rpc_as(
+            true,
+            Some(&token),
+            json!({"method":"events_after","params":{
+                "after":after,"boards":["granted"],"limit":1
+            }}),
+        )
+    };
+    let (status, page) = poll(json!(after)).await?;
+    set_query_probe(&h.sqlite, None);
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(page["result"]["events"][0]["cursor"], first);
+    assert_eq!(page["result"]["has_more"], true);
+    assert_eq!(page["result"]["cursor"], first);
+    let (status, next) = poll(page["result"]["cursor"].clone()).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(next["result"]["events"][0]["cursor"], second);
+
+    // A page that stops at its deadline before any visible row, and whose
+    // continuation the cache drops, asks for a snapshot.
+    event_test_write(&h, "hidden").await?;
+    let hidden = i64::try_from(h.board.store().head().await?.seq.0)?;
+    let db = board_store_sqlite::test_support::Connection::open(h.temp.path().join("board.db"))?;
+    db.execute(
+        "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<2048)
+         INSERT INTO events(tag,at,board_id,item_id,actor,actor_name,kind,data)
+         SELECT tag,at,board_id,item_id,actor,actor_name,kind,data FROM events,n WHERE seq=?",
+        [hidden],
+    )?;
+    drop(db);
+    set_query_budget(&h.sqlite, Duration::from_millis(100));
+    let store = Arc::downgrade(&h.sqlite);
+    set_query_probe(
+        &h.sqlite,
+        Some(Arc::new(move |step, _| match step {
+            Step::EventScan => {
+                if CHECKS.with(|checks| checks.replace(checks.get() + 1)) == 2 {
+                    std::thread::sleep(Duration::from_millis(110));
+                }
+            }
+            Step::End => {
+                CHECKS.with(|checks| checks.set(0));
+                if let Some(store) = store.upgrade() {
+                    evict_scan_continuations(&store);
+                }
+            }
+            _ => {}
+        })),
+    );
+    let (status, empty) = h
+        .rpc_as(
+            true,
+            Some(&token),
+            json!({"method":"events_after","params":{"after":second,"limit":1}}),
+        )
+        .await?;
+    set_query_probe(&h.sqlite, None);
+    assert_eq!(status, StatusCode::GONE, "{empty}");
+    assert_eq!(empty["error"]["code"], "snapshot_required");
+
+    // A page with a visible event, then a withheld move, whose continuation
+    // the cache drops, asks for a snapshot.
+    set_query_budget(&h.sqlite, Duration::from_secs(5));
+    let mark = h.board.store().head().await?;
+    let edit = |title: &'static str| {
+        h.rpc(json!({"method":"update_item","params":{"item":"granted#2","title":title}}))
+    };
+    assert_eq!(edit("Before the move").await?.0, StatusCode::OK);
+    let (status, _) = h
+        .rpc(json!({"method":"move_item_board","params":{"item":"granted#1","to_board":"hidden"}}))
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    for title in ["After the move", "Later edit"] {
+        assert_eq!(edit(title).await?.0, StatusCode::OK);
+    }
+    let store = Arc::downgrade(&h.sqlite);
+    set_query_probe(
+        &h.sqlite,
+        Some(Arc::new(move |step, _| {
+            if step == Step::End
+                && let Some(store) = store.upgrade()
+            {
+                evict_scan_continuations(&store);
+            }
+        })),
+    );
+    let (status, mixed) = h
+        .rpc_as(
+            true,
+            Some(&token),
+            json!({"method":"events_after","params":{
+                "after":mark,"boards":["granted"],"limit":2
+            }}),
+        )
+        .await?;
+    set_query_probe(&h.sqlite, None);
+    assert_eq!(status, StatusCode::GONE, "{mixed}");
+    assert_eq!(mixed["error"]["code"], "snapshot_required");
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_event_scans_resume_after_their_deadline() -> TestResult {
+    use board_store_sqlite::test_support::{
+        Step, scan_continuations, set_query_budget, set_query_probe,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let h = Harness::start_gated(None, None, "127.0.0.1:0", McpMode::Off, None, true).await?;
+    let token = event_test_boards(&h, &["granted", "hidden"]).await?;
+    for board in ["granted", "hidden"] {
+        event_test_write(&h, board).await?;
+    }
+    let write = |params| async { h.rpc(params).await };
+    let (status, _) = write(json!({"method":"update_item","params":{
+        "item":"granted#1","add_dependencies":["hidden#1"]
+    }}))
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    let start = h.board.store().head().await?;
+    let (status, first) = write(json!({"method":"update_item","params":{
+        "item":"granted#1","title":"Visible before the withheld range"
+    }}))
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = write(json!({"method":"move_item","params":{
+        "item":"hidden#1","to":{"status":"Done"}
+    }}))
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    let recount = i64::try_from(h.board.store().head().await?.seq.0)?;
+    let db = board_store_sqlite::test_support::Connection::open(h.temp.path().join("board.db"))?;
+    db.execute(
+        "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<4096)
+         INSERT INTO events(tag,at,board_id,item_id,actor,actor_name,kind,data)
+         SELECT tag,at,board_id,item_id,actor,actor_name,kind,data FROM events,n WHERE seq=?",
+        [recount],
+    )?;
+    drop(db);
+    let (status, last) = write(json!({"method":"update_item","params":{
+        "item":"granted#1","title":"Visible after the withheld range"
+    }}))
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+
+    // The probe stops the next read at its chosen scan check.
+    let checks = Arc::new(AtomicUsize::new(0));
+    let stop_at = Arc::new(AtomicUsize::new(usize::MAX));
+    set_query_budget(&h.sqlite, Duration::from_millis(200));
+    set_query_probe(
+        &h.sqlite,
+        Some(Arc::new({
+            let (checks, stop_at) = (Arc::clone(&checks), Arc::clone(&stop_at));
+            move |step, _| {
+                let stop = stop_at.load(Ordering::SeqCst);
+                let scan =
+                    step == Step::EventScan && checks.fetch_add(1, Ordering::SeqCst) + 1 == stop;
+                if scan || (step == Step::End && stop == 0) {
+                    std::thread::sleep(Duration::from_millis(250));
+                }
+            }
+        })),
+    );
+    let poll = |after: Value, stop: usize| {
+        checks.store(0, Ordering::SeqCst);
+        stop_at.store(stop, Ordering::SeqCst);
+        h.rpc_as(
+            true,
+            Some(&token),
+            json!({"method":"events_after","params":{
+                "item":"granted#1","after":after,"limit":1
+            }}),
+        )
+    };
+    let drain = |mut cursor: Value| async move {
+        for _ in 0..16 {
+            let (status, page) = poll(cursor, usize::MAX).await?;
+            assert_eq!(status, StatusCode::OK);
+            if let Some(event) = page["result"]["events"].get(0) {
+                return TestResult::<Value>::Ok(event["cursor"].clone());
+            }
+            assert_eq!(page["result"]["has_more"], true);
+            cursor = page["result"]["cursor"].clone();
+        }
+        Err("the scan did not reach the next visible event".into())
+    };
+
+    // A deadline before the lookahead row keeps the page open.
+    let (status, page) = poll(json!(start), 3).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        page["result"]["events"][0]["cursor"],
+        first["result"]["cursor"]
+    );
+    assert_eq!(page["result"]["has_more"], true);
+    assert_eq!(
+        drain(page["result"]["cursor"].clone()).await?,
+        last["result"]["cursor"]
+    );
+
+    // A deadline inside a withheld range returns a private position.
+    let (status, page) = poll(first["result"]["cursor"].clone(), 3).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(page["result"]["events"], json!([]));
+    assert_eq!(page["result"]["has_more"], true);
+    assert_ne!(page["result"]["cursor"], first["result"]["cursor"]);
+    assert_eq!(
+        drain(page["result"]["cursor"].clone()).await?,
+        last["result"]["cursor"]
+    );
+
+    // SSE replay resets when its scan stops inside a withheld range, and
+    // takes no continuation slot.
+    checks.store(0, Ordering::SeqCst);
+    stop_at.store(3, Ordering::SeqCst);
+    let issued = scan_continuations(&h.sqlite);
+    let bearer = format!("Bearer {token}");
+    let after = first["result"]["cursor"].as_str().ok_or("missing cursor")?;
+    let path = format!("/api/v1/events?board=granted&item=granted%231&after={after}");
+    let auth = [("Authorization", bearer.as_str())];
+    assert_event_reset(&mut h.tcp(&path, &auth).await?.into_body()).await?;
+    assert_eq!(scan_continuations(&h.sqlite), issued);
+
+    // A scan that examined no row keeps its deadline: at the first check,
+    // and at the check before a withheld window's edge.
+    for (after, stop) in [(&last, 0), (&first, 2)] {
+        let (status, reply) = poll(after["result"]["cursor"].clone(), stop).await?;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "stop {stop}");
+        assert_eq!(
+            reply["error"]["details"]["reason"], "query_budget",
+            "stop {stop}"
+        );
+    }
+
+    // Activity and item history keep a continuation when the deadline stops
+    // the scan inside the withheld range, and the continuation resumes.
+    let page = |method: &str, params: &Value, stop: usize| {
+        checks.store(0, Ordering::SeqCst);
+        stop_at.store(stop, Ordering::SeqCst);
+        h.rpc_as(true, Some(&token), json!({"method":method,"params":params}))
+    };
+    for (method, since, expected) in [
+        ("item_history", first["result"]["cursor"].clone(), &last),
+        ("activity", json!(start), &first),
+    ] {
+        let mut params = json!({"item":"granted#1","since":since,"limit":1});
+        if method == "activity" {
+            // Newest first: the token of the newest event is next to the range.
+            let (status, newest) = page(method, &params, usize::MAX).await?;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(
+                newest["result"]["items"][0]["cursor"],
+                last["result"]["cursor"]
+            );
+            params["after"] = newest["result"]["next"].clone();
+        }
+        let (status, stopped) = page(method, &params, 3).await?;
+        assert_eq!(status, StatusCode::OK, "{method}");
+        assert_eq!(stopped["result"]["items"], json!([]), "{method}");
+        let (mut next, mut found) = (stopped["result"]["next"].clone(), None);
+        for _ in 0..16 {
+            if found.is_some() || !next.is_string() {
+                break;
+            }
+            params["after"] = next;
+            let (status, more) = page(method, &params, usize::MAX).await?;
+            assert_eq!(status, StatusCode::OK, "{method} continuation");
+            found = more["result"]["items"]
+                .get(0)
+                .map(|item| item["cursor"].clone());
+            next = more["result"]["next"].clone();
+        }
+        assert_eq!(
+            found.as_ref(),
+            Some(&expected["result"]["cursor"]),
+            "{method}"
+        );
+    }
+    set_query_probe(&h.sqlite, None);
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_event_scans_resume_before_an_unfinished_row() -> TestResult {
+    use board_store_sqlite::test_support::{AuthAction, AuthContext, Authorization};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static STALL: AtomicBool = AtomicBool::new(false);
+
+    let h = Harness::start_gated(None, None, "127.0.0.1:0", McpMode::Off, None, true).await?;
+    let token = event_test_boards(&h, &["granted"]).await?;
+    let created = event_test_write(&h, "granted").await?;
+    let comment = json!({"method":"add_comment","params":{"item":"granted#1","body":"Reply"}});
+    let (_, comment) = h.rpc(comment).await?;
+    // Hydration reads enough rows to reach the progress handler after a late prepare.
+    board_store_sqlite::test_support::Connection::open(h.temp.path().join("board.db"))?.execute(
+        "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<256)
+         INSERT INTO attachments(id,board_id,item_id,comment_id,blob_key,name,size,content_type,
+             sha256,uploader,uploader_name,created_at)
+         SELECT 'att_'||printf('%025d',i)||'0',(SELECT board_id FROM items WHERE id=item_id),
+             item_id,id,'blob','a.txt',0,'text/plain',?,author,author_name,0 FROM comments,n",
+        ["0".repeat(64)],
+    )?;
+    board_store_sqlite::test_support::on_every_reader(&h.sqlite, |conn| {
+        conn.authorizer(Some(|ctx: AuthContext<'_>| {
+            let read = matches!(
+                ctx.action,
+                AuthAction::Read {
+                    table_name: "attachments",
+                    ..
+                }
+            );
+            if read && STALL.swap(false, Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(250));
+            }
+            Authorization::Allow
+        }))
+        .map_err(|error| board_store::StoreError::Internal(error.to_string()))
+    })
+    .await?;
+    board_store_sqlite::test_support::set_query_budget(&h.sqlite, Duration::from_millis(200));
+    STALL.store(true, Ordering::SeqCst);
+    let (mut params, mut delivered) = (json!({"item":"granted#1","limit":1}), Vec::new());
+    for _ in 0..4 {
+        let read = json!({"method":"item_history","params":params});
+        let (status, page) = h.rpc_as(true, Some(&token), read).await?;
+        if status == StatusCode::OK {
+            let items = page["result"]["items"].as_array().ok_or("missing items")?;
+            delivered.extend(items.iter().map(|event| event["cursor"].clone()));
+            params["after"] = page["result"]["next"].clone();
+            if params["after"].is_null() {
+                break;
+            }
+        }
+    }
+    assert_eq!(
+        delivered,
+        [json!(created), comment["result"]["cursor"].clone()]
+    );
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_mcp_poll_ends_a_withheld_gap_at_the_log_end() -> TestResult {
+    let h = Harness::start_gated(None, None, "127.0.0.1:0", McpMode::Events, None, true).await?;
+    let token = event_test_boards(&h, &["granted", "hidden"]).await?;
+    event_test_write(&h, "granted").await?;
+    let poll = |cursor: Value| {
+        mcp_events(
+            1,
+            "events/poll",
+            &json!({"name":"fleet_board.board_event","cursor":cursor,"maxEvents":1}),
+        )
+    };
+    let opened = h.mcp(true, Some(&token), &poll(Value::Null)).await?;
+    let (status, _) = h
+        .rpc(json!({"method":"move_item_board","params":{"item":"granted#1","to_board":"hidden"}}))
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    let gap = h
+        .mcp(true, Some(&token), &poll(opened.rpc_ok()["cursor"].clone()))
+        .await?;
+    let gap = gap.rpc_ok();
+    assert_eq!(gap["events"], json!([]));
+    assert_eq!(gap["truncated"], true);
+    assert_eq!(gap["hasMore"], false);
+    let after = h
+        .mcp(true, Some(&token), &poll(gap["cursor"].clone()))
+        .await?;
+    let after = after.rpc_ok();
+    assert_eq!(after["events"], json!([]));
+    assert_eq!(after["truncated"], false, "the gap must not repeat");
+    let next = event_test_write(&h, "granted").await?;
+    let fresh = h
+        .mcp(true, Some(&token), &poll(after["cursor"].clone()))
+        .await?;
+    assert_eq!(fresh.rpc_ok()["events"][0]["data"]["cursor"], next);
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_mcp_stream_resumes_an_open_gap_cursor() -> TestResult {
+    let tuning = board_http::test_support::McpTuning {
+        stream_timing: board_mcp::StreamTiming {
+            heartbeat: Duration::from_millis(200),
+            ..board_mcp::StreamTiming::default()
+        },
+        ..board_http::test_support::McpTuning::default()
+    };
+    let h = Harness::start_gated(
+        None,
+        None,
+        "127.0.0.1:0",
+        McpMode::EventsTuned(tuning),
+        None,
+        true,
+    )
+    .await?;
+    let token = event_test_boards(&h, &["granted", "other", "hidden"]).await?;
+    event_test_write(&h, "granted").await?;
+    let poll = |cursor: Value| {
+        mcp_events(
+            1,
+            "events/poll",
+            &json!({"name":"fleet_board.board_event","cursor":cursor,"maxEvents":1}),
+        )
+    };
+    let opened = h.mcp(true, Some(&token), &poll(Value::Null)).await?;
+    let (status, _) = h
+        .rpc(json!({"method":"move_item_board","params":{"item":"granted#1","to_board":"hidden"}}))
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    event_test_write(&h, "other").await?;
+    let gap = h
+        .mcp(true, Some(&token), &poll(opened.rpc_ok()["cursor"].clone()))
+        .await?;
+    let gap = gap.rpc_ok();
+    assert_eq!(gap["truncated"], true);
+    assert_eq!(gap["hasMore"], true);
+    let (status, _) = h
+        .rpc(json!({"method":"remove_member","params":{"board":"other","agent":"event-reader"}}))
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    // A stream that starts from the open-gap cursor reads its last page.
+    let mut stream = h
+        .open_stream(
+            &token,
+            &json!({"name":"fleet_board.board_event","cursor":gap["cursor"]}),
+        )
+        .await?;
+    let active = stream
+        .next_where(|message| notification(message) == "notifications/events/active")
+        .await?;
+    assert_eq!(active["params"]["truncated"], false);
+    // Up to the first heartbeat the stream reports no second gap.
+    let beat = stream
+        .next_where(|message| {
+            notification(message) == "notifications/events/heartbeat"
+                || message["params"]["truncated"] == true
+        })
+        .await?;
+    assert_eq!(
+        notification(&beat),
+        "notifications/events/heartbeat",
+        "the gap must not repeat: {beat}"
+    );
+    drop(stream);
+    let mut cursor = beat["params"]["cursor"].clone();
+    for _ in 0..2 {
+        let page = h.mcp(true, Some(&token), &poll(cursor)).await?;
+        let page = page.rpc_ok();
+        assert_eq!(page["events"], json!([]));
+        assert_eq!(page["truncated"], false, "the gap must not repeat");
+        cursor = page["cursor"].clone();
+    }
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_mcp_poll_gap_with_more_pages_does_not_repeat() -> TestResult {
+    let h = Harness::start_gated(None, None, "127.0.0.1:0", McpMode::Events, None, true).await?;
+    let token = event_test_boards(&h, &["granted", "other", "hidden"]).await?;
+    event_test_write(&h, "granted").await?;
+    let poll = |cursor: Value| {
+        mcp_events(
+            1,
+            "events/poll",
+            &json!({"name":"fleet_board.board_event","cursor":cursor,"maxEvents":1}),
+        )
+    };
+    let opened = h.mcp(true, Some(&token), &poll(Value::Null)).await?;
+    let (status, _) = h
+        .rpc(json!({"method":"move_item_board","params":{"item":"granted#1","to_board":"hidden"}}))
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    // The lookahead row after the withheld event is on a board whose grant ends next.
+    event_test_write(&h, "other").await?;
+    let gap = h
+        .mcp(true, Some(&token), &poll(opened.rpc_ok()["cursor"].clone()))
+        .await?;
+    let gap = gap.rpc_ok();
+    assert_eq!(gap["events"], json!([]));
+    assert_eq!(gap["truncated"], true);
+    let (status, _) = h
+        .rpc(json!({"method":"remove_member","params":{"board":"other","agent":"event-reader"}}))
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    let mut cursor = gap["cursor"].clone();
+    for _ in 0..2 {
+        let page = h.mcp(true, Some(&token), &poll(cursor)).await?;
+        let page = page.rpc_ok();
+        assert_eq!(page["events"], json!([]));
+        assert_eq!(page["truncated"], false, "the gap must not repeat");
+        cursor = page["cursor"].clone();
+    }
+    let next = event_test_write(&h, "granted").await?;
+    let fresh = h.mcp(true, Some(&token), &poll(cursor)).await?;
+    assert_eq!(fresh.rpc_ok()["events"][0]["data"]["cursor"], next);
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_event_pages_continue_after_filtered_scan_limits() -> TestResult {
+    let h = Harness::start_gated(None, None, "127.0.0.1:0", McpMode::Off, None, true).await?;
+    let token = event_test_boards(&h, &["granted", "hidden"]).await?;
+    for board in ["granted", "hidden"] {
+        event_test_write(&h, board).await?;
+    }
+    let write = |params| async { h.rpc(params).await.map(|result| result.0) };
+    assert_eq!(write(json!({"method":"update_item","params":{"item":"granted#1","add_dependencies":["hidden#1"]}})).await?, StatusCode::OK);
+    let start = h.board.store().head().await?;
+    assert_eq!(
+        write(json!({"method":"move_item","params":{"item":"hidden#1","to":{"status":"Done"}}}))
+            .await?,
+        StatusCode::OK
+    );
+    let recount = i64::try_from(h.board.store().head().await?.seq.0)?;
+    let duplicate = || -> TestResult {
+        let db =
+            board_store_sqlite::test_support::Connection::open(h.temp.path().join("board.db"))?;
+        db.execute(
+            "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<4096)
+             INSERT INTO events(tag,at,board_id,item_id,actor,actor_name,kind,data)
+             SELECT tag,at,board_id,item_id,actor,actor_name,kind,
+                    CASE WHEN i=1 THEN json_set(data,'$.item.version','invalid') ELSE data END
+             FROM events,n WHERE seq=?",
+            [recount],
+        )?;
+        Ok(())
+    };
+    duplicate()?;
+    for method in ["events_after", "activity", "item_history"] {
+        let params = if method == "events_after" {
+            json!({"item":"granted#1","after":start,"limit":1})
+        } else {
+            json!({"item":"granted#1","since":start,"limit":1})
+        };
+        let (status, page) = h
+            .rpc_as(true, Some(&token), json!({"method":method,"params":params}))
+            .await?;
+        assert_eq!(status, StatusCode::OK);
+        if method == "events_after" {
+            assert_eq!(
+                page["result"]["has_more"], false,
+                "hidden rows must not extend a page"
+            );
+            assert_eq!(page["result"]["cursor"], json!(start));
+        } else {
+            assert!(
+                page["result"]["next"].is_null(),
+                "hidden rows must not extend {method}"
+            );
+        }
+    }
+    for title in ["First visible edit", "Second visible edit"] {
+        assert_eq!(
+            write(json!({"method":"update_item","params":{"item":"granted#1","title":title}}))
+                .await?,
+            StatusCode::OK
+        );
+        duplicate()?;
+    }
+    let mut invalid_positions = Vec::new();
+    for (method, newest) in [
+        ("events_after", false),
+        ("activity", true),
+        ("item_history", false),
+        ("item_history", true),
+    ] {
+        let mut params = json!({"item":"granted#1","limit":1});
+        let (items, next) = if method == "events_after" {
+            params["after"] = json!(start);
+            ("events", "cursor")
+        } else {
+            params["since"] = json!(start);
+            if method == "item_history" {
+                params["newest_first"] = json!(newest);
+            }
+            ("items", "next")
+        };
+        let (status, first) = h
+            .rpc_as(true, Some(&token), json!({"method":method,"params":params}))
+            .await?;
+        assert_eq!(status, StatusCode::OK, "{method}");
+        assert_eq!(
+            first["result"][items][0]["data"]["item"]["title"],
+            if newest {
+                "Second visible edit"
+            } else {
+                "First visible edit"
+            }
+        );
+        let issued = first["result"][next]
+            .as_str()
+            .ok_or("missing continuation")?;
+        let cursor: board_core::Cursor = if method == "events_after" {
+            assert_eq!(first["result"]["has_more"], true);
+            let (status, _) = h
+                .rpc_as(
+                    true,
+                    Some(&token),
+                    json!({
+                        "method":method,"params":{"after":issued,"boards":["granted"]}
+                    }),
+                )
+                .await?;
+            assert_eq!(
+                status,
+                StatusCode::GONE,
+                "a poll cursor must bind its selectors"
+            );
+            issued.parse()?
+        } else {
+            serde_json::from_str(issued)?
+        };
+        if i64::try_from(cursor.seq.0).is_ok() {
+            invalid_positions.push(method);
+        }
+        params["after"] = first["result"][next].clone();
+        let (status, second) = h
+            .rpc_as(true, Some(&token), json!({"method":method,"params":params}))
+            .await?;
+        assert_eq!(status, StatusCode::OK, "{method} continuation");
+        assert_eq!(
+            second["result"][items][0]["data"]["item"]["title"],
+            if newest {
+                "First visible edit"
+            } else {
+                "Second visible edit"
+            }
+        );
+        if method == "events_after" {
+            assert_eq!(second["result"]["has_more"], false);
+        } else {
+            assert!(second["result"]["next"].is_null());
+        }
+    }
+    assert!(
+        invalid_positions.is_empty(),
+        "continuations must not reveal scan positions: {invalid_positions:?}"
+    );
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_board_events_loss_of_selected_board_resets_item_stream() -> TestResult {
+    let h = Harness::start_gated(None, None, "127.0.0.1:0", McpMode::Off, None, true).await?;
+    let token = event_test_boards(&h, &["removed", "deleted"]).await?;
+    let bearer = format!("Bearer {token}");
+    let auth = [("Authorization", bearer.as_str())];
+    for (board, mutation, writer_token) in [
+        (
+            "removed",
+            json!({"method":"remove_member","params":{"board":"removed","agent":"event-reader"}}),
+            None,
+        ),
+        (
+            "deleted",
+            json!({"method":"delete_board","params":{"board":"deleted"}}),
+            Some(h.token.as_str()),
+        ),
+    ] {
+        event_test_write(&h, board).await?;
+        let path = format!("/api/v1/events?board={board}&item={board}%231");
+        let response = h.tcp(&path, &auth).await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut body = response.into_body();
+        assert_eq!(
+            h.rpc_as(false, writer_token, mutation).await?.0,
+            StatusCode::OK
+        );
+        assert_event_reset(&mut body).await?;
+        assert_eq!(h.tcp(&path, &auth).await?.status(), StatusCode::NOT_FOUND);
+    }
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_board_events_scope_replay_live_and_rpc() -> TestResult {
+    for hosted in [true, false] {
+        let h =
+            Harness::start_gated(None, None, "127.0.0.1:0", McpMode::Events, None, hosted).await?;
+        let token = event_test_boards(&h, &["granted", "hidden", "also-granted"]).await?;
+        let start = h.board.store().head().await?.to_string();
+        let hidden = event_test_write(&h, "hidden").await?;
+        let granted = event_test_write(&h, "granted").await?;
+        let bearer = format!("Bearer {token}");
+        let auth = [("Authorization", bearer.as_str())];
+        let expected = if hosted {
+            StatusCode::NOT_FOUND
+        } else {
+            StatusCode::OK
+        };
+        let board_not_found =
+            json!({"code":"not_found","message":"board not found","retryable":false});
+        let item_not_found =
+            json!({"code":"not_found","message":"item not found","retryable":false});
+        for (method, selector, error) in [
+            ("activity", "board", &board_not_found),
+            ("item_history", "item", &item_not_found),
+        ] {
+            for board in ["hidden", "missing"] {
+                if !hosted && board == "missing" {
+                    continue;
+                }
+                let reference = if selector == "board" {
+                    board.to_owned()
+                } else {
+                    format!("{board}#1")
+                };
+                let (status, result) = h
+                    .rpc_as(
+                        true,
+                        Some(&token),
+                        json!({"method":method,"params":{(selector):reference,"since":start}}),
+                    )
+                    .await?;
+                assert_eq!(status, expected);
+                if hosted {
+                    assert_eq!(&result["error"], error);
+                }
+            }
+        }
+        for (query, boards) in [
+            ("board=hidden", json!(["hidden"])),
+            ("board=granted&board=hidden", json!(["granted", "hidden"])),
+            ("board=granted&board=missing", json!(["granted", "missing"])),
+        ] {
+            let expected = if query.contains("missing") {
+                StatusCode::NOT_FOUND
+            } else {
+                expected
+            };
+            let response = h.tcp(&format!("/api/v1/events?{query}"), &auth).await?;
+            assert_eq!(response.status(), expected);
+            if expected == StatusCode::NOT_FOUND {
+                let result: Value =
+                    serde_json::from_slice(&response.into_body().collect().await?.to_bytes())?;
+                assert_eq!(result["error"], board_not_found);
+            }
+            let (status, result) = h
+                .rpc_as(
+                    true,
+                    Some(&token),
+                    json!({"method":"events_after","params":{"after":start,"boards":boards}}),
+                )
+                .await?;
+            assert_eq!(status, expected);
+            if expected == StatusCode::NOT_FOUND {
+                assert_eq!(result["error"], board_not_found);
+            }
+        }
+        let (status, page) = h
+            .rpc_as(
+                true,
+                Some(&token),
+                json!({"method":"events_after","params":{"after":start,"limit":1}}),
+            )
+            .await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            page["result"]["cursor"],
+            if hosted { &granted } else { &hidden }.as_str()
+        );
+        assert_eq!(page["result"]["events"].as_array().map(Vec::len), Some(1));
+        if !hosted {
+            assert!(page["result"].get("has_more").is_none());
+        }
+
+        let mut all = h
+            .tcp(&format!("/api/v1/events?after={start}"), &auth)
+            .await?
+            .into_body();
+        let mut selected = h
+            .tcp(
+                &format!("/api/v1/events?after={start}&board=granted&board=also-granted"),
+                &auth,
+            )
+            .await?
+            .into_body();
+        let mut parser = SseParser::new();
+        let mut selected_parser = SseParser::new();
+        if !hosted {
+            assert_eq!(
+                next_message(&mut all, &mut parser).await?.id.as_deref(),
+                Some(hidden.as_str())
+            );
+        }
+        assert_eq!(
+            next_message(&mut all, &mut parser).await?.id.as_deref(),
+            Some(granted.as_str())
+        );
+        assert_eq!(
+            next_message(&mut selected, &mut selected_parser)
+                .await?
+                .id
+                .as_deref(),
+            Some(granted.as_str())
+        );
+        let hidden_live = event_test_write(&h, "hidden").await?;
+        let granted_live = event_test_write(&h, "also-granted").await?;
+        if !hosted {
+            assert_eq!(
+                next_message(&mut all, &mut parser).await?.id.as_deref(),
+                Some(hidden_live.as_str())
+            );
+        }
+        assert_eq!(
+            next_message(&mut all, &mut parser).await?.id.as_deref(),
+            Some(granted_live.as_str())
+        );
+        assert_eq!(
+            next_message(&mut selected, &mut selected_parser)
+                .await?
+                .id
+                .as_deref(),
+            Some(granted_live.as_str())
+        );
+        drop(selected);
+
+        let (status, page) = h
+            .rpc_as(
+                true,
+                Some(&token),
+                json!({"method":"events_after","params":{"after":hidden}}),
+            )
+            .await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(page["result"]["events"][0]["cursor"], granted);
+        assert_eq!(
+            page["result"]["events"].as_array().map(Vec::len),
+            Some(if hosted { 2 } else { 3 })
+        );
+        if hosted {
+            let poll = |cursor: Value| {
+                mcp_events(
+                    1,
+                    "events/poll",
+                    &json!({
+                        "name":"fleet_board.board_event","cursor":cursor,"maxEvents":1
+                    }),
+                )
+            };
+            let start_poll = h.mcp(true, Some(&token), &poll(Value::Null)).await?;
+            let (status, _) = h.rpc(json!({"method":"move_item_board","params":{"item":"granted#1","to_board":"hidden"}})).await?;
+            assert_eq!(status, StatusCode::OK);
+            let next = event_test_write(&h, "granted").await?;
+            let first_poll = h
+                .mcp(
+                    true,
+                    Some(&token),
+                    &poll(start_poll.rpc_ok()["cursor"].clone()),
+                )
+                .await?;
+            let filtered = first_poll.rpc_ok();
+            assert_eq!(filtered["events"], json!([]));
+            assert_eq!(filtered["hasMore"], true);
+            assert_eq!(filtered["truncated"], true);
+            let second_poll = h
+                .mcp(true, Some(&token), &poll(filtered["cursor"].clone()))
+                .await?;
+            assert_eq!(second_poll.rpc_ok()["events"][0]["data"]["cursor"], next);
+            let read = |after: &str| json!({"method":"events_after","params":{"after":after,"limit":1,"budgeted":true}});
+            let (status, filtered) = h.rpc_as(true, Some(&token), read(&granted_live)).await?;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(filtered["result"]["events"], json!([]));
+            assert_eq!(filtered["result"]["has_more"], true);
+            assert_eq!(filtered["result"]["snapshot_required"], true);
+            let gap = filtered["result"]["cursor"]
+                .as_str()
+                .ok_or("missing filtered cursor")?;
+            assert_ne!(gap, granted_live);
+            let (status, page) = h.rpc_as(true, Some(&token), read(gap)).await?;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(page["result"]["events"][0]["cursor"], next);
+            let (status, end) = h.rpc_as(true, Some(&token), read(&next)).await?;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(end["result"]["has_more"], false);
+        }
+        drop(all);
+        h.finish().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_board_event_handoff_fails_closed_after_membership_changes() -> TestResult {
+    let (gate, _) = board_http::test_support::EgressGate::new();
+    gate.open();
+    let h = Harness::start_gated(
+        None,
+        None,
+        "127.0.0.1:0",
+        McpMode::Off,
+        Some(Arc::clone(&gate)),
+        true,
+    )
+    .await?;
+    let token = event_test_boards(&h, &["granted"]).await?;
+    let bearer = format!("Bearer {token}");
+    let auth = [("Authorization", bearer.as_str())];
+    let mut body = h.tcp("/api/v1/events", &auth).await?.into_body();
+    let (checked, release) = gate.hold_next_row();
+    event_test_write(&h, "granted").await?;
+    tokio::time::timeout(Duration::from_secs(5), checked).await??;
+    let (status, _) = h
+        .rpc_as(
+            false,
+            None,
+            json!({"method":"remove_member","params":{"board":"granted","agent":"event-reader"}}),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    release
+        .send(())
+        .map_err(|()| "membership check ended before release")?;
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), body.frame())
+            .await?
+            .is_none()
+    );
+
+    assert_eq!(
+        h.rpc_as(
+            false,
+            None,
+            json!({"method":"add_member","params":{"board":"granted","agent":"event-reader"}})
+        )
+        .await?
+        .0,
+        StatusCode::OK
+    );
+    let after = h.board.store().head().await?;
+    event_test_write(&h, "granted").await?;
+    let (checked, release) = gate.hold_next_guard();
+    let read = h.rpc_as(
+        true,
+        Some(&token),
+        json!({"method":"events_after","params":{"after":after,"boards":["granted"]}}),
+    );
+    let revoke = async {
+        tokio::time::timeout(Duration::from_secs(5), checked).await??;
+        let (status, _) = h.rpc_as(false, None, json!({"method":"remove_member","params":{"board":"granted","agent":"event-reader"}})).await?;
+        assert_eq!(status, StatusCode::OK);
+        release
+            .send(())
+            .map_err(|()| "RPC response ended before release")?;
+        TestResult::Ok(())
+    };
+    let (reply, revoked) = tokio::join!(read, revoke);
+    revoked?;
+    let (status, reply) = reply?;
+    assert_eq!(status, StatusCode::GONE);
+    assert_eq!(reply["error"]["code"], "snapshot_required");
+    assert!(reply.get("result").is_none());
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_mcp_drops_buffered_board_frames_after_membership_changes() -> TestResult {
+    let (gate, queued) = board_http::test_support::EgressGate::new();
+    let h = Harness::start_gated(
+        None,
+        None,
+        "127.0.0.1:0",
+        McpMode::Events,
+        Some(Arc::clone(&gate)),
+        true,
+    )
+    .await?;
+    let token = event_test_boards(&h, &["granted"]).await?;
+    let mut held = StreamHold {
+        queued,
+        buffer: String::new(),
+        messages: Vec::new(),
+    };
+    let mut stream = h.open_stream(&token, &json!({"name":"fleet_board.board_event","arguments":{"boards":["granted"]},"cursor":null})).await?;
+    held.until("notifications/events/active", 1, "stream did not start")
+        .await?;
+    event_test_write(&h, "granted").await?;
+    held.until("notifications/events/event", 1, "no buffered board event")
+        .await?;
+    let (status, _) = h
+        .rpc_as(
+            false,
+            None,
+            json!({"method":"remove_member","params":{"board":"granted","agent":"event-reader"}}),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    gate.open();
+    assert!(
+        drain(&mut stream)
+            .await?
+            .iter()
+            .all(|message| notification(message) != "notifications/events/event")
+    );
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_mcp_resume_refuses_revoked_board_before_activation() -> TestResult {
+    let h = Harness::start_gated(None, None, "127.0.0.1:0", McpMode::Events, None, true).await?;
+    let token = event_test_boards(&h, &["granted"]).await?;
+    let mut params =
+        json!({"name":"fleet_board.board_event","arguments":{"boards":["granted"]},"cursor":null});
+    let mut stream = h.open_stream(&token, &params).await?;
+    let active = stream
+        .next_where(|m| notification(m) == "notifications/events/active")
+        .await?;
+    drop(stream);
+    params["cursor"] = active["params"]["cursor"].clone();
+    h.fixture_membership("remove_member", "granted", "event-reader")
+        .await?;
+    let first = h
+        .open_stream(&token, &params)
+        .await?
+        .next(Duration::from_secs(5))
+        .await?
+        .ok_or("missing access error")?;
+    assert_eq!(first["error"]["code"], -32602);
+    assert_eq!(first["error"]["data"]["reason"], "not_found");
+    assert_eq!(first["error"]["message"], "board not found");
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_mcp_idle_wake_skips_membership_queries_for_hidden_events() -> TestResult {
+    for arguments in [json!({}), json!({"boards":["granted"]})] {
+        assert_hosted_mcp_idle_wake(arguments).await?;
+    }
+    Ok(())
+}
+
+async fn assert_hosted_mcp_idle_wake(arguments: Value) -> TestResult {
+    use board_store_sqlite::test_support::{
+        AuthAction, AuthContext, Authorization, Step, on_every_reader, set_query_probe,
+    };
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+    let h = Harness::start_gated(None, None, "127.0.0.1:0", McpMode::Events, None, true).await?;
+    let token = event_test_boards(&h, &["granted", "hidden"]).await?;
+    for board in ["granted", "hidden"] {
+        event_test_write(&h, board).await?;
+    }
+    assert_eq!(
+        h.rpc(json!({"method":"update_item","params":{
+            "item":"granted#1","add_dependencies":["hidden#1"]
+        }}))
+        .await?
+        .0,
+        StatusCode::OK
+    );
+    let store = h.board.store();
+    let hidden = store.resolve_board(&"hidden".parse()?).await?;
+    let (finished, mut reads_finished) = tokio::sync::mpsc::unbounded_channel();
+    set_query_probe(
+        &h.sqlite,
+        Some(Arc::new(move |step, _| {
+            if step == Step::Commit {
+                let _ = finished.send(());
+            }
+        })),
+    );
+    let reads = Arc::new(AtomicUsize::new(0));
+    let observed = Arc::clone(&reads);
+    on_every_reader(&h.sqlite, move |conn| {
+        let observed = Arc::clone(&observed);
+        conn.authorizer(Some(move |ctx: AuthContext<'_>| {
+            if matches!(
+                ctx.action,
+                AuthAction::Read {
+                    table_name: "board_members",
+                    ..
+                }
+            ) {
+                observed.fetch_add(1, Relaxed);
+            }
+            Authorization::Allow
+        }))
+        .map_err(|error| board_store::StoreError::Internal(error.to_string()))
+    })
+    .await?;
+    let mut stream = h
+        .open_stream(
+            &token,
+            &json!({
+                "name":"fleet_board.board_event","arguments":arguments,"cursor":null
+            }),
+        )
+        .await?;
+    stream
+        .next_where(|message| notification(message) == "notifications/events/active")
+        .await?;
+    // Wait for the initial page and the wake probe to finish their reads.
+    for _ in 0..2 {
+        tokio::time::timeout(Duration::from_secs(5), reads_finished.recv())
+            .await?
+            .ok_or("wake read did not finish")?;
+    }
+    let before = reads.load(Relaxed);
+    store
+        .update_board(
+            &WriteCtx {
+                actor: board_core::ActorRef::LocalAdmin,
+                now: Timestamp::now(),
+                idempotency: None,
+                surface: None,
+            },
+            hidden,
+            board_core::input::BoardPatch {
+                name: Some("Hidden board".into()),
+                ..Default::default()
+            },
+        )
+        .await?;
+    assert!(stream.next(Duration::from_millis(200)).await.is_err());
+    assert_eq!(
+        reads.load(Relaxed),
+        before,
+        "hidden traffic must not query grants"
+    );
+    assert_eq!(
+        h.rpc(json!({"method":"move_item","params":{
+            "item":"hidden#1","to":{"status":"Done"}
+        }}))
+        .await?
+        .0,
+        StatusCode::OK
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), reads_finished.recv())
+            .await
+            .is_err(),
+        "a recount with an ungranted source must not wake the stream"
+    );
+    assert_eq!(
+        h.rpc(json!({"method":"update_item","params":{
+            "item":"granted#1","remove_dependencies":["hidden#1"]
+        }}))
+        .await?
+        .0,
+        StatusCode::OK
+    );
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        stream.next_where(|message| {
+            notification(message) == "notifications/events/active"
+                && message["params"]["truncated"] == true
+        }),
+    )
+    .await
+    .map_err(|_| "ordinary partial-scope event did not wake MCP")??;
+    if arguments.get("boards").is_some() {
+        drop(stream);
+        return h.finish().await;
+    }
+    assert_eq!(
+        h.rpc_as(
+            false,
+            None,
+            json!({"method":"add_member","params":{
+                "board":"hidden","agent":"event-reader"
+            }})
+        )
+        .await?
+        .0,
+        StatusCode::OK
+    );
+    let cursor = event_test_write(&h, "hidden").await?;
+    stream
+        .next_where(|message| message["params"]["data"]["cursor"] == cursor)
+        .await?;
+    drop(stream);
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_mcp_idle_stream_settles_after_a_withheld_backlog() -> TestResult {
+    // The default heartbeat, and one shorter than the wake's backlog scan.
+    for heartbeat in [None, Some(Duration::from_millis(250))] {
+        assert_idle_stream_settles(heartbeat).await?;
+    }
+    Ok(())
+}
+
+async fn assert_idle_stream_settles(heartbeat: Option<Duration>) -> TestResult {
+    use board_store_sqlite::test_support::{Step, set_query_budget, set_query_probe};
+    use std::{
+        cell::Cell,
+        sync::atomic::{AtomicUsize, Ordering::SeqCst},
+    };
+    thread_local! {
+        static CHECKS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    let mode = heartbeat.map_or(McpMode::Events, |heartbeat| {
+        McpMode::EventsTuned(board_http::test_support::McpTuning {
+            stream_timing: board_mcp::StreamTiming {
+                heartbeat,
+                ..board_mcp::StreamTiming::default()
+            },
+            ..board_http::test_support::McpTuning::default()
+        })
+    });
+    let h = Harness::start_gated(None, None, "127.0.0.1:0", mode, None, true).await?;
+    let token = event_test_boards(&h, &["granted", "hidden"]).await?;
+    let opened = h
+        .mcp(
+            true,
+            Some(&token),
+            &mcp_events(
+                1,
+                "events/poll",
+                &json!({"name":"fleet_board.board_event","arguments":{},"cursor":null}),
+            ),
+        )
+        .await?;
+    let cursor = opened.rpc_ok()["cursor"].clone();
+    event_test_write(&h, "hidden").await?;
+    let hidden = i64::try_from(h.board.store().head().await?.seq.0)?;
+    let db = board_store_sqlite::test_support::Connection::open(h.temp.path().join("board.db"))?;
+    db.execute(
+        "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<4096)
+         INSERT INTO events(tag,at,board_id,item_id,actor,actor_name,kind,data)
+         SELECT tag,at,board_id,item_id,actor,actor_name,kind,data FROM events,n WHERE seq=?",
+        [hidden],
+    )?;
+    drop(db);
+    // Each read stops at its deadline after its first withheld window.
+    let stops = Arc::new(AtomicUsize::new(0));
+    set_query_budget(&h.sqlite, Duration::from_millis(100));
+    set_query_probe(
+        &h.sqlite,
+        Some(Arc::new({
+            let stops = Arc::clone(&stops);
+            move |step, _| match step {
+                Step::EventScan => {
+                    if CHECKS.with(|checks| checks.replace(checks.get() + 1)) == 2 {
+                        stops.fetch_add(1, SeqCst);
+                        std::thread::sleep(Duration::from_millis(110));
+                    }
+                }
+                Step::End => CHECKS.with(|checks| checks.set(0)),
+                _ => {}
+            }
+        })),
+    );
+    let mut stream = h
+        .open_stream(
+            &token,
+            &json!({"name":"fleet_board.board_event","arguments":{},"cursor":cursor}),
+        )
+        .await?;
+    stream
+        .next_where(|message| notification(message) == "notifications/events/active")
+        .await?;
+    // The scans settle when no read stops inside the backlog any more.
+    let settled = tokio::time::timeout(Duration::from_secs(15), async {
+        let mut last = stops.load(SeqCst);
+        loop {
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            let now = stops.load(SeqCst);
+            if now == last {
+                return now;
+            }
+            last = now;
+        }
+    })
+    .await;
+    set_query_probe(&h.sqlite, None);
+    let stops = settled.map_err(|_| "an idle stream keeps scanning a withheld backlog")?;
+    assert!(stops > 1, "the backlog took {stops} deadline stops");
+    let next = event_test_write(&h, "granted").await?;
+    stream
+        .next_where(|message| message["params"]["data"]["cursor"] == next)
+        .await?;
+    drop(stream);
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_mcp_wake_scan_restarts_after_a_grant() -> TestResult {
+    use board_store_sqlite::test_support::{Step, set_query_budget, set_query_probe};
+    use std::{
+        cell::Cell,
+        sync::atomic::{AtomicUsize, Ordering::SeqCst},
+    };
+    thread_local! {
+        static CHECKS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    let tuning = board_http::test_support::McpTuning {
+        stream_timing: board_mcp::StreamTiming {
+            heartbeat: Duration::from_millis(250),
+            ..board_mcp::StreamTiming::default()
+        },
+        ..board_http::test_support::McpTuning::default()
+    };
+    let h = Harness::start_gated(
+        None,
+        None,
+        "127.0.0.1:0",
+        McpMode::EventsTuned(tuning),
+        None,
+        true,
+    )
+    .await?;
+    let token = event_test_boards(&h, &["granted", "hidden"]).await?;
+    h.create_fixture_board("sealed").await?;
+    for board in ["granted", "hidden", "sealed"] {
+        event_test_write(&h, board).await?;
+    }
+    let write = |params| async { h.rpc(params).await.map(|reply| reply.0) };
+    assert_eq!(
+        write(json!({"method":"update_item","params":{
+            "item":"granted#1","add_dependencies":["hidden#1","sealed#1"]
+        }}))
+        .await?,
+        StatusCode::OK
+    );
+    let params = |cursor: Value| json!({"name":"fleet_board.board_event","arguments":{"boards":["granted"]},"cursor":cursor});
+    let opened = h
+        .mcp(
+            true,
+            Some(&token),
+            &mcp_events(1, "events/poll", &params(Value::Null)),
+        )
+        .await?;
+    let cursor = opened.rpc_ok()["cursor"].clone();
+    // A recount from `hidden`, then a long range of recounts from `sealed`.
+    for item in ["hidden#1", "sealed#1"] {
+        assert_eq!(
+            write(json!({"method":"move_item","params":{"item":item,"to":{"status":"Done"}}}))
+                .await?,
+            StatusCode::OK
+        );
+    }
+    let sealed = i64::try_from(h.board.store().head().await?.seq.0)?;
+    let db = board_store_sqlite::test_support::Connection::open(h.temp.path().join("board.db"))?;
+    db.execute(
+        "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<4096)
+         INSERT INTO events(tag,at,board_id,item_id,actor,actor_name,kind,data)
+         SELECT tag,at,board_id,item_id,actor,actor_name,kind,data FROM events,n WHERE seq=?",
+        [sealed],
+    )?;
+    drop(db);
+    // Each read stops at its deadline after its first withheld window.
+    let stops = Arc::new(AtomicUsize::new(0));
+    set_query_budget(&h.sqlite, Duration::from_millis(100));
+    set_query_probe(
+        &h.sqlite,
+        Some(Arc::new({
+            let stops = Arc::clone(&stops);
+            move |step, _| match step {
+                Step::EventScan => {
+                    if CHECKS.with(|checks| checks.replace(checks.get() + 1)) == 2 {
+                        stops.fetch_add(1, SeqCst);
+                        std::thread::sleep(Duration::from_millis(110));
+                    }
+                }
+                Step::End => CHECKS.with(|checks| checks.set(0)),
+                _ => {}
+            }
+        })),
+    );
+    let mut stream = h.open_stream(&token, &params(cursor)).await?;
+    stream
+        .next_where(|message| notification(message) == "notifications/events/active")
+        .await?;
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let mut last = stops.load(SeqCst);
+        loop {
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            let now = stops.load(SeqCst);
+            if now == last {
+                return;
+            }
+            last = now;
+        }
+    })
+    .await
+    .map_err(|_| "the wake scan did not settle")?;
+    // The grant makes the first recount readable; the next wake finds it.
+    assert_eq!(
+        h.rpc_as(
+            false,
+            None,
+            json!({"method":"add_member","params":{"board":"hidden","agent":"event-reader"}}),
+        )
+        .await?
+        .0,
+        StatusCode::OK
+    );
+    let recount = tokio::time::timeout(
+        Duration::from_secs(10),
+        stream.next_where(|message| notification(message) == "notifications/events/event"),
+    )
+    .await;
+    set_query_probe(&h.sqlite, None);
+    let recount = recount.map_err(|_| "the wake did not see the newly granted recount")??;
+    assert_eq!(recount["params"]["data"]["kind"], "item_updated");
+    drop(stream);
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_mcp_wake_scan_restarts_after_a_revoke_and_regrant() -> TestResult {
+    use board_store_sqlite::test_support::{Step, set_query_budget, set_query_probe};
+    use std::{
+        cell::Cell,
+        sync::atomic::{AtomicUsize, Ordering::SeqCst},
+    };
+    thread_local! {
+        static CHECKS: Cell<usize> = const { Cell::new(0) };
+        static STOP: Cell<usize> = const { Cell::new(0) };
+    }
+
+    let tuning = board_http::test_support::McpTuning {
+        stream_timing: board_mcp::StreamTiming {
+            heartbeat: Duration::from_secs(5),
+            ..board_mcp::StreamTiming::default()
+        },
+        ..board_http::test_support::McpTuning::default()
+    };
+    let h = Harness::start_gated(
+        None,
+        None,
+        "127.0.0.1:0",
+        McpMode::EventsTuned(tuning),
+        None,
+        true,
+    )
+    .await?;
+    let token = event_test_boards(&h, &["granted", "hidden"]).await?;
+    h.create_fixture_board("sealed").await?;
+    for board in ["granted", "hidden", "sealed"] {
+        event_test_write(&h, board).await?;
+    }
+    let member = |method: &str| {
+        h.rpc_as(
+            false,
+            None,
+            json!({"method":method,"params":{"board":"hidden","agent":"event-reader"}}),
+        )
+    };
+    assert_eq!(member("add_member").await?.0, StatusCode::OK);
+    let write = |params| async { h.rpc(params).await.map(|reply| reply.0) };
+    assert_eq!(
+        write(json!({"method":"update_item","params":{
+            "item":"granted#1","add_dependencies":["hidden#1","sealed#1"]
+        }}))
+        .await?,
+        StatusCode::OK
+    );
+    let params = |cursor: Value| json!({"name":"fleet_board.board_event","arguments":{"boards":["granted"]},"cursor":cursor});
+    let opened = h
+        .mcp(
+            true,
+            Some(&token),
+            &mcp_events(1, "events/poll", &params(Value::Null)),
+        )
+        .await?;
+    let cursor = opened.rpc_ok()["cursor"].clone();
+    assert_eq!(
+        write(json!({"method":"move_item","params":{"item":"sealed#1","to":{"status":"Done"}}}))
+            .await?,
+        StatusCode::OK
+    );
+    let sealed = i64::try_from(h.board.store().head().await?.seq.0)?;
+    let backlog = |copies: i64| -> TestResult {
+        let db =
+            board_store_sqlite::test_support::Connection::open(h.temp.path().join("board.db"))?;
+        db.execute(
+            "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<?)
+             INSERT INTO events(tag,at,board_id,item_id,actor,actor_name,kind,data)
+             SELECT tag,at,board_id,item_id,actor,actor_name,kind,data FROM events,n WHERE seq=?",
+            [copies, sealed],
+        )?;
+        Ok(())
+    };
+    // 4,097 withheld recounts: the stream's own drain stops four times, and
+    // the fifth stop is the first of the wake scan.
+    backlog(4096)?;
+    let stops = Arc::new(AtomicUsize::new(0));
+    let (paused, mut at_pause) = tokio::sync::mpsc::unbounded_channel();
+    let (resume, resumed) = std::sync::mpsc::channel::<()>();
+    let resumed = std::sync::Mutex::new(resumed);
+    set_query_budget(&h.sqlite, Duration::from_millis(100));
+    set_query_probe(
+        &h.sqlite,
+        Some(Arc::new({
+            let stops = Arc::clone(&stops);
+            move |step, _| match step {
+                Step::EventScan => {
+                    if CHECKS.with(|checks| checks.replace(checks.get() + 1)) == 2 {
+                        STOP.with(|stop| stop.set(stops.fetch_add(1, SeqCst) + 1));
+                        std::thread::sleep(Duration::from_millis(110));
+                    }
+                }
+                Step::End => {
+                    CHECKS.with(|checks| checks.set(0));
+                    if STOP.with(|stop| stop.replace(0)) == 5 {
+                        let _ = paused.send(());
+                        if let Ok(resumed) = resumed.lock() {
+                            let _ = resumed.recv_timeout(Duration::from_secs(20));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        })),
+    );
+    let mut stream = h.open_stream(&token, &params(cursor)).await?;
+    stream
+        .next_where(|message| notification(message) == "notifications/events/active")
+        .await?;
+    tokio::time::timeout(Duration::from_secs(20), at_pause.recv())
+        .await?
+        .ok_or("the wake scan did not stop")?;
+    // During the wake scan: the grant ends, the recount from `hidden`
+    // commits, and more withheld recounts follow it.
+    assert_eq!(member("remove_member").await?.0, StatusCode::OK);
+    assert_eq!(
+        write(json!({"method":"move_item","params":{"item":"hidden#1","to":{"status":"Done"}}}))
+            .await?,
+        StatusCode::OK
+    );
+    backlog(2048)?;
+    resume.send(())?;
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let mut last = stops.load(SeqCst);
+        loop {
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            let now = stops.load(SeqCst);
+            if now == last {
+                return;
+            }
+            last = now;
+        }
+    })
+    .await
+    .map_err(|_| "the wake scan did not settle")?;
+    // The same grants again: the next wake reads the recount.
+    assert_eq!(member("add_member").await?.0, StatusCode::OK);
+    let recount = tokio::time::timeout(
+        Duration::from_secs(20),
+        stream.next_where(|message| notification(message) == "notifications/events/event"),
+    )
+    .await;
+    set_query_probe(&h.sqlite, None);
+    let recount = recount.map_err(|_| "the wake did not see the regranted recount")??;
+    assert_eq!(recount["params"]["data"]["kind"], "item_updated");
+    drop(stream);
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_sse_limit_is_shared_and_released_on_disconnect() -> TestResult {
+    let h = Harness::start_gated(None, None, "127.0.0.1:0", McpMode::Off, None, true).await?;
+    let token = event_test_boards(&h, &["granted"]).await?;
+    let bearer = format!("Bearer {token}");
+    let auth = [("Authorization", bearer.as_str())];
+    let mut streams = Vec::new();
+    for i in 0..16 {
+        let path = if i % 2 == 0 {
+            "/api/v1/events"
+        } else {
+            "/api/v1/inbox/events"
+        };
+        let stream = h.tcp(path, &auth).await?;
+        assert_eq!(stream.status(), StatusCode::OK);
+        streams.push(stream);
+    }
+    assert_eq!(
+        h.tcp("/api/v1/events?board=missing", &auth).await?.status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    drop(streams.pop());
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let status = h.tcp("/api/v1/events?board=missing", &auth).await?.status();
+            if status == StatusCode::NOT_FOUND {
+                return Ok::<(), Box<dyn Error + Send + Sync>>(());
+            }
+            assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await??;
+    assert_eq!(
+        h.tcp("/api/v1/events", &auth).await?.status(),
+        StatusCode::OK
+    );
+    drop(streams);
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_mcp_rechecks_only_selected_and_referenced_boards() -> TestResult {
+    for referenced in [false, true] {
+        let (gate, queued) = board_http::test_support::EgressGate::new();
+        let h = Harness::start_gated(
+            None,
+            None,
+            "127.0.0.1:0",
+            McpMode::Events,
+            Some(Arc::clone(&gate)),
+            true,
+        )
+        .await?;
+        let token = event_test_boards(&h, &["granted", "other"]).await?;
+        event_test_write(&h, "granted").await?;
+        event_test_write(&h, "other").await?;
+        if referenced {
+            let (status, _) = h
+                .rpc(
+                    json!({"method":"mark_duplicate","params":{"item":"granted#1","of":"other#1"}}),
+                )
+                .await?;
+            assert_eq!(status, StatusCode::OK);
+        }
+        let mut held = StreamHold {
+            queued,
+            buffer: String::new(),
+            messages: Vec::new(),
+        };
+        let mut stream = h.open_stream(&token, &json!({"name":"fleet_board.board_event","arguments":{"boards":["granted"]},"cursor":null})).await?;
+        gate.open();
+        stream
+            .next_where(|message| notification(message) == "notifications/events/active")
+            .await?;
+        let (checked, release) = gate.pause_next_decision();
+        let (status, updated) = h
+            .rpc(json!({"method":"update_item","params":{"item":"granted#1","title":"Buffered update"}}))
+            .await?;
+        assert_eq!(status, StatusCode::OK);
+        let cursor = &updated["result"]["cursor"];
+        held.until("notifications/events/event", 1, "no buffered board event")
+            .await?;
+        let buffered = held
+            .messages
+            .iter()
+            .find(|message| notification(message) == "notifications/events/event")
+            .ok_or("no buffered board event")?;
+        let envelope = &buffered["params"]["data"];
+        assert_eq!(&envelope["cursor"], cursor);
+        assert_eq!(
+            envelope["data"]["item"].get("duplicate_of").is_some(),
+            referenced
+        );
+        tokio::time::timeout(Duration::from_secs(5), checked).await??;
+        let (status, _) = h
+            .rpc_as(
+                false,
+                None,
+                json!({"method":"remove_member","params":{"board":"other","agent":"event-reader"}}),
+            )
+            .await?;
+        assert_eq!(status, StatusCode::OK);
+        release.send(()).map_err(|()| "frame was not held")?;
+        if referenced {
+            assert!(stream.next(Duration::from_secs(5)).await?.is_none());
+        } else {
+            let buffered = stream
+                .next_where(|message| notification(message) == "notifications/events/event")
+                .await?;
+            assert_eq!(&buffered["params"]["data"]["cursor"], cursor);
+            let cursor = event_test_write(&h, "granted").await?;
+            let fresh = stream
+                .next_where(|message| notification(message) == "notifications/events/event")
+                .await?;
+            assert_eq!(fresh["params"]["data"]["cursor"], cursor);
+        }
+        drop(stream);
+        h.finish().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_board_events_recheck_queued_events_and_revocation() -> TestResult {
+    let (gate, mut queued) = board_http::test_support::EgressGate::new();
+    let h = Harness::start_gated(
+        None,
+        None,
+        "127.0.0.1:0",
+        McpMode::Off,
+        Some(Arc::clone(&gate)),
+        true,
+    )
+    .await?;
+    let token = event_test_boards(&h, &["removed", "retained"]).await?;
+    let bearer = format!("Bearer {token}");
+    let auth = [("Authorization", bearer.as_str())];
+    let mut body = h.tcp("/api/v1/events", &auth).await?.into_body();
+    let cursor = event_test_write(&h, "removed").await?;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(chunk) = queued.recv().await {
+            if String::from_utf8_lossy(&chunk).contains(&cursor) {
+                return Ok(());
+            }
+        }
+        Err("egress gate closed")
+    })
+    .await??;
+    let (status, _) = h
+        .rpc_as(
+            false,
+            None,
+            json!({"method":"remove_member","params":{"board":"removed","agent":"event-reader"}}),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    let ungranted = event_test_write(&h, "removed").await?;
+    let retained = event_test_write(&h, "retained").await?;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(chunk) = queued.recv().await {
+            let text = String::from_utf8_lossy(&chunk);
+            assert!(!text.contains(&ungranted));
+            if text.contains(&retained) {
+                return Ok(());
+            }
+        }
+        Err("egress gate closed")
+    })
+    .await??;
+    gate.open();
+    assert_eq!(
+        next_message(&mut body, &mut SseParser::new())
+            .await?
+            .id
+            .as_deref(),
+        Some(retained.as_str())
+    );
+    assert_eq!(
+        h.tcp("/api/v1/events?board=removed", &auth).await?.status(),
+        StatusCode::NOT_FOUND
+    );
+    h.fixture_membership("add_member", "removed", "event-reader")
+        .await?;
+    let granted = event_test_write(&h, "removed").await?;
+    let mut parser = SseParser::new();
+    assert_eq!(
+        next_message(&mut body, &mut parser).await?.event.as_deref(),
+        Some("member_joined")
+    );
+    assert_eq!(
+        next_message(&mut body, &mut parser).await?.id.as_deref(),
+        Some(granted.as_str())
+    );
+
+    let (status, _) = h
+        .rpc_as(
+            false,
+            None,
+            json!({"method":"disable_agent","params":{"agent":"event-reader"}}),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    event_test_write(&h, "retained").await?;
+    assert!(
+        tokio::time::timeout(Duration::from_secs(5), body.frame())
+            .await?
+            .is_none()
+    );
+    assert_eq!(
+        h.tcp("/api/v1/events", &auth).await?.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    h.finish().await
+}
+
 /// Both listeners: a client that stops reading an event stream is cut off
 /// at the connection write deadline, and it never holds up a writer (#174
 /// review run 1, R1-D04). The clients are real connections that stop
@@ -2481,11 +4994,13 @@ async fn event_id_filters_replay_deletions_after_the_entities_are_gone() -> Test
         1
     );
     assert_eq!(events["result"]["events"][0]["kind"], "item_deleted");
-    let board_path = format!("/api/v1/events?board={board_id}&after={deletion_cursor}");
-    let response = h.uds(get(&board_path)?).await?;
-    assert_eq!(response.status(), StatusCode::OK);
-    let message = next_message(&mut response.into_body(), &mut SseParser::new()).await?;
-    assert_eq!(message.event.as_deref(), Some("board_deleted"));
+    for selector in [format!("&board={board_id}"), String::new()] {
+        let path = format!("/api/v1/events?after={deletion_cursor}{selector}");
+        let response = h.uds(get(&path)?).await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let message = next_message(&mut response.into_body(), &mut SseParser::new()).await?;
+        assert_eq!(message.event.as_deref(), Some("board_deleted"));
+    }
     let (status, events) = h
         .rpc(
             json!({"method":"events_after","params":{"after":deletion_cursor,"boards":[board_id]}}),
@@ -5088,7 +7603,16 @@ async fn inbox_private_flow_settings_and_headers_on_both_listeners() -> TestResu
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn inbox_sse_is_private_replays_and_closes_on_revocation() -> TestResult {
-    let h = Harness::start().await?;
+    inbox_sse_privacy(false).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_inbox_sse_is_private_replays_and_closes_on_revocation() -> TestResult {
+    inbox_sse_privacy(true).await
+}
+
+async fn inbox_sse_privacy(hosted: bool) -> TestResult {
+    let h = Harness::start_gated(None, None, "127.0.0.1:0", McpMode::Off, None, hosted).await?;
     let (_, registration) = h
         .rpc_as(
             false,
@@ -5115,8 +7639,16 @@ async fn inbox_sse_is_private_replays_and_closes_on_revocation() -> TestResult {
         let cursor = list["result"]["cursor"]
             .as_str()
             .ok_or("missing inbox cursor")?;
-        let path = format!("/api/v1/inbox/events?after={cursor}");
+        let path = format!("/api/v1/inbox/events?after={cursor}&agent=test-agent");
         let bearer = format!("Bearer {token}");
+        let send_pair = || async {
+            let (status, _) = h.rpc(json!({"method":"send_message","params":{"recipients":["test-agent"],"body":"another inbox"}})).await?;
+            assert_eq!(status, StatusCode::OK);
+            let (status, sent) = h.rpc(json!({"method":"send_message","params":{"recipients":["stream-reader"],"body":"private stream"}})).await?;
+            assert_eq!(status, StatusCode::OK);
+            Ok::<_, Box<dyn Error + Send + Sync>>(sent["result"]["ids"][0].clone())
+        };
+        let replayed = if tcp { None } else { Some(send_pair().await?) };
         let response = if tcp {
             h.tcp(&path, &[("Authorization", &bearer)]).await?
         } else {
@@ -5132,15 +7664,17 @@ async fn inbox_sse_is_private_replays_and_closes_on_revocation() -> TestResult {
         };
         assert_eq!(response.status(), StatusCode::OK);
         let mut body = response.into_body();
-        h.rpc(json!({"method":"send_message","params":{"recipients":["test-agent"],"body":"another inbox"}})).await?;
-        let (_, sent) = h.rpc(json!({"method":"send_message","params":{"recipients":["stream-reader"],"body":"private stream"}})).await?;
+        let expected = match replayed {
+            Some(id) => id,
+            None => send_pair().await?,
+        };
         let message = next_message(&mut body, &mut SseParser::new()).await?;
         assert_eq!(message.event.as_deref(), Some("message_received"));
         let event: Value = serde_json::from_str(&message.data)?;
         // The first event is stream-reader's own message, not the one sent
         // to test-agent just before it.
         assert_eq!(
-            event["data"]["message"]["id"], sent["result"]["ids"][0],
+            event["data"]["message"]["id"], expected,
             "the first event is not the sent message"
         );
         assert!(event.get("recipient").is_none());
@@ -9979,9 +12513,18 @@ fn notification(message: &Value) -> &str {
 async fn mcp_events_stream_delivers_resumes_and_reports_a_gap() -> TestResult {
     let h = Harness::start_with_mcp_events().await?;
     let item = create_item(&h, "st").await?;
+    let mut boards = vec!["st".to_owned()];
+    for i in 1..65 {
+        let slug = format!("stream-{i}");
+        let (status, _) = h
+            .rpc(json!({"method":"create_board","params":{"slug":slug}}))
+            .await?;
+        assert_eq!(status, StatusCode::OK);
+        boards.push(slug);
+    }
     let params = |cursor: Value| {
         json!({ "name": "fleet_board.board_event",
-            "arguments": { "boards": ["st"], "kinds": ["item_moved"] }, "cursor": cursor })
+            "arguments": { "boards": boards, "kinds": ["item_moved"] }, "cursor": cursor })
     };
     let mut stream = h.open_stream(&h.token, &params(Value::Null)).await?;
     let active = stream.next_where(|m| !notification(m).is_empty()).await?;
@@ -10005,6 +12548,16 @@ async fn mcp_events_stream_delivers_resumes_and_reports_a_gap() -> TestResult {
     assert_eq!(event["params"]["data"]["kind"], "item_moved", "{event}");
     let cursor = event["params"]["cursor"].clone();
     assert!(cursor.is_string(), "the event is not item_moved");
+    let poll = mcp_events(
+        2,
+        "events/poll",
+        &params(active["params"]["cursor"].clone()),
+    );
+    let reply = h.mcp(true, Some(&h.token), &poll).await?;
+    assert_eq!(
+        reply.rpc_ok()["events"][0]["data"]["seq"],
+        event["params"]["data"]["seq"]
+    );
     drop(stream);
 
     // Two more moves while no stream is open: a stream from the cursor gets

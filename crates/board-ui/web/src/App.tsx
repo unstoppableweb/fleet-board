@@ -686,7 +686,10 @@ export function App(): JSX.Element {
               {/* The picker: no view, or `#/waiting` without the feature or a signed-in agent. */}
               <Switch fallback={<BoardPicker client={c} identity={identity} inbox={inbox} waiting={waiting} onUnauthorized={unauthorized} />}>
                 <Match when={current().view === UNIFIED}>
-                  <UnifiedView client={c} identity={identity} item={unifiedItem} inbox={inbox} presence={presence} waiting={waiting} onUnauthorized={unauthorized} />
+                  <UnifiedView client={c} identity={identity} item={unifiedItem} replaceItem={(hash) => {
+                    replaceAddress(history.state, location.search + hash);
+                    setCurrent(route(hash));
+                  }} inbox={inbox} presence={presence} waiting={waiting} onUnauthorized={unauthorized} />
                 </Match>
                 <Match when={current().view === WAITING && waiting?.ordered && waiting}>
                   {(w) => <WaitingView client={c} identity={identity} item={unifiedItem} inbox={inbox} presence={presence} waiting={w()} onUnauthorized={unauthorized} />}

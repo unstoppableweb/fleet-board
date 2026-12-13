@@ -4,19 +4,27 @@
 use std::sync::Arc;
 
 use board_core::{
-    AgentId, Board, BoardId, ConflictReason, Cursor, Event, EventBody, EventTag, Seq, Settings,
-    StoreId, Timestamp,
+    ActorRef, AgentId, Board, BoardId, ConflictReason, Cursor, Event, EventBody, EventTag, Seq,
+    Settings, StoreId, Timestamp,
 };
-use board_store::{StoreError, WriteCtx};
+use board_store::{
+    StoreError, WriteCtx,
+    write_scope::{self, Scope},
+};
 use bytes::BytesMut;
 use postgres::{
-    Client, IsolationLevel, Row, Transaction,
+    IsolationLevel, Row,
     error::SqlState,
     types::{Format, FromSql, IsNull, ToSql, Type},
 };
 use serde::{Serialize, de::DeserializeOwned};
 
-use super::{CANCELED, Outcome, RETRY, Result};
+use super::{
+    CANCELED, Outcome, RETRY, Result,
+    client::{PgClient, Tx},
+    hosted,
+};
+use crate::open::Sql;
 
 /// The `settings` key of the row that serializes writers.
 pub(crate) const WRITE_LOCK: &str = "postgres_write_lock";
@@ -73,8 +81,13 @@ pub(crate) fn slug_guard(error: &postgres::Error) -> bool {
     clippy::needless_pass_by_value,
     reason = "Owned error adapter is passed directly to map_err."
 )]
+/// Fixed text with the error class only: a serde message can quote the
+/// stored value (agent names, instructions, replayed results).
 pub(crate) fn json_error(error: serde_json::Error) -> StoreError {
-    StoreError::Internal(error.to_string())
+    StoreError::Internal(format!(
+        "stored data is not valid JSON ({:?})",
+        error.classify()
+    ))
 }
 pub(crate) fn invalid(error: impl std::fmt::Display) -> StoreError {
     StoreError::Invalid(error.to_string())
@@ -146,12 +159,12 @@ type ToSqlResult = std::result::Result<IsNull, Box<dyn std::error::Error + Sync 
 /// A transaction bound to one workspace schema. Statements write each table
 /// as `@.name`, which becomes `"schema".name`.
 pub(crate) struct Conn<'a, 'c> {
-    tx: &'a mut Transaction<'c>,
+    tx: &'a mut Tx<'c>,
     schema: &'a str,
 }
 
 impl<'a, 'c> Conn<'a, 'c> {
-    pub(crate) fn new(tx: &'a mut Transaction<'c>, schema: &'a str) -> Self {
+    pub(crate) fn new(tx: &'a mut Tx<'c>, schema: &'a str) -> Self {
         Self { tx, schema }
     }
     fn sql(&self, sql: &str) -> String {
@@ -164,11 +177,7 @@ impl<'a, 'c> Conn<'a, 'c> {
         &mut self,
         sql: &str,
         params: Params<'_>,
-        run: impl FnOnce(
-            &mut Transaction<'c>,
-            &str,
-            Params<'_>,
-        ) -> std::result::Result<R, postgres::Error>,
+        run: impl FnOnce(&mut Tx<'c>, &str, Params<'_>) -> std::result::Result<R, postgres::Error>,
     ) -> std::result::Result<R, postgres::Error> {
         let sql = self.sql(sql);
         let hidden: Vec<Hidden<'_>> = params.iter().map(|param| Hidden(*param)).collect();
@@ -249,6 +258,18 @@ pub(crate) fn head(c: &mut Conn<'_, '_>, store_id: StoreId) -> Result<Cursor> {
     })
 }
 
+/// The workspace still has this store's identity, read in the caller's
+/// transaction: a reset or a replaced workspace is never served.
+pub(crate) fn same_workspace(c: &mut Conn<'_, '_>, store_id: StoreId) -> Result<()> {
+    let row = c.opt("SELECT value FROM @.meta WHERE key='store_id'", &[])?;
+    match row.map(|row| col::<String>(&row, 0)).transpose()? {
+        Some(id) if id == store_id.to_string() => Ok(()),
+        _ => Err(StoreError::Unavailable(
+            "the workspace has another store_id".into(),
+        )),
+    }
+}
+
 pub(crate) fn check_cursor(c: &mut Conn<'_, '_>, store_id: StoreId, cursor: &Cursor) -> Result<()> {
     if cursor.store_id != store_id {
         return Err(StoreError::SnapshotRequired);
@@ -271,16 +292,13 @@ pub(crate) fn settings(c: &mut Conn<'_, '_>) -> Result<Settings> {
 
 /// One write transaction (see `PgStore::write`).
 pub(super) fn write_once<T: Serialize>(
-    client: &mut Client,
-    schema: &str,
-    store_id: StoreId,
-    ctx: &WriteCtx,
+    client: &mut PgClient,
+    (schema, store_id): (&str, StoreId),
+    (ctx, admin_grants_only, scope): (&WriteCtx, bool, Option<&Scope>),
     f: impl FnOnce(&mut Mutation<'_, '_>) -> Result<T>,
 ) -> Result<Outcome> {
     let mut tx = client
-        .build_transaction()
-        .isolation_level(IsolationLevel::ReadCommitted)
-        .start()
+        .transaction(IsolationLevel::ReadCommitted, false)
         .map_err(error)?;
     let mut c = Conn::new(&mut tx, schema);
     c.tx.batch_execute("SET LOCAL lock_timeout = '5s'")
@@ -300,7 +318,8 @@ pub(super) fn write_once<T: Serialize>(
         c.opt(&lock, &[])?
             .ok_or_else(|| StoreError::Internal("write lock row missing".into()))?;
     }
-    authorize_write(&mut c, ctx)?;
+    same_workspace(&mut c, store_id)?;
+    let now_at_write = authorize_write(&mut c, ctx)?;
     // Retention uses the caller's time and runs before the replay lookup,
     // so an expired key can be used again.
     c.exec(
@@ -310,23 +329,57 @@ pub(super) fn write_once<T: Serialize>(
             .0
             .saturating_sub(board_core::limits::IDEMPOTENCY_KEY_RETENTION_MS)],
     )?;
-    let outcome = if let Some(outcome) = replay(&mut c, ctx)? {
+    let hosted = match &ctx.actor {
+        ActorRef::Agent { agent, .. } if admin_grants_only => {
+            let scope = scope.ok_or_else(write_scope::missing_scope)?;
+            scope.check_agent(agent.id)?;
+            Some((agent.id, scope))
+        }
+        _ => None,
+    };
+    let replayed = match hosted {
+        Some((member, scope)) => {
+            hosted::replay(&mut c, member, ctx, scope)?.map(|stored| Outcome {
+                value: stored.value,
+                events: Vec::new(),
+                cursor: stored.cursor,
+                inbox_cursor: stored.inbox_cursor,
+                replayed: true,
+            })
+        }
+        None => replay(&mut c, ctx)?,
+    };
+    let outcome = if let Some(outcome) = replayed {
         outcome
     } else {
+        let proof = hosted
+            .map(|(member, scope)| hosted::authorize(&mut c, member, scope))
+            .transpose()?;
         let mut m = Mutation {
             c,
             ctx,
+            now_at_write,
             events: Vec::new(),
+            admin_grants_only,
+            checked_boards: Vec::new(),
         };
-        let mut value = serde_json::to_value(f(&mut m)?).map_err(json_error)?;
+        let value = f(&mut m).map_err(|error| match hosted {
+            Some((member, _)) => hosted::error(&mut m.c, member, error),
+            None => error,
+        });
+        let mut value = serde_json::to_value(value?).map_err(json_error)?;
         board_core::strip_agent_presence(&mut value);
         let cursor = head(&mut m.c, store_id)?;
         if let Some(idem) = &ctx.idempotency {
             let agent = ctx.actor.id().ok_or(StoreError::Unauthorized)?;
+            let stored = match proof {
+                Some(proof) => hosted::remember(proof, m.checked_boards, value.clone())?,
+                None => encode(&value)?,
+            };
             #[rustfmt::skip]
             let params: Params<'_> = &[
                 &agent.to_string(), &idem.key.as_str(), &idem.method,
-                &idem.fingerprint.to_string(), &encode(&value)?, &cursor.to_string(), &ctx.now.0,
+                &idem.fingerprint.to_string(), &stored, &cursor.to_string(), &ctx.now.0,
             ];
             m.c.exec(
                 "INSERT INTO @.idempotency(agent,key,method,fingerprint,result,cursor,created_at) \
@@ -338,6 +391,7 @@ pub(super) fn write_once<T: Serialize>(
             value,
             events: m.events,
             cursor,
+            inbox_cursor: None,
             replayed: false,
         }
     };
@@ -346,14 +400,17 @@ pub(super) fn write_once<T: Serialize>(
 }
 
 /// The same transaction checks the credential and applies the write, so a
-/// request cannot outlive the token it was sent with.
-fn authorize_write(c: &mut Conn<'_, '_>, ctx: &WriteCtx) -> Result<()> {
+/// request cannot outlive the token it was sent with. Returns the time of
+/// the write's eligibility checks: the later of the request time and the
+/// clock read under the workspace write lock.
+pub(crate) fn authorize_write(c: &mut Conn<'_, '_>, ctx: &WriteCtx) -> Result<Timestamp> {
+    let authorize_at = ctx.now.max(Timestamp::now());
     let board_core::ActorRef::Agent {
         agent,
         token_digest,
     } = &ctx.actor
     else {
-        return Ok(());
+        return Ok(authorize_at);
     };
     let valid = c.flag(
         "SELECT EXISTS(SELECT 1 FROM @.agents WHERE id=$1 AND state='active' AND token_sha256=$2 \
@@ -361,11 +418,11 @@ fn authorize_write(c: &mut Conn<'_, '_>, ctx: &WriteCtx) -> Result<()> {
         &[
             &agent.id.to_string(),
             &token_digest.as_bytes().as_slice(),
-            &ctx.now.0,
+            &authorize_at.0,
         ],
     )?;
     if valid {
-        Ok(())
+        Ok(authorize_at)
     } else {
         Err(StoreError::Unauthorized)
     }
@@ -381,7 +438,8 @@ fn replay(c: &mut Conn<'_, '_>, ctx: &WriteCtx) -> Result<Option<Outcome>> {
         .filter(|_| !ctx.actor.is_local_admin())
         .ok_or_else(|| StoreError::Invalid("local administration cannot use idempotency".into()))?;
     let Some(row) = c.opt(
-        "SELECT method,fingerprint,result,cursor FROM @.idempotency WHERE agent=$1 AND key=$2",
+        "SELECT method,fingerprint,result,cursor,inbox_cursor FROM @.idempotency \
+         WHERE agent=$1 AND key=$2",
         &[&agent.to_string(), &idem.key.as_str()],
     )?
     else {
@@ -392,9 +450,12 @@ fn replay(c: &mut Conn<'_, '_>, ctx: &WriteCtx) -> Result<Option<Outcome>> {
         return Err(StoreError::Conflict(ConflictReason::IdempotencyKeyReused));
     }
     Ok(Some(Outcome {
-        value: decode(col(&row, 2)?)?,
+        value: hosted::plain(col(&row, 2)?)?,
         events: Vec::new(),
         cursor: col::<&str>(&row, 3)?.parse().map_err(invalid)?,
+        inbox_cursor: col::<Option<&str>>(&row, 4)?
+            .map(|cursor| cursor.parse().map_err(invalid))
+            .transpose()?,
         replayed: true,
     }))
 }
@@ -403,7 +464,14 @@ fn replay(c: &mut Conn<'_, '_>, ctx: &WriteCtx) -> Result<Option<Outcome>> {
 pub(crate) struct Mutation<'a, 'c> {
     pub(crate) c: Conn<'a, 'c>,
     pub(crate) ctx: &'a WriteCtx,
+    /// The time of active-agent and expiry checks: `ctx.now.max` of the
+    /// clock read under the workspace write lock. Recorded timestamps use
+    /// `ctx.now`.
+    pub(crate) now_at_write: Timestamp,
     pub(crate) events: Vec<Arc<Event>>,
+    /// Board grants checked by the operation, with `true` for admin checks.
+    pub(crate) admin_grants_only: bool,
+    pub(crate) checked_boards: Vec<(BoardId, bool)>,
 }
 
 impl Mutation<'_, '_> {
@@ -513,6 +581,16 @@ impl Mutation<'_, '_> {
         }
         Ok(())
     }
+}
+
+/// Rejects filters whose membership predicate this backend cannot apply.
+pub(crate) fn check_event_filter(filter: &board_store::EventFilter) -> Result<()> {
+    if filter.member.is_some() {
+        return Err(StoreError::Unavailable(
+            "member-scoped event reads are unavailable in PostgreSQL".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Events after `after`, in log order.

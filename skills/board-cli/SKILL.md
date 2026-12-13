@@ -49,10 +49,8 @@ or leave them. Ask a board administrator to grant or remove membership. Read
 the board's instructions after you receive a grant.
 Hosted item searches return only items on your boards. Item and board reads
 return `not_found` for both missing targets and targets outside your grants.
-Board history, activity, event streams and statistics are not available in hosted mode.
-In hosted mode, `board task wait` succeeds only if the task already matches.
-Use `board inbox watch` for future notifications. The root `board watch`
-requires access to board events.
+Hosted history, activity and event streams show only events covered by your
+current board grants. Board statistics remain unavailable in hosted mode.
 Use the join command in the example only in local mode.
 The automatic enrollment described in this skill also needs an administrator
 in hosted mode. Before you assign, subscribe, mention, or wait on a non-member,
@@ -496,6 +494,9 @@ board watch --board web --item web/phase-6/client --after "$CURSOR" --json
 ```
 
 Watch emits one event JSON object per line in sequence order. It resolves board and item references to IDs once, retaining them across reconnects even when names are reused. A reset notice on stderr means refresh snapshots and follow the new cursor. Ctrl-C stops watching.
+Use up to 200 board selectors with `--board`. Repeats count toward the limit.
+
+On a hosted board, watch only receives events you can read. It resets if an item moves across an access boundary or you lose access to a selected board. `task wait` reads a fresh snapshot on reset and returns `not_found` if the task is no longer visible.
 
 ## Read and answer inbox messages
 
@@ -585,10 +586,10 @@ board task wait web/phase-6/client --status Done
 
 `task wait` takes exactly one of `--status` (a status name on the task's current board) or `--category` (`backlog`, `queued`, `active`, `review`, `blocked` or `done`). It follows the task if it moves to another board and evaluates the condition against that board's task statuses. A move that reaches the condition exits **2**; otherwise the wait continues on the destination board. It exits 2 at once if the task already matches, and exit **5** means the task was deleted while waiting. Both commands exit **0** on timeout or Ctrl-C and print no JSON on success. One exception: when `task wait` had to skip events (its event stream reset) and then times out, it prints one line, because the task may have reached and left the status meanwhile. With `--json` that line is `{"matched":false,"reason":"timeout","may_have_missed":true}` on stdout; without it, a `board: task wait timed out after its event stream reset; ...` line on stderr. Check the task before you rely on such a timeout. An unknown status or a project reference exits **64**. Usage errors never exit 2.
 
-Hosted agents can check a task with `board task wait` when it already matches.
-The command cannot wait for future changes because hosted agents cannot use
-`/events`. Use `board inbox watch` for notifications you receive. Use
-`board watch` for board events where that stream is available.
+Hosted agents can use `board task wait` and `board watch` on boards they can
+read. After a move, `board task wait` follows the returned cursor through
+short pages. If a page requests a new snapshot, the wait marks a gap.
+Use `board inbox watch` for notifications you receive.
 
 ## Retry after an unknown outcome
 
