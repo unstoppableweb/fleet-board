@@ -424,7 +424,6 @@ export class ItemController {
   get attachmentsFailed(): unknown { return this.attachmentsError; }
 
   get isDisposed(): boolean { return this.disposed; }
-  get isLoaded(): boolean { return this.loaded; }
   /**
    * The error that stopped the first load or made a hosted item unavailable,
    * until a load succeeds. Subscribers of the store are notified when it is
@@ -485,9 +484,10 @@ export class ItemController {
    * gone marks it deleted; one that finds another store marks this
    * controller `replaced`. A reload that fails otherwise keeps the old
    * timeline (its lists keep paging, or offer Retry) and rejects; so does
-   * a first load (its error is `loadError`).
+   * a first load (its error is `loadError`). Returns true when this load
+   * installs a fresh timeline.
    */
-  async load(): Promise<void> {
+  async load(): Promise<true | void> {
     if (this.disposed) return;
     const epoch = ++this.epoch;
     const first = !this.everLoaded;
@@ -573,6 +573,7 @@ export class ItemController {
     }
     void this.loadStatuses();
     this.ensurePages();
+    return true;
   }
 
   private markUnavailable(error: unknown): void {
@@ -945,13 +946,13 @@ export class ItemController {
       // Never sent from a pending reload: wait for it to settle; if it adopted
       // a new timeline, the user reviews the current text first.
       if (this.reloadPending) await this.reloadSettled;
-      if (this.failedLoad !== null) return { ok: false, conflict: false, error: this.failedLoad };
+      if (this.unavailable) return { ok: false, conflict: false, error: this.failedLoad ?? new Error("the item is closed") };
       if (base.timeline !== this.timelineCount) {
         if (this.store.textStale) await this.repull();
         return { ok: false, conflict: true, reason: "reloaded" };
       }
       const id = this.store.id;
-      if (this.disposed || id === null || this.writesBlocked?.()) return { ok: false, conflict: false, error: new Error("the item is closed") };
+      if (id === null) return { ok: false, conflict: false, error: new Error("the item is closed") };
       const timeline = this.timelineCount;
       try {
         const result = await this.call("update_item", { item: id, description: draft, if_version: version });
@@ -966,7 +967,7 @@ export class ItemController {
       } catch (error) {
         if (!(errorCode(error) === "conflict" && errorReason(error) === "version_mismatch")) return { ok: false, conflict: false, error };
         await this.repull();
-        if (this.disposed || this.failedLoad !== null) return { ok: false, conflict: false, error: this.failedLoad ?? error };
+        if (this.unavailable) return { ok: false, conflict: false, error: this.failedLoad ?? error };
         if (timeline !== this.timelineCount) return { ok: false, conflict: true, reason: "reloaded" };
         if (this.store.description !== base.text || attempt > 0) return { ok: false, conflict: true, reason: "changed" };
         version = this.store.descriptionVersion;
@@ -993,10 +994,10 @@ export class ItemController {
     let version = base.version;
     for (let attempt = 0; attempt < 2; attempt += 1) {
       if (this.reloadPending) await this.reloadSettled;
-      if (this.failedLoad !== null) return { ok: false, conflict: false, error: this.failedLoad };
+      if (this.unavailable) return { ok: false, conflict: false, error: this.failedLoad ?? new Error("the item is closed") };
       if (base.timeline !== this.timelineCount) return { ok: false, conflict: true, reason: "reloaded" };
       const id = this.store.id;
-      if (this.disposed || id === null || this.writesBlocked?.()) return { ok: false, conflict: false, error: new Error("the item is closed") };
+      if (id === null) return { ok: false, conflict: false, error: new Error("the item is closed") };
       const timeline = this.timelineCount;
       try {
         const result = await this.call("update_item", { item: id, title: draft, if_version: version });
@@ -1011,7 +1012,7 @@ export class ItemController {
       } catch (error) {
         if (!(errorCode(error) === "conflict" && errorReason(error) === "version_mismatch")) return { ok: false, conflict: false, error };
         await this.repull();
-        if (this.disposed || this.failedLoad !== null) return { ok: false, conflict: false, error: this.failedLoad ?? error };
+        if (this.unavailable) return { ok: false, conflict: false, error: this.failedLoad ?? error };
         if (timeline !== this.timelineCount) return { ok: false, conflict: true, reason: "reloaded" };
         const card = this.store.card;
         if (card === null || card.title !== base.title || attempt > 0) return { ok: false, conflict: true, reason: "changed" };
@@ -1190,13 +1191,14 @@ export class ItemController {
    * call.
    */
   wantThread(root: string): void {
-    if (this.disposed || this.reloadPending || this.store.threadComplete(root)) return;
+    const idle = () => this.reloadPending || this.unavailable;
+    if (idle() || this.store.threadComplete(root)) return;
     this.reader ??= import("./threadReader").then(
       (m) =>
         new m.ThreadReader({
           store: this.store,
           epoch: () => this.epoch,
-          idle: () => this.disposed || this.reloadPending,
+          idle,
           list: async (params) => {
             const page = await ("root" in params ? this.call("list_thread", params) : this.call("list_comments", { ...params, item: this.requireId(), newest_first: true }));
             return this.sameStore(page.cursor) ? page : undefined;
@@ -1506,7 +1508,7 @@ export class ItemController {
   async repull(rethrow = false): Promise<ItemDetail | false> {
     const id = this.store.id;
     // A pending reload reads the item anyway (and replays what it missed).
-    if (this.disposed || this.reloadPending || this.failedLoad !== null || id === null) return false;
+    if (this.reloadPending || this.unavailable || id === null) return false;
     const epoch = this.epoch;
     const start = this.depTick;
     this.detailReads += 1;
@@ -1612,10 +1614,14 @@ export class ItemController {
     return !this.disposed && timeline === this.timelineCount;
   }
 
+  private get unavailable(): boolean {
+    return this.disposed || this.failedLoad !== null || !!this.writesBlocked?.();
+  }
+
   /** An upload already in progress can continue through an ordinary reload. */
   private requireId(duringReload = false): string {
     const id = this.store.id;
-    if (this.disposed || this.failedLoad !== null || id === null || this.writesBlocked?.()) throw new Error("the item is closed");
+    if (id === null || this.unavailable) throw new Error("the item is closed");
     if (!duringReload && this.reloadPending) throw new ReloadPendingError();
     return id;
   }

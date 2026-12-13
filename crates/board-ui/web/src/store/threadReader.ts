@@ -38,7 +38,7 @@ export interface ThreadHost {
   readonly store: ItemStore;
   /** The request epoch: it changes on a reload and when the panel closes. */
   epoch(): number;
-  /** The panel closed, or a reload's read is in flight: no read starts. */
+  /** The item is unavailable, closed, or reloading. */
   idle(): boolean;
   /** One `list_thread` page (with `root`) or `list_comments` page of the item; undefined when it comes from another store. */
   list(params: { root: string; limit: number; after?: PageToken } | { limit: number; after?: PageToken }): Promise<Paged<Comment> | undefined>;
@@ -73,14 +73,14 @@ export class ThreadReader {
   }
 
   private live(epoch: number): boolean {
-    return epoch === this.host.epoch() && epoch === this.epoch;
+    return epoch === this.host.epoch() && epoch === this.epoch && !this.host.idle();
   }
 
   /** Reads `root` again after a pause, unless the read is moot by then. */
   private retry(epoch: number, root?: string): void {
     const store = this.host.store;
     this.host.setTimer(() => {
-      if (!this.live(epoch) || this.host.idle() || (root === undefined ? !this.queue.some((r) => !store.threadComplete(r)) : store.threadComplete(root))) return;
+      if (!this.live(epoch) || (root === undefined ? !this.queue.some((r) => !store.threadComplete(r)) : store.threadComplete(root))) return;
       if (root !== undefined) this.queue.push(root);
       void this.read();
     }, THREAD_RETRY_MS);
@@ -94,7 +94,7 @@ export class ThreadReader {
       // first, so its roots are read; a page of the old epoch applies nothing.
       for (let epoch = this.epoch; ; epoch = this.epoch) {
         await this.readEpoch(epoch);
-        if (this.epoch === epoch || !this.live(this.epoch) || this.host.idle()) return;
+        if (this.epoch === epoch || !this.live(this.epoch)) return;
       }
     } finally {
       this.reading = false;
@@ -106,7 +106,7 @@ export class ThreadReader {
     const host = this.host;
     const store = host.store;
     if (!(await this.comments(epoch))) return;
-    while (this.epoch === epoch) {
+    while (this.live(epoch)) {
       const root = this.queue.shift();
       if (root === undefined) return;
       try {
@@ -114,7 +114,7 @@ export class ThreadReader {
         for (; n < MAX_THREAD_PAGES && this.live(epoch) && !store.threadComplete(root); n += 1) {
           const after = store.threads.nextPage(root);
           const page = await host.list(after === undefined ? { root, limit: THREAD_PAGE } : { root, limit: THREAD_PAGE, after });
-          if (page === undefined || epoch !== host.epoch()) break;
+          if (page === undefined || !this.live(epoch)) break;
           store.applyThreadPage(root, page);
         }
         // A batch's bound reached with the thread still incomplete: its next batch, after the others.
@@ -142,7 +142,7 @@ export class ThreadReader {
         this.retry(epoch);
         return false;
       }
-      if (page === undefined || epoch !== host.epoch()) return false;
+      if (page === undefined || !this.live(epoch)) return false;
       this.after = page.next;
       store.applyReplyPage(page);
     }

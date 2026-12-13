@@ -751,7 +751,7 @@ export function BoardView(props: {
       ids: (status) => ctx.ids(status),
       statuses: () => shownStatuses().map((s) => s.id),
       // Moves need membership: a known non-member joins first.
-      canDrag: (task) => !unavailable() && !listKey() && !store.isPending(task) && store.member !== false,
+      canDrag: (task) => !listKey() && !store.isPending(task) && store.member !== false,
       drop,
       label: (task) => {
         const card = store.card(task);
@@ -968,7 +968,7 @@ export function BoardView(props: {
         {searchNotice()}
         <label class="filter">
           <span>Label</span>
-          <select data-testid="label-filter" value={labelFilter()} onChange={(e) => setLabelFilter(e.currentTarget.value)}>
+          <select data-testid="label-filter" ref={(el) => createEffect(() => { labelOptions(); el.value = labelFilter(); })} onChange={(e) => setLabelFilter(e.currentTarget.value)}>
             <option value="">All labels</option>
             <For each={labelOptions()}>
               {(label) => (
@@ -980,7 +980,7 @@ export function BoardView(props: {
         <Show when={kind === "task"}>
           <label class="filter">
             <span>Project</span>
-            <select data-testid="project-filter" value={projectFilter()} onChange={(e) => setProjectFilter(e.currentTarget.value)}>
+            <select data-testid="project-filter" ref={(el) => createEffect(() => { projectOptions(); el.value = projectFilter(); })} onChange={(e) => setProjectFilter(e.currentTarget.value)}>
               <option value="">All projects</option>
               <option value="none">No project</option>
               <For each={projectOptions()}>
@@ -1060,17 +1060,12 @@ export function BoardView(props: {
           </button>
         </Show>
       </div>
-      <Show when={error()}>
-        {(message) => (
-          <div class="notice error" role="alert">
-            {redactText(message())} <a href="#/">All boards</a>
-          </div>
-        )}
-      </Show>
-      <Show when={unavailable()}>
-        <div class="notice error" role="alert" data-testid="board-unavailable">
-          This board is unavailable. {boardMembershipGuidance("", false)}{" "}
-          <Button variant="link" testid="board-retry" busy={retrying()} onClick={retryUnavailable}>Retry</Button>{" "}
+      <Show when={unavailable() || error()}>
+        <div class="notice error" role="alert" data-testid={unavailable() ? "board-unavailable" : undefined}>
+          <Show when={unavailable()} fallback={redactText(error() ?? "")}>
+            This board is unavailable. {boardMembershipGuidance("", false)}{" "}
+            <Button variant="link" testid="board-retry" busy={retrying()} onClick={retryUnavailable}>Retry</Button>
+          </Show>{" "}
           <a href="#/">All boards</a>
         </div>
       </Show>
@@ -1141,9 +1136,10 @@ export function BoardView(props: {
           </Show>
         </Show>
       </main>
-      <Show when={settingsOpen() && loaded() && !deleted() && board()}>
+      <Show when={settingsOpen() && loaded() && !deleted()}>
         <BoardSettings
           section={() => section() ?? ""}
+          hidden={unavailable()}
           client={props.client}
           controller={controller}
           view={view}

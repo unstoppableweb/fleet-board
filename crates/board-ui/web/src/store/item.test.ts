@@ -637,6 +637,47 @@ describe("ItemController: replies and resolutions", () => {
     expect(c.store.threadComplete("cmt_r")).toBe(true);
   });
 
+  it("pauses thread demand, late pages and scheduled retries during hosted access loss", async () => {
+    let blocked = false;
+    let answer: (value: unknown) => void = () => undefined;
+    const timers: (() => void)[] = [];
+    const fake = fakeRpc({
+      get_item: () => ({ item: detail(1, "", { comment_count: 5000 }), cursor: cursor(5) }),
+      get_board: () => boardInfo,
+      list_comments: () => page([comment("cmt_r", 1)], 5, "c2"),
+      item_history: () => page([], 5, "h2"),
+      list_thread: (_params, call) => {
+        if (call === 1) throw new Error("temporary");
+        if (call === 2) return new Promise((resolve) => (answer = resolve));
+        return page([], 7);
+      },
+    });
+    const c = new ItemController(fake.rpc, `${boardId}#4`, boardId, {
+      requiresGrant: true,
+      writesBlocked: () => blocked,
+      setTimer: (fn) => timers.push(fn),
+    });
+    const reads = () => fake.calls.filter(({ method }) => method === "list_thread");
+    await c.load();
+    c.wantThread("cmt_retry");
+    await vi.waitFor(() => expect(timers).toHaveLength(1));
+    c.wantThread("cmt_r");
+    await vi.waitFor(() => expect(reads()).toHaveLength(2));
+    blocked = true;
+    c.wantThread("cmt_blocked");
+    timers[0]?.();
+    answer(page([{ ...comment("cmt_late", 2), reply_to: "cmt_r" }], 6, "next"));
+    await settle();
+    expect(reads()).toHaveLength(2);
+    expect(c.store.threads.repliesOf("cmt_r")).toEqual([]);
+
+    await c.load();
+    blocked = false;
+    c.wantThread("cmt_r");
+    await vi.waitFor(() => expect(reads()).toHaveLength(3));
+    c.dispose();
+  });
+
   it("reads the threads asked after a reload when a comment page from before it settles late", async () => {
     let late: (value: unknown) => void = () => undefined;
     const { c, fake } = await loaded({
@@ -1647,6 +1688,29 @@ describe("ItemController: reload after a gap (findings 2-4)", () => {
     await c.load();
     await c.repull();
     expect(c.store.deleted).toBe(true);
+  });
+
+  it("reports fresh adoption only to the load that adopted the snapshot", async () => {
+    let answer: (value: unknown) => void = () => undefined;
+    const unavailable = new Error("temporarily unavailable");
+    let reads = 0;
+    const fresh = { item: detail(10, "ten"), cursor: cursor(50) };
+    const fake = reloadable(() => {
+      reads += 1;
+      if (reads === 1) return new Promise((resolve) => (answer = resolve));
+      if (reads === 2) throw unavailable;
+      return fresh;
+    });
+    const c = new ItemController(fake.rpc, `${boardId}#4`, boardId, { requiresGrant: true });
+    await c.load();
+
+    const older = c.load();
+    await expect(c.load()).rejects.toBe(unavailable);
+    answer(fresh);
+    await expect(older).resolves.toBeUndefined();
+    expect(c.store.description).toBe("ten");
+    await expect(c.load()).resolves.toBe(true);
+    c.dispose();
   });
 
   it.each(["reload", "re-pull"] as const)("blocks writes after a hosted %s returns not_found", async (read) => {

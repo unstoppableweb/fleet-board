@@ -18,7 +18,8 @@ import { HiddenDialog, wrapTab } from "../ui/Popover";
 import { createEffect, createMemo, createSignal, on, onCleanup, Show, type Accessor, type JSX } from "solid-js";
 import { errorCode, isApiError, newIdempotencyKey } from "../api/client";
 import type { Agent, AgentRef, BoardSummary, ItemCard, Label, LabelId, MoveItemBoardResult, Rpc, Status, StatusCategory } from "../api/types";
-import { allMembers, allProjects, hasMemberBoards, isMember, memberBoards, mapLabels, mapStatus, pickableStatuses, pool, previewJoins, previewQuota, sourceLabels, statusParam, type Person } from "../moveBoard";
+import { allowsBoardSelfJoin } from "../features";
+import { allMembers, allProjects, hasMemberBoards, isMember, moveBoards, mapLabels, mapStatus, pickableStatuses, pool, previewJoins, previewQuota, sourceLabels, statusParam, type Person } from "../moveBoard";
 import { formatBytes } from "../store/attachments";
 import { conflictText } from "../store/itemController";
 import { redactText } from "../safeLinks";
@@ -81,11 +82,10 @@ interface Target {
 const CATEGORY: Record<string, string> = { backlog: "Backlog", queued: "Queued", active: "Active", review: "Review", blocked: "Blocked", done: "Done", unknown: "this" };
 
 export function MoveBoardDialog(props: MoveBoardDialogProps): JSX.Element {
-  const abort = new AbortController();
-  onCleanup(() => abort.abort());
-  const [boards, setBoards] = createSignal<BoardSummary[] | null>(null);
-  const [boardsError, setBoardsError] = createSignal(false);
-  const [checking, setChecking] = createSignal(0);
+  let request = new AbortController();
+  onCleanup(() => request.abort());
+  const hosted = !allowsBoardSelfJoin(props.features);
+  const [boards, setBoards] = createSignal<BoardSummary[] | null | false>(null);
   const [choice, setChoice] = createSignal("");
   const [target, setTarget] = createSignal<Target | null>(null);
   const [targetError, setTargetError] = createSignal(false);
@@ -108,82 +108,84 @@ export function MoveBoardDialog(props: MoveBoardDialogProps): JSX.Element {
    * readable boards, then each board's membership (read a few at a time).
    */
   const loadBoards = async (): Promise<void> => {
-    setBoardsError(false);
+    const { signal } = request;
+    setBoards(null);
     try {
-      if (hasMemberBoards(props.features)) {
-        setBoards(await memberBoards(props.rpc, props.boardId, abort.signal));
-        return;
-      }
-      const all: BoardSummary[] = [];
-      let after: string | undefined;
-      for (let page = 0; page < 4; page += 1) {
-        const result = await props.rpc("list_boards", { limit: 500, ...(after !== undefined ? { after } : {}) }, abort.signal);
-        all.push(...result.items.filter((board) => board.id !== props.boardId));
-        if (result.next === undefined) break;
-        after = result.next;
-      }
+      const filtered = hasMemberBoards(props.features);
+      const all = await moveBoards(props.rpc, props.boardId, filtered, signal);
+      if (signal.aborted) return;
       const self = props.self;
-      if (self === null) {
+      if (filtered || self === null) {
         setBoards(all);
         return;
       }
-      // Shown as their membership resolves, in the boards' order; a board
-      // whose membership cannot be read stays (the daemon decides).
+      // Show boards as their membership resolves, in the boards' order.
       const keep = new Set<string>();
-      setBoards([]);
-      setChecking(all.length);
       await pool(all, MEMBERSHIP_WIDTH, async (board) => {
-        const member = await isMember(props.rpc, board.id, self, abort.signal);
-        if (abort.signal.aborted) return;
-        if (member !== false) keep.add(board.id);
-        setChecking((n) => n - 1);
+        if (signal.aborted) return;
+        const member = await isMember(props.rpc, board.id, self, signal);
+        if (signal.aborted) return;
+        if (member === false || (hosted && member === undefined)) return;
+        keep.add(board.id);
         setBoards(all.filter((b) => keep.has(b.id)));
       });
+      if (!signal.aborted && keep.size === 0) setBoards([]);
     } catch (e) {
-      if (abort.signal.aborted) return;
+      if (signal.aborted) return;
       if (isApiError(e) && e.code === "unauthorized") return props.onUnauthorized();
-      setBoardsError(true);
+      setBoards(false);
     }
   };
-  void loadBoards();
+  createEffect(on(() => props.hidden, (hidden) => {
+    if (hidden) {
+      request.abort();
+      request = new AbortController();
+      setBoards(null);
+    } else void loadBoards();
+  }));
 
+  const destination = createMemo(() => (boards() || []).find((b) => b.id === choice()));
   /** Reads the chosen board: statuses and labels (one view read), members, projects, the key. */
-  const loadTarget = async (id: string): Promise<void> => {
-    const board = boards()?.find((b) => b.id === id);
-    if (board === undefined) return;
+  const loadTarget = async (): Promise<void> => {
     setTarget(null);
     setTargetError(false);
+    const board = destination();
+    if (board === undefined) return;
+    const { signal } = request;
+    const id = board.id;
     const card = props.card();
     try {
       const [view, members, projects, keyState] = await Promise.all([
-        props.rpc("get_board_view", { board: id, kind: "task", per_status: 1 }, abort.signal),
-        allMembers(props.rpc, id, abort.signal),
-        allProjects(props.rpc, id, abort.signal),
+        props.rpc("get_board_view", { board: id, kind: "task", per_status: 1 }, signal),
+        allMembers(props.rpc, id, signal),
+        allProjects(props.rpc, id, signal, hosted),
         card.key === undefined
           ? Promise.resolve(null)
-          : props.rpc("get_item", { item: `${board.slug}/${card.key}` }, abort.signal).then(
+          : props.rpc("get_item", { item: `${board.slug}/${card.key}` }, signal).then(
               (found) => (found.item.board_id === id ? { taken: true as const, number: found.item.number } : { taken: false as const }),
               (e: unknown) => (errorCode(e) === "not_found" ? { taken: false as const } : { taken: undefined }),
             ),
       ]);
-      if (choice() !== id) return;
+      if (signal.aborted || choice() !== id) return;
+      if (hosted && (members === undefined || keyState && keyState.taken === undefined)) {
+        setTargetError(true);
+        return;
+      }
       setTarget({ board, statuses: view.columns.map((column) => column.status), labels: view.labels ?? [], projects, members, key: keyState });
     } catch (e) {
-      if (abort.signal.aborted || choice() !== id) return;
+      if (signal.aborted || choice() !== id) return;
       if (isApiError(e) && e.code === "unauthorized") return props.onUnauthorized();
       setTargetError(true);
     }
   };
-  createEffect(
-    on(choice, (id) => {
-      setStatus(MAPPED);
-      setProject("");
-      setError(null);
-      key = newIdempotencyKey();
-      if (id !== "") void loadTarget(id);
-      else setTarget(null);
-    }, { defer: true }),
-  );
+  const choose = (id: string): void => {
+    setStatus(MAPPED);
+    setProject("");
+    setError(null);
+    key = newIdempotencyKey();
+    setChoice(id);
+  };
+  createEffect(on(destination, () => void loadTarget()));
   // Another status, project or message is another move.
   createEffect(on([status, project, message], () => (key = newIdempotencyKey()), { defer: true }));
 
@@ -235,7 +237,7 @@ export function MoveBoardDialog(props: MoveBoardDialogProps): JSX.Element {
   };
   /** Whether the preview shows a refusal (the move cannot be sent as chosen). */
   const refused = (): boolean => children() > 0 || statusRefused() !== undefined || keyTaken() !== undefined || joins()?.overLimit === true || quota()?.over === true;
-  const slug = (): string => target()?.board.slug ?? boards()?.find((b) => b.id === choice())?.slug ?? "";
+  const slug = (): string => destination()?.slug ?? "";
   const canMove = (): boolean => !props.hidden && target() !== null && !refused() && !busy();
 
   const submit = (): void => {
@@ -243,6 +245,7 @@ export function MoveBoardDialog(props: MoveBoardDialogProps): JSX.Element {
     if (t === null || !canMove()) return;
     setBusy(true);
     setError(null);
+    const { signal } = request;
     const picked = statusParam(mapping(), status());
     void props
       .move(
@@ -262,8 +265,8 @@ export function MoveBoardDialog(props: MoveBoardDialogProps): JSX.Element {
           props.onMoved(result, t.board.slug);
         },
         (e: unknown) => {
-          if (abort.signal.aborted) return;
           setBusy(false);
+          if (signal.aborted) return;
           if (isApiError(e) && e.code === "unauthorized") return props.onUnauthorized();
           // The next try is another request (the item or the board may have changed).
           key = newIdempotencyKey();
@@ -290,7 +293,7 @@ export function MoveBoardDialog(props: MoveBoardDialogProps): JSX.Element {
   const names = (agents: readonly AgentRef[]): string => redactText(agents.map((agent) => `@${agent.name}`).join(", "));
 
   // Names are agent-written: every option shows them with no sign-in token.
-  const boardOptions = (): SelectOption[] => (boards() ?? []).map((board) => ({ value: board.id, label: redactText(board.slug === board.name ? board.slug : `${board.name} (${board.slug})`) }));
+  const boardOptions = (): SelectOption[] => (boards() || []).map((board) => ({ value: board.id, label: redactText(board.slug === board.name ? board.slug : `${board.name} (${board.slug})`) }));
   // The mapped status reads as the default choice (`MAPPED`: no `status` sent); with no mapping, nothing is chosen until a pick.
   const statusOptions = (): SelectOption[] => statuses().map((option) => ({ value: mapping()?.kind === "status" && mappedStatus()?.id === option.id ? MAPPED : option.id, label: redactText(option.name) }));
   const projectOptions = (): SelectOption[] => [{ value: "", label: "No project" }, ...(target()?.projects ?? []).map((option) => ({ value: option.id, label: redactText(`#${option.number} ${option.title}`) }))];
@@ -329,18 +332,16 @@ export function MoveBoardDialog(props: MoveBoardDialogProps): JSX.Element {
               </Notice>
             )}
           </Show>
-          <Select label="Board" size="md" testid="move-board-target" placeholder="Choose a board" options={boardOptions()} value={choice()} disabled={busy()} onChange={setChoice} />
-          <Show when={boardsError()}>
+          <Select label="Board" size="md" testid="move-board-target" placeholder="Choose a board" options={boardOptions()} value={choice()} disabled={busy()} onChange={choose} />
+          <Show when={boards() === false}>
             <Notice intent="danger" testid="move-board-boards-error" actions={<Button size="sm" onClick={() => void loadBoards()}>Retry</Button>}>
               Could not list the boards.
             </Notice>
           </Show>
-          <Show when={!boardsError() && (boards() === null || checking() > 0)}>
-            <p class="move-board-note" role="status">
-              {boards() === null ? "Loading boards…" : "Checking which boards you are a member of…"}
-            </p>
+          <Show when={boards() === null}>
+            <p class="move-board-note" role="status">Loading boards…</p>
           </Show>
-          <Show when={!boardsError() && boards() !== null && checking() === 0 && boards()?.length === 0}>
+          <Show when={boards() && (boards() || []).length === 0}>
             <p class="move-board-note" data-testid="move-board-no-boards">
               You are not a member of any other board.
             </p>
@@ -355,11 +356,11 @@ export function MoveBoardDialog(props: MoveBoardDialogProps): JSX.Element {
             </div>
           </Show>
           <Show when={targetError()}>
-            <Notice intent="danger" testid="move-board-target-error" actions={<Button size="sm" onClick={() => void loadTarget(choice())}>Retry</Button>}>
+            <Notice intent="danger" testid="move-board-target-error" actions={<Button size="sm" onClick={() => void loadTarget()}>Retry</Button>}>
               Could not read board {slug()}.
             </Notice>
           </Show>
-          <Show when={choice() !== "" && target() === null && !targetError()}>
+          <Show when={destination() && target() === null && !targetError()}>
             <p class="move-board-note" role="status">
               Reading board {slug()}…
             </p>

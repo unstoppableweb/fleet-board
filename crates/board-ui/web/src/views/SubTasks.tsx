@@ -7,7 +7,7 @@
 // parent's project and priority, never its labels. The rows are read again
 // after any event about the parent's counters or one of its children, so the
 // ring follows other sessions live.
-import { createEffect, createSignal, For, onCleanup, Show, type JSX } from "solid-js";
+import { createEffect, createSignal, For, on, onCleanup, Show, type JSX } from "solid-js";
 import { newIdempotencyKey } from "../api/client";
 import type { Agent, AgentRef, EventEnvelope, ItemCard, Label, Priority, Rpc, StatusCategory, StatusId } from "../api/types";
 import { countEdits, registerDraft } from "../navGuard";
@@ -89,9 +89,7 @@ function eventItems(event: EventEnvelope): { ids: string[]; parents: string[] } 
 export default function SubTasks(p: SubTasksProps): JSX.Element {
   const parentId = (): string => p.parent().id;
   const [rows, setRows] = createSignal<ItemCard[]>([]);
-  const [loaded, setLoaded] = createSignal(false);
-  const [truncated, setTruncated] = createSignal(false);
-  const [failed, setFailed] = createSignal(false);
+  const [state, setState] = createSignal<"loading" | "loaded" | "failed" | "truncated">("loading");
   const [collapsed, setCollapsed] = createSignal(false);
   const [hideDone, setHideDone] = createSignal(readSettings().hideDoneSubtasks);
   let alive = true;
@@ -100,6 +98,7 @@ export default function SubTasks(p: SubTasksProps): JSX.Element {
   // ---- Reading the children --------------------------------------------
   let reading = 0;
   const read = async (): Promise<void> => {
+    if (p.blocked()) return;
     const ticket = (reading += 1);
     try {
       const found: ItemCard[] = [];
@@ -107,23 +106,26 @@ export default function SubTasks(p: SubTasksProps): JSX.Element {
       let more = false;
       for (let page = 0; page < MAX_PAGES; page += 1) {
         const result = await p.rpc("list_items", { board: p.boardId, kind: "task", parent: parentId(), limit: PAGE, ...(after === undefined ? {} : { after }) });
+        if (!alive || ticket !== reading || p.blocked()) return;
         found.push(...result.items);
         if (result.next === undefined) break;
         after = result.next;
         more = page === MAX_PAGES - 1;
       }
-      if (!alive || ticket !== reading) return;
       setRows(found);
-      setTruncated(more);
-      setFailed(false);
-      setLoaded(true);
+      setState(more ? "truncated" : "loaded");
     } catch {
       if (!alive || ticket !== reading) return;
-      setFailed(true);
-      setLoaded(true);
+      setState("failed");
     }
   };
-  void read();
+  createEffect(on(p.blocked, (blocked) => {
+    if (blocked) {
+      reading += 1;
+      setRows([]);
+      setState("loading");
+    } else void read();
+  }));
   onCleanup(p.onReload(() => void read()));
   // Another session's change: read again (one read per burst of events).
   let soon: ReturnType<typeof setTimeout> | undefined;
@@ -393,7 +395,7 @@ export default function SubTasks(p: SubTasksProps): JSX.Element {
         </Button>
       </div>
       <Show when={!collapsed()}>
-        <Show when={failed()}>
+        <Show when={state() === "failed"}>
           <p class="notice error" role="alert" data-testid="subtasks-error">
             Could not read the sub-tasks.{" "}
             <Button variant="link" size="sm" onClick={() => void read()}>
@@ -402,7 +404,7 @@ export default function SubTasks(p: SubTasksProps): JSX.Element {
           </p>
         </Show>
         <Show when={shownRows().length > 0}>
-          <ul class="sub-tasks-rows" data-testid="subtasks-rows" aria-busy={!loaded()}>
+          <ul class="sub-tasks-rows" data-testid="subtasks-rows" aria-busy={state() === "loading"}>
             <For each={shownRows()}>
               {(card) => (
                 <li class="sub-task" data-testid="subtask-row" data-ref={`#${card.number}`} data-category={categoryOf(card)}>
@@ -427,7 +429,7 @@ export default function SubTasks(p: SubTasksProps): JSX.Element {
             </For>
           </ul>
         </Show>
-        <Show when={truncated()}>
+        <Show when={state() === "truncated"}>
           <p class="muted">The first {PAGE * MAX_PAGES} sub-tasks are shown.</p>
         </Show>
         <Show when={adding()}>

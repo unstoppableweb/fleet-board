@@ -62,7 +62,7 @@ import { HiddenDialog } from "../ui/layers";
 import { keyLabel, registerShortcut } from "../ui/shortcuts";
 import { dueLabel, dueMark, todaySignal } from "../due";
 import { replyRoot, THREADS_FEATURE } from "../store/threads";
-import { keptThreadUi, Meta, openComposer, releaseThreadUis, REPLY_KEY, ThreadEntry, type ThreadEnv, type ThreadUi } from "./threadRoot";
+import { keptThreadUi, Meta, openComposer, releaseThreadUis, resumeReplies, REPLY_KEY, ThreadEntry, type ThreadEnv, type ThreadUi } from "./threadRoot";
 import { replaceAddress } from "../egress";
 
 export interface ItemPanelProps {
@@ -316,9 +316,8 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
    */
   const runLoad = (): Promise<void> =>
     controller.load().then(
-      () => {
-        if (controller.isLoaded && !controller.isDisposed && !props.hidden) setCheck(undefined);
-        setTick(0);
+      (fresh) => {
+        if (fresh && !controller.isDisposed && !props.hidden) setCheck(undefined);
       },
       (error: unknown) => {
         if (isApiError(error) && error.code === "unauthorized") return props.onUnauthorized();
@@ -409,7 +408,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
     track();
     return check() === "failed" || (requiresGrant && errorCode(controller.loadError) === "not_found");
   };
-  const blocked = (): boolean => hidden() || unavailable();
+  const blocked = createMemo(() => hidden() || unavailable());
   const loadFailed = (): string | null => {
     track();
     const error = controller.loadError;
@@ -2116,6 +2115,7 @@ function Activity(p: { controller: ItemController; track: () => void; blocked: (
     namer: p.namer,
     agent: p.agent,
   };
+  createEffect(() => resumeReplies(threadEnv, threadUis.values()));
   let section: HTMLElement | undefined;
   /** The thread of the comment (or control) with focus in this feed, if any. */
   const focusedRoot = (): string | undefined => {

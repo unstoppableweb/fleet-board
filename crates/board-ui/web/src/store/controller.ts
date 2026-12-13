@@ -158,7 +158,7 @@ export class BoardController {
   private readonly resources = new Set<{ close(): void }>();
   private snapshotLoading = false;
   /** A reset is pending: the next snapshot may start another timeline. */
-  private rewound = false;
+  private rewound: boolean | "unavailable" = false;
   private bufferedEvents: EventEnvelope[] = [];
   private readonly reloadListeners = new Set<(cursor: Cursor) => void>();
   private readonly moveListeners = new Set<(written: ItemWritten) => void>();
@@ -231,7 +231,7 @@ export class BoardController {
    * seqs), so the store counts a new one (`BoardStore.timeline`).
    */
   reset(): Promise<void> {
-    this.rewound = true;
+    this.rewound ||= true;
     return this.startLoad();
   }
 
@@ -589,6 +589,7 @@ export class BoardController {
       }
       if (hasCode(error, "not_found") && this.onUnavailable !== undefined) {
         this.snapshotLoading = false;
+        this.rewound = "unavailable";
         this.onUnavailable();
         return;
       }

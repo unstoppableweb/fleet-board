@@ -75,9 +75,6 @@ export function ThreadCard(p: { env: ThreadEnv; root: Comment; entry: () => HTML
   createEffect(() => {
     if (resolution() === null) ui.setOpened(false);
   });
-  createEffect(on(() => env.frozen() || ui.sending(), (waiting) => {
-    if (!waiting) void payOwed(env, ui);
-  }));
   /** The focused element, when it is in this thread's entry. */
   const focused = (): HTMLElement | null => {
     const active = document.activeElement;
@@ -451,7 +448,7 @@ async function attachFiles(env: ThreadEnv, reply: string, files: readonly OwedFi
  * files of the same name and size stay two files. What this panel cannot send either (it closed too)
  * stays owed.
  */
-async function payOwed(env: ThreadEnv, ui: ThreadUi): Promise<void> {
+export async function payOwed(env: ThreadEnv, ui: ThreadUi): Promise<void> {
   if (env.attach === undefined) return;
   for (const owed of [...ui.owed]) {
     if (owed.busy === true) continue;
