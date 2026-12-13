@@ -1838,13 +1838,16 @@ pub(crate) async fn run(
             maintenance = Timestamp(now.0.saturating_add(60_000));
         }
         let mut store_failed = false;
+        // The time of the last claim that found nothing to claim.
+        let mut idle_claim_at: Option<Timestamp> = None;
         #[cfg(test)]
         step("claims");
         while tasks.len() < DELIVERY_SLOTS && !*shutdown.borrow() && !reservations.full() {
             // Noted before the claim reads the frozen payload.
             let generation = store.redaction_generation().finished;
+            let claim_at = Timestamp::now();
             match store
-                .claim_delivery(Timestamp::now(), &reservations.excluded())
+                .claim_delivery(claim_at, &reservations.excluded())
                 .await
             {
                 Ok(Some(batch)) => {
@@ -1871,7 +1874,10 @@ pub(crate) async fn run(
                         ),
                     );
                 }
-                Ok(None) => break,
+                Ok(None) => {
+                    idle_claim_at = Some(claim_at);
+                    break;
+                }
                 Err(_) => {
                     store_failed = true;
                     break;
@@ -1890,6 +1896,7 @@ pub(crate) async fn run(
             &shutdown,
         )
         .await;
+        let held = reservations.channels.len();
         if second_join(
             &mut reservations,
             &mut recovery_tasks,
@@ -1898,6 +1905,11 @@ pub(crate) async fn run(
             &mut restarts,
         ) {
             continue;
+        }
+        // A channel released after the claim may hold a batch due now that
+        // the claim could not take: that is no skipped head.
+        if reservations.channels.len() < held {
+            idle_claim_at = None;
         }
         start_channel_probes(
             &store,
@@ -1924,17 +1936,25 @@ pub(crate) async fn run(
             seed.observe(&reservations, &recovery_tasks);
         }
         let now = Timestamp::now();
-        let due = if tasks.len() < DELIVERY_SLOTS && !store_failed && !reservations.full() {
+        let delivery_due = if tasks.len() < DELIVERY_SLOTS && !store_failed && !reservations.full()
+        {
             store
                 .next_delivery_due(&reservations.excluded())
                 .await
                 .ok()
                 .flatten()
-                .map_or(maintenance, |due| due.min(maintenance))
         } else {
-            maintenance
+            None
         };
-        let delay = if store_failed {
+        let due = delivery_due.map_or(maintenance, |due| due.min(maintenance));
+        // A batch due when a claim found nothing, and not hidden by the
+        // exclusion, is one the claim skipped (a damaged record): wait as
+        // after a store failure, not at zero delay. The maintenance deadline
+        // is no batch.
+        let skipped_due = idle_claim_at
+            .zip(delivery_due)
+            .is_some_and(|(at, due)| due.0 <= at.0);
+        let delay = if store_failed || skipped_due {
             Duration::from_secs(1)
         } else {
             Duration::from_millis(u64::try_from(due.0.saturating_sub(now.0)).unwrap_or(0))
