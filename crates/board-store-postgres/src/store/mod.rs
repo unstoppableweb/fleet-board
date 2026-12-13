@@ -431,21 +431,13 @@ impl PgStore {
         let scope = board_store::write_scope::capture();
         let admin_grants_only = Arc::clone(&self.admin_grants_only);
         let work: Work = Box::new(move |client| {
-            let mut attempt = 1;
-            loop {
+            retried(|| {
                 let grants = admin_grants_only.load(Ordering::SeqCst);
                 let context = (&ctx, grants, scope.as_ref());
-                match db::write_once(client, (&schema, store_id), context, |m| {
+                db::write_once(client, (&schema, store_id), context, |m| {
                     f(m, input.clone())
-                }) {
-                    Err(StoreError::Unavailable(text))
-                        if text == RETRY && attempt < WRITE_ATTEMPTS =>
-                    {
-                        attempt += 1;
-                    }
-                    result => return result,
-                }
-            }
+                })
+            })
         });
         let (reply, receive) = oneshot::channel();
         self.sender
@@ -466,6 +458,20 @@ impl PgStore {
             inbox_cursor: outcome.inbox_cursor,
             replayed: outcome.replayed,
         })
+    }
+}
+
+/// Runs one transaction again after a serialization failure or a
+/// deadlock (SQLSTATE 40001 or 40P01), at most [`WRITE_ATTEMPTS`] times.
+fn retried<T>(mut once: impl FnMut() -> Result<T>) -> Result<T> {
+    let mut attempt = 1;
+    loop {
+        match once() {
+            Err(StoreError::Unavailable(text)) if text == RETRY && attempt < WRITE_ATTEMPTS => {
+                attempt += 1;
+            }
+            result => return result,
+        }
     }
 }
 

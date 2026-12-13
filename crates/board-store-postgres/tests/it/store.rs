@@ -97,7 +97,7 @@ mod items {
     // The cases that these item methods carry end to end. The others need
     // methods that this backend does not have yet.
     contracts! {
-        due_write_contract, estimate_write_contract, hosted_keyed_create_retry_contract, idempotency_contract, pagination_board_contract, snapshot_read_race_contract, stale_credential_writes_contract, unresolved_mentions_contract,
+        due_write_contract, estimate_write_contract, hosted_keyed_create_retry_contract, idempotency_contract, member_item_statuses_contract, pagination_board_contract, snapshot_read_race_contract, stale_credential_writes_contract, unresolved_mentions_contract,
     }
 }
 
@@ -231,9 +231,14 @@ mod rerank {
             assert_eq!(first, vec![lower]);
             let stored = store.get_item(cards[1].id).await?.value.card;
             assert_eq!(stored.rank, cards[1].rank);
-            // The last card is in the second re-spacing chunk.
-            let last = cards.last().ok_or("no cards")?;
-            assert_eq!(store.get_item(last.id).await?.value.card.rank, last.rank);
+            // The card at index 260 is in the second re-spacing chunk.
+            let query =
+                input::<board_core::input::ItemQuery>(json!({ "board": board, "kind": "task" }))?;
+            let page = |after| board_core::PageRequest { limit: 200, after };
+            let first = store.list_items(query.clone(), page(None)).await?;
+            let second = store.list_items(query, page(first.next)).await?;
+            let card = second.items.get(60).ok_or("no card at index 260")?;
+            assert_eq!(store.get_item(card.id).await?.value.card.rank, card.rank);
             Ok::<_, Box<dyn Error>>(())
         })?;
         Ok(())
@@ -372,7 +377,8 @@ mod scoped {
     fn member_item_reads() -> TestResult {
         let workspace = workspace()?;
         let store = conformance_store(&workspace.runtime_config(), &workspace.schema, None)?;
-        runtime()?.block_on(async {
+        let runtime = runtime()?;
+        let (item, reader) = runtime.block_on(async {
             let (member, outsider) = (agent(&store, "scoped-member", 51).await?, agent(&store, "scoped-outsider", 52).await?);
             let board = store.create_board(&member, input(json!({ "slug": "scoped", "name": "scoped" }))?).await?.value.board.id;
             let new = json!({ "board": board, "kind": "task", "title": "scoped", "key": "scoped-key", "creator_level": "none" });
@@ -400,14 +406,24 @@ mod scoped {
                     assert!(missing(&list) && missing(&view) && missing(&revision));
                 }
             }
-            Ok::<_, Box<dyn Error>>(())
-        })
+            Ok::<_, Box<dyn Error>>((item, member.actor.id().ok_or("id")?))
+        })?;
+        // A stored row that cannot be read is an internal error, not a
+        // missing item.
+        let sql = format!(
+            "UPDATE {}.items SET data='{{' WHERE id=$1",
+            workspace.schema
+        );
+        workspace.admin()?.execute(&sql, &[&item.to_string()])?;
+        let read = runtime.block_on(store.get_item_for_member(&ItemRef::Id(item), reader));
+        assert!(matches!(read, Err(StoreError::Internal(_))), "{read:?}");
+        Ok(())
     }
 }
 
 /// Hosted item writes check their item targets and the items that the
 /// request resolved in the write transaction; a keyed replay checks them
-/// again and fails closed once the grant is gone.
+/// again and is refused once the grant is gone.
 mod hosted {
     use std::error::Error;
 
@@ -474,6 +490,128 @@ mod hosted {
             let refused = run(id, "update_item", at(), store.update_item(&keyed, item, patch("three")?, none)).await;
             assert!(matches!(refused, Err(StoreError::NotFound { .. })), "{refused:?}");
             store.set_admin_grants_only(false);
+            Ok::<_, Box<dyn Error>>(())
+        })
+    }
+}
+
+/// Item writes race through two pools on one workspace: one precondition
+/// winner, one keyed create, and a hosted keyed-create retry that resolves
+/// the created item by its key replays.
+mod races {
+    use std::error::Error;
+
+    use board_core::{
+        BoardRef, ConflictReason, Fingerprint, IdempotencyKey, ItemKey, ItemRef,
+        input::{ItemPatch, Precondition},
+    };
+    use board_store::{
+        Idempotency, StoreError, WriteCtx,
+        write_scope::{Target, run},
+    };
+    use board_store_postgres::conformance_store;
+    use serde_json::json;
+
+    use super::{
+        fixtures::{agent, input},
+        items::{runtime, workspace},
+    };
+    use crate::harness::TestResult;
+
+    #[test]
+    fn item_preconditions_and_keyed_creates_across_pools() -> TestResult {
+        let workspace = workspace()?;
+        let config = workspace.runtime_config();
+        let left = conformance_store(&config, &workspace.schema, None)?;
+        let right = conformance_store(&config, &workspace.schema, Some(left.store_id()))?;
+        runtime()?.block_on(async {
+            let (alice, bob) = (agent(&left, "race-left", 81).await?, agent(&right, "race-right", 82).await?);
+            let alice_id = alice.actor.id().ok_or("id")?;
+            let made = left.create_board(&alice, input(json!({ "slug": "pool-races", "name": "races" }))?).await?.value;
+            let board = made.board.id;
+            right.join_board(&bob, board).await?;
+            let new = json!({ "board": board, "kind": "task", "title": "race", "owner": alice_id, "creator_level": "none" });
+            let card = left.create_item(&alice, input(new)?, None).await?.value.item;
+            // One edit of the current version, status and owner wins.
+            let pre = Precondition { if_version: Some(card.version), if_status: Some(card.status_id), if_owner: Some(Some(alice_id)) };
+            let edit = |title: &str| input::<ItemPatch>(json!({ "title": title }));
+            let won = match tokio::join!(left.update_item(&alice, card.id, edit("left")?, pre), right.update_item(&bob, card.id, edit("right")?, pre)) {
+                (Ok(won), Err(StoreError::Conflict(ConflictReason::VersionMismatch { current_version })))
+                | (Err(StoreError::Conflict(ConflictReason::VersionMismatch { current_version })), Ok(won)) => {
+                    assert_eq!(current_version, won.value.item.version);
+                    won.value.item
+                }
+                results => return Err(format!("expected one winner: {results:?}").into()),
+            };
+            let other = made.task_statuses.iter().find(|s| s.id != won.status_id).ok_or("status")?.id;
+            let stale = Precondition { if_status: Some(other), ..Precondition::default() };
+            let refused = right.update_item(&bob, card.id, edit("stale")?, stale).await;
+            assert!(matches!(refused, Err(StoreError::Conflict(ConflictReason::StatusMismatch { .. }))), "{refused:?}");
+            let stale = Precondition { if_owner: Some(None), ..Precondition::default() };
+            let refused = right.update_item(&bob, card.id, edit("stale")?, stale).await;
+            assert!(matches!(refused, Err(StoreError::Conflict(ConflictReason::OwnerMismatch { owner: Some(_) }))), "{refused:?}");
+            // Two keyed creates with one fingerprint make one item.
+            let keyed = |key: &str| input::<board_core::input::NewItem>(json!({ "board": board, "kind": "task", "title": "keyed", "key": key, "creator_level": "none" }));
+            let print = Fingerprint::from_bytes([7; 32]);
+            let (one, two) = tokio::join!(left.create_item(&alice, keyed("race")?, Some(print.clone())), right.create_item(&bob, keyed("race")?, Some(print.clone())));
+            let (one, two) = (one?.value, two?.value);
+            assert!(one.created != two.created && one.item.id == two.item.id);
+            // A hosted retry whose key resolves the item that its first try created.
+            left.set_admin_grants_only(true);
+            let ctx = WriteCtx { idempotency: Some(Idempotency { key: IdempotencyKey::parse("hosted-create")?, method: "create_item".into(), fingerprint: print.clone() }), ..alice.clone() };
+            let target = || Target::Board(BoardRef::Id(board));
+            let first = run(alice_id, "create_item", target(), left.create_item(&ctx, keyed("hosted")?, Some(print.clone()))).await?;
+            let retry = run(alice_id, "create_item", target(), async {
+                let reference = ItemRef::Key(BoardRef::Id(board), ItemKey::parse("hosted")?);
+                assert_eq!(left.resolve_item(&reference).await?, first.value.item.id);
+                left.create_item(&ctx, keyed("hosted")?, Some(print.clone())).await
+            })
+            .await?;
+            assert!(retry.replayed && retry.value.item.id == first.value.item.id);
+            left.set_admin_grants_only(false);
+            Ok::<_, Box<dyn Error>>(())
+        })
+    }
+}
+
+/// Parent checks read the whole ancestry in one query: a deep chain, a
+/// cycle, another board's parent and a missing parent.
+mod parents {
+    use std::error::Error;
+
+    use board_core::input::{ItemPatch, Precondition};
+    use board_store::StoreError;
+    use board_store_postgres::conformance_store;
+    use serde_json::json;
+
+    use super::{
+        fixtures::{agent, input},
+        items::{runtime, workspace},
+    };
+    use crate::harness::TestResult;
+
+    #[test]
+    fn ancestry_checks() -> TestResult {
+        let workspace = workspace()?;
+        let store = conformance_store(&workspace.runtime_config(), &workspace.schema, None)?;
+        runtime()?.block_on(async {
+            let ctx = agent(&store, "parents", 41).await?;
+            let board = |slug: &str| input::<board_core::input::NewBoard>(json!({ "slug": slug, "name": slug }));
+            let (a, b) = (store.create_board(&ctx, board("parents-a")?).await?.value.board.id, store.create_board(&ctx, board("parents-b")?).await?.value.board.id);
+            let task = |board, parent: Option<board_core::TaskId>| input(json!({ "board": board, "kind": "task", "title": "t", "parent": parent, "creator_level": "none" }));
+            let task_id = |id: board_core::ItemId| match id { board_core::ItemId::Task(id) => Ok(id), board_core::ItemId::Project(_) => Err("task") };
+            let root = task_id(store.create_item(&ctx, task(a, None)?, None).await?.value.item.id)?;
+            let mut leaf = root;
+            for _ in 0..200 {
+                leaf = task_id(store.create_item(&ctx, task(a, Some(leaf))?, None).await?.value.item.id)?;
+            }
+            let none = Precondition::default();
+            let cycle = store.update_item(&ctx, root.into(), input::<ItemPatch>(json!({ "parent": leaf }))?, none).await;
+            assert!(matches!(&cycle, Err(StoreError::Invalid(text)) if text == "parent cycle"), "{cycle:?}");
+            let across = store.create_item(&ctx, task(b, Some(leaf))?, None).await.map(drop);
+            assert!(matches!(&across, Err(StoreError::Invalid(text)) if text == "parent belongs to another board"), "{across:?}");
+            let missing = store.create_item(&ctx, task(a, Some(board_core::TaskId::new()))?, None).await.map(drop);
+            assert!(matches!(missing, Err(StoreError::NotFound { what: "parent item" })), "{missing:?}");
             Ok::<_, Box<dyn Error>>(())
         })
     }

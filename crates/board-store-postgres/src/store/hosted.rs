@@ -1,7 +1,7 @@
 //! The hosted write scope for board targets, as in the SQLite store: the
 //! targets of a dispatch are checked again in the write transaction, and a
-//! keyed result keeps the proof of access, so its replay is refused after
-//! the caller lost that access. Item targets and the items that a request
+//! keyed result keeps the proof of access, so its replay is refused when
+//! the caller does not hold that access. Item targets and the items that a request
 //! resolved are checked for the member, and a keyed replay checks them again.
 
 use board_core::{AgentId, BoardId, BoardRef, CommentId, ConflictReason, ItemId, ItemRef};
@@ -241,10 +241,22 @@ pub(crate) fn replay(
         Some(authorize(c, member, scope)?)
     };
     // A result written without a hosted scope has no proof: refused.
-    let saved: Ledger = col::<&str>(&row, 2)?
+    let mut saved: Ledger = col::<&str>(&row, 2)?
         .strip_prefix(LEDGER)
         .and_then(|ledger| decode(ledger).ok())
         .ok_or(StoreError::NotFound { what: "board" })?;
+    // A keyed create's proof holds the item that it created: a retry that
+    // resolves the item by its key matches, and the grant check below
+    // covers that item too.
+    let created = saved.payload.pointer("/item/id").and_then(Value::as_str);
+    if method == "create_item"
+        && let Some(item) = created
+    {
+        saved
+            .hosted_scope
+            .items
+            .push(item.parse().map_err(invalid)?);
+    }
     if matched
         && let Some(current) = &current
         && !current

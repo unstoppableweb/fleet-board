@@ -14,7 +14,7 @@ use super::{
 };
 use crate::store::{
     Conn, Mutation, Result,
-    db::{col, deferred, integer, invalid, unsigned},
+    db::{col, deferred, enum_text, integer, invalid, unsigned},
     ops::{join, labels, statuses},
 };
 
@@ -130,16 +130,32 @@ pub(super) fn parent_check(
     item: Option<ItemId>,
     parent: Option<TaskId>,
 ) -> Result<()> {
-    let mut next = parent;
-    while let Some(id) = next {
-        if Some(ItemId::from(id)) == item {
+    let Some(parent) = parent else {
+        return Ok(());
+    };
+    // The parent and its ancestors in one query, nearest first; a repeated
+    // id ends the walk, so stored cycles end it too.
+    let rows = c.rows(
+        "WITH RECURSIVE up(id,parent,board,kind,path) AS (SELECT id,parent_id,board_id,kind,ARRAY[id] \
+         FROM @.items WHERE id=$1 UNION ALL SELECT i.id,i.parent_id,i.board_id,i.kind,up.path||i.id \
+         FROM @.items i JOIN up ON i.id=up.parent WHERE NOT i.id=ANY(up.path)) \
+         SELECT id,board,kind FROM up ORDER BY cardinality(path)",
+        &[&parent.to_string()],
+    )?;
+    if rows.is_empty() {
+        return Err(StoreError::NotFound {
+            what: "parent item",
+        });
+    }
+    let (board, task) = (board.to_string(), enum_text(&ItemKind::Task)?);
+    for row in &rows {
+        let id: &str = col(row, 0)?;
+        if item.is_some_and(|item| id == item.to_string()) {
             return Err(invalid("parent cycle"));
         }
-        let p: ItemDetail = c.data("items", id, "parent item")?;
-        if p.card.board_id != board || p.card.kind != ItemKind::Task {
+        if col::<&str>(row, 1)? != board || col::<&str>(row, 2)? != task {
             return Err(invalid("parent belongs to another board"));
         }
-        next = p.card.parent_id;
     }
     Ok(())
 }
@@ -172,6 +188,16 @@ fn apply_labels(
         let id = labels::resolve_label(&mut m.c, board, reference)?;
         current.retain(|l| *l != id);
     }
+    // The groups of the kept labels, read once.
+    let ids: Vec<String> = current.iter().map(ToString::to_string).collect();
+    let mut groups = std::collections::HashMap::new();
+    for row in
+        m.c.rows("SELECT id,group_id FROM @.labels WHERE id=ANY($1)", &[&ids])?
+    {
+        let parse = |text: &str| text.parse::<LabelId>().map_err(invalid);
+        let group = col::<Option<&str>>(&row, 1)?.map(parse).transpose()?;
+        groups.insert(parse(col(&row, 0)?)?, group);
+    }
     for reference in add {
         let id = match (labels::resolve_label(&mut m.c, board, reference), reference) {
             (Ok(id), _) => id,
@@ -193,14 +219,9 @@ fn apply_labels(
             return Err(invalid("label applies_to does not match item kind"));
         }
         if let Some(group) = label.group {
-            let mut kept = Vec::with_capacity(current.len());
-            for id in current {
-                if m.c.data::<board_core::Label>("labels", id, "label")?.group != Some(group) {
-                    kept.push(id);
-                }
-            }
-            current = kept;
+            current.retain(|id| groups.get(id).copied().flatten() != Some(group));
         }
+        groups.insert(id, label.group);
         current.push(id);
     }
     current.sort();

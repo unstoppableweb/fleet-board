@@ -4616,3 +4616,57 @@ pub async fn unresolved_mentions_contract(store: Arc<dyn Store>) -> CaseResult {
     assert_eq!(updated.item.title.as_str(), "Ask @mention-expired again");
     Ok(())
 }
+
+/// A member reads an item and resolves its statuses in one snapshot; an
+/// outsider, a missing item and a missing status are refused.
+pub async fn member_item_statuses_contract(store: Arc<dyn Store>) -> CaseResult {
+    use board_core::{StatusName, StatusRef};
+    let member = id(&context(store.as_ref(), 1).await?)?;
+    let outsider = id(&context_as(store.as_ref(), "statuses-outsider", 1).await?)?;
+    let made = make_board(&store, "member-item-statuses", 1).await?;
+    let item = make_item(&store, made.board.id, None, "Statuses", 2)
+        .await?
+        .item
+        .id;
+    let name = |name: &str| StatusName::parse(name).map(StatusRef::Name);
+    let (backlog, done, unknown) = (name("backlog")?, name("done")?, name("no-such-status")?);
+    let of = |category| {
+        made.task_statuses
+            .iter()
+            .find(|s| s.category == category)
+            .map(|s| s.id)
+    };
+    let by_id = ItemRef::Id(item);
+    let (detail, statuses) = store
+        .get_item_and_statuses_for_member(&by_id, [Some(&backlog), Some(&done)], member)
+        .await?;
+    assert_eq!(detail.value.card.id, item);
+    assert_eq!(
+        statuses,
+        [of(StatusCategory::Backlog), of(StatusCategory::Done)]
+    );
+    let (_, statuses) = store
+        .get_item_and_statuses_for_member(&by_id, [None, Some(&done)], member)
+        .await?;
+    assert_eq!(statuses, [None, of(StatusCategory::Done)]);
+    let outside = store.get_item_and_statuses_for_member(&by_id, [None, None], outsider);
+    let outside = outside.await;
+    assert!(
+        matches!(outside, Err(StoreError::NotFound { .. })),
+        "{outside:?}"
+    );
+    let missing = ItemRef::Number(BoardRef::Id(made.board.id), 999);
+    let absent = store.get_item_and_statuses_for_member(&missing, [None, None], member);
+    let absent = absent.await;
+    assert!(
+        matches!(absent, Err(StoreError::NotFound { .. })),
+        "{absent:?}"
+    );
+    let status = store.get_item_and_statuses_for_member(&by_id, [Some(&unknown), None], member);
+    let status = status.await;
+    assert!(
+        matches!(status, Err(StoreError::NotFound { what: "status" })),
+        "{status:?}"
+    );
+    Ok(())
+}

@@ -62,11 +62,24 @@ pub(in crate::store) fn member_item(
     reference: &ItemRef,
     member: AgentId,
 ) -> Result<ItemId> {
-    let missing = |_| StoreError::NotFound { what: "item" };
-    let id = resolve_item(c, reference, Some(member)).map_err(missing)?;
+    let id = resolve_item(c, reference, Some(member)).map_err(hidden)?;
     let item: ItemDetail = c.data("items", id, "item")?;
-    crate::store::ops::require_member(c, item.card.board_id, member).map_err(missing)?;
+    crate::store::ops::require_member(c, item.card.board_id, member).map_err(hidden)?;
     Ok(id)
+}
+
+/// An absent item or board, a refused grant or a reference that cannot name
+/// an item reads as a missing item; any other error (the database, a retry)
+/// is kept.
+fn hidden(error: StoreError) -> StoreError {
+    match error {
+        StoreError::NotFound { .. }
+        | StoreError::Invalid(_)
+        | StoreError::Conflict(board_core::ConflictReason::NotAMember { .. }) => {
+            StoreError::NotFound { what: "item" }
+        }
+        error => error,
+    }
 }
 
 /// A list for a board member, with its status, parent and project

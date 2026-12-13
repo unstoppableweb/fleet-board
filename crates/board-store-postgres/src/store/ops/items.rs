@@ -314,11 +314,20 @@ fn emit(m: &mut Mutation<'_, '_>, board: BoardId, item: ItemId, body: EventBody)
     emit_all(m, vec![(board, item, body)])
 }
 
-/// Appends item events in order, in one statement. Each row names its
+/// Appends item events in order, in statements of [`CHUNK`] rows. Each row names its
 /// item and project when it is written: the runtime role only appends
 /// events. The next seq and the actor's parent are read under the
 /// workspace write lock.
-fn emit_all(m: &mut Mutation<'_, '_>, events: Vec<(BoardId, ItemId, EventBody)>) -> Result<()> {
+fn emit_all(m: &mut Mutation<'_, '_>, mut events: Vec<(BoardId, ItemId, EventBody)>) -> Result<()> {
+    while !events.is_empty() {
+        let rest = events.split_off(events.len().min(CHUNK));
+        emit_chunk(m, events)?;
+        events = rest;
+    }
+    Ok(())
+}
+
+fn emit_chunk(m: &mut Mutation<'_, '_>, events: Vec<(BoardId, ItemId, EventBody)>) -> Result<()> {
     let (actor, surface) = (m.ctx.actor.id(), m.ctx.stored_surface());
     let via = m.ctx.actor.is_on_behalf_of();
     let via = via.then_some(board_core::EventVia::LocalAdmin);
@@ -475,8 +484,8 @@ fn neighbor(
         .transpose()
 }
 
-/// The `(id, rank)` pairs of one re-spacing statement.
-const RESPACE_CHUNK: usize = 256;
+/// The rows that one batched statement binds.
+const CHUNK: usize = 256;
 
 /// The rank of a new or moved item at `position` in the column. A rank that
 /// grows too long spaces the whole column again first.
@@ -542,7 +551,7 @@ fn rank(
         .collect();
     // Bounded chunks: the rank and its copy in the stored card and detail
     // change in SQL, and no child row of an item is written.
-    for (ids, ranks) in ids.chunks(RESPACE_CHUNK).zip(ranks.chunks(RESPACE_CHUNK)) {
+    for (ids, ranks) in ids.chunks(CHUNK).zip(ranks.chunks(CHUNK)) {
         m.c.exec(
             "UPDATE @.items i SET rank=u.r,card=jsonb_set(i.card::jsonb,'{rank}',to_jsonb(u.r))::text,\
              data=jsonb_set(i.data::jsonb,'{rank}',to_jsonb(u.r))::text \
