@@ -18,10 +18,11 @@ futures.workspace = true
 nix.workspace = true
 rand.workspace = true
 # The hosted object-storage backend (`GcsBlobStore`).
-reqwest.workspace = true
+reqwest = { workspace = true, features = ["stream"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
+tempfile.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
@@ -31,7 +32,6 @@ url.workspace = true
 [dev-dependencies]
 # The conformance suite runs on the local backend in this crate's own tests.
 board-blob = { path = ".", features = ["conformance"] }
-tempfile.workspace = true
 # A disposable object-storage server for the hosted backend's conformance run.
 axum.workspace = true
 

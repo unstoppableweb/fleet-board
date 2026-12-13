@@ -1833,11 +1833,15 @@ Download: `GET /api/v1/attachments/{id}/content`, 200 with the bytes streamed.
     `retentionPolicy(retentionPeriod,isLocked)`), so fields such as
     `lockedTime` stay out. Times are RFC 3339 with `Z` or a numeric offset,
     checked against the calendar and compared in UTC to the nanosecond.
-  - **Create-only publish.** Staged bytes are bound to one endpoint, bucket
-    and workspace; another handle refuses them as `Corrupt` before any
-    request. `publish_new` checks the staged size and digest and the bucket
-    settings, then uploads with `ifGenerationMatch=0`. The service creates the
-    object with a new generation, or refuses with 412 when an object exists.
+  - **Create-only publish.** Staging hashes the input as it writes to a
+    private temporary file and enforces the byte cap before writing. The
+    file lives in the configured staging directory or the system temporary
+    directory, with mode 0600 on Unix. It is removed on cancellation,
+    discard, or completion. Staged bytes are bound to one endpoint, bucket
+    and workspace. `publish_new` checks the staged size and SHA-256 and the
+    bucket settings, then streams the file with `ifGenerationMatch=0`. The
+    service creates the object with a new generation, or refuses with 412
+    when an object exists.
     Only 200 is a create, and the reply must name the object and give a
     generation, the staged `size` and the staged `crc32c`. On 412 the backend
     reads the existing object and compares its size and SHA-256 with the
@@ -1908,20 +1912,27 @@ Download: `GET /api/v1/attachments/{id}/content`, 200 with the bytes streamed.
     a `Content-Range` fails. The size comes from the metadata of the same
     generation; a `Content-Length`, when sent, must equal it. A body shorter
     or longer than the size ends the read with an invalid-data error, which
-    `copy_to_dir` reports as `Corrupt`.
+    `copy_to_dir` reports as `Corrupt`. Object metadata and workspace
+    listings require a valid RFC 3339 `updated`. `stat` returns it as the
+    modification time for the collector's age check. `list` returns keys.
+  - **Bearer credentials.** The GCP metadata provider caches the default
+    service account's token and serializes refreshes. It refreshes up to
+    30 seconds before expiry. A 401 triggers a refresh and one retry with
+    the replacement token. An upload retry starts at byte zero. Metadata
+    requests have a two-second deadline and an 8 KiB response cap.
+    Fixtures can use a static token or an unsigned emulator endpoint.
   - **Secrets.** The backend logs nothing. The bearer token goes only in the
     `Authorization` header, and `Debug` does not show it. An error carries
     fixed text or the HTTP status only, never a response body, a token, a URL
     or the text of an I/O or transport error. The same holds for
     `copy_to_dir`, which keeps the `Corrupt` and `Unavailable` classes.
     Redirects and proxies are off.
-  - **Current limits.** Staged bytes stay in memory, so the file cap bounds
-    each upload. `stat` returns no modification time, so the collector's age
-    check never passes. `presign_get` returns no URL, the store identity calls
-    keep their defaults, and the token is static. The backend is not wired into
-    `boardd`. PostgreSQL migration 0005 provides the per-digest blob state and
-    pending-erasure tables. Store integration for same-generation reuse and
-    removal, and real-bucket verification, are still pending under the
+  - **Current limits.** `presign_get` returns no URL, and the store identity
+    calls keep their defaults. The backend is not wired into `boardd` and
+    is not ready for production use. PostgreSQL migration 0005 provides the
+    per-digest blob state and pending-erasure tables. Production readiness
+    requires store integration for same-generation reuse and removal and
+    conformance against a disposable Cloud Storage bucket under the
     [hosted storage decision](decisions/0004-hosted-federation.md#blob-changes-and-erasure).
   - **Restore prerequisites (staging).** Restore the database and the bucket
     objects of each workspace from one recovery point, and verify them

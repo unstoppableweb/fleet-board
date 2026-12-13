@@ -28,7 +28,9 @@ pub use local::{
     last_directory_sync, links_unsupported, shard_reads, short_marker_write, sync_clock,
 };
 
-pub use gcs::GcsBlobStore;
+pub use gcs::{
+    BearerTokenProvider, GcpMetadataTokenProvider, GcsBlobStore, GcsConfig, StaticToken,
+};
 pub use local::LocalBlobStore;
 pub use lock::{BlobLock, ExclusiveGuard, SharedGuard};
 pub use model::{
