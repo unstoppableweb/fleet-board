@@ -4138,6 +4138,135 @@ pub async fn board_alias_release_contract(store: Arc<dyn Store>) -> CaseResult {
     exercise_board_alias_release(&store, &ctx).await
 }
 
+/// An exact keyed retry of a released alias returns the stored result while
+/// the caller is an admin of the board, with the alias free or naming
+/// another board. A retry after the caller lost the admin role, and a
+/// different request with the same key, are refused. The refusal for a
+/// board the caller cannot see is not found.
+pub async fn released_alias_keyed_retry_contract(store: Arc<dyn Store>) -> CaseResult {
+    use crate::write_scope::{Target, run};
+    use board_core::BoardRef;
+
+    async fn retry(
+        store: &Arc<dyn Store>,
+        member: AgentId,
+        ctx: &WriteCtx,
+        target: BoardRef,
+    ) -> CaseResult<Option<crate::StoredResult>> {
+        run(
+            member,
+            "release_board_alias",
+            Target::AdminBoard(target),
+            store.lookup_scoped_idempotency(ctx),
+        )
+        .await
+    }
+
+    let owner = context_as(store.as_ref(), "retry-owner", 1).await?;
+    let backup = context_as(store.as_ref(), "retry-backup", 2).await?;
+    let rival = context_as(store.as_ref(), "retry-rival", 3).await?;
+    let owner_id = id(&owner)?;
+    let local = WriteCtx {
+        actor: board_core::ActorRef::LocalAdmin,
+        ..owner.clone()
+    };
+    let board = store
+        .create_board(&owner, super::board_input("retry-alias", None)?)
+        .await?
+        .value
+        .board
+        .id;
+    store
+        .update_board(
+            &owner,
+            board,
+            BoardPatch {
+                slug: Some("retry-board".parse()?),
+                ..BoardPatch::default()
+            },
+        )
+        .await?;
+    store
+        .add_member(
+            &owner,
+            board,
+            AgentLookup::Id(id(&backup)?),
+            Some(BoardRole::Admin),
+        )
+        .await?;
+    store
+        .create_board(&rival, super::board_input("retry-hidden", None)?)
+        .await?;
+    let mut keyed = owner.clone();
+    keyed.idempotency = Some(super::Idempotency {
+        key: "release-retry".parse()?,
+        method: "release_board_alias".into(),
+        fingerprint: Fingerprint::from_bytes([108; 32]),
+    });
+    let alias: BoardRef = "retry-alias".parse()?;
+
+    store.set_admin_grants_only(true);
+    let first = run(
+        owner_id,
+        "release_board_alias",
+        Target::AdminBoard(alias.clone()),
+        async {
+            let resolved = store.resolve_board(&alias).await?;
+            store
+                .release_board_alias(&keyed, resolved, "retry-alias".parse()?)
+                .await
+        },
+    )
+    .await?;
+    assert!(!first.replayed);
+    let stored = |result: Option<crate::StoredResult>| -> CaseResult {
+        let result =
+            result.ok_or_else(|| StoreError::Internal("the keyed result is missing".into()))?;
+        assert_eq!(result.cursor, first.cursor);
+        assert_eq!(result.value["board"]["id"], board.to_string());
+        Ok(())
+    };
+    // The released alias is free.
+    stored(retry(&store, owner_id, &keyed, alias.clone()).await?)?;
+    let mut other = keyed.clone();
+    if let Some(identity) = &mut other.idempotency {
+        identity.fingerprint = Fingerprint::from_bytes([109; 32]);
+    }
+    assert!(matches!(
+        retry(&store, owner_id, &other, BoardRef::Id(board)).await,
+        Err(StoreError::Conflict(ConflictReason::IdempotencyKeyReused))
+    ));
+    assert!(matches!(
+        retry(&store, owner_id, &other, "retry-hidden".parse()?).await,
+        Err(StoreError::NotFound { what: "board" })
+    ));
+    store.set_admin_grants_only(false);
+
+    // The released alias names another board that the caller can see.
+    let reassigned = store
+        .create_board(&rival, super::board_input("retry-alias", None)?)
+        .await?
+        .value
+        .board
+        .id;
+    store.join_board(&owner, reassigned).await?;
+    store.set_admin_grants_only(true);
+    stored(retry(&store, owner_id, &keyed, alias.clone()).await?)?;
+    store.set_admin_grants_only(false);
+
+    store
+        .set_member_role(&local, board, AgentLookup::Id(owner_id), BoardRole::Member)
+        .await?;
+    store.set_admin_grants_only(true);
+    assert!(matches!(
+        retry(&store, owner_id, &keyed, alias).await,
+        Err(StoreError::Forbidden(crate::ForbiddenReason::AdminRequired { board: denied }))
+            if denied == board
+    ));
+    store.set_admin_grants_only(false);
+    Ok(())
+}
+
 async fn exercise_board_alias_release(store: &Arc<dyn Store>, ctx: &WriteCtx) -> CaseResult {
     let board = make_board(store, "release-a", 1).await?.board;
     let other = make_board(store, "release-other", 1).await?.board;

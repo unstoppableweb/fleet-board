@@ -890,6 +890,137 @@ pub async fn write_time_expiry_contract(store: Arc<dyn Store>) -> CaseResult {
     Ok(())
 }
 
+/// A member resolves a board by id, slug or alias and lists the agents of
+/// the board, and each read checks the membership in its own snapshot. For
+/// a caller with no membership the board is not found.
+pub async fn member_board_reads_contract(store: Arc<dyn Store>) -> CaseResult {
+    use board_core::{BoardPatch, BoardRef};
+
+    let owner = context_as(store.as_ref(), "reads-owner", 1).await?;
+    let member = context_as(store.as_ref(), "reads-member", 2).await?;
+    let outsider = context_as(store.as_ref(), "reads-outsider", 3).await?;
+    let owner_id = owner.actor.id().ok_or(StoreError::Unauthorized)?;
+    let member_id = member.actor.id().ok_or(StoreError::Unauthorized)?;
+    let outsider_id = outsider.actor.id().ok_or(StoreError::Unauthorized)?;
+    let board = store
+        .create_board(&owner, board_input("reads-first", None)?)
+        .await?
+        .value
+        .board
+        .id;
+    store
+        .update_board(
+            &owner,
+            board,
+            BoardPatch {
+                slug: Some("reads-board".parse()?),
+                ..BoardPatch::default()
+            },
+        )
+        .await?;
+    store.join_board(&member, board).await?;
+    let mut delegate = new_agent("reads-delegate")?;
+    delegate.parent = Some(AgentLookup::Id(owner_id));
+    let delegate = store
+        .register_agent(&admin(), delegate, TokenDigest::new([69; 32]))
+        .await?
+        .value;
+    store
+        .add_member(&owner, board, AgentLookup::Id(delegate.id), None)
+        .await?;
+
+    let references: [BoardRef; 3] = [
+        BoardRef::Id(board),
+        "reads-board".parse()?,
+        "reads-first".parse()?,
+    ];
+    for reference in &references {
+        assert_eq!(
+            store.resolve_board_for_member(reference, member_id).await?,
+            board
+        );
+        assert!(matches!(
+            store.resolve_board_for_member(reference, outsider_id).await,
+            Err(StoreError::NotFound { what: "board" })
+        ));
+    }
+    assert!(matches!(
+        store
+            .resolve_board_for_member(&"reads-unknown".parse()?, member_id)
+            .await,
+        Err(StoreError::NotFound { what: "board" })
+    ));
+
+    let query =
+        |parent: Option<AgentLookup>, after: Option<board_core::PageToken>| AgentListQuery {
+            page: PageRequest { limit: 2, after },
+            parent,
+            presence: None,
+            board: Some(board),
+            connected_agents: Vec::new(),
+            recent_agents: Vec::new(),
+            now: Timestamp(4),
+        };
+    let names = |page: &board_core::Page<board_core::Agent>| {
+        page.items
+            .iter()
+            .map(|agent| agent.name.as_str().to_owned())
+            .collect::<Vec<_>>()
+    };
+    let first = store
+        .list_agents_filtered_scoped(query(None, None), Some(member_id))
+        .await?;
+    assert_eq!(names(&first), ["reads-delegate", "reads-member"]);
+    let next = first
+        .next
+        .clone()
+        .ok_or_else(|| StoreError::Internal("the agent page has no next page".into()))?;
+    let second = store
+        .list_agents_filtered_scoped(query(None, Some(next)), Some(member_id))
+        .await?;
+    assert_eq!(names(&second), ["reads-owner"]);
+    assert!(second.next.is_none());
+    let delegates = store
+        .list_agents_filtered_scoped(
+            query(Some(AgentLookup::Id(owner_id)), None),
+            Some(member_id),
+        )
+        .await?;
+    assert_eq!(names(&delegates), ["reads-delegate"]);
+    assert!(matches!(
+        store
+            .list_agents_filtered_scoped(query(None, None), Some(outsider_id))
+            .await,
+        Err(StoreError::NotFound { what: "board" })
+    ));
+    assert_eq!(
+        names(
+            &store
+                .list_agents_filtered_scoped(query(None, None), None)
+                .await?
+        ),
+        names(&first)
+    );
+
+    // A removed member reads the board as not found.
+    store
+        .remove_member(&owner, board, AgentLookup::Id(member_id), false)
+        .await?;
+    assert!(matches!(
+        store
+            .resolve_board_for_member(&BoardRef::Id(board), member_id)
+            .await,
+        Err(StoreError::NotFound { what: "board" })
+    ));
+    assert!(matches!(
+        store
+            .list_agents_filtered_scoped(query(None, None), Some(member_id))
+            .await,
+        Err(StoreError::NotFound { what: "board" })
+    ));
+    Ok(())
+}
+
 /// An idempotency key belongs to its agent, and board projections preserve identity.
 pub async fn identity_attribution_contract(store: Arc<dyn Store>) -> CaseResult {
     let a = context(store.as_ref(), 10).await?;

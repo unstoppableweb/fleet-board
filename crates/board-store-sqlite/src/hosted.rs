@@ -212,8 +212,14 @@ impl<'a> HostedGate<'a> {
             return Ok(None);
         };
         let matched = method == scope.method && fingerprint == identity.fingerprint.to_string();
-        let delete = matches!(method.as_str(), "delete_item" | "delete_attachment");
-        let current = if !matched || !delete {
+        // A matched retry of a write that removes its own target (a deleted
+        // item or attachment, a released alias) checks the saved proof and
+        // does not resolve the target again.
+        let removed_target = matches!(
+            method.as_str(),
+            "delete_item" | "delete_attachment" | "release_board_alias"
+        );
+        let current = if !matched || !removed_target {
             Some(self.authorize(scope)?)
         } else {
             None

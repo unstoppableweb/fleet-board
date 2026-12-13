@@ -169,7 +169,22 @@ impl Store for PgStore {
         })
         .await
     }
-    #[rustfmt::skip]    async fn list_agents_filtered(&self, query: AgentListQuery) -> Result<Page<Agent>> { self.read(move |c, store| ops::agent_page(c, store, &query)) .await }
+    async fn list_agents_filtered(&self, query: AgentListQuery) -> Result<Page<Agent>> {
+        self.list_agents_filtered_scoped(query, None).await
+    }
+    async fn list_agents_filtered_scoped(
+        &self,
+        query: AgentListQuery,
+        member: Option<AgentId>,
+    ) -> Result<Page<Agent>> {
+        self.read(move |c, store| {
+            if let (Some(board), Some(member)) = (query.board, member) {
+                hosted::board(c, &BoardRef::Id(board), member)?;
+            }
+            ops::agent_page(c, store, &query)
+        })
+        .await
+    }
     #[rustfmt::skip]    async fn rotate_agent_token(&self, ctx: &WriteCtx, agent: AgentId, digest: TokenDigest) -> Result<Written<Agent>> { self.write(ctx, (agent, digest), ops::rotate_agent_token) .await }
 
     async fn get_settings(&self) -> Result<Snapshot<board_core::Settings>> {
@@ -196,6 +211,11 @@ impl Store for PgStore {
             .await?;
         write_scope::record_board(board.clone(), id);
         Ok(id)
+    }
+    async fn resolve_board_for_member(&self, board: &BoardRef, member: AgentId) -> Result<BoardId> {
+        let reference = board.clone();
+        self.read(move |c, _| hosted::board(c, &reference, member))
+            .await
     }
     async fn resolve_status(
         &self,

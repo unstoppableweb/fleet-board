@@ -4838,7 +4838,10 @@ holds the store's `store_id`, so a reset or replaced workspace is never served
 by an open session. In hosted mode (`set_admin_grants_only`) the writer checks
 the dispatch's board targets again in its transaction, enrollment needs a
 grant, and a keyed result keeps its proof of access, so its replay is refused
-after the caller lost that access (as in the SQLite store). That result is
+after the caller lost that access (as in the SQLite store). In both stores a
+matched retry of `release_board_alias` checks the boards of that proof and
+does not resolve the released alias again, which the first write freed or
+another board can hold. That result is
 stored in `idempotency.result` as the text `hosted:` followed by the JSON
 `{"hosted_scope": proof, "payload": result}`. After a rollback, an older
 build decodes the column as JSON, so it refuses the prefixed text with an

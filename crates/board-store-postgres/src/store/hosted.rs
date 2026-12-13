@@ -165,13 +165,20 @@ pub(crate) fn replay(
     let method: &str = col(&row, 0)?;
     let matched =
         method == scope.method && col::<&str>(&row, 1)? == identity.fingerprint.to_string();
-    let current = authorize(c, member, scope)?;
+    // The first write freed the alias that a matched retry names. The retry
+    // checks the boards of the saved proof and does not resolve the alias.
+    let current = if matched && method == "release_board_alias" {
+        None
+    } else {
+        Some(authorize(c, member, scope)?)
+    };
     // A result written without a hosted scope has no proof: refused.
     let saved: Ledger = col::<&str>(&row, 2)?
         .strip_prefix(LEDGER)
         .and_then(|ledger| decode(ledger).ok())
         .ok_or(StoreError::NotFound { what: "board" })?;
     if matched
+        && let Some(current) = &current
         && !current
             .named
             .iter()

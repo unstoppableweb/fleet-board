@@ -1673,6 +1673,14 @@ pub fn write_time_expiry_contract(new: NewFixture<'_>) -> TestResult {
     conformance_case(new, conformance::write_time_expiry_contract)
 }
 
+pub fn member_board_reads_contract(new: NewFixture<'_>) -> TestResult {
+    conformance_case(new, conformance::member_board_reads_contract)
+}
+
+pub fn released_alias_keyed_retry_contract(new: NewFixture<'_>) -> TestResult {
+    conformance_case(new, conformance::released_alias_keyed_retry_contract)
+}
+
 pub fn board_roles_last_admin_contract(new: NewFixture<'_>) -> TestResult {
     conformance_case(new, conformance::board_roles_last_admin_contract)
 }
