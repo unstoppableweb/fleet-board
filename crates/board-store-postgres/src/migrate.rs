@@ -20,8 +20,10 @@ const V2_SQL: &str = include_str!("../migrations/0002_operational_tables.sql");
 const V3_SQL: &str = include_str!("../migrations/0003_boards_and_catalog.sql");
 const V4_SQL: &str = include_str!("../migrations/0004_board_slug_triggers.sql");
 
+const V5_SQL: &str = include_str!("../migrations/0005_items_comments_attachments_wiki.sql");
+
 /// The schema version this code writes and reads.
-pub const CURRENT_VERSION: i64 = 4;
+pub const CURRENT_VERSION: i64 = 5;
 
 /// The `meta` key of the PostgreSQL schema version.
 const VERSION_KEY: &str = "postgres_schema";
@@ -169,6 +171,63 @@ const V4_CATALOG_FACTS: &str = catalog_facts!(
      'boards', 'board_members', 'board_aliases', 'statuses', 'board_watches', 'labels', 'instruction_revisions', \
      'board_slug_locks'"
 );
+
+const V5_CATALOG_FACTS: &str = catalog_facts!(
+    "'items', 'item_aliases', 'item_key_aliases', 'item_key_locks', 'item_description_revisions', \
+     'item_fields', 'item_labels', 'item_links', 'item_pull_requests', 'item_relations', \
+     'item_subscribers', 'task_deps', 'comments', 'comment_revisions', 'comment_reactions', \
+     'comment_reaction_notices', 'comment_thread_participants', 'mentions', 'mention_sources', \
+     'mention_events', 'attachments', 'blob_states', 'blob_erasures', 'blob_erasure_sources', \
+     'wiki_pages', 'wiki_revisions', 'wiki_vault_usage'"
+);
+
+const V5_GUARD_FACTS: &str = r#"
+WITH workspace AS (
+    SELECT oid, nspowner FROM pg_catalog.pg_namespace WHERE nspname OPERATOR(pg_catalog.=) $1::pg_catalog.name
+), expected(name, body, definer, result_type) AS (
+    VALUES ('guard_item_key'::pg_catalog.name, $2::pg_catalog.text, true, 'pg_catalog.trigger'::pg_catalog.regtype),
+           ('clear_comment_resolution', $3::pg_catalog.text, false, 'pg_catalog.trigger'::pg_catalog.regtype),
+           ('lock_workspace_write', $4::pg_catalog.text, true, 'pg_catalog.trigger'::pg_catalog.regtype),
+           ('acquire_workspace_write_lock', $5::pg_catalog.text, false, 'pg_catalog.void'::pg_catalog.regtype),
+           ('guard_wiki_path', $6::pg_catalog.text, false, 'pg_catalog.trigger'::pg_catalog.regtype)
+)
+SELECT ARRAY['function', p.proname::pg_catalog.text, l.lanname::pg_catalog.text,
+             (p.prorettype OPERATOR(pg_catalog.=) e.result_type
+              AND p.pronargs OPERATOR(pg_catalog.=) 0::pg_catalog.int2 AND NOT p.proretset
+              AND NOT p.proisstrict AND NOT p.proleakproof
+              AND p.prosecdef OPERATOR(pg_catalog.=) e.definer
+              AND p.prokind OPERATOR(pg_catalog.=) 'f'::pg_catalog."char"
+              AND p.provolatile OPERATOR(pg_catalog.=) 'v'::pg_catalog."char"
+              AND p.proparallel OPERATOR(pg_catalog.=) 'u'::pg_catalog."char"
+              AND p.proowner OPERATOR(pg_catalog.=) w.nspowner
+              AND NOT EXISTS (
+                  SELECT 1 FROM pg_catalog.aclexplode(coalesce(
+                      p.proacl, pg_catalog.acldefault('f'::pg_catalog."char", p.proowner)
+                  )) AS acl WHERE acl.grantee OPERATOR(pg_catalog.<>) p.proowner
+              )
+              AND p.prosrc COLLATE pg_catalog."C" OPERATOR(pg_catalog.=) e.body
+              AND coalesce(p.proconfig OPERATOR(pg_catalog.=)
+                           ARRAY['search_path=""']::pg_catalog.text[], false))::pg_catalog.text]
+FROM workspace w
+JOIN pg_catalog.pg_proc p ON p.pronamespace OPERATOR(pg_catalog.=) w.oid
+JOIN pg_catalog.pg_language l ON l.oid OPERATOR(pg_catalog.=) p.prolang
+JOIN expected e ON p.proname OPERATOR(pg_catalog.=) e.name
+UNION ALL
+SELECT ARRAY['acl', c.relname::pg_catalog.text,
+             (c.relowner OPERATOR(pg_catalog.=) w.nspowner AND NOT EXISTS (
+    SELECT 1 FROM pg_catalog.aclexplode(c.relacl) AS acl
+    WHERE acl.grantee OPERATOR(pg_catalog.<>) c.relowner
+    UNION ALL
+    SELECT 1 FROM pg_catalog.pg_attribute a
+    CROSS JOIN LATERAL pg_catalog.aclexplode(a.attacl) AS acl
+    WHERE a.attrelid OPERATOR(pg_catalog.=) c.oid
+      AND acl.grantee OPERATOR(pg_catalog.<>) c.relowner
+))::pg_catalog.text]
+FROM workspace w
+JOIN pg_catalog.pg_class c ON c.relnamespace OPERATOR(pg_catalog.=) w.oid
+WHERE c.relname OPERATOR(pg_catalog.=) 'item_key_locks'::pg_catalog.name
+  AND c.relkind OPERATOR(pg_catalog.=) 'r'::pg_catalog."char"
+"#;
 
 const V4_GUARD_FACTS: &str = r#"
 SELECT ARRAY['function', p.proname::pg_catalog.text, l.lanname::pg_catalog.text,
@@ -692,7 +751,665 @@ trigger|boards|boards_slug_not_alias_insert|7||O|guard_board_slug|true|true
 trigger|boards|boards_slug_not_alias_update|19|2|O|guard_board_slug|true|true
 ";
 
-pub(crate) const SCHEMA_FACTS: [&str; 4] = [V1_FACTS, V2_FACTS, V3_FACTS, V4_FACTS];
+/// The additional expected catalog rows for migration 0005.
+const V5_FACTS: &str = r#"
+column|attachments|1|id|text|true||||pg_catalog.C
+column|attachments|10|uploader|text|true||||pg_catalog.C
+column|attachments|11|uploader_name|text|true||||pg_catalog.C
+column|attachments|12|created_at|bigint|true||||
+column|attachments|2|board_id|text|true||||pg_catalog.C
+column|attachments|3|item_id|text|true||||pg_catalog.C
+column|attachments|4|comment_id|text|false||||pg_catalog.C
+column|attachments|5|blob_key|text|true||||pg_catalog.C
+column|attachments|6|name|text|true||||pg_catalog.C
+column|attachments|7|size|bigint|true||||
+column|attachments|8|content_type|text|true||||pg_catalog.C
+column|attachments|9|sha256|text|true||||pg_catalog.C
+column|blob_erasure_sources|1|key|text|true||||pg_catalog.C
+column|blob_erasure_sources|2|comment_id|text|true||||pg_catalog.C
+column|blob_erasures|1|key|text|true||||pg_catalog.C
+column|blob_erasures|2|at|bigint|true||||
+column|blob_erasures|3|generation|numeric|true||||
+column|blob_states|1|key|text|true||||pg_catalog.C
+column|blob_states|2|generation|numeric|false||||
+column|comment_reaction_notices|1|comment_id|text|true||||pg_catalog.C
+column|comment_reaction_notices|2|agent|text|true||||pg_catalog.C
+column|comment_reaction_notices|3|name|text|true||||pg_catalog.C
+column|comment_reactions|1|item|text|true||||pg_catalog.C
+column|comment_reactions|2|comment_id|text|false||||pg_catalog.C
+column|comment_reactions|3|agent|text|true||||pg_catalog.C
+column|comment_reactions|4|name|text|true||||pg_catalog.C
+column|comment_reactions|5|at|bigint|true||||
+column|comment_revisions|1|comment_id|text|true||||pg_catalog.C
+column|comment_revisions|2|revision|bigint|true||||
+column|comment_revisions|3|body|text|true||||pg_catalog.C
+column|comment_revisions|4|mentions|text|true|'[]'::text|||pg_catalog.C
+column|comment_revisions|5|editor|text|true||||pg_catalog.C
+column|comment_revisions|6|at|bigint|true||||
+column|comment_thread_participants|1|root_id|text|true||||pg_catalog.C
+column|comment_thread_participants|2|agent_id|text|true||||pg_catalog.C
+column|comments|1|id|text|true||||pg_catalog.C
+column|comments|10|resolved_by_comment|text|false||||pg_catalog.C
+column|comments|11|revision|bigint|true|(0)::bigint|||
+column|comments|12|edited_at|bigint|false||||
+column|comments|13|edited_by|text|false||||pg_catalog.C
+column|comments|14|deleted_at|bigint|false||||
+column|comments|15|deleted_by|text|false||||pg_catalog.C
+column|comments|2|item_id|text|true||||pg_catalog.C
+column|comments|3|created_at|bigint|true||||
+column|comments|4|author|text|true||||pg_catalog.C
+column|comments|5|author_name|text|true||||pg_catalog.C
+column|comments|6|data|text|true||||pg_catalog.C
+column|comments|7|reply_to|text|false||||pg_catalog.C
+column|comments|8|resolved_at|bigint|false||||
+column|comments|9|resolved_by|text|false||||pg_catalog.C
+column|item_aliases|1|board_id|text|true||||pg_catalog.C
+column|item_aliases|2|number|bigint|true||||
+column|item_aliases|3|item_id|text|true||||pg_catalog.C
+column|item_description_revisions|1|item|text|true||||pg_catalog.C
+column|item_description_revisions|2|revision|bigint|true||||
+column|item_description_revisions|3|text|text|true||||pg_catalog.C
+column|item_description_revisions|4|author|text|false||||pg_catalog.C
+column|item_description_revisions|5|at|bigint|true||||
+column|item_fields|1|item|text|true||||pg_catalog.C
+column|item_fields|2|key|text|true||||pg_catalog.C
+column|item_fields|3|value|text|true||||pg_catalog.C
+column|item_key_aliases|1|board_id|text|true||||pg_catalog.C
+column|item_key_aliases|2|key|text|true||||pg_catalog.C
+column|item_key_aliases|3|item_id|text|true||||pg_catalog.C
+column|item_key_locks|1|board_id|text|true||||pg_catalog.C
+column|item_key_locks|2|key|text|true||||pg_catalog.C
+column|item_labels|1|item_id|text|true||||pg_catalog.C
+column|item_labels|2|label_id|text|true||||pg_catalog.C
+column|item_links|1|item_id|text|true||||pg_catalog.C
+column|item_links|2|position|bigint|true||||
+column|item_links|3|data|text|true||||pg_catalog.C
+column|item_links|4|kind|text|false||||pg_catalog.C
+column|item_links|5|target|text|false||||pg_catalog.C
+column|item_pull_requests|1|item|text|true||||pg_catalog.C
+column|item_pull_requests|2|owner|text|true||||pg_catalog.C
+column|item_pull_requests|3|repo|text|true||||pg_catalog.C
+column|item_pull_requests|4|number|bigint|true||||
+column|item_relations|1|kind|text|true||||pg_catalog.C
+column|item_relations|2|a|text|true||||pg_catalog.C
+column|item_relations|3|b|text|true||||pg_catalog.C
+column|item_relations|4|data|text|true|'{}'::text|||pg_catalog.C
+column|item_relations|5|created_by|text|true||||pg_catalog.C
+column|item_relations|6|created_at|bigint|true||||
+column|item_subscribers|1|item|text|true||||pg_catalog.C
+column|item_subscribers|2|agent|text|true||||pg_catalog.C
+column|item_subscribers|3|level|text|true|'status'::text|||pg_catalog.C
+column|items|1|id|text|true||||pg_catalog.C
+column|items|10|owner|text|false||||pg_catalog.C
+column|items|11|priority|bigint|true||||
+column|items|12|rank|text|true||||pg_catalog.C
+column|items|13|project_id|text|false||||pg_catalog.C
+column|items|14|parent_id|text|false||||pg_catalog.C
+column|items|15|version|bigint|true||||
+column|items|16|comment_count|bigint|true||||
+column|items|17|child_count|bigint|false||||
+column|items|18|task_count|bigint|false||||
+column|items|19|open_task_count|bigint|false||||
+column|items|2|board_id|text|true||||pg_catalog.C
+column|items|20|created_by|text|true||||pg_catalog.C
+column|items|21|created_by_name|text|true||||pg_catalog.C
+column|items|22|created_at|bigint|true||||
+column|items|23|updated_at|bigint|true||||
+column|items|24|status_changed_at|bigint|true||||
+column|items|25|claimed_at|bigint|false||||
+column|items|26|completed_at|bigint|false||||
+column|items|27|card|text|true||||pg_catalog.C
+column|items|28|data|text|true||||pg_catalog.C
+column|items|29|open_deps|bigint|true|(0)::bigint|||
+column|items|3|kind|text|true||||pg_catalog.C
+column|items|30|dep_count|bigint|true|(0)::bigint|||
+column|items|31|owner_active_at|bigint|false||||
+column|items|32|waiting_on|text|false||||pg_catalog.C
+column|items|33|waiting_by|text|false||||pg_catalog.C
+column|items|34|waiting_question|text|false||||pg_catalog.C
+column|items|35|waiting_since|bigint|false||||
+column|items|36|attachment_count|bigint|true|(0)::bigint|||
+column|items|37|open_child_count|bigint|false||||
+column|items|38|estimate|bigint|false||||
+column|items|39|due|text|false||||pg_catalog.C
+column|items|4|status_id|text|true||||pg_catalog.C
+column|items|5|number|bigint|true||||
+column|items|6|key|text|false||||pg_catalog.C
+column|items|7|key_fingerprint|text|false||||pg_catalog.C
+column|items|8|title|text|true||||pg_catalog.C
+column|items|9|description|text|true||||pg_catalog.C
+column|mention_events|1|seq|bigint|true||||
+column|mention_events|2|item|text|true||||pg_catalog.C
+column|mention_events|3|actor|text|false||||pg_catalog.C
+column|mention_events|4|at|bigint|true||||
+column|mention_events|5|notice_agents|text|true|'[]'::text|||pg_catalog.C
+column|mention_sources|1|item|text|true||||pg_catalog.C
+column|mention_sources|2|source_kind|text|true||||pg_catalog.C
+column|mention_sources|3|saved_by|text|false||||pg_catalog.C
+column|mention_sources|4|saved_at|bigint|true||||
+column|mentions|1|item|text|true||||pg_catalog.C
+column|mentions|2|source_kind|text|true||||pg_catalog.C
+column|mentions|3|source_id|text|true||||pg_catalog.C
+column|mentions|4|start|bigint|true||||
+column|mentions|5|len|bigint|true||||
+column|mentions|6|agent|text|true||||pg_catalog.C
+column|mentions|7|created_at|bigint|true||||
+column|task_deps|1|task|text|true||||pg_catalog.C
+column|task_deps|2|depends_on|text|true||||pg_catalog.C
+column|wiki_pages|1|id|text|true||||pg_catalog.C
+column|wiki_pages|2|board_id|text|true||||pg_catalog.C
+column|wiki_pages|3|path|text|true||||pg_catalog.C
+column|wiki_pages|4|revision|bigint|true||||
+column|wiki_pages|5|markdown|bytea|true||||
+column|wiki_revisions|1|page_id|text|true||||pg_catalog.C
+column|wiki_revisions|2|revision|bigint|true||||
+column|wiki_revisions|3|markdown|bytea|true||||
+column|wiki_vault_usage|1|board_id|text|true||||pg_catalog.C
+column|wiki_vault_usage|2|markdown_bytes|bigint|true||||
+constraint|attachments|attachments_blob_key_fkey|f|{5}|true|false|false||blob_states|true|{1}|a|a|s
+constraint|attachments|attachments_board_id_fkey|f|{2}|true|false|false||boards|true|{1}|a|c|s
+constraint|attachments|attachments_check|c|{5,9}|true|false|false|(blob_key = concat('sha256/', sha256))||||||
+constraint|attachments|attachments_comment_id_fkey|f|{4}|true|false|false||comments|true|{1}|a|c|s
+constraint|attachments|attachments_item_id_fkey|f|{3}|true|false|false||items|true|{1}|a|c|s
+constraint|attachments|attachments_pkey|p|{1}|true|false|false|||||||
+constraint|attachments|attachments_size_check|c|{7}|true|false|false|(size >= (0)::bigint)||||||
+constraint|attachments|attachments_uploader_fkey|f|{10}|true|false|false||agents|true|{1}|a|a|s
+constraint|blob_erasure_sources|blob_erasure_sources_key_fkey|f|{1}|true|false|false||blob_erasures|true|{1}|a|c|s
+constraint|blob_erasure_sources|blob_erasure_sources_pkey|p|{1,2}|true|false|false|||||||
+constraint|blob_erasures|blob_erasures_generation_check|c|{3}|true|false|false|((generation >= (1)::numeric) AND (generation <= '18446744073709551615'::numeric) AND (generation = trunc(generation)))||||||
+constraint|blob_erasures|blob_erasures_key_fkey|f|{1}|true|false|false||blob_states|true|{1}|a|a|s
+constraint|blob_erasures|blob_erasures_pkey|p|{1}|true|false|false|||||||
+constraint|blob_states|blob_states_generation_check|c|{2}|true|false|false|((generation >= (1)::numeric) AND (generation <= '18446744073709551615'::numeric) AND (generation = trunc(generation)))||||||
+constraint|blob_states|blob_states_key_check|c|{1}|true|false|false|(key ~ '^sha256/[0-9a-f]{64}$'::text)||||||
+constraint|blob_states|blob_states_pkey|p|{1}|true|false|false|||||||
+constraint|comment_reaction_notices|comment_reaction_notices_comment_id_fkey|f|{1}|true|false|false||comments|true|{1}|a|c|s
+constraint|comment_reaction_notices|comment_reaction_notices_pkey|p|{1,2,3}|true|false|false|||||||
+constraint|comment_reactions|comment_reactions_agent_fkey|f|{3}|true|false|false||agents|true|{1}|a|a|s
+constraint|comment_reactions|comment_reactions_comment_id_fkey|f|{2}|true|false|false||comments|true|{1}|a|c|s
+constraint|comment_reactions|comment_reactions_item_fkey|f|{1}|true|false|false||items|true|{1}|a|c|s
+constraint|comment_revisions|comment_revisions_comment_id_fkey|f|{1}|true|false|false||comments|true|{1}|a|c|s
+constraint|comment_revisions|comment_revisions_editor_fkey|f|{5}|true|false|false||agents|true|{1}|a|a|s
+constraint|comment_revisions|comment_revisions_pkey|p|{1,2}|true|false|false|||||||
+constraint|comment_revisions|comment_revisions_revision_check|c|{2}|true|false|false|(revision >= (1)::bigint)||||||
+constraint|comment_thread_participants|comment_thread_participants_agent_id_fkey|f|{2}|true|false|false||agents|true|{1}|a|c|s
+constraint|comment_thread_participants|comment_thread_participants_pkey|p|{1,2}|true|false|false|||||||
+constraint|comment_thread_participants|comment_thread_participants_root_id_fkey|f|{1}|true|false|false||comments|true|{1}|a|c|s
+constraint|comments|comments_author_fkey|f|{4}|true|false|false||agents|true|{1}|a|a|s
+constraint|comments|comments_deleted_by_fkey|f|{15}|true|false|false||agents|true|{1}|a|a|s
+constraint|comments|comments_edited_by_fkey|f|{13}|true|false|false||agents|true|{1}|a|a|s
+constraint|comments|comments_item_id_fkey|f|{2}|true|false|false||items|true|{1}|a|c|s
+constraint|comments|comments_pkey|p|{1}|true|false|false|||||||
+constraint|comments|comments_reply_to_fkey|f|{7}|true|false|false||comments|true|{1}|a|c|s
+constraint|comments|comments_resolved_by_comment_fkey|f|{10}|true|false|false||comments|true|{1}|a|n|s
+constraint|comments|comments_resolved_by_fkey|f|{9}|true|false|false||agents|true|{1}|a|a|s
+constraint|comments|comments_revision_check|c|{11}|true|false|false|(revision >= (0)::bigint)||||||
+constraint|item_aliases|item_aliases_board_id_fkey|f|{1}|true|false|false||boards|true|{1}|a|c|s
+constraint|item_aliases|item_aliases_item_id_fkey|f|{3}|true|false|false||items|true|{1}|a|c|s
+constraint|item_aliases|item_aliases_number_check|c|{2}|true|false|false|(number > (0)::bigint)||||||
+constraint|item_aliases|item_aliases_pkey|p|{1,2}|true|false|false|||||||
+constraint|item_description_revisions|item_description_revisions_author_fkey|f|{4}|true|false|false||agents|true|{1}|a|a|s
+constraint|item_description_revisions|item_description_revisions_item_fkey|f|{1}|true|false|false||items|true|{1}|a|c|s
+constraint|item_description_revisions|item_description_revisions_pkey|p|{1,2}|true|false|false|||||||
+constraint|item_fields|item_fields_item_fkey|f|{1}|true|false|false||items|true|{1}|a|c|s
+constraint|item_fields|item_fields_pkey|p|{1,2}|true|false|false|||||||
+constraint|item_key_aliases|item_key_aliases_board_id_fkey|f|{1}|true|false|false||boards|true|{1}|a|c|s
+constraint|item_key_aliases|item_key_aliases_item_id_fkey|f|{3}|true|false|false||items|true|{1}|a|c|s
+constraint|item_key_aliases|item_key_aliases_pkey|p|{1,2}|true|false|false|||||||
+constraint|item_key_locks|item_key_locks_board_id_fkey|f|{1}|true|false|false||boards|true|{1}|a|c|s
+constraint|item_key_locks|item_key_locks_pkey|p|{1,2}|true|false|false|||||||
+constraint|item_labels|item_labels_item_id_fkey|f|{1}|true|false|false||items|true|{1}|a|c|s
+constraint|item_labels|item_labels_label_id_fkey|f|{2}|true|false|false||labels|true|{1}|a|c|s
+constraint|item_labels|item_labels_pkey|p|{1,2}|true|false|false|||||||
+constraint|item_links|item_links_item_id_fkey|f|{1}|true|false|false||items|true|{1}|a|c|s
+constraint|item_links|item_links_pkey|p|{1,2}|true|false|false|||||||
+constraint|item_pull_requests|item_pull_requests_item_fkey|f|{1}|true|false|false||items|true|{1}|a|c|s
+constraint|item_pull_requests|item_pull_requests_number_check|c|{4}|true|false|false|((number >= 1) AND (number <= 2147483647))||||||
+constraint|item_pull_requests|item_pull_requests_pkey|p|{1,2,3,4}|true|false|false|||||||
+constraint|item_relations|item_relations_a_fkey|f|{2}|true|false|false||items|true|{1}|a|c|s
+constraint|item_relations|item_relations_b_fkey|f|{3}|true|false|false||items|true|{1}|a|c|s
+constraint|item_relations|item_relations_check|c|{2,3}|true|false|false|(a <> b)||||||
+constraint|item_relations|item_relations_check1|c|{1,2,3}|true|false|false|((kind <> 'related'::text) OR (a < b))||||||
+constraint|item_relations|item_relations_created_by_fkey|f|{5}|true|false|false||agents|true|{1}|a|c|s
+constraint|item_relations|item_relations_kind_check|c|{1}|true|false|false|(kind = ANY (ARRAY['duplicates'::text, 'related'::text]))||||||
+constraint|item_relations|item_relations_pkey|p|{1,2,3}|true|false|false|||||||
+constraint|item_subscribers|item_subscribers_agent_fkey|f|{2}|true|false|false||agents|true|{1}|a|a|s
+constraint|item_subscribers|item_subscribers_item_fkey|f|{1}|true|false|false||items|true|{1}|a|c|s
+constraint|item_subscribers|item_subscribers_pkey|p|{1,2}|true|false|false|||||||
+constraint|items|items_attachment_count_check|c|{36}|true|false|false|(attachment_count >= (0)::bigint)||||||
+constraint|items|items_board_id_fkey|f|{2}|true|false|false||boards|true|{1}|a|c|s
+constraint|items|items_board_id_number_key|u|{2,5}|true|false|false|||||||
+constraint|items|items_check|c|{3,13,14}|true|false|false|((kind = 'task'::text) OR ((project_id IS NULL) AND (parent_id IS NULL)))||||||
+constraint|items|items_created_by_fkey|f|{20}|true|false|false||agents|true|{1}|a|a|s
+constraint|items|items_due_check|c|{39}|true|false|false|((due IS NULL) OR ((due ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}$'::text) AND (due >= '1970-01-01'::text) AND pg_input_is_valid(due, 'pg_catalog.date'::text)))||||||
+constraint|items|items_estimate_check|c|{38}|true|false|false|((estimate IS NULL) OR ((estimate >= 0) AND (estimate <= 64)))||||||
+constraint|items|items_kind_check|c|{3}|true|false|false|(kind = ANY (ARRAY['task'::text, 'project'::text]))||||||
+constraint|items|items_open_child_count_check|c|{37}|true|false|false|(open_child_count >= (0)::bigint)||||||
+constraint|items|items_owner_fkey|f|{10}|true|false|false||agents|true|{1}|a|a|s
+constraint|items|items_parent_id_fkey|f|{14}|true|false|false||items|true|{1}|a|a|s
+constraint|items|items_pkey|p|{1}|true|false|false|||||||
+constraint|items|items_project_id_fkey|f|{13}|true|false|false||items|true|{1}|a|a|s
+constraint|items|items_status_id_fkey|f|{4}|true|false|false||statuses|true|{1}|a|a|s
+constraint|mention_events|mention_events_pkey|p|{1}|true|false|false|||||||
+constraint|mention_events|mention_events_seq_fkey|f|{1}|true|false|false||events|true|{1}|a|c|s
+constraint|mention_sources|mention_sources_item_fkey|f|{1}|true|false|false||items|true|{1}|a|c|s
+constraint|mention_sources|mention_sources_pkey|p|{1,2}|true|false|false|||||||
+constraint|mention_sources|mention_sources_saved_by_fkey|f|{3}|true|false|false||agents|true|{1}|a|a|s
+constraint|mention_sources|mention_sources_source_kind_check|c|{2}|true|false|false|(source_kind = ANY (ARRAY['title'::text, 'description'::text]))||||||
+constraint|mentions|mentions_agent_fkey|f|{6}|true|false|false||agents|true|{1}|a|a|s
+constraint|mentions|mentions_item_fkey|f|{1}|true|false|false||items|true|{1}|a|c|s
+constraint|mentions|mentions_len_check|c|{5}|true|false|false|(len > (0)::bigint)||||||
+constraint|mentions|mentions_pkey|p|{1,2,3,4}|true|false|false|||||||
+constraint|mentions|mentions_source_kind_check|c|{2}|true|false|false|(source_kind = ANY (ARRAY['title'::text, 'description'::text, 'comment'::text]))||||||
+constraint|mentions|mentions_start_check|c|{4}|true|false|false|(start >= (0)::bigint)||||||
+constraint|task_deps|task_deps_depends_on_fkey|f|{2}|true|false|false||items|true|{1}|a|c|s
+constraint|task_deps|task_deps_pkey|p|{1,2}|true|false|false|||||||
+constraint|task_deps|task_deps_task_fkey|f|{1}|true|false|false||items|true|{1}|a|c|s
+constraint|wiki_pages|wiki_pages_board_id_fkey|f|{2}|true|false|false||boards|true|{1}|a|r|s
+constraint|wiki_pages|wiki_pages_pkey|p|{1}|true|false|false|||||||
+constraint|wiki_pages|wiki_pages_revision_check|c|{4}|true|false|false|(revision >= (1)::bigint)||||||
+constraint|wiki_revisions|wiki_revisions_page_id_fkey|f|{1}|true|false|false||wiki_pages|true|{1}|a|r|s
+constraint|wiki_revisions|wiki_revisions_pkey|p|{1,2}|true|false|false|||||||
+constraint|wiki_revisions|wiki_revisions_revision_check|c|{2}|true|false|false|(revision >= (1)::bigint)||||||
+constraint|wiki_vault_usage|wiki_vault_usage_board_id_fkey|f|{1}|true|false|false||boards|true|{1}|a|c|s
+constraint|wiki_vault_usage|wiki_vault_usage_markdown_bytes_check|c|{2}|true|false|false|(markdown_bytes >= (0)::bigint)||||||
+constraint|wiki_vault_usage|wiki_vault_usage_pkey|p|{1}|true|false|false|||||||
+fk_triggers|attachments|attachments_blob_key_fkey|4|true
+fk_triggers|attachments|attachments_board_id_fkey|4|true
+fk_triggers|attachments|attachments_comment_id_fkey|4|true
+fk_triggers|attachments|attachments_item_id_fkey|4|true
+fk_triggers|attachments|attachments_uploader_fkey|4|true
+fk_triggers|blob_erasure_sources|blob_erasure_sources_key_fkey|4|true
+fk_triggers|blob_erasures|blob_erasures_key_fkey|4|true
+fk_triggers|comment_reaction_notices|comment_reaction_notices_comment_id_fkey|4|true
+fk_triggers|comment_reactions|comment_reactions_agent_fkey|4|true
+fk_triggers|comment_reactions|comment_reactions_comment_id_fkey|4|true
+fk_triggers|comment_reactions|comment_reactions_item_fkey|4|true
+fk_triggers|comment_revisions|comment_revisions_comment_id_fkey|4|true
+fk_triggers|comment_revisions|comment_revisions_editor_fkey|4|true
+fk_triggers|comment_thread_participants|comment_thread_participants_agent_id_fkey|4|true
+fk_triggers|comment_thread_participants|comment_thread_participants_root_id_fkey|4|true
+fk_triggers|comments|comments_author_fkey|4|true
+fk_triggers|comments|comments_deleted_by_fkey|4|true
+fk_triggers|comments|comments_edited_by_fkey|4|true
+fk_triggers|comments|comments_item_id_fkey|4|true
+fk_triggers|comments|comments_reply_to_fkey|4|true
+fk_triggers|comments|comments_resolved_by_comment_fkey|4|true
+fk_triggers|comments|comments_resolved_by_fkey|4|true
+fk_triggers|item_aliases|item_aliases_board_id_fkey|4|true
+fk_triggers|item_aliases|item_aliases_item_id_fkey|4|true
+fk_triggers|item_description_revisions|item_description_revisions_author_fkey|4|true
+fk_triggers|item_description_revisions|item_description_revisions_item_fkey|4|true
+fk_triggers|item_fields|item_fields_item_fkey|4|true
+fk_triggers|item_key_aliases|item_key_aliases_board_id_fkey|4|true
+fk_triggers|item_key_aliases|item_key_aliases_item_id_fkey|4|true
+fk_triggers|item_key_locks|item_key_locks_board_id_fkey|4|true
+fk_triggers|item_labels|item_labels_item_id_fkey|4|true
+fk_triggers|item_labels|item_labels_label_id_fkey|4|true
+fk_triggers|item_links|item_links_item_id_fkey|4|true
+fk_triggers|item_pull_requests|item_pull_requests_item_fkey|4|true
+fk_triggers|item_relations|item_relations_a_fkey|4|true
+fk_triggers|item_relations|item_relations_b_fkey|4|true
+fk_triggers|item_relations|item_relations_created_by_fkey|4|true
+fk_triggers|item_subscribers|item_subscribers_agent_fkey|4|true
+fk_triggers|item_subscribers|item_subscribers_item_fkey|4|true
+fk_triggers|items|items_board_id_fkey|4|true
+fk_triggers|items|items_created_by_fkey|4|true
+fk_triggers|items|items_owner_fkey|4|true
+fk_triggers|items|items_parent_id_fkey|4|true
+fk_triggers|items|items_project_id_fkey|4|true
+fk_triggers|items|items_status_id_fkey|4|true
+fk_triggers|mention_events|mention_events_seq_fkey|4|true
+fk_triggers|mention_sources|mention_sources_item_fkey|4|true
+fk_triggers|mention_sources|mention_sources_saved_by_fkey|4|true
+fk_triggers|mentions|mentions_agent_fkey|4|true
+fk_triggers|mentions|mentions_item_fkey|4|true
+fk_triggers|task_deps|task_deps_depends_on_fkey|4|true
+fk_triggers|task_deps|task_deps_task_fkey|4|true
+fk_triggers|wiki_pages|wiki_pages_board_id_fkey|4|true
+fk_triggers|wiki_revisions|wiki_revisions_page_id_fkey|4|true
+fk_triggers|wiki_vault_usage|wiki_vault_usage_board_id_fkey|4|true
+index|attachments|attachments_blob_key|btree|false|false|true|5|0||
+index|attachments|attachments_comment|btree|false|false|true|4 1|2 0||
+index|attachments|attachments_item|btree|false|false|true|3 1|0 0||
+index|attachments|attachments_pkey|btree|true|true|true|1|0||
+index|blob_erasure_sources|blob_erasure_sources_comment|btree|false|false|true|2|0||
+index|blob_erasure_sources|blob_erasure_sources_pkey|btree|true|true|true|1 2|0 0||
+index|blob_erasures|blob_erasures_pkey|btree|true|true|true|1|0||
+index|blob_states|blob_states_pkey|btree|true|true|true|1|0||
+index|comment_reaction_notices|comment_reaction_notices_pkey|btree|true|true|true|1 2 3|0 0 0||
+index|comment_reactions|comment_reactions_comment|btree|false|false|true|2 4 5|2 0 0||(comment_id IS NOT NULL)
+index|comment_reactions|comment_reactions_description|btree|false|false|true|1 4 5|0 0 0||(comment_id IS NULL)
+index|comment_reactions|comment_reactions_one|btree|true|false|true|1 0 3 4|0 2 0 0|COALESCE(comment_id, ''::text)|
+index|comment_revisions|comment_revisions_pkey|btree|true|true|true|1 2|0 0||
+index|comment_thread_participants|comment_thread_participants_agent|btree|false|false|true|2|0||
+index|comment_thread_participants|comment_thread_participants_pkey|btree|true|true|true|1 2|0 0||
+index|comments|comments_item|btree|false|false|true|2 3 1|0 0 0||
+index|comments|comments_pkey|btree|true|true|true|1|0||
+index|comments|comments_resolved_by_comment|btree|false|false|true|10|2||(resolved_by_comment IS NOT NULL)
+index|comments|comments_thread_replies|btree|false|false|true|7 3 1|2 0 0||(reply_to IS NOT NULL)
+index|item_aliases|item_aliases_item|btree|false|false|true|3|0||
+index|item_aliases|item_aliases_pkey|btree|true|true|true|1 2|0 0||
+index|item_description_revisions|item_description_revisions_order|btree|false|false|true|1 2|0 3||
+index|item_description_revisions|item_description_revisions_pkey|btree|true|true|true|1 2|0 0||
+index|item_fields|item_fields_lookup|btree|false|false|true|2 3 1|0 0 0||
+index|item_fields|item_fields_pkey|btree|true|true|true|1 2|0 0||
+index|item_key_aliases|item_key_aliases_item|btree|false|false|true|3|0||
+index|item_key_aliases|item_key_aliases_pkey|btree|true|true|true|1 2|0 0||
+index|item_key_locks|item_key_locks_pkey|btree|true|true|true|1 2|0 0||
+index|item_labels|item_labels_label|btree|false|false|true|2 1|0 0||
+index|item_labels|item_labels_pkey|btree|true|true|true|1 2|0 0||
+index|item_links|item_links_pkey|btree|true|true|true|1 2|0 0||
+index|item_links|item_links_target|btree|false|false|true|4 5 1|2 2 0||
+index|item_pull_requests|item_pull_requests_pkey|btree|true|true|true|1 2 3 4|0 0 0 0||
+index|item_pull_requests|item_pull_requests_ref|btree|false|false|true|2 3 4|0 0 0||
+index|item_pull_requests|item_pull_requests_repo|btree|false|false|true|2 3|0 0||
+index|item_relations|item_relations_one_canonical|btree|true|false|true|2|0||(kind = 'duplicates'::text)
+index|item_relations|item_relations_pkey|btree|true|true|true|1 2 3|0 0 0||
+index|item_relations|item_relations_reverse|btree|false|false|true|3 1 2|0 0 0||
+index|item_subscribers|item_subscribers_agent|btree|false|false|true|2 1|0 0||
+index|item_subscribers|item_subscribers_pkey|btree|true|true|true|1 2|0 0||
+index|items|items_activity|btree|false|false|true|0 0 1|2 2 0|(owner_active_at IS NULL), COALESCE(owner_active_at, '9223372036854775807'::bigint)|
+index|items|items_board_id_number_key|btree|true|false|true|2 5|0 0||
+index|items|items_board_kind_activity|btree|false|false|true|2 3 0 0 1|0 0 2 2 0|(owner_active_at IS NULL), COALESCE(owner_active_at, '9223372036854775807'::bigint)|
+index|items|items_board_kind_completed|btree|false|false|true|2 3 26 1|0 0 2 0||
+index|items|items_board_kind_created|btree|false|false|true|2 3 22 1|0 0 0 0||
+index|items|items_board_kind_due|btree|false|false|true|2 3 39 1|0 0 2 0||
+index|items|items_board_kind_estimate|btree|false|false|true|2 3 38 1|0 0 2 0||
+index|items|items_board_kind_priority|btree|false|false|true|2 3 11 1|0 0 0 0||
+index|items|items_board_kind_status_changed|btree|false|false|true|2 3 24 1|0 0 0 0||
+index|items|items_board_kind_title|btree|false|false|true|2 3 0 1|0 0 2 0|lower((title COLLATE "C"))|
+index|items|items_board_kind_updated|btree|false|false|true|2 3 23 1|0 0 0 0||
+index|items|items_claim_next|btree|false|false|true|2 4 11 12 1|0 0 3 0 0||((kind = 'task'::text) AND (owner IS NULL) AND (open_deps = (0)::bigint))
+index|items|items_column|btree|false|false|true|4 12 1|0 0 0||
+index|items|items_created_by|btree|false|false|true|20|0||
+index|items|items_key|btree|true|false|true|2 6|0 2||(key IS NOT NULL)
+index|items|items_kind_completed|btree|false|false|true|3 26 1|0 2 0||
+index|items|items_kind_created|btree|false|false|true|3 22 1|0 0 0||
+index|items|items_kind_due|btree|false|false|true|3 39 1|0 2 0||
+index|items|items_kind_estimate|btree|false|false|true|3 38 1|0 2 0||
+index|items|items_kind_priority|btree|false|false|true|3 11 1|0 0 0||
+index|items|items_kind_status_changed|btree|false|false|true|3 24 1|0 0 0||
+index|items|items_kind_title|btree|false|false|true|3 0 1|0 2 0|lower((title COLLATE "C"))|
+index|items|items_kind_updated|btree|false|false|true|3 23 1|0 0 0||
+index|items|items_owner|btree|false|false|true|10|2||
+index|items|items_owner_activity|btree|false|false|true|10 31|2 2||(owner IS NOT NULL)
+index|items|items_owner_board_number|btree|false|false|true|10 2 5|2 0 0||
+index|items|items_parent|btree|false|false|true|14|2||
+index|items|items_pkey|btree|true|true|true|1|0||
+index|items|items_project|btree|false|false|true|13|2||
+index|items|items_status_priority|btree|false|false|true|4 11 12 1|0 0 0 0||
+index|items|items_status_priority_owner_rank|btree|false|false|true|4 11 10 12 1|0 0 2 0 0||
+index|items|items_waiting_on|btree|false|false|true|32 2 5|2 0 0||(waiting_on IS NOT NULL)
+index|items|items_waiting_since|btree|false|false|true|32 35 1|2 2 0||(waiting_on IS NOT NULL)
+index|mention_events|mention_events_actor_at|btree|false|false|true|3 4 1|2 0 0||
+index|mention_events|mention_events_item_at|btree|false|false|true|2 4 1|0 0 0||
+index|mention_events|mention_events_pkey|btree|true|true|true|1|0||
+index|mention_sources|mention_sources_pkey|btree|true|true|true|1 2|0 0||
+index|mentions|mentions_agent_created|btree|false|false|true|6 7 1 4|0 3 0 0||
+index|mentions|mentions_item|btree|false|false|true|1|0||
+index|mentions|mentions_pkey|btree|true|true|true|1 2 3 4|0 0 0 0||
+index|task_deps|task_deps_pkey|btree|true|true|true|1 2|0 0||
+index|task_deps|task_deps_reverse|btree|false|false|true|2 1|0 0||
+index|wiki_pages|wiki_pages_path_lookup|btree|false|false|true|2 0|0 2|"left"(path, 256)|
+index|wiki_pages|wiki_pages_pkey|btree|true|true|true|1|0||
+index|wiki_revisions|wiki_revisions_pkey|btree|true|true|true|1 2|0 0||
+index|wiki_vault_usage|wiki_vault_usage_pkey|btree|true|true|true|1|0||
+index key|attachments|attachments_blob_key|1|pg_catalog.C|pg_catalog|text_ops
+index key|attachments|attachments_comment|1|pg_catalog.C|pg_catalog|text_ops
+index key|attachments|attachments_comment|2|pg_catalog.C|pg_catalog|text_ops
+index key|attachments|attachments_item|1|pg_catalog.C|pg_catalog|text_ops
+index key|attachments|attachments_item|2|pg_catalog.C|pg_catalog|text_ops
+index key|attachments|attachments_pkey|1|pg_catalog.C|pg_catalog|text_ops
+index key|blob_erasure_sources|blob_erasure_sources_comment|1|pg_catalog.C|pg_catalog|text_ops
+index key|blob_erasure_sources|blob_erasure_sources_pkey|1|pg_catalog.C|pg_catalog|text_ops
+index key|blob_erasure_sources|blob_erasure_sources_pkey|2|pg_catalog.C|pg_catalog|text_ops
+index key|blob_erasures|blob_erasures_pkey|1|pg_catalog.C|pg_catalog|text_ops
+index key|blob_states|blob_states_pkey|1|pg_catalog.C|pg_catalog|text_ops
+index key|comment_reaction_notices|comment_reaction_notices_pkey|1|pg_catalog.C|pg_catalog|text_ops
+index key|comment_reaction_notices|comment_reaction_notices_pkey|2|pg_catalog.C|pg_catalog|text_ops
+index key|comment_reaction_notices|comment_reaction_notices_pkey|3|pg_catalog.C|pg_catalog|text_ops
+index key|comment_reactions|comment_reactions_comment|1|pg_catalog.C|pg_catalog|text_ops
+index key|comment_reactions|comment_reactions_comment|2|pg_catalog.C|pg_catalog|text_ops
+index key|comment_reactions|comment_reactions_comment|3||pg_catalog|int8_ops
+index key|comment_reactions|comment_reactions_description|1|pg_catalog.C|pg_catalog|text_ops
+index key|comment_reactions|comment_reactions_description|2|pg_catalog.C|pg_catalog|text_ops
+index key|comment_reactions|comment_reactions_description|3||pg_catalog|int8_ops
+index key|comment_reactions|comment_reactions_one|1|pg_catalog.C|pg_catalog|text_ops
+index key|comment_reactions|comment_reactions_one|2|pg_catalog.C|pg_catalog|text_ops
+index key|comment_reactions|comment_reactions_one|3|pg_catalog.C|pg_catalog|text_ops
+index key|comment_reactions|comment_reactions_one|4|pg_catalog.C|pg_catalog|text_ops
+index key|comment_revisions|comment_revisions_pkey|1|pg_catalog.C|pg_catalog|text_ops
+index key|comment_revisions|comment_revisions_pkey|2||pg_catalog|int8_ops
+index key|comment_thread_participants|comment_thread_participants_agent|1|pg_catalog.C|pg_catalog|text_ops
+index key|comment_thread_participants|comment_thread_participants_pkey|1|pg_catalog.C|pg_catalog|text_ops
+index key|comment_thread_participants|comment_thread_participants_pkey|2|pg_catalog.C|pg_catalog|text_ops
+index key|comments|comments_item|1|pg_catalog.C|pg_catalog|text_ops
+index key|comments|comments_item|2||pg_catalog|int8_ops
+index key|comments|comments_item|3|pg_catalog.C|pg_catalog|text_ops
+index key|comments|comments_pkey|1|pg_catalog.C|pg_catalog|text_ops
+index key|comments|comments_resolved_by_comment|1|pg_catalog.C|pg_catalog|text_ops
+index key|comments|comments_thread_replies|1|pg_catalog.C|pg_catalog|text_ops
+index key|comments|comments_thread_replies|2||pg_catalog|int8_ops
+index key|comments|comments_thread_replies|3|pg_catalog.C|pg_catalog|text_ops
+index key|item_aliases|item_aliases_item|1|pg_catalog.C|pg_catalog|text_ops
+index key|item_aliases|item_aliases_pkey|1|pg_catalog.C|pg_catalog|text_ops
+index key|item_aliases|item_aliases_pkey|2||pg_catalog|int8_ops
+index key|item_description_revisions|item_description_revisions_order|1|pg_catalog.C|pg_catalog|text_ops
+index key|item_description_revisions|item_description_revisions_order|2||pg_catalog|int8_ops
+index key|item_description_revisions|item_description_revisions_pkey|1|pg_catalog.C|pg_catalog|text_ops
+index key|item_description_revisions|item_description_revisions_pkey|2||pg_catalog|int8_ops
+index key|item_fields|item_fields_lookup|1|pg_catalog.C|pg_catalog|text_ops
+index key|item_fields|item_fields_lookup|2|pg_catalog.C|pg_catalog|text_ops
+index key|item_fields|item_fields_lookup|3|pg_catalog.C|pg_catalog|text_ops
+index key|item_fields|item_fields_pkey|1|pg_catalog.C|pg_catalog|text_ops
+index key|item_fields|item_fields_pkey|2|pg_catalog.C|pg_catalog|text_ops
+index key|item_key_aliases|item_key_aliases_item|1|pg_catalog.C|pg_catalog|text_ops
+index key|item_key_aliases|item_key_aliases_pkey|1|pg_catalog.C|pg_catalog|text_ops
+index key|item_key_aliases|item_key_aliases_pkey|2|pg_catalog.C|pg_catalog|text_ops
+index key|item_key_locks|item_key_locks_pkey|1|pg_catalog.C|pg_catalog|text_ops
+index key|item_key_locks|item_key_locks_pkey|2|pg_catalog.C|pg_catalog|text_ops
+index key|item_labels|item_labels_label|1|pg_catalog.C|pg_catalog|text_ops
+index key|item_labels|item_labels_label|2|pg_catalog.C|pg_catalog|text_ops
+index key|item_labels|item_labels_pkey|1|pg_catalog.C|pg_catalog|text_ops
+index key|item_labels|item_labels_pkey|2|pg_catalog.C|pg_catalog|text_ops
+index key|item_links|item_links_pkey|1|pg_catalog.C|pg_catalog|text_ops
+index key|item_links|item_links_pkey|2||pg_catalog|int8_ops
+index key|item_links|item_links_target|1|pg_catalog.C|pg_catalog|text_ops
+index key|item_links|item_links_target|2|pg_catalog.C|pg_catalog|text_ops
+index key|item_links|item_links_target|3|pg_catalog.C|pg_catalog|text_ops
+index key|item_pull_requests|item_pull_requests_pkey|1|pg_catalog.C|pg_catalog|text_ops
+index key|item_pull_requests|item_pull_requests_pkey|2|pg_catalog.C|pg_catalog|text_ops
+index key|item_pull_requests|item_pull_requests_pkey|3|pg_catalog.C|pg_catalog|text_ops
+index key|item_pull_requests|item_pull_requests_pkey|4||pg_catalog|int8_ops
+index key|item_pull_requests|item_pull_requests_ref|1|pg_catalog.C|pg_catalog|text_ops
+index key|item_pull_requests|item_pull_requests_ref|2|pg_catalog.C|pg_catalog|text_ops
+index key|item_pull_requests|item_pull_requests_ref|3||pg_catalog|int8_ops
+index key|item_pull_requests|item_pull_requests_repo|1|pg_catalog.C|pg_catalog|text_ops
+index key|item_pull_requests|item_pull_requests_repo|2|pg_catalog.C|pg_catalog|text_ops
+index key|item_relations|item_relations_one_canonical|1|pg_catalog.C|pg_catalog|text_ops
+index key|item_relations|item_relations_pkey|1|pg_catalog.C|pg_catalog|text_ops
+index key|item_relations|item_relations_pkey|2|pg_catalog.C|pg_catalog|text_ops
+index key|item_relations|item_relations_pkey|3|pg_catalog.C|pg_catalog|text_ops
+index key|item_relations|item_relations_reverse|1|pg_catalog.C|pg_catalog|text_ops
+index key|item_relations|item_relations_reverse|2|pg_catalog.C|pg_catalog|text_ops
+index key|item_relations|item_relations_reverse|3|pg_catalog.C|pg_catalog|text_ops
+index key|item_subscribers|item_subscribers_agent|1|pg_catalog.C|pg_catalog|text_ops
+index key|item_subscribers|item_subscribers_agent|2|pg_catalog.C|pg_catalog|text_ops
+index key|item_subscribers|item_subscribers_pkey|1|pg_catalog.C|pg_catalog|text_ops
+index key|item_subscribers|item_subscribers_pkey|2|pg_catalog.C|pg_catalog|text_ops
+index key|items|items_activity|1||pg_catalog|bool_ops
+index key|items|items_activity|2||pg_catalog|int8_ops
+index key|items|items_activity|3|pg_catalog.C|pg_catalog|text_ops
+index key|items|items_board_id_number_key|1|pg_catalog.C|pg_catalog|text_ops
+index key|items|items_board_id_number_key|2||pg_catalog|int8_ops
+index key|items|items_board_kind_activity|1|pg_catalog.C|pg_catalog|text_ops
+index key|items|items_board_kind_activity|2|pg_catalog.C|pg_catalog|text_ops
+index key|items|items_board_kind_activity|3||pg_catalog|bool_ops
+index key|items|items_board_kind_activity|4||pg_catalog|int8_ops
+index key|items|items_board_kind_activity|5|pg_catalog.C|pg_catalog|text_ops
+index key|items|items_board_kind_completed|1|pg_catalog.C|pg_catalog|text_ops
+index key|items|items_board_kind_completed|2|pg_catalog.C|pg_catalog|text_ops
+index key|items|items_board_kind_completed|3||pg_catalog|int8_ops
+index key|items|items_board_kind_completed|4|pg_catalog.C|pg_catalog|text_ops
+index key|items|items_board_kind_created|1|pg_catalog.C|pg_catalog|text_ops
+index key|items|items_board_kind_created|2|pg_catalog.C|pg_catalog|text_ops
+index key|items|items_board_kind_created|3||pg_catalog|int8_ops
+index key|items|items_board_kind_created|4|pg_catalog.C|pg_catalog|text_ops
+index key|items|items_board_kind_due|1|pg_catalog.C|pg_catalog|text_ops
+index key|items|items_board_kind_due|2|pg_catalog.C|pg_catalog|text_ops
+index key|items|items_board_kind_due|3|pg_catalog.C|pg_catalog|text_ops
+index key|items|items_board_kind_due|4|pg_catalog.C|pg_catalog|text_ops
+index key|items|items_board_kind_estimate|1|pg_catalog.C|pg_catalog|text_ops
+index key|items|items_board_kind_estimate|2|pg_catalog.C|pg_catalog|text_ops
+index key|items|items_board_kind_estimate|3||pg_catalog|int8_ops
+index key|items|items_board_kind_estimate|4|pg_catalog.C|pg_catalog|text_ops
+index key|items|items_board_kind_priority|1|pg_catalog.C|pg_catalog|text_ops
+index key|items|items_board_kind_priority|2|pg_catalog.C|pg_catalog|text_ops
+index key|items|items_board_kind_priority|3||pg_catalog|int8_ops
+index key|items|items_board_kind_priority|4|pg_catalog.C|pg_catalog|text_ops
+index key|items|items_board_kind_status_changed|1|pg_catalog.C|pg_catalog|text_ops
+index key|items|items_board_kind_status_changed|2|pg_catalog.C|pg_catalog|text_ops
+index key|items|items_board_kind_status_changed|3||pg_catalog|int8_ops
+index key|items|items_board_kind_status_changed|4|pg_catalog.C|pg_catalog|text_ops
+index key|items|items_board_kind_title|1|pg_catalog.C|pg_catalog|text_ops
+index key|items|items_board_kind_title|2|pg_catalog.C|pg_catalog|text_ops
+index key|items|items_board_kind_title|3|pg_catalog.C|pg_catalog|text_ops
+index key|items|items_board_kind_title|4|pg_catalog.C|pg_catalog|text_ops
+index key|items|items_board_kind_updated|1|pg_catalog.C|pg_catalog|text_ops
+index key|items|items_board_kind_updated|2|pg_catalog.C|pg_catalog|text_ops
+index key|items|items_board_kind_updated|3||pg_catalog|int8_ops
+index key|items|items_board_kind_updated|4|pg_catalog.C|pg_catalog|text_ops
+index key|items|items_claim_next|1|pg_catalog.C|pg_catalog|text_ops
+index key|items|items_claim_next|2|pg_catalog.C|pg_catalog|text_ops
+index key|items|items_claim_next|3||pg_catalog|int8_ops
+index key|items|items_claim_next|4|pg_catalog.C|pg_catalog|text_ops
+index key|items|items_claim_next|5|pg_catalog.C|pg_catalog|text_ops
+index key|items|items_column|1|pg_catalog.C|pg_catalog|text_ops
+index key|items|items_column|2|pg_catalog.C|pg_catalog|text_ops
+index key|items|items_column|3|pg_catalog.C|pg_catalog|text_ops
+index key|items|items_created_by|1|pg_catalog.C|pg_catalog|text_ops
+index key|items|items_key|1|pg_catalog.C|pg_catalog|text_ops
+index key|items|items_key|2|pg_catalog.C|pg_catalog|text_ops
+index key|items|items_kind_completed|1|pg_catalog.C|pg_catalog|text_ops
+index key|items|items_kind_completed|2||pg_catalog|int8_ops
+index key|items|items_kind_completed|3|pg_catalog.C|pg_catalog|text_ops
+index key|items|items_kind_created|1|pg_catalog.C|pg_catalog|text_ops
+index key|items|items_kind_created|2||pg_catalog|int8_ops
+index key|items|items_kind_created|3|pg_catalog.C|pg_catalog|text_ops
+index key|items|items_kind_due|1|pg_catalog.C|pg_catalog|text_ops
+index key|items|items_kind_due|2|pg_catalog.C|pg_catalog|text_ops
+index key|items|items_kind_due|3|pg_catalog.C|pg_catalog|text_ops
+index key|items|items_kind_estimate|1|pg_catalog.C|pg_catalog|text_ops
+index key|items|items_kind_estimate|2||pg_catalog|int8_ops
+index key|items|items_kind_estimate|3|pg_catalog.C|pg_catalog|text_ops
+index key|items|items_kind_priority|1|pg_catalog.C|pg_catalog|text_ops
+index key|items|items_kind_priority|2||pg_catalog|int8_ops
+index key|items|items_kind_priority|3|pg_catalog.C|pg_catalog|text_ops
+index key|items|items_kind_status_changed|1|pg_catalog.C|pg_catalog|text_ops
+index key|items|items_kind_status_changed|2||pg_catalog|int8_ops
+index key|items|items_kind_status_changed|3|pg_catalog.C|pg_catalog|text_ops
+index key|items|items_kind_title|1|pg_catalog.C|pg_catalog|text_ops
+index key|items|items_kind_title|2|pg_catalog.C|pg_catalog|text_ops
+index key|items|items_kind_title|3|pg_catalog.C|pg_catalog|text_ops
+index key|items|items_kind_updated|1|pg_catalog.C|pg_catalog|text_ops
+index key|items|items_kind_updated|2||pg_catalog|int8_ops
+index key|items|items_kind_updated|3|pg_catalog.C|pg_catalog|text_ops
+index key|items|items_owner|1|pg_catalog.C|pg_catalog|text_ops
+index key|items|items_owner_activity|1|pg_catalog.C|pg_catalog|text_ops
+index key|items|items_owner_activity|2||pg_catalog|int8_ops
+index key|items|items_owner_board_number|1|pg_catalog.C|pg_catalog|text_ops
+index key|items|items_owner_board_number|2|pg_catalog.C|pg_catalog|text_ops
+index key|items|items_owner_board_number|3||pg_catalog|int8_ops
+index key|items|items_parent|1|pg_catalog.C|pg_catalog|text_ops
+index key|items|items_pkey|1|pg_catalog.C|pg_catalog|text_ops
+index key|items|items_project|1|pg_catalog.C|pg_catalog|text_ops
+index key|items|items_status_priority|1|pg_catalog.C|pg_catalog|text_ops
+index key|items|items_status_priority|2||pg_catalog|int8_ops
+index key|items|items_status_priority|3|pg_catalog.C|pg_catalog|text_ops
+index key|items|items_status_priority|4|pg_catalog.C|pg_catalog|text_ops
+index key|items|items_status_priority_owner_rank|1|pg_catalog.C|pg_catalog|text_ops
+index key|items|items_status_priority_owner_rank|2||pg_catalog|int8_ops
+index key|items|items_status_priority_owner_rank|3|pg_catalog.C|pg_catalog|text_ops
+index key|items|items_status_priority_owner_rank|4|pg_catalog.C|pg_catalog|text_ops
+index key|items|items_status_priority_owner_rank|5|pg_catalog.C|pg_catalog|text_ops
+index key|items|items_waiting_on|1|pg_catalog.C|pg_catalog|text_ops
+index key|items|items_waiting_on|2|pg_catalog.C|pg_catalog|text_ops
+index key|items|items_waiting_on|3||pg_catalog|int8_ops
+index key|items|items_waiting_since|1|pg_catalog.C|pg_catalog|text_ops
+index key|items|items_waiting_since|2||pg_catalog|int8_ops
+index key|items|items_waiting_since|3|pg_catalog.C|pg_catalog|text_ops
+index key|mention_events|mention_events_actor_at|1|pg_catalog.C|pg_catalog|text_ops
+index key|mention_events|mention_events_actor_at|2||pg_catalog|int8_ops
+index key|mention_events|mention_events_actor_at|3||pg_catalog|int8_ops
+index key|mention_events|mention_events_item_at|1|pg_catalog.C|pg_catalog|text_ops
+index key|mention_events|mention_events_item_at|2||pg_catalog|int8_ops
+index key|mention_events|mention_events_item_at|3||pg_catalog|int8_ops
+index key|mention_events|mention_events_pkey|1||pg_catalog|int8_ops
+index key|mention_sources|mention_sources_pkey|1|pg_catalog.C|pg_catalog|text_ops
+index key|mention_sources|mention_sources_pkey|2|pg_catalog.C|pg_catalog|text_ops
+index key|mentions|mentions_agent_created|1|pg_catalog.C|pg_catalog|text_ops
+index key|mentions|mentions_agent_created|2||pg_catalog|int8_ops
+index key|mentions|mentions_agent_created|3|pg_catalog.C|pg_catalog|text_ops
+index key|mentions|mentions_agent_created|4||pg_catalog|int8_ops
+index key|mentions|mentions_item|1|pg_catalog.C|pg_catalog|text_ops
+index key|mentions|mentions_pkey|1|pg_catalog.C|pg_catalog|text_ops
+index key|mentions|mentions_pkey|2|pg_catalog.C|pg_catalog|text_ops
+index key|mentions|mentions_pkey|3|pg_catalog.C|pg_catalog|text_ops
+index key|mentions|mentions_pkey|4||pg_catalog|int8_ops
+index key|task_deps|task_deps_pkey|1|pg_catalog.C|pg_catalog|text_ops
+index key|task_deps|task_deps_pkey|2|pg_catalog.C|pg_catalog|text_ops
+index key|task_deps|task_deps_reverse|1|pg_catalog.C|pg_catalog|text_ops
+index key|task_deps|task_deps_reverse|2|pg_catalog.C|pg_catalog|text_ops
+index key|wiki_pages|wiki_pages_path_lookup|1|pg_catalog.C|pg_catalog|text_ops
+index key|wiki_pages|wiki_pages_path_lookup|2|pg_catalog.C|pg_catalog|text_ops
+index key|wiki_pages|wiki_pages_pkey|1|pg_catalog.C|pg_catalog|text_ops
+index key|wiki_revisions|wiki_revisions_pkey|1|pg_catalog.C|pg_catalog|text_ops
+index key|wiki_revisions|wiki_revisions_pkey|2||pg_catalog|int8_ops
+index key|wiki_vault_usage|wiki_vault_usage_pkey|1|pg_catalog.C|pg_catalog|text_ops
+table|attachments|r|p|false|false
+table|blob_erasure_sources|r|p|false|false
+table|blob_erasures|r|p|false|false
+table|blob_states|r|p|false|false
+table|comment_reaction_notices|r|p|false|false
+table|comment_reactions|r|p|false|false
+table|comment_revisions|r|p|false|false
+table|comment_thread_participants|r|p|false|false
+table|comments|r|p|false|false
+table|item_aliases|r|p|false|false
+table|item_description_revisions|r|p|false|false
+table|item_fields|r|p|false|false
+table|item_key_aliases|r|p|false|false
+table|item_key_locks|r|p|false|false
+table|item_labels|r|p|false|false
+table|item_links|r|p|false|false
+table|item_pull_requests|r|p|false|false
+table|item_relations|r|p|false|false
+table|item_subscribers|r|p|false|false
+table|items|r|p|false|false
+table|mention_events|r|p|false|false
+table|mention_sources|r|p|false|false
+table|mentions|r|p|false|false
+table|task_deps|r|p|false|false
+table|wiki_pages|r|p|false|false
+table|wiki_revisions|r|p|false|false
+table|wiki_vault_usage|r|p|false|false
+trigger|comments|comments_resolved_by_comment_set_null|19|10|O|clear_comment_resolution|true|true
+trigger|item_key_aliases|item_key_aliases_live_key_insert|7||O|guard_item_key|true|true
+trigger|item_key_aliases|item_key_aliases_live_key_update|19|1 2 3|O|guard_item_key|true|true
+trigger|items|items_key_alias_reserved_insert|7||O|guard_item_key|true|true
+trigger|items|items_key_alias_reserved_update|19|2 6|O|guard_item_key|true|true
+trigger|meta|meta_lock_update_delete|26||O|lock_workspace_write|true|true
+trigger|wiki_pages|wiki_pages_guard_path|23|2 3|O|guard_wiki_path|true|true
+trigger|wiki_pages|wiki_pages_lock_path_writes|22|2 3|O|lock_workspace_write|true|true
+acl|item_key_locks|true
+function|acquire_workspace_write_lock|plpgsql|true
+function|clear_comment_resolution|plpgsql|true
+function|guard_item_key|plpgsql|true
+function|guard_wiki_path|plpgsql|true
+function|lock_workspace_write|plpgsql|true
+"#;
+
+pub(crate) const SCHEMA_FACTS: [&str; 5] = [V1_FACTS, V2_FACTS, V3_FACTS, V4_FACTS, V5_FACTS];
 
 /// An error returned by the migrator. Errors before commit leave the schema
 /// unchanged. A commit error has an unknown outcome. Reconnect and retry the
@@ -805,15 +1522,11 @@ fn checked_sqlstate(error: &postgres::Error) -> Option<String> {
 ///
 /// Opens a dedicated connection with `config` and `tls`. Requires PostgreSQL
 /// 17 and UTF8 encoding. Provision the schema with an empty `migration_lock`
-/// table owned by the migrator. Grant the runtime role access only to the 19
-/// ported tables by name: `agents`, `board_aliases`, `board_members`,
-/// `board_watches`, `boards`, `deliveries`, `delivery_channels`, `events`,
-/// `hook_cursors`, `idempotency`, `inbox_events`, `inbox_overflow_items`,
-/// `inbox_overflow_topics`, `instruction_revisions`, `labels`, `messages`,
-/// `meta`, `settings` and `statuses`. Never grant any privilege on
-/// `migration_lock` or `board_slug_locks` to another role or `PUBLIC`, so do
-/// not use a schema-wide `GRANT ... ON ALL TABLES IN SCHEMA`. The verifier
-/// refuses a workspace with such a grant. The 5 s lock timeout bounds each lock wait,
+/// table owned by the migrator. Grant the runtime role access by table name,
+/// as listed in the crate README. Keep `migration_lock`, `board_slug_locks`
+/// and `item_key_locks` private to their owner. The verifier refuses a
+/// workspace with privileges on a private lock table or its columns.
+/// The 5 s lock timeout bounds each lock wait,
 /// not total lock hold time. A lock wait can return [`MigrateError::LockTimeout`].
 ///
 /// The schema owner (the migrating role) is trusted. The verifier detects
@@ -914,7 +1627,10 @@ where
         if version < 3 {
             transaction.batch_execute(V3_SQL)?;
         }
-        transaction.batch_execute(&v4_workspace_sql(V4_SQL, schema))?;
+        if version < 4 {
+            transaction.batch_execute(&workspace_sql(V4_SQL, schema))?;
+        }
+        transaction.batch_execute(&workspace_sql(V5_SQL, schema))?;
         transaction.batch_execute("SET LOCAL search_path TO pg_catalog, pg_temp")?;
         if version == 0 {
             transaction.execute(
@@ -945,7 +1661,7 @@ fn supported_server_version(version: &str) -> bool {
         .is_ok_and(|number| (170_000..180_000).contains(&number))
 }
 
-fn v4_workspace_sql(sql: &str, schema: &str) -> String {
+fn workspace_sql(sql: &str, schema: &str) -> String {
     sql.replace("\"__workspace__\"", &format!("\"{schema}\""))
 }
 
@@ -983,7 +1699,7 @@ pub(crate) fn lock_runtime_tables(
         .iter()
         .flat_map(|set| set.lines())
         .filter_map(|fact| fact.strip_prefix("table|")?.split_once('|'))
-        .filter(|&(table, _)| table != "board_slug_locks")
+        .filter(|&(table, _)| !matches!(table, "board_slug_locks" | "item_key_locks"))
         .map(|(table, _)| format!("ONLY \"{schema}\".\"{table}\""))
         .collect::<Vec<_>>()
         .join(", ");
@@ -1030,17 +1746,39 @@ pub(crate) fn verify_schema(
         "1" => (V1_CATALOG_FACTS, &SCHEMA_FACTS[..1]),
         "2" => (V2_CATALOG_FACTS, &SCHEMA_FACTS[..2]),
         "3" => (V3_CATALOG_FACTS, &SCHEMA_FACTS[..3]),
-        "4" => (V4_CATALOG_FACTS, &SCHEMA_FACTS[..]),
+        "4" => (V4_CATALOG_FACTS, &SCHEMA_FACTS[..4]),
+        "5" => (V4_CATALOG_FACTS, &SCHEMA_FACTS[..]),
         _ => return Err(MigrateError::SchemaCorrupt),
     };
     let mut rows = transaction.query(query, &[&schema])?;
-    if version == "4" {
+    if matches!(version, "4" | "5") {
         let body = V4_SQL
             .split("$guard$")
             .nth(1)
             .ok_or(MigrateError::SchemaCorrupt)?;
-        let body = v4_workspace_sql(body, schema);
+        let body = workspace_sql(body, schema);
         rows.extend(transaction.query(V4_GUARD_FACTS, &[&schema, &body])?);
+    }
+    if version == "5" {
+        rows.extend(transaction.query(V5_CATALOG_FACTS, &[&schema])?);
+        let body = |tag| {
+            V5_SQL
+                .split(tag)
+                .nth(1)
+                .map(|body| workspace_sql(body, schema))
+                .ok_or(MigrateError::SchemaCorrupt)
+        };
+        rows.extend(transaction.query(
+            V5_GUARD_FACTS,
+            &[
+                &schema,
+                &body("$item_key$")?,
+                &body("$comment_resolution$")?,
+                &body("$workspace_write$")?,
+                &body("$write_lock$")?,
+                &body("$wiki_path$")?,
+            ],
+        )?);
     }
     let mut actual = rows
         .iter()
@@ -1069,11 +1807,12 @@ pub(crate) fn verify_schema(
         ),
         &[&VERSION_KEY, &meta_oid],
     )?;
+    let sqlite_schema = if version == "5" { "44" } else { "43" };
     let (mut store_id, mut sqlite_schema_valid, mut postgres_schema_valid) = (None, false, false);
     for row in &rows {
         match (row.try_get::<_, &str>(0), row.try_get::<_, &str>(1)) {
             (Ok("store_id"), Ok(value)) => store_id = value.parse::<StoreId>().ok(),
-            (Ok("sqlite_schema"), Ok("43")) => sqlite_schema_valid = true,
+            (Ok("sqlite_schema"), Ok(value)) => sqlite_schema_valid = value == sqlite_schema,
             (Ok(VERSION_KEY), Ok(value)) => postgres_schema_valid = value == version,
             _ => (),
         }

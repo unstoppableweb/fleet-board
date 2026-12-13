@@ -1919,11 +1919,10 @@ Download: `GET /api/v1/attachments/{id}/content`, 200 with the bytes streamed.
     each upload. `stat` returns no modification time, so the collector's age
     check never passes. `presign_get` returns no URL, the store identity calls
     keep their defaults, and the token is static. The backend is not wired into
-    `boardd` and is not ready for production use: the PostgreSQL per-key blob
-    state row, same-generation reuse-vs-removal guards, pending-erasure
-    persistence, and real-bucket verification of the
-    [hosted storage decision](decisions/0004-hosted-federation.md#blob-changes-and-erasure)
-    do not exist yet.
+    `boardd`. PostgreSQL migration 0005 provides the per-digest blob state and
+    pending-erasure tables. Store integration for same-generation reuse and
+    removal, and real-bucket verification, are still pending under the
+    [hosted storage decision](decisions/0004-hosted-federation.md#blob-changes-and-erasure).
   - **Restore prerequisites (staging).** Restore the database and the bucket
     objects of each workspace from one recovery point, and verify them
     together: each referenced key exists with its recorded size and digest.
@@ -4850,6 +4849,44 @@ gets the next number in merge order. Each migration file names the SQLite
 schema version and the tables it matches. A migration is never edited after
 it ships. Each real upgrade gets a test from the previous version once it
 exists, and a clean install is tested from the first migration.
+
+Migration `0005` upgrades workspace schema 4 to 5 and keeps the store ID
+and existing rows. It ports the SQLite 44 item graph, comments, mentions,
+attachments, and wiki tables. The item key triggers serialize reservations
+for each board and exact key, including aliases. When hard deletion clears
+a comment's resolution reference, its trigger clears the same field in the
+stored JSON. Title order uses `lower(title COLLATE pg_catalog."C")` to match
+SQLite's ASCII case folding.
+
+The hosted workspace schema has one `blob_states` row per canonical
+`sha256/<hex>` key. Its nullable `generation` holds a positive unsigned
+64-bit object generation in a `numeric` column. Keep the row when the
+object is absent. Upload, reuse, collection and erasure take a row lock on
+this key. Under that lock, check `attachments.blob_key` for live references
+using the index. The foreign key gives each attachment one state row, and the
+attachment digest must match the key. Attachment changes and pending-erasure
+changes go through the same lock. `blob_erasures` holds the specific
+generation that a pending delete targets and `blob_erasure_sources` keeps
+the originating comment IDs after those comments are gone. Under the lock,
+a retry rechecks the object generation and valid references before it calls
+conditional delete. A stale erasure record can survive a generation change
+until the retry reconciles it.
+
+Migration `0005` creates or locks the `settings.postgres_write_lock` row
+before its DDL takes locks on tables used by writers. The store writer
+takes this row lock before it checks workspace identity.
+The `meta_lock_update_delete` statement trigger uses the same atomic
+insert-or-update before an administrative `UPDATE` or `DELETE` on `meta`.
+If the statement acquires no row, the helper raises retryable SQLSTATE
+`40001`. The runtime role has only `SELECT` on `meta`.
+
+Wiki path inserts and changes take the workspace write lock before they
+lock page rows. The `wiki_pages_path_lookup` index uses the board ID and the
+first 256 characters of the path. The row trigger checks equality of the
+full path and reports SQLSTATE `23505` for a duplicate within the board.
+Reads sort the original path under `pg_catalog."C"` for bytewise order.
+Current pages and retained revisions store validated UTF-8 Markdown as
+`bytea`, including any NUL bytes.
 
 ## 7. Agent coordination semantics
 

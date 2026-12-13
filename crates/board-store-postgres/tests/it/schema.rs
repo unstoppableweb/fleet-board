@@ -8,7 +8,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use board_core::{AgentId, InboxEventBody, ItemId, MessageId, StoreId};
+use board_core::{AgentId, InboxEventBody, ItemId, MessageId, StoreId, WikiPath};
 use board_store_postgres::{
     CURRENT_VERSION, MigrateError, RuntimeOpenError, migrate, open_runtime,
 };
@@ -19,13 +19,22 @@ use crate::{
     harness::{TestResult, connect, safe, server_config},
 };
 
-/// The tables that PostgreSQL migrations port from SQLite schema 43.
-const PORTED: [&str; 19] = [
+/// The SQLite tables this workspace ports, plus the hosted blob state.
+const PORTED: [&str; 45] = [
     "agents",
+    "attachments",
+    "blob_erasure_sources",
+    "blob_erasures",
+    "blob_states",
     "board_aliases",
     "board_members",
     "board_watches",
     "boards",
+    "comment_reaction_notices",
+    "comment_reactions",
+    "comment_revisions",
+    "comment_thread_participants",
+    "comments",
     "deliveries",
     "delivery_channels",
     "events",
@@ -35,12 +44,31 @@ const PORTED: [&str; 19] = [
     "inbox_overflow_items",
     "inbox_overflow_topics",
     "instruction_revisions",
+    "item_aliases",
+    "item_description_revisions",
+    "item_fields",
+    "item_key_aliases",
+    "item_labels",
+    "item_links",
+    "item_pull_requests",
+    "item_relations",
+    "item_subscribers",
+    "items",
     "labels",
+    "mention_events",
+    "mention_sources",
+    "mentions",
     "messages",
     "meta",
     "settings",
     "statuses",
+    "task_deps",
+    "wiki_pages",
+    "wiki_revisions",
+    "wiki_vault_usage",
 ];
+
+const META_WRITE_TRIGGER: &str = "create trigger meta_lock_update_delete before delete or update";
 
 const INSUFFICIENT_PRIVILEGE: &str = "SQLSTATE 42501";
 const UNDEFINED_TABLE: &str = "SQLSTATE 42P01";
@@ -136,7 +164,7 @@ fn tables(client: &mut Client, schema: &str) -> Result<Vec<String>, String> {
         .query(
             "SELECT tablename::text FROM pg_tables \
              WHERE schemaname = $1 \
-               AND tablename NOT IN ('migration_lock', 'board_slug_locks') ORDER BY 1",
+               AND tablename NOT IN ('migration_lock', 'board_slug_locks', 'item_key_locks') ORDER BY 1",
             &[&schema],
         )
         .map_err(safe("list tables"))?;
@@ -386,6 +414,215 @@ fn board_slug_triggers_serialize_concurrent_runtime_writes() -> TestResult {
     Ok(())
 }
 
+fn backend_pid(client: &mut Client) -> Result<i32, String> {
+    client
+        .query_one("SELECT pg_backend_pid()", &[])
+        .map_err(safe("identify a lock connection"))?
+        .try_get(0)
+        .map_err(safe("read the lock connection id"))
+}
+
+fn waits_on_connection(
+    observer: &mut Client,
+    holder_pid: i32,
+    waiter_pid: i32,
+    finished: impl Fn() -> bool,
+) -> Result<bool, String> {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let blocked: bool = observer
+            .query_one(
+                "SELECT $1 = ANY(pg_blocking_pids($2))",
+                &[&holder_pid, &waiter_pid],
+            )
+            .map_err(safe("check the row lock wait"))?
+            .try_get(0)
+            .map_err(safe("read the row lock wait"))?;
+        if blocked || finished() || Instant::now() >= deadline {
+            return Ok(blocked);
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn metadata_changes_and_runtime_writes_share_the_settings_lock() -> TestResult {
+    let workspace = migrated()?;
+    let schema = &workspace.schema;
+    let mut migrator = workspace.migrator()?;
+    let mut runtime = workspace.runtime()?;
+    let mut observer = workspace.admin()?;
+    migrator
+        .batch_execute(&format!("GRANT UPDATE ON {schema}.settings TO {schema}_rt"))
+        .map_err(safe("prepare the runtime write lock"))?;
+    // Confirm the seeded row exists and a metadata edit restores it if removed.
+    let has_lock = |client: &mut Client| -> Result<bool, String> {
+        client
+            .query_one(
+                &format!(
+                    "SELECT EXISTS (SELECT 1 FROM {schema}.settings
+                     WHERE key = 'postgres_write_lock' AND value = '')"
+                ),
+                &[],
+            )
+            .map_err(safe("find the seeded runtime write lock"))?
+            .try_get(0)
+            .map_err(safe("read the seeded runtime write lock check"))
+    };
+    assert!(has_lock(&mut migrator)?);
+    let lock =
+        format!("SELECT 1 FROM {schema}.settings WHERE key = 'postgres_write_lock' FOR UPDATE");
+    let reset = format!("UPDATE {schema}.meta SET value = value WHERE key = 'store_id'");
+    let delete = format!("DELETE FROM {schema}.meta WHERE key = 'store_id'");
+    assert_eq!(
+        sqlstate(runtime.batch_execute(&reset)).as_deref(),
+        Some(INSUFFICIENT_PRIVILEGE)
+    );
+
+    for (held, waiting) in [(&lock, &reset), (&reset, &lock), (&delete, &lock)] {
+        let (holder, waiter) = if held == &lock {
+            (&mut runtime, &mut migrator)
+        } else {
+            (&mut migrator, &mut runtime)
+        };
+        let (holder_pid, waiter_pid) = (backend_pid(holder)?, backend_pid(waiter)?);
+        let mut guard = holder
+            .transaction()
+            .map_err(safe("start the metadata lock holder"))?;
+        guard
+            .batch_execute(held)
+            .map_err(safe("hold the metadata write lock"))?;
+        thread::scope(|scope| -> TestResult {
+            let pending = scope.spawn(move || {
+                waiter
+                    .batch_execute("SET statement_timeout = '8s'")
+                    .map_err(safe("limit the metadata lock wait"))?;
+                waiter
+                    .batch_execute(waiting)
+                    .map_err(safe("complete the waiting statement"))
+            });
+            let blocked = waits_on_connection(&mut observer, holder_pid, waiter_pid, || {
+                pending.is_finished()
+            })?;
+            if held == &delete {
+                guard
+                    .rollback()
+                    .map_err(safe("roll back the metadata delete"))?;
+            } else {
+                guard
+                    .commit()
+                    .map_err(safe("commit the metadata lock holder"))?;
+            }
+            pending
+                .join()
+                .map_err(|_| "the metadata lock waiter stopped")??;
+            assert!(
+                blocked,
+                "a metadata change and a runtime write did not wait on the same row"
+            );
+            Ok(())
+        })?;
+    }
+    migrator
+        .batch_execute(&format!(
+            "DELETE FROM {schema}.settings WHERE key = 'postgres_write_lock'; {reset}"
+        ))
+        .map_err(safe("edit metadata after deleting the runtime write lock"))?;
+    assert!(
+        has_lock(&mut migrator)?,
+        "metadata edit did not restore the lock row"
+    );
+    Ok(())
+}
+
+#[test]
+fn metadata_edits_acquire_the_settings_lock_after_concurrent_removal() -> TestResult {
+    let workspace = migrated()?;
+    let schema = &workspace.schema;
+    let mut holder = workspace.migrator()?;
+    let mut observer = workspace.admin()?;
+    let mut restored = Vec::new();
+    for statement in [
+        format!("UPDATE {schema}.meta SET value = value WHERE key = 'store_id'"),
+        format!("DELETE FROM {schema}.meta WHERE key = 'lock_probe'"),
+    ] {
+        let mut editor = workspace.migrator()?;
+        editor
+            .batch_execute(&format!(
+                "SET statement_timeout = '8s';
+                 INSERT INTO {schema}.meta VALUES ('lock_probe', '') ON CONFLICT DO NOTHING;
+                 INSERT INTO {schema}.settings VALUES ('postgres_write_lock', '')
+                 ON CONFLICT DO NOTHING"
+            ))
+            .map_err(safe("prepare the lock removal case"))?;
+        let (holder_pid, editor_pid) = (backend_pid(&mut holder)?, backend_pid(&mut editor)?);
+        let mut guard = holder
+            .transaction()
+            .map_err(safe("start the lock holder"))?;
+        guard
+            .batch_execute(&format!(
+                "SELECT 1 FROM {schema}.settings WHERE key = 'postgres_write_lock' FOR UPDATE"
+            ))
+            .map_err(safe("hold the settings row before its removal"))?;
+        let held_after_removal = thread::scope(|scope| -> Result<bool, String> {
+            let pending = scope.spawn(move || -> Result<bool, String> {
+                let mut edit = editor
+                    .transaction()
+                    .map_err(safe("start the metadata edit"))?;
+                edit.batch_execute(&statement)
+                    .map_err(safe("apply the metadata edit"))?;
+                let has_lock = edit
+                    .query_one(
+                        &format!(
+                            "SELECT EXISTS (SELECT 1 FROM {schema}.settings
+                         WHERE key = 'postgres_write_lock')"
+                        ),
+                        &[],
+                    )
+                    .map_err(safe("check the settings row inside the metadata edit"))?
+                    .try_get(0)
+                    .map_err(safe("read the settings row check"))?;
+                edit.commit().map_err(safe("commit the metadata edit"))?;
+                Ok(has_lock)
+            });
+            let waited = waits_on_connection(&mut observer, holder_pid, editor_pid, || {
+                pending.is_finished()
+            })?;
+            guard
+                .batch_execute(&format!(
+                    "DELETE FROM {schema}.settings WHERE key = 'postgres_write_lock'"
+                ))
+                .map_err(safe("remove the row while the metadata edit waits"))?;
+            guard
+                .commit()
+                .map_err(safe("commit the lock row removal"))?;
+            let has_lock = pending
+                .join()
+                .map_err(|_| "the metadata editor stopped")??;
+            assert!(waited, "metadata edit did not wait for the row holder");
+            Ok(has_lock)
+        })?;
+        restored.push(held_after_removal);
+    }
+    assert_eq!(restored, [true, true], "metadata edits require a lock row");
+    holder
+        .batch_execute(&format!(
+            "CREATE FUNCTION {schema}.skip_lock_update() RETURNS trigger
+             LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
+         CREATE TRIGGER skip_lock_update BEFORE UPDATE ON {schema}.settings
+             FOR EACH ROW EXECUTE FUNCTION {schema}.skip_lock_update()"
+        ))
+        .map_err(safe("suppress the settings row update"))?;
+    assert_eq!(
+        sqlstate(holder.batch_execute(&format!(
+            "UPDATE {schema}.meta SET value = value WHERE key = 'store_id'"
+        )))
+        .as_deref(),
+        Some(SERIALIZATION_FAILURE),
+    );
+    Ok(())
+}
+
 #[test]
 fn an_invalid_schema_name_is_refused_before_connecting() {
     assert!(
@@ -444,14 +681,14 @@ fn a_fresh_workspace_migrates_once_and_keeps_its_store_id() -> TestResult {
     assert!(non_superuser, "the test migrator must not be a superuser");
     migrate(&workspace.migrator_config(), NoTls, &workspace.schema)?;
     let first = meta(&mut migrator, &workspace.schema)?;
-    assert_eq!(CURRENT_VERSION, 4);
+    assert_eq!(CURRENT_VERSION, 5);
     assert!(
-        first.get("postgres_schema").map(String::as_str) == Some("4"),
-        "meta does not record PostgreSQL schema version 4"
+        first.get("postgres_schema").map(String::as_str) == Some("5"),
+        "meta does not record PostgreSQL schema version 5"
     );
     assert!(
-        first.get("sqlite_schema").map(String::as_str) == Some("43"),
-        "meta does not record SQLite schema version 43"
+        first.get("sqlite_schema").map(String::as_str) == Some("44"),
+        "meta does not record SQLite schema version 44"
     );
     first
         .get("store_id")
@@ -526,13 +763,14 @@ fn a_version_one_workspace_upgrades_and_preserves_existing_rows() -> TestResult 
     };
     let before = replica_rows(&mut migrator)?;
     let mut expected_meta = meta(&mut migrator, schema)?;
-    expected_meta.insert("postgres_schema".into(), "4".into());
+    expected_meta.insert("postgres_schema".into(), "5".into());
+    expected_meta.insert("sqlite_schema".into(), "44".into());
 
     for _ in 0..2 {
         migrate(&workspace.migrator_config(), NoTls, schema)?;
         assert!(
             meta(&mut migrator, schema)? == expected_meta,
-            "migration did not update only the PostgreSQL schema version to 4"
+            "migration did not update only the PostgreSQL schema version to 5"
         );
         assert!(
             replica_rows(&mut migrator)? == before,
@@ -602,7 +840,8 @@ fn a_version_two_workspace_upgrades_and_preserves_existing_rows() -> TestResult 
     };
     let before = existing_rows(&mut migrator)?;
     let mut expected_meta = meta(&mut migrator, schema)?;
-    expected_meta.insert("postgres_schema".into(), "4".into());
+    expected_meta.insert("postgres_schema".into(), "5".into());
+    expected_meta.insert("sqlite_schema".into(), "44".into());
 
     for _ in 0..2 {
         migrate(&workspace.migrator_config(), NoTls, schema)?;
@@ -694,8 +933,533 @@ fn version_three_workspace() -> Result<Workspace, Box<dyn Error>> {
         .batch_execute("UPDATE meta SET value = '3' WHERE key = 'postgres_schema'")
         .map_err(safe("write version 3 metadata"))?;
     setup.commit().map_err(safe("commit version 3 setup"))?;
-    workspace.grant_runtime_access()?;
+    workspace.grant_v3_runtime_access()?;
     Ok(workspace)
+}
+
+fn version_four_workspace() -> Result<Workspace, Box<dyn Error>> {
+    let workspace = version_three_workspace()?;
+    let schema = &workspace.schema;
+    workspace
+        .migrator()?
+        .batch_execute(&format!(
+            "{}\nUPDATE {schema}.meta SET value = '4' WHERE key = 'postgres_schema';",
+            include_str!("../../migrations/0004_board_slug_triggers.sql")
+                .replace("\"__workspace__\"", &format!("\"{schema}\""))
+        ))
+        .map_err(safe("apply migration 0004"))?;
+    Ok(workspace)
+}
+
+#[test]
+fn a_version_four_workspace_upgrades_and_preserves_existing_rows() -> TestResult {
+    let workspace = version_four_workspace()?;
+    let schema = &workspace.schema;
+    let mut migrator = workspace.migrator()?;
+    seed_slug_owner(&mut migrator, schema)?;
+    let run = |client: &mut Client, sql: &str| {
+        client
+            .batch_execute(&sql.replace("{schema}", schema))
+            .map_err(safe("seed the version 4 rows"))
+    };
+    run(
+        &mut migrator,
+        "INSERT INTO {schema}.statuses (id, board_id, kind, name, category, position, data)
+             VALUES ('status_a', 'board_a', 'task', 'Open', 'active', 1, '{}');
+         INSERT INTO {schema}.events (seq, tag, at, actor, actor_name, kind, data)
+             VALUES (7, 9, 11, 'agent_a', 'Alice', 'board_created', '{}');
+         INSERT INTO {schema}.settings VALUES ('postgres_write_lock', 'existing');",
+    )?;
+    let snapshot = |client: &mut Client| -> Result<Vec<String>, String> {
+        client
+            .query_one(
+                &format!(
+                    "SELECT ARRAY[(SELECT to_jsonb(b)::text FROM {schema}.boards b),
+                                   (SELECT to_jsonb(a)::text FROM {schema}.agents a),
+                                   (SELECT to_jsonb(s)::text FROM {schema}.statuses s),
+                                   (SELECT to_jsonb(e)::text FROM {schema}.events e),
+                                   (SELECT to_jsonb(l)::text FROM {schema}.settings l)]"
+                ),
+                &[],
+            )
+            .map_err(safe("query the version 4 rows"))?
+            .try_get(0)
+            .map_err(safe("read the version 4 rows"))
+    };
+    let before = snapshot(&mut migrator)?;
+    let mut expected_meta = meta(&mut migrator, schema)?;
+    expected_meta.insert("postgres_schema".into(), "5".into());
+    expected_meta.insert("sqlite_schema".into(), "44".into());
+    for _ in 0..2 {
+        migrate(&workspace.migrator_config(), NoTls, schema)?;
+        assert!(
+            meta(&mut migrator, schema)? == expected_meta,
+            "expected only the schema versions to change"
+        );
+        assert!(
+            snapshot(&mut migrator)? == before,
+            "migration changed version 4 data"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn version_four_board_write_finishes_before_upgrade_takes_ddl_locks() -> TestResult {
+    let workspace = version_four_workspace()?;
+    let schema = &workspace.schema;
+    let mut holder = workspace.migrator()?;
+    seed_slug_owner(&mut holder, schema)?;
+    holder
+        .batch_execute(&format!(
+            "INSERT INTO {schema}.settings VALUES ('postgres_write_lock', '')"
+        ))
+        .map_err(safe("seed the version 4 write lock"))?;
+    let holder_pid = backend_pid(&mut holder)?;
+    let mut writer = holder
+        .transaction()
+        .map_err(safe("start the version 4 writer"))?;
+    writer
+        .batch_execute(&format!(
+            "SET LOCAL lock_timeout = '3s';
+             SELECT 1 FROM {schema}.settings WHERE key = 'postgres_write_lock' FOR UPDATE"
+        ))
+        .map_err(safe("acquire the version 4 writer lock"))?;
+    let mut config = workspace.migrator_config();
+    config.application_name(schema);
+    let mut observer = workspace.admin()?;
+    thread::scope(|scope| -> TestResult {
+        let moving = scope.spawn(move || migrate(&config, NoTls, schema));
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let waited = loop {
+            let blocked: bool = observer
+                .query_one(
+                    "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE application_name = $1
+                                    AND $2 = ANY(pg_blocking_pids(pid)))",
+                    &[&schema, &holder_pid],
+                )
+                .map_err(safe("check the migration wait for the version 4 writer"))?
+                .try_get(0)
+                .map_err(safe("read the migration wait"))?;
+            if blocked || moving.is_finished() || Instant::now() >= deadline {
+                break blocked;
+            }
+            thread::sleep(Duration::from_millis(10));
+        };
+        let board = insert_board(&mut writer, schema, "during_upgrade", "During-Upgrade")
+            .map_err(safe("insert a board while the migration waits"));
+        if board.is_ok() {
+            writer
+                .commit()
+                .map_err(safe("commit the version 4 board write"))?;
+        } else {
+            writer
+                .rollback()
+                .map_err(safe("release the version 4 writer lock"))?;
+        }
+        let upgrade = moving
+            .join()
+            .map_err(|_| "the upgrade connection stopped")?;
+        assert!(waited, "migration did not wait for the version 4 writer");
+        assert!(
+            board.is_ok() && upgrade.is_ok(),
+            "writer {board:?}, upgrade {upgrade:?}"
+        );
+        Ok(())
+    })?;
+    let board_exists: bool = observer
+        .query_one(
+            &format!("SELECT EXISTS (SELECT 1 FROM {schema}.boards WHERE id = 'during_upgrade')"),
+            &[],
+        )
+        .map_err(safe("find the board after version 5 upgrade"))?
+        .try_get(0)
+        .map_err(safe("read the board check after version 5 upgrade"))?;
+    assert!(
+        board_exists,
+        "migration preserved the version 4 writer's board"
+    );
+    Ok(())
+}
+
+#[test]
+fn wiki_paths_accept_long_values_and_reserve_exact_names() -> TestResult {
+    let workspace = migrated()?;
+    let schema = &workspace.schema;
+    seed_slug_owner(&mut workspace.migrator()?, schema)?;
+    let mut runtime = workspace.runtime()?;
+    let raw: String = runtime
+        .query_one(
+            "SELECT string_agg(md5(n::text), '' ORDER BY n) FROM generate_series(1, 188) n",
+            &[],
+        )
+        .map_err(safe("generate the long wiki path"))?
+        .try_get(0)
+        .map_err(safe("read the long wiki path"))?;
+    let prefix = &raw[..5_999];
+    let early = WikiPath::parse(&format!("{prefix}A"))?;
+    let late = WikiPath::parse(&format!("{prefix}a"))?;
+    let insert = format!(
+        "INSERT INTO {schema}.wiki_pages (id, board_id, path, revision, markdown)
+         VALUES ($1, 'board_a', $2, 1, '')"
+    );
+    for (id, path) in [("late", &late), ("early", &early)] {
+        runtime
+            .execute(&insert, &[&id, &path.as_str()])
+            .map_err(safe("insert a 6000-byte wiki path"))?;
+    }
+    assert_eq!(
+        sqlstate(runtime.execute(&insert, &[&"duplicate", &early.as_str()])).as_deref(),
+        Some(UNIQUE_VIOLATION),
+    );
+    assert_eq!(
+        sqlstate(runtime.execute(
+            &format!("UPDATE {schema}.wiki_pages SET path = $1 WHERE id = 'late'"),
+            &[&early.as_str()],
+        ))
+        .as_deref(),
+        Some(UNIQUE_VIOLATION),
+    );
+    let ordered: Vec<String> = runtime
+        .query_one(&format!(
+            "SELECT ARRAY(SELECT path FROM {schema}.wiki_pages WHERE board_id = 'board_a' ORDER BY path)"
+        ), &[])
+        .map_err(safe("check bytewise wiki path order"))?
+        .try_get(0)
+        .map_err(safe("read the ordered wiki paths"))?;
+    assert_eq!(ordered, [early.as_str(), late.as_str()]);
+    Ok(())
+}
+
+#[test]
+fn wiki_path_reservations_serialize_concurrent_inserts() -> TestResult {
+    let workspace = migrated()?;
+    let schema = &workspace.schema;
+    seed_slug_owner(&mut workspace.migrator()?, schema)?;
+    let mut holder = workspace.runtime()?;
+    let mut observer = workspace.admin()?;
+    let holder_pid = backend_pid(&mut holder)?;
+    let insert = format!("INSERT INTO {schema}.wiki_pages VALUES ($1, 'board_a', $2, 1, '')");
+    for (path, isolation, conflict) in [
+        (
+            "current.md",
+            IsolationLevel::ReadCommitted,
+            UNIQUE_VIOLATION,
+        ),
+        (
+            "snapshot.md",
+            IsolationLevel::RepeatableRead,
+            SERIALIZATION_FAILURE,
+        ),
+    ] {
+        let mut waiter = workspace.runtime()?;
+        let waiter_pid = backend_pid(&mut waiter)?;
+        let mut guard = holder
+            .transaction()
+            .map_err(safe("start the wiki path holder"))?;
+        guard
+            .execute(&insert, &[&path, &path])
+            .map_err(safe("reserve the wiki path"))?;
+        thread::scope(|scope| -> TestResult {
+            let pending = scope.spawn(|| -> Result<_, String> {
+                let mut claim = waiter
+                    .build_transaction()
+                    .isolation_level(isolation)
+                    .start()
+                    .map_err(safe("start the wiki path waiter"))?;
+                claim
+                    .batch_execute(&format!(
+                        "SET LOCAL statement_timeout = '8s'; SELECT id FROM {schema}.wiki_pages"
+                    ))
+                    .map_err(safe("establish the wiki path waiter's snapshot"))?;
+                Ok(sqlstate(claim.execute(&insert, &[&"other", &path])))
+            });
+            let waited = waits_on_connection(&mut observer, holder_pid, waiter_pid, || {
+                pending.is_finished()
+            })?;
+            guard
+                .commit()
+                .map_err(safe("commit the wiki path holder"))?;
+            let result = pending
+                .join()
+                .map_err(|_| "the wiki path waiter stopped")??;
+            assert!(
+                waited,
+                "duplicate wiki path did not wait for the first insert"
+            );
+            assert_eq!(result.as_deref(), Some(conflict));
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+#[test]
+fn wiki_markdown_bytes_survive_revision_retention() -> TestResult {
+    let workspace = migrated()?;
+    let schema = &workspace.schema;
+    seed_slug_owner(&mut workspace.migrator()?, schema)?;
+    let mut runtime = workspace.runtime()?;
+    let retained = "retained \0 café";
+    let current = "current \0 東京";
+    runtime
+        .batch_execute(&format!(
+            "INSERT INTO {schema}.wiki_pages VALUES ('page', 'board_a', 'Guide', 1, 'first')"
+        ))
+        .map_err(safe("insert the first wiki revision"))?;
+    for (revision, text) in [(2_i64, retained), (3, current)] {
+        let mut edit = runtime.transaction().map_err(safe("start the wiki edit"))?;
+        edit.batch_execute(&format!(
+            "INSERT INTO {schema}.wiki_revisions
+             SELECT id, revision, markdown FROM {schema}.wiki_pages WHERE id = 'page'"
+        ))
+        .map_err(safe("retain the old wiki Markdown"))?;
+        edit.execute(&format!(
+            "UPDATE {schema}.wiki_pages SET revision = $1, markdown = $2::bytea WHERE id = 'page'"
+        ), &[&revision, &text.as_bytes()]).map_err(safe("write wiki Markdown bytes"))?;
+        edit.execute(
+            &format!(
+                "DELETE FROM {schema}.wiki_revisions WHERE page_id = 'page' AND revision < $1"
+            ),
+            &[&(revision - 1)],
+        )
+        .map_err(safe("prune earlier wiki revisions"))?;
+        edit.commit()
+            .map_err(safe("commit wiki revision retention"))?;
+    }
+    let row = runtime
+        .query_one(
+            &format!(
+                "SELECT page.markdown, old.markdown, old.revision FROM {schema}.wiki_pages AS page
+         JOIN {schema}.wiki_revisions AS old ON page.id = old.page_id"
+            ),
+            &[],
+        )
+        .map_err(safe("read the current and retained Markdown"))?;
+    let current_bytes: Vec<u8> = row
+        .try_get(0)
+        .map_err(safe("decode current Markdown bytes"))?;
+    let retained_bytes: Vec<u8> = row
+        .try_get(1)
+        .map_err(safe("decode retained Markdown bytes"))?;
+    let retained_revision: i64 = row
+        .try_get(2)
+        .map_err(safe("read the retained revision number"))?;
+    assert_eq!(retained_revision, 2);
+    assert_eq!(String::from_utf8(current_bytes)?, current);
+    assert_eq!(String::from_utf8(retained_bytes)?, retained);
+    Ok(())
+}
+
+fn seed_v5_items(client: &mut Client, schema: &str) -> Result<(), String> {
+    seed_slug_owner(client, schema)?;
+    client
+        .batch_execute(&format!(
+            "INSERT INTO {schema}.statuses (id, board_id, kind, name, category, position, data)
+             VALUES ('status_a', 'board_a', 'task', 'Open', 'active', 1, '{{}}');
+         INSERT INTO {schema}.items
+             (id, board_id, kind, status_id, number, key, title, description, priority, rank,
+              version, comment_count, created_by, created_by_name, created_at, updated_at,
+              status_changed_at, card, data)
+         SELECT id, 'board_a', 'task', 'status_a', number, key, title, '', 0, 'a',
+                1, 0, 'agent_a', 'Alice', 1, 1, 1, '{{}}', '{{}}'
+         FROM (VALUES ('a', 1, 'KEY', 'zulu'), ('b', 2, 'key', 'Alpha'),
+                      ('c', 3, NULL, 'alpha'), ('d', 4, NULL, 'Éclair'),
+                      ('e', 5, NULL, 'éclair')) AS seed(id, number, key, title)"
+        ))
+        .map_err(safe("seed the version 5 item graph"))
+}
+
+#[test]
+fn item_keys_and_aliases_share_a_reservation_under_concurrent_writes() -> TestResult {
+    let workspace = migrated()?;
+    let schema = &workspace.schema;
+    let (mut runtime, mut waiter, mut observer) = (
+        workspace.runtime()?,
+        workspace.runtime()?,
+        workspace.admin()?,
+    );
+    seed_v5_items(&mut workspace.migrator()?, schema)?;
+    let (holder_pid, waiter_pid) = (backend_pid(&mut runtime)?, backend_pid(&mut waiter)?);
+    let mut guard = runtime
+        .transaction()
+        .map_err(safe("start the item key holder"))?;
+    guard
+        .batch_execute(&format!(
+            "INSERT INTO {schema}.item_key_aliases VALUES ('board_a', 'MOVED', 'a')"
+        ))
+        .map_err(safe("reserve an item key"))?;
+    thread::scope(|scope| -> TestResult {
+        let pending = scope.spawn(move || -> Result<_, String> {
+            waiter
+                .batch_execute("SET statement_timeout = '8s'")
+                .map_err(safe("limit the item key wait"))?;
+            Ok(sqlstate(waiter.batch_execute(&format!(
+                "UPDATE {schema}.items SET key = 'MOVED' WHERE id = 'b'"
+            ))))
+        });
+        let waited = waits_on_connection(&mut observer, holder_pid, waiter_pid, || {
+            pending.is_finished()
+        })?;
+        guard.commit().map_err(safe("commit the item key alias"))?;
+        assert!(waited, "live key write did not wait for the alias");
+        assert_eq!(
+            pending
+                .join()
+                .map_err(|_| "the live key waiter stopped")??
+                .as_deref(),
+            Some(UNIQUE_VIOLATION),
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn version_five_enforces_the_item_graph_and_blob_fences() -> TestResult {
+    let workspace = migrated()?;
+    let schema = &workspace.schema;
+    let mut runtime = workspace.runtime()?;
+    seed_v5_items(&mut workspace.migrator()?, schema)?;
+    let key = format!("sha256/{}", "a".repeat(64));
+    let sql = |statement: &str| statement.replace("{schema}", schema).replace("{key}", &key);
+    let order: Vec<String> = runtime
+        .query_one(
+            &sql(
+                "SELECT ARRAY(SELECT id FROM {schema}.items WHERE kind = 'task'
+                           ORDER BY pg_catalog.lower(title COLLATE pg_catalog.\"C\"), id)",
+            ),
+            &[],
+        )
+        .map_err(safe("check SQLite ASCII title order"))?
+        .try_get(0)
+        .map_err(safe("read the item title order"))?;
+    assert_eq!(order, ["b", "c", "a", "d", "e"]);
+
+    runtime.batch_execute(&sql(
+        "INSERT INTO {schema}.item_key_aliases VALUES ('board_a', 'KEY', 'a');
+         UPDATE {schema}.items SET due = '2000-02-29' WHERE id = 'a';
+         INSERT INTO {schema}.comments (id, item_id, created_at, author, author_name, data)
+             VALUES ('root', 'a', 1, 'agent_a', 'Alice', '{\"body\":\"keep\"}');
+         INSERT INTO {schema}.comments (id, item_id, created_at, author, author_name, data, reply_to)
+             VALUES ('reply', 'a', 2, 'agent_a', 'Alice', '{}', 'root');
+         UPDATE {schema}.comments SET resolved_by_comment = 'reply',
+             data = '{\"body\":\"keep\",\"resolved_by_comment\":\"reply\"}' WHERE id = 'root';
+         INSERT INTO {schema}.comment_revisions VALUES ('reply', 1, 'old', '[]', 'agent_a', 2);
+         INSERT INTO {schema}.comment_reactions VALUES ('a', NULL, 'agent_a', 'eyes', 1);
+         INSERT INTO {schema}.blob_states VALUES ('{key}', 18446744073709551615);
+         INSERT INTO {schema}.attachments
+             VALUES ('file', 'board_a', 'a', 'reply', '{key}', 'a.txt', 1, 'text/plain',
+                     pg_catalog.repeat('a', 64), 'agent_a', 'Alice', 1);
+         INSERT INTO {schema}.blob_erasures VALUES ('{key}', 1, 7);
+         INSERT INTO {schema}.blob_erasure_sources VALUES ('{key}', 'reply');
+         INSERT INTO {schema}.wiki_pages VALUES ('page_a', 'board_a', 'Guide', 1, '');
+         INSERT INTO {schema}.wiki_pages VALUES ('page_b', 'board_a', 'guide', 1, '');
+         INSERT INTO {schema}.wiki_revisions VALUES ('page_a', 1, 'old');"
+    )).map_err(safe("populate the new schema as runtime"))?;
+
+    for (statement, expected) in [
+        (
+            "INSERT INTO {schema}.item_key_aliases VALUES ('board_a', 'key', 'a')",
+            UNIQUE_VIOLATION,
+        ),
+        (
+            "UPDATE {schema}.items SET key = 'KEY' WHERE id = 'b'",
+            UNIQUE_VIOLATION,
+        ),
+        (
+            "INSERT INTO {schema}.comment_reactions VALUES ('a', NULL, 'agent_a', 'eyes', 1)",
+            UNIQUE_VIOLATION,
+        ),
+        (
+            "INSERT INTO {schema}.blob_states VALUES ('{key}', 1)",
+            UNIQUE_VIOLATION,
+        ),
+        (
+            "INSERT INTO {schema}.blob_states VALUES ('sha256/wrong', 1)",
+            "SQLSTATE 23514",
+        ),
+        (
+            "UPDATE {schema}.blob_states SET generation = 0 WHERE key = '{key}'",
+            "SQLSTATE 23514",
+        ),
+        (
+            "UPDATE {schema}.blob_states SET generation = 18446744073709551616 WHERE key = '{key}'",
+            "SQLSTATE 23514",
+        ),
+        (
+            "UPDATE {schema}.blob_erasures SET generation = 1.5 WHERE key = '{key}'",
+            "SQLSTATE 23514",
+        ),
+        (
+            "UPDATE {schema}.items SET due = '2100-02-29' WHERE id = 'a'",
+            "SQLSTATE 23514",
+        ),
+        (
+            "UPDATE {schema}.items SET estimate = 65 WHERE id = 'a'",
+            "SQLSTATE 23514",
+        ),
+        (
+            "DELETE FROM {schema}.boards WHERE id = 'board_a'",
+            "SQLSTATE 23503",
+        ),
+        (
+            "UPDATE {schema}.wiki_revisions SET markdown = 'replace' WHERE page_id = 'page_a'",
+            INSUFFICIENT_PRIVILEGE,
+        ),
+        (
+            "DELETE FROM {schema}.blob_states WHERE key = '{key}'",
+            INSUFFICIENT_PRIVILEGE,
+        ),
+    ] {
+        assert_eq!(
+            sqlstate(runtime.batch_execute(&sql(statement))).as_deref(),
+            Some(expected),
+            "{statement}"
+        );
+    }
+    let mut migrator = workspace.migrator()?;
+    for statement in [
+        "DELETE FROM {schema}.wiki_pages WHERE id = 'page_a'",
+        "DELETE FROM {schema}.blob_states WHERE key = '{key}'",
+    ] {
+        assert_eq!(
+            sqlstate(migrator.batch_execute(&sql(statement))).as_deref(),
+            Some("SQLSTATE 23503")
+        );
+    }
+
+    runtime
+        .batch_execute(&sql("DELETE FROM {schema}.comments WHERE id = 'reply'"))
+        .map_err(safe("delete a resolving reply"))?;
+    let cascaded: bool = runtime.query_one(&sql(
+        "SELECT NOT EXISTS (SELECT 1 FROM {schema}.attachments)
+           AND NOT EXISTS (SELECT 1 FROM {schema}.comment_revisions)
+           AND EXISTS (SELECT 1 FROM {schema}.comments WHERE id = 'root'
+                       AND resolved_by_comment IS NULL AND data::jsonb = '{\"body\":\"keep\"}'::jsonb)
+           AND EXISTS (SELECT 1 FROM {schema}.blob_erasure_sources WHERE comment_id = 'reply')
+           AND EXISTS (SELECT 1 FROM {schema}.blob_erasures WHERE generation = 7)"
+    ), &[]).map_err(safe("check the comment cascades and pending erasure"))?.try_get(0)
+        .map_err(safe("read the comment cascade check"))?;
+    assert!(
+        cascaded,
+        "comment deletion did not preserve the root and pending erasure"
+    );
+
+    runtime
+        .batch_execute(&sql(
+            "DELETE FROM {schema}.blob_erasures WHERE key = '{key}'",
+        ))
+        .map_err(safe("complete a pending erasure"))?;
+    let remaining: i64 = runtime
+        .query_one(
+            &sql("SELECT count(*) FROM {schema}.blob_erasure_sources"),
+            &[],
+        )
+        .map_err(safe("check the erasure source cascade"))?
+        .try_get(0)
+        .map_err(safe("read the erasure source count"))?;
+    assert_eq!(remaining, 0);
+    Ok(())
 }
 
 fn slug_rows(client: &mut Client, schema: &str) -> Result<Vec<String>, String> {
@@ -725,13 +1489,14 @@ fn a_version_three_workspace_upgrades_and_preserves_existing_rows() -> TestResul
         .map_err(safe("insert a version 3 same-board alias"))?;
     let before = slug_rows(&mut runtime, schema)?;
     let mut expected_meta = meta(&mut runtime, schema)?;
-    expected_meta.insert("postgres_schema".into(), "4".into());
+    expected_meta.insert("postgres_schema".into(), "5".into());
+    expected_meta.insert("sqlite_schema".into(), "44".into());
 
     for _ in 0..2 {
         migrate(&workspace.migrator_config(), NoTls, schema)?;
         assert!(
             meta(&mut runtime, schema)? == expected_meta,
-            "the version 3 upgrade did not change only the PostgreSQL version"
+            "the version 3 upgrade did not change only the schema versions"
         );
         assert!(
             slug_rows(&mut runtime, schema)? == before,
@@ -886,7 +1651,8 @@ fn fresh_workspaces_refuse_nonrelation_objects() -> TestResult {
 fn current_workspaces_refuse_a_dropped_index() -> TestResult {
     assert_current_workspace_refuses("DROP INDEX {schema}.agents_name_nocase")?;
     assert_current_workspace_refuses("DROP INDEX {schema}.deliveries_live_head_lane")?;
-    assert_current_workspace_refuses("DROP INDEX {schema}.statuses_duplicate_role")
+    assert_current_workspace_refuses("DROP INDEX {schema}.statuses_duplicate_role")?;
+    assert_current_workspace_refuses("DROP INDEX {schema}.items_kind_title")
 }
 
 #[test]
@@ -896,6 +1662,9 @@ fn current_workspaces_refuse_a_dropped_constraint() -> TestResult {
     )?;
     assert_current_workspace_refuses(
         "ALTER TABLE {schema}.board_watches DROP CONSTRAINT board_watches_level_check",
+    )?;
+    assert_current_workspace_refuses(
+        "ALTER TABLE {schema}.blob_states DROP CONSTRAINT blob_states_generation_check",
     )
 }
 
@@ -956,6 +1725,9 @@ fn current_workspaces_refuse_changed_slug_triggers() -> TestResult {
     )?;
     assert_current_workspace_refuses(
         "ALTER TABLE {schema}.board_aliases DISABLE TRIGGER board_aliases_not_current_slug_update",
+    )?;
+    assert_current_workspace_refuses(
+        "ALTER TABLE {schema}.meta DISABLE TRIGGER meta_lock_update_delete",
     )
 }
 
@@ -1106,7 +1878,7 @@ fn a_current_workspace_must_have_all_ported_tables() -> TestResult {
     let schema = &workspace.schema;
     let mut migrator = workspace.migrator()?;
     migrator
-        .batch_execute(&format!("DROP TABLE {schema}.events"))
+        .batch_execute(&format!("DROP TABLE {schema}.wiki_revisions"))
         .map_err(safe("remove a required table"))?;
     assert!(
         migrate(&workspace.migrator_config(), NoTls, schema) == Err(MigrateError::SchemaCorrupt),
@@ -1121,7 +1893,9 @@ fn a_current_workspace_must_have_all_ported_tables() -> TestResult {
         tables(&mut migrator, schema)?
             .iter()
             .map(String::as_str)
-            .eq(PORTED.into_iter().filter(|&table| table != "events")),
+            .eq(PORTED
+                .into_iter()
+                .filter(|&table| table != "wiki_revisions")),
         "migration changed the incomplete schema"
     );
     Ok(())
@@ -1151,7 +1925,7 @@ fn invalid_metadata_is_not_repaired_by_migration() -> TestResult {
             MigrateError::VersionUnreadable,
         ),
         (
-            "UPDATE {meta} SET value = '04' WHERE key = 'postgres_schema'",
+            "UPDATE {meta} SET value = '05' WHERE key = 'postgres_schema'",
             MigrateError::SchemaCorrupt,
         ),
     ] {
@@ -1393,7 +2167,7 @@ fn runtime_open_rejects_a_workspace_name_moved_while_it_waits() -> TestResult {
         &workspace,
         &replacement,
         "statuses",
-        &["migration_lock", "board_slug_locks"],
+        &["migration_lock", "board_slug_locks", "item_key_locks"],
     )?;
     assert!(waited, "runtime open did not wait for the rename");
     assert_eq!(
@@ -1485,6 +2259,7 @@ fn runtime_open_refuses_older_workspaces_without_changes() -> TestResult {
         (version_one_workspace()?, 1),
         (version_two_workspace()?, 2),
         (version_three_workspace()?, 3),
+        (version_four_workspace()?, 4),
     ] {
         let schema = &workspace.schema;
         let mut migrator = workspace.migrator()?;
@@ -1601,21 +2376,21 @@ fn a_newer_schema_version_is_refused_and_left_unchanged() -> TestResult {
     migrator
         .execute(
             &format!(
-                "UPDATE {}.meta SET value = '5' WHERE key = 'postgres_schema'",
+                "UPDATE {}.meta SET value = '6' WHERE key = 'postgres_schema'",
                 workspace.schema
             ),
             &[],
         )
-        .map_err(safe("set version 5"))?;
+        .map_err(safe("set version 6"))?;
     let before = meta(&mut migrator, &workspace.schema)?;
     let result = migrate(&workspace.migrator_config(), NoTls, &workspace.schema);
     assert!(
-        result == Err(MigrateError::Newer { found: 5 }),
+        result == Err(MigrateError::Newer { found: 6 }),
         "migration did not refuse the newer version"
     );
     assert_eq!(
         open_runtime(&mut workspace.runtime()?, &workspace.schema, None),
-        Err(RuntimeOpenError::Newer { found: 5 })
+        Err(RuntimeOpenError::Newer { found: 6 })
     );
     assert!(
         meta(&mut migrator, &workspace.schema)? == before,
@@ -2018,6 +2793,38 @@ const EQUIVALENT: &[(&str, &str)] = &[
     (
         "kindin('task','project')",
         "kind=any(array['task','project'])",
+    ),
+    (
+        "kindin('duplicates','related')",
+        "kind=any(array['duplicates','related'])",
+    ),
+    (
+        "source_kindin('title','description','comment')",
+        "source_kind=any(array['title','description','comment'])",
+    ),
+    (
+        "source_kindin('title','description')",
+        "source_kind=any(array['title','description'])",
+    ),
+    (
+        "numberbetween1and2147483647",
+        "number>=1andnumber<=2147483647",
+    ),
+    (
+        "estimateisnullorestimatebetween0and64",
+        "estimateisnullorestimate>=0andestimate<=64",
+    ),
+    (
+        "dueisnullor(length(due)=10anddate(due)isdueanddue>='1970-01-01')",
+        "dueisnullordue~'^[0-9]{4}-[0-9]{2}-[0-9]{2}$'anddue>='1970-01-01'andpg_input_is_valid(due,'pg_catalog.date')",
+    ),
+    (
+        "coalesce(owner_active_at,9223372036854775807)",
+        "coalesce(owner_active_at,'9223372036854775807')",
+    ),
+    (
+        "kind='task'or(project_idisnullandparent_idisnull)",
+        "kind='task'orproject_idisnullandparent_idisnull",
     ),
 ];
 
@@ -2683,7 +3490,8 @@ fn sqlite_facts(
         table,
     )? {
         let (name, index_sql) = (&row[0], &row[3]);
-        let (written, predicate) = sqlite_index_parts(index_sql, row[4] == "1")?;
+        let (_, predicate) = sqlite_index_parts(index_sql, row[4] == "1")?;
+        let expressions = sqlite_table_clauses(index_sql);
         let rows = sqlite_rows(
             db,
             "SELECT CAST(cid AS TEXT), coalesce(name, ''), CAST(\"desc\" AS TEXT), \
@@ -2696,21 +3504,28 @@ fn sqlite_facts(
             continue;
         }
         let mut keys = Vec::new();
-        for key in &rows {
+        for (position, key) in rows.iter().enumerate() {
             let expression = key[0] == "-2";
-            let folded = key[3] == "NOCASE" && ported_nocase(table, &key[1]);
-            let (base, collation) = match (key[0].as_str(), key[1].as_str(), key[3].as_str()) {
-                // shortcut: an expression key is read from the written list,
-                // so only a one-key expression index is supported. Another
-                // shape fails this test; split the list when one appears.
-                ("-2", _, "BINARY") if rows.len() == 1 => (written, "C"),
-                ("-2", _, collation) if rows.len() == 1 => (written, collation),
-                ("-2", _, _) => return Err("unsupported SQLite expression index".into()),
-                (_, "name", _) if folded => ("lower(name COLLATE \"C\")", "C"),
-                (_, "slug", _) if folded => ("lower(slug COLLATE \"C\")", "C"),
-                (_, name, "BINARY") if text_columns.contains(name) => (name, "C"),
-                (_, name, "BINARY") => (name, ""),
-                (_, name, collation) => (name, collation),
+            let folded = key[3] == "NOCASE"
+                && (ported_nocase(table, &key[1])
+                    || (table, key[1].as_str()) == ("items", "title"));
+            let (base, collation) = match (expression, key[1].as_str(), key[3].as_str()) {
+                (true, _, collation) => {
+                    let tokens = expressions
+                        .as_ref()
+                        .and_then(|keys| keys.get(position))
+                        .ok_or("missing SQLite expression index key")?;
+                    let collation = match (table, collation) {
+                        ("items", "BINARY") => "",
+                        (_, "BINARY") => "C",
+                        (_, other) => other,
+                    };
+                    (tokens.join(" "), collation)
+                }
+                (_, name, _) if folded => (format!("lower({name} COLLATE \"C\")"), "C"),
+                (_, name, "BINARY") if text_columns.contains(name) => (name.to_owned(), "C"),
+                (_, name, "BINARY") => (name.to_owned(), ""),
+                (_, name, collation) => (name.to_owned(), collation),
             };
             let descending = key[2] == "1";
             let order = if descending { " desc" } else { "" };
@@ -3310,7 +4125,13 @@ fn parity_distinguishes_workspace_collations_from_catalog_collations() -> TestRe
         ))
         .map_err(safe("use a workspace collation in a column and an index"))?;
     for (table, kind) in [("meta", "columns"), ("agents", "indexes")] {
-        let (expected, named) = sqlite_facts(&sqlite, table)?;
+        let (mut expected, named) = sqlite_facts(&sqlite, table)?;
+        if table == "meta" {
+            expected
+                .entry("triggers")
+                .or_default()
+                .push(META_WRITE_TRIGGER.into());
+        }
         let actual = postgres_facts(&mut migrator, schema, table, &named)?;
         assert!(
             differing_kinds(&actual, &expected) == kind,
@@ -3544,8 +4365,92 @@ fn the_ported_tables_match_the_live_sqlite_schema() -> TestResult {
     let mut admin = workspace.admin()?;
     let (sqlite, _directory) = live_sqlite()?;
     for table in PORTED {
-        let (expected, named) = sqlite_facts(&sqlite, table)?;
+        if table == "blob_states" {
+            continue;
+        }
+        let (mut expected, mut named) = sqlite_facts(&sqlite, table)?;
+        if matches!(table, "wiki_pages" | "wiki_revisions") {
+            let sqlite_markdown = column_line("markdown", "text", "not null", "", "none", "C", "");
+            if let Some(markdown) = expected
+                .entry("columns")
+                .or_default()
+                .iter_mut()
+                .find(|column| **column == sqlite_markdown)
+            {
+                *markdown = column_line("markdown", "bytea", "not null", "", "none", "", "");
+            }
+        }
+        if table == "wiki_pages" {
+            named.insert("wiki_pages_path_lookup".into());
+            let indexes = expected.entry("indexes").or_default();
+            let board = index_key("board_id", "C", "");
+            let sqlite_unique = index_line(
+                "(constraint)",
+                "btree",
+                true,
+                &[board.clone(), index_key("path", "C", "")],
+                "",
+            );
+            if let Some(lookup) = indexes.iter_mut().find(|index| **index == sqlite_unique) {
+                *lookup = index_line(
+                    "wiki_pages_path_lookup",
+                    "btree",
+                    false,
+                    &[board, index_key("left(path, 256)", "C", "first")],
+                    "",
+                );
+            }
+            expected.entry("triggers").or_default().extend([
+                "create trigger wiki_pages_guard_path before insert or update of board_id path".into(),
+                "create trigger wiki_pages_lock_path_writes before insert or update of board_id path".into(),
+            ]);
+        }
         let actual = postgres_facts(&mut admin, &workspace.schema, table, &named)?;
+        match table {
+            "attachments" => {
+                expected.entry("foreign keys").or_default().push(
+                    "blob_key blob_states key NO ACTION NO ACTION deferrable=false initially_deferred=false".into(),
+                );
+                expected.entry("foreign keys").or_default().sort();
+                expected
+                    .entry("checks")
+                    .or_default()
+                    .insert(0, "blob_key=concat('sha256/',sha256)".into());
+            }
+            "blob_erasures" => {
+                expected.entry("columns").or_default().push(column_line(
+                    "generation",
+                    "numeric",
+                    "not null",
+                    "",
+                    "none",
+                    "",
+                    "",
+                ));
+                expected.entry("checks").or_default().push(
+                    "generation>=1andgeneration<='18446744073709551615'andgeneration=trunc(generation)".into(),
+                );
+                expected.entry("foreign keys").or_default().push(
+                    "key blob_states key NO ACTION NO ACTION deferrable=false initially_deferred=false".into(),
+                );
+            }
+            "comments" => {
+                for key in expected.entry("foreign keys").or_default() {
+                    if key.starts_with("resolved_by_comment comments id NO ACTION NO ACTION ") {
+                        *key = key.replacen("NO ACTION NO ACTION", "NO ACTION SET NULL", 1);
+                    }
+                }
+                for trigger in expected.entry("triggers").or_default() {
+                    *trigger =
+                        trigger.replace("before delete", "before update of resolved_by_comment");
+                }
+            }
+            "meta" => expected
+                .entry("triggers")
+                .or_default()
+                .push(META_WRITE_TRIGGER.into()),
+            _ => (),
+        }
         // Full equality. The message names only constants and local data.
         assert!(
             actual == expected,
