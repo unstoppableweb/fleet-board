@@ -47,6 +47,9 @@ const SEARCH_PATH: &str = "SET search_path TO pg_catalog, pg_temp";
 const RETRY: &str = "PostgreSQL transaction conflict; retry the request";
 /// The `Unavailable` text of a canceled statement (SQLSTATE 57014).
 const CANCELED: &str = "PostgreSQL statement canceled";
+/// The pause before a connect that the server refused for its connection
+/// limit is tried again.
+const LIMIT_RETRY: Duration = Duration::from_millis(100);
 /// The deadline of one session reconnect when the configuration sets no
 /// `connect_timeout`.
 const RECONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -188,8 +191,17 @@ impl PgStore {
         let connect: Connector = Arc::new(
             move |expected: Option<StoreId>, timeout: Option<Duration>| -> Session {
                 let deadline = Instant::now() + timeout.unwrap_or(attempt);
-                let mut client = PgClient::connect(&configs, &tls, per_address, deadline)
-                    .ok_or(RuntimeOpenError::Database)?;
+                // The server can hold a closed session's slot for a moment: a
+                // refusal for its connection limit is tried again until the deadline.
+                let mut client = loop {
+                    match PgClient::connect(&configs, &tls, per_address, deadline) {
+                        Ok(client) => break client,
+                        Err(true) if Instant::now() + LIMIT_RETRY < deadline => {
+                            thread::sleep(LIMIT_RETRY);
+                        }
+                        Err(_) => return Err(RuntimeOpenError::Database),
+                    }
+                };
                 // The server must never log bind values (token digests, text). A
                 // budgeted reconnect bounds every statement, `open_runtime` too.
                 let limit = timeout.map_or(String::new(), |t| {

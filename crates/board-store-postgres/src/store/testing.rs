@@ -771,6 +771,15 @@ fn forward(
     }
 }
 
+/// Releases a proxy hold when dropped, also when a check fails.
+struct Release<'a>(&'a Proxy, usize);
+
+impl Drop for Release<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.hold(self.1, false);
+    }
+}
+
 /// A local TCP proxy to the fixture server. Once `stall` is set, it accepts
 /// and never answers (`held` keeps those sockets). `holds[i]` holds what
 /// connection `i` sends (see [`forward`]).
@@ -956,6 +965,7 @@ pub fn stalled_reconnect_frees_the_poll(new: NewFixture<'_>) -> TestResult {
         store.head().await?;
         let warm = accepted.load(Ordering::SeqCst) - 1;
         proxy.hold(warm, true)?;
+        let _release = Release(&proxy, warm);
         let stalled = store.events_after_budgeted(&start, &filter, 10).await;
         expect!(stalled, Err(StoreError::QueryBudget(_)));
         let permits = store.hold_query_permits();
@@ -966,7 +976,7 @@ pub fn stalled_reconnect_frees_the_poll(new: NewFixture<'_>) -> TestResult {
         );
         drop(back);
         store.events_after_budgeted(&start, &filter, 10).await?;
-        proxy.hold(warm, false)
+        Ok(())
     })?;
     stall.store(true, Ordering::SeqCst);
     store.forget_readers()?;
@@ -1210,11 +1220,9 @@ pub fn failed_writer_checks_close_the_session(new: NewFixture<'_>) -> TestResult
         assert!(replied < std::time::Duration::from_secs(4), "{replied:?}");
         as_admin(&locker, "ROLLBACK".into()).await?;
         proxy.hold(0, false)?;
-        until_ok(10, || async {
-            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-            store.create_board(&ctx, board("after")?).await
-        })
-        .await?;
+        // The next write opens a new session at once: the server can still
+        // hold the old one for a moment.
+        store.create_board(&ctx, board("after")?).await?;
         Ok(())
     })
 }

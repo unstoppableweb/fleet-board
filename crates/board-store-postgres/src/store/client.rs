@@ -6,10 +6,7 @@
 use std::{
     future::poll_fn,
     net::{IpAddr, ToSocketAddrs},
-    sync::{
-        atomic::{AtomicUsize, Ordering},
-        mpsc,
-    },
+    sync::{Condvar, Mutex, mpsc},
     task::Poll,
     thread,
     time::{Duration, Instant},
@@ -23,7 +20,7 @@ use postgres::{
 };
 use rand::seq::SliceRandom;
 use tokio::{runtime::Runtime, task::JoinHandle};
-use tokio_postgres::{Client, Error, Transaction};
+use tokio_postgres::{Client, Error, Transaction, error::SqlState};
 
 use crate::open::Sql;
 
@@ -129,21 +126,47 @@ pub(crate) fn budget(hosts: usize, per_address: Duration) -> Duration {
     per_address.saturating_mul(u32::try_from(steps).unwrap_or(u32::MAX))
 }
 
-/// DNS lookups in this process that have not returned.
-static LOOKUPS: AtomicUsize = AtomicUsize::new(0);
+/// DNS lookups in this process that have not returned, and the signal of
+/// one that ends.
+static LOOKUPS: Mutex<usize> = Mutex::new(0);
+static LOOKUP_ENDED: Condvar = Condvar::new();
 /// The lookups that can run at once: a DNS server that never answers holds
 /// at most this many threads, however many attempts time out.
 const MAX_LOOKUPS: usize = 8;
 
-/// The addresses of a host name, looked up on a thread of its own and
-/// awaited until `until`. Empty when the lookup fails or ends late, or when
-/// [`MAX_LOOKUPS`] lookups still run. A literal address needs no lookup.
+/// Frees one lookup slot.
+fn lookup_ended() {
+    if let Ok(mut running) = LOOKUPS.lock() {
+        *running = running.saturating_sub(1);
+    }
+    LOOKUP_ENDED.notify_one();
+}
+
+/// The addresses of a host name, looked up on a thread of its own. While
+/// [`MAX_LOOKUPS`] lookups run, it first waits for a free slot. It waits for
+/// the slot and the lookup until `until`, and is empty when either comes
+/// late or the lookup fails. A literal address needs no lookup.
 fn resolve(name: &str, port: u16, until: Instant) -> Vec<IpAddr> {
     if let Ok(ip) = name.parse() {
         return vec![ip];
     }
-    if LOOKUPS.fetch_add(1, Ordering::SeqCst) >= MAX_LOOKUPS {
-        LOOKUPS.fetch_sub(1, Ordering::SeqCst);
+    let wait = until.saturating_duration_since(Instant::now());
+    let slot = LOOKUPS
+        .lock()
+        .ok()
+        .and_then(|running| {
+            LOOKUP_ENDED
+                .wait_timeout_while(running, wait, |running| *running >= MAX_LOOKUPS)
+                .ok()
+        })
+        .map(|(mut running, _)| {
+            let free = *running < MAX_LOOKUPS;
+            if free {
+                *running += 1;
+            }
+            free
+        });
+    if slot != Some(true) {
         return Vec::new();
     }
     let (done, found) = mpsc::sync_channel(1);
@@ -152,7 +175,7 @@ fn resolve(name: &str, port: u16, until: Instant) -> Vec<IpAddr> {
         let ips = (name.as_str(), port)
             .to_socket_addrs()
             .map(|addrs| addrs.map(|addr| addr.ip()).collect::<Vec<_>>());
-        LOOKUPS.fetch_sub(1, Ordering::SeqCst);
+        lookup_ended();
         let _ = done.send(ips);
     };
     if thread::Builder::new()
@@ -160,7 +183,7 @@ fn resolve(name: &str, port: u16, until: Instant) -> Vec<IpAddr> {
         .spawn(lookup)
         .is_err()
     {
-        LOOKUPS.fetch_sub(1, Ordering::SeqCst);
+        lookup_ended();
         return Vec::new();
     }
     let wait = until.saturating_duration_since(Instant::now());
@@ -226,15 +249,16 @@ impl PgClient {
     /// Opens a session on the first address that answers (see [`targets`]).
     /// Each host name's lookup, each address (TCP, TLS, startup and
     /// authentication) and then the session's setup get their own
-    /// `per_address`, and all of them end by `deadline`; `None` when no
-    /// address answers. Until [`Self::ready`], the session ends at the end
-    /// of its setup time.
+    /// `per_address`, and all of them end by `deadline`. With no session,
+    /// `Err(true)` when the last address refused it for the server's
+    /// connection limit (SQLSTATE 53300). Until [`Self::ready`], the session
+    /// ends at the end of its setup time.
     pub(crate) fn connect<T>(
         configs: &[tokio_postgres::Config],
         tls: &T,
         per_address: Duration,
         deadline: Instant,
-    ) -> Option<Self>
+    ) -> Result<Self, bool>
     where
         T: MakeTlsConnect<Socket> + Clone + 'static + Send,
         T::TlsConnect: Send,
@@ -243,6 +267,7 @@ impl PgClient {
     {
         // Each address attempt has its own runtime, shut down when it fails.
         let until = || deadline.min(Instant::now() + per_address);
+        let mut busy = false;
         let opened = attempt_order(configs)
             .into_iter()
             .flat_map(|one| targets(one, until()))
@@ -257,14 +282,19 @@ impl PgClient {
                     let _context = runtime.enter();
                     tokio::time::timeout_at(until.into(), one.connect(tls.clone()))
                 };
-                if let Ok(Ok(opened)) = runtime.block_on(connect) {
-                    Some((runtime, opened))
-                } else {
-                    runtime.shutdown_background();
-                    None
+                match runtime.block_on(connect) {
+                    Ok(Ok(opened)) => Some((runtime, opened)),
+                    failed => {
+                        busy = matches!(&failed, Ok(Err(error))
+                            if error.code() == Some(&SqlState::TOO_MANY_CONNECTIONS));
+                        runtime.shutdown_background();
+                        None
+                    }
                 }
             });
-        let (runtime, (client, mut connection)) = opened?;
+        let Some((runtime, (client, mut connection))) = opened else {
+            return Err(busy);
+        };
         // A server notice can hold server text: it is dropped, never logged.
         let task = runtime.spawn(poll_fn(move |cx| {
             loop {
@@ -276,7 +306,7 @@ impl PgClient {
             }
         }));
         let watchdog = watchdog(&runtime, &task, until());
-        Some(Self {
+        Ok(Self {
             client,
             watchdog,
             driver: Driver {
