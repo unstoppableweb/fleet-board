@@ -1,9 +1,9 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use board_core::{
     BoardId, ConflictReason, Description, EventBody, Fingerprint, ItemCard, ItemChange, ItemDetail,
-    ItemId, ItemKey, ItemKind, LabelAppliesTo, LabelId, LabelRef, MentionOutcome, ProjectId,
-    StatusCategory, StatusRole, SubscriptionLevel, SubscriptionRef, TaskId,
+    ItemId, ItemKey, ItemKind, ItemRef, LabelAppliesTo, LabelId, LabelRef, MentionOutcome,
+    ProjectId, StatusCategory, StatusRole, SubscriptionLevel, SubscriptionRef, TaskId,
     input::{ItemPatch, NewItem, NewLabel, Precondition},
 };
 use board_store::{ItemCreated, ItemUpdated, StoreError};
@@ -15,18 +15,55 @@ use super::{
 use crate::store::{
     Conn, Mutation, Result,
     db::{col, deferred, integer, invalid, unsigned},
-    ops::{join, labels, statuses},
+    ops::{join, labels, require_member, statuses},
 };
 
-/// Mentions resolve, subscribe and notify through tables and notices of a
-/// later change of this backend: text that names an agent is refused.
-fn require_no_mentions(text: &str) -> Result<()> {
+/// Resolves the `@handles` of an item text, as the SQLite store does. An
+/// unknown, disabled or expired handle stays plain text and is reported
+/// once per name and reason, and so is each name past the parser's limit.
+/// A handle of an active agent subscribes and notifies through tables of a
+/// later change of this backend: that write is refused.
+fn mentions(m: &mut Mutation<'_, '_>, text: &str, outcome: &mut MentionOutcome) -> Result<()> {
+    use board_core::{UnresolvedMention, UnresolvedMentionReason as Reason};
     let parsed = board_core::parse_mentions(text).map_err(invalid)?;
-    if parsed.candidates.is_empty() {
-        Ok(())
-    } else {
-        Err(deferred("item mentions"))
+    let mut reported: HashSet<_> = outcome
+        .unresolved_mentions
+        .iter()
+        .map(|mention| (mention.name.clone(), mention.reason))
+        .collect();
+    let mut looked_up = HashSet::new();
+    let mut found = Vec::new();
+    for name in parsed.candidates.into_iter().map(|c| c.name) {
+        if !looked_up.insert(name.clone()) {
+            continue;
+        }
+        let row = m.c.opt(
+            "SELECT state,expires_at FROM @.agents WHERE lower(name)=lower($1)",
+            &[&name.as_str()],
+        )?;
+        let reason = match row {
+            None => Reason::Unknown,
+            Some(row) => {
+                let expires: Option<i64> = col(&row, 1)?;
+                if col::<&str>(&row, 0)? == "active"
+                    && expires.is_none_or(|at| at > m.now_at_write.0)
+                {
+                    return Err(deferred("item mentions"));
+                }
+                Reason::Disabled
+            }
+        };
+        found.push((name, reason));
     }
+    found.extend(parsed.limited.into_iter().map(|name| (name, Reason::Limit)));
+    for (name, reason) in found {
+        if reported.insert((name.clone(), reason)) {
+            outcome
+                .unresolved_mentions
+                .push(UnresolvedMention { name, reason });
+        }
+    }
+    Ok(())
 }
 
 /// Records who saved each title or description source last.
@@ -223,10 +260,36 @@ fn replay_key(
     })
 }
 
+/// Checks each item binding of a hosted request for the member, as the
+/// hosted gate does: the reference resolves to the same item, and the
+/// member can see its board (and a named board). Each board is kept in the
+/// proof of a keyed result.
+fn recheck_items(m: &mut Mutation<'_, '_>, bound: &[(ItemRef, ItemId)]) -> Result<()> {
+    let Some(member) = m.ctx.actor.id().filter(|_| m.admin_grants_only) else {
+        return Ok(());
+    };
+    let missing = || StoreError::NotFound { what: "item" };
+    for (reference, id) in bound {
+        let item =
+            super::read::resolve_item(&mut m.c, reference, Some(member)).map_err(|_| missing())?;
+        let card = load(&mut m.c, item, "item")?.card;
+        if item != *id || require_member(&mut m.c, card.board_id, member).is_err() {
+            return Err(missing());
+        }
+        if let ItemRef::Number(named, _) | ItemRef::Key(named, _) = reference {
+            let named = crate::store::hosted::board(&mut m.c, named, member)?;
+            m.checked_boards.push((named, false));
+        }
+        m.checked_boards.push((card.board_id, false));
+    }
+    Ok(())
+}
+
 pub(in crate::store) fn create_item(
     m: &mut Mutation<'_, '_>,
-    (new, fingerprint): (NewItem, Option<Fingerprint>),
+    (new, fingerprint, bound): (NewItem, Option<Fingerprint>, Vec<(ItemRef, ItemId)>),
 ) -> Result<ItemCreated> {
+    recheck_items(m, &bound)?;
     let new = new.validate().map_err(invalid)?;
     member(m, new.board, "board")?;
     if let Some(key) = &new.key {
@@ -241,8 +304,9 @@ pub(in crate::store) fn create_item(
     if !new.dependencies.is_empty() {
         return Err(deferred("item dependencies"));
     }
-    require_no_mentions(new.title.as_str())?;
-    require_no_mentions(new.description.as_str())?;
+    let mut outcome = MentionOutcome::default();
+    mentions(m, new.title.as_str(), &mut outcome)?;
+    mentions(m, new.description.as_str(), &mut outcome)?;
     let (board, kind) = (new.board, new.kind);
     let status = if new.status.is_some() {
         target(&mut m.c, board, kind, new.status, StatusCategory::Backlog)?
@@ -288,7 +352,6 @@ pub(in crate::store) fn create_item(
     };
     let level = level.subscription();
     let mut creator_level = None;
-    let mut outcome = MentionOutcome::default();
     if let Some(level) = level
         && owner.as_ref().is_none_or(|o| o.id != creator.id)
     {
@@ -650,7 +713,7 @@ pub(in crate::store) fn update_item(
             fields.push("project".into());
         }
     }
-    let mut saved = Vec::new();
+    let (mut saved, mut outcome) = (Vec::new(), MentionOutcome::default());
     for (source, before, after) in [
         ("title", old.card.title.as_str(), t.card.title.as_str()),
         (
@@ -660,7 +723,7 @@ pub(in crate::store) fn update_item(
         ),
     ] {
         if before != after {
-            require_no_mentions(after)?;
+            mentions(m, after, &mut outcome)?;
             saved.push(source);
         }
     }
@@ -706,7 +769,7 @@ pub(in crate::store) fn update_item(
     }
     Ok(ItemUpdated {
         item: t.card,
-        mentions: MentionOutcome::default().reported(),
+        mentions: outcome.reported(),
     })
 }
 

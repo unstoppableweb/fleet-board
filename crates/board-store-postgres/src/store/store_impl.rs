@@ -494,9 +494,26 @@ impl Store for PgStore {
         item: NewItem,
         key_fingerprint: Option<Fingerprint>,
     ) -> Result<Written<ItemCreated>> {
-        let mut written = self
-            .write(ctx, (item, key_fingerprint), items::create_item)
-            .await?;
+        // A hosted create rechecks the items that its request resolved (a
+        // key's item, a parent or a project) in its write transaction: the
+        // write runs with the request's target and boards, and the
+        // mutation checks each item binding for the member first.
+        let scope = write_scope::capture();
+        let bound = scope.as_ref().map(|s| s.references().items);
+        let input = (item, key_fingerprint, bound.clone().unwrap_or_default());
+        let mut written = match (scope, write_scope::agent()) {
+            (Some(scope), Some(member)) if bound.is_some_and(|items| !items.is_empty()) => {
+                let boards = scope.references().boards;
+                let write = async {
+                    for (reference, board) in boards {
+                        write_scope::record_board(reference, board);
+                    }
+                    self.write(ctx, input, items::create_item).await
+                };
+                write_scope::run(member, scope.method, scope.target.clone(), write).await?
+            }
+            _ => self.write(ctx, input, items::create_item).await?,
+        };
         written.replayed |= !written.value.created;
         Ok(written)
     }

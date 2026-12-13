@@ -591,10 +591,21 @@ fn rank(
         &[&status.to_string()],
     )?;
     let spaced = Rank::spaced(items.len()).map_err(invalid)?;
+    let (mut ids, mut ranks, mut cards, mut details) = (vec![], vec![], vec![], vec![]);
     for (item, rank) in items.iter_mut().zip(spaced) {
+        ranks.push(rank.as_str().to_owned());
         item.card.rank = rank;
-        save(&mut m.c, item, None)?;
+        ids.push(item.card.id.to_string());
+        cards.push(encode(&item.card)?);
+        details.push(encode(&*item)?);
     }
+    // One statement for the column: the rank and its two stored copies
+    // change, and the child rows of each item stay as they are.
+    m.c.exec(
+        "UPDATE @.items i SET rank=u.r,card=u.c,data=u.d FROM \
+         unnest($1::text[],$2::text[],$3::text[],$4::text[]) AS u(id,r,c,d) WHERE i.id=u.id",
+        &[&ids, &ranks, &cards, &details],
+    )?;
     m.emit(Some(board), EventBody::ColumnReranked { status_id: status })?;
     let refreshed = old
         .map(|t| m.c.data::<ItemDetail>("items", t.id, "item"))

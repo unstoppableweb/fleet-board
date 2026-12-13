@@ -99,9 +99,11 @@ mod items {
     contracts! {
         board_move_policy_contract, claim_next_concurrency_contract, claim_next_filters_contract,
         default_categories_contract, due_write_contract, estimate_write_contract,
-        expired_item_owner_release_contract, heartbeat_idempotency_contract, heartbeat_steal_race_contract, idempotency_contract,
+        expired_item_owner_release_contract, heartbeat_idempotency_contract,
+        hosted_keyed_create_retry_contract, heartbeat_steal_race_contract, idempotency_contract,
         label_membership_counter_races_contract, open_child_count_races_contract,
         pagination_board_contract, snapshot_read_race_contract, stale_credential_writes_contract,
+        unresolved_mentions_contract,
     }
 }
 
@@ -252,5 +254,126 @@ mod races {
             }
             Ok::<_, Box<dyn Error>>(())
         })
+    }
+}
+
+/// Re-spacing a column writes each card's rank and stored copies in one
+/// statement and leaves the child rows of every card untouched.
+mod rerank {
+    use std::{error::Error, time::Instant};
+
+    use board_core::{ActorRef, AgentRef, EventBody, ItemId, Timestamp, TokenDigest};
+    use board_store::WriteCtx;
+    use board_store_postgres::conformance_store;
+    use serde_json::json;
+
+    use super::items::{runtime, workspace};
+    use crate::harness::TestResult;
+
+    /// The `xmin` of each child row of `item`: a rewrite changes them.
+    fn child_rows(
+        client: &mut postgres::Client,
+        schema: &str,
+        item: &str,
+    ) -> Result<Vec<String>, Box<dyn Error>> {
+        let sql = format!(
+            "SELECT 'label:'||xmin::text FROM {schema}.item_labels WHERE item_id=$1 UNION ALL \
+             SELECT 'link:'||xmin::text FROM {schema}.item_links WHERE item_id=$1 UNION ALL \
+             SELECT 'field:'||xmin::text FROM {schema}.item_fields WHERE item=$1 UNION ALL \
+             SELECT 'pr:'||xmin::text FROM {schema}.item_pull_requests WHERE item=$1 UNION ALL \
+             SELECT 'sub:'||xmin::text FROM {schema}.item_subscribers WHERE item=$1 ORDER BY 1"
+        );
+        let rows = client.query(&sql, &[&item])?;
+        Ok(rows.iter().map(|row| row.get(0)).collect())
+    }
+
+    #[test]
+    fn column_respacing_keeps_child_rows() -> TestResult {
+        let workspace = workspace()?;
+        let store = conformance_store(&workspace.runtime_config(), &workspace.schema, None)?;
+        let runtime = runtime()?;
+        let (ctx, board, lower) = runtime.block_on(async {
+            let admin = WriteCtx { actor: ActorRef::LocalAdmin, now: Timestamp::now(), idempotency: None, surface: None };
+            let digest = TokenDigest::new([71; 32]);
+            let agent = store.register_agent(&admin, serde_json::from_value(json!({ "name": "rerank-owner", "kind": "agent" }))?, digest).await?.value;
+            let watcher = store.register_agent(&admin, serde_json::from_value(json!({ "name": "rerank-watcher", "kind": "agent" }))?, TokenDigest::new([72; 32])).await?.value;
+            let ctx = WriteCtx { actor: ActorRef::Agent { agent: AgentRef::from(&agent), token_digest: digest }, ..admin };
+            let board = store.create_board(&ctx, serde_json::from_value(json!({ "slug": "rerank", "name": "rerank" }))?).await?.value.board.id;
+            let lower = json!({
+                "board": board, "kind": "task", "title": "lower", "creator_level": "none",
+                "labels": ["kept"], "create_missing": true, "fields": { "team": "core" },
+                "links": [{ "kind": "url", "target": "https://example.invalid/kept" }],
+                "pull_requests": ["acme/repo#7"], "subscribers": [watcher.id],
+            });
+            let lower = store.create_item(&ctx, serde_json::from_value(lower)?, None).await?.value.item.id;
+            let upper = json!({ "board": board, "kind": "task", "title": "upper", "creator_level": "none" });
+            store.create_item(&ctx, serde_json::from_value(upper)?, None).await?;
+            Ok::<_, Box<dyn Error>>((ctx, board, lower))
+        })?;
+        let mut admin = workspace.admin()?;
+        let before = child_rows(&mut admin, &workspace.schema, &lower.to_string())?;
+        assert_eq!(before.len(), 5, "{before:?}");
+        // Each card after `lower` takes a longer rank, until the column is
+        // spaced again.
+        let (reranks, elapsed) = runtime.block_on(async {
+            for index in 0..400 {
+                let gap = json!({ "board": board, "kind": "task", "title": format!("gap {index}"),
+                    "creator_level": "none", "position": { "after": lower } });
+                let started = Instant::now();
+                let written = store
+                    .create_item(&ctx, serde_json::from_value(gap)?, None)
+                    .await?;
+                let reranks = written
+                    .events
+                    .iter()
+                    .filter(|e| matches!(e.body, EventBody::ColumnReranked { .. }))
+                    .count();
+                if reranks > 0 {
+                    return Ok::<_, Box<dyn Error>>((reranks, started.elapsed()));
+                }
+            }
+            Err("the column was never spaced again".into())
+        })?;
+        eprintln!("column of 373 cards spaced again in {elapsed:?}");
+        assert_eq!(reranks, 1);
+        assert!(elapsed.as_secs() < 5, "re-spacing took {elapsed:?}");
+        assert_eq!(
+            child_rows(&mut admin, &workspace.schema, &lower.to_string())?,
+            before
+        );
+        runtime.block_on(async {
+            let detail = store.get_item(lower).await?.value;
+            assert_eq!(
+                (
+                    detail.card.labels.len(),
+                    detail.links.len(),
+                    detail.card.fields.len()
+                ),
+                (1, 1, 1)
+            );
+            assert_eq!(
+                (detail.card.pull_requests.len(), detail.subscribers.len()),
+                (1, 1)
+            );
+            let page = store
+                .get_board_view(board, board_core::ItemKind::Task, 200)
+                .await?;
+            let ranks: Vec<String> = page.columns[0]
+                .items
+                .iter()
+                .map(|c| c.rank.to_string())
+                .collect();
+            assert!(ranks.iter().all(|rank| rank.len() <= 3), "{ranks:?}");
+            let first: Vec<ItemId> = page.columns[0].items.iter().take(1).map(|c| c.id).collect();
+            assert_eq!(first, vec![lower]);
+            let stored = store
+                .get_item(page.columns[0].items[1].id)
+                .await?
+                .value
+                .card;
+            assert_eq!(stored.rank, page.columns[0].items[1].rank);
+            Ok::<_, Box<dyn Error>>(())
+        })?;
+        Ok(())
     }
 }

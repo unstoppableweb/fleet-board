@@ -8,9 +8,9 @@ use super::{
 use crate::{DeliveryReader, InboxFilter, MemberListQuery};
 use board_core::input::{ItemQuery, LabelPatch, MarkDuplicate, NewLabel, NewStatus};
 use board_core::{
-    AgentLookup, AttachmentId, BoardId, BoardRole, BoardWatchLevel, Instructions, ItemId, ItemKind,
-    ItemRef, ItemSort, LabelAppliesTo, LabelName, LabelRef, OwnerFilter, StatusMessage, TaskId,
-    Topic,
+    AgentLookup, AttachmentId, BoardId, BoardRef, BoardRole, BoardWatchLevel, Instructions, ItemId,
+    ItemKind, ItemRef, ItemSort, LabelAppliesTo, LabelName, LabelRef, OwnerFilter, StatusMessage,
+    TaskId, Topic,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -4454,10 +4454,11 @@ async fn board_alias_cap_contract(store: &Arc<dyn Store>, ctx: &WriteCtx) -> Cas
 /// transaction, and the next sweep has nothing left to expire.
 pub async fn expired_item_owner_release_contract(store: Arc<dyn Store>) -> CaseResult {
     use board_core::{
-        ActorRef, AgentKind, AgentName, AgentState, HandOffReason as Reason, NewAgent,
+        ActorRef, AgentKind, AgentName, AgentRef, AgentState, HandOffReason as Reason, NewAgent,
         ReleaseDetail, TokenDigest,
     };
-    // Expiry is checked at the later of the request time and the store clock.
+    // The delegate claims while its credential is valid; the sweep runs at a
+    // request time past its expiry.
     let now = Timestamp::now().0;
     let creator = context(store.as_ref(), now).await?;
     let board = make_board(&store, "expired-item-owner", now)
@@ -4482,24 +4483,38 @@ pub async fn expired_item_owner_release_contract(store: Arc<dyn Store>) -> CaseR
     };
     let digest = TokenDigest::new([97; 32]);
     let delegate = store
-        .register_agent(&admin(now - 120_000), delegate, digest)
+        .register_agent(&admin(now), delegate, digest)
         .await?
-        .value
-        .id;
+        .value;
+    let delegate_ctx = WriteCtx {
+        actor: ActorRef::Agent {
+            agent: AgentRef::from(&delegate),
+            token_digest: digest,
+        },
+        ..admin(now)
+    };
+    let delegate = delegate.id;
+    store.join_board(&delegate_ctx, board).await?;
     let item = make_item(&store, board, None, "Owned by an expired delegate", now)
         .await?
         .item;
-    let assign = SetOwner {
-        owner: Some(delegate),
-        ..SetOwner::default()
+    let claim = ClaimItem {
+        owner: delegate,
+        to_status: None,
+        message: None,
+        steal: false,
+        reopen: false,
     };
     let assigned = store
-        .set_owner(&creator, item.id, assign, Precondition::default())
+        .claim_item(&delegate_ctx, item.id, claim, Precondition::default())
         .await?
-        .value;
-    assert_eq!(assigned.owner.map(|o| o.id), Some(delegate));
+        .value
+        .item;
+    assert_eq!(assigned.owner.as_ref().map(|o| o.id), Some(delegate));
+    assert!(assigned.claimed_at.is_some() && assigned.owner_active_at.is_some());
 
-    let expired = store.expire_agents(&admin(now), 10).await?;
+    let past = now + 61_000;
+    let expired = store.expire_agents(&admin(past), 10).await?;
     assert_eq!(expired.value, vec![delegate]);
     let releases: Vec<_> = expired
         .events
@@ -4532,8 +4547,185 @@ pub async fn expired_item_owner_release_contract(store: Arc<dyn Store>) -> CaseR
     assert_eq!(state, AgentState::Disabled);
 
     // Nothing is left to expire: the sweep does not stall on the owner.
-    let again = store.expire_agents(&admin(now + 1), 10).await?;
+    let again = store.expire_agents(&admin(past + 1), 10).await?;
     assert!(again.value.is_empty() && again.events.is_empty());
     assert_eq!(store.next_agent_expiry().await?, None);
+    Ok(())
+}
+
+/// A hosted keyed create that is sent again resolves the key's item for
+/// the member and replays it in the write transaction: the same
+/// fingerprint answers the item, another one conflicts, and a grant lost
+/// after the key resolved hides it.
+pub async fn hosted_keyed_create_retry_contract(store: Arc<dyn Store>) -> CaseResult {
+    use crate::write_scope::{Target, run};
+    use board_core::{ActorRef, ItemKey};
+    let owner = context(store.as_ref(), 1).await?;
+    let member = context_as(store.as_ref(), "hosted-key-member", 1).await?;
+    let member_id = id(&member)?;
+    let board = make_board(&store, "hosted-key-retry", 1).await?.board.id;
+    store.join_board(&member, board).await?;
+    store.set_admin_grants_only(true);
+    let key = ItemKey::parse("hosted/retry")?;
+    let first = Fingerprint::from_bytes([41; 32]);
+    // As the daemon does: resolve the key for the member, then create.
+    let create = |fingerprint: Fingerprint| {
+        let (store, member) = (Arc::clone(&store), member.clone());
+        let key = key.clone();
+        run(
+            member_id,
+            "create_item",
+            Target::Board(BoardRef::Id(board)),
+            async move {
+                let reference = ItemRef::Key(BoardRef::Id(board), key.clone());
+                let existing = store.resolve_item(&reference).await.ok();
+                let mut new = item_input(board, None, "Keyed", Position::Bottom, None, None)?;
+                new.key = Some(key);
+                if let Some(item) = existing {
+                    new.position = Position::Before(item);
+                }
+                store.create_item(&member, new, Some(fingerprint)).await
+            },
+        )
+    };
+    let created = create(first.clone()).await?;
+    assert!(created.value.created);
+    let item = created.value.item.id;
+    let retried = create(first.clone()).await?;
+    assert!(!retried.value.created && retried.replayed && retried.events.is_empty());
+    assert_eq!(retried.value.item.id, item);
+    let other = create(Fingerprint::from_bytes([42; 32])).await;
+    assert!(
+        matches!(other, Err(StoreError::Conflict(ConflictReason::KeyExists { item: found })) if found == item),
+        "{other:?}"
+    );
+    // The key resolves while the member has its grant; the write runs after
+    // the grant is gone.
+    let admin = WriteCtx {
+        actor: ActorRef::LocalAdmin,
+        ..owner.clone()
+    };
+    let revoked = run(
+        member_id,
+        "create_item",
+        Target::Board(BoardRef::Id(board)),
+        async {
+            let reference = ItemRef::Key(BoardRef::Id(board), key.clone());
+            assert_eq!(store.resolve_item(&reference).await?, item);
+            let lookup = AgentLookup::Id(member_id);
+            store.remove_member(&admin, board, lookup, false).await?;
+            let mut new = item_input(board, None, "Keyed", Position::Before(item), None, None)?;
+            new.key = Some(key.clone());
+            store.create_item(&member, new, Some(first.clone())).await
+        },
+    )
+    .await;
+    assert!(
+        matches!(revoked, Err(StoreError::NotFound { .. })),
+        "{revoked:?}"
+    );
+    store.set_admin_grants_only(false);
+    Ok(())
+}
+
+/// Unknown, disabled and expired `@handles` stay plain text in an item's
+/// title and description, and each write reports them as unresolved.
+pub async fn unresolved_mentions_contract(store: Arc<dyn Store>) -> CaseResult {
+    use board_core::{
+        ActorRef, AgentKind, AgentName, Description, ItemTitle, NewAgent, TokenDigest,
+        UnresolvedMention, UnresolvedMentionReason as Reason,
+    };
+    let now = Timestamp::now().0;
+    let creator = context(store.as_ref(), now).await?;
+    let board = make_board(&store, "unresolved-mentions", now)
+        .await?
+        .board
+        .id;
+    let admin = |at: i64| WriteCtx {
+        actor: ActorRef::LocalAdmin,
+        now: Timestamp(at),
+        idempotency: None,
+        surface: None,
+    };
+    let register = |name: &str, ttl_secs, byte: u8| {
+        let new = AgentName::parse(name).map(|name| NewAgent {
+            name,
+            parent: None,
+            ttl_secs,
+            kind: AgentKind::Agent,
+            display_name: None,
+            harness: None,
+            harness_ref: None,
+            delivery_channels: Vec::new(),
+        });
+        let store = Arc::clone(&store);
+        async move {
+            let at = if ttl_secs.is_some() {
+                now - 120_000
+            } else {
+                now
+            };
+            let new = new?;
+            Ok::<_, StoreError>(
+                store
+                    .register_agent(&admin(at), new, TokenDigest::new([byte; 32]))
+                    .await?
+                    .value,
+            )
+        }
+    };
+    let disabled = register("mention-disabled", None, 91).await?;
+    store.disable_agent(&admin(now), disabled.id).await?;
+    register("mention-expired", Some(60), 92).await?;
+    let unresolved = |names: &[(&str, Reason)]| -> CaseResult<Vec<UnresolvedMention>> {
+        names
+            .iter()
+            .map(|(name, reason)| {
+                Ok(UnresolvedMention {
+                    name: AgentName::parse(name)?,
+                    reason: *reason,
+                })
+            })
+            .collect()
+    };
+    let mut new = item_input(
+        board,
+        None,
+        "Ask @nobody-here",
+        Position::Bottom,
+        None,
+        None,
+    )?;
+    new.description =
+        Description::parse("cc @mention-disabled, @mention-expired and @nobody-here")?;
+    let created = store.create_item(&creator, new, None).await?.value;
+    let expected = unresolved(&[
+        ("nobody-here", Reason::Unknown),
+        ("mention-disabled", Reason::Disabled),
+        ("mention-expired", Reason::Disabled),
+    ])?;
+    assert_eq!(created.mentions.unresolved_mentions, expected);
+    let id = created.item.id;
+    let detail = store.get_item(id).await?.value;
+    assert_eq!(detail.card.title.as_str(), "Ask @nobody-here");
+    assert_eq!(
+        detail.description.as_str(),
+        "cc @mention-disabled, @mention-expired and @nobody-here"
+    );
+    assert_eq!(detail.mentions, Vec::new());
+
+    let patch = ItemPatch {
+        title: Some(ItemTitle::parse("Ask @mention-expired again")?),
+        ..ItemPatch::default()
+    };
+    let updated = store
+        .update_item(&creator, id, patch, Precondition::default())
+        .await?
+        .value;
+    assert_eq!(
+        updated.mentions.unresolved_mentions,
+        unresolved(&[("mention-expired", Reason::Disabled)])?
+    );
+    assert_eq!(updated.item.title.as_str(), "Ask @mention-expired again");
     Ok(())
 }
