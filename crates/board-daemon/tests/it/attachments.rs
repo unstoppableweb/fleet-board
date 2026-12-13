@@ -3143,3 +3143,48 @@ async fn shutdown_drain_waits_for_spawned_erase_prior_to_lock_acquisition() -> T
     );
     Ok(())
 }
+
+/// Concurrency guard: once shutdown drain closes erase admission, a late
+/// delete commits without starting a blob unlink and leaves its erasure
+/// record pending for the next daemon startup pass.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn late_delete_after_shutdown_drain_skips_unlink_and_keeps_erasure_pending() -> TestResult {
+    const BYTES: &[u8] = b"late-delete-after-shutdown-drain-blob";
+    let temp = tempfile::tempdir()?;
+    let local = Arc::new(LocalBlobStore::open(temp.path().join("attachments")).await?);
+    let blobs: Arc<dyn BlobStore> = Arc::clone(&local) as Arc<dyn BlobStore>;
+    let (_board_home, board, actor, item) = Box::pin(setup(blobs)).await?;
+    let service = Arc::clone(board.attachments().ok_or("attachments were not enabled")?);
+    let comment = erase_case_comment(&board, &actor, item).await?;
+    erase_case_upload(&board, &actor, item, &comment, BYTES).await?;
+
+    service.drain().await;
+
+    let answer = dispatch(
+        &board,
+        &actor,
+        json!({"method":"delete_comment","params":{"comment":comment}}),
+    )
+    .await;
+    assert!(
+        matches!(
+            &answer,
+            Err(ApiError {
+                code: ErrorCode::Unavailable,
+                retryable: true,
+                ..
+            })
+        ),
+        "late delete after drain must report pending erasure: {answer:?}"
+    );
+    assert!(
+        holds_file(&local, BYTES).await?,
+        "late delete after drain unlinked the blob"
+    );
+    assert_eq!(
+        board.store().pending_blob_erasures().await?.len(),
+        1,
+        "late delete after drain did not leave the erasure record pending"
+    );
+    Ok(())
+}

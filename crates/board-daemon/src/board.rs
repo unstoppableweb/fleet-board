@@ -1632,9 +1632,34 @@ impl Board {
         let Some(attachments) = self.attachments.as_ref() else {
             return Ok(());
         };
+        let what = match source {
+            Some(board_store::ErasureSource::Comment(_)) | None => "comment",
+            Some(board_store::ErasureSource::Item(_)) => "item",
+            Some(board_store::ErasureSource::Board(_)) => "board",
+        };
+        let retry = keyed || matches!(source, Some(board_store::ErasureSource::Comment(_)) | None);
+        let next = if retry {
+            "retry the delete".to_owned()
+        } else {
+            format!(
+                "the daemon tries to erase it at its next collector pass; do not repeat the delete \
+                 without an idempotency key, because the reference can now name another {what}"
+            )
+        };
+        let pending_error = || {
+            ApiError::unavailable(
+                format!(
+                    "the {what} is deleted, but a file that only it used could not be erased \
+                     yet; {next}"
+                ),
+                retry,
+            )
+        };
         let service = Arc::clone(attachments);
+        let Some(tracked) = service.track_erase() else {
+            return Err(pending_error());
+        };
         let store = Arc::clone(&self.store);
-        let tracked = service.track_erase();
         #[cfg(feature = "test-support")]
         let hold = self.hooks.take_erase_start_hold();
         let finished = tokio::spawn(async move {
@@ -1659,29 +1684,9 @@ impl Board {
             result
         })
         .await;
-        let what = match source {
-            Some(board_store::ErasureSource::Comment(_)) | None => "comment",
-            Some(board_store::ErasureSource::Item(_)) => "item",
-            Some(board_store::ErasureSource::Board(_)) => "board",
-        };
-        let retry = keyed || matches!(source, Some(board_store::ErasureSource::Comment(_)) | None);
-        let next = if retry {
-            "retry the delete".to_owned()
-        } else {
-            format!(
-                "the daemon tries to erase it at its next collector pass; do not repeat the delete \
-                 without an idempotency key, because the reference can now name another {what}"
-            )
-        };
         match finished {
             Ok(Ok(own)) if own.is_empty() => Ok(()),
-            Ok(Ok(_)) | Err(_) => Err(ApiError::unavailable(
-                format!(
-                    "the {what} is deleted, but a file that only it used could not be erased \
-                     yet; {next}"
-                ),
-                retry,
-            )),
+            Ok(Ok(_)) | Err(_) => Err(pending_error()),
             Ok(Err(error)) => {
                 tracing::warn!(
                     error_class = store_error_class(&error),

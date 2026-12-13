@@ -166,8 +166,8 @@ pub struct AttachmentService {
     /// Bytes reserved by uploads that are staging or not yet published, so
     /// concurrent uploads can't all spend the same free space.
     staging_reserved: Arc<Mutex<Reservations>>,
-    /// Count of spawned request-triggered erases still active.
-    active_erases: Arc<tokio::sync::watch::Sender<usize>>,
+    /// Count and admission state of spawned request-triggered erases.
+    active_erases: Arc<tokio::sync::watch::Sender<EraseState>>,
     /// A test's hold on an upload after its admission and before it takes
     /// the publication lock; `None` in production.
     admitted_hook: Option<HookSlot>,
@@ -225,7 +225,7 @@ impl AttachmentService {
                 u64::try_from(COLLECTION_GRACE.as_millis()).unwrap_or(u64::MAX),
             ),
             staging_reserved: Arc::new(Mutex::new(Reservations::default())),
-            active_erases: Arc::new(tokio::sync::watch::channel(0).0),
+            active_erases: Arc::new(tokio::sync::watch::channel(EraseState::default()).0),
             admitted_hook: None,
         }
     }
@@ -245,19 +245,26 @@ impl AttachmentService {
     }
 
     /// Tracks one spawned request-triggered erase until its guard drops.
-    pub(crate) fn track_erase(&self) -> EraseGuard {
-        self.active_erases
-            .send_modify(|count| *count = count.saturating_add(1));
-        EraseGuard {
+    /// Returns `None` once shutdown drain has closed erase admission.
+    pub(crate) fn track_erase(&self) -> Option<EraseGuard> {
+        let mut admitted = false;
+        self.active_erases.send_modify(|state| {
+            if !state.closed {
+                state.active = state.active.saturating_add(1);
+                admitted = true;
+            }
+        });
+        admitted.then(|| EraseGuard {
             active: Arc::clone(&self.active_erases),
-        }
+        })
     }
 
-    /// Waits for every tracked request-triggered erase and any in-flight
-    /// guarded blob unlink or erasure update to complete.
+    /// Closes request-triggered erase admission, waits for every tracked erase,
+    /// and waits for any in-flight guarded blob unlink or erasure update.
     pub async fn drain(&self) {
+        self.active_erases.send_modify(|state| state.closed = true);
         let mut active = self.active_erases.subscribe();
-        let _ = active.wait_for(|count| *count == 0).await;
+        let _ = active.wait_for(|state| state.active == 0).await;
         let _ = self.lock.exclusive().await;
     }
 
@@ -1329,15 +1336,21 @@ impl Drop for SpaceReservation {
     }
 }
 
+#[derive(Debug, Default)]
+struct EraseState {
+    active: usize,
+    closed: bool,
+}
+
 /// Decrements the active request-triggered erase count when dropped.
 pub(crate) struct EraseGuard {
-    active: Arc<tokio::sync::watch::Sender<usize>>,
+    active: Arc<tokio::sync::watch::Sender<EraseState>>,
 }
 
 impl Drop for EraseGuard {
     fn drop(&mut self) {
         self.active
-            .send_modify(|count| *count = count.saturating_sub(1));
+            .send_modify(|state| state.active = state.active.saturating_sub(1));
     }
 }
 
