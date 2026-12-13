@@ -335,9 +335,15 @@ impl BearerTokenProvider for GcpMetadataTokenProvider {
         });
         match result {
             Ok(current) => {
-                cache.generation = cache.generation.checked_add(1).ok_or_else(|| {
-                    unavailable("the metadata credential generations are exhausted")
-                })?;
+                if cache
+                    .current
+                    .as_ref()
+                    .is_none_or(|cached| cached.token != current.token)
+                {
+                    cache.generation = cache.generation.checked_add(1).ok_or_else(|| {
+                        unavailable("the metadata credential generations are exhausted")
+                    })?;
+                }
                 let credential = cache.credential(&current);
                 cache.current = Some(current);
                 cache.retry_at = None;

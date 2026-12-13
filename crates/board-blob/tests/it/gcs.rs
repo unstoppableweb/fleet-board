@@ -1887,6 +1887,63 @@ async fn superseded_retry_leaves_the_refresh_deadline_in_place() -> Result<(), B
 }
 
 #[tokio::test]
+async fn same_value_refresh_preserves_pending_rejection() -> Result<(), BlobError> {
+    let server = Server::start().await;
+    {
+        let mut bucket = server.bucket();
+        bucket.token_lifetime = Some(4);
+        bucket.pinned_metadata_generation = Some(1);
+    }
+    let directory = tempfile::tempdir().expect("staging directory");
+    let store = Arc::new(open_configured(&server, directory.path(), true).await?);
+    let (started, paused) = oneshot::channel();
+    let (resume, released) = oneshot::channel();
+    {
+        let mut bucket = server.bucket();
+        bucket.upload_401s = 1;
+        bucket.upload_pause = Some((started, released));
+    }
+    let staged = store
+        .stage(&mut b"upload during refresh".as_slice(), 64)
+        .await?;
+    let upload = tokio::spawn({
+        let store = Arc::clone(&store);
+        async move { store.publish(staged).await }
+    });
+    tokio::time::timeout(Duration::from_secs(5), paused)
+        .await
+        .expect("upload reaches the emulator")
+        .expect("unauthorized response pauses");
+    assert_eq!(server.bucket().metadata_fetches, 1);
+
+    server.bucket().token_lifetime = Some(3600);
+    let original_expiry = tokio::time::sleep(Duration::from_secs(4));
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(store.list(None, 10).await?, Vec::<BlobKey>::new());
+    assert_eq!(server.bucket().metadata_fetches, 2);
+    original_expiry.await;
+    assert_eq!(store.list(None, 10).await?, Vec::<BlobKey>::new());
+    assert_eq!(server.bucket().metadata_fetches, 2);
+
+    server.bucket().pinned_metadata_generation = Some(2);
+    resume
+        .send(())
+        .expect("release first unauthorized response");
+    let published = upload.await.expect("upload task completes");
+    let listed = store.list(None, 10).await?;
+    let (fetches, generation) = {
+        let bucket = server.bucket();
+        (bucket.metadata_fetches, bucket.metadata_generation)
+    };
+    assert_eq!(
+        (published.as_ref().map(|_| ()), fetches, generation),
+        (Ok(()), 3, 2)
+    );
+    assert_eq!(listed, vec![published?.key]);
+    Ok(())
+}
+
+#[tokio::test]
 async fn metadata_response_has_a_size_limit() {
     let server = Server::start().await;
     server.bucket().metadata_reply = Some(json!({

@@ -1926,7 +1926,9 @@ Download: `GET /api/v1/attachments/{id}/content`, 200 with the bytes streamed.
     and preserves an unexpired credential until GCS rejects it. A 401
     invalidates the rejected credential and permits one retry with the
     current credential. A second 401 invalidates that credential and ends
-    the request. Each credential installation advances the generation.
+    the request. Installing a different bearer value or filling an empty
+    cache advances the generation. A refresh with the same bearer value
+    updates its expiry and keeps its generation.
     Only the first rejection of the current generation invalidates the
     cached credential. Later rejections for that generation and rejections
     for earlier generations leave the refresh deadline in place. The
