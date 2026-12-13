@@ -6,6 +6,7 @@ import { COMMENT_PAGE, HISTORY_PAGE, ItemController, MAX_PENDING, PROJECT_COMMEN
 import { DraftKey } from "../draftKey";
 import { blankAfterSave, editReplyDraft, saveReplyDraft, sendQuickReply, waitIdentity } from "./quickReply";
 import { replyDrafts } from "../views/waitingState";
+import type { ThreadEnv } from "../views/threadRoot";
 import { BoardController } from "./controller";
 import { mergeFeed } from "./feed";
 
@@ -742,6 +743,43 @@ describe("ItemController: replies and resolutions", () => {
     expect(sent.at(-1)?.idempotency_key).toBe("file-key");
     expect(later.calls.filter((x) => x.method === "get_attachment").map((x) => x.params)).toEqual([{ attachment: "att_one" }]);
     expect(next.store.attachments.forComment("cmt_mine")).toEqual([]);
+  });
+
+  it("resumes owed reply files with their original idempotency keys", async () => {
+    // Import the upload logic without registering DOM listeners for the view.
+    vi.doMock("solid-js/web", async (load) => ({
+      ...(await load<typeof import("solid-js/web")>()),
+      delegateEvents: () => undefined,
+    }));
+    const { payOwed } = await import("../views/Threads").finally(() => vi.doUnmock("solid-js/web"));
+    const { keptThreadUi, releaseThreadUis } = await import("../views/threadRoot");
+    const controller = new ItemController(fakeRpc({}).rpc, `${boardId}#4`, boardId);
+    const upload = vi.spyOn(controller, "uploadAttachments").mockResolvedValue({ attached: [], failed: [] });
+    const key = "owed-reply-test";
+    const ui = keptThreadUi(key);
+    const file = new File(["one"], "one.txt");
+    ui.owed.push({ reply: "cmt_mine", files: [{ file, key: "original-file-key" }] });
+    let frozen = true;
+    const noop = () => undefined;
+    const env: ThreadEnv = {
+      controller, frozen: () => frozen, track: noop, now: () => 9,
+      attach: { controller, track: noop, now: () => 9, self: human.id, admin: () => false, setNotice: noop, handled: () => false, preview: noop },
+      write: async () => false, mayResolve: () => false, presence: null, directory: undefined,
+      waitingOn: noop, self: () => human, ui: () => ui, body: (entry) => entry.body, namer: (agent) => agent.name, agent: noop,
+    };
+
+    try {
+      await payOwed(env, ui);
+      expect(upload).not.toHaveBeenCalled();
+      frozen = false;
+      await payOwed(env, ui);
+      expect(upload).toHaveBeenCalledExactlyOnceWith([{ name: "one.txt", blob: file, key: "original-file-key" }], "cmt_mine");
+      expect(ui.owed).toEqual([]);
+    } finally {
+      ui.owed.length = 0;
+      releaseThreadUis(new Map([[key, ui]]));
+      controller.dispose();
+    }
   });
 
   it.each(["item", "board"])("leaves queued files unsent when the hosted %s becomes unavailable during an upload", async (scope) => {
