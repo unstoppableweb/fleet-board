@@ -39,6 +39,9 @@ validated_string!(
 /// still decodes a tombstone.
 pub const DELETED_COMMENT_TEXT: &str = "(deleted comment)";
 
+/// Text that replaces an earlier comment revision in a stored copy after a purge.
+pub const REMOVED_REVISION_TEXT: &str = "(earlier text removed)";
+
 impl CommentBody {
     /// Parses a body.
     pub fn parse(raw: &str) -> Result<Self, CoreError> {

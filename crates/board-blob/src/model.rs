@@ -104,6 +104,76 @@ impl<'de> Deserialize<'de> for BlobKey {
     }
 }
 
+/// A workspace identifier that can safely form one object prefix segment.
+///
+/// It contains 1 to 64 ASCII letters, digits, hyphens, or underscores.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct WorkspaceId(String);
+
+impl WorkspaceId {
+    /// Returns the validated identifier.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl FromStr for WorkspaceId {
+    type Err = BlobError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        if value.is_empty()
+            || value.len() > 64
+            || !value
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        {
+            return Err(BlobError::Corrupt(
+                "invalid workspace identifier".to_owned(),
+            ));
+        }
+        Ok(Self(value.to_owned()))
+    }
+}
+
+impl TryFrom<&str> for WorkspaceId {
+    type Error = BlobError;
+
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        value.parse()
+    }
+}
+
+impl fmt::Display for WorkspaceId {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+/// A backend-issued version of a blob at one key in one workspace.
+///
+/// Use equality only for the same key in the same workspace. The numeric
+/// value does not indicate which generation is newer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Generation(u64);
+
+impl Generation {
+    /// Wraps the numeric generation from the backend or from stored metadata.
+    pub const fn new(value: u64) -> Self {
+        Self(value)
+    }
+
+    /// Returns the numeric value for persistence or a backend precondition.
+    pub const fn get(self) -> u64 {
+        self.0
+    }
+}
+
+impl fmt::Display for Generation {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(formatter)
+    }
+}
+
 /// Metadata returned when a staged body is published.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BlobRef {
@@ -113,6 +183,32 @@ pub struct BlobRef {
     pub size: u64,
     /// The lowercase hexadecimal SHA-256 digest.
     pub sha256: String,
+}
+
+/// Result of a create-only publish in one workspace.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PublishOutcome {
+    /// The backend created a new object and assigned its generation.
+    Created {
+        blob: BlobRef,
+        generation: Generation,
+    },
+    /// The backend found matching bytes and kept their generation.
+    Existed {
+        blob: BlobRef,
+        generation: Generation,
+    },
+}
+
+/// Result of a generation-fenced delete in one workspace.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeleteOutcome {
+    /// The backend deleted the matching generation.
+    Deleted,
+    /// No object existed at the key.
+    Gone,
+    /// The backend found a different generation and left it intact.
+    GenerationChanged,
 }
 
 /// Size and modification metadata returned by [`BlobStore::stat`].
@@ -293,6 +389,22 @@ pub trait BlobStore: Send + Sync + fmt::Debug + 'static {
     /// Makes staged bytes readable under their content key.
     async fn publish(&self, staged: Staged) -> Result<BlobRef, BlobError>;
 
+    /// Validates staged bytes and creates an object without replacing existing bytes.
+    ///
+    /// The handle binds to one workspace. A new object must receive a
+    /// generation never used for that key in the workspace. If the key
+    /// already exists, verify that its bytes match before returning `Existed`
+    /// with the existing generation. Return `Corrupt` on a mismatch and keep
+    /// the object.
+    /// An `Unavailable` result may mean the write succeeded. The caller can
+    /// stage the same bytes again and retry without creating a new generation
+    /// while the matching object still exists.
+    async fn publish_new(&self, _staged: Staged) -> Result<PublishOutcome, BlobError> {
+        Err(BlobError::Unavailable(
+            "blob storage does not support create-only publish".to_owned(),
+        ))
+    }
+
     /// Removes staged bytes without publishing them.
     async fn discard(&self, staged: Staged);
 
@@ -302,8 +414,28 @@ pub trait BlobStore: Send + Sync + fmt::Debug + 'static {
     /// Returns blob metadata without reading its contents.
     async fn stat(&self, key: &BlobKey) -> Result<BlobStat, BlobError>;
 
+    /// Returns metadata and generation for the same object in this workspace.
+    /// Returns `NotFound` if the key is absent.
+    async fn stat_generation(&self, _key: &BlobKey) -> Result<(BlobStat, Generation), BlobError> {
+        Err(BlobError::Unavailable(
+            "blob storage does not support generation metadata".to_owned(),
+        ))
+    }
+
     /// Deletes a blob. Deleting a missing key succeeds.
     async fn delete(&self, key: &BlobKey) -> Result<(), BlobError>;
+
+    /// Deletes an object only if its generation matches in this workspace.
+    /// The generation check and deletion must be atomic.
+    async fn delete_if_generation(
+        &self,
+        _key: &BlobKey,
+        _generation: Generation,
+    ) -> Result<DeleteOutcome, BlobError> {
+        Err(BlobError::Unavailable(
+            "blob storage does not support generation-fenced delete".to_owned(),
+        ))
+    }
 
     /// Deletes several blobs and returns the number that existed and were removed.
     ///
@@ -367,7 +499,7 @@ pub(crate) async fn copy_to_dir_streaming<S: BlobStore + ?Sized>(
     if let Some(parent) = destination.parent() {
         tokio::fs::create_dir_all(parent)
             .await
-            .map_err(|error| BlobError::Unavailable(error.to_string()))?;
+            .map_err(|_| fixed_unavailable("the backup directory could not be created"))?;
     }
     let create_path = destination.clone();
     let (file, mut cleanup) = tokio::task::spawn_blocking(move || {
@@ -382,17 +514,22 @@ pub(crate) async fn copy_to_dir_streaming<S: BlobStore + ?Sized>(
         Ok::<_, BlobError>((file, DestinationGuard::new(create_path)))
     })
     .await
-    .map_err(|error| BlobError::Internal(error.to_string()))??;
+    .map_err(|_| BlobError::Internal("the backup copy task failed".to_owned()))??;
     let mut file = tokio::fs::File::from_std(file);
     let mut reader = object.reader;
     let mut copied = 0_u64;
     let mut hasher = Sha256::new();
     let mut buffer = [0_u8; 16 * 1024];
     loop {
-        let read = reader
-            .read(&mut buffer)
-            .await
-            .map_err(|error| BlobError::Unavailable(error.to_string()))?;
+        // Error text stays fixed: an I/O error can carry a path or a body.
+        let read = reader.read(&mut buffer).await.map_err(|error| {
+            // A backend reports bytes that do not match the blob as invalid data.
+            if error.kind() == std::io::ErrorKind::InvalidData {
+                BlobError::Corrupt("the blob read returned bytes that do not match".to_owned())
+            } else {
+                fixed_unavailable("the blob read failed")
+            }
+        })?;
         if read == 0 {
             break;
         }
@@ -401,7 +538,7 @@ pub(crate) async fn copy_to_dir_streaming<S: BlobStore + ?Sized>(
         })?;
         file.write_all(&buffer[..read])
             .await
-            .map_err(|error| BlobError::Unavailable(error.to_string()))?;
+            .map_err(|_| fixed_unavailable("the backup copy write failed"))?;
         hasher.update(&buffer[..read]);
     }
     if copied != object.size {
@@ -416,7 +553,7 @@ pub(crate) async fn copy_to_dir_streaming<S: BlobStore + ?Sized>(
     }
     file.sync_all()
         .await
-        .map_err(|error| BlobError::Unavailable(error.to_string()))?;
+        .map_err(|_| fixed_unavailable("the backup copy sync failed"))?;
     cleanup.disarm();
     Ok(copied)
 }
@@ -439,8 +576,12 @@ fn map_copy_io(error: std::io::Error) -> BlobError {
     if error.kind() == std::io::ErrorKind::NotFound {
         BlobError::NotFound
     } else {
-        BlobError::Unavailable(error.to_string())
+        fixed_unavailable("the backup copy could not be created")
     }
+}
+
+fn fixed_unavailable(message: &str) -> BlobError {
+    BlobError::Unavailable(message.to_owned())
 }
 
 pub(crate) fn copy_destination(key: &BlobKey, dest_root: &std::path::Path) -> std::path::PathBuf {
@@ -466,6 +607,123 @@ impl Drop for DestinationGuard {
     fn drop(&mut self) {
         if !self.0.as_os_str().is_empty() {
             let _ = std::fs::remove_file(&self.0);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        io,
+        pin::Pin,
+        task::{Context, Poll},
+    };
+
+    use super::{
+        BlobError, BlobKey, BlobObject, BlobRef, BlobStat, BlobStore, Staged, WorkspaceId,
+        copy_to_dir_streaming,
+    };
+
+    /// A store whose reads fail with the given error kind and a marker text.
+    #[derive(Debug)]
+    struct Failing(io::ErrorKind);
+
+    impl tokio::io::AsyncRead for Failing {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            _: &mut tokio::io::ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Poll::Ready(Err(io::Error::new(self.0, "MARKER-7f3a")))
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl BlobStore for Failing {
+        async fn get(&self, _: &BlobKey) -> Result<BlobObject, BlobError> {
+            let reader = Box::pin(Failing(self.0));
+            Ok(BlobObject { size: 1, reader })
+        }
+
+        async fn stage(
+            &self,
+            _: &mut (dyn tokio::io::AsyncRead + Send + Unpin),
+            _: u64,
+        ) -> Result<Staged, BlobError> {
+            unreachable!()
+        }
+
+        async fn publish(&self, _: Staged) -> Result<BlobRef, BlobError> {
+            unreachable!()
+        }
+
+        async fn discard(&self, _: Staged) {}
+
+        async fn stat(&self, _: &BlobKey) -> Result<BlobStat, BlobError> {
+            unreachable!()
+        }
+
+        async fn delete(&self, _: &BlobKey) -> Result<(), BlobError> {
+            unreachable!()
+        }
+
+        async fn list(&self, _: Option<&BlobKey>, _: u32) -> Result<Vec<BlobKey>, BlobError> {
+            unreachable!()
+        }
+
+        async fn presign_get(
+            &self,
+            _: &BlobKey,
+            _: std::time::Duration,
+        ) -> Result<Option<url::Url>, BlobError> {
+            unreachable!()
+        }
+    }
+
+    #[tokio::test]
+    async fn copy_errors_carry_fixed_text_and_keep_their_class() {
+        let key: BlobKey = format!("sha256/{}", "a".repeat(64)).parse().expect("key");
+        let directory = tempfile::tempdir().expect("directory");
+        // The exact class and fixed text, never the reader's marker text.
+        let corrupt =
+            BlobError::Corrupt("the blob read returned bytes that do not match".to_owned());
+        let unavailable = BlobError::Unavailable("the blob read failed".to_owned());
+        for (kind, expected) in [
+            (io::ErrorKind::InvalidData, corrupt),
+            (io::ErrorKind::Other, unavailable),
+        ] {
+            let copied = Box::pin(copy_to_dir_streaming(
+                &Failing(kind),
+                &key,
+                directory.path(),
+            ))
+            .await;
+            assert_eq!(copied, Err(expected));
+        }
+    }
+
+    #[test]
+    fn workspace_id_accepts_only_safe_ascii_identifiers() {
+        for input in ["Workspace_123-abc", &"x".repeat(64)] {
+            let id = WorkspaceId::try_from(input).expect("valid workspace identifier");
+            assert_eq!(id.as_str(), input);
+            assert_eq!(id.to_string(), input);
+        }
+        for input in [
+            "",
+            "a/b",
+            "a\\b",
+            "a..b",
+            ".",
+            "a\0b",
+            "a\u{7f}b",
+            "a\nb",
+            "a b",
+            " workspace",
+            "café",
+            &"x".repeat(65),
+        ] {
+            assert!(input.parse::<WorkspaceId>().is_err(), "accepted {input:?}");
         }
     }
 }

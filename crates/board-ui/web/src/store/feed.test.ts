@@ -73,14 +73,16 @@ describe("mergeFeed", () => {
     expect(after[1]?.type === "comment" && after[1].event?.seq).toBe(2);
   });
 
-  it("holds back list comments newer than the loaded history while it is still paging", () => {
+  it("holds back list comments older than the oldest loaded event while history is still paging", () => {
     const old = comment("cmt_old", 150);
-    const late = comment("cmt_late", 900);
-    const history = [event(1, 100, "item_created"), event(2, 200)];
-    expect(keys(mergeFeed(history, [old, late], "partial"))).toEqual(["e:1", "c:cmt_old", "e:2"]);
-    expect(keys(mergeFeed(history, [old, late], "complete"))).toEqual(["e:1", "c:cmt_old", "e:2", "c:cmt_late"]);
+    const inside = comment("cmt_in", 250);
+    const own = comment("cmt_own", 900);
+    // Non-monotonic timestamps: seq 3 has the minimum `at` (200), seq 2 has 300.
+    const history = [event(2, 300), event(3, 200)];
+    expect(keys(mergeFeed(history, [old, inside, own], "partial"))).toEqual(["e:2", "e:3", "c:cmt_in", "c:cmt_own"]);
+    expect(keys(mergeFeed(history, [old, inside, own], "complete"))).toEqual(["c:cmt_old", "e:2", "e:3", "c:cmt_in", "c:cmt_own"]);
     // No history page in yet (or it failed): the comments show on their own.
-    expect(keys(mergeFeed([], [old, late], "none"))).toEqual(["c:cmt_old", "c:cmt_late"]);
+    expect(keys(mergeFeed([], [old, inside, own], "none"))).toEqual(["c:cmt_old", "c:cmt_in", "c:cmt_own"]);
   });
 
   it("leaves out counters and renders legacy events and undecodable comment events as history entries", () => {

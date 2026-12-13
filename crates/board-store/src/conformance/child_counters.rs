@@ -122,7 +122,9 @@ pub async fn open_child_count_contract(store: Arc<dyn Store>) -> CaseResult {
             &ctx,
             ClaimNext {
                 board: board.board.id,
-                owner: ctx.actor.id().ok_or(StoreError::Unauthorized)?,
+                owner: board_core::ClaimNextOwner::Unowned(
+                    ctx.actor.id().ok_or(StoreError::Unauthorized)?,
+                ),
                 from: vec![done],
                 to_status: None,
                 project: None,

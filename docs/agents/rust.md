@@ -69,20 +69,37 @@ point a test at `~/.fleet-board`.
 ### Test binaries
 
 Every test binary is built, linked and scanned on every run, so the
-workspace keeps as few as it can: **12** today (`cargo test --workspace
---no-run` lists them). Each crate has at most one integration binary
+workspace keeps as few as it can (`cargo test --workspace --no-run` lists
+them). Each crate has at most one integration binary
 (`tests/it/main.rs` with a module per area, or the existing
 `board-http/tests/http.rs` and `boardd/tests/lifecycle.rs`), and a library
 or binary target links a unit-test binary only when it has unit tests:
 
 | Target | Test binary |
 |---|---|
-| `board-core`, `board-protocol`, `board-client`, `board-daemon`, `board-blob` libs | unit tests next to the code |
+| `board-core`, `board-protocol`, `board-client`, `board-daemon`, `board-blob`, `board-mcp` libs | unit tests next to the code |
 | `board` (CLI) binary | unit tests next to the code, plus `tests/it` |
 | `board-blob`, `board-daemon`, `board-store-sqlite` | `tests/it` |
 | `board-http` | `tests/http.rs`, which also holds `board-ui`'s asset-table tests |
 | `boardd` | `tests/lifecycle.rs` |
+| `board-store-postgres` | `tests/it`, built only with its `pg-tests` feature. It needs a disposable PostgreSQL server, so `cargo test --workspace` does not build it. |
 | `boardd` bin; `board-store`, `board-http`, `board-store-sqlite`, `board-ui` libs | none: `test = false` in their `Cargo.toml` |
+
+Run the `board-store-postgres` binary only against a disposable local
+PostgreSQL 17 server. Use a Unix socket or a loopback address. The test
+refuses other hosts and does not use TLS. Connect as a database superuser
+in `BOARD_TEST_POSTGRES_URL` so the fixture can create and remove schemas
+and login roles. Do not install statement auditing extensions on this
+server. The fixture generates passwords on the server and reads them in memory.
+
+Both `trust` and `scram-sha-256` authentication work. If the server uses
+password authentication, supply the superuser password through the
+connection variable. The fixture generates separate passwords for the
+migrator and runtime roles. Both roles connect to the database that the
+superuser connection opened, even if the connection omits `dbname`.
+
+`BOARD_TEST_POSTGRES_URL=<connection> cargo test --locked -p board-store-postgres --features pg-tests --test it`.
+The `postgres` CI job runs it against a service container.
 
 No crate has a doc example, so every library sets `doctest = false`; a crate
 that gains one removes that line.

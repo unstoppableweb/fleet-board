@@ -11,9 +11,9 @@ use anyhow::{Context as _, Result, anyhow, bail};
 use board_client::{AttachmentDownload, AttachmentUploaded, Client, ClientError, UploadAttachment};
 use board_core::{AttachmentId, AttachmentName, CommentBody, CommentId, IdempotencyKey, ItemRef};
 use board_protocol::rpc::{
-    AddCommentMethod, AddCommentParams, BackupMethod, BackupParams, DeleteAttachmentMethod,
-    DeleteAttachmentParams, DeliveryReportMethod, DeliveryReportParams, GetAttachmentMethod,
-    GetAttachmentParams, ListAttachmentsMethod, ListAttachmentsParams,
+    AddCommentParams, BackupMethod, BackupParams, DeleteAttachmentMethod, DeleteAttachmentParams,
+    DeliveryReportMethod, DeliveryReportParams, GetAttachmentMethod, GetAttachmentParams,
+    ListAttachmentsMethod, ListAttachmentsParams,
 };
 use board_protocol::{ApiError, ErrorCode};
 use serde_json::{Value, json};
@@ -793,6 +793,7 @@ pub(crate) async fn comment_add(app: &App, client: &Client, command: Comment) ->
         body,
         reply_to,
         if_version,
+        mentions_members_only,
         progress,
         owner_guard,
         attachments,
@@ -826,16 +827,9 @@ pub(crate) async fn comment_add(app: &App, client: &Client, command: Comment) ->
             reply_to,
             if_version,
             if_owner,
+            mentions_members_only,
         };
-        // A guarded comment checks `comment.if_version` on the connection
-        // that sends it, as `comment add` without attachments does.
-        let comment = if params.if_version.is_some() {
-            client
-                .call_checked::<AddCommentMethod>(params, crate::comment_if_version)
-                .await?
-        } else {
-            client.call::<AddCommentMethod>(params).await?
-        };
+        let comment = crate::add_comment(client, params).await?;
         let batch = UploadBatch {
             client,
             item: &item_ref,

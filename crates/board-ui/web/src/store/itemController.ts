@@ -10,6 +10,7 @@ import { readClearedRelation, readRelatedItem, relatedOf } from "../relations";
 import { notifyDraftsChanged } from "../navGuard";
 
 export const COMMENT_PAGE = 50;
+export const PROJECT_COMMENT_PAGE = 100;
 /**
  * Items remembered for the dependency rows (events during a read, and
  * dependencies the item's own events added): a task's dependency limit.
@@ -17,6 +18,7 @@ export const COMMENT_PAGE = 50;
  */
 export const MAX_DEPENDENCY_WATCH = 64;
 export const HISTORY_PAGE = 100;
+export const PROJECT_HISTORY_PAGE = 200;
 export const ATTACHMENT_PAGE = 100;
 /** Events held while the item is loading (they are replayed onto it, idempotently). */
 export const MAX_PENDING = 2000;
@@ -51,6 +53,9 @@ export interface ItemControllerOptions {
   clearTimer?: (handle: unknown) => void;
   /** The attachment routes; absent: the daemon has no `attachments` feature (nothing is listed). */
   attachments?: AttachmentTransport;
+  /** Override page sizes (default: 50/100 for tasks, 100/200 for projects). */
+  commentPage?: number;
+  historyPage?: number;
 }
 /** Board events that change a status set's names. */
 const STATUS_EVENTS = new Set(["status_created", "status_updated", "status_deleted", "statuses_reordered"]);
@@ -352,6 +357,8 @@ export class ItemController {
   private historyError: unknown = null;
   private attachmentsError: unknown = null;
   private readonly transport: AttachmentTransport | undefined;
+  private readonly commentPage: number | undefined;
+  private readonly historyPage: number | undefined;
   private uploading = 0;
   private failedLoad: unknown = null;
   /** The dependency-row re-read: none, one in flight, or one in flight with another owed after it. */
@@ -388,6 +395,16 @@ export class ItemController {
     this.setTimer = options.setTimer ?? ((fn, ms) => setTimeout(fn, ms));
     this.clearTimer = options.clearTimer ?? ((handle) => clearTimeout(handle as ReturnType<typeof setTimeout>));
     this.transport = options.attachments;
+    this.commentPage = options.commentPage;
+    this.historyPage = options.historyPage;
+  }
+
+  private commentLimit(): number {
+    return this.commentPage ?? (this.store.card?.kind === "project" ? PROJECT_COMMENT_PAGE : COMMENT_PAGE);
+  }
+
+  private historyLimit(): number {
+    return this.historyPage ?? (this.store.card?.kind === "project" ? PROJECT_HISTORY_PAGE : HISTORY_PAGE);
   }
 
   /** Whether the daemon offers attachments (the panel shows their section and controls). */
@@ -712,9 +729,9 @@ export class ItemController {
   }
 
   /**
-   * Requests the next comment page (the first one when none is loaded).
-   * Never rejects: a failure is kept in `commentsFailed` for a retry. A
-   * request from before a reload neither blocks nor applies.
+   * Requests the next (older) comment page (the newest page when none is
+   * loaded). Never rejects: a failure is kept in `commentsFailed` for a
+   * retry. A request from before a reload neither blocks nor applies.
    */
   async loadMoreComments(): Promise<void> {
     const list = this.store.comments;
@@ -725,20 +742,20 @@ export class ItemController {
     this.commentsError = null;
     this.store.touch();
     try {
-      const after = list.after;
-      const page = await this.call("list_comments", { item: id, limit: COMMENT_PAGE, after });
-      if (epoch === this.epoch && this.sameStore(page.cursor)) this.store.applyCommentsPage(page, after);
+      const after = list.next;
+      const page = await this.call("list_comments", { item: id, limit: this.commentLimit(), newest_first: true, ...(after === undefined ? {} : { after }) });
+      if (epoch === this.epoch && this.sameStore(page.cursor)) this.store.applyCommentsPage(page);
     } catch (error) {
       if (epoch === this.epoch && !this.disposed) this.commentsError = error;
     } finally {
       if (this.commentsEpoch === epoch) this.commentsEpoch = -1;
       this.store.touch();
     }
-    // Live comments overflowed while it paged: the completing page is read again.
-    if (epoch === this.epoch && list.repeating && this.commentsError === null) void this.loadMoreComments();
+    // Live comments overflowed before the first page landed: read the first page again.
+    if (epoch === this.epoch && list.reread && this.commentsError === null) void this.loadMoreComments();
   }
 
-  /** Requests the next history page; like `loadMoreComments`, never rejects. */
+  /** Requests the next (older) history page; like `loadMoreComments`, never rejects. */
   async loadMoreHistory(): Promise<void> {
     const list = this.store.history;
     const id = this.store.id;
@@ -748,17 +765,28 @@ export class ItemController {
     this.historyError = null;
     this.store.touch();
     try {
-      const after = list.after;
-      const page = await this.call("item_history", { item: id, limit: HISTORY_PAGE, after });
-      if (epoch === this.epoch && this.sameStore(page.cursor)) this.store.applyHistoryPage(page, after);
+      const after = list.next;
+      const page = await this.call("item_history", { item: id, limit: this.historyLimit(), newest_first: true, ...(after === undefined ? {} : { after }) });
+      if (epoch === this.epoch && this.sameStore(page.cursor)) this.store.applyHistoryPage(page);
     } catch (error) {
       if (epoch === this.epoch && !this.disposed) this.historyError = error;
     } finally {
       if (this.historyEpoch === epoch) this.historyEpoch = -1;
       this.store.touch();
     }
-    // Live events overflowed while it paged: the completing page is read again.
-    if (epoch === this.epoch && list.repeating && this.historyError === null) void this.loadMoreHistory();
+    // Live events overflowed before the first page landed: read the first page again.
+    if (epoch === this.epoch && list.reread && this.historyError === null) void this.loadMoreHistory();
+  }
+
+  /**
+   * Requests the next older page of history, and of comments too when the
+   * comment list still has older pages (`next`). Each list keeps its own
+   * in-flight guard and error state.
+   */
+  async loadOlder(): Promise<void> {
+    const tasks: Promise<void>[] = [this.loadMoreHistory()];
+    if (this.store.comments.next !== undefined) tasks.push(this.loadMoreComments());
+    await Promise.all(tasks);
   }
 
   /** Requests the next attachment page (the item's and its comments'); like `loadMoreComments`, never rejects. */
@@ -1146,7 +1174,7 @@ export class ItemController {
           epoch: () => this.epoch,
           idle: () => this.disposed || this.reloadPending,
           list: async (params) => {
-            const page = await ("root" in params ? this.call("list_thread", params) : this.call("list_comments", { ...params, item: this.requireId() }));
+            const page = await ("root" in params ? this.call("list_thread", params) : this.call("list_comments", { ...params, item: this.requireId(), newest_first: true }));
             return this.sameStore(page.cursor) ? page : undefined;
           },
           setTimer: this.setTimer,

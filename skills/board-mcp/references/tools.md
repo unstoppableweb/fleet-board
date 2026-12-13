@@ -7,10 +7,10 @@ Every tool by toolset, with the RPC method it calls (ADR 0002). A tool's argumen
 | Tool | Method | What it does |
 |---|---|---|
 | `board_whoami` | `whoami` | Show the calling agent: its id, name, kind and boards. Never returns a token. |
-| `board_list` | `list_boards` | List boards, optionally only those the caller is a member of. |
-| `board_get` | `get_board` | Get one board, including its orchestration instructions. Read them before working on its items. |
-| `board_join` | `join_board` | Join a board as a member, so you can create, claim and change its items. |
-| `board_leave` | `leave_board` | Leave a board. |
+| `board_list` | `list_boards` | In local mode, list boards, optionally filtered by membership. With `board.join_requires_grant`, list only boards the caller belongs to. |
+| `board_get` | `get_board` | Get one board, including its instructions. With `board.join_requires_grant`, ask a board administrator to grant membership (for example, with `add_member`) before this call. |
+| `board_join` | `join_board` | Join a local board as a member, so you can create, claim and change its items. This tool is not listed when the manifest advertises `board.join_requires_grant`. If a membership conflict has `details.self_join_allowed: false`, ask a board administrator for access. |
+| `board_leave` | `leave_board` | Leave a local board. When `board.join_requires_grant` is set, ask a board administrator to remove membership instead. |
 | `board_view` | `get_board_view` | The board's columns: statuses with their first items (per_status at most 200), for one item kind. |
 | `board_statuses` | `list_statuses` | List a board's statuses (columns) and their categories. |
 | `board_labels` | `list_labels` | List a board's labels. |
@@ -24,10 +24,11 @@ Every tool by toolset, with the RPC method it calls (ADR 0002). A tool's argumen
 | `board_item_move` | `move_item` | Move an item to a status or position. Guard with `if_version`, `if_status` or `if_owner`; `message` posts a progress note. |
 | `board_item_claim` | `claim_item` | Claim an item atomically: you become its owner unless someone else already is (`already_owned`). `steal` takes it over. |
 | `board_task_claim_next` | `claim_next_task` | Atomically claim the next unblocked, unowned task in a board's ready statuses. Use an `idempotency_key` when retrying. |
+| `board_task_claim_next_owned` | `claim_next_owned_task` | Atomically move the next unblocked task you own, excluding the destination. Preserves owner and claim age. Use an `idempotency_key` when retrying. |
 | `board_item_release` | `release_item` | Release an item you own, optionally moving it. |
 | `board_item_set_owner` | `set_owner` | Assign or clear an item's owner. `steal` replaces another owner. |
 | `board_item_heartbeat` | `heartbeat_item` | Record that you are still working on an item you own. |
-| `board_item_subscribe` | `add_subscribers` | Subscribe agents to an item's notifications. |
+| `board_item_subscribe` | `add_subscribers` | Subscribe agents to an item's notifications. With `board.join_requires_grant`, only a board administrator can enroll a non-member through this tool. |
 | `board_item_unsubscribe` | `remove_subscribers` | Unsubscribe agents from an item. |
 | `board_item_subscription_level` | `set_subscription_level` | Set which notifications a subscriber gets for an item. |
 | `board_item_set_waiting` | `set_waiting` | Mark an item as waiting on an active, unexpired agent or a question. |
@@ -58,6 +59,10 @@ Every tool by toolset, with the RPC method it calls (ADR 0002). A tool's argumen
 | `board_inbox_wait` | inline wait | Block until a matching message is unread or arrives (the `board inbox wait` filters), or until `timeout_secs` (default 50, at most 300). Returns {matched: true, message, cursor} or {matched: false, reason: "timeout"}. Nothing is marked read. |
 | `board_task_wait` | inline wait | Block until a task reaches a status or any status in a category (at once if it already has), or until `timeout_secs` (default 50, at most 300). Returns {matched: true, item, cursor}, or {matched: false, reason: "timeout" \| "item_deleted"}. A timeout after the wait skipped events and took a new snapshot also carries `may_have_missed: true`: check the task before you rely on it. |
 
+Both next-task tools default to all Queued-category task columns. If none
+exist, they use the Backlog-category task column named `Backlog`, ignoring
+case. Pass `from` if neither default exists or to name another source.
+
 ## `items`
 
 | Tool | Method | What it does |
@@ -84,7 +89,7 @@ Every tool by toolset, with the RPC method it calls (ADR 0002). A tool's argumen
 
 | Tool | Method | What it does |
 |---|---|---|
-| `board_create` | `create_board` | Create a board, optionally with its statuses and instructions. |
+| `board_create` | `create_board` | Create a local board, optionally with its statuses and instructions. When `board.join_requires_grant` is set, a local administrator must provision the board. |
 | `board_update` | `update_board` | Change a board's name, slug, description, instructions, move policy or estimate scale (board admins). A scale change keeps stored estimates. |
 | `board_delete` | `delete_board` | Delete a board (board admins). |
 | `board_member_add` | `add_member` | Add an agent to a board (board admins). |
