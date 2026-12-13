@@ -2563,9 +2563,9 @@ pub mod test_support {
         /// A pause of the next `/mcp` wake scan before its grant watch and
         /// its grant snapshot.
         wake_grants: std::sync::Mutex<Option<ReplyHold>>,
-        /// A pause of the next `/mcp` wake scan that reads to the end of the
-        /// log, after its last read and before it keeps its position.
-        wake_end: std::sync::Mutex<Option<ReplyHold>>,
+        /// A pause of the next `/mcp` wake scan after its head read and
+        /// before its first read.
+        wake_after_head: std::sync::Mutex<Option<ReplyHold>>,
         /// Hears each read of each `/mcp` wake scan.
         wake_reads: std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedSender<McpWakeRead>>>,
         /// First-run replies that this server's request guard withheld.
@@ -2610,7 +2610,7 @@ pub mod test_support {
                     wake_scan: std::sync::Mutex::new(None),
                     wake_reads: std::sync::Mutex::new(None),
                     wake_grants: std::sync::Mutex::new(None),
-                    wake_end: std::sync::Mutex::new(None),
+                    wake_after_head: std::sync::Mutex::new(None),
                     withheld: std::sync::atomic::AtomicU64::new(0),
                     unread_fault: std::sync::atomic::AtomicBool::new(false),
                 }),
@@ -2725,22 +2725,21 @@ pub mod test_support {
             Self::held(&self.wake_grants).await;
         }
 
-        /// Pauses the next `/mcp` wake scan that reads to the end of the log
-        /// with no row for the caller, once, inside the stream's log watch:
-        /// after its last read and before it keeps its position. As
+        /// Pauses the next `/mcp` wake scan, once, inside the stream's log
+        /// watch: after its head read and before its first read. As
         /// [`Self::hold_next_reply`].
         #[must_use]
-        pub fn pause_next_wake_end(
+        pub fn pause_next_wake_after_head(
             &self,
         ) -> (
             tokio::sync::oneshot::Receiver<()>,
             tokio::sync::oneshot::Sender<()>,
         ) {
-            Self::arm(&self.wake_end)
+            Self::arm(&self.wake_after_head)
         }
 
-        pub(crate) async fn at_wake_end(&self) {
-            Self::held(&self.wake_end).await;
+        pub(crate) async fn at_wake_after_head(&self) {
+            Self::held(&self.wake_after_head).await;
         }
 
         /// Reports each read of each `/mcp` wake scan after this call, in
@@ -3087,7 +3086,7 @@ mod test_support {
             match *self {}
         }
 
-        pub(crate) fn at_wake_end(&self) -> std::future::Ready<()> {
+        pub(crate) fn at_wake_after_head(&self) -> std::future::Ready<()> {
             match *self {}
         }
     }

@@ -2202,6 +2202,9 @@ impl Backend for HttpBackend {
                 } else {
                     None
                 };
+                if let Some(hold) = &self.hold {
+                    hold.at_wake_after_head().await;
+                }
                 let mut position = saved.unwrap_or(after);
                 let read = loop {
                     let read = self
@@ -2239,19 +2242,13 @@ impl Backend for HttpBackend {
                         _ => break read,
                     }
                 };
-                let end = matches!(
-                    &read,
-                    Ok(page) if page.events.is_empty() && page.continuation.is_none()
-                );
-                if end && let Some(hold) = &self.hold {
-                    hold.at_wake_end().await;
-                }
                 // A scan that reads every row up to the end of the log keeps
                 // the head as its position, when the head is not before the
                 // durable position that the scan resumed after. That
                 // position is never before the watch's own.
-                if end
-                    && let Ok(page) = &read
+                if let Ok(page) = &read
+                    && page.events.is_empty()
+                    && page.continuation.is_none()
                     && let Some(head) = head
                     && head.store_id == page.durable_after.store_id
                     && head.seq >= page.durable_after.seq
