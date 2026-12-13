@@ -384,48 +384,112 @@ pub fn two_writers_keep_one_event_order(new: NewFixture<'_>) -> TestResult {
     })
 }
 
-/// A queued delegate write uses the credential time after it acquires the lock.
-pub fn queued_delegate_write_checks_expiry(new: NewFixture<'_>) -> TestResult {
-    use std::time::Duration;
+/// An administrator session that holds the workspace write lock row, and
+/// a second session that observes the runtime role waiting on it.
+struct WorkspaceWriteBlocker {
+    locker: Arc<Mutex<postgres::Client>>,
+    observer: Arc<Mutex<postgres::Client>>,
+    lock: String,
+    waiting: String,
+}
 
+impl WorkspaceWriteBlocker {
+    fn new(workspace: &Fixture) -> Result<Self, Box<dyn Error>> {
+        let mut locker = workspace.admin.connect(NoTls)?;
+        let blocker: i32 = locker
+            .query_one("SELECT pg_backend_pid()", &[])?
+            .try_get(0)?;
+        let role = workspace.runtime.get_user().ok_or("no runtime user")?;
+        Ok(Self {
+            locker: Arc::new(Mutex::new(locker)),
+            observer: Arc::new(Mutex::new(workspace.admin.connect(NoTls)?)),
+            waiting: format!(
+                "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE usename='{role}' \
+                 AND {blocker}=ANY(pg_blocking_pids(pid)))"
+            ),
+            lock: format!(
+                "BEGIN; SELECT true FROM {}.settings WHERE key='{}' FOR UPDATE",
+                workspace.schema,
+                super::db::WRITE_LOCK,
+            ),
+        })
+    }
+
+    /// Holds the workspace write lock until `expiry` passes while `write`
+    /// waits for it. The blocking clients stay with `self` and drop outside
+    /// the runtime.
+    async fn hold_through_expiry<T>(
+        &self,
+        expiry: Timestamp,
+        write: impl Future<Output = T>,
+    ) -> Result<T, Box<dyn Error>> {
+        use std::time::Duration;
+
+        assert!(as_admin(&self.locker, self.lock.clone()).await?);
+        let (written, unlocked) = tokio::join!(write, async {
+            let waited = tokio::time::timeout(Duration::from_secs(2), async {
+                while !as_admin(&self.observer, self.waiting.clone()).await? {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                let observed = Timestamp::now();
+                if observed >= expiry {
+                    return Err("delegate expires before the lock wait is observed".into());
+                }
+                Ok::<_, Box<dyn Error>>(observed)
+            })
+            .await;
+            if let Ok(Ok(observed)) = &waited {
+                let remaining = u64::try_from(expiry.0 - observed.0)?;
+                tokio::time::sleep(Duration::from_millis(remaining + 1)).await;
+            }
+            let unlocked = as_admin(&self.locker, "ROLLBACK".into()).await;
+            waited??;
+            assert!(
+                Timestamp::now() >= expiry,
+                "delegate expires during the lock wait"
+            );
+            unlocked
+        });
+        unlocked?;
+        Ok(written)
+    }
+}
+
+/// Registers a delegate of `parent` whose credential expires in about
+/// three seconds.
+async fn register_delegate_near_expiry(
+    store: &PgStore,
+    parent: board_core::AgentId,
+    digest: TokenDigest,
+) -> Result<board_core::Agent, Box<dyn Error>> {
+    Ok(store
+        .register_agent(
+            &admin(Timestamp::now().0 - 57_000),
+            NewAgent {
+                name: AgentName::parse("queued-delegate")?,
+                parent: Some(board_core::AgentLookup::Id(parent)),
+                ttl_secs: Some(60),
+                kind: AgentKind::Agent,
+                display_name: None,
+                harness: None,
+                harness_ref: None,
+                delivery_channels: Vec::new(),
+            },
+            digest,
+        )
+        .await?
+        .value)
+}
+
+/// A queued delegate write checks credential expiry under the workspace lock.
+pub fn queued_delegate_write_checks_expiry(new: NewFixture<'_>) -> TestResult {
     let (workspace, store) = workspace(new)?;
-    let mut locker = workspace.admin.connect(NoTls)?;
-    let blocker: i32 = locker
-        .query_one("SELECT pg_backend_pid()", &[])?
-        .try_get(0)?;
-    let locker = Arc::new(Mutex::new(locker));
-    let observer = Arc::new(Mutex::new(workspace.admin.connect(NoTls)?));
-    let role = workspace.runtime.get_user().ok_or("no runtime user")?;
-    let waiting = format!(
-        "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE usename='{role}' \
-         AND {blocker}=ANY(pg_blocking_pids(pid)))"
-    );
-    let lock = format!(
-        "BEGIN; SELECT true FROM {}.settings WHERE key='{}' FOR UPDATE",
-        workspace.schema,
-        super::db::WRITE_LOCK,
-    );
+    let blocker = WorkspaceWriteBlocker::new(&workspace)?;
     run(async {
         let parent = agent(&store, "expiry-parent").await?;
         let parent_id = parent.actor.id().ok_or(StoreError::Unauthorized)?;
         let digest = TokenDigest::new([81; 32]);
-        let delegate = store
-            .register_agent(
-                &admin(Timestamp::now().0 - 57_000),
-                NewAgent {
-                    name: AgentName::parse("queued-delegate")?,
-                    parent: Some(board_core::AgentLookup::Id(parent_id)),
-                    ttl_secs: Some(60),
-                    kind: AgentKind::Agent,
-                    display_name: None,
-                    harness: None,
-                    harness_ref: None,
-                    delivery_channels: Vec::new(),
-                },
-                digest,
-            )
-            .await?
-            .value;
+        let delegate = register_delegate_near_expiry(&store, parent_id, digest).await?;
         let expiry = delegate.expires_at.ok_or("delegate expiry missing")?;
         let before = store.head().await?;
         let ctx = WriteCtx {
@@ -447,39 +511,51 @@ pub fn queued_delegate_write_checks_expiry(new: NewFixture<'_>) -> TestResult {
             .update_agent(&simulated_expiry, delegate.id, patch.clone())
             .await;
         expect!(future_write, Err(StoreError::Unauthorized));
-        assert!(as_admin(&locker, lock).await?);
-        let (written, unlocked) =
-            tokio::join!(store.update_agent(&ctx, delegate.id, patch), async {
-                let waited = tokio::time::timeout(Duration::from_secs(2), async {
-                    while !as_admin(&observer, waiting.clone()).await? {
-                        tokio::time::sleep(Duration::from_millis(10)).await;
-                    }
-                    let observed = Timestamp::now();
-                    if observed >= expiry {
-                        return Err("delegate expires before the lock wait is observed".into());
-                    }
-                    Ok::<_, Box<dyn Error>>(observed)
-                })
-                .await;
-                if let Ok(Ok(observed)) = &waited {
-                    let remaining = u64::try_from(expiry.0 - observed.0)?;
-                    tokio::time::sleep(Duration::from_millis(remaining + 1)).await;
-                }
-                let unlocked = as_admin(&locker, "ROLLBACK".into()).await;
-                waited??;
-                assert!(
-                    Timestamp::now() >= expiry,
-                    "delegate expires during the lock wait"
-                );
-                unlocked
-            });
-        unlocked?;
+        let written = blocker
+            .hold_through_expiry(expiry, store.update_agent(&ctx, delegate.id, patch))
+            .await?;
         expect!(written, Err(StoreError::Unauthorized));
         assert_eq!(store.head().await?, before);
         let current = store
             .get_agent(&board_core::AgentLookup::Id(delegate.id))
             .await?;
         assert_eq!(current, delegate);
+        Ok(())
+    })
+}
+
+/// Admin eligibility uses the time under the workspace lock.
+pub fn queued_demotion_checks_backup_admin_expiry(new: NewFixture<'_>) -> TestResult {
+    use board_core::{AgentLookup, BoardRole};
+
+    let (workspace, store) = workspace(new)?;
+    let blocker = WorkspaceWriteBlocker::new(&workspace)?;
+    run(async {
+        let mut owner = agent(&store, "last-admin-owner").await?;
+        let board = store_board(&store, &owner, "queued-demotion").await?;
+        let owner_id = owner.actor.id().ok_or(StoreError::Unauthorized)?;
+        let delegate =
+            register_delegate_near_expiry(&store, owner_id, TokenDigest::new([82; 32])).await?;
+        let expiry = delegate.expires_at.ok_or("delegate expiry missing")?;
+        owner.now = Timestamp::now();
+        store
+            .add_member(
+                &owner,
+                board,
+                AgentLookup::Id(delegate.id),
+                Some(BoardRole::Admin),
+            )
+            .await?;
+        let before = store.list_members(board, PageRequest::first()).await?;
+        let demoted = blocker
+            .hold_through_expiry(
+                expiry,
+                store.set_member_role(&owner, board, AgentLookup::Id(owner_id), BoardRole::Member),
+            )
+            .await?;
+        expect!(demoted, Err(StoreError::Conflict(ConflictReason::LastAdmin { board: denied })) if *denied == board);
+        let after = store.list_members(board, PageRequest::first()).await?;
+        assert_eq!(after, before);
         Ok(())
     })
 }

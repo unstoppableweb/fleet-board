@@ -2593,11 +2593,11 @@ fn guard_last_admin_change(
         .conn
         .query_row(
             "SELECT state='active' AND (expires_at IS NULL OR expires_at>?) FROM agents WHERE id=?",
-            params![m.ctx.now.0, agent.to_string()],
+            params![m.now_at_write.0, agent.to_string()],
             |row| row.get(0),
         )
         .map_err(db::error)?;
-    if target_is_active && active_admin_count(m.conn, board, m.ctx.now)? <= 1 {
+    if target_is_active && active_admin_count(m.conn, board, m.now_at_write)? <= 1 {
         return Err(StoreError::Conflict(ConflictReason::LastAdmin { board }));
     }
     Ok(())
@@ -2683,14 +2683,14 @@ fn promote_admins_after_disable(m: &mut Mutation<'_>, disabled: AgentId) -> Resu
         .collect::<Result<Vec<_>>>()?
     };
     for board in boards {
-        if active_admin_count(m.conn, board, m.ctx.now)? != 0 {
+        if active_admin_count(m.conn, board, m.now_at_write)? != 0 {
             continue;
         }
         let successor: Option<String> = m
             .conn
             .query_row(
                 "SELECT m.agent_id FROM board_members m JOIN agents a ON a.id=m.agent_id WHERE m.board_id=? AND a.state='active' AND (a.expires_at IS NULL OR a.expires_at>?) ORDER BY m.joined_at,m.agent_id LIMIT 1",
-                params![board.to_string(), m.ctx.now.0],
+                params![board.to_string(), m.now_at_write.0],
                 |row| row.get(0),
             )
             .optional()

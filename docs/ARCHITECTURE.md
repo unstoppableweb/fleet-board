@@ -3474,7 +3474,15 @@ fn feed(&self) -> EventFeed;
      reader. For wiki writes and board deletes, sample it after acquiring the
      writer. Check expiry against the later of that time and the request
      timestamp. This prevents a request that waited for a connection from
-     returning wiki text or counts, applying an edit, or replaying after expiry;
+     returning wiki text or counts, applying an edit, or replaying after expiry.
+     The last-admin guard and admin promotion use the same rule in both
+     backends. After the backend acquires the workspace write lock (the
+     SQLite writer transaction, the PostgreSQL workspace lock row), it
+     counts active admins at `ctx.now.max(Timestamp::now())`. A removal or
+     demotion that waits for the lock while a backup admin expires counts
+     that admin as inactive. The PostgreSQL backend checks the credential
+     expiry of every authenticated write at the same time. The SQLite
+     backend checks it at `ctx.now`;
   8. snapshot reads (`get_board_view`, lists) return the cursor they are
      consistent with.
 - **Conformance suite.** `board_store::conformance::run_all(factory)` and

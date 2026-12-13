@@ -191,11 +191,18 @@ pub(super) fn guard_departure(m: &mut Mutation<'_, '_>, board: BoardId, id: Agen
     Ok(())
 }
 
+/// The time for active-agent checks: the later of the request time and the
+/// clock read under the workspace write lock.
+fn effective_now(m: &Mutation<'_, '_>) -> Timestamp {
+    m.ctx.now.max(Timestamp::now())
+}
+
 fn guard_last_admin(m: &mut Mutation<'_, '_>, board: BoardId, member: &BoardMember) -> Result<()> {
+    let effective_now = effective_now(m);
     if member.role == BoardRole::Admin && m.c.flag(
         &format!("SELECT EXISTS(SELECT 1 {MEMBER_ROWS} WHERE m.board_id=$1 AND a.id=$3 AND {ACTIVE}) \
          AND NOT EXISTS(SELECT 1 {MEMBER_ROWS} WHERE m.board_id=$1 AND a.id<>$3 AND m.role='admin' AND {ACTIVE})"),
-        &[&board.to_string(), &m.ctx.now.0, &member.agent.id.to_string()],
+        &[&board.to_string(), &effective_now.0, &member.agent.id.to_string()],
     )? {
         return Err(StoreError::Conflict(ConflictReason::LastAdmin { board }));
     }
@@ -356,12 +363,13 @@ pub(super) fn agent_boards(
 }
 
 pub(super) fn promote_admins(m: &mut Mutation<'_, '_>, id: AgentId) -> Result<()> {
+    let effective_now = effective_now(m);
     for board in agent_boards(&mut m.c, id, true)? {
         let successor = m.c.opt(
             &format!("SELECT a.data,m.joined_at,m.role {MEMBER_ROWS} WHERE m.board_id=$1 AND {ACTIVE} \
              AND NOT EXISTS(SELECT 1 {MEMBER_ROWS} WHERE m.board_id=$1 AND m.role='admin' AND {ACTIVE}) \
              ORDER BY m.joined_at,m.agent_id LIMIT 1"),
-            &[&board.to_string(), &m.ctx.now.0],
+            &[&board.to_string(), &effective_now.0],
         )?;
         if let Some(row) = successor {
             change_role(m, board, member_row(&row, None)?, BoardRole::Admin, true)?;
