@@ -319,7 +319,7 @@ pub(super) fn write_once<T: Serialize>(
             .ok_or_else(|| StoreError::Internal("write lock row missing".into()))?;
     }
     same_workspace(&mut c, store_id)?;
-    authorize_write(&mut c, ctx)?;
+    let now_at_write = authorize_write(&mut c, ctx)?;
     // Retention uses the caller's time and runs before the replay lookup,
     // so an expired key can be used again.
     c.exec(
@@ -358,6 +358,7 @@ pub(super) fn write_once<T: Serialize>(
         let mut m = Mutation {
             c,
             ctx,
+            now_at_write,
             events: Vec::new(),
             admin_grants_only,
             checked_boards: Vec::new(),
@@ -399,16 +400,18 @@ pub(super) fn write_once<T: Serialize>(
 }
 
 /// The same transaction checks the credential and applies the write, so a
-/// request cannot outlive the token it was sent with.
-pub(crate) fn authorize_write(c: &mut Conn<'_, '_>, ctx: &WriteCtx) -> Result<()> {
+/// request cannot outlive the token it was sent with. Returns the time of
+/// the write's eligibility checks: the later of the request time and the
+/// clock read under the workspace write lock.
+pub(crate) fn authorize_write(c: &mut Conn<'_, '_>, ctx: &WriteCtx) -> Result<Timestamp> {
+    let authorize_at = ctx.now.max(Timestamp::now());
     let board_core::ActorRef::Agent {
         agent,
         token_digest,
     } = &ctx.actor
     else {
-        return Ok(());
+        return Ok(authorize_at);
     };
-    let authorize_at = ctx.now.max(Timestamp::now());
     let valid = c.flag(
         "SELECT EXISTS(SELECT 1 FROM @.agents WHERE id=$1 AND state='active' AND token_sha256=$2 \
          AND (expires_at IS NULL OR expires_at>$3))",
@@ -419,7 +422,7 @@ pub(crate) fn authorize_write(c: &mut Conn<'_, '_>, ctx: &WriteCtx) -> Result<()
         ],
     )?;
     if valid {
-        Ok(())
+        Ok(authorize_at)
     } else {
         Err(StoreError::Unauthorized)
     }
@@ -461,6 +464,10 @@ fn replay(c: &mut Conn<'_, '_>, ctx: &WriteCtx) -> Result<Option<Outcome>> {
 pub(crate) struct Mutation<'a, 'c> {
     pub(crate) c: Conn<'a, 'c>,
     pub(crate) ctx: &'a WriteCtx,
+    /// The time of active-agent and expiry checks: `ctx.now.max` of the
+    /// clock read under the workspace write lock. Recorded timestamps use
+    /// `ctx.now`.
+    pub(crate) now_at_write: Timestamp,
     pub(crate) events: Vec<Arc<Event>>,
     /// Board grants checked by the operation, with `true` for admin checks.
     pub(crate) admin_grants_only: bool,

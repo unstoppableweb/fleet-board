@@ -18052,15 +18052,20 @@ async fn poll_once<F: std::future::Future + ?Sized>(mut future: std::pin::Pin<&m
     .await;
 }
 
-/// Writes with a request time before a delegate expiry run after the writer
-/// clock passes it: credential and admin checks use the writer clock.
+/// Writes queue behind a held writer while the writer clock is before a
+/// delegate expiry. The clock then passes the expiry, and the writer runs
+/// them: credential, admin, member and parent checks use the writer clock.
 #[tokio::test(flavor = "multi_thread")]
 async fn queued_writes_check_expiry_at_the_writer_clock() -> TestResult {
     use board_core::{AgentLookup, AgentPatch, BoardRole, ConflictReason};
+    use std::future::Future;
     use std::sync::atomic::{AtomicI64, Ordering};
+    use std::sync::{Mutex, mpsc};
 
     let dir = tempfile::tempdir()?;
-    let store = SqliteStore::open(&dir.path().join("writer-clock-expiry.db"))?;
+    let store = Arc::new(SqliteStore::open(
+        &dir.path().join("writer-clock-expiry.db"),
+    )?);
     let clock = Arc::new(AtomicI64::new(10_000));
     let reader = Arc::clone(&clock);
     test_support::set_writer_clock(
@@ -18138,39 +18143,107 @@ async fn queued_writes_check_expiry_at_the_writer_clock() -> TestResult {
         .board
         .id;
     store.join_board(&member_ctx, handoff).await?;
+    let third = store
+        .create_board(&owner_ctx, board("clock-third")?)
+        .await?
+        .value
+        .board
+        .id;
 
-    // The backup expires at 70 000. The request times stay at 10 000.
-    clock.store(80_000, Ordering::SeqCst);
+    // The next commit holds the writer thread until the test releases it.
+    let (entered, held) = mpsc::channel::<()>();
+    let (release, released) = mpsc::channel::<()>();
+    let gate = Arc::new(Mutex::new(Some((entered, released))));
+    {
+        let gate = Arc::clone(&gate);
+        test_support::set_commit_probe(
+            &store,
+            Some(Arc::new(move |_, _| {
+                let taken = gate.lock().ok().and_then(|mut slot| slot.take());
+                if let Some((entered, released)) = taken {
+                    let _ = entered.send(());
+                    let _ = released.recv();
+                }
+            })),
+        );
+    }
+    let holder = {
+        let (store, ctx) = (Arc::clone(&store), owner_ctx.clone());
+        tokio::spawn(async move {
+            store
+                .update_agent(
+                    &ctx,
+                    owner,
+                    AgentPatch {
+                        display_name: Some(Some("holds the writer".into())),
+                        ..Default::default()
+                    },
+                )
+                .await
+        })
+    };
+    tokio::task::spawn_blocking(move || held.recv()).await??;
     let before = store.head().await?;
-    let late = store
-        .update_agent(
-            &backup_ctx,
-            backup,
-            AgentPatch {
-                display_name: Some(Some("too late".into())),
-                ..Default::default()
-            },
-        )
+    let child = NewAgent {
+        name: AgentName::parse("clock-child")?,
+        parent: Some(AgentLookup::Id(backup)),
+        ttl_secs: Some(60),
+        kind: AgentKind::Agent,
+        display_name: None,
+        harness: None,
+        harness_ref: None,
+        delivery_channels: Vec::new(),
+    };
+    let (late, demoted, removed, added, registered) = {
+        let queued = async {
+            tokio::join!(
+                store.update_agent(
+                    &backup_ctx,
+                    backup,
+                    AgentPatch {
+                        display_name: Some(Some("too late".into())),
+                        ..Default::default()
+                    },
+                ),
+                store.set_member_role(
+                    &owner_ctx,
+                    shared,
+                    AgentLookup::Id(owner),
+                    BoardRole::Member,
+                ),
+                store.remove_member(&local, handoff, AgentLookup::Id(backup), false),
+                store.add_member(&owner_ctx, third, AgentLookup::Id(backup), None),
+                store.register_agent(&local, child, TokenDigest::new([94; 32])),
+            )
+        };
+        let mut queued = std::pin::pin!(queued);
+        // One poll sends each write to the writer queue, at writer clock
+        // 10 000.
+        std::future::poll_fn(|cx| {
+            assert!(queued.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        })
         .await;
+        // The backup expires at 70 000. The request times stay at 10 000.
+        clock.store(80_000, Ordering::SeqCst);
+        release.send(())?;
+        holder.await??;
+        queued.await
+    };
+    test_support::set_commit_probe(&store, None);
     assert!(matches!(late, Err(StoreError::Unauthorized)), "{late:?}");
-    let demoted = store
-        .set_member_role(
-            &owner_ctx,
-            shared,
-            AgentLookup::Id(owner),
-            BoardRole::Member,
-        )
-        .await;
     assert!(
         matches!(&demoted, Err(StoreError::Conflict(ConflictReason::LastAdmin { board })) if *board == shared),
         "{demoted:?}"
     );
-    let removed = store
-        .remove_member(&local, handoff, AgentLookup::Id(backup), false)
-        .await;
     assert!(
         matches!(&removed, Err(StoreError::Conflict(ConflictReason::LastAdmin { board })) if *board == handoff),
         "{removed:?}"
+    );
+    assert!(matches!(added, Err(StoreError::Invalid(_))), "{added:?}");
+    assert!(
+        matches!(registered, Err(StoreError::Invalid(_))),
+        "{registered:?}"
     );
     assert_eq!(
         store.head().await?,

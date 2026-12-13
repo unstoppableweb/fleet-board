@@ -215,7 +215,7 @@ fn resolve_mention_target(
     let Some((data, state, expires_at)) = row else {
         return Ok(Err(board_core::UnresolvedMentionReason::Unknown));
     };
-    if state != "active" || expires_at.is_some_and(|at| at <= m.ctx.now.0) {
+    if state != "active" || expires_at.is_some_and(|at| at <= m.now_at_write.0) {
         return Ok(Err(board_core::UnresolvedMentionReason::Disabled));
     }
     let agent: board_core::Agent = db::decode(&data)?;
@@ -1465,7 +1465,7 @@ fn copy_duplicate_subscribers(
             continue;
         }
         let reason =
-            if agent_is_active(m.conn, candidate.id, m.ctx.now)? {
+            if agent_is_active(m.conn, candidate.id, m.now_at_write)? {
                 let is_member: bool = m
                 .conn
                 .query_row(
@@ -2999,7 +2999,9 @@ fn move_item_board(
         }
         let agent: board_core::Agent = db::one(m.conn, "agents", agent_id, "agent")?;
         if agent.state != board_core::AgentState::Active
-            || agent.expires_at.is_some_and(|expires| expires <= m.ctx.now)
+            || agent
+                .expires_at
+                .is_some_and(|expires| expires <= m.now_at_write)
         {
             continue;
         }
@@ -3904,7 +3906,7 @@ impl Store for SqliteStore {
             let parent = new
                 .parent
                 .as_ref()
-                .map(|lookup| resolve_parent(m.conn, lookup, m.ctx.now))
+                .map(|lookup| resolve_parent(m.conn, lookup, m.now_at_write))
                 .transpose()?;
             let expires_at = new
                 .ttl_secs
@@ -4986,7 +4988,7 @@ impl Store for SqliteStore {
             if agent_record.state != board_core::AgentState::Active
                 || agent_record
                     .expires_at
-                    .is_some_and(|expires_at| expires_at <= m.ctx.now)
+                    .is_some_and(|expires_at| expires_at <= m.now_at_write)
             {
                 return Err(StoreError::Invalid(
                     "only active agents can be added".into(),

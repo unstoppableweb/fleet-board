@@ -710,11 +710,12 @@ pub async fn delegate_expiry_contract(store: Arc<dyn Store>) -> CaseResult {
     Ok(())
 }
 
-/// Writes check credential expiry and admin eligibility at the later of the
-/// request time and the store clock under the write lock. Each request time
-/// here is before the delegate expiry, and each store clock read is after
-/// it. An expired admin that the sweep has not disabled keeps its admin
-/// role until the sweep hands the role to an active member.
+/// Writes check credential expiry, admin eligibility, member adds and
+/// delegate parents at the later of the request time and the store clock
+/// under the write lock. Each request time here is before the delegate
+/// expiry, and each store clock read is after it. An expired admin that the
+/// sweep has not disabled keeps its admin role until the sweep hands the
+/// role to an active member.
 pub async fn write_time_expiry_contract(store: Arc<dyn Store>) -> CaseResult {
     use board_core::BoardRole;
     // Setup time before the delegate expires.
@@ -775,6 +776,12 @@ pub async fn write_time_expiry_contract(store: Arc<dyn Store>) -> CaseResult {
         .board
         .id;
     store.join_board(&member, handoff).await?;
+    let third = store
+        .create_board(&owner, board_input("write-time-third", None)?)
+        .await?
+        .value
+        .board
+        .id;
     if Timestamp::now() >= expires_at {
         return Err(StoreError::Internal(
             "the setup took longer than the delegate lifetime".into(),
@@ -826,6 +833,23 @@ pub async fn write_time_expiry_contract(store: Arc<dyn Store>) -> CaseResult {
     assert!(
         matches!(&demoted, Err(StoreError::Conflict(ConflictReason::LastAdmin { board })) if *board == handoff),
         "an expired sole admin keeps its role until the sweep: {demoted:?}"
+    );
+    let added = store
+        .add_member(&owner, third, AgentLookup::Id(delegate.id), None)
+        .await;
+    assert!(
+        matches!(added, Err(StoreError::Invalid(_))),
+        "an expired agent is not added: {added:?}"
+    );
+    let mut child = new_agent("write-time-child")?;
+    child.parent = Some(AgentLookup::Id(delegate.id));
+    child.ttl_secs = Some(60);
+    let registered = store
+        .register_agent(&local, child, TokenDigest::new([68; 32]))
+        .await;
+    assert!(
+        matches!(registered, Err(StoreError::Invalid(_))),
+        "an expired agent is not a parent: {registered:?}"
     );
     assert_eq!(
         store.head().await?,

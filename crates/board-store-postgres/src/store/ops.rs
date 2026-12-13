@@ -90,7 +90,7 @@ pub(crate) fn register_agent(
     let parent = new
         .parent
         .as_ref()
-        .map(|lookup| agents::resolve_parent(&mut m.c, lookup, m.ctx.now))
+        .map(|lookup| agents::resolve_parent(&mut m.c, lookup, m.now_at_write))
         .transpose()?;
     let expires_at = new
         .ttl_secs

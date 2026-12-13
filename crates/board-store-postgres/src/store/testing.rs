@@ -560,6 +560,53 @@ pub fn queued_demotion_checks_backup_admin_expiry(new: NewFixture<'_>) -> TestRe
     })
 }
 
+/// A queued member add and a queued delegate registration check the target
+/// and the parent at the time under the workspace lock.
+pub fn queued_add_and_registration_check_expiry(new: NewFixture<'_>) -> TestResult {
+    use board_core::{AgentLookup, BoardRole};
+
+    let (workspace, store) = workspace(new)?;
+    let blocker = WorkspaceWriteBlocker::new(&workspace)?;
+    run(async {
+        let mut owner = agent(&store, "eligibility-owner").await?;
+        let owner_id = owner.actor.id().ok_or(StoreError::Unauthorized)?;
+        let board = store_board(&store, &owner, "queued-add").await?;
+        let delegate =
+            register_delegate_near_expiry(&store, owner_id, TokenDigest::new([84; 32])).await?;
+        let expiry = delegate.expires_at.ok_or("delegate expiry missing")?;
+        owner.now = Timestamp::now();
+        let local = admin(Timestamp::now().0);
+        let child = NewAgent {
+            name: AgentName::parse("queued-child")?,
+            parent: Some(AgentLookup::Id(delegate.id)),
+            ttl_secs: Some(60),
+            kind: AgentKind::Agent,
+            display_name: None,
+            harness: None,
+            harness_ref: None,
+            delivery_channels: Vec::new(),
+        };
+        let before = store.head().await?;
+        let (added, registered) = blocker
+            .hold_through_expiry(expiry, async {
+                tokio::join!(
+                    store.add_member(
+                        &owner,
+                        board,
+                        AgentLookup::Id(delegate.id),
+                        Some(BoardRole::Member),
+                    ),
+                    store.register_agent(&local, child, TokenDigest::new([85; 32])),
+                )
+            })
+            .await?;
+        expect!(added, Err(StoreError::Invalid(_)));
+        expect!(registered, Err(StoreError::Invalid(_)));
+        assert_eq!(store.head().await?, before);
+        Ok(())
+    })
+}
+
 /// A queued removal of a sole admin that expires during the lock wait keeps
 /// the admin role, and the sweep hands the role to an active member.
 pub fn queued_removal_keeps_expired_sole_admin(new: NewFixture<'_>) -> TestResult {

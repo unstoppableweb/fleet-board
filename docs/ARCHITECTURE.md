@@ -3480,7 +3480,9 @@ fn feed(&self) -> EventFeed;
      transaction, the PostgreSQL workspace lock row), it reads the store
      clock. It checks credential expiry at `ctx.now.max(now_at_write)`,
      the later of the request time and that clock read. The last-admin
-     guard and admin promotion count active admins at the same time. A
+     guard, admin promotion and the active-agent checks of a write (a
+     member add, a delegate parent) use the same time. Recorded
+     timestamps keep `ctx.now`. A
      write that waits for the lock while its credential or a backup admin
      expires sees the expiry. An expired admin that the sweep has not
      disabled still holds its role. The guard refuses to remove or demote
