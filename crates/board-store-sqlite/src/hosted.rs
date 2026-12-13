@@ -28,8 +28,13 @@ struct Ledger {
     payload: Value,
 }
 
+/// Whether a stored result is a hosted ledger (its payload and its proof).
+pub(crate) fn is_ledger(result: &Value) -> bool {
+    result.get("hosted_scope").is_some() && result.get("payload").is_some()
+}
+
 pub(crate) fn payload(result: &mut Value) -> &mut Value {
-    if result.get("hosted_scope").is_some() && result.get("payload").is_some() {
+    if is_ledger(result) {
         return &mut result["payload"];
     }
     result

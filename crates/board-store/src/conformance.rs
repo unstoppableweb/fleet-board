@@ -2488,6 +2488,13 @@ pub async fn hosted_board_scope_contract(store: Arc<dyn Store>) -> CaseResult {
         "{lookup:?}"
     );
     store.set_admin_grants_only(false);
+    // A plain lookup or replay refuses a hosted result: it holds the proof.
+    let direct = store
+        .lookup_idempotency(member_id, &key, "update_board", &fingerprint, Timestamp(1))
+        .await;
+    assert!(matches!(direct, Err(StoreError::Internal(_))), "{direct:?}");
+    let replay = update().await;
+    assert!(matches!(replay, Err(StoreError::Internal(_))), "{replay:?}");
     Ok(())
 }
 
