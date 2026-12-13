@@ -19,6 +19,7 @@ export interface PickerEnv {
 export interface PickerController {
   open(kind: PropertyKind, ctx: BoardCtx, id: ItemId, anchor: HTMLElement): void;
   assignMe(ctx: BoardCtx, id: ItemId): void;
+  close(): void;
   view(): JSX.Element;
 }
 
@@ -89,6 +90,7 @@ export function pickerController(env: PickerEnv): PickerController {
       const target = cardTarget(ctx, id);
       if (shown(target, "owner") !== self) void pick(target, "owner", (version, fresh) => target.write.owner(self, version, fresh), self);
     },
+    close: () => setOpen(null),
     view: () => (
       <Show when={open()}>
         {(o) => {

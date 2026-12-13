@@ -23,17 +23,17 @@
 # - each lazy chunk: every JS or CSS file that index.html doesn't reference,
 #   at most UI_CHUNK_BUDGET_KB (default 40), so no one surface grows too big;
 # - total: every JS and CSS file in dist, at most UI_TOTAL_BUDGET_KB (default
-#   unset: 306,052 B, about 298.9 KB). This is only a growth alarm: it
+#   unset: 307,517 B, about 300.3 KB). This is only a growth alarm: it
 #   counts code no user loads at once, and the overhead of splitting (each
 #   chunk compresses alone and carries import glue: the same code as one
 #   bundle measured 205,674 B against 230,954 B split, on 2026-11-15). It
 #   does not measure what a user loads.
 #
-# The current total cap is main's CI-measured total after the picker cancel
-# (305,297 B), plus 655 B for the Jump to newest control, plus 100 B of room.
-# The cap before it (305,397 B) was main's total after the caret fix
-# (305,046 B), plus 251 B for the picker cancel, plus 100 B of room.
-# The one before that (305,146 B) was main's total after the wait marks
+# The current total cap is main's CI-measured total (305,297 B), plus
+# the CI-measured increase for hosted unavailable states (2,120 B), plus
+# 100 B of room. The cap before it (305,397 B) was 305,046 B, plus 251 B
+# for the picker cancel, plus 100 B of room. The cap before that
+# (305,146 B) was main's total after the wait marks
 # (305,095 B), minus 49 B that the caret fix saves, plus 100 B of room.
 # The one before that (305,195 B) was 303,177 B, plus 1,918 B for the wait
 # marks, plus 100 B of room. The one before that (303,277 B) allowed 315 B above the cap before that
@@ -145,8 +145,8 @@ fi
 
 limit=$((budget_kb * 1024))
 # The default uses exact bytes. UI_TOTAL_BUDGET_KB overrides it in whole kilobytes.
-# Main's CI-measured total (305,297 B) plus 655 B plus 100 B of room.
-total_limit=$((${total_budget_kb:-0} > 0 ? total_budget_kb * 1024 : 306052))
+# Main's CI-measured total (305,297 B) plus 2,120 B plus 100 B of room.
+total_limit=$((${total_budget_kb:-0} > 0 ? total_budget_kb * 1024 : 307517))
 echo "UI first load: $first_total B gzipped JS + CSS (budget $limit B = $budget_kb KB)"
 echo "UI lazy chunks: $lazy_total B gzipped"
 echo "UI total: $all_total B gzipped JS + CSS (cap $total_limit B)"

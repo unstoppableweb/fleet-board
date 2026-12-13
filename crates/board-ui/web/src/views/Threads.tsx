@@ -75,7 +75,6 @@ export function ThreadCard(p: { env: ThreadEnv; root: Comment; entry: () => HTML
   createEffect(() => {
     if (resolution() === null) ui.setOpened(false);
   });
-  void payOwed(env, ui);
   /** The focused element, when it is in this thread's entry. */
   const focused = (): HTMLElement | null => {
     const active = document.activeElement;
@@ -412,7 +411,7 @@ function Composer(p: { env: ThreadEnv; root: string; ui: ThreadUi; closed: () =>
 
 /**
  * Attaches a posted reply's files, one at a time, each with its own idempotency key, and says on the
- * panel what failed. When the panel closes first (before an upload or during one), it says nothing and
+ * panel what failed. If the panel closes or cannot start uploads, it says nothing and
  * returns every file that did not land, a file refused before the close too: the caller keeps them
  * owed to the reply (`ThreadUi.owed`), so the next panel sends them again or reports them, and a close
  * never loses a file with no word.
@@ -422,7 +421,7 @@ async function attachFiles(env: ThreadEnv, reply: string, files: readonly OwedFi
   const outcome: UploadOutcome = { attached: [], failed: [] };
   const missed: OwedFile[] = [];
   for (const owed of files) {
-    if (controller.isDisposed) {
+    if (controller.isDisposed || env.frozen()) {
       missed.push(owed);
       continue;
     }
@@ -437,7 +436,7 @@ async function attachFiles(env: ThreadEnv, reply: string, files: readonly OwedFi
     outcome.attached.push(...one.attached);
     outcome.failed.push(...one.failed);
   }
-  if (controller.isDisposed) return missed;
+  if (controller.isDisposed || env.frozen()) return missed;
   if (env.attach !== undefined) reportUpload(env.attach, outcome, "Posted the reply. ");
   return [];
 }
@@ -449,12 +448,14 @@ async function attachFiles(env: ThreadEnv, reply: string, files: readonly OwedFi
  * files of the same name and size stay two files. What this panel cannot send either (it closed too)
  * stays owed.
  */
-async function payOwed(env: ThreadEnv, ui: ThreadUi): Promise<void> {
+export async function payOwed(env: ThreadEnv, ui: ThreadUi): Promise<void> {
   if (env.attach === undefined) return;
   for (const owed of [...ui.owed]) {
     if (owed.busy === true) continue;
     owed.busy = true;
-    owed.files = await attachFiles(env, owed.reply, owed.files);
+    while (owed.files.length > 0 && !env.frozen() && !env.controller.isDisposed) {
+      owed.files = await attachFiles(env, owed.reply, owed.files);
+    }
     owed.busy = false;
     if (owed.files.length === 0) ui.owed.splice(ui.owed.indexOf(owed), 1);
   }
