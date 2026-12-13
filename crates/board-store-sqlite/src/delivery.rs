@@ -1108,35 +1108,53 @@ pub(crate) fn claim(m: &mut Mutation<'_>, excluded: &str) -> Result<Option<Deliv
         let sql = format!(
             "SELECT d.channel_id,d.batch_key,d.lane,d.attempt,c.agent {DUE_HEADS} AND d.next_at<=?2 ORDER BY d.seq LIMIT 1"
         );
-        let head: Option<Head> = m
+        // The channel is read first: a column of the head that cannot be
+        // decoded then names the channel to skip.
+        let found: Option<(String, rusqlite::Result<Head>)> = m
             .conn
             .query_row(&sql, params![exclusion, m.ctx.now.0], |r| {
-                Ok(Head {
-                    channel: r.get(0)?,
-                    key: r.get(1)?,
-                    lane: r.get(2)?,
-                    attempt: r.get(3)?,
-                    owner: r.get(4)?,
-                })
+                let channel: String = r.get(0)?;
+                let head = (|| {
+                    Ok(Head {
+                        channel: channel.clone(),
+                        key: r.get(1)?,
+                        lane: r.get(2)?,
+                        attempt: r.get(3)?,
+                        owner: r.get(4)?,
+                    })
+                })();
+                Ok((channel, head))
             })
             .optional()
             .map_err(db::error)?;
-        let Some(head) = head else {
+        let Some((channel, head)) = found else {
             break None;
         };
-        match claim_head(m, &exclusion, &head) {
+        let outcome = match head {
+            Ok(head) => claim_head(m, &exclusion, &head),
+            Err(error) => Err(record_read(error)),
+        };
+        match outcome {
             Ok(batch) => break batch,
-            Err(HeadFailure::Record) => skipped.push(head.channel),
-            Err(HeadFailure::Store(error)) => return Err(error),
+            Err(HeadFailure::Record) => skipped.push(channel),
+            Err(HeadFailure::Store(error)) => {
+                log_skipped(&skipped);
+                return Err(error);
+            }
         }
     };
+    log_skipped(&skipped);
+    Ok(claimed)
+}
+
+/// Counts the channels one claim skipped in one log line; no id is logged.
+fn log_skipped(skipped: &[String]) {
     if !skipped.is_empty() {
         tracing::warn!(
             unreadable = u32::try_from(skipped.len()).unwrap_or(u32::MAX),
             "delivery.claim.channels_skipped"
         );
     }
-    Ok(claimed)
 }
 
 /// The exclusion snapshot of the caller with the channels skipped so far.
@@ -1607,7 +1625,7 @@ pub(crate) fn maintain(m: &mut Mutation<'_>) -> Result<()> {
         .conn
         .query_row(
             &format!(
-                "SELECT COUNT(*) FROM (SELECT 1 FROM deliveries d LEFT JOIN delivery_channels c ON c.id=d.channel_id WHERE d.state='in_flight' AND d.batch_key IS NOT NULL AND {EXPIRED_LEASE} GROUP BY d.channel_id,d.batch_key HAVING SUM(d.batch_data IS NOT NULL)=0)"
+                "SELECT COUNT(*) FROM (SELECT 1 FROM deliveries d LEFT JOIN delivery_channels c ON c.id=d.channel_id WHERE d.state='in_flight' AND d.batch_key IS NOT NULL GROUP BY d.channel_id,d.batch_key HAVING SUM(d.batch_data IS NOT NULL)=0 AND SUM({EXPIRED_LEASE})>0)"
             ),
             [m.ctx.now.0],
             |row| row.get(0),

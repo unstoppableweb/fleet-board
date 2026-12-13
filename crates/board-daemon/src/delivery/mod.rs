@@ -1838,13 +1838,16 @@ pub(crate) async fn run(
             maintenance = Timestamp(now.0.saturating_add(60_000));
         }
         let mut store_failed = false;
+        // The time of the last claim that found nothing to claim.
+        let mut idle_claim_at: Option<Timestamp> = None;
         #[cfg(test)]
         step("claims");
         while tasks.len() < DELIVERY_SLOTS && !*shutdown.borrow() && !reservations.full() {
             // Noted before the claim reads the frozen payload.
             let generation = store.redaction_generation().finished;
+            let claim_at = Timestamp::now();
             match store
-                .claim_delivery(Timestamp::now(), &reservations.excluded())
+                .claim_delivery(claim_at, &reservations.excluded())
                 .await
             {
                 Ok(Some(batch)) => {
@@ -1871,7 +1874,10 @@ pub(crate) async fn run(
                         ),
                     );
                 }
-                Ok(None) => break,
+                Ok(None) => {
+                    idle_claim_at = Some(claim_at);
+                    break;
+                }
                 Err(_) => {
                     store_failed = true;
                     break;
@@ -1934,7 +1940,11 @@ pub(crate) async fn run(
         } else {
             maintenance
         };
-        let delay = if store_failed {
+        // A batch due when a claim found nothing, and not hidden by the
+        // exclusion, is one the claim skipped (a damaged record): wait as
+        // after a store failure, not at zero delay.
+        let skipped_due = idle_claim_at.is_some_and(|at| due.0 <= at.0);
+        let delay = if store_failed || skipped_due {
             Duration::from_secs(1)
         } else {
             Duration::from_millis(u64::try_from(due.0.saturating_sub(now.0)).unwrap_or(0))
