@@ -89,15 +89,10 @@ fn save_revision(m: &mut Mutation<'_, '_>, item: ItemId, text: &Description) -> 
         0,
     )?;
     let revision = unsigned(current)? + 1;
+    let (author, number) = (m.ctx.actor.id().map(|a| a.to_string()), integer(revision)?);
     m.c.exec(
         "INSERT INTO @.item_description_revisions(item,revision,text,author,at) VALUES($1,$2,$3,$4,$5)",
-        &[
-            &id,
-            &integer(revision)?,
-            &text.as_str(),
-            &m.ctx.actor.id().map(|a| a.to_string()),
-            &m.ctx.now.0,
-        ],
+        &[&id, &number, &text.as_str(), &author, &m.ctx.now.0],
     )?;
     m.c.exec(
         "DELETE FROM @.item_description_revisions WHERE item=$1 AND revision NOT IN \
@@ -121,11 +116,8 @@ fn check_estimate(
     }
     let reason = if scale.is_on() {
         let points: Vec<String> = scale.points().iter().map(u8::to_string).collect();
-        format!(
-            "must be one of {} on the board's {} scale",
-            points.join(", "),
-            scale.as_str()
-        )
+        let (points, scale) = (points.join(", "), scale.as_str());
+        format!("must be one of {points} on the board's {scale} scale")
     } else {
         "estimates are off on this board".to_owned()
     };
@@ -184,11 +176,9 @@ fn apply_labels(
         let id = match (labels::resolve_label(&mut m.c, board, reference), reference) {
             (Ok(id), _) => id,
             (Err(StoreError::NotFound { .. }), LabelRef::Name(name)) if create_missing => {
+                #[rustfmt::skip]
                 let new = NewLabel {
-                    name: name.clone(),
-                    color: None,
-                    description: None,
-                    group: None,
+                    name: name.clone(), color: None, description: None, group: None,
                     applies_to: LabelAppliesTo::Any,
                 };
                 labels::create_label(m, (board, new))?.id
@@ -403,60 +393,28 @@ pub(in crate::store) fn create_item(
     }
     let task = new.kind == ItemKind::Task;
     let project = new.kind == ItemKind::Project;
+    let now = m.ctx.now;
+    let subscriber_count = u64::try_from(subscribers.len()).map_err(invalid)?;
+    #[rustfmt::skip]
     let card = ItemCard {
-        estimate: new.estimate,
-        due: new.due,
-        id,
-        board_id: new.board,
-        kind: new.kind,
-        duplicate_of: None,
-        number: unsigned(number)?,
-        key: new.key,
-        title: new.title,
-        status_id: status.id,
-        waiting_on: None,
-        waiting_by: None,
-        waiting_question: None,
-        waiting_questions: None,
-        wait_id: None,
-        waiting_since: None,
-        status_category: Some(status.category),
-        rank,
-        owner_active_at: owner.as_ref().map(|_| m.ctx.now),
-        owner,
-        subscriber_count: u64::try_from(subscribers.len()).map_err(invalid)?,
-        attachment_count: 0,
-        subscriber_ids: subscribers,
-        priority: new.priority,
-        labels,
-        pull_requests: new.pull_requests,
-        fields: new.fields,
-        project_id: new.project,
-        parent_id: new.parent,
-        version: 1,
-        comment_count: 0,
-        child_count: task.then_some(0),
-        open_child_count: task.then_some(0),
-        open_deps: None,
-        dep_count: None,
-        task_count: project.then_some(0),
-        open_task_count: project.then_some(0),
-        created_by: creator,
-        created_at: m.ctx.now,
-        updated_at: m.ctx.now,
-        status_changed_at: m.ctx.now,
-        claimed_at: None,
-        completed_at: (status.category == StatusCategory::Done).then_some(m.ctx.now),
-        deleted: false,
+        estimate: new.estimate, due: new.due, id, board_id: new.board, kind: new.kind,
+        duplicate_of: None, number: unsigned(number)?, key: new.key, title: new.title,
+        status_id: status.id, waiting_on: None, waiting_by: None, waiting_question: None,
+        waiting_questions: None, wait_id: None, waiting_since: None,
+        status_category: Some(status.category), rank, owner_active_at: owner.as_ref().map(|_| now),
+        owner, subscriber_count, attachment_count: 0, subscriber_ids: subscribers,
+        priority: new.priority, labels, pull_requests: new.pull_requests, fields: new.fields,
+        project_id: new.project, parent_id: new.parent, version: 1, comment_count: 0,
+        child_count: task.then_some(0), open_child_count: task.then_some(0), open_deps: None,
+        dep_count: None, task_count: project.then_some(0), open_task_count: project.then_some(0),
+        created_by: creator, created_at: now, updated_at: now, status_changed_at: now,
+        claimed_at: None, deleted: false,
+        completed_at: (status.category == StatusCategory::Done).then_some(now),
     };
+    #[rustfmt::skip]
     let detail = ItemDetail {
-        card: card.clone(),
-        description: new.description,
-        mentions: Vec::new(),
-        links: new.links,
-        subscribers: initial,
-        dependencies: Vec::new(),
-        dependents: Vec::new(),
+        card: card.clone(), description: new.description, mentions: Vec::new(), links: new.links,
+        subscribers: initial, dependencies: Vec::new(), dependents: Vec::new(),
         relations: board_core::ItemRelations::default(),
     };
     save(&mut m.c, &detail, fingerprint.as_ref())?;
@@ -467,26 +425,19 @@ pub(in crate::store) fn create_item(
     } else {
         vec!["fields".into()]
     };
-    emit(
-        m,
-        card.board_id,
-        id,
-        EventBody::ItemCreated {
-            item: card.clone(),
-            fields,
-            changes: None,
-        },
-    )?;
-    counters(
-        m,
-        &card,
-        1,
-        i64::from(status.category != StatusCategory::Done),
-    )?;
+    let body = EventBody::ItemCreated {
+        item: card.clone(),
+        fields,
+        changes: None,
+    };
+    emit(m, card.board_id, id, body)?;
+    let open = i64::from(status.category != StatusCategory::Done);
+    counters(m, &card, 1, open)?;
+    let mentions = outcome.reported();
     Ok(ItemCreated {
         item: card,
         created: true,
-        mentions: outcome.reported(),
+        mentions,
     })
 }
 
@@ -736,28 +687,18 @@ pub(in crate::store) fn update_item(
             .transpose()?;
         let changes = item_changes(&mut m.c, &old, &t, revision)?;
         changed(m, &mut t, true)?;
-        emit(
-            m,
-            board,
-            id,
-            EventBody::ItemUpdated {
-                item: t.card.clone(),
-                fields,
-                changes: Some(changes),
-                dependency_recount_boards: Vec::new(),
-            },
-        )?;
+        #[rustfmt::skip]
+        let body = EventBody::ItemUpdated {
+            item: t.card.clone(), fields, changes: Some(changes), dependency_recount_boards: Vec::new(),
+        };
+        emit(m, board, id, body)?;
         let open = i64::from(is_open(&mut m.c, t.card.status_id)?);
         let (before, after) = (&old.card, &t.card);
+        let project = |card: &ItemCard| card.project_id.map(ItemId::from);
+        let parent = |card: &ItemCard| card.parent_id.map(ItemId::from);
         let links = [
-            (
-                before.project_id.map(ItemId::from),
-                after.project_id.map(ItemId::from),
-            ),
-            (
-                before.parent_id.map(ItemId::from),
-                after.parent_id.map(ItemId::from),
-            ),
+            (project(before), project(after)),
+            (parent(before), parent(after)),
         ];
         for (from, to) in links.into_iter().filter(|(from, to)| from != to) {
             for (link, delta) in [(from, -1), (to, 1)] {
@@ -767,9 +708,10 @@ pub(in crate::store) fn update_item(
             }
         }
     }
+    let mentions = outcome.reported();
     Ok(ItemUpdated {
         item: t.card,
-        mentions: outcome.reported(),
+        mentions,
     })
 }
 

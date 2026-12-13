@@ -126,11 +126,15 @@ mod races {
 
     type Shared = Arc<dyn Store>;
 
-    fn input<T: serde::de::DeserializeOwned>(value: Value) -> Result<T, StoreError> {
+    pub(super) fn input<T: serde::de::DeserializeOwned>(value: Value) -> Result<T, StoreError> {
         serde_json::from_value(value).map_err(|e| StoreError::Invalid(e.to_string()))
     }
 
-    async fn agent(store: &Shared, name: &str, byte: u8) -> Result<WriteCtx, StoreError> {
+    pub(super) async fn agent(
+        store: &Shared,
+        name: &str,
+        byte: u8,
+    ) -> Result<WriteCtx, StoreError> {
         let admin = WriteCtx {
             actor: ActorRef::LocalAdmin,
             now: Timestamp::now(),
@@ -139,13 +143,14 @@ mod races {
         };
         let token_digest = TokenDigest::new([byte; 32]);
         let new = input(json!({ "name": name, "kind": "agent" }))?;
-        let agent = store.register_agent(&admin, new, token_digest).await?.value;
-        let agent = AgentRef::from(&agent);
-        let actor = ActorRef::Agent {
-            agent,
-            token_digest,
-        };
-        Ok(WriteCtx { actor, ..admin })
+        let agent = AgentRef::from(&store.register_agent(&admin, new, token_digest).await?.value);
+        Ok(WriteCtx {
+            actor: ActorRef::Agent {
+                agent,
+                token_digest,
+            },
+            ..admin
+        })
     }
 
     async fn task(
@@ -155,12 +160,8 @@ mod races {
         board: &Value,
     ) -> Result<ItemId, StoreError> {
         let new = json!({ "board": board, "kind": "task", "title": "race", "status": status, "creator_level": "none" });
-        Ok(store
-            .create_item(ctx, input(new)?, None)
-            .await?
-            .value
-            .item
-            .id)
+        let created = store.create_item(ctx, input(new)?, None).await?;
+        Ok(created.value.item.id)
     }
 
     /// One `Ok` and one conflict, in either order.
@@ -262,12 +263,14 @@ mod races {
 mod rerank {
     use std::{error::Error, time::Instant};
 
-    use board_core::{ActorRef, AgentRef, EventBody, ItemId, Timestamp, TokenDigest};
-    use board_store::WriteCtx;
+    use board_core::{EventBody, ItemId};
     use board_store_postgres::conformance_store;
     use serde_json::json;
 
-    use super::items::{runtime, workspace};
+    use super::{
+        items::{runtime, workspace},
+        races::{agent, input},
+    };
     use crate::harness::TestResult;
 
     /// The `xmin` of each child row of `item`: a rewrite changes them.
@@ -293,21 +296,17 @@ mod rerank {
         let store = conformance_store(&workspace.runtime_config(), &workspace.schema, None)?;
         let runtime = runtime()?;
         let (ctx, board, lower) = runtime.block_on(async {
-            let admin = WriteCtx { actor: ActorRef::LocalAdmin, now: Timestamp::now(), idempotency: None, surface: None };
-            let digest = TokenDigest::new([71; 32]);
-            let agent = store.register_agent(&admin, serde_json::from_value(json!({ "name": "rerank-owner", "kind": "agent" }))?, digest).await?.value;
-            let watcher = store.register_agent(&admin, serde_json::from_value(json!({ "name": "rerank-watcher", "kind": "agent" }))?, TokenDigest::new([72; 32])).await?.value;
-            let ctx = WriteCtx { actor: ActorRef::Agent { agent: AgentRef::from(&agent), token_digest: digest }, ..admin };
-            let board = store.create_board(&ctx, serde_json::from_value(json!({ "slug": "rerank", "name": "rerank" }))?).await?.value.board.id;
+            let (ctx, watcher) = (agent(&store, "rerank-owner", 71).await?, agent(&store, "rerank-watcher", 72).await?);
+            let board = store.create_board(&ctx, input(json!({ "slug": "rerank", "name": "rerank" }))?).await?.value.board.id;
             let lower = json!({
                 "board": board, "kind": "task", "title": "lower", "creator_level": "none",
                 "labels": ["kept"], "create_missing": true, "fields": { "team": "core" },
                 "links": [{ "kind": "url", "target": "https://example.invalid/kept" }],
-                "pull_requests": ["acme/repo#7"], "subscribers": [watcher.id],
+                "pull_requests": ["acme/repo#7"], "subscribers": [watcher.actor.id()],
             });
-            let lower = store.create_item(&ctx, serde_json::from_value(lower)?, None).await?.value.item.id;
+            let lower = store.create_item(&ctx, input(lower)?, None).await?.value.item.id;
             let upper = json!({ "board": board, "kind": "task", "title": "upper", "creator_level": "none" });
-            store.create_item(&ctx, serde_json::from_value(upper)?, None).await?;
+            store.create_item(&ctx, input(upper)?, None).await?;
             Ok::<_, Box<dyn Error>>((ctx, board, lower))
         })?;
         let mut admin = workspace.admin()?;
@@ -320,14 +319,11 @@ mod rerank {
                 let gap = json!({ "board": board, "kind": "task", "title": format!("gap {index}"),
                     "creator_level": "none", "position": { "after": lower } });
                 let started = Instant::now();
-                let written = store
-                    .create_item(&ctx, serde_json::from_value(gap)?, None)
-                    .await?;
-                let reranks = written
-                    .events
-                    .iter()
-                    .filter(|e| matches!(e.body, EventBody::ColumnReranked { .. }))
-                    .count();
+                let written = store.create_item(&ctx, input(gap)?, None).await?;
+                let rerank = |e: &&std::sync::Arc<board_core::Event>| {
+                    matches!(e.body, EventBody::ColumnReranked { .. })
+                };
+                let reranks = written.events.iter().filter(rerank).count();
                 if reranks > 0 {
                     return Ok::<_, Box<dyn Error>>((reranks, started.elapsed()));
                 }
@@ -337,41 +333,24 @@ mod rerank {
         eprintln!("column of 373 cards spaced again in {elapsed:?}");
         assert_eq!(reranks, 1);
         assert!(elapsed.as_secs() < 5, "re-spacing took {elapsed:?}");
-        assert_eq!(
-            child_rows(&mut admin, &workspace.schema, &lower.to_string())?,
-            before
-        );
+        let after = child_rows(&mut admin, &workspace.schema, &lower.to_string())?;
+        assert_eq!(after, before);
         runtime.block_on(async {
             let detail = store.get_item(lower).await?.value;
-            assert_eq!(
-                (
-                    detail.card.labels.len(),
-                    detail.links.len(),
-                    detail.card.fields.len()
-                ),
-                (1, 1, 1)
-            );
-            assert_eq!(
-                (detail.card.pull_requests.len(), detail.subscribers.len()),
-                (1, 1)
-            );
+            let (card, links) = (&detail.card, detail.links.len());
+            assert_eq!((card.labels.len(), links, card.fields.len()), (1, 1, 1));
+            let subscribers = detail.subscribers.len();
+            assert_eq!((card.pull_requests.len(), subscribers), (1, 1));
             let page = store
                 .get_board_view(board, board_core::ItemKind::Task, 200)
                 .await?;
-            let ranks: Vec<String> = page.columns[0]
-                .items
-                .iter()
-                .map(|c| c.rank.to_string())
-                .collect();
+            let cards = &page.columns[0].items;
+            let ranks: Vec<String> = cards.iter().map(|c| c.rank.to_string()).collect();
             assert!(ranks.iter().all(|rank| rank.len() <= 3), "{ranks:?}");
-            let first: Vec<ItemId> = page.columns[0].items.iter().take(1).map(|c| c.id).collect();
+            let first: Vec<ItemId> = cards.iter().take(1).map(|c| c.id).collect();
             assert_eq!(first, vec![lower]);
-            let stored = store
-                .get_item(page.columns[0].items[1].id)
-                .await?
-                .value
-                .card;
-            assert_eq!(stored.rank, page.columns[0].items[1].rank);
+            let stored = store.get_item(cards[1].id).await?.value.card;
+            assert_eq!(stored.rank, cards[1].rank);
             Ok::<_, Box<dyn Error>>(())
         })?;
         Ok(())

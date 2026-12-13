@@ -280,21 +280,14 @@ impl Store for PgStore {
     /// Telemetry only: the writer takes the workspace write lock and checks
     /// the workspace, then writes one row. No credential check, ledger
     /// retention pass, replay lookup or event.
+    #[rustfmt::skip]
     async fn touch_agent(&self, agent: AgentId, now: Timestamp) -> Result<()> {
         let (schema, store_id) = (Arc::clone(&self.schema), self.store_id);
-        let work: super::Work =
-            Box::new(move |client| touch_once(client, &schema, store_id, agent, now));
+        let work: super::Work = Box::new(move |client| touch_once(client, &schema, store_id, agent, now));
         let (reply, receive) = tokio::sync::oneshot::channel();
-        self.sender
-            .as_ref()
-            .ok_or_else(|| StoreError::Unavailable("writer closed".into()))?
-            .send(super::Job { work, reply })
-            .await
-            .map_err(|e| StoreError::Unavailable(e.to_string()))?;
-        receive
-            .await
-            .map_err(|e| StoreError::Unavailable(e.to_string()))?
-            .map(|_| ())
+        let sender = self.sender.as_ref().ok_or_else(|| StoreError::Unavailable("writer closed".into()))?;
+        sender.send(super::Job { work, reply }).await.map_err(|e| StoreError::Unavailable(e.to_string()))?;
+        receive.await.map_err(|e| StoreError::Unavailable(e.to_string()))?.map(|_| ())
     }
     async fn update_agent(
         &self,
@@ -468,36 +461,18 @@ impl Store for PgStore {
         self.write(ctx, label, labels::delete_label).await
     }
 
-    async fn resolve_item(&self, item: &ItemRef) -> Result<ItemId> {
-        let reference = item.clone();
-        // A hosted dispatch resolves for its member only and records it.
-        let member = write_scope::agent();
-        let id = self
-            .read(move |c, _| items::resolve_item(c, &reference, member))
-            .await?;
-        if member.is_some() {
-            write_scope::record_item(item.clone(), id);
-        }
-        Ok(id)
-    }
-    async fn get_item(&self, item: ItemId) -> Result<Snapshot<ItemDetail>> {
-        let member = write_scope::agent();
-        self.read(move |c, store| items::item_snapshot(c, store, item, member))
-            .await
-    }
+    // A hosted dispatch resolves for its member only and records the item.
+    #[rustfmt::skip]    async fn resolve_item(&self, item: &ItemRef) -> Result<ItemId> { let (reference, member) = (item.clone(), write_scope::agent()); let id = self.read(move |c, _| items::resolve_item(c, &reference, member)).await?; if member.is_some() { write_scope::record_item(item.clone(), id); } Ok(id) }
+    #[rustfmt::skip]    async fn get_item(&self, item: ItemId) -> Result<Snapshot<ItemDetail>> { let member = write_scope::agent(); self.read(move |c, store| items::item_snapshot(c, store, item, member)).await }
     #[rustfmt::skip]    async fn list_items(&self, query: ItemQuery, page: PageRequest) -> Result<Page<ItemCard>> { self.read(move |c, store| items::list_items(c, store, &query, &page)).await }
     #[rustfmt::skip]    async fn get_board_view(&self, board: BoardId, kind: ItemKind, per_status: u32) -> Result<BoardView> { self.read(move |c, store| items::board_view(c, store, board, kind, per_status)).await }
     #[rustfmt::skip]    async fn get_description_revision(&self, item: ItemId, revision: u64) -> Result<Snapshot<DescriptionRevision>> { self.read(move |c, store| items::description_revision(c, store, item, revision)).await }
-    async fn create_item(
-        &self,
-        ctx: &WriteCtx,
-        item: NewItem,
-        key_fingerprint: Option<Fingerprint>,
-    ) -> Result<Written<ItemCreated>> {
-        // A hosted create rechecks the items that its request resolved (a
-        // key's item, a parent or a project) in its write transaction: the
-        // write runs with the request's target and boards, and the
-        // mutation checks each item binding for the member first.
+    // A hosted create rechecks the items that its request resolved (a key's
+    // item, a parent or a project) in its write transaction: the write runs
+    // with the request's target and boards, and the mutation checks each
+    // item binding for the member first.
+    #[rustfmt::skip]
+    async fn create_item(&self, ctx: &WriteCtx, item: NewItem, key_fingerprint: Option<Fingerprint>) -> Result<Written<ItemCreated>> {
         let scope = write_scope::capture();
         let bound = scope.as_ref().map(|s| s.references().items);
         let input = (item, key_fingerprint, bound.clone().unwrap_or_default());
@@ -505,9 +480,7 @@ impl Store for PgStore {
             (Some(scope), Some(member)) if bound.is_some_and(|items| !items.is_empty()) => {
                 let boards = scope.references().boards;
                 let write = async {
-                    for (reference, board) in boards {
-                        write_scope::record_board(reference, board);
-                    }
+                    for (reference, board) in boards { write_scope::record_board(reference, board); }
                     self.write(ctx, input, items::create_item).await
                 };
                 write_scope::run(member, scope.method, scope.target.clone(), write).await?
@@ -517,19 +490,7 @@ impl Store for PgStore {
         written.replayed |= !written.value.created;
         Ok(written)
     }
-    async fn replay_item_key(
-        &self,
-        ctx: &WriteCtx,
-        board: BoardId,
-        key: board_core::ItemKey,
-        fingerprint: Fingerprint,
-    ) -> Result<Written<ItemCreated>> {
-        let mut written = self
-            .write(ctx, (board, key, fingerprint), items::replay_item_key)
-            .await?;
-        written.replayed = true;
-        Ok(written)
-    }
+    #[rustfmt::skip]    async fn replay_item_key(&self, ctx: &WriteCtx, board: BoardId, key: board_core::ItemKey, fingerprint: Fingerprint) -> Result<Written<ItemCreated>> { let mut written = self.write(ctx, (board, key, fingerprint), items::replay_item_key).await?; written.replayed = true; Ok(written) }
     #[rustfmt::skip]    async fn update_item(&self, ctx: &WriteCtx, item: ItemId, patch: ItemPatch, precondition: Precondition) -> Result<Written<ItemUpdated>> { self.write(ctx, (item, patch, precondition), items::update_item).await }
     #[rustfmt::skip]    async fn purge_description_revisions(&self, ctx: &WriteCtx, item: ItemId) -> Result<Written<()>> { self.write(ctx, item, items::purge_description_revisions).await }
     #[rustfmt::skip]    async fn move_item(&self, ctx: &WriteCtx, item: ItemId, to: MoveTo, message: Option<StatusMessage>, precondition: Precondition) -> Result<Written<ItemTransition>> { self.write(ctx, (item, to, message, precondition), items::move_item).await }

@@ -2,14 +2,13 @@
 //! their events and the helpers that reads, writes, moves and ownership
 //! changes share. Inbox notices of item events come with the inbox.
 
-mod moves;
 mod owners;
 mod read;
 mod write;
 
-pub(in crate::store) use moves::move_item;
 pub(in crate::store) use owners::{
-    claim_item, claim_next_task, heartbeat_item, release_item, release_owned_items, set_owner,
+    claim_item, claim_next_task, heartbeat_item, move_item, release_item, release_owned_items,
+    set_owner,
 };
 pub(in crate::store) use read::{
     board_view, description_revision, item_snapshot, list_items, resolve_item,
@@ -113,24 +112,26 @@ fn subscribers(c: &mut Conn<'_, '_>, item: ItemId) -> Result<Vec<board_core::Sub
     .collect()
 }
 
-/// Replaces an item's rows of a child table (`table(item_column,columns`)
-/// with the rows that `select` makes from the bound arrays.
-fn replace(
-    c: &mut Conn<'_, '_>,
-    table: &str,
-    select: &str,
-    params: crate::store::db::Params<'_>,
-) -> Result<()> {
-    let (name, columns) = table.split_once('(').unwrap_or((table, ""));
+// The child tables of an item: `table(item_column,columns) SELECT ...`,
+// with the item id as `$1` and one array per column.
+const LABELS: &str = "item_labels(item_id,label_id) SELECT $1,unnest($2::text[])";
+const PULL_REQUESTS: &str = "item_pull_requests(item,owner,repo,number) \
+    SELECT $1,* FROM unnest($2::text[],$3::text[],$4::int8[])";
+const SUBSCRIBERS: &str =
+    "item_subscribers(item,agent,level) SELECT $1,* FROM unnest($2::text[],$3::text[])";
+const LINKS: &str = "item_links(item_id,position,data,kind,target) SELECT $1,o-1,d,k,t \
+    FROM unnest($2::text[],$3::text[],$4::text[]) WITH ORDINALITY AS u(d,k,t,o)";
+const FIELDS: &str = "item_fields(item,key,value) SELECT $1,* FROM unnest($2::text[],$3::text[])";
+
+/// Replaces an item's rows of one child table (see [`LABELS`]).
+fn replace(c: &mut Conn<'_, '_>, spec: &str, params: crate::store::db::Params<'_>) -> Result<()> {
+    let (name, columns) = spec.split_once('(').unwrap_or((spec, ""));
     let item = columns.split(',').next().unwrap_or_default();
     c.exec(
         &format!("DELETE FROM @.{name} WHERE {item}=$1"),
         &params[..1],
     )?;
-    c.exec(
-        &format!("INSERT INTO @.{table}) SELECT $1,{select}"),
-        params,
-    )?;
+    c.exec(&format!("INSERT INTO @.{spec}"), params)?;
     Ok(())
 }
 
@@ -184,22 +185,12 @@ fn save(c: &mut Conn<'_, '_>, t: &ItemDetail, fingerprint: Option<&Fingerprint>)
     )?;
     let texts = |values: &mut dyn Iterator<Item = String>| values.collect::<Vec<_>>();
     let labels = texts(&mut k.labels.iter().map(ToString::to_string));
-    replace(
-        c,
-        "item_labels(item_id,label_id",
-        "unnest($2::text[])",
-        &[&id, &labels],
-    )?;
+    replace(c, LABELS, &[&id, &labels])?;
     let prs = &k.pull_requests;
     let owners = texts(&mut prs.iter().map(|r| r.owner().to_owned()));
     let repos = texts(&mut prs.iter().map(|r| r.repo().to_owned()));
     let numbers: Vec<i64> = prs.iter().map(|r| i64::from(r.number())).collect();
-    replace(
-        c,
-        "item_pull_requests(item,owner,repo,number",
-        "* FROM unnest($2::text[],$3::text[],$4::int8[])",
-        &[&id, &owners, &repos, &numbers],
-    )?;
+    replace(c, PULL_REQUESTS, &[&id, &owners, &repos, &numbers])?;
     let level = |agent: &AgentId| {
         let found = t.subscribers.iter().find(|s| s.agent.id == *agent);
         enum_text(&found.map_or_else(SubscriptionLevel::default, |s| s.level))
@@ -210,29 +201,14 @@ fn save(c: &mut Conn<'_, '_>, t: &ItemDetail, fingerprint: Option<&Fingerprint>)
         .map(level)
         .collect::<Result<Vec<_>>>()?;
     let agents = texts(&mut k.subscriber_ids.iter().map(ToString::to_string));
-    replace(
-        c,
-        "item_subscribers(item,agent,level",
-        "* FROM unnest($2::text[],$3::text[])",
-        &[&id, &agents, &levels],
-    )?;
+    replace(c, SUBSCRIBERS, &[&id, &agents, &levels])?;
     let links = t.links.iter().map(encode).collect::<Result<Vec<_>>>()?;
     let kinds = texts(&mut t.links.iter().map(|l| l.kind.as_str().to_owned()));
     let targets = texts(&mut t.links.iter().map(|l| l.target.as_str().to_owned()));
-    replace(
-        c,
-        "item_links(item_id,position,data,kind,target",
-        "o-1,d,k,t FROM unnest($2::text[],$3::text[],$4::text[]) WITH ORDINALITY AS u(d,k,t,o)",
-        &[&id, &links, &kinds, &targets],
-    )?;
+    replace(c, LINKS, &[&id, &links, &kinds, &targets])?;
     let keys = texts(&mut k.fields.keys().map(|v| v.as_str().to_owned()));
     let values = texts(&mut k.fields.values().map(|v| v.as_str().to_owned()));
-    replace(
-        c,
-        "item_fields(item,key,value",
-        "* FROM unnest($2::text[],$3::text[])",
-        &[&id, &keys, &values],
-    )?;
+    replace(c, FIELDS, &[&id, &keys, &values])?;
     Ok(())
 }
 
@@ -340,19 +316,25 @@ fn guard_duplicate(item: &ItemCard, current: StatusId, to: &Status) -> Result<()
     Ok(())
 }
 
-fn status_change(c: &mut Conn<'_, '_>, from: StatusId, to: StatusId) -> Result<Vec<ItemChange>> {
+/// The status change of a transition, or `None` within one status.
+fn status_change(
+    c: &mut Conn<'_, '_>,
+    from: StatusId,
+    to: StatusId,
+) -> Result<Option<Vec<ItemChange>>> {
     if from == to {
-        return Ok(Vec::new());
+        return Ok(None);
     }
     let snapshot = |status: Status| board_core::StatusSnapshot {
         id: status.id,
         name: status.name,
         category: status.category,
     };
-    Ok(vec![ItemChange::Status {
-        from: snapshot(self::status(c, from)?),
-        to: snapshot(self::status(c, to)?),
-    }])
+    let (from, to) = (
+        snapshot(self::status(c, from)?),
+        snapshot(self::status(c, to)?),
+    );
+    Ok(Some(vec![ItemChange::Status { from, to }]))
 }
 
 /// A snapshot of `id`, with its board when that is not `board`.
@@ -367,10 +349,11 @@ fn snapshot(c: &mut Conn<'_, '_>, id: ItemId, board: BoardId) -> Result<ItemSnap
             slug: board.slug,
         })
     };
+    let (number, title) = (item.card.number, item.card.title);
     Ok(ItemSnapshot {
         id,
-        number: item.card.number,
-        title: item.card.title,
+        number,
+        title,
         board,
     })
 }
@@ -380,23 +363,18 @@ fn label_snapshot(
     id: board_core::LabelId,
 ) -> Result<board_core::LabelSnapshot> {
     let label: board_core::Label = c.data("labels", id, "label")?;
-    Ok(board_core::LabelSnapshot {
-        id,
-        name: label.name,
-        color: label.color,
-    })
+    let (name, color) = (label.name, label.color);
+    Ok(board_core::LabelSnapshot { id, name, color })
 }
 
 /// Appends an item event in this transaction. The row names the item and
 /// its project when it is written: the runtime role only appends events.
 fn emit(m: &mut Mutation<'_, '_>, board: BoardId, item: ItemId, body: EventBody) -> Result<()> {
+    #[rustfmt::skip]
     let from_project = match &body {
-        EventBody::ItemUpdated {
-            changes: Some(changes),
-            ..
-        } => changes.iter().find_map(|change| match change {
-            ItemChange::ProjectId { from, .. } => from.as_ref().map(|from| from.id.to_string()),
-            _ => None,
+        EventBody::ItemUpdated { changes: Some(changes), .. } => changes.iter().find_map(|change| {
+            let ItemChange::ProjectId { from: Some(from), .. } = change else { return None };
+            Some(from.id.to_string())
         }),
         _ => None,
     };
@@ -463,19 +441,13 @@ fn counter(m: &mut Mutation<'_, '_>, id: ItemId, delta: i64, open: i64) -> Resul
     }
     save(&mut m.c, &item, None)?;
     let card = &item.card;
-    emit(
-        m,
-        card.board_id,
-        id,
-        EventBody::ItemCounters {
-            item_id: id,
-            comment_count: card.comment_count,
-            child_count: card.child_count.filter(|_| task),
-            open_child_count: card.open_child_count.filter(|_| task),
-            task_count: card.task_count,
-            open_task_count: card.open_task_count,
-        },
-    )
+    #[rustfmt::skip]
+    let body = EventBody::ItemCounters {
+        item_id: id, comment_count: card.comment_count, child_count: card.child_count.filter(|_| task),
+        open_child_count: card.open_child_count.filter(|_| task), task_count: card.task_count,
+        open_task_count: card.open_task_count,
+    };
+    emit(m, card.board_id, id, body)
 }
 
 /// The parent and project counters of an item that joins (`1`) or leaves
