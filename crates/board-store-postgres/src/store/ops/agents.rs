@@ -148,7 +148,7 @@ fn disable(m: &mut Mutation<'_, '_>, id: AgentId, detail: Option<ReleaseDetail>)
     }
     agent.state = AgentState::Disabled;
     save_agent(&mut m.c, &agent)?;
-    items::release_owned_items(m, id, HandOffReason::AgentDisabled, detail)?;
+    items::release_owned_items(m, (id, None), HandOffReason::AgentDisabled, detail)?;
     members::promote_admins(m, id)?;
     m.emit(
         None,

@@ -464,43 +464,44 @@ impl Store for PgStore {
     // A hosted dispatch resolves for its member only and records the item.
     #[rustfmt::skip]    async fn resolve_item(&self, item: &ItemRef) -> Result<ItemId> { let (reference, member) = (item.clone(), write_scope::agent()); let id = self.read(move |c, _| items::resolve_item(c, &reference, member)).await?; if member.is_some() { write_scope::record_item(item.clone(), id); } Ok(id) }
     #[rustfmt::skip]    async fn get_item(&self, item: ItemId) -> Result<Snapshot<ItemDetail>> { let member = write_scope::agent(); self.read(move |c, store| items::item_snapshot(c, store, item, member)).await }
+    // A hosted reader resolves, checks and reads in one snapshot; an item or
+    // board outside its grants is missing.
+    #[rustfmt::skip]    async fn resolve_item_for_member(&self, item: &ItemRef, member: AgentId) -> Result<ItemId> { let item = item.clone(); self.read(move |c, _| items::member_item(c, &item, member)).await }
+    #[rustfmt::skip]    async fn get_item_for_member(&self, item: &ItemRef, member: AgentId) -> Result<Snapshot<ItemDetail>> { self.get_item_and_statuses_for_member(item, [None; 2], member).await.map(|(detail, _)| detail) }
+    #[rustfmt::skip]
+    async fn get_item_and_statuses_for_member(&self, item: &ItemRef, statuses: [Option<&StatusRef>; 2], member: AgentId) -> Result<(Snapshot<ItemDetail>, [Option<StatusId>; 2])> {
+        let (item, [to, expected]) = (item.clone(), statuses.map(Option::<&StatusRef>::cloned));
+        self.read(move |c, store| {
+            let id = items::member_item(c, &item, member)?;
+            let snapshot = items::item_snapshot(c, store, id, Some(member))?;
+            let (board, kind) = (snapshot.value.card.board_id, snapshot.value.card.kind);
+            let mut status = |s: Option<StatusRef>| s.map(|s| ops::resolve_status(c, board, kind, &s)).transpose();
+            Ok((snapshot, [status(to)?, status(expected)?]))
+        }).await
+    }
+    #[rustfmt::skip]    async fn list_items_for_member(&self, query: ItemQuery, refs: board_store::ItemListRefs, page: PageRequest, member: AgentId) -> Result<Page<ItemCard>> { self.read(move |c, store| items::member_list(c, store, (query, refs, member), &page)).await }
+    #[rustfmt::skip]    async fn get_board_view_for_member(&self, board: BoardId, kind: ItemKind, per_status: u32, member: AgentId) -> Result<BoardView> { self.read(move |c, store| { hosted::board(c, &BoardRef::Id(board), member)?; items::board_view(c, store, board, kind, per_status) }).await }
+    #[rustfmt::skip]    async fn get_description_revision_for_member(&self, item: &ItemRef, revision: u64, member: AgentId) -> Result<Snapshot<DescriptionRevision>> { let item = item.clone(); self.read(move |c, store| { let id = items::member_item(c, &item, member)?; items::description_revision(c, store, id, revision) }).await }
     #[rustfmt::skip]    async fn list_items(&self, query: ItemQuery, page: PageRequest) -> Result<Page<ItemCard>> { self.read(move |c, store| items::list_items(c, store, &query, &page)).await }
     #[rustfmt::skip]    async fn get_board_view(&self, board: BoardId, kind: ItemKind, per_status: u32) -> Result<BoardView> { self.read(move |c, store| items::board_view(c, store, board, kind, per_status)).await }
     #[rustfmt::skip]    async fn get_description_revision(&self, item: ItemId, revision: u64) -> Result<Snapshot<DescriptionRevision>> { self.read(move |c, store| items::description_revision(c, store, item, revision)).await }
-    // A hosted create rechecks the items that its request resolved (a key's
-    // item, a parent or a project) in its write transaction: the write runs
-    // with the request's target and boards, and the mutation checks each
-    // item binding for the member first.
     #[rustfmt::skip]
     async fn create_item(&self, ctx: &WriteCtx, item: NewItem, key_fingerprint: Option<Fingerprint>) -> Result<Written<ItemCreated>> {
-        let scope = write_scope::capture();
-        let bound = scope.as_ref().map(|s| s.references().items);
-        let input = (item, key_fingerprint, bound.clone().unwrap_or_default());
-        let mut written = match (scope, write_scope::agent()) {
-            (Some(scope), Some(member)) if bound.is_some_and(|items| !items.is_empty()) => {
-                let boards = scope.references().boards;
-                let write = async {
-                    for (reference, board) in boards { write_scope::record_board(reference, board); }
-                    self.write(ctx, input, items::create_item).await
-                };
-                write_scope::run(member, scope.method, scope.target.clone(), write).await?
-            }
-            _ => self.write(ctx, input, items::create_item).await?,
-        };
+        let mut written = self.write(ctx, (item, key_fingerprint), items::create_item).await?;
         written.replayed |= !written.value.created;
         Ok(written)
     }
     #[rustfmt::skip]    async fn replay_item_key(&self, ctx: &WriteCtx, board: BoardId, key: board_core::ItemKey, fingerprint: Fingerprint) -> Result<Written<ItemCreated>> { let mut written = self.write(ctx, (board, key, fingerprint), items::replay_item_key).await?; written.replayed = true; Ok(written) }
     #[rustfmt::skip]    async fn update_item(&self, ctx: &WriteCtx, item: ItemId, patch: ItemPatch, precondition: Precondition) -> Result<Written<ItemUpdated>> { self.write(ctx, (item, patch, precondition), items::update_item).await }
     #[rustfmt::skip]    async fn purge_description_revisions(&self, ctx: &WriteCtx, item: ItemId) -> Result<Written<()>> { self.write(ctx, item, items::purge_description_revisions).await }
-    #[rustfmt::skip]    async fn move_item(&self, ctx: &WriteCtx, item: ItemId, to: MoveTo, message: Option<StatusMessage>, precondition: Precondition) -> Result<Written<ItemTransition>> { self.write(ctx, (item, to, message, precondition), items::move_item).await }
-    #[rustfmt::skip]    async fn set_owner(&self, ctx: &WriteCtx, item: ItemId, set: SetOwner, pre: Precondition) -> Result<Written<ItemCard>> { self.write(ctx, (item, set, pre), items::set_owner).await }
-    #[rustfmt::skip]    async fn claim_item(&self, ctx: &WriteCtx, item: ItemId, claim: ClaimItem, precondition: Precondition) -> Result<Written<ItemTransition>> { self.write(ctx, (item, claim, precondition), items::claim_item).await }
-    #[rustfmt::skip]    async fn claim_next_task(&self, ctx: &WriteCtx, claim: ClaimNext) -> Result<Written<Option<ItemTransition>>> { self.write(ctx, claim, items::claim_next_task).await }
-    #[rustfmt::skip]    async fn release_item(&self, ctx: &WriteCtx, item: ItemId, release: ReleaseItem, precondition: Precondition) -> Result<Written<ItemTransition>> { self.write(ctx, (item, release, precondition), items::release_item).await }
-    #[rustfmt::skip]    async fn heartbeat_item(&self, ctx: &WriteCtx, item: ItemId) -> Result<Written<ItemCard>> { self.write(ctx, item, items::heartbeat_item).await }
 
-    // A cross-board move comes with the next part of the item work.
+    // Cross-board moves, moves, claims and owner changes are not in this backend.
+    #[rustfmt::skip]    async fn move_item(&self, _ctx: &WriteCtx, _item: ItemId, _to: MoveTo, _message: Option<StatusMessage>, _precondition: Precondition) -> Result<Written<ItemTransition>> { Err(deferred("move_item")) }
+    #[rustfmt::skip]    async fn set_owner(&self, _ctx: &WriteCtx, _item: ItemId, _set: SetOwner, _pre: Precondition) -> Result<Written<ItemCard>> { Err(deferred("set_owner")) }
+    #[rustfmt::skip]    async fn claim_item(&self, _ctx: &WriteCtx, _item: ItemId, _claim: ClaimItem, _precondition: Precondition) -> Result<Written<ItemTransition>> { Err(deferred("claim_item")) }
+    #[rustfmt::skip]    async fn claim_next_task(&self, _ctx: &WriteCtx, _claim: ClaimNext) -> Result<Written<Option<ItemTransition>>> { Err(deferred("claim_next_task")) }
+    #[rustfmt::skip]    async fn release_item(&self, _ctx: &WriteCtx, _item: ItemId, _release: ReleaseItem, _precondition: Precondition) -> Result<Written<ItemTransition>> { Err(deferred("release_item")) }
+    #[rustfmt::skip]    async fn heartbeat_item(&self, _ctx: &WriteCtx, _item: ItemId) -> Result<Written<ItemCard>> { Err(deferred("heartbeat_item")) }
     #[rustfmt::skip]    async fn move_item_board(&self, _ctx: &WriteCtx, _item: ItemId, _to_board: BoardId, _status: Option<StatusRef>, _project: Option<ProjectId>, _message: Option<StatusMessage>, _precondition: Precondition, _attachment_quota_bytes: u64) -> Result<Written<ItemBoardMoved>> { Err(deferred("move_item_board")) }
     // Item and board deletes redact stored text in place (events, keyed
     // results, instruction revisions). The runtime role only appends events

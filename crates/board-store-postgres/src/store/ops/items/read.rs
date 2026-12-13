@@ -55,6 +55,49 @@ pub(in crate::store) fn resolve_item(
         .map_err(invalid)
 }
 
+/// An item for a board member: the reference resolves for the member and
+/// the item's own board is one of theirs. Any refusal reads as a missing item.
+pub(in crate::store) fn member_item(
+    c: &mut Conn<'_, '_>,
+    reference: &ItemRef,
+    member: AgentId,
+) -> Result<ItemId> {
+    let missing = |_| StoreError::NotFound { what: "item" };
+    let id = resolve_item(c, reference, Some(member)).map_err(missing)?;
+    let item: ItemDetail = c.data("items", id, "item")?;
+    crate::store::ops::require_member(c, item.card.board_id, member).map_err(missing)?;
+    Ok(id)
+}
+
+/// A list for a board member, with its status, parent and project
+/// references resolved for that member.
+pub(in crate::store) fn member_list(
+    c: &mut Conn<'_, '_>,
+    store: StoreId,
+    (mut q, refs, member): (ItemQuery, board_store::ItemListRefs, AgentId),
+    request: &PageRequest,
+) -> Result<board_core::Page<ItemCard>> {
+    crate::store::hosted::board(c, &board_core::BoardRef::Id(q.board), member)?;
+    if let Some(status) = refs.status {
+        q.status = Some(crate::store::ops::resolve_status(
+            c, q.board, q.kind, &status,
+        )?);
+    }
+    if let Some(parent) = refs.parent.or(q.parent.map(|id| ItemRef::Id(id.into()))) {
+        let ItemId::Task(id) = member_item(c, &parent, member)? else {
+            return Err(invalid("expected a task reference"));
+        };
+        q.parent = Some(id);
+    }
+    if let Some(project) = refs.project.or(q.project.map(|id| ItemRef::Id(id.into()))) {
+        let ItemId::Project(id) = member_item(c, &project, member)? else {
+            return Err(invalid("expected a project item reference"));
+        };
+        q.project = Some(id);
+    }
+    list_items(c, store, &q, request)
+}
+
 /// An item and its subscriptions. A hosted reader must be a member of its
 /// board.
 pub(in crate::store) fn item_snapshot(

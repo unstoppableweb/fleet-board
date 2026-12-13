@@ -1,17 +1,13 @@
 //! PostgreSQL item operations, as in the SQLite store: the stored rows,
-//! their events and the helpers that reads, writes, moves and ownership
-//! changes share. Inbox notices of item events come with the inbox.
+//! their events and the helpers that reads, writes and owner releases
+//! share. Inbox notices of item events come with the inbox.
 
-mod owners;
 mod read;
 mod write;
 
-pub(in crate::store) use owners::{
-    claim_item, claim_next_task, heartbeat_item, move_item, release_item, release_owned_items,
-    set_owner,
-};
 pub(in crate::store) use read::{
-    board_view, description_revision, item_snapshot, list_items, resolve_item,
+    board_view, description_revision, item_snapshot, list_items, member_item, member_list,
+    resolve_item,
 };
 pub(in crate::store) use write::{
     create_item, purge_description_revisions, replay_item_key, update_item,
@@ -21,8 +17,8 @@ use std::sync::Arc;
 
 use board_core::{
     AgentId, AgentRef, Board, BoardId, ConflictReason, EventBody, Fingerprint, ItemBoard, ItemCard,
-    ItemChange, ItemDetail, ItemId, ItemSnapshot, MovePolicy, Rank, Status, StatusCategory,
-    StatusId, StatusRole, SubscriptionLevel,
+    ItemChange, ItemDetail, ItemId, ItemSnapshot, Rank, Status, StatusCategory, StatusId,
+    SubscriptionLevel,
     input::{Position, Precondition},
 };
 use board_store::StoreError;
@@ -246,26 +242,6 @@ fn member(m: &mut Mutation<'_, '_>, board: BoardId, what: &'static str) -> Resul
     })
 }
 
-/// Under the owner move policy only the owner, an admin or the local
-/// administrator moves an owned item.
-fn move_policy(m: &mut Mutation<'_, '_>, item: &ItemCard, unowned_claim: bool) -> Result<()> {
-    let board: Board = m.c.data("boards", item.board_id, "board")?;
-    if board.move_policy != MovePolicy::Owner
-        || (unowned_claim && item.owner.is_none())
-        || m.ctx.actor.is_local_admin()
-        || item
-            .owner
-            .as_ref()
-            .is_some_and(|o| Some(o.id) == m.ctx.actor.id())
-        || super::require_admin(m, item.board_id).is_ok()
-    {
-        return Ok(());
-    }
-    Err(StoreError::Conflict(ConflictReason::OwnerOnly {
-        owner: item.owner.clone(),
-    }))
-}
-
 /// An active agent, refused when it is not.
 fn active_agent(c: &mut Conn<'_, '_>, id: AgentId) -> Result<AgentRef> {
     let agent: board_core::Agent = c.data("agents", id, "agent")?;
@@ -303,40 +279,6 @@ fn target(
         })
 }
 
-/// A task enters a Duplicate status only through `mark_duplicate`.
-fn guard_duplicate(item: &ItemCard, current: StatusId, to: &Status) -> Result<()> {
-    if item.kind == board_core::ItemKind::Task
-        && to.role == Some(StatusRole::Duplicate)
-        && to.id != current
-    {
-        return Err(StoreError::Conflict(
-            ConflictReason::MarkDuplicateRequired { status: to.id },
-        ));
-    }
-    Ok(())
-}
-
-/// The status change of a transition, or `None` within one status.
-fn status_change(
-    c: &mut Conn<'_, '_>,
-    from: StatusId,
-    to: StatusId,
-) -> Result<Option<Vec<ItemChange>>> {
-    if from == to {
-        return Ok(None);
-    }
-    let snapshot = |status: Status| board_core::StatusSnapshot {
-        id: status.id,
-        name: status.name,
-        category: status.category,
-    };
-    let (from, to) = (
-        snapshot(self::status(c, from)?),
-        snapshot(self::status(c, to)?),
-    );
-    Ok(Some(vec![ItemChange::Status { from, to }]))
-}
-
 /// A snapshot of `id`, with its board when that is not `board`.
 fn snapshot(c: &mut Conn<'_, '_>, id: ItemId, board: BoardId) -> Result<ItemSnapshot> {
     let item: ItemDetail = c.data("items", id, "item")?;
@@ -367,56 +309,80 @@ fn label_snapshot(
     Ok(board_core::LabelSnapshot { id, name, color })
 }
 
-/// Appends an item event in this transaction. The row names the item and
-/// its project when it is written: the runtime role only appends events.
+/// Appends an item event in this transaction (see [`emit_all`]).
 fn emit(m: &mut Mutation<'_, '_>, board: BoardId, item: ItemId, body: EventBody) -> Result<()> {
-    #[rustfmt::skip]
-    let from_project = match &body {
-        EventBody::ItemUpdated { changes: Some(changes), .. } => changes.iter().find_map(|change| {
-            let ItemChange::ProjectId { from: Some(from), .. } = change else { return None };
-            Some(from.id.to_string())
-        }),
-        _ => None,
-    };
-    let mut json = serde_json::to_value(body).map_err(json_error)?;
-    board_core::strip_agent_presence(&mut json);
-    let body: EventBody = serde_json::from_value(json.clone()).map_err(json_error)?;
+    emit_all(m, vec![(board, item, body)])
+}
+
+/// Appends item events in order, in one statement. Each row names its
+/// item and project when it is written: the runtime role only appends
+/// events. The next seq and the actor's parent are read under the
+/// workspace write lock.
+fn emit_all(m: &mut Mutation<'_, '_>, events: Vec<(BoardId, ItemId, EventBody)>) -> Result<()> {
     let (actor, surface) = (m.ctx.actor.id(), m.ctx.stored_surface());
     let via = m.ctx.actor.is_on_behalf_of();
     let via = via.then_some(board_core::EventVia::LocalAdmin);
-    let tag = board_core::EventTag(rand::random());
+    let (mut tags, mut boards, mut items, mut froms, mut kinds, mut datas, mut rows) =
+        (vec![], vec![], vec![], vec![], vec![], vec![], vec![]);
+    for (board, item, body) in events {
+        #[rustfmt::skip]
+        let from_project = match &body {
+            EventBody::ItemUpdated { changes: Some(changes), .. } => changes.iter().find_map(|change| {
+                let ItemChange::ProjectId { from: Some(from), .. } = change else { return None };
+                Some(from.id.to_string())
+            }),
+            _ => None,
+        };
+        let mut json = serde_json::to_value(body).map_err(json_error)?;
+        board_core::strip_agent_presence(&mut json);
+        let body: EventBody = serde_json::from_value(json.clone()).map_err(json_error)?;
+        let tag = board_core::EventTag(rand::random());
+        tags.push(i64::from(tag.0));
+        boards.push(board.to_string());
+        items.push(item.to_string());
+        froms.push(from_project);
+        kinds.push(body.kind().as_str().to_owned());
+        datas.push(encode(&json["data"])?);
+        rows.push((tag, board, item, body));
+    }
     #[rustfmt::skip]
     let params: crate::store::db::Params<'_> = &[
-        &i64::from(tag.0), &m.ctx.now.0, &board.to_string(), &item.to_string(), &from_project,
-        &actor.map(|a| a.to_string()), &m.ctx.actor.name(), &via.as_ref().map(enum_text).transpose()?,
-        &surface.map(board_core::Surface::as_str), &body.kind().as_str(), &encode(&json["data"])?,
+        &m.ctx.now.0, &actor.map(|a| a.to_string()), &m.ctx.actor.name(),
+        &via.as_ref().map(enum_text).transpose()?, &surface.map(board_core::Surface::as_str),
+        &tags, &boards, &items, &froms, &kinds, &datas,
     ];
-    // The next seq, the item's project and the actor's parent, read under
-    // the workspace write lock.
-    let row = m.c.row(
+    let inserted = m.c.rows(
         "INSERT INTO @.events(seq,tag,at,board_id,item_id,project_id,from_project_id,actor,actor_name,\
-         actor_parent,via,surface,kind,data) SELECT COALESCE(MAX(e.seq),0)+1,$1,$2,$3,$4,\
-         (SELECT project_id FROM @.items WHERE id=$4),$5,$6,$7,(SELECT parent FROM @.agents WHERE id=$6),\
-         $8,$9,$10,$11 FROM @.events e RETURNING seq,actor_parent",
+         actor_parent,via,surface,kind,data) SELECT n.seq+u.o,u.t,$1,u.b,u.i,\
+         (SELECT project_id FROM @.items WHERE id=u.i),u.f,$2,$3,(SELECT parent FROM @.agents WHERE id=$2),\
+         $4,$5,u.k,u.d FROM (SELECT COALESCE(MAX(seq),0) AS seq FROM @.events) n, \
+         unnest($6::int8[],$7::text[],$8::text[],$9::text[],$10::text[],$11::text[]) \
+         WITH ORDINALITY AS u(t,b,i,f,k,d,o) RETURNING seq,actor_parent",
         params,
     )?;
-    let (seq, actor_parent): (i64, Option<String>) = (col(&row, 0)?, col(&row, 1)?);
-    m.events.push(Arc::new(board_core::Event {
-        seq: board_core::Seq(crate::store::db::unsigned(seq)?),
-        tag,
-        at: m.ctx.now,
-        actor,
-        actor_name: m.ctx.actor.name().to_owned(),
-        actor_parent: actor_parent
-            .map(|p| p.parse().map_err(invalid))
-            .transpose()?,
-        via,
-        board: Some(board),
-        item: Some(item),
-        body,
-        surface,
-        redacted: false,
-    }));
+    let mut seqs = inserted
+        .iter()
+        .map(|row| Ok((col::<i64>(row, 0)?, col(row, 1)?)))
+        .collect::<Result<Vec<(i64, Option<String>)>>>()?;
+    seqs.sort_unstable();
+    for ((seq, actor_parent), (tag, board, item, body)) in seqs.into_iter().zip(rows) {
+        m.events.push(Arc::new(board_core::Event {
+            seq: board_core::Seq(crate::store::db::unsigned(seq)?),
+            tag,
+            at: m.ctx.now,
+            actor,
+            actor_name: m.ctx.actor.name().to_owned(),
+            actor_parent: actor_parent
+                .map(|p| p.parse().map_err(invalid))
+                .transpose()?,
+            via,
+            board: Some(board),
+            item: Some(item),
+            body,
+            surface,
+            redacted: false,
+        }));
+    }
     Ok(())
 }
 
@@ -509,6 +475,9 @@ fn neighbor(
         .transpose()
 }
 
+/// The `(id, rank)` pairs of one re-spacing statement.
+const RESPACE_CHUNK: usize = 256;
+
 /// The rank of a new or moved item at `position` in the column. A rank that
 /// grows too long spaces the whole column again first.
 fn rank(
@@ -558,26 +527,29 @@ fn rank(
     if value.len() <= board_core::limits::MAX_RANK_LEN {
         return Ok(value);
     }
-    let mut items: Vec<ItemDetail> = m.c.datas(
-        "SELECT data FROM @.items WHERE status_id=$1 ORDER BY rank,id",
-        &[&status.to_string()],
-    )?;
-    let spaced = Rank::spaced(items.len()).map_err(invalid)?;
-    let (mut ids, mut ranks, mut cards, mut details) = (vec![], vec![], vec![], vec![]);
-    for (item, rank) in items.iter_mut().zip(spaced) {
-        ranks.push(rank.as_str().to_owned());
-        item.card.rank = rank;
-        ids.push(item.card.id.to_string());
-        cards.push(encode(&item.card)?);
-        details.push(encode(&*item)?);
+    let ids: Vec<String> =
+        m.c.rows(
+            "SELECT id FROM @.items WHERE status_id=$1 ORDER BY rank,id",
+            &[&status.to_string()],
+        )?
+        .iter()
+        .map(|row| col(row, 0))
+        .collect::<Result<_>>()?;
+    let ranks: Vec<String> = Rank::spaced(ids.len())
+        .map_err(invalid)?
+        .iter()
+        .map(|r| r.as_str().to_owned())
+        .collect();
+    // Bounded chunks: the rank and its copy in the stored card and detail
+    // change in SQL, and no child row of an item is written.
+    for (ids, ranks) in ids.chunks(RESPACE_CHUNK).zip(ranks.chunks(RESPACE_CHUNK)) {
+        m.c.exec(
+            "UPDATE @.items i SET rank=u.r,card=jsonb_set(i.card::jsonb,'{rank}',to_jsonb(u.r))::text,\
+             data=jsonb_set(i.data::jsonb,'{rank}',to_jsonb(u.r))::text \
+             FROM unnest($1::text[],$2::text[]) AS u(id,r) WHERE i.id=u.id",
+            &[&ids, &ranks],
+        )?;
     }
-    // One statement for the column: the rank and its two stored copies
-    // change, and the child rows of each item stay as they are.
-    m.c.exec(
-        "UPDATE @.items i SET rank=u.r,card=u.c,data=u.d FROM \
-         unnest($1::text[],$2::text[],$3::text[],$4::text[]) AS u(id,r,c,d) WHERE i.id=u.id",
-        &[&ids, &ranks, &cards, &details],
-    )?;
     m.emit(Some(board), EventBody::ColumnReranked { status_id: status })?;
     let refreshed = old
         .map(|t| m.c.data::<ItemDetail>("items", t.id, "item"))
@@ -589,47 +561,6 @@ fn rank(
         position,
         refreshed.as_ref().map(|t| &t.card),
     )
-}
-
-/// Puts the item at `position` in `status`, with its counters and times.
-fn relocate(
-    m: &mut Mutation<'_, '_>,
-    t: &mut ItemDetail,
-    status: &Status,
-    position: Position,
-) -> Result<()> {
-    t.card.rank = rank(m, t.card.board_id, status.id, position, Some(&t.card))?;
-    if t.card.status_id != status.id {
-        let open = i64::from(status.category != StatusCategory::Done)
-            - i64::from(is_open(&mut m.c, t.card.status_id)?);
-        counters(m, &t.card, 0, open)?;
-        t.card.status_id = status.id;
-        t.card.status_changed_at = m.ctx.now;
-        t.card.completed_at = (status.category == StatusCategory::Done).then_some(m.ctx.now);
-    }
-    Ok(())
-}
-
-/// Moves the item into a status of its board (`id`, else the first of
-/// `fallback`). With a `position` it is placed even in its own column;
-/// without one only a new column moves it, to the bottom.
-fn enter(
-    m: &mut Mutation<'_, '_>,
-    t: &mut ItemDetail,
-    id: Option<StatusId>,
-    fallback: StatusCategory,
-    position: Option<Position>,
-) -> Result<()> {
-    let card = &t.card;
-    let status = target(&mut m.c, card.board_id, card.kind, id, fallback)?;
-    guard_duplicate(card, card.status_id, &status)?;
-    if position.is_none() && status.id == card.status_id {
-        return Ok(());
-    }
-    if is_open(&mut m.c, card.status_id)? != (status.category != StatusCategory::Done) {
-        require_unlinked(&mut m.c, card.id)?;
-    }
-    relocate(m, t, &status, position.unwrap_or(Position::Bottom))
 }
 
 /// Item writes that need tables of a later change of this backend refuse
@@ -645,4 +576,44 @@ fn require_unlinked(c: &mut Conn<'_, '_>, id: ItemId) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+/// Releases every item that `owner` holds (with a `board`, its open items
+/// on that board), keeping status, in one statement that leaves the child
+/// rows alone. The events follow in id order.
+pub(in crate::store) fn release_owned_items(
+    m: &mut Mutation<'_, '_>,
+    (owner, board): (AgentId, Option<BoardId>),
+    reason: board_core::HandOffReason,
+    detail: Option<board_core::ReleaseDetail>,
+) -> Result<()> {
+    let rows = m.c.rows(
+        "WITH old AS (SELECT i.id,i.card::jsonb->'owner' AS owner FROM @.items i WHERE i.owner=$1 \
+         AND ($2::text IS NULL OR (i.board_id=$2 AND EXISTS(SELECT 1 FROM @.statuses s \
+         WHERE s.id=i.status_id AND s.category<>'done'))) FOR UPDATE) \
+         UPDATE @.items i SET owner=NULL,claimed_at=NULL,owner_active_at=NULL,version=i.version+1,updated_at=$3,\
+         card=(i.card::jsonb-'owner'-'claimed_at'-'owner_active_at'\
+         ||jsonb_build_object('version',i.version+1,'updated_at',$3::int8))::text,\
+         data=(i.data::jsonb-'owner'-'claimed_at'-'owner_active_at'\
+         ||jsonb_build_object('version',i.version+1,'updated_at',$3::int8))::text FROM old WHERE i.id=old.id \
+         RETURNING i.card,old.owner::text,(SELECT category FROM @.statuses s WHERE s.id=i.status_id)",
+        &[&owner.to_string(), &board.map(|b| b.to_string()), &m.ctx.now.0],
+    )?;
+    let mut released = Vec::with_capacity(rows.len());
+    for row in &rows {
+        let mut card: ItemCard = decode(col(row, 0)?)?;
+        let category = serde_json::Value::String(col(row, 2)?);
+        card.status_category = Some(serde_json::from_value(category).map_err(json_error)?);
+        released.push((card, decode::<AgentRef>(col(row, 1)?)?));
+    }
+    released.sort_by_key(|(card, _)| card.id.to_string());
+    let events = released.into_iter().map(|(card, previous_owner)| {
+        #[rustfmt::skip]
+        let body = EventBody::ItemReleased {
+            item: card.clone(), from_status: card.status_id, changes: None, previous_owner,
+            message: None, reason: Some(reason), detail, cleared_relation: None,
+        };
+        (card.board_id, card.id, body)
+    });
+    emit_all(m, events.collect())
 }

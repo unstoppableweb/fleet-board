@@ -2,8 +2,8 @@ use std::collections::{BTreeMap, HashSet};
 
 use board_core::{
     BoardId, ConflictReason, Description, EventBody, Fingerprint, ItemCard, ItemChange, ItemDetail,
-    ItemId, ItemKey, ItemKind, ItemRef, LabelAppliesTo, LabelId, LabelRef, MentionOutcome,
-    ProjectId, StatusCategory, StatusRole, SubscriptionLevel, SubscriptionRef, TaskId,
+    ItemId, ItemKey, ItemKind, LabelAppliesTo, LabelId, LabelRef, MentionOutcome, ProjectId,
+    StatusCategory, StatusRole, SubscriptionLevel, SubscriptionRef, TaskId,
     input::{ItemPatch, NewItem, NewLabel, Precondition},
 };
 use board_store::{ItemCreated, ItemUpdated, StoreError};
@@ -15,7 +15,7 @@ use super::{
 use crate::store::{
     Conn, Mutation, Result,
     db::{col, deferred, integer, invalid, unsigned},
-    ops::{join, labels, require_member, statuses},
+    ops::{join, labels, statuses},
 };
 
 /// Resolves the `@handles` of an item text, as the SQLite store does. An
@@ -250,36 +250,10 @@ fn replay_key(
     })
 }
 
-/// Checks each item binding of a hosted request for the member, as the
-/// hosted gate does: the reference resolves to the same item, and the
-/// member can see its board (and a named board). Each board is kept in the
-/// proof of a keyed result.
-fn recheck_items(m: &mut Mutation<'_, '_>, bound: &[(ItemRef, ItemId)]) -> Result<()> {
-    let Some(member) = m.ctx.actor.id().filter(|_| m.admin_grants_only) else {
-        return Ok(());
-    };
-    let missing = || StoreError::NotFound { what: "item" };
-    for (reference, id) in bound {
-        let item =
-            super::read::resolve_item(&mut m.c, reference, Some(member)).map_err(|_| missing())?;
-        let card = load(&mut m.c, item, "item")?.card;
-        if item != *id || require_member(&mut m.c, card.board_id, member).is_err() {
-            return Err(missing());
-        }
-        if let ItemRef::Number(named, _) | ItemRef::Key(named, _) = reference {
-            let named = crate::store::hosted::board(&mut m.c, named, member)?;
-            m.checked_boards.push((named, false));
-        }
-        m.checked_boards.push((card.board_id, false));
-    }
-    Ok(())
-}
-
 pub(in crate::store) fn create_item(
     m: &mut Mutation<'_, '_>,
-    (new, fingerprint, bound): (NewItem, Option<Fingerprint>, Vec<(ItemRef, ItemId)>),
+    (new, fingerprint): (NewItem, Option<Fingerprint>),
 ) -> Result<ItemCreated> {
-    recheck_items(m, &bound)?;
     let new = new.validate().map_err(invalid)?;
     member(m, new.board, "board")?;
     if let Some(key) = &new.key {

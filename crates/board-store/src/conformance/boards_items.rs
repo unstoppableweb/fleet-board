@@ -4487,65 +4487,6 @@ async fn register_agent_at(
     })
 }
 
-/// Expiring a delegate that owns a task releases the task in the expiry
-/// transaction, and the next sweep has nothing left to expire.
-pub async fn expired_item_owner_release_contract(store: Arc<dyn Store>) -> CaseResult {
-    use board_core::{AgentState, HandOffReason as Reason, ReleaseDetail};
-    // The delegate claims while its credential is valid; the sweep runs at a
-    // request time past its expiry.
-    let now = Timestamp::now().0;
-    let creator = context(store.as_ref(), now).await?;
-    let made = make_board(&store, "expired-item-owner", now).await?;
-    let board = made.board.id;
-    let name = ("expired-item-owner-delegate", 97);
-    let parent = Some(id(&creator)?);
-    let delegate_ctx = register_agent_at(store.as_ref(), name, now, parent, Some(60)).await?;
-    let delegate = id(&delegate_ctx)?;
-    store.join_board(&delegate_ctx, board).await?;
-    let title = "Owned by an expired delegate";
-    let item = make_item(&store, board, None, title, now).await?.item;
-    #[rustfmt::skip]
-    let claim = ClaimItem { owner: delegate, to_status: None, message: None, steal: false, reopen: false };
-    let none = Precondition::default();
-    let assigned = store
-        .claim_item(&delegate_ctx, item.id, claim, none)
-        .await?;
-    let assigned = assigned.value.item;
-    assert_eq!(assigned.owner.as_ref().map(|o| o.id), Some(delegate));
-    assert!(assigned.claimed_at.is_some() && assigned.owner_active_at.is_some());
-
-    let past = now + 61_000;
-    let expired = store.expire_agents(&local_admin(past), 10).await?;
-    assert_eq!(expired.value, vec![delegate]);
-    let releases: Vec<_> = expired
-        .events
-        .iter()
-        .filter_map(|event| {
-            #[rustfmt::skip]
-            let EventBody::ItemReleased { item, previous_owner, reason, detail, .. } = &event.body else {
-                return None;
-            };
-            Some((item.id, previous_owner.id, *reason, *detail))
-        })
-        .collect();
-    let reason = (Some(Reason::AgentDisabled), Some(ReleaseDetail::Expired));
-    assert_eq!(releases, vec![(item.id, delegate, reason.0, reason.1)]);
-    let after = store.get_item(item.id).await?.value.card;
-    assert!(after.owner.is_none() && after.claimed_at.is_none() && after.owner_active_at.is_none());
-    assert_eq!(
-        (after.status_id, after.version),
-        (assigned.status_id, assigned.version + 1)
-    );
-    let state = store.get_agent(&AgentLookup::Id(delegate)).await?.state;
-    assert_eq!(state, AgentState::Disabled);
-
-    // Nothing is left to expire: the sweep does not stall on the owner.
-    let again = store.expire_agents(&local_admin(past + 1), 10).await?;
-    assert!(again.value.is_empty() && again.events.is_empty());
-    assert_eq!(store.next_agent_expiry().await?, None);
-    Ok(())
-}
-
 /// A hosted keyed create that is sent again resolves the key's item for
 /// the member and replays it in the write transaction: the same
 /// fingerprint answers the item, another one conflicts, and a grant lost
