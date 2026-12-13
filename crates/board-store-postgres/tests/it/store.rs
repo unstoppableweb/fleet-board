@@ -215,7 +215,7 @@ mod rerank {
         assert!(elapsed.as_secs() < 5, "re-spacing took {elapsed:?}");
         let after = child_rows(&mut admin, &workspace.schema, &lower.to_string())?;
         assert_eq!(after, before);
-        runtime.block_on(async {
+        let (id, rank, detail) = runtime.block_on(async {
             let detail = store.get_item(lower).await?.value;
             let (card, links) = (&detail.card, detail.links.len());
             assert_eq!((card.labels.len(), links, card.fields.len()), (1, 1, 1));
@@ -238,9 +238,15 @@ mod rerank {
             let first = store.list_items(query.clone(), page(None)).await?;
             let second = store.list_items(query, page(first.next)).await?;
             let card = second.items.get(60).ok_or("no card at index 260")?;
-            assert_eq!(store.get_item(card.id).await?.value.card.rank, card.rank);
-            Ok::<_, Box<dyn Error>>(())
+            let detail = store.get_item(card.id).await?.value.card.rank;
+            Ok::<_, Box<dyn Error>>((card.id, card.rank.to_string(), detail.to_string()))
         })?;
+        let sql = format!("SELECT rank FROM {}.items WHERE id=$1", workspace.schema);
+        let raw: String = admin.query_one(&sql, &[&id.to_string()])?.get(0);
+        assert!(
+            rank.len() <= 3 && rank == detail && rank == raw,
+            "{rank} {detail} {raw}"
+        );
         Ok(())
     }
 }
@@ -378,7 +384,7 @@ mod scoped {
         let workspace = workspace()?;
         let store = conformance_store(&workspace.runtime_config(), &workspace.schema, None)?;
         let runtime = runtime()?;
-        let (item, reader) = runtime.block_on(async {
+        let (item, reader, ctx, a) = runtime.block_on(async {
             let (member, outsider) = (agent(&store, "scoped-member", 51).await?, agent(&store, "scoped-outsider", 52).await?);
             let board = store.create_board(&member, input(json!({ "slug": "scoped", "name": "scoped" }))?).await?.value.board.id;
             let new = json!({ "board": board, "kind": "task", "title": "scoped", "key": "scoped-key", "creator_level": "none" });
@@ -406,7 +412,25 @@ mod scoped {
                     assert!(missing(&list) && missing(&view) && missing(&revision));
                 }
             }
-            Ok::<_, Box<dyn Error>>((item, member.actor.id().ok_or("id")?))
+            Ok::<_, Box<dyn Error>>((item, member.actor.id().ok_or("id")?, member, board))
+        })?;
+        // A failed membership read is an error, not a missing item.
+        let mut admin = workspace.admin()?;
+        runtime.block_on(async {
+            let (s, on) = (&workspace.schema, || board_store::write_scope::Target::Board(BoardRef::Id(a)));
+            let b = store.create_board(&ctx, input(json!({ "slug": "scoped-b", "name": "b" }))?).await?.value.board.id;
+            let moved = store.create_item(&ctx, input(json!({ "board": b, "kind": "task", "title": "b", "creator_level": "none" }))?, None).await?.value.item.id;
+            tokio::task::block_in_place(|| admin.batch_execute(&format!("CREATE FUNCTION {s}.boom() RETURNS bool LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'boom'; END $$; \
+                ALTER TABLE {s}.board_members ENABLE ROW LEVEL SECURITY; CREATE POLICY boom ON {s}.board_members USING (board_id <> '{b}' OR {s}.boom()); \
+                INSERT INTO {s}.item_key_aliases VALUES ('{a}', 'moved', '{moved}')")))?;
+            let key = json!({ "board": a, "kind": "task", "title": "k", "key": "moved", "creator_level": "none" });
+            let resolved = board_store::write_scope::run(reader, "resolve_item", on(), store.resolve_item(&ItemRef::Id(moved))).await.map(drop);
+            let read = board_store::write_scope::run(reader, "get_item", on(), store.get_item(moved)).await.map(drop);
+            store.set_admin_grants_only(true);
+            let replayed = board_store::write_scope::run(reader, "create_item", on(), store.create_item(&ctx, input(key)?, Some(board_core::Fingerprint::from_bytes([5; 32])))).await.map(drop);
+            store.set_admin_grants_only(false);
+            assert!([&resolved, &read, &replayed].iter().all(|r| matches!(r, Err(StoreError::Internal(_)))), "{resolved:?} {read:?} {replayed:?}");
+            Ok::<_, Box<dyn Error>>(())
         })?;
         // A stored row that cannot be read is an internal error, not a
         // missing item.

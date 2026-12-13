@@ -318,11 +318,10 @@ fn emit(m: &mut Mutation<'_, '_>, board: BoardId, item: ItemId, body: EventBody)
 /// item and project when it is written: the runtime role only appends
 /// events. The next seq and the actor's parent are read under the
 /// workspace write lock.
-fn emit_all(m: &mut Mutation<'_, '_>, mut events: Vec<(BoardId, ItemId, EventBody)>) -> Result<()> {
-    while !events.is_empty() {
-        let rest = events.split_off(events.len().min(CHUNK));
-        emit_chunk(m, events)?;
-        events = rest;
+fn emit_all(m: &mut Mutation<'_, '_>, events: Vec<(BoardId, ItemId, EventBody)>) -> Result<()> {
+    let mut events = events.into_iter().peekable();
+    while events.peek().is_some() {
+        emit_chunk(m, events.by_ref().take(CHUNK).collect())?;
     }
     Ok(())
 }

@@ -27,8 +27,7 @@ pub(in crate::store) fn resolve_item(
         ItemRef::Id(id) => {
             let item: ItemDetail = c.data("items", id, "item")?;
             if let Some(member) = member {
-                crate::store::ops::require_member(c, item.card.board_id, member)
-                    .map_err(|_| StoreError::NotFound { what: "item" })?;
+                crate::store::ops::require_member(c, item.card.board_id, member).map_err(hidden)?;
             }
             return Ok(*id);
         }
@@ -71,7 +70,7 @@ pub(in crate::store) fn member_item(
 /// An absent item or board, a refused grant or a reference that cannot name
 /// an item reads as a missing item; any other error (the database, a retry)
 /// is kept.
-fn hidden(error: StoreError) -> StoreError {
+pub(super) fn hidden(error: StoreError) -> StoreError {
     match error {
         StoreError::NotFound { .. }
         | StoreError::Invalid(_)
@@ -121,8 +120,7 @@ pub(in crate::store) fn item_snapshot(
 ) -> Result<Snapshot<ItemDetail>> {
     let mut detail = load(c, id, "item")?;
     if let Some(member) = member {
-        crate::store::ops::require_member(c, detail.card.board_id, member)
-            .map_err(|_| StoreError::NotFound { what: "item" })?;
+        crate::store::ops::require_member(c, detail.card.board_id, member).map_err(hidden)?;
     }
     require_unlinked(c, id)?;
     detail.dependencies.clear();

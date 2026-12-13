@@ -133,15 +133,17 @@ pub(super) fn parent_check(
     let Some(parent) = parent else {
         return Ok(());
     };
-    // The parent and its ancestors in one query, nearest first; a repeated
-    // id ends the walk, so stored cycles end it too.
-    let rows = c.rows(
-        "WITH RECURSIVE up(id,parent,board,kind,path) AS (SELECT id,parent_id,board_id,kind,ARRAY[id] \
-         FROM @.items WHERE id=$1 UNION ALL SELECT i.id,i.parent_id,i.board_id,i.kind,up.path||i.id \
-         FROM @.items i JOIN up ON i.id=up.parent WHERE NOT i.id=ANY(up.path)) \
-         SELECT id,board,kind FROM up ORDER BY cardinality(path)",
-        &[&parent.to_string()],
-    )?;
+    // A new item has no children, so only its parent is read. An edit reads
+    // the ancestry in one query; UNION drops repeated rows, so a stored
+    // cycle ends the walk.
+    let sql = if item.is_none() {
+        "SELECT id,board_id,kind FROM @.items WHERE id=$1"
+    } else {
+        "WITH RECURSIVE up(id,parent,board,kind) AS (SELECT id,parent_id,board_id,kind FROM @.items \
+         WHERE id=$1 UNION SELECT i.id,i.parent_id,i.board_id,i.kind FROM @.items i JOIN up \
+         ON i.id=up.parent) SELECT id,board,kind FROM up"
+    };
+    let rows = c.rows(sql, &[&parent.to_string()])?;
     if rows.is_empty() {
         return Err(StoreError::NotFound {
             what: "parent item",
@@ -256,10 +258,9 @@ fn replay_key(
     let row = row.ok_or(StoreError::NotFound { what: "item key" })?;
     let id: ItemId = col::<&str>(&row, 0)?.parse().map_err(invalid)?;
     let item = load(&mut m.c, id, "item")?;
-    if let (true, Some(agent)) = (m.admin_grants_only, m.ctx.actor.as_agent())
-        && crate::store::ops::require_member(&mut m.c, item.card.board_id, agent.id).is_err()
-    {
-        return Err(StoreError::NotFound { what: "item" });
+    if let (true, Some(agent)) = (m.admin_grants_only, m.ctx.actor.as_agent()) {
+        crate::store::ops::require_member(&mut m.c, item.card.board_id, agent.id)
+            .map_err(super::read::hidden)?;
     }
     if col::<Option<&str>>(&row, 1)? != Some(fingerprint.to_string().as_str()) {
         return Err(StoreError::Conflict(ConflictReason::KeyExists { item: id }));
