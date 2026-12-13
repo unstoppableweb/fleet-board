@@ -684,7 +684,18 @@ async fn deliver_batch(
         ) && let Some((_, comment)) =
             batch.payload.newest_summary_comment(Topic::Mentioned)
         {
-            store.get_live_comment_body(comment).await.ok().flatten()
+            // Hosted mode reads the body only through the recipient's
+            // current grant on the comment's board.
+            if store.admin_grants_only() {
+                store
+                    .get_comment_for_member(comment, batch.agent.id)
+                    .await
+                    .ok()
+                    .filter(|comment| !comment.is_deleted() && !comment.redacted)
+                    .map(|comment| comment.body)
+            } else {
+                store.get_live_comment_body(comment).await.ok().flatten()
+            }
         } else {
             None
         };

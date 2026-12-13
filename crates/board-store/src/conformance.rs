@@ -36,6 +36,8 @@ pub use lanes::{
     delivery_lanes_failure_contract, delivery_lanes_order_contract, delivery_lanes_quiet_contract,
     delivery_lanes_race_contract,
 };
+mod hosted_notices;
+pub use hosted_notices::hosted_notice_scope_contract;
 mod delivery;
 pub use delivery::{
     delivery_batch_cap_contract, delivery_degrade_escalation_contract,
@@ -4118,6 +4120,13 @@ macro_rules! __conformance_tests {
                 let factory = $factory;
                 let $pattern = factory().await;
                 $crate::conformance::hosted_board_scope_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn hosted_notice_scope_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::hosted_notice_scope_contract($store).await
             }
 
             #[tokio::test(flavor = "multi_thread")]

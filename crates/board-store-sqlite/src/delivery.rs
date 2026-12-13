@@ -338,7 +338,14 @@ pub(crate) fn hides_item_title(
     .map_err(db::error)
 }
 
-fn enrich_payload(conn: &Connection, payload: &mut DeliveryPayload) -> Result<()> {
+/// Adds sender names, item references and titles, and status names. With
+/// `member` (hosted mode), a message names its item only while `member`
+/// holds a grant on the item's current board.
+fn enrich_payload(
+    conn: &Connection,
+    payload: &mut DeliveryPayload,
+    member: Option<AgentId>,
+) -> Result<()> {
     for message in &mut payload.messages {
         if message.sender_name.is_none() {
             message.sender_name = Some(match message.sender {
@@ -359,15 +366,23 @@ fn enrich_payload(conn: &Connection, payload: &mut DeliveryPayload) -> Result<()
             .as_ref()
             .and_then(|reference| reference.item)
         {
-            let display: Option<(String, i64, String)> = conn
+            let display: Option<(String, i64, String, String)> = conn
                 .query_row(
-                    "SELECT b.slug,i.number,i.title FROM items i JOIN boards b ON b.id=i.board_id WHERE i.id=?",
+                    "SELECT b.slug,i.number,i.title,b.id FROM items i JOIN boards b ON b.id=i.board_id WHERE i.id=?",
                     [item.to_string()],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
                 )
                 .optional()
                 .map_err(db::error)?;
-            if let Some((board, number, title)) = display {
+            let display = match (display, member) {
+                (Some((.., board)), Some(member))
+                    if !db::is_board_member(conn, board.parse().map_err(db::invalid)?, member)? =>
+                {
+                    None
+                }
+                (display, _) => display,
+            };
+            if let Some((board, number, title, _)) = display {
                 message.item_ref = Some(format!("{board}#{number}"));
                 if !hides_item_title(conn, message.topic, seq_of(message))? {
                     message.item_title = Some(title);
@@ -1281,7 +1296,11 @@ fn claim_head(
             crate::inbox::unread(m.conn, agent.id)?,
             channel.registration.content(),
         );
-        enrich_payload(m.conn, &mut payload)?;
+        enrich_payload(
+            m.conn,
+            &mut payload,
+            m.admin_grants_only.then_some(agent.id),
+        )?;
         payload.session = agent.harness_ref.clone().unwrap_or_default();
         // Only a digest batch names its lane: an immediate payload stays
         // byte for byte what it was before lanes.

@@ -4431,8 +4431,8 @@ impl Board {
                     .as_ref()
                     .ok_or_else(|| ApiError::unsupported("attachment storage is not configured"))?;
                 let member = self.hosted_read_member(&ctx.actor);
-                let page = page_request(params.limit, params.after)?;
                 let read = if let Some(member) = member {
+                    let page = page_request(params.limit, params.after)?;
                     self.store
                         .list_attachments_for_member(&params.item, params.comment, page, member)
                         .await
@@ -4442,6 +4442,7 @@ impl Board {
                         .resolve_item(&params.item)
                         .await
                         .map_err(map_store_error)?;
+                    let page = page_request(params.limit, params.after)?;
                     self.store
                         .list_attachments(item, params.comment, page)
                         .await

@@ -339,16 +339,19 @@ async fn quoted_board_notices(
                 .iter()
                 .any(|message| message.topic == Some(topic) && refers_to_event(message, id, events))
         };
-        let expected = !store.admin_grants_only() || (source_grant && destination_grant);
+        let hosted = store.admin_grants_only();
+        let expected = !hosted || (source_grant && destination_grant);
+        // Each duplicate notice needs a grant on its own task's board only:
+        // it leaves out the other task when that board has no grant.
         for (events, mark) in [(&first.events, "first"), (&repeat.events, "repeat")] {
             assert_eq!(
                 has_notice(Topic::Duplicate, duplicate, events),
-                expected,
+                !hosted || source_grant,
                 "{mark} mark on the duplicate board"
             );
             assert_eq!(
                 has_notice(Topic::Duplicate, canonical, events),
-                expected,
+                !hosted || destination_grant,
                 "{mark} mark on the canonical board"
             );
         }

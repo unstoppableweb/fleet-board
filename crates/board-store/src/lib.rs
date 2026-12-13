@@ -819,6 +819,19 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         filter: InboxFilter,
         page: PageRequest,
     ) -> Result<InboxPage, StoreError>;
+    /// Lists the agent's inbox with only the messages of `board`, which the
+    /// read resolves against the agent's grant in the same snapshot. A
+    /// missing board and a board without a grant give the same `NotFound`.
+    async fn list_inbox_for_member(
+        &self,
+        agent: AgentId,
+        board: BoardRef,
+        filter: InboxFilter,
+        page: PageRequest,
+    ) -> Result<InboxPage, StoreError> {
+        let _ = (agent, board, filter, page);
+        Err(hosted_read_unavailable())
+    }
     /// Returns full messages and atomically marks previously unread rows read.
     async fn read_messages(
         &self,

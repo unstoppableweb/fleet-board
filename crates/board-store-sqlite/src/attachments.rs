@@ -200,9 +200,13 @@ pub(crate) fn list(
             .map_err(db::error)?;
         let expected_item = item.to_string();
         if owning_item.as_deref() != Some(expected_item.as_str()) {
-            return Err(StoreError::Invalid(
-                "comment must belong to the requested item".into(),
-            ));
+            // A hosted read gives the same answer for a missing comment and
+            // a comment of another item.
+            return Err(if member.is_some() {
+                StoreError::NotFound { what: "comment" }
+            } else {
+                StoreError::Invalid("comment must belong to the requested item".into())
+            });
         }
     }
     let after: Option<AttachmentId> = queries::token(request)?;

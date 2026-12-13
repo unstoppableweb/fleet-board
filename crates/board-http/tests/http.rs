@@ -3525,6 +3525,27 @@ async fn hosted_board_events_scope_replay_live_and_rpc() -> TestResult {
             page["result"]["events"].as_array().map(Vec::len),
             Some(if hosted { 2 } else { 3 })
         );
+        let wait = json!({"item":"granted#1","status":"Backlog","timeout_secs":1});
+        let log = json!({"after":start,"boards":["hidden"]});
+        for (tool, arguments) in [("board_task_wait", wait), ("board_events_after", log)] {
+            let reply = h
+                .mcp(true, Some(&token), &mcp_call(7, tool, &arguments))
+                .await?;
+            if hosted {
+                assert_eq!(reply.tool_error_code(), "not_found", "{tool}");
+            } else {
+                reply.tool_ok();
+            }
+        }
+        let mut inbox = h.tcp("/api/v1/inbox/events", &auth).await?;
+        assert_eq!(inbox.status(), StatusCode::OK);
+        let send = json!({"method":"send_message","params":{"recipients":["event-reader"],"body":"inbox stream"}});
+        let (status, sent) = h.rpc(send).await?;
+        assert_eq!(status, StatusCode::OK);
+        let message = next_message(inbox.body_mut(), &mut SseParser::new()).await?;
+        let event: Value = serde_json::from_str(&message.data)?;
+        assert_eq!(event["data"]["message"]["id"], sent["result"]["ids"][0]);
+        drop(inbox);
         if hosted {
             let poll = |cursor: Value| {
                 mcp_events(
@@ -6251,6 +6272,14 @@ async fn direct_read_scope_preserves_local_authority_and_default_reads() -> Test
         );
         h.create_fixture_board("local-reads").await?;
         h.fixture_ok(None, json!({"method":"create_item","params":{"kind":"task","board":"local-reads","title":"Local item"}})).await?;
+        if !scoped {
+            let missing = board_core::ItemId::from(board_core::TaskId::new());
+            let params = json!({"item":missing,"limit":0});
+            let list = json!({"method":"list_attachments","params":params});
+            let (status, reply) = run(list).await?;
+            assert_eq!(status, StatusCode::NOT_FOUND);
+            assert_eq!(reply["error"]["code"], "not_found");
+        }
         for request in [
             json!({"method":"list_boards","params":{}}),
             json!({"method":"get_board","params":{"board":"local-reads"}}),
@@ -6459,12 +6488,15 @@ async fn hosted_direct_board_reads_and_downloads_require_membership() -> TestRes
             ("list_members", list.clone()),
             ("list_labels", list.clone()),
             ("list_agents", list),
+            ("list_inbox", json!({"board":board})),
         ] {
             let reply = expect(StatusCode::NOT_FOUND, method, params).await?;
             assert_eq!(reply["error"]["message"], "board not found");
             assert!(reply["error"]["details"].is_null());
         }
     }
+    let inbox = read("list_inbox", json!({"board":"z-shared"})).await?;
+    assert!(inbox["result"]["items"].is_array());
     for board in ["z-shared", "a-private", "absent-board"] {
         let granted = board == "z-shared";
         let list = json!({"board":board,"kind":"task","label":"unknown-label"});
@@ -6596,6 +6628,18 @@ async fn hosted_direct_board_reads_and_downloads_require_membership() -> TestRes
             }
         }
 
+        if expected == StatusCode::OK {
+            let other = json!({"item":format!("{slug}#2"),"body":"Other item comment"});
+            let other = h.fixture_rpc("add_comment", other).await?;
+            let list = |comment: &Value| {
+                let params = json!({"item":item,"comment":comment});
+                expect(StatusCode::NOT_FOUND, "list_attachments", params)
+            };
+            let foreign = list(&other["result"]["comment"]["id"]).await?;
+            assert_eq!(foreign["error"]["code"], "not_found");
+            assert!(foreign["error"]["details"].is_null());
+            assert_eq!(foreign, list(&json!(board_core::CommentId::new())).await?);
+        }
         let path = format!("/api/v1/attachments/{attachment}/content");
         let response = h.tcp(&path, &headers).await?;
         assert_eq!(response.status(), expected, "attachment download on {slug}");
@@ -6727,7 +6771,74 @@ async fn hosted_direct_board_reads_and_downloads_require_membership() -> TestRes
             .await?
             .is_err()
     );
+
+    setup("add_member", membership("z-shared")).await?;
+    let root = json!({"item":"z-shared#1","body":"Deleted comment"});
+    let root = h.fixture_rpc("add_comment", root).await?;
+    let root = root["result"]["comment"]["id"].clone();
+    let doomed = root.as_str().ok_or("missing comment id")?;
+    let doomed = upload_to_comment(&h, "z-shared#1", doomed, "d.txt", download_bytes.clone());
+    let doomed = format!("/api/v1/attachments/{}/content", doomed.await?);
+    let delete = setup("delete_comment", json!({"comment":root}));
+    let (body, _) = download_during(&h, &gate, &doomed, token, delete).await?;
+    assert!(body.is_none(), "a comment delete left the download running");
+    let rolled_back = async {
+        board_store_sqlite::test_support::fail_next_revoking_commit(&h.sqlite);
+        let remove = json!({"method":"remove_member","params":membership("z-shared")});
+        let (status, _) = h.rpc_as(false, None, remove).await?;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        TestResult::Ok(())
+    };
+    let (body, ()) = download_during(&h, &gate, &path, token, rolled_back).await?;
+    assert_eq!(body, Some(download_bytes.clone()));
+    let rotate = read("rotate_agent_token", json!({}));
+    let (body, rotated) = download_during(&h, &gate, &path, token, rotate).await?;
+    assert!(body.is_none(), "a token rotation left the download running");
+    let token = rotated["result"]["token"].as_str().ok_or("missing token")?;
+    let disable = setup("disable_agent", json!({"agent":"scope-reader"}));
+    let (body, _) = download_during(&h, &gate, &path, token, disable).await?;
+    assert!(body.is_none(), "a disable left the download running");
     h.finish().await
+}
+
+/// Downloads `path` with `token` and runs `change` between two hosted body
+/// chunks. Returns the whole body, or `None` when the download ends early,
+/// and the value of `change`.
+async fn download_during<T>(
+    h: &Harness,
+    gate: &board_http::test_support::EgressGate,
+    path: &str,
+    token: &str,
+    change: impl std::future::Future<Output = TestResult<T>>,
+) -> TestResult<(Option<Bytes>, T)> {
+    let handoff = Duration::from_secs(10);
+    let bearer = format!("Bearer {token}");
+    let (held, release) = gate.hold_next_body_read();
+    let auth = [("Authorization", bearer.as_str())];
+    let download = h.tcp(path, &auth);
+    let (response, next) = tokio::join!(download, async {
+        tokio::time::timeout(handoff, held).await??;
+        let next = gate.hold_next_body_read();
+        let _ = release.send(());
+        TestResult::Ok(next)
+    });
+    let response = response?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let (next, resume) = next?;
+    let mut body = response.into_body();
+    let first = tokio::time::timeout(handoff, body.frame())
+        .await?
+        .ok_or("missing first attachment frame")??
+        .into_data()
+        .map_err(|_| "missing first attachment bytes")?;
+    tokio::time::timeout(handoff, next).await??;
+    let value = change.await?;
+    let _ = resume.send(());
+    let rest = tokio::time::timeout(handoff, body.collect()).await?;
+    let whole = rest
+        .ok()
+        .map(|rest| [first, rest.to_bytes()].concat().into());
+    Ok((whole, value))
 }
 
 async fn assert_hidden_query_references(h: &Harness, token: &str) -> TestResult {

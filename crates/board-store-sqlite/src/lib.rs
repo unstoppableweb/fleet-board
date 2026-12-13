@@ -73,11 +73,16 @@ struct Job {
 #[doc(hidden)]
 pub type CommitProbe = Arc<dyn Fn(&[serde_json::Value], &[Arc<board_core::Event>]) + Send + Sync>;
 
-/// Where the writer finds the test's commit probe, and whether it drops
-/// the feed copies of the next batch (`test-support` only).
+/// Where the writer finds the test's commit probe, whether it drops the
+/// feed copies of the next batch, and whether it fails the commit of the
+/// next batch that ends a read grant (`test-support` only).
 #[cfg(feature = "test-support")]
 #[derive(Clone, Default)]
-struct CommitProbeSlot(Arc<Mutex<Option<CommitProbe>>>, Arc<AtomicBool>);
+struct CommitProbeSlot(
+    Arc<Mutex<Option<CommitProbe>>>,
+    Arc<AtomicBool>,
+    Arc<AtomicBool>,
+);
 
 #[cfg(feature = "test-support")]
 impl CommitProbeSlot {
@@ -102,6 +107,12 @@ impl CommitProbeSlot {
     fn drops_feed_batch(&self) -> bool {
         self.1.swap(false, Ordering::SeqCst)
     }
+
+    /// Whether the writer rolls this batch back in place of its commit
+    /// (`test_support::fail_next_revoking_commit`).
+    fn fails_commit(&self) -> bool {
+        self.2.swap(false, Ordering::SeqCst)
+    }
 }
 
 /// Without `test-support` the writer has no commit probe: nothing to look
@@ -118,6 +129,11 @@ impl CommitProbeSlot {
     }
 
     fn drops_feed_batch(&self) -> bool {
+        let _ = self;
+        false
+    }
+
+    fn fails_commit(&self) -> bool {
         let _ = self;
         false
     }
@@ -933,29 +949,39 @@ fn writer_loop(
             .filter_map(|(_, result)| result.as_ref().ok())
             .flat_map(Outcome::read_revocations)
             .collect();
-        // Registration waits for this commit before its first read.
+        // Registration waits for this commit before its first read. The
+        // watches that a revocation ends are flagged only after the commit:
+        // a batch that rolls back ends no read.
         let fence = (!revocations.is_empty()).then(|| read_watches.blocking_lock());
+        let mut ended = Vec::new();
         if let Some(watches) = &fence {
             for (scope, watch) in &watches.attachments {
                 if revocations
                     .iter()
                     .any(|change| change.matches_attachment(*scope))
-                    && let Some(watch) = watch.upgrade()
                 {
-                    watch.store(true, Ordering::Release);
+                    ended.extend(watch.upgrade());
                 }
             }
             for (agent, boards, watch) in &watches.events {
                 if revocations
                     .iter()
                     .any(|change| change.matches_events(*agent, boards))
-                    && let Some(watch) = watch.upgrade()
                 {
-                    watch.store(true, Ordering::Release);
+                    ended.extend(watch.upgrade());
                 }
             }
         }
-        let committed = conn.execute_batch("COMMIT");
+        let committed = if fence.is_some() && commit_probe.fails_commit() {
+            Err(rusqlite::Error::InvalidQuery)
+        } else {
+            conn.execute_batch("COMMIT")
+        };
+        if committed.is_ok() {
+            for watch in ended {
+                watch.store(true, Ordering::Release);
+            }
+        }
         drop(fence);
         if redacting {
             redaction.finished.store(
@@ -1564,6 +1590,16 @@ pub mod test_support {
         if let Ok(mut slot) = store.commit_probe.0.lock() {
             *slot = probe;
         }
+    }
+
+    /// Rolls back the next writer batch that ends a read grant (a revoked
+    /// credential, a removed membership or a removed attachment) in place
+    /// of its commit, and fails its jobs.
+    pub fn fail_next_revoking_commit(store: &crate::SqliteStore) {
+        store
+            .commit_probe
+            .2
+            .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Leaves the feed copies of the next committed batch with events out

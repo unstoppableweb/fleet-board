@@ -285,7 +285,14 @@ messages and enforces ownership.
   Cards and blocked filters use only visible dependencies. Scoped queries
   check grants before paging, grouping and counting.
 - The global agent directory, presence and recipient-private inbox keep their
-  read access rules. A membership removal also removes the board watch. Hosted
+  read access rules. A hosted inbox board filter resolves against the caller's
+  grant in the list snapshot: a missing board and an ungranted board give the
+  same `not_found`. A hosted delivery names an item, and a fleet mention
+  summary quotes a comment, only while the recipient holds a grant on its
+  current board. A duplicate notice names the other task only to a recipient
+  with a grant on that task's board. A hosted `mark_duplicate` needs a grant on
+  the board of every child duplicate that it rewrites. A rolled-back write
+  ends no hosted download or event read. A membership removal also removes the board watch. Hosted
   history, activity and event feeds include only events covered by current
   membership grants. Statistics and HTTP MCP task waits remain unavailable.
   The wiki Store methods have their own access checks and no RPC methods.

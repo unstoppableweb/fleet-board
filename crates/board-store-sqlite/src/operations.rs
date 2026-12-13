@@ -1822,6 +1822,17 @@ fn mark_duplicate(
     let old_relation = stored_duplicate_record(m.conn, item_id)?;
     let old_canonical_id = old_relation.as_ref().map(|(id, _)| *id);
     let child_duplicates = duplicate_children(m.conn, item_id)?;
+    // The mark rewrites each child duplicate: a hosted caller needs a grant
+    // on the board of every child.
+    if let (true, Some(agent)) = (
+        m.admin_grants_only && !m.ctx.actor.is_local_admin(),
+        m.ctx.actor.id(),
+    ) {
+        let gate = crate::hosted::HostedGate::new(m.conn, agent);
+        for child in &child_duplicates {
+            item_member(m, gate.item_board(*child)?)?;
+        }
+    }
     if resulting_duplicate_count(m.conn, item_id, canonical_id)? > 64 {
         return Err(StoreError::Conflict(ConflictReason::TooManyRelations {
             limit: 64,
@@ -3766,6 +3777,19 @@ impl Store for SqliteStore {
     ) -> Result<board_store::InboxPage> {
         self.read(move |c, b| crate::inbox::list(c, b, agent, &filter, page))
             .await
+    }
+    async fn list_inbox_for_member(
+        &self,
+        agent: board_core::AgentId,
+        board: BoardRef,
+        mut filter: board_store::InboxFilter,
+        page: PageRequest,
+    ) -> Result<board_store::InboxPage> {
+        self.read(move |c, b| {
+            filter.board = Some(queries::hosted_board(c, &board, agent)?);
+            crate::inbox::list(c, b, agent, &filter, page)
+        })
+        .await
     }
     async fn read_messages(
         &self,
