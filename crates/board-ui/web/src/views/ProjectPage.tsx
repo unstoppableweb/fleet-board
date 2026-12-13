@@ -279,6 +279,106 @@ export function ProjectPage(p: ProjectPageProps): JSX.Element {
   let actHead: HTMLHeadingElement | undefined;
   let actList: HTMLOListElement | undefined;
   let actMore: HTMLButtonElement | undefined;
+  const [actListEl, setActListEl] = createSignal<HTMLOListElement>();
+  const [newestInView, setNewestInView] = createSignal(true);
+  const [jumpBtn, setJumpBtn] = createSignal<HTMLButtonElement>();
+  const [jumpFocused, setJumpFocused] = createSignal(false);
+  const showJumpNewest = createMemo(() => tab() === "activity" && activityItems().length > 0 && (!newestInView() || jumpFocused()));
+  // Set while a Load older request runs: measures the saved reading position again, so a jump that moves the
+  // panel before the page arrives keeps the reader where the jump put them.
+  let rebaseReading: (() => void) | undefined;
+  const jumpToNewest = (): void => {
+    const row = actList?.lastElementChild;
+    if (!(row instanceof HTMLElement) || !row.isConnected) return;
+    if (!row.hasAttribute("tabindex")) {
+      row.tabIndex = -1;
+      // The attribute is only for the jump: a later click on the row must not focus it.
+      row.addEventListener("blur", () => row.removeAttribute("tabindex"), { once: true });
+    }
+    row.scrollIntoView({ block: "nearest" });
+    rebaseReading?.();
+    row.focus({ preventScroll: true });
+    setJumpFocused(false);
+    setNewestInView(isEntryInView(row, actList?.closest<HTMLElement>(".panel-body") ?? null));
+  };
+  createEffect(() => {
+    if (!showJumpNewest()) {
+      setJumpFocused(false);
+      return;
+    }
+    const btn = jumpBtn();
+    if (btn === undefined || !btn.isConnected) return;
+    const onFocus = (): void => void setJumpFocused(true);
+    const onBlur = (): void => void setJumpFocused(false);
+    btn.addEventListener("focus", onFocus);
+    btn.addEventListener("blur", onBlur);
+    setJumpFocused(document.activeElement === btn);
+    onCleanup(() => {
+      btn.removeEventListener("focus", onFocus);
+      btn.removeEventListener("blur", onBlur);
+    });
+  });
+  // Measures the newest row against the scroll container; the effect below sets it and the rows effect calls it.
+  let refreshNewest: (() => void) | undefined;
+  const hasActivityRows = createMemo(() => tab() === "activity" && activityItems().length > 0);
+  createEffect(() => {
+    const list = actListEl();
+    if (!hasActivityRows() || list === undefined || !list.isConnected) {
+      setNewestInView(true);
+      return;
+    }
+    const scroller = list.closest<HTMLElement>(".panel-body");
+    let frame = 0;
+    let watched: Element | null = null;
+    const measure = (): void => {
+      frame = 0;
+      const last = list.lastElementChild;
+      if (last === null || !last.isConnected) return void setNewestInView(true);
+      // A list that fits the panel is short: it never needs the control, wherever it sits in the panel.
+      const room = scroller ? scroller.clientHeight : window.innerHeight;
+      setNewestInView(list.getBoundingClientRect().height <= room || isEntryInView(last, scroller));
+    };
+    const schedule = (): void => {
+      if (frame === 0) frame = requestAnimationFrame(measure);
+    };
+    const observer =
+      typeof IntersectionObserver === "undefined"
+        ? undefined
+        : new IntersectionObserver(schedule, { root: scroller, threshold: [0, 0.95, 1] });
+    // The panel can change size without a window resize (a header that wraps), and the list can change height.
+    const resizer = typeof ResizeObserver === "undefined" ? undefined : new ResizeObserver(schedule);
+    resizer?.observe(list);
+    if (scroller) resizer?.observe(scroller);
+    const watch = (): void => {
+      const last = list.lastElementChild;
+      if (last === watched) return;
+      if (watched !== null) observer?.unobserve(watched);
+      watched = last;
+      if (last !== null) observer?.observe(last);
+    };
+    refreshNewest = () => {
+      watch();
+      schedule();
+    };
+    watch();
+    measure();
+    const target: EventTarget = scroller ?? window;
+    target.addEventListener("scroll", schedule, { passive: true });
+    window.addEventListener("resize", schedule, { passive: true });
+    onCleanup(() => {
+      refreshNewest = undefined;
+      if (frame !== 0) cancelAnimationFrame(frame);
+      target.removeEventListener("scroll", schedule);
+      window.removeEventListener("resize", schedule);
+      observer?.disconnect();
+      resizer?.disconnect();
+    });
+  });
+  // The rows changed (a live event, a page, a reload): watch the new newest row and measure once per frame.
+  createEffect(() => {
+    activityItems();
+    refreshNewest?.();
+  });
   const loadOlderActivity = async (from?: HTMLButtonElement): Promise<void> => {
     const beforeFirst = activityItems()[0]?.seq;
     const anchor = actList?.firstElementChild ?? null;
@@ -289,6 +389,7 @@ export function ProjectPage(p: ProjectPageProps): JSX.Element {
     const onScroll = (): void => {
       anchorTop = anchor?.getBoundingClientRect().top;
     };
+    rebaseReading = onScroll;
     scrollTarget?.addEventListener("scroll", onScroll, { passive: true });
     const trigger = from ?? actMore;
     let keepFocus = trigger !== undefined && document.activeElement === trigger;
@@ -299,6 +400,7 @@ export function ProjectPage(p: ProjectPageProps): JSX.Element {
     try {
       await (tasksFeed.error !== null ? tasksFeed.retry() : tasksFeed.loadMore());
     } finally {
+      if (rebaseReading === onScroll) rebaseReading = undefined;
       scrollTarget?.removeEventListener("scroll", onScroll);
       document.removeEventListener("focusin", onFocusIn, true);
     }
@@ -325,6 +427,11 @@ export function ProjectPage(p: ProjectPageProps): JSX.Element {
         <Button size="sm" busy={loadingActivity()} onClick={() => void tasksFeed.reload()}>
           Refresh
         </Button>
+        <Show when={showJumpNewest()}>
+          <Button size="sm" testid="project-activity-jump-newest" ref={setJumpBtn} onClick={jumpToNewest}>
+            Jump to newest
+          </Button>
+        </Show>
       </div>
       <Show
         when={(track(), tasksFeed.error !== null)}
@@ -346,7 +453,13 @@ export function ProjectPage(p: ProjectPageProps): JSX.Element {
           </Show>
         }
       >
-        <ol class="history activity-list" ref={actList}>
+        <ol
+          class="history activity-list"
+          ref={(el) => {
+            actList = el;
+            setActListEl(el);
+          }}
+        >
           <For each={activityItems()}>{(event) => <TaskActivityRow event={event} feed={tasksFeed} track={track} boardId={props.boardId} slug={props.slug} addressBoard={props.addressBoard} />}</For>
         </ol>
       </Show>
@@ -431,6 +544,15 @@ export function ProjectPage(p: ProjectPageProps): JSX.Element {
       )}
     </div>
   );
+}
+
+function isEntryInView(entry: Element, scroller: HTMLElement | null): boolean {
+  const er = entry.getBoundingClientRect();
+  if (er.height === 0 && er.width === 0) return true;
+  const top = scroller ? scroller.getBoundingClientRect().top : 0;
+  const bottom = scroller ? scroller.getBoundingClientRect().bottom : window.innerHeight;
+  if (er.height > bottom - top) return er.top <= top + 1 && er.bottom >= bottom - 1;
+  return er.top >= top - 1 && er.bottom <= bottom + 1;
 }
 
 function activityVerb(kind: string): string {

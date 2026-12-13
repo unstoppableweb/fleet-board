@@ -46,5 +46,6 @@ cases! {
     server_logs_hold_no_sentinels, stalled_reconnect_frees_the_poll,
     rows_and_workspace_are_checked_in_each_transaction, writes_retry_serialization_failures,
     sessions_close_after_the_store, host_lists_follow_the_driver_rules,
-    refused_writes_release_the_write_lock,
+    refused_writes_release_the_write_lock, failed_writer_checks_close_the_session,
+    hosted_results_refuse_plain_readers,
 }
