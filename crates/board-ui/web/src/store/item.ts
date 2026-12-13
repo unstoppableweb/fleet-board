@@ -40,8 +40,9 @@
 //   (`owner_activity` events): it is applied by seq, only while the event's
 //   owner is the card's owner, and is never a history entry;
 // - comments are deduplicated by id and kept in creation order, history by
-//   `seq`; both page forward (oldest first), so a live comment or event is
-//   shown once the last page is in, and held until then;
+//   `seq`; both read newest first (`newest_first: true`) and page backward
+//   to older items, so a live comment or event is held until the first page
+//   lands and inserted at once from then on;
 // - `item_deleted` is final;
 // - a reload (after the board view reset: a gap in the stream) adopts a new
 //   timeline once its `get_item` answers: the item as read, whatever its
@@ -162,94 +163,88 @@ function relationKey(relation: Relation): string | undefined {
 }
 
 /**
- * A forward-paged list (comments by id, history by seq) with live additions
- * held until it is complete. At most `MAX_EARLY` are held; past that, the
- * held ones are dropped (never one silently) and the page that would
- * complete the list is read again from the same position, which now
- * includes them, before the list counts as complete.
+ * A newest-first paged list (comments by id, history by seq; stored oldest
+ * to newest) with live additions held until the first page lands. Once the
+ * first page is in, live additions insert at once; older pages (`next`)
+ * insert before the shown items. At most `MAX_EARLY` live entries are held
+ * before the first page; past that, the held ones are dropped (never one
+ * silently) and the first page is read again with no token, which now
+ * includes them.
  */
 class PagedList<T> {
   items: T[] = [];
   next: PageToken | undefined;
   loaded = false;
+  /** The first page must be read again (held live entries overflowed before it landed). */
+  reread = false;
   private readonly keys = new Set<string>();
   private early: T[] = [];
-  /** Held live entries were dropped since the list last completed. */
+  /** Held live entries were dropped before the first page landed. */
   private earlyOverflowed = false;
-  /** The completing page must be read again (from `repeatAfter`). */
-  private repeat = false;
-  private repeatAfter: PageToken | undefined;
 
   constructor(
     private readonly key: (item: T) => string,
     private readonly precedes: (a: T, b: T) => boolean,
   ) {}
 
+  /** Every older page is read (the oldest end is reached). */
   get complete(): boolean {
-    return this.loaded && this.next === undefined && !this.repeat;
-  }
-
-  /** The page token the next request uses (the repeated page's, when one is owed). */
-  get after(): PageToken | undefined {
-    return this.repeat ? this.repeatAfter : this.next;
-  }
-
-  /** Whether the completing page must be read again (held live entries overflowed). */
-  get repeating(): boolean {
-    return this.repeat;
+    return this.loaded && this.next === undefined;
   }
 
   /**
-   * Empties the list for a new timeline (a reload): its items, dedup keys
-   * and held live entries belong to the old one, where a removed comment
-   * would linger and a reused seq would be dropped as a duplicate.
+   * Empties the list for a new timeline (a reload): its items, dedup keys,
+   * page token and held live entries belong to the old one, where a removed
+   * comment would linger and a reused seq would be dropped as a duplicate.
    */
   reset(): void {
     this.items = [];
     this.keys.clear();
     this.early = [];
     this.earlyOverflowed = false;
-    this.repeat = false;
-    this.repeatAfter = undefined;
+    this.reread = false;
     this.loaded = false;
     this.next = undefined;
   }
 
   /**
-   * Applies a page requested with `after`; returns whether anything changed.
-   * A page that would complete the list while held entries overflowed does
-   * not complete it: the same page is owed again (`repeating`, `after`).
+   * Applies a page (newest first, then older pages via `next`); returns
+   * whether anything changed. If held live entries overflowed before the
+   * first page landed, the stale page is discarded and `reread` asks the
+   * controller to read the first page again (no token).
    */
-  page(items: readonly T[], next: PageToken | undefined, after?: PageToken): boolean {
-    let changed = !this.loaded || this.next !== next || this.repeat;
-    this.loaded = true;
-    this.next = next;
-    this.repeat = false;
-    for (const item of items) changed = this.insert(item) || changed;
-    if (next !== undefined) return changed;
-    if (this.earlyOverflowed) {
-      // Read before some dropped entries existed: read this page again.
+  page(items: readonly T[], next: PageToken | undefined): boolean {
+    if (!this.loaded && this.earlyOverflowed) {
+      // Read before some dropped entries existed: read the first page again.
       this.earlyOverflowed = false;
-      this.repeat = true;
-      this.repeatAfter = after;
+      this.early = [];
+      this.next = undefined;
+      this.reread = true;
       return true;
     }
-    if (this.early.length > 0) {
+    const first = !this.loaded;
+    let changed = first || this.next !== next || this.reread;
+    this.loaded = true;
+    this.next = next;
+    this.reread = false;
+    // Newest-first pages arrive descending; reverse order makes the first page append in O(N).
+    for (let i = items.length - 1; i >= 0; i -= 1) changed = this.insert(items[i] as T) || changed;
+    if (first && this.early.length > 0) {
       for (const item of this.early) changed = this.insert(item) || changed;
       this.early = [];
     }
     return changed;
   }
 
-  /** A live addition: shown now when the list is complete, else held for when it is. */
+  /** A live addition: inserted at once once the first page is in, else held for it. */
   live(item: T): boolean {
-    if (this.complete) return this.insert(item);
-    if (this.keys.has(this.key(item))) return false;
+    if (this.loaded) return this.insert(item);
+    if (this.keys.has(this.key(item)) || this.earlyOverflowed) return false;
     if (this.early.length >= MAX_EARLY) {
-      // Never evict one silently: drop the held ones; the completing page is
-      // read again after this, so it includes them.
+      // Never evict one silently: drop the held ones; the first page is read again.
       this.earlyOverflowed = true;
       this.early = [];
+      return false;
     }
     this.early.push(item);
     return false;
@@ -531,24 +526,24 @@ export class ItemStore {
     this.mentionsWanted = Math.max(this.mentionsWanted, version);
   }
 
-  /** A comment page, requested with `after` (repeated if held live comments overflowed). */
-  applyCommentsPage(page: Paged<Comment>, after?: PageToken): void {
+  /** A comment page (newest first, then older pages). */
+  applyCommentsPage(page: Paged<Comment>): void {
     if (this.currentDeleted) return;
     const files = this.attachments.add(page.items.flatMap((comment) => comment.attachments ?? []));
     // Each comment as of the page's cursor: replies join their roots, roots carry their resolution.
     const seq = cursorSeq(page.cursor);
     let threads = false;
     for (const comment of page.items) threads = this.threads.note(comment, seq) || threads;
-    if (this.comments.page(page.items, page.next, after) || files || threads) this.notify();
+    if (this.comments.page(page.items, page.next) || files || threads) this.notify();
   }
 
-  /** A history page, requested with `after` (repeated if held live events overflowed). */
-  applyHistoryPage(page: Paged<EventEnvelope>, after?: PageToken): void {
+  /** A history page (newest first, then older pages). */
+  applyHistoryPage(page: Paged<EventEnvelope>): void {
     if (this.currentDeleted) return;
     const files = this.attachments.add(page.items.flatMap(commentAttachments));
     let threads = false;
     for (const event of page.items) threads = this.threads.applyEvent(event) || threads;
-    if (this.history.page(page.items, page.next, after) || files || threads) this.notify();
+    if (this.history.page(page.items, page.next) || files || threads) this.notify();
   }
 
   /** A `list_attachments` page. */

@@ -74,14 +74,21 @@ that says why, with no `Co-Authored-By` or other attribution lines.
 - **Schema changes are new migrations.** Never edit a shipped migration under
   `crates/board-store-sqlite/migrations/`; add the next one, keep data and the
   `store_id` unless the reset contract says otherwise, and test the upgrade
-  from the previous version (ARCHITECTURE §6).
+  from the previous version (ARCHITECTURE §6). PostgreSQL migrations under
+  `crates/board-store-postgres/migrations/` have their own numbers, separate
+  from SQLite's, given in merge order. The same rules apply to them: never
+  edit a shipped one, and test each real upgrade from the previous version
+  once one exists.
 - **Outbound I/O only in the delivery worker.** Request handlers and the store
   writer never call out to the network or spawn processes; delivery channels
   stay local-administrator only (ARCHITECTURE §4, §8.5). The one exception
   (a maintainer decision in phase 11) is a token repointing the session of its own
   `fleet` channel with `repoint_fleet_channel`, which the delivery worker
   accepts only within the same fleet worktree and project; every other
-  channel change still needs the local administrator.
+  channel change still needs the local administrator. Blob I/O through the
+  `BlobStore` trait is the other documented exception (ARCHITECTURE §4),
+  including the hosted backend's calls to the operator's object storage.
+  The store writer never performs blob I/O.
 - **CI runs on GitHub-hosted Linux runners only.** Never add a self-hosted
   runner: this is a public repository, and pull requests from forks run in
   CI.

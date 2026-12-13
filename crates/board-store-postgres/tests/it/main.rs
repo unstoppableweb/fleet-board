@@ -2,4 +2,7 @@
 //! (docs/agents/rust.md "Testing"): one module per area. It builds only
 //! with the `pg-tests` feature and needs a disposable PostgreSQL server.
 
+mod fixture;
 mod harness;
+mod schema;
+mod store;

@@ -4,7 +4,7 @@
 //! start one when requested, performs the protocol handshake, sends typed RPC
 //! calls, and follows the resumable SSE event stream (ARCHITECTURE §4–5).
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::ffi::OsStr;
 use std::fmt;
 use std::future::Future;
@@ -25,9 +25,12 @@ pub use start::{check_daemon_start, prepare_daemon_start, scrubbed_env_names};
 mod inbox;
 pub use inbox::ClientInboxEvent;
 
+mod wiki;
+pub use wiki::WikiWriteTarget;
+
 use board_core::{
     Attachment, AttachmentId, BoardId, BoardRef, CommentId, Cursor, EventBody, EventKind,
-    IdempotencyKey, ItemId, ItemRef,
+    IdempotencyKey, ItemId, ItemRef, limits::MAX_UNIFIED_BOARDS,
 };
 use board_protocol::sse::{PresenceFrame, SseMessage, SseParser};
 use board_protocol::{
@@ -831,17 +834,8 @@ impl Client {
         body: Bytes,
     ) -> Result<serde_json::Value, ClientError> {
         let deadline = Instant::now() + self.options.request_timeout;
-        let connection = match timeout_at(deadline, unix_connection(&self.daemon.socket)).await {
-            Ok(Ok(connection)) => connection,
-            Ok(Err(ClientError::Io(error))) => return Err(ClientError::NotSent(error)),
-            Ok(Err(error)) => return Err(error),
-            Err(_) => {
-                return Err(ClientError::NotSent(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    format!("no connection to the daemon before the {method} deadline"),
-                )));
-            }
-        };
+        let connection =
+            connect_until(deadline, method, unix_connection(&self.daemon.socket)).await?;
         self.post_rpc(connection, method, body, deadline).await
     }
 
@@ -1277,15 +1271,23 @@ impl Client {
         boards: Vec<BoardRef>,
         item: Option<ItemRef>,
     ) -> Result<EventFilters, ClientError> {
+        if boards.len() > MAX_UNIFIED_BOARDS {
+            return Err(ClientError::Api(ApiError::invalid_request(format!(
+                "at most {MAX_UNIFIED_BOARDS} event board selectors are allowed"
+            ))));
+        }
         let mut board_ids = Vec::with_capacity(boards.len());
-        for board in boards {
+        let mut seen = HashSet::with_capacity(boards.len());
+        for board in boards.iter().filter(|board| seen.insert(*board)) {
             let id = match board {
-                BoardRef::Id(id) => id,
+                BoardRef::Id(id) => *id,
                 board @ BoardRef::Slug(_) => {
-                    self.call::<GetBoardMethod>(GetBoardParams { board })
-                        .await?
-                        .board
-                        .id
+                    self.call::<GetBoardMethod>(GetBoardParams {
+                        board: board.clone(),
+                    })
+                    .await?
+                    .board
+                    .id
                 }
             };
             board_ids.push(id);
@@ -1857,6 +1859,21 @@ fn connect_not_sent(error: ClientError) -> ClientError {
     match error {
         ClientError::Io(source) => ClientError::NotSent(source),
         other => other,
+    }
+}
+
+/// Opens a connection before the request deadline. A setup timeout sends nothing.
+async fn connect_until(
+    deadline: Instant,
+    method: &'static str,
+    connection: impl Future<Output = Result<HttpConnection, ClientError>>,
+) -> Result<HttpConnection, ClientError> {
+    match timeout_at(deadline, connection).await {
+        Ok(result) => result.map_err(connect_not_sent),
+        Err(_) => Err(ClientError::NotSent(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!("no connection to the daemon before the {method} deadline"),
+        ))),
     }
 }
 
@@ -2478,6 +2495,12 @@ mod tests {
             Duration::from_secs(2),
         );
         let listener = tokio::net::UnixListener::bind(&client.daemon.socket).unwrap();
+        let oversized = vec!["work".parse().unwrap(); 201];
+        let mut overflow = std::pin::pin!(client.events(oversized, None, None));
+        tokio::select! {
+            result = overflow.next() => assert!(matches!(result, Some(Err(ClientError::Api(error))) if error.code == ErrorCode::InvalidRequest)),
+            _ = listener.accept() => panic!("the oversized watch made an RPC"),
+        }
         let board_id = BoardId::new();
         let item_id = ItemId::from(board_core::TaskId::new());
         let status_id = StatusId::new();
@@ -2587,7 +2610,9 @@ mod tests {
             }
         });
 
-        let boards = vec!["work".parse::<BoardRef>().unwrap()];
+        let boards = ["work", "WORK"]
+            .map(|board| board.parse().unwrap())
+            .to_vec();
         let item = Some("work/release-42".parse::<ItemRef>().unwrap());
         let mut events =
             std::pin::pin!(client.events_with_presence(boards, item, Some(cursor), true));
@@ -2761,6 +2786,14 @@ mod tests {
                 cursor: Cursor::start(store_id),
             },
         }
+    }
+
+    #[tokio::test]
+    async fn connection_setup_deadline_reports_not_sent() {
+        let result = connect_until(Instant::now(), "wiki.create", std::future::pending()).await;
+        assert!(
+            matches!(result, Err(ClientError::NotSent(source)) if source.kind() == io::ErrorKind::TimedOut),
+        );
     }
 
     fn assert_request_timeout(error: &ClientError, method: &str, client: &Client) {

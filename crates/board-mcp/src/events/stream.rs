@@ -228,7 +228,14 @@ pub(crate) async fn run<B: Backend, P: Send>(
         ))),
         opened = tokio::time::timeout(
             POLL_DEADLINE,
-            open(backend, &request, super::Bound::To(epoch)),
+            async {
+                let opened = open(backend, &request, super::Bound::To(epoch)).await?;
+                if matches!(&request.parsed.subscription, super::Subscription::Board(_)) {
+                    backend.note_board_subscription(&opened.cursor.targets.boards)
+                        .await.map_err(super::daemon_error)?;
+                }
+                Ok::<_, ErrorData>(opened)
+            },
         ) => match opened {
             Ok(opened) => opened?,
             Err(_) => return Err(super::daemon_error(deadline_error())),

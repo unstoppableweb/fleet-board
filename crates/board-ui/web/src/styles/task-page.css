@@ -5,6 +5,8 @@
    was. Loaded with the panel's lazy chunk. */
 
 .item-panel.item-page {
+  /* The page folds by its own width (below): the viewport's on a board, the pane's in a view. */
+  container-type: inline-size;
   left: 0;
   width: auto;
   border-left: 0;
@@ -144,7 +146,7 @@
 }
 
 /* Narrow: the gutter folds under the title as a properties strip. */
-@media (max-width: 900px) {
+@container (max-width: 900px) {
   .item-page .page-grid {
     grid-template-columns: minmax(0, 1fr);
     grid-template-areas:

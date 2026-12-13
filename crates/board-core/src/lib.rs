@@ -34,6 +34,7 @@ pub mod text;
 pub mod time;
 pub mod urgency;
 pub mod wait;
+pub mod wiki;
 
 pub use agent::{
     ActorRef, Agent, AgentKind, AgentLookup, AgentName, AgentPatch, AgentRef, AgentState, Harness,
@@ -112,6 +113,7 @@ pub use wait::{
     WaitQuestion, WaitRead, WaitState, WaitView, render_wait_answers, render_wait_questions,
     resolve_wait_answers,
 };
+pub use wiki::{WikiLimits, WikiPath};
 
 /// Delivery channel configuration and safe notification payloads.
 pub mod delivery;

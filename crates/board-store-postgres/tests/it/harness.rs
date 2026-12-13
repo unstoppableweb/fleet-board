@@ -1,6 +1,8 @@
 //! The disposable server check: the CI-only server answers a read-only
 //! query. The fixture refuses a server that is not on this machine before
-//! it connects.
+//! it connects. This module owns the input and error handling of every
+//! connection; `fixture` reuses it. The probe deadline stays here: no test
+//! that writes runs under it.
 
 use std::{error::Error, net::IpAddr, sync::mpsc, thread, time::Duration};
 
@@ -8,13 +10,13 @@ use postgres::{Config, NoTls, config::Host};
 
 /// The CI-only connection. Only the `postgres` CI job sets it. No runtime
 /// code reads it.
-const URL_VAR: &str = "BOARD_TEST_POSTGRES_URL";
+pub(crate) const URL_VAR: &str = "BOARD_TEST_POSTGRES_URL";
 
 /// The limit for the whole probe: the socket, the protocol startup and the
 /// queries. The driver's `connect_timeout` covers only the socket.
 const DEADLINE: Duration = Duration::from_secs(30);
 
-type TestResult = Result<(), Box<dyn Error>>;
+pub(crate) type TestResult = Result<(), Box<dyn Error>>;
 
 /// Whether `host` is on this machine: a Unix socket folder or a loopback
 /// address. A name is refused, because it can resolve to another machine.
@@ -28,7 +30,7 @@ fn is_local(host: &Host) -> bool {
 
 /// Parses the fixture's connection and refuses a server that is not local.
 /// An error never includes the connection value.
-fn local_config(raw: &str) -> Result<Config, String> {
+pub(crate) fn local_config(raw: &str) -> Result<Config, String> {
     let config: Config = raw
         .parse()
         .map_err(|_| format!("{URL_VAR} is not a valid connection string"))?;
@@ -48,7 +50,7 @@ fn local_config(raw: &str) -> Result<Config, String> {
 /// A driver error as fixed text: the step, plus the SQLSTATE or the I/O
 /// error kind. The driver's own message is left out, because a server
 /// message can name the role or the database of the connection.
-fn safe(step: &'static str) -> impl FnOnce(postgres::Error) -> String {
+pub(crate) fn safe(step: &'static str) -> impl FnOnce(postgres::Error) -> String {
     move |error| {
         let cause = error.code().map_or_else(
             || {
@@ -66,7 +68,7 @@ fn safe(step: &'static str) -> impl FnOnce(postgres::Error) -> String {
 /// `SQLSTATE <code>` only for a code in the protocol's form: five ASCII
 /// digits or uppercase letters. The server sends the code, so other text is
 /// replaced.
-fn sqlstate_text(code: &str) -> String {
+pub(crate) fn sqlstate_text(code: &str) -> String {
     if code.len() == 5
         && code
             .bytes()
@@ -76,6 +78,23 @@ fn sqlstate_text(code: &str) -> String {
     } else {
         "an invalid SQLSTATE".to_owned()
     }
+}
+
+/// The fixture server from [`URL_VAR`], checked by [`local_config`].
+pub(crate) fn server_config() -> Result<Config, String> {
+    // A missing variable fails the case: the feature is the opt-in, so a
+    // run with it never passes without a server.
+    let raw = std::env::var(URL_VAR)
+        .map_err(|_| format!("{URL_VAR} is not set: this binary needs a disposable server"))?;
+    let mut config = local_config(&raw)?;
+    config.connect_timeout(Duration::from_secs(10));
+    Ok(config)
+}
+
+/// Connects with `config`. `NoTls` only for this disposable fixture:
+/// [`local_config`] refused every server that is not on this machine.
+pub(crate) fn connect(config: &Config, step: &'static str) -> Result<postgres::Client, String> {
+    config.connect(NoTls).map_err(safe(step))
 }
 
 /// Runs `work` on its own thread and waits at most [`DEADLINE`]. After the
@@ -100,16 +119,9 @@ fn within_deadline<T: Send + 'static>(
 
 #[test]
 fn the_disposable_server_answers_a_read_only_query() -> TestResult {
-    // A missing variable fails the case: the feature is the opt-in, so a
-    // run with it never passes without a server.
-    let raw = std::env::var(URL_VAR)
-        .map_err(|_| format!("{URL_VAR} is not set: this binary needs a disposable server"))?;
-    let mut config = local_config(&raw)?;
-    config.connect_timeout(Duration::from_secs(10));
+    let config = server_config()?;
     let (one, read_only) = within_deadline(move || {
-        // NoTls only for this disposable fixture: `local_config` refused
-        // every server that is not on this machine.
-        let mut client = config.connect(NoTls).map_err(safe("connect"))?;
+        let mut client = connect(&config, "connect")?;
         let mut transaction = client
             .build_transaction()
             .read_only(true)

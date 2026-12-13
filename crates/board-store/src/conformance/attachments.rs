@@ -143,12 +143,27 @@ pub async fn attachment_storage_full_contract(store: Arc<dyn Store>) -> CaseResu
         ..attachment_input(item.id, None, "storage-full-over", "over.bin", 1, 100, None)?
     };
     assert!(matches!(
-        store.add_attachment(&actor, over).await,
+        store.add_attachment(&actor, over.clone()).await,
         Err(StoreError::Conflict(ConflictReason::StorageFull {
-            used: 10,
+            used: Some(10),
             limit: 10,
         }))
     ));
+    store.set_admin_grants_only(true);
+    assert!(matches!(
+        crate::write_scope::run(
+            agent_id(&actor)?,
+            "attachment.add",
+            crate::write_scope::Target::Item(board_core::ItemRef::Id(item.id), None),
+            store.add_attachment(&actor, over)
+        )
+        .await,
+        Err(StoreError::Conflict(ConflictReason::StorageFull {
+            used: None,
+            limit: 10
+        }))
+    ));
+    store.set_admin_grants_only(false);
     assert_eq!(store.attachment_bytes_total().await?, 10);
     Ok(())
 }
@@ -719,6 +734,26 @@ pub async fn attachment_permissions_contract(store: Arc<dyn Store>) -> CaseResul
         )
         .await?
         .value;
+    assert!(matches!(
+        store
+            .list_attachments_for_member(
+                &board_core::ItemRef::Id(item.id),
+                None,
+                PageRequest::first(),
+                agent_id(&outsider)?
+            )
+            .await,
+        Err(StoreError::NotFound { what: "item" })
+    ));
+    let visible = store
+        .list_attachments_for_member(
+            &board_core::ItemRef::Id(item.id),
+            None,
+            PageRequest::first(),
+            agent_id(&member)?,
+        )
+        .await?;
+    assert_eq!(visible.items.as_slice(), std::slice::from_ref(&attachment));
     let wrong_owner_guard = store
         .add_attachment(
             &uploader,

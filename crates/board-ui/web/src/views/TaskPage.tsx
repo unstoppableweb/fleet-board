@@ -16,8 +16,8 @@ import { writeClipboard } from "../egress";
 
 /** The page's place in the view it came from: "3 / 89", and the items either side. */
 export interface PageSiblings {
-  /** 1-based. */
-  index: number;
+  /** 1-based, or null when the open item only anchors navigation. */
+  index: number | null;
   total: number;
   /** Opens the previous or next task of the view as a page; null at either end. */
   prev: (() => void) | null;
@@ -39,7 +39,7 @@ export function pageSiblings(walk: PageWalk): Accessor<PageSiblings | null> {
     }
     if (at < 0) return null;
     const to = (item: Openable | undefined): (() => void) | null => (item === undefined ? null : () => walk.open(item));
-    return { index: at + 1, total: rows.length, prev: to(rows[at - 1]), next: to(rows[at + 1]) };
+    return { index: walk.anchorOnly?.() ? null : at + 1, total: rows.length, prev: to(rows[at - 1]), next: to(rows[at + 1]) };
   });
 }
 
@@ -169,9 +169,11 @@ export function PageHeader(props: PageHeaderProps): JSX.Element {
       <Show when={props.siblings}>
         {(s) => (
           <div class="page-nav" role="group" aria-label="Tasks in this view">
-            <span class="page-pos muted" data-testid="page-position">
-              {s().index} / {s().total}
-            </span>
+            <Show when={s().index !== null}>
+              <span class="page-pos muted" data-testid="page-position">
+                {s().index} / {s().total}
+              </span>
+            </Show>
             <IconButton size="sm" label="Previous task" shortcut="k" icon={ChevronUpIcon} testid="page-prev" disabled={s().prev === null} onClick={() => step(s().prev)} />
             <IconButton size="sm" label="Next task" shortcut="j" icon={ChevronDownIcon} testid="page-next" disabled={s().next === null} onClick={() => step(s().next)} />
           </div>

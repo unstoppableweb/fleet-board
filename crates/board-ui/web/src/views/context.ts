@@ -19,6 +19,7 @@ export interface BoardCtx {
   store: BoardStore;
   view: View;
   kind: ItemKind;
+  selfJoinAllowed: boolean;
   /** The session's presence (manifest feature `presence`), null without. */
   presence: PresenceUi | null;
   slug(): string;

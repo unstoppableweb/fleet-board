@@ -12,10 +12,10 @@ use board_core::{
 use board_mcp::MissedFlag;
 use board_protocol::{
     ErrorCode,
-    rpc::{EventsAfterMethod, EventsAfterParams},
+    rpc::{EventBatch, EventsAfterMethod, EventsAfterParams},
 };
 use futures::StreamExt as _;
-use std::time::Duration;
+use std::{future::Future, time::Duration};
 
 /// A task wait ended because the task or its board was deleted. The CLI
 /// reports it as `not_found` (exit 5); `board mcp` as `item_deleted`.
@@ -202,6 +202,7 @@ pub(crate) async fn watch(
     let item = ItemRef::Id(item_id);
     let mut seen = snapshot.cursor.seq;
     let mut resume = snapshot.cursor;
+    let replay_page = move |params| client.call::<EventsAfterMethod>(params);
     loop {
         let stream = client.events(vec![BoardRef::Id(board_id)], None, Some(resume));
         futures::pin_mut!(stream);
@@ -253,15 +254,17 @@ pub(crate) async fn watch(
                             .await?
                             .cursor;
                         let replay = replay_target_events(
-                            client,
+                            replay_page,
                             ReplayProgress {
                                 after: departure_cursor,
                                 board_id: to.board_id,
                                 observed,
+                                reset: false,
                             },
                             item_id,
                             replay_cursor,
                             condition,
+                            missed,
                         )
                         .await?;
                         let Some(replay_progress) = replay else {
@@ -276,11 +279,12 @@ pub(crate) async fn watch(
                                     .await?
                                     .cursor;
                                 if replay_target_events(
-                                    client,
+                                    replay_page,
                                     replay_progress,
                                     item_id,
                                     latest_cursor,
                                     condition,
+                                    missed,
                                 )
                                 .await?
                                 .is_none()
@@ -294,18 +298,27 @@ pub(crate) async fn watch(
                             }
                             Err(error) => return Err(error),
                         };
-                        if replay_target_events(
-                            client,
+                        let already_reset = replay_progress.reset;
+                        let Some(progress) = replay_target_events(
+                            replay_page,
                             replay_progress,
                             item_id,
                             snapshot.cursor,
                             condition,
+                            missed,
                         )
                         .await?
-                        .is_none()
-                        {
+                        else {
                             return Ok(2);
-                        }
+                        };
+                        let snapshot = if progress.reset
+                            && !already_reset
+                            && !snapshot.observed.matches(condition)
+                        {
+                            read(client, &item).await?
+                        } else {
+                            snapshot
+                        };
                         board_id = snapshot.board_id;
                         resume = snapshot.cursor;
                         seen = resume.seq;
@@ -397,32 +410,43 @@ struct ReplayProgress {
     after: Cursor,
     board_id: BoardId,
     observed: Observed,
+    reset: bool,
 }
 
-async fn replay_target_events(
-    client: &Client,
+async fn replay_target_events<Page>(
+    mut read_page: impl FnMut(EventsAfterParams) -> Page + Send,
     mut progress: ReplayProgress,
     item_id: ItemId,
     through: Cursor,
     condition: &Condition,
-) -> Result<Option<ReplayProgress>> {
+    missed: &MissedFlag,
+) -> Result<Option<ReplayProgress>>
+where
+    Page: Future<Output = std::result::Result<EventBatch, ClientError>> + Send,
+{
     loop {
-        if progress.after.seq.0 >= through.seq.0 {
+        if progress.reset || progress.after.seq.0 >= through.seq.0 {
             return Ok(Some(progress));
         }
         let page_after = progress.after;
-        let batch = client
-            .call::<EventsAfterMethod>(EventsAfterParams {
-                after: progress.after,
-                boards: vec![BoardRef::Id(progress.board_id)],
-                item: None,
-                limit: Some(500),
-                budgeted: false,
-            })
-            .await?;
-        if batch.events.is_empty() {
+        let batch = match read_page(EventsAfterParams {
+            after: progress.after,
+            boards: vec![BoardRef::Id(progress.board_id)],
+            item: None,
+            limit: Some(500),
+            budgeted: false,
+        })
+        .await
+        {
+            Ok(batch) => Some(batch),
+            Err(ClientError::Api(err)) if err.code == ErrorCode::SnapshotRequired => None,
+            Err(err) => return Err(err.into()),
+        };
+        let Some(batch) = batch.filter(|batch| batch.snapshot_required != Some(true)) else {
+            missed.set();
+            progress.reset = true;
             return Ok(Some(progress));
-        }
+        };
         let mut rebound = false;
         for envelope in &batch.events {
             if envelope.seq.0 > through.seq.0 {
@@ -470,7 +494,7 @@ async fn replay_target_events(
         if rebound {
             continue;
         }
-        if batch.events.len() < 500
+        if !batch.has_more.unwrap_or(batch.events.len() >= 500)
             || batch.cursor.seq.0 >= through.seq.0
             || batch.cursor.seq.0 <= page_after.seq.0
         {
@@ -616,6 +640,63 @@ async fn read_card(client: &Client, item: &ItemRef) -> Result<ItemCard> {
 #[cfg(test)]
 mod tests {
     use super::missed_timeout_line;
+
+    #[tokio::test]
+    async fn hosted_replay_continues_then_reports_a_snapshot_gap() {
+        assert_replay_snapshot_gap(false).await;
+    }
+
+    #[tokio::test]
+    async fn replay_treats_snapshot_error_as_a_gap() {
+        assert_replay_snapshot_gap(true).await;
+    }
+
+    async fn assert_replay_snapshot_gap(typed_error: bool) {
+        use super::*;
+        let start = Cursor::start(board_core::StoreId::new());
+        let cursor = |seq| Cursor {
+            seq: board_core::Seq(seq),
+            ..start
+        };
+        let mut after = Vec::new();
+        let missed = MissedFlag::default();
+        let result = replay_target_events(
+            |params| {
+                after.push(params.after);
+                let reset = params.after != start;
+                std::future::ready(if reset && typed_error {
+                    Err(ClientError::Api(ApiError::snapshot_required(
+                        "event log changed",
+                    )))
+                } else {
+                    Ok(EventBatch {
+                        events: Vec::new(),
+                        cursor: cursor(if reset { 2 } else { 1 }),
+                        has_more: Some(!reset),
+                        snapshot_required: Some(reset),
+                    })
+                })
+            },
+            ReplayProgress {
+                after: start,
+                board_id: BoardId::new(),
+                observed: Observed {
+                    status: StatusId::new(),
+                    statuses: Vec::new(),
+                },
+                reset: false,
+            },
+            ItemId::Task(board_core::TaskId::new()),
+            cursor(3),
+            &Condition::Category(StatusCategory::Done),
+            &missed,
+        )
+        .await
+        .expect("replay runs")
+        .expect("condition does not match");
+        assert_eq!(after, [start, cursor(1)]);
+        assert!(result.reset && missed.get());
+    }
 
     /// A timed-out wait that skipped events says so in both output modes;
     /// a plain timeout prints nothing (#217 review run 2, R2-D01).

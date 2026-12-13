@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import type { Attachment, Comment, Cursor, EventEnvelope, ItemCard, ItemDetail, MethodName, Paged, Rpc, UploadMeta } from "../api/types";
 import { ApiError } from "../api/client";
 import { ItemStore, MAX_EARLY } from "./item";
-import { COMMENT_PAGE, ItemController, MAX_PENDING, ReloadPendingError, type AttachmentTransport } from "./itemController";
+import { COMMENT_PAGE, HISTORY_PAGE, ItemController, MAX_PENDING, PROJECT_COMMENT_PAGE, PROJECT_HISTORY_PAGE, ReloadPendingError, type AttachmentTransport } from "./itemController";
 import { DraftKey } from "../draftKey";
 import { blankAfterSave, editReplyDraft, saveReplyDraft, sendQuickReply, waitIdentity } from "./quickReply";
 import { replyDrafts } from "../views/waitingState";
@@ -313,25 +313,28 @@ describe("ItemStore: versions and seqs", () => {
 });
 
 describe("ItemStore: comment paging", () => {
-  it("holds live comments until the last page, then shows each once, in creation order", () => {
+  it("holds live comments before the first page, shows live ones at once after it, and prepends older pages", () => {
     const s = new ItemStore();
     s.applyDetail(detail(1, ""), cursor(1));
-    s.applyCommentsPage(page([comment("cmt_a", 1), comment("cmt_b", 2)], 10, "p2"));
+    // Arrives before the first page lands: held, not shown yet.
+    s.applyEvent(event(11, "comment_added", { comment: comment("cmt_d", 4), comment_count: 4 }));
+    expect(s.comments.items).toEqual([]);
+    // First page arrives newest first with older pages remaining: held live comment merges once.
+    s.applyCommentsPage(page([comment("cmt_c", 3), comment("cmt_b", 2)], 10, "p2"));
+    expect(s.comments.loaded).toBe(true);
     expect(s.comments.complete).toBe(false);
-    // Arrives while page 2 is outstanding: held, not shown out of order.
-    s.applyEvent(event(11, "comment_added", { comment: comment("cmt_d", 4), comment_count: 4 }));
-    expect(s.comments.items.map((c) => c.id)).toEqual(["cmt_a", "cmt_b"]);
-    // Page 2 was read before cmt_d: it is merged from the held ones.
-    s.applyCommentsPage(page([comment("cmt_c", 3)], 10));
+    expect(s.comments.items.map((c) => c.id)).toEqual(["cmt_b", "cmt_c", "cmt_d"]);
+    // Once the first page is in, live comments show at once even while older pages remain.
+    s.applyEvent(event(12, "comment_added", { comment: comment("cmt_e", 6), comment_count: 5 }));
+    s.applyOwnComment(comment("cmt_0", 5), 6, cursor(13));
+    expect(s.comments.items.map((c) => c.id)).toEqual(["cmt_b", "cmt_c", "cmt_d", "cmt_0", "cmt_e"]);
+    // Older page inserts before the shown items and completes the list when `next` is absent.
+    s.applyCommentsPage(page([comment("cmt_b", 2), comment("cmt_a", 1)], 10));
     expect(s.comments.complete).toBe(true);
-    expect(s.comments.items.map((c) => c.id)).toEqual(["cmt_a", "cmt_b", "cmt_c", "cmt_d"]);
+    expect(s.comments.items.map((c) => c.id)).toEqual(["cmt_a", "cmt_b", "cmt_c", "cmt_d", "cmt_0", "cmt_e"]);
     // A replayed event and a duplicate page change nothing.
-    s.applyEvent(event(11, "comment_added", { comment: comment("cmt_d", 4), comment_count: 4 }));
-    s.applyCommentsPage(page([comment("cmt_c", 3), comment("cmt_d", 4)], 12));
-    expect(s.comments.items.map((c) => c.id)).toEqual(["cmt_a", "cmt_b", "cmt_c", "cmt_d"]);
-    // Once complete, live comments show at once; an earlier timestamp sorts in place.
-    s.applyEvent(event(13, "comment_added", { comment: comment("cmt_e", 6), comment_count: 6 }));
-    s.applyOwnComment(comment("cmt_0", 5), 6, cursor(14));
+    s.applyEvent(event(11, "comment_added", { comment: comment("cmt_d", 4), comment_count: 6 }));
+    s.applyCommentsPage(page([comment("cmt_b", 2), comment("cmt_a", 1)], 12));
     expect(s.comments.items.map((c) => c.id)).toEqual(["cmt_a", "cmt_b", "cmt_c", "cmt_d", "cmt_0", "cmt_e"]);
   });
 
@@ -661,6 +664,7 @@ describe("ItemController: replies and resolutions", () => {
     // The old page applied nothing to the new timeline.
     expect(c.store.threads.repliesOf("cmt_r")).toEqual([]);
     expect(fake.calls.filter((x) => x.method === "list_comments").map((x) => x.params.after)).toEqual([undefined, "old", undefined, "new"]);
+    expect(fake.calls.filter((x) => x.method === "list_comments").every((x) => x.params.newest_first === true)).toBe(true);
   });
 
   it("sends an owed reply file again with its first key, so the daemon replays it and the reply holds it once", async () => {
@@ -1074,27 +1078,43 @@ describe("ItemController", () => {
     expect(c.store.description).toBe("hello");
     expect(c.statusName(doing)).toBe("Doing");
     expect(c.store.comments.items.map((x) => x.id)).toEqual(["cmt_a"]);
-    expect(fake.calls.find((x) => x.method === "list_comments")?.params).toEqual({ item: itemId, limit: COMMENT_PAGE, after: undefined });
-    // The move event arrived after the history page's cursor and the page is complete: shown.
+    expect(fake.calls.find((x) => x.method === "list_comments")?.params).toEqual({ item: itemId, limit: COMMENT_PAGE, newest_first: true });
+    expect(fake.calls.find((x) => x.method === "item_history")?.params).toEqual({ item: itemId, limit: HISTORY_PAGE, newest_first: true });
+    // The move event arrived after the history page's cursor and the first page is in: shown.
     expect(c.store.history.items.map((e) => e.seq)).toEqual([1, 6]);
   });
 
-  it("pages comments forward with the page token", async () => {
+  it("uses project page sizes for a project and pages older with each list's own token", async () => {
     const fake = fakeRpc({
-      get_item: () => ({ item: detail(1, ""), cursor: cursor(5) }),
+      get_item: () => ({ item: detail(1, "", { id: "prj_1", kind: "project" }), cursor: cursor(5) }),
       get_board: () => boardInfo,
-      list_comments: (params) => (params.after === undefined ? page([comment("cmt_a", 1)], 5, "tok") : page([comment("cmt_b", 2)], 6)),
-      item_history: () => page([], 5),
+      list_comments: (params) => (params.after === undefined ? page([comment("cmt_b", 2)], 5, "c-older") : page([comment("cmt_a", 1)], 5)),
+      item_history: (params) =>
+        params.after === undefined
+          ? page([event(3, "item_moved", { item: card(3, { id: "prj_1", kind: "project" }) })], 5, "h-older-1")
+          : params.after === "h-older-1"
+            ? page([event(2, "item_updated", { item: card(2, { id: "prj_1", kind: "project" }) })], 5, "h-older-2")
+            : page([event(1, "item_created", { item: card(1, { id: "prj_1", kind: "project" }) })], 5),
     });
     const c = new ItemController(fake.rpc, `${boardId}#4`, boardId);
     await c.load();
     await settle();
+    expect(fake.calls.find((x) => x.method === "list_comments")?.params).toEqual({ item: "prj_1", limit: PROJECT_COMMENT_PAGE, newest_first: true });
+    expect(fake.calls.find((x) => x.method === "item_history")?.params).toEqual({ item: "prj_1", limit: PROJECT_HISTORY_PAGE, newest_first: true });
     expect(c.store.comments.complete).toBe(false);
-    await c.loadMoreComments();
-    expect(fake.calls.filter((x) => x.method === "list_comments").map((x) => x.params.after)).toEqual([undefined, "tok"]);
+    expect(c.store.history.complete).toBe(false);
+    // First loadOlder sends both tokens.
+    await c.loadOlder();
+    expect(fake.calls.filter((x) => x.method === "list_comments").map((x) => x.params.after)).toEqual([undefined, "c-older"]);
+    expect(fake.calls.filter((x) => x.method === "item_history").map((x) => x.params.after)).toEqual([undefined, "h-older-1"]);
     expect(c.store.comments.items.map((x) => x.id)).toEqual(["cmt_a", "cmt_b"]);
-    await c.loadMoreComments();
+    expect(c.store.comments.complete).toBe(true);
+    // Second loadOlder pages only history because comments has no `next`.
+    await c.loadOlder();
     expect(fake.calls.filter((x) => x.method === "list_comments")).toHaveLength(2);
+    expect(fake.calls.filter((x) => x.method === "item_history").map((x) => x.params.after)).toEqual([undefined, "h-older-1", "h-older-2"]);
+    expect(c.store.history.items.map((e) => e.seq)).toEqual([1, 2, 3]);
+    expect(c.store.history.complete).toBe(true);
   });
 
   it("saves a description with if_version and keeps its text", async () => {
@@ -1462,25 +1482,32 @@ describe("ItemController: reload after a gap (findings 2-4)", () => {
       item_history: (_p, n) => historyItems?.(n) ?? page([event(1, "item_created", { item: card(1) })], 50),
     });
 
-  it("adopts a reloaded item whatever its versions, and pages comments and history again", async () => {
+  it("adopts a reloaded item whatever its versions, drops old tokens and items, and reads the newest page again", async () => {
     const fake = reloadable(
       // A restored snapshot of the same store: older versions and seqs.
       () => ({ item: detail(3, "three", { comment_count: 2, status_id: doing }), cursor: cursor(20) }),
-      (n) => (n === 1 ? page([comment("cmt_a", 1)], 50) : page([comment("cmt_a", 1), comment("cmt_gap", 2)], 20)),
-      (n) => (n === 1 ? page([event(1, "item_created", { item: card(1) })], 50) : page([event(1, "item_created", { item: card(1) }), event(15, "comment_added", { comment: comment("cmt_gap", 2) })], 20)),
+      (n) => (n === 1 ? page([comment("cmt_stale", 9), comment("cmt_a", 1)], 50, "old-c-tok") : page([comment("cmt_gap", 2), comment("cmt_a", 1)], 20)),
+      (n) =>
+        n === 1
+          ? page([event(25, "item_moved", { item: card(9) }), event(1, "item_created", { item: card(1) })], 50, "old-h-tok")
+          : page([event(15, "comment_added", { comment: comment("cmt_gap", 2) }), event(1, "item_created", { item: card(1) })], 20),
     );
     const c = new ItemController(fake.rpc, `${boardId}#4`, boardId);
     await c.load();
     await settle();
-    expect(c.store.comments.complete).toBe(true);
+    expect(c.store.comments.next).toBe("old-c-tok");
+    expect(c.store.history.next).toBe("old-h-tok");
     await c.load();
     await settle();
     expect(c.store.card?.version).toBe(3);
     expect(c.store.card?.status_id).toBe(doing);
     expect(c.store.description).toBe("three");
     expect(c.store.commentCount).toBe(2);
-    // Paged again from the start; what was held is not duplicated.
-    expect(fake.calls.filter((x) => x.method === "list_comments").map((x) => x.params.after)).toEqual([undefined, undefined]);
+    // Old tokens and items dropped; reads the newest page again without `after`.
+    expect(fake.calls.filter((x) => x.method === "list_comments").map((x) => [x.params.after, x.params.newest_first])).toEqual([[undefined, true], [undefined, true]]);
+    expect(fake.calls.filter((x) => x.method === "item_history").map((x) => [x.params.after, x.params.newest_first])).toEqual([[undefined, true], [undefined, true]]);
+    expect(c.store.comments.next).toBeUndefined();
+    expect(c.store.history.next).toBeUndefined();
     expect(c.store.comments.items.map((x) => x.id)).toEqual(["cmt_a", "cmt_gap"]);
     expect(c.store.history.items.map((e) => e.seq)).toEqual([1, 15]);
     // Later events apply from the new timeline.
@@ -1838,7 +1865,8 @@ describe("ItemController: while a reload is pending (run 3)", () => {
   it("starts no page request (finding 1): the fresh first pages show after the reload", async () => {
     const { c, fake, reloading, answer } = await pendingReload();
     expect(c.reloading).toBe(true);
-    // "Newer comments", "Later events" or Retry while the read is in flight: nothing is sent.
+    // "Load older" or Retry while the read is in flight: nothing is sent.
+    await c.loadOlder();
     await c.loadMoreComments();
     await c.loadMoreHistory();
     expect(count(fake, "list_comments")).toBe(1);
@@ -2132,22 +2160,22 @@ describe("ItemController: the overflow recovery obligation (run 5, finding 1)", 
   });
 });
 
-describe("Paged lists never evict a held live entry (run 5, finding 2)", () => {
-  it("reads the completing page again when held live comments overflowed", async () => {
+describe("Paged lists never evict a held live entry", () => {
+  it("reads the first page again with no token when held live comments overflow before it lands", async () => {
     let first: (value: unknown) => void = () => undefined;
     const all = Array.from({ length: MAX_EARLY + 1 }, (_, k) => comment(`cmt_${String(k).padStart(5, "0")}`, 10 + k));
     const fake = fakeRpc({
       get_item: () => ({ item: detail(1, ""), cursor: cursor(5) }),
       get_board: () => boardInfo,
-      // The first page was read before the live comments existed; a repeated read has them all.
-      list_comments: (_p, n) => (n === 1 ? new Promise((resolve) => (first = resolve)) : page(all, 2000)),
+      // The first page was read before the live comments existed; the re-read has them all.
+      list_comments: (_p, n) => (n === 1 ? new Promise((resolve) => (first = resolve)) : page([...all].reverse(), 2000)),
       item_history: () => page([], 5),
     });
     const c = new ItemController(fake.rpc, `${boardId}#4`, boardId);
     await c.load();
     await settle();
     all.forEach((x, k) => c.applyEvent(event(6 + k, "comment_added", { comment: x, comment_count: k + 1 })));
-    first(page([], 5));
+    first(page([], 5, "stale-tok"));
     await settle();
     expect(fake.calls.filter((x) => x.method === "list_comments").map((x) => x.params.after)).toEqual([undefined, undefined]);
     expect(c.store.comments.complete).toBe(true);
@@ -2155,34 +2183,36 @@ describe("Paged lists never evict a held live entry (run 5, finding 2)", () => {
     expect(c.store.comments.items[0]?.id).toBe("cmt_00000");
   });
 
-  it("repeats from the completing request's token, not from the start", () => {
+  it("discards a stale first page after overflow and asks for a fresh first page without a token", () => {
     const s = new ItemStore();
     s.applyDetail(detail(1, ""), cursor(1));
-    s.applyHistoryPage(page([event(1, "item_created", { item: card(1) })], 5, "tok"));
     for (let k = 0; k <= MAX_EARLY; k += 1) s.applyEvent(event(100 + k, "comment_added", { comment: comment(`cmt_${k}`, k), comment_count: k + 1 }));
-    // The final page, requested with "tok", predates the overflowed entries.
-    s.applyHistoryPage(page([event(2, "item_moved", { item: card(2), from_status: todo })], 6), "tok");
+    // The stale first page predates the overflowed entries.
+    s.applyHistoryPage(page([event(2, "item_moved", { item: card(2), from_status: todo })], 6, "stale-tok"));
+    expect(s.history.loaded).toBe(false);
     expect(s.history.complete).toBe(false);
-    expect(s.history.repeating).toBe(true);
-    expect(s.history.after).toBe("tok");
-    const repeated = [event(2, "item_moved", { item: card(2), from_status: todo }), ...Array.from({ length: MAX_EARLY + 1 }, (_, k) => event(100 + k, "comment_added", { comment: comment(`cmt_${k}`, k) }))];
-    s.applyHistoryPage(page(repeated, 2000), "tok");
-    expect(s.history.complete).toBe(true);
-    expect(s.history.items.map((e) => e.seq)).toEqual([1, 2, ...Array.from({ length: MAX_EARLY + 1 }, (_, k) => 100 + k)]);
+    expect(s.history.reread).toBe(true);
+    expect(s.history.next).toBeUndefined();
+    const fresh = [...Array.from({ length: MAX_EARLY + 1 }, (_, k) => event(100 + k, "comment_added", { comment: comment(`cmt_${k}`, k) })), event(2, "item_moved", { item: card(2), from_status: todo })].reverse();
+    s.applyHistoryPage(page(fresh, 2000, "older-tok"));
+    expect(s.history.loaded).toBe(true);
+    expect(s.history.reread).toBe(false);
+    expect(s.history.next).toBe("older-tok");
+    expect(s.history.items.map((e) => e.seq)).toEqual([2, ...Array.from({ length: MAX_EARLY + 1 }, (_, k) => 100 + k)]);
   });
 
-  it("keeps entries held after the overflow and merges them when the repeat completes", () => {
+  it("keeps live entries arriving during the re-read and merges them once the fresh first page lands", () => {
     const s = new ItemStore();
     s.applyDetail(detail(1, ""), cursor(1));
-    s.applyCommentsPage(page([comment("cmt_a", 1)], 5, "tok"));
     for (let k = 0; k <= MAX_EARLY; k += 1) s.applyEvent(event(100 + k, "comment_added", { comment: comment(`cmt_x${k}`, 100 + k), comment_count: k + 2 }));
-    s.applyCommentsPage(page([], 6), "tok"); // Completes too early: repeat owed.
-    // Arrives after the repeat was sent: held, then merged.
+    s.applyCommentsPage(page([comment("cmt_old", 1)], 6, "stale-tok"));
+    expect(s.comments.reread).toBe(true);
+    // Arrives while the re-read is in flight: held, then merged once the fresh first page lands.
     s.applyEvent(event(5000, "comment_added", { comment: comment("cmt_late", 9000), comment_count: 2000 }));
-    const repeated = Array.from({ length: MAX_EARLY + 1 }, (_, k) => comment(`cmt_x${k}`, 100 + k));
-    s.applyCommentsPage(page(repeated, 4999), "tok");
+    const fresh = Array.from({ length: MAX_EARLY + 1 }, (_, k) => comment(`cmt_x${k}`, 100 + k));
+    s.applyCommentsPage(page([...fresh].reverse(), 4999));
     expect(s.comments.complete).toBe(true);
-    expect(s.comments.items.map((x) => x.id)).toEqual(["cmt_a", ...repeated.map((x) => x.id), "cmt_late"]);
+    expect(s.comments.items.map((x) => x.id)).toEqual([...fresh.map((x) => x.id), "cmt_late"]);
   });
 });
 
