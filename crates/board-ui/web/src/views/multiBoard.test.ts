@@ -1,10 +1,12 @@
 import { afterEach, expect, it, vi } from "vitest";
+import { createRoot, createSignal } from "solid-js";
 import type { ApiClient } from "../api/client";
 import type { Board, BoardSummary } from "../api/types";
 import { EventStream, type StreamOptions } from "../api/sse";
 import { ItemPanel } from "./BoardView";
 import { settingsSnapshot } from "./BoardSettings";
 import { createMultiBoardPanelState, MultiBoardItemPanel, MultiBoardStream, type BoardEntry } from "./multiBoard";
+import { watchBoardAlias } from "./UnifiedView";
 
 vi.mock("solid-js/web", async (importOriginal) => ({
   ...await importOriginal<typeof import("solid-js/web")>(),
@@ -184,6 +186,102 @@ it("keeps a readable board omitted by the grant inventory", async () => {
     expect(retained?.reset).toHaveBeenCalledTimes(2);
   } finally {
     stream.dispose();
+  }
+});
+
+it.each(["self-grant", "snapshot"])("ignores a stale omission denial after %s", async (evidence) => {
+  vi.useFakeTimers();
+  const { stream, entries, rpc, missing, omitted } = hostedStream();
+  try {
+    missing.clear();
+    omitted.add("brd_0");
+    await vi.advanceTimersByTimeAsync(15_000);
+    const controller = entries.get("brd_0")!.controller;
+    let deny = (_error: unknown) => {};
+    const reply = new Promise((_, reject) => { deny = reject; });
+    const fixture = rpc.getMockImplementation()!;
+    rpc.mockImplementation((method, params) => method === "get_board" ? reply : fixture(method, params));
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(rpc).toHaveBeenCalledWith("get_board", { board: "brd_0" });
+    const joined = {
+      cursor: "dbs_test.3.tag", seq: 3, at: 3, actor: null, actor_name: "admin",
+      kind: "member_joined", board: "brd_0", data: { agent: { id: "agt_self" } },
+    };
+    if (evidence === "self-grant") vi.mocked(EventStream).mock.lastCall?.[0].handlers.event(joined);
+    else await controller.reset();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(controller.reset).toHaveBeenCalledTimes(2);
+    deny({ code: "not_found" });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(controller.suspendGrant).not.toHaveBeenCalled();
+    expect(controller.store.boardUnavailable).toBe(false);
+  } finally {
+    stream.dispose();
+  }
+});
+
+it.each(["grant", "denial", "dispose", "inventory"] as const)("settles a transient discovery after %s", async (outcome) => {
+  vi.useFakeTimers();
+  const collect = vi.fn((boards: BoardSummary[]) => {
+    for (const { id } of boards) if (!entries.has(id)) add(id);
+  });
+  const { stream, rpc, add, entries, missing, omitted } = hostedStream(collect);
+  try {
+    missing.clear();
+    const board = { id: "brd_outside", slug: "outside", name: "Outside" };
+    if (outcome === "grant") omitted.add(board.id);
+    const fixture = rpc.getMockImplementation()!;
+    const scoped = vi.fn()
+      .mockRejectedValueOnce({ code: "unavailable", retryable: true })
+      .mockImplementation(async () => {
+        if (outcome === "denial") throw { code: "not_found" };
+        return { board };
+      });
+    rpc.mockImplementation((method, params) => method === "get_board" ? scoped() : fixture(method, params));
+    await vi.advanceTimersByTimeAsync(0);
+    const joined = {
+      cursor: "dbs_test.3.tag", seq: 3, at: 3, actor: null, actor_name: "admin",
+      kind: "member_joined", board: board.id, data: { agent: { id: "agt_self" } },
+    };
+    const event = vi.mocked(EventStream).mock.lastCall?.[0].handlers.event;
+    event?.(joined);
+    await vi.advanceTimersByTimeAsync(0);
+    if (outcome === "dispose" || outcome === "inventory") event?.(joined);
+    expect(scoped).toHaveBeenCalledOnce();
+    if (outcome === "dispose") stream.dispose();
+    if (outcome === "inventory") add(board.id);
+    await vi.advanceTimersByTimeAsync(outcome === "grant" ? 15_000 : 75_000);
+    expect(scoped).toHaveBeenCalledTimes(outcome === "dispose" || outcome === "inventory" ? 1 : 2);
+    if (outcome === "grant") {
+      expect(collect).toHaveBeenCalledExactlyOnceWith([board]);
+      expect(entries.has(board.id)).toBe(true);
+    }
+    else if (outcome !== "inventory") expect(collect).not.toHaveBeenCalled();
+  } finally {
+    stream.dispose();
+  }
+});
+
+it("resolves a denied former slug when its board returns to the view", async () => {
+  vi.useFakeTimers();
+  const [boards, setBoards] = createSignal<readonly string[]>([]);
+  const read = vi.fn()
+    .mockRejectedValueOnce({ code: "not_found" })
+    .mockResolvedValueOnce({ board: { id: "brd_returned", slug: "current" } });
+  const found = vi.fn();
+  const dispose = createRoot((dispose) => {
+    watchBoardAlias(boards, () => "old", read, found);
+    return dispose;
+  });
+  try {
+    await vi.advanceTimersByTimeAsync(0);
+    expect(found).not.toHaveBeenCalled();
+    setBoards(["brd_returned"]);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(read.mock.calls).toEqual([["old"], ["old"]]);
+    expect(found).toHaveBeenCalledExactlyOnceWith("old", "brd_returned");
+  } finally {
+    dispose();
   }
 });
 

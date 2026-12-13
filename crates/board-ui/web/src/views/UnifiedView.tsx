@@ -24,13 +24,13 @@
 // refuses the drop, and its column shows as not droppable while dragging.
 // There is no reordering within a column (rank is per board). Opening a card
 // shows its normal item panel over this view.
-import { createEffect, createMemo, createResource, createSignal, For, getOwner, onCleanup, onMount, Show, untrack, type JSX } from "solid-js";
+import { createEffect, createMemo, createResource, createSignal, For, getOwner, on, onCleanup, onMount, Show, untrack, type Accessor, type JSX } from "solid-js";
 import { relocate } from "../navGuard";
 import { Button } from "../ui/Button";
 import { errorCode, errorReason, isApiError, type ApiClient } from "../api/client";
 import { allowsBoardSelfJoin, boardMembershipGuidance } from "../features";
 import type { ConnectionState } from "../api/sse";
-import { BOARD_ROLES_FEATURE, OWNER_ACTIVITY_FEATURE, UNIFIED_COLUMN_FEATURE, type BoardSummary, type EventEnvelope, type ItemCard, type StatusCategory } from "../api/types";
+import { BOARD_ROLES_FEATURE, OWNER_ACTIVITY_FEATURE, UNIFIED_COLUMN_FEATURE, type BoardInfo, type BoardSummary, type EventEnvelope, type ItemCard, type StatusCategory } from "../api/types";
 import { attachDnd } from "../dnd/dnd";
 import { isStale, STALE_OPTIONS } from "../filters";
 import { matchesPrFilter } from "../pullRequests";
@@ -56,7 +56,7 @@ import { minuteNow } from "./clock";
 import { OVERSCAN, PREFETCH, ROW, type BoardCtx } from "./context";
 import type { InboxUi } from "./Inbox";
 import { lazyPanel } from "./lazy";
-import { createMultiBoardPanelState, MultiBoardItemPanel, MultiBoardStream } from "./multiBoard";
+import { createMultiBoardPanelState, MultiBoardItemPanel, MultiBoardStream, readScopedBoard } from "./multiBoard";
 import { propertyPicker, propertyShortcuts } from "./properties";
 import type { PresenceUi } from "./Presence";
 import { hasPullRequests } from "./PullRequests";
@@ -78,6 +78,22 @@ type Category = Exclude<StatusCategory, "unknown">;
 /** Automatic retries of a former slug's `get_board` after a retryable failure, the first after this many ms (doubling). */
 const ALIAS_RETRIES = 3;
 const ALIAS_RETRY_MS = 1000;
+
+/** Resolves the active alias within the current set of readable boards. */
+export function watchBoardAlias(
+  boards: Accessor<readonly unknown[]>,
+  target: Accessor<string | undefined>,
+  lookup: (slug: string) => Promise<BoardInfo> | undefined,
+  found: (slug: string, id: string) => void,
+): void {
+  createEffect(on([boards, target], ([, slug]) => {
+    if (slug !== undefined) onCleanup(readScopedBoard(
+      () => lookup(slug),
+      (info) => { if (info) found(slug, info.board.id); },
+      ALIAS_RETRY_MS, ALIAS_RETRIES,
+    ));
+  }));
+}
 /** Where the Board filter is remembered, per viewer (this browser). */
 const BOARD_FILTER_KEY = "board.unified.boards";
 
@@ -247,19 +263,21 @@ function Unified(props: UnifiedViewProps & { boards: readonly BoardSummary[] }):
   // can hand one board's old slug to another), and a board that still exists
   // over a deleted one (which keeps its last slug).
   const bySlug = (slug: string): Entry | undefined => {
-    const live = entries().filter(visible);
+    const live = listed();
     return (
       live.find((entry) => entry.ctx.slug() === slug) ??
       live.find((entry) => entry.slug === slug) ??
       entries().find((entry) => entry.ctx.slug() === slug || entry.slug === slug)
     );
   };
-  /** `bySlug`, else a former slug already resolved (`aliases`, below). */
+  /** `bySlug`, else the resolved alias. */
   const bySlugOrAlias = (slug: string): Entry | undefined => {
-    const alias = aliases().get(slug);
-    return bySlug(slug) ?? (alias === undefined ? undefined : byId.get(alias));
+    const resolved = alias();
+    return bySlug(slug) ?? (resolved?.slug === slug ? byId.get(resolved.id) : undefined);
   };
-  const listed = createMemo(() => entries().filter(visible));
+  const listed = createMemo(() => entries().filter(visible), undefined, {
+    equals: (a, b) => a.length === b.length && a.every((entry, i) => entry === b[i]),
+  });
   /** The boards the Board filter keeps (all of them while it chooses none). */
   const included = createMemo((): Entry[] => {
     const ids = new Set(chosen());
@@ -648,48 +666,14 @@ function Unified(props: UnifiedViewProps & { boards: readonly BoardSummary[] }):
     });
   });
 
-  // A link naming a slug no loaded board has now (a former slug the daemon
-  // keeps as an alias, `board.slug_aliases`) is resolved with `get_board`,
-  // which follows aliases, to one of these boards by id. A board's current
-  // slug always wins: only an unmatched slug is resolved. A slug that is not
-  // found (no alias) or not readable opens nothing; any other failure frees
-  // the slug for the next open of the link, and a retryable one also retries
-  // on its own a few times, with backoff, while the link stays open.
-  const [aliases, setAliases] = createSignal<ReadonlyMap<string, string>>(new Map());
-  /** Slugs with a read in flight, or known to resolve to nothing. */
-  const resolving = new Set<string>();
-  const failures = new Map<string, number>();
-  const [retry, setRetry] = createSignal(0);
-  let retryTimer: ReturnType<typeof setTimeout> | undefined;
-  onCleanup(() => clearTimeout(retryTimer));
-  createEffect(() => {
-    retry();
-    const item = props.item();
-    if (item === null || bySlug(item.slug) !== undefined || aliases().has(item.slug) || resolving.has(item.slug)) return;
-    const slug = item.slug;
-    resolving.add(slug);
-    props.client.rpc("get_board", { board: slug }).then(
-      (info) => {
-        failures.delete(slug);
-        resolving.delete(slug);
-        if (byId.get(info.board.id) !== undefined) setAliases((held) => new Map(held).set(slug, info.board.id));
-      },
-      (error: unknown) => {
-        const code = errorCode(error);
-        // No such board, or not this agent's to read: stays resolved to nothing.
-        if (code === "not_found" || code === "forbidden" || code === "unauthorized") return;
-        resolving.delete(slug);
-        const count = (failures.get(slug) ?? 0) + 1;
-        failures.set(slug, count);
-        // A request that never got an answer (no ApiError) is worth retrying too.
-        const retryable = !isApiError(error) || error.retryable;
-        if (retryable && count <= ALIAS_RETRIES) {
-          clearTimeout(retryTimer);
-          retryTimer = setTimeout(() => setRetry((n) => n + 1), ALIAS_RETRY_MS * 2 ** (count - 1));
-        }
-      },
-    );
-  });
+  const [alias, setAlias] = createSignal<{ slug: string; id: string }>();
+  watchBoardAlias(
+    listed, createMemo(() => props.item()?.slug),
+    (slug) => bySlugOrAlias(slug) ? undefined : props.client.rpc("get_board", { board: slug }),
+    (slug, id) => {
+      if (byId.get(id)) setAlias({ slug, id });
+    },
+  );
   // The open item's board, and what its panel needs.
   const open = createMemo<{ entry: Entry; number: number; slug: string } | null>((held) => {
     const item = props.item();
@@ -714,10 +698,9 @@ function Unified(props: UnifiedViewProps & { boards: readonly BoardSummary[] }):
       stream.pruneUnavailable(open()?.entry, (entry) => {
         stream.drop(entry);
         byId.drop(entry.id);
+        if (alias()?.id === entry.id) setAlias(undefined);
       });
-      if (byId.size === size) return;
-      setEntries(byId.values());
-      setAliases((held) => new Map([...held].filter(([, id]) => byId.get(id) !== undefined)));
+      if (byId.size !== size) setEntries(byId.values());
     });
   };
   createEffect(() => {

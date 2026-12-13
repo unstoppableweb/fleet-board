@@ -13,6 +13,7 @@ import {
   OWNER_GUARD_FEATURE,
   RELATIONS_FEATURE,
   type Agent,
+  type BoardInfo,
   type BoardSummary,
   type EventEnvelope,
   type ItemKind,
@@ -37,6 +38,33 @@ export interface BoardEntry {
 
 const GRANT_CHECK_MS = 15_000;
 const MAX_GRANT_PROBE_MS = 5 * 60_000;
+const grantBackoff = (delay: number): number => Math.min(MAX_GRANT_PROBE_MS, delay * 2);
+
+/** Reads board access with a cancellable retry on transient errors. */
+export function readScopedBoard(
+  lookup: () => Promise<BoardInfo> | undefined,
+  settled: ((info?: BoardInfo) => void) | undefined,
+  delay: number,
+  retries = Infinity,
+): () => void {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const read = (): void => {
+    void lookup()?.then((info) => settled?.(info), (error: unknown) => {
+      if (!settled) return;
+      const code = errorCode(error);
+      if (retries-- > 0 && code !== "not_found" && code !== "forbidden" && code !== "unauthorized" &&
+          (!isApiError(error) || error.retryable || error.status >= 500)) {
+        timer = setTimeout(read, delay);
+        delay = grantBackoff(delay);
+      } else settled();
+    });
+  };
+  read();
+  return () => {
+    settled = undefined;
+    clearTimeout(timer);
+  };
+}
 
 export interface MultiBoardStreamOptions<E extends BoardEntry> {
   client: ApiClient;
@@ -68,7 +96,7 @@ export class MultiBoardStream<E extends BoardEntry> {
   private position: string | null = null;
   private readonly fresh = new Set<E>();
   private readonly awaiting = new Map<E, { promise: Promise<void>; settle: (read?: Promise<void>) => void }>();
-  private readonly discovering = new Set<string>();
+  private readonly discovering = new Map<string, () => void>();
   private readonly probes = new Map<E, { next: number; delay: number }>();
   private readonly taps = new Set<(event: EventEnvelope) => void>();
   private readonly reloads = new Map<E, Set<() => void>>();
@@ -101,6 +129,8 @@ export class MultiBoardStream<E extends BoardEntry> {
       onAny?: () => void;
     },
   ): () => void {
+    this.discovering.get(entry.id)?.();
+    this.discovering.delete(entry.id);
     let first = true;
     return entry.controller.onReloaded(() => {
       this.finish(entry);
@@ -118,7 +148,6 @@ export class MultiBoardStream<E extends BoardEntry> {
     this.reloads.delete(entry);
     this.finish(entry);
     this.fresh.delete(entry);
-    this.probes.delete(entry);
   }
 
   /** Drops suspended entries outside the current inventory, except the open panel's board. */
@@ -141,7 +170,10 @@ export class MultiBoardStream<E extends BoardEntry> {
   dispose(): void {
     this.disposed = true;
     for (const entry of this.awaiting.keys()) this.finish(entry);
-    this.cancelGrantChecks();
+    for (const cancel of this.discovering.values()) cancel();
+    this.discovering.clear();
+    clearTimeout(this.grantCheck);
+    this.grantCheck = undefined;
     this.stream?.close();
     this.stream = null;
   }
@@ -224,19 +256,17 @@ export class MultiBoardStream<E extends BoardEntry> {
       },
     });
   }
-  private cancelGrantChecks(): void {
-    clearTimeout(this.grantCheck);
-    this.grantCheck = undefined;
-  }
-
   private discoverGrant(id: string): void {
     const onBoards = this.opts.onBoards;
-    if (onBoards === undefined || this.discovering.has(id) || this.discovering.size >= 200) return;
-    this.discovering.add(id);
-    void this.opts.client.rpc("get_board", { board: id }).catch(() => undefined).then((info) => {
-      this.discovering.delete(id);
-      if (!this.disposed && info) void onBoards([info.board]);
-    });
+    if (this.disposed || !onBoards || this.discovering.has(id) || this.discovering.size >= 200) return;
+    this.discovering.set(id, readScopedBoard(
+      () => this.opts.client.rpc("get_board", { board: id }),
+      (info) => {
+        this.discovering.delete(id);
+        if (info) void onBoards([info.board]);
+      },
+      GRANT_CHECK_MS,
+    ));
   }
 
   // All-board subscriptions cannot report loss of a specific selector.
@@ -280,6 +310,7 @@ export class MultiBoardStream<E extends BoardEntry> {
     if (entry.controller.isDisposed) return Promise.resolve();
     const pending = this.awaiting.get(entry);
     if (pending !== undefined && !supersede) return pending.promise;
+    this.probes.delete(entry);
     let settle!: (read?: Promise<void>) => void;
     const promise = pending?.promise ?? new Promise<void>((resolve) => { settle = resolve; });
     const active = { promise, settle: pending?.settle ?? settle };
@@ -293,6 +324,7 @@ export class MultiBoardStream<E extends BoardEntry> {
   }
 
   private finish(entry: E, read?: Promise<void>): void {
+    this.probes.delete(entry);
     this.awaiting.get(entry)?.settle(read);
     this.awaiting.delete(entry);
   }
@@ -323,7 +355,7 @@ export class MultiBoardStream<E extends BoardEntry> {
       const unavailable = entry.controller.store.boardUnavailable;
       if (!unavailable || readable === true) this.probes.delete(entry);
       else {
-        probe.delay = Math.min(MAX_GRANT_PROBE_MS, probe.delay * 2);
+        probe.delay = grantBackoff(probe.delay);
         probe.next = Date.now() + probe.delay;
       }
       if (readable === unavailable) this.refreshGrants(entry, readable);
