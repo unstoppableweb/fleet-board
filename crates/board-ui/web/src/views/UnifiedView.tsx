@@ -64,7 +64,7 @@ import { createToast, Topbar } from "./Topbar";
 import type { WaitingUi } from "./Waiting";
 import type { Identity } from "../session";
 import { redactText } from "../safeLinks";
-import { replaceAddress, setHash } from "../egress";
+import { setHash } from "../egress";
 
 const Palette = lazyPanel(() => import("../search/Palette").then((m) => m.Palette), "quick open");
 
@@ -72,6 +72,10 @@ const Palette = lazyPanel(() => import("../search/Palette").then((m) => m.Palett
 const SERVER_PAGE = 50;
 /** The most boards one `get_unified_column` names; more, and it asks for every board. */
 const MAX_NAMED_BOARDS = 200;
+
+export function pageBoardIds(shown: ReadonlySet<string>, total: number, explicit: boolean): string[] | undefined {
+  return shown.size <= MAX_NAMED_BOARDS && (explicit || shown.size !== total) ? [...shown] : undefined;
+}
 
 type Category = Exclude<StatusCategory, "unknown">;
 
@@ -123,6 +127,7 @@ export interface UnifiedViewProps {
   identity: Identity;
   /** The item whose panel is open over the view, if any. */
   item: () => { slug: string; number: number } | null;
+  replaceItem: (hash: string) => void;
   inbox: InboxUi | null;
   presence: PresenceUi | null;
   waiting?: WaitingUi | null;
@@ -148,6 +153,7 @@ export function UnifiedView(props: UnifiedViewProps): JSX.Element {
             client={props.client}
             identity={props.identity}
             item={props.item}
+            replaceItem={props.replaceItem}
             inbox={props.inbox}
             presence={props.presence}
             waiting={props.waiting}
@@ -264,18 +270,16 @@ function Unified(props: UnifiedViewProps & { boards: readonly BoardSummary[] }):
   // A board's current slug wins over another board's original one (renames
   // can hand one board's old slug to another), and a board that still exists
   // over a deleted one (which keeps its last slug).
-  const bySlug = (slug: string): Entry | undefined => {
+  const bySlugOrAlias = (slug: string, held?: Entry): Entry | undefined => {
     const live = listed();
+    const resolved = alias();
     return (
       live.find((entry) => entry.ctx.slug() === slug) ??
+      held ??
       live.find((entry) => entry.slug === slug) ??
-      entries().find((entry) => entry.ctx.slug() === slug || entry.slug === slug)
+      entries().find((entry) => entry.ctx.slug() === slug || entry.slug === slug) ??
+      (resolved?.slug === slug ? byId.get(resolved.id) : undefined)
     );
-  };
-  /** `bySlug`, else the resolved alias. */
-  const bySlugOrAlias = (slug: string): Entry | undefined => {
-    const resolved = alias();
-    return bySlug(slug) ?? (resolved?.slug === slug ? byId.get(resolved.id) : undefined);
   };
   const listed = createMemo(() => entries().filter(visible), undefined, {
     equals: (a, b) => a.length === b.length && a.every((entry, i) => entry === b[i]),
@@ -338,7 +342,7 @@ function Unified(props: UnifiedViewProps & { boards: readonly BoardSummary[] }):
     onUnauthorized: props.onUnauthorized,
     onBoards: (boards) => {
       queuePrune();
-      return addBoards(boards);
+      addBoards(boards);
     },
     onEvent: (envelope, entry) => {
       if (entry !== undefined) serverEvent(entry, envelope);
@@ -350,7 +354,7 @@ function Unified(props: UnifiedViewProps & { boards: readonly BoardSummary[] }):
   // first board loaded and a slow or failing board holds up no other; a board
   // that loads later, from an older cursor, gets its events replayed.
   const [loading, setLoading] = createSignal(0);
-  const addBoards = (boards: readonly BoardSummary[]): Promise<void> | undefined => {
+  const addBoards = (boards: readonly BoardSummary[]): void => {
     const added: Entry[] = [];
     for (const summary of boards) {
       if (byId.get(summary.id) !== undefined) continue;
@@ -368,12 +372,12 @@ function Unified(props: UnifiedViewProps & { boards: readonly BoardSummary[] }):
     if (added.length === 0) return;
     setLoading((n) => n + added.length);
     setEntries((held) => [...held, ...added]);
-    return Promise.all(added.map((entry) =>
-      stream.load(entry).catch((error: unknown) => {
+    for (const entry of added) {
+      void stream.load(entry).catch((error: unknown) => {
         if (isApiError(error) && error.code === "unauthorized") props.onUnauthorized();
         else if (byId.get(entry.id) === entry) setFailed((names) => [...names, entry.name]);
-      }).finally(() => setLoading((n) => n - 1)),
-    )).then(() => undefined);
+      }).finally(() => setLoading((n) => n - 1));
+    }
   };
   onCleanup(() => {
     stream.dispose();
@@ -424,8 +428,7 @@ function Unified(props: UnifiedViewProps & { boards: readonly BoardSummary[] }):
     column.failed = false;
     setServerTick(0);
     const shownIds = new Set(shown.map((entry) => entry.id));
-    // Every board, unless the Board filter picks some (and not too many to name).
-    const boards = shown.length <= MAX_NAMED_BOARDS && shown.length !== entries().length ? [...shownIds] : undefined;
+    const boards = pageBoardIds(shownIds, entries().length, chosen().length !== 0);
     const params = { category, boards, limit: SERVER_PAGE, after: column.next ?? undefined };
     /** The column, while this request is still its current one. */
     const current = (): ServerColumn | undefined => {
@@ -680,11 +683,12 @@ function Unified(props: UnifiedViewProps & { boards: readonly BoardSummary[] }):
   const open = createMemo<{ entry: Entry; number: number; slug: string } | null>((held) => {
     const item = props.item();
     if (item === null) return null;
+    let bound: Entry | undefined;
     if (held?.slug === item.slug && held.number === item.number && byId.get(held.entry.id) === held.entry) {
       held.entry.view.board();
-      if (!held.entry.store.boardDeleted) return held;
+      if (!held.entry.store.boardDeleted) bound = held.entry;
     }
-    const entry = bySlugOrAlias(item.slug);
+    const entry = bySlugOrAlias(item.slug, bound);
     if (entry === undefined) return null;
     entry.view.board();
     return !selfJoinAllowed && entry.store.boardDeleted ? null : { entry, ...item };
@@ -726,19 +730,17 @@ function Unified(props: UnifiedViewProps & { boards: readonly BoardSummary[] }):
     close: () => closeItem(),
     busy: () => pendingDrop() !== null || modalOpen(),
   });
-  // The address names the board's current slug (an alias resolved, or a
-  // rename seen live), without a new history entry or a re-route.
-  createEffect<string | undefined>((written) => {
+  // The active route follows the board's current slug in the same history entry.
+  createEffect(() => {
     const current = open();
     if (current === null) return;
     const shown = parseUnifiedRoute(location.hash)?.item;
-    if (shown === undefined || shown.number !== current.number || (shown.slug !== current.slug && shown.slug !== written)) return;
+    if (shown?.number !== current.number || shown.slug !== current.slug) return;
     // The search the address carries wins (Back or Forward to it); typing never re-runs this.
     const q = untrack(() => (location.hash.includes("?") ? hashQuery(location.hash) : query()));
     const slug = current.entry.ctx.slug();
     const hash = withQuery(unifiedItemHash(slug, current.number), q);
-    if (location.hash !== hash) replaceAddress(history.state, location.search + hash);
-    return slug;
+    if (location.hash !== hash) props.replaceItem(hash);
   });
   const [agentsWanted, setAgentsWanted] = createSignal(false);
   createEffect(() => {
@@ -753,7 +755,7 @@ function Unified(props: UnifiedViewProps & { boards: readonly BoardSummary[] }):
     return current === null ? undefined : `${current.entry.id} ${current.number} ${panelMount()}`;
   };
 
-  void addBoards(props.boards);
+  addBoards(props.boards);
   stream.queueRestart();
   return (
     <div class="app">

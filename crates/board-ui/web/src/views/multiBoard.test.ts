@@ -6,7 +6,7 @@ import { EventStream, type StreamOptions } from "../api/sse";
 import { ItemPanel } from "./BoardView";
 import { settingsSnapshot } from "./BoardSettings";
 import { createMultiBoardPanelState, MultiBoardItemPanel, MultiBoardStream, type BoardEntry } from "./multiBoard";
-import { watchBoardAlias } from "./UnifiedView";
+import { pageBoardIds, watchBoardAlias } from "./UnifiedView";
 
 vi.mock("solid-js/web", async (importOriginal) => ({
   ...await importOriginal<typeof import("solid-js/web")>(),
@@ -335,12 +335,11 @@ it("retries a denied discovery when a newer self-grant is pending", async () => 
   }
 });
 
-it("refreshes retained panels when a self-grant adds a board outside inventory", async () => {
+it("refreshes retained panels while a self-granted board loads", async () => {
   vi.useFakeTimers();
-  let loaded = () => {};
   const { stream, entries, rpc, add, missing } = hostedStream((boards) => {
     for (const { id } of boards) add(id);
-    return new Promise<void>((resolve) => { loaded = resolve; });
+    return new Promise<void>(() => {});
   });
   try {
     missing.clear();
@@ -355,9 +354,6 @@ it("refreshes retained panels when a self-grant adds a board outside inventory",
     vi.mocked(EventStream).mock.lastCall?.[0].handlers.event(joined);
     await vi.advanceTimersByTimeAsync(0);
     expect(entries.has(board.id)).toBe(true);
-    expect(reload).not.toHaveBeenCalled();
-    loaded();
-    await vi.advanceTimersByTimeAsync(0);
     expect(retained.controller.reset).toHaveBeenCalledOnce();
     expect(reload).toHaveBeenCalledOnce();
     expect(entries.get(board.id)?.controller.reset).not.toHaveBeenCalled();
@@ -421,20 +417,20 @@ it("supersedes a pending snapshot when the stream resets", async () => {
   }
 });
 
-it("keeps retained snapshots while a newly listed board loads", async () => {
+it("refreshes retained panels while a newly listed board loads", async () => {
   vi.useFakeTimers();
-  let finishDiscovery = () => {};
-  const discovery = new Promise<void>((resolve) => { finishDiscovery = resolve; });
+  const discovery = new Promise<void>(() => {});
   const { stream, entries, missing, discovered } = hostedStream(() => discovery, 1);
   try {
+    const retained = entries.get("brd_0")!;
+    const reload = vi.fn();
+    stream.onReload(retained, reload);
     missing.clear();
     await vi.advanceTimersByTimeAsync(15_000);
     discovered.push({ id: "brd_new", slug: "new", name: "New" } as BoardSummary);
     await vi.advanceTimersByTimeAsync(15_000);
-    expect(entries.get("brd_0")?.controller.reset).not.toHaveBeenCalled();
-    finishDiscovery();
-    await vi.advanceTimersByTimeAsync(0);
-    expect(entries.get("brd_0")?.controller.reset).toHaveBeenCalledOnce();
+    expect(retained.controller.reset).toHaveBeenCalledOnce();
+    expect(reload).toHaveBeenCalledOnce();
   } finally {
     stream.dispose();
   }
@@ -563,4 +559,13 @@ it("prunes suspended omitted entries except the mounted panel's board", async ()
   } finally {
     stream.dispose();
   }
+});
+
+it("names every ready board when the filter explicitly selects them all", () => {
+  const ready = new Set(["brd_alpha", "brd_beta"]);
+  expect(pageBoardIds(ready, ready.size, true)).toEqual([...ready]);
+  expect(pageBoardIds(ready, ready.size, false)).toBeUndefined();
+  expect(pageBoardIds(ready, ready.size + 1, false)).toEqual([...ready]);
+  const overLimit = new Set(Array.from({ length: 201 }, (_, i) => `brd_${i}`));
+  expect(pageBoardIds(overLimit, overLimit.size, true)).toBeUndefined();
 });

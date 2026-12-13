@@ -85,8 +85,7 @@ export interface MultiBoardStreamOptions<E extends BoardEntry> {
   onUnauthorized: () => void;
   /** View handler after the board controller and before the panel listeners. */
   onEvent: (envelope: EventEnvelope, entry: E | undefined) => void;
-  /** Returns a promise while newly discovered entries load their first snapshots. */
-  onBoards?: (boards: BoardSummary[]) => Promise<void> | void;
+  onBoards?: (boards: BoardSummary[]) => void;
   /** Extra handler after a stream reset has queued every board's controller reset. */
   onReset?: () => void;
 }
@@ -268,11 +267,11 @@ export class MultiBoardStream<E extends BoardEntry> {
     if (this.disposed || !onBoards || this.discovering.size >= 200) return;
     this.discovering.set(id, readScopedBoard(
       () => this.opts.client.rpc("get_board", { board: id }),
-      async (info) => {
+      (info) => {
         this.discovering.delete(id);
         if (info) {
           const retained = [...this.opts.entries.values()];
-          await onBoards([info.board]);
+          onBoards([info.board]);
           this.refreshGrants(undefined, true, retained);
         }
       },
@@ -295,24 +294,19 @@ export class MultiBoardStream<E extends BoardEntry> {
       const lost = [...previous].some((id) => !inventory.has(id));
       const changed = lost || inventory.size !== previous.size;
       if (changed || this.inventory === undefined) this.inventory = inventory;
-      const discovery = changed ? this.opts.onBoards?.(boards) : undefined;
-      const deferred = lost ? undefined : discovery;
-      const refresh = changed && deferred === undefined;
+      if (changed) this.opts.onBoards?.(boards);
       for (const entry of entries) {
         if (entry.controller.isDisposed) continue;
         const unavailable = entry.controller.store.boardUnavailable;
         if (inventory.has(entry.id)) {
           this.probes.delete(entry);
-          if (unavailable || refresh) this.refresh(entry, lost);
-        } else if ((refresh && !unavailable) || (previous.has(entry.id) && this.awaiting.has(entry))) {
+          if (unavailable || changed) this.refresh(entry, lost);
+        } else if ((changed && !unavailable) || (previous.has(entry.id) && this.awaiting.has(entry))) {
           this.refresh(entry, lost);
         } else if (!this.awaiting.has(entry)) {
           this.checkOmitted(entry);
         }
       }
-      if (deferred !== undefined) void deferred.then(() => {
-        if (this.inventory === inventory) this.refreshGrants(undefined, true, entries);
-      });
     }, GRANT_CHECK_MS);
   }
 
