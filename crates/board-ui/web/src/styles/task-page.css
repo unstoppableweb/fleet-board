@@ -27,12 +27,16 @@
   line-height: var(--text-xs--line-height);
 }
 
-.page-crumbs a {
+.page-crumbs a,
+.page-crumb-middle {
   color: var(--fg-secondary);
-  text-decoration: none;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.page-crumbs a {
+  text-decoration: none;
 }
 
 .page-crumbs a:hover {

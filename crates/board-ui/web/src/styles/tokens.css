@@ -111,11 +111,11 @@
   --fg-accent: #058813;
   --fg-info: #0C45EB;
   --fg-success: #308600;
-  --fg-success-strong: #217900;
+  --fg-success-strong: #186A00;
   --fg-warning: #B95900;
-  --fg-warning-strong: #A64E00;
+  --fg-warning-strong: #934400;
   --fg-destructive: #D80318;
-  --fg-destructive-strong: #C70002;
+  --fg-destructive-strong: #B10000;
   --fg-special: #7F33EB;
   --fg-special-strong: #7224D7;
   --fg-tooltip-inverse: var(--bg-base);
@@ -282,7 +282,7 @@
     --effect-ring-base: inset 0 0 0 1px rgba(255, 255, 255, 0.138);
     --effect-ring-focus: 0 0 0 1px rgba(76, 174, 75, 0.64), 0 0 0 5px rgba(76, 174, 75, 0.22);
     --shadow-surface-xxs: 0 0 0 .5px rgba(119, 119, 113, .18) inset, 0 0 0 .5px #00000029, 0 1px 0 0 #00000014;
-    --shadow-surface-xs: inset 0 0 0 .5px rgba(119, 119, 113, .18), 0 0 0 .5px #00000029, 0px 1px 0px 0px #00000014, 0px 1px 1px -.5px #00000014;
+    --shadow-surface-xs: inset 0 0 0 .5px #ffffff1a;
     --shadow-surface-sm: inset 0 0 0 .5px rgba(119, 119, 113, .18), 0 0 0 .5px #00000029, 0px 1px 0px 0px #00000014, 0px 1px 1px -.5px #00000014, 0px 3px 3px -1.5px #00000014;
     --shadow-surface-md: inset 0 0 0 .5px rgba(119, 119, 113, .18), 0 0 0 .5px #00000029, 0px 1px 0px 0px #00000014, 0px 1px 1px -.5px #00000014, 0px 3px 3px -1.5px #00000014, 0px 6px 6px -3px #00000014;
     --shadow-surface-lg: inset 0 0 0 .5px rgba(119, 119, 113, .18), 0 0 0 .5px #00000029, 0px 1px 0px 0px #00000014, 0px 1px 1px -.5px #00000014, 0px 3px 3px -1.5px #00000014, 0px 6px 6px -3px #00000014, 0px 12px 12px -6px #00000014;
