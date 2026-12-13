@@ -22,7 +22,7 @@ use rand::seq::SliceRandom;
 use tokio::{runtime::Runtime, task::JoinHandle};
 use tokio_postgres::{Client, Error, SimpleQueryMessage, Transaction, error::SqlState};
 
-use crate::open::{RuntimeOpenError, Sql};
+use crate::open::{RuntimeOpenError, SetupError, Sql};
 
 /// The same settings as `tokio-postgres` configurations, one for each host
 /// in order, so each host can have its own time (`PgClient::connect`).
@@ -307,7 +307,7 @@ impl PgClient {
         per_address: Duration,
         deadline: Instant,
         resolve: &impl Fn(&str, u16, Instant) -> Vec<IpAddr>,
-        mut setup: impl FnMut(&mut Self) -> Result<S, RuntimeOpenError>,
+        mut setup: impl FnMut(&mut Self) -> Result<S, SetupError>,
     ) -> Result<(Self, S), RuntimeOpenError>
     where
         T: MakeTlsConnect<Socket> + Clone + 'static + Send,
@@ -385,10 +385,11 @@ impl PgClient {
                         client.ready();
                         return Ok((client, value));
                     }
-                    Err(RuntimeOpenError::Database) if client.is_closed() => client.abort(),
+                    Err(SetupError::Connection) => client.abort(),
+                    Err(SetupError::DatabaseWithoutState) if client.is_closed() => client.abort(),
                     Err(error) => {
                         client.abort();
-                        return Err(error);
+                        return Err(error.into());
                     }
                 }
             }

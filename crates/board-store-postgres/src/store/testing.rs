@@ -1180,6 +1180,7 @@ enum Startup {
     StallSetup,
     CancelProbe,
     SlowSetup,
+    RejectSetup(&'static [u8]),
 }
 
 #[derive(Clone, Copy)]
@@ -1188,6 +1189,7 @@ enum Ready {
     Notice,
     Cancel,
     Delay(Duration),
+    Reject(&'static [u8]),
 }
 
 /// Forwards a response through its `ReadyForQuery` boundary.
@@ -1208,7 +1210,7 @@ fn through_ready(
         }
         let mut body = vec![0; (size - 4) as usize];
         server.read_exact(&mut body)?;
-        if header[0] != b'Z' && matches!(ready, Ready::Cancel) {
+        if header[0] != b'Z' && matches!(ready, Ready::Cancel | Ready::Reject(_)) {
             continue;
         }
         if header[0] == b'Z' {
@@ -1222,12 +1224,16 @@ fn through_ready(
                     None
                 }
                 Ready::Forward => None,
+                Ready::Reject(payload) => Some((b'E', payload)),
             };
             if let Some((tag, payload)) = extra {
                 let size = u32::try_from(payload.len()).unwrap_or_default() + 4;
                 client.write_all(&[tag])?;
                 client.write_all(&size.to_be_bytes())?;
                 client.write_all(payload)?;
+                if matches!(ready, Ready::Reject(_)) {
+                    return Ok(());
+                }
             }
         }
         client.write_all(&header)?;
@@ -1279,6 +1285,11 @@ fn forward(
                 Startup::CancelProbe => {
                     through_ready(&mut from_server, &mut to_client, Ready::Forward)?;
                     through_ready(&mut from_server, &mut to_client, Ready::Cancel)?;
+                }
+                Startup::RejectSetup(payload) => {
+                    through_ready(&mut from_server, &mut to_client, Ready::Forward)?;
+                    through_ready(&mut from_server, &mut to_client, Ready::Forward)?;
+                    through_ready(&mut from_server, &mut to_client, Ready::Reject(payload))?;
                 }
                 Startup::SlowSetup => {
                     through_ready(
@@ -1702,7 +1713,7 @@ fn session_failover(workspace: &Fixture) -> TestResult {
     let setup = |client: &mut PgClient| {
         client
             .batch_execute("SELECT 1")
-            .map_err(|_| RuntimeOpenError::Database)
+            .map_err(crate::open::SetupError::initialize)
     };
     let connect =
         |config: &Config, resolve: &dyn Fn(&str, u16, Instant) -> Vec<IpAddr>| -> TestResult {
@@ -1794,12 +1805,58 @@ fn session_failover(workspace: &Fixture) -> TestResult {
         "the first address completes workspace validation"
     );
     drop(connected);
+    setup_error_failover(workspace, &live)?;
 
     let mut config = workspace.runtime.clone();
     config.connect_timeout(Duration::from_hours(120));
     let store = PgStore::open(&config, NoTls, &workspace.schema, None)?;
     store.forget_readers()?;
     run(async { Ok(store.head().await.map(|_| ())?) })
+}
+
+fn setup_error_failover(workspace: &Fixture, live: &Proxy) -> TestResult {
+    let responses: &[(&[u8], bool)] = &[
+        (b"SFATAL\0C57P01\0Mfixture-setup-sentinel\0\0", true),
+        (b"SFATAL\0C57P02\0Mfixture-setup-sentinel\0\0", true),
+        (b"SFATAL\0C57P03\0Mfixture-setup-sentinel\0\0", true),
+        (b"SFATAL\0C08006\0Mfixture-setup-sentinel\0\0", true),
+        (b"SERROR\0C42501\0Mfixture-setup-sentinel\0\0", false),
+        (b"SFATAL\0C28P01\0Mfixture-setup-sentinel\0\0", false),
+    ];
+    for &(response, retry) in responses {
+        let first = Proxy::listen(
+            workspace,
+            TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?,
+            Startup::RejectSetup(response),
+        )?;
+        let mut config = first.config(workspace, "127.0.0.1", Duration::from_secs(2));
+        config
+            .host("::1")
+            .port(live.port)
+            .ssl_mode(postgres::config::SslMode::Disable);
+        let before = live.accepted.load(Ordering::SeqCst);
+        let opened = PgStore::open(&config, NoTls, &workspace.schema, None);
+        if retry {
+            let store = opened?;
+            run(async { Ok(store.head().await.map(|_| ())?) })?;
+            assert_eq!(first.accepted.load(Ordering::SeqCst), READERS + 1);
+            assert_eq!(live.accepted.load(Ordering::SeqCst) - before, READERS + 1);
+        } else {
+            expect!(opened, Err(RuntimeOpenError::Database));
+            assert_eq!(first.accepted.load(Ordering::SeqCst), 1);
+            assert_eq!(live.accepted.load(Ordering::SeqCst), before);
+        }
+    }
+
+    let first = Proxy::start(workspace, Ipv4Addr::LOCALHOST.into())?;
+    let mut config = first.config(workspace, "127.0.0.1", Duration::from_secs(2));
+    config.host("::1").port(live.port);
+    let before = live.accepted.load(Ordering::SeqCst);
+    let opened = PgStore::open(&config, NoTls, &workspace.schema, Some(StoreId::new()));
+    expect!(opened, Err(RuntimeOpenError::StoreIdMismatch));
+    assert_eq!(first.accepted.load(Ordering::SeqCst), 1);
+    assert_eq!(live.accepted.load(Ordering::SeqCst), before);
+    Ok(())
 }
 
 /// Row and workspace guards: a board update that changes no row rolls back

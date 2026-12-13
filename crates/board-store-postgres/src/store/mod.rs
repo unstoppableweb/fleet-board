@@ -29,7 +29,7 @@ use serde::{Serialize, de::DeserializeOwned};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast, mpsc, oneshot};
 
 use self::client::PgClient;
-use crate::open::{RuntimeOpenError, Sql, validate};
+use crate::open::{RuntimeOpenError, SetupError, Sql, validate};
 pub(crate) use db::{Conn, Mutation};
 
 pub(crate) type Result<T, E = StoreError> = std::result::Result<T, E>;
@@ -209,7 +209,7 @@ impl PgStore {
                             .batch_execute(&format!(
                                 "{SEARCH_PATH}; SET log_parameter_max_length_on_error = 0{limit}"
                             ))
-                            .map_err(|_| RuntimeOpenError::Database)?;
+                            .map_err(SetupError::initialize)?;
                         let settings = client
                             .query(
                                 "SELECT name, setting, source FROM pg_settings WHERE name IN \
@@ -226,18 +226,18 @@ impl PgStore {
                                         postgres::Error,
                                     >>()
                             })
-                            .map_err(|_| RuntimeOpenError::Database)?;
+                            .map_err(SetupError::initialize)?;
                         if !logs_no_bind_values(&settings) {
-                            return Err(RuntimeOpenError::ParameterLogging);
+                            return Err(RuntimeOpenError::ParameterLogging.into());
                         }
                         let check = client
                             .transaction(IsolationLevel::ReadCommitted, true)
-                            .map_err(|_| RuntimeOpenError::Database)?;
+                            .map_err(SetupError::initialize)?;
                         let store_id = validate(check, &workspace, expected)?;
                         if timeout.is_some() {
                             client
                                 .batch_execute("SET statement_timeout TO DEFAULT")
-                                .map_err(|_| RuntimeOpenError::Database)?;
+                                .map_err(SetupError::initialize)?;
                         }
                         Ok(store_id)
                     },

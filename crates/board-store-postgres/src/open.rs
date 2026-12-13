@@ -107,6 +107,84 @@ fn redact(error: impl Into<MigrateError>) -> RuntimeOpenError {
     }
 }
 
+/// Redacted setup errors distinguish connection loss from terminal failures.
+pub(crate) enum SetupError {
+    Connection,
+    /// The verifier reports a database error without a SQLSTATE.
+    DatabaseWithoutState,
+    Terminal(RuntimeOpenError),
+}
+
+fn connection_state(code: &str) -> bool {
+    code.starts_with("08")
+        || [
+            SqlState::ADMIN_SHUTDOWN,
+            SqlState::CRASH_SHUTDOWN,
+            SqlState::CANNOT_CONNECT_NOW,
+        ]
+        .iter()
+        .any(|state| state.code() == code)
+}
+
+fn connection_lost(error: &postgres::Error) -> bool {
+    error.code().map_or_else(
+        || {
+            error.is_closed()
+                || std::error::Error::source(error)
+                    .is_some_and(<dyn std::error::Error>::is::<std::io::Error>)
+        },
+        |state| connection_state(state.code()),
+    )
+}
+
+impl SetupError {
+    /// Preserves connection loss through session initialization.
+    #[cfg(feature = "pg-tests")]
+    pub(crate) fn initialize(error: postgres::Error) -> Self {
+        match Self::from(error) {
+            Self::Connection => Self::Connection,
+            _ => Self::Terminal(RuntimeOpenError::Database),
+        }
+    }
+}
+
+impl From<postgres::Error> for SetupError {
+    fn from(error: postgres::Error) -> Self {
+        if connection_lost(&error) {
+            Self::Connection
+        } else {
+            Self::Terminal(redact(error))
+        }
+    }
+}
+
+impl From<MigrateError> for SetupError {
+    fn from(error: MigrateError) -> Self {
+        match &error {
+            MigrateError::Database { sqlstate: None } => Self::DatabaseWithoutState,
+            MigrateError::Database {
+                sqlstate: Some(code),
+            } if connection_state(code) => Self::Connection,
+            _ => Self::Terminal(redact(error)),
+        }
+    }
+}
+
+impl From<RuntimeOpenError> for SetupError {
+    fn from(error: RuntimeOpenError) -> Self {
+        Self::Terminal(error)
+    }
+}
+
+impl From<SetupError> for RuntimeOpenError {
+    fn from(error: SetupError) -> Self {
+        match error {
+            SetupError::Connection | SetupError::DatabaseWithoutState => Self::Database,
+            SetupError::Terminal(error) => error,
+        }
+    }
+}
+
 /// Validates the current workspace schema and reads its stable `store_id`.
 ///
 /// Supply an idle PostgreSQL 17 connection to a UTF8 database as the
@@ -142,7 +220,7 @@ pub fn open_runtime(
         .read_only(true)
         .start()
         .map_err(redact)?;
-    validate(transaction, schema, expected)
+    validate(transaction, schema, expected).map_err(RuntimeOpenError::from)
 }
 
 /// The statements that the workspace checks run: on a `postgres`
@@ -205,56 +283,53 @@ pub(crate) fn validate(
     mut transaction: impl Sql,
     schema: &str,
     expected: Option<StoreId>,
-) -> Result<StoreId, RuntimeOpenError> {
+) -> Result<StoreId, SetupError> {
     if !valid_schema_name(schema) {
-        return Err(RuntimeOpenError::InvalidSchemaName);
+        return Err(RuntimeOpenError::InvalidSchemaName.into());
     }
-    check_server_settings(&mut transaction).map_err(redact)?;
-    transaction
-        .batch_execute("SET LOCAL lock_timeout = '5s'")
-        .map_err(redact)?;
-    set_verifier_settings(&mut transaction).map_err(redact)?;
+    check_server_settings(&mut transaction)?;
+    transaction.batch_execute("SET LOCAL lock_timeout = '5s'")?;
+    set_verifier_settings(&mut transaction)?;
     let meta = format!("\"{schema}\".meta");
     transaction
         .batch_execute(&format!("LOCK TABLE ONLY {meta} IN ACCESS SHARE MODE"))
         .map_err(|error| match error.code() {
-            Some(&SqlState::UNDEFINED_TABLE) => RuntimeOpenError::Older { found: 0 },
-            _ => redact(error),
+            Some(&SqlState::UNDEFINED_TABLE) => RuntimeOpenError::Older { found: 0 }.into(),
+            _ => SetupError::from(error),
         })?;
     let (meta_oid, layout_valid) =
         locked_meta(&mut transaction, schema)?.ok_or(RuntimeOpenError::SchemaCorrupt)?;
     if !layout_valid {
-        return Err(RuntimeOpenError::SchemaCorrupt);
+        return Err(RuntimeOpenError::SchemaCorrupt.into());
     }
     // Every version has the first migration's tables.
-    lock_runtime_tables(&mut transaction, schema, &SCHEMA_FACTS[..1]).map_err(redact)?;
+    lock_runtime_tables(&mut transaction, schema, &SCHEMA_FACTS[..1])?;
     let version = match read_version(&mut transaction, &meta, Some(meta_oid)) {
         Err(MigrateError::VersionUnreadable)
             if locked_meta(&mut transaction, schema)?.map(|(oid, _)| oid) != Some(meta_oid) =>
         {
-            return Err(RuntimeOpenError::SchemaCorrupt);
+            return Err(RuntimeOpenError::SchemaCorrupt.into());
         }
-        version => version.map_err(redact)?,
+        version => version?,
     };
     if version > CURRENT_VERSION {
-        return Err(RuntimeOpenError::Newer { found: version });
+        return Err(RuntimeOpenError::Newer { found: version }.into());
     }
     if version < CURRENT_VERSION {
-        return Err(RuntimeOpenError::Older { found: version });
+        return Err(RuntimeOpenError::Older { found: version }.into());
     }
-    lock_runtime_tables(&mut transaction, schema, &SCHEMA_FACTS[1..]).map_err(redact)?;
+    lock_runtime_tables(&mut transaction, schema, &SCHEMA_FACTS[1..])?;
     let store_id = verify_schema(
         &mut transaction,
         schema,
         &meta,
         &CURRENT_VERSION.to_string(),
         Some(meta_oid),
-    )
-    .map_err(redact)?;
+    )?;
     if expected.is_some_and(|expected| expected != store_id) {
-        return Err(RuntimeOpenError::StoreIdMismatch);
+        return Err(RuntimeOpenError::StoreIdMismatch.into());
     }
-    transaction.commit().map_err(redact)?;
+    transaction.commit()?;
     Ok(store_id)
 }
 
@@ -263,7 +338,7 @@ pub(crate) fn validate(
 fn locked_meta(
     transaction: &mut impl Sql,
     schema: &str,
-) -> Result<Option<(u32, bool)>, RuntimeOpenError> {
+) -> Result<Option<(u32, bool)>, SetupError> {
     let Some(row) = transaction
         .query_opt(
             "SELECT c.oid, (SELECT pg_catalog.count(*) OPERATOR(pg_catalog.=) 2 \
@@ -282,12 +357,9 @@ fn locked_meta(
                      AND l.granted)",
             &[&schema],
         )
-        .map_err(redact)?
+        ?
     else {
         return Ok(None);
     };
-    Ok(Some((
-        row.try_get(0).map_err(redact)?,
-        row.try_get(1).map_err(redact)?,
-    )))
+    Ok(Some((row.try_get(0)?, row.try_get(1)?)))
 }
