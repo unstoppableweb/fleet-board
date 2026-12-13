@@ -525,7 +525,7 @@ export class BoardStore {
   get timeline(): number { return this.currentTimeline; }
 
   /** @internal `reset`: taken after a stream reset or `snapshot_required`, so possibly another timeline of the same store. */
-  applySnapshot(snapshot: BoardView, reset = false): void {
+  applySnapshot(snapshot: BoardView, reset: boolean | "unavailable" = false): void {
     this.batch(() => {
       for (const id of this.cards.keys()) this.changedCards.add(id);
       for (const id of this.columns.keys()) this.changedColumns.add(id);
@@ -538,10 +538,11 @@ export class BoardStore {
       // snapshot of the same store, carried until the read that follows every
       // snapshot (or an event of the new timeline) confirms or replaces them:
       // a transient re-read must not make a known admin's role unknown (the
-      // settings page would close its editors). Another store forgets them.
+      // settings page would close its editors). Another store or lost access
+      // needs fresh membership proof instead.
       if (storeId !== this.currentStoreId || reset) {
         this.currentTimeline += 1;
-        if (storeId !== this.currentStoreId) {
+        if (storeId !== this.currentStoreId || reset === "unavailable") {
           this.currentMember = null;
           this.currentRole = null;
           this.membershipCarried = false;
