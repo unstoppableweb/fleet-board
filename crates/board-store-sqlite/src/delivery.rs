@@ -929,19 +929,25 @@ pub(crate) fn claim_probes(
     }
     let agent_id = agent.map(|id| id.to_string());
     let candidates: Vec<String> = {
-        let mut statement = m.conn.prepare("SELECT c.id FROM delivery_channels c JOIN agents a ON a.id=c.agent WHERE c.active=1 AND c.state='degraded' AND a.state='active' AND (? IS NULL OR c.agent=?) AND (? IS NOT NULL OR c.next_probe_at IS NULL OR c.next_probe_at<=?) ORDER BY c.next_probe_at,c.id LIMIT ?").map_err(db::error)?;
+        let mut statement = m.conn.prepare("SELECT c.id FROM delivery_channels c JOIN agents a ON a.id=c.agent WHERE c.active=1 AND c.state='degraded' AND a.state='active' AND (? IS NULL OR c.agent=?) AND (? IS NOT NULL OR c.next_probe_at IS NULL OR c.next_probe_at<=?) ORDER BY c.next_probe_at,c.id").map_err(db::error)?;
         let rows = statement
-            .query_map(
-                params![agent_id, agent_id, agent_id, m.ctx.now.0, limit],
-                |row| row.get(0),
-            )
+            .query_map(params![agent_id, agent_id, agent_id, m.ctx.now.0], |row| {
+                row.get(0)
+            })
             .map_err(db::error)?;
         rows.collect::<std::result::Result<_, _>>()
             .map_err(db::error)?
     };
-    let mut probes = Vec::with_capacity(candidates.len());
+    // The candidates come in due order with no limit of their own: a channel
+    // that fails the check is skipped and the scan goes on, until `limit`
+    // channels are claimed or no due candidate is left.
+    let wanted = usize::try_from(limit).unwrap_or(usize::MAX);
+    let mut probes = Vec::with_capacity(candidates.len().min(wanted));
     let mut skipped = 0_u32;
     for id in candidates {
+        if probes.len() >= wanted {
+            break;
+        }
         // A channel whose records do not name it is skipped: the others
         // still claim, and nothing is written for it.
         let Ok((mut channel, mut owner)) = health_records(m.conn, &id) else {
@@ -1487,7 +1493,9 @@ fn expired_row(row: &rusqlite::Row<'_>) -> Option<Expired> {
 
 /// Whether the batch record and the channel record name the row's own
 /// channel, batch, attempt and owner, and the payload names the owner as its
-/// recipient. The check of the agent record is in `health_records`.
+/// recipient. The check of the agent record is in `health_records`; the check
+/// that every in-flight member of the batch has this attempt is in
+/// `reclaim_in_savepoint`.
 fn names_the_row(expired: &Expired, batch: &DeliveryBatch, channel: &DeliveryChannel) -> bool {
     batch.channel.id == expired.channel
         && batch.key == expired.key
@@ -1567,6 +1575,17 @@ fn reclaim_in_savepoint(
         return Err(RowFailure::Decode);
     }
     health_records(m.conn, &expired.channel).map_err(|_| RowFailure::Decode)?;
+    let mixed: bool = m
+        .conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM deliveries WHERE batch_key=? AND channel_id=? AND state='in_flight' AND attempt<>?)",
+            params![expired.key, expired.channel, expired.attempt],
+            |row| row.get(0),
+        )
+        .map_err(db::error)?;
+    if mixed {
+        return Err(RowFailure::Decode);
+    }
     let changed = m
         .conn
         .execute(

@@ -487,6 +487,16 @@ async fn queued_agent(
     name: &str,
     digest: u8,
 ) -> Result<board_core::AgentId, Box<dyn std::error::Error>> {
+    queued_agent_with(store, name, digest, 1).await
+}
+
+/// A registered agent with an exec channel and `messages` queued messages.
+async fn queued_agent_with(
+    store: &SqliteStore,
+    name: &str,
+    digest: u8,
+    messages: u8,
+) -> Result<board_core::AgentId, Box<dyn std::error::Error>> {
     use board_core::{DeliveryChannelRegistration, DeliveryContent, MessageBody};
     use board_store::SendMessage;
 
@@ -514,23 +524,25 @@ async fn queued_agent(
             },
         )
         .await?;
-    store
-        .send_message(
-            &WriteCtx {
-                actor,
-                now: Timestamp(2),
-                idempotency: None,
-                surface: None,
-            },
-            SendMessage {
-                recipients: vec![agent],
-                subject: None,
-                body: MessageBody::parse("row isolation")?,
-                reference: None,
-                urgent: false,
-            },
-        )
-        .await?;
+    for number in 0..messages {
+        store
+            .send_message(
+                &WriteCtx {
+                    actor: actor.clone(),
+                    now: Timestamp(2),
+                    idempotency: None,
+                    surface: None,
+                },
+                SendMessage {
+                    recipients: vec![agent],
+                    subject: None,
+                    body: MessageBody::parse(&format!("row isolation {number}"))?,
+                    reference: None,
+                    urgent: false,
+                },
+            )
+            .await?;
+    }
     Ok(agent)
 }
 
@@ -541,9 +553,20 @@ async fn delivery_row(
     digest: u8,
     claimed_at: i64,
 ) -> Result<DeliveryRow, Box<dyn std::error::Error>> {
+    delivery_row_with(store, name, digest, claimed_at, 1).await
+}
+
+/// The same with `messages` messages, so the batch has that many rows.
+async fn delivery_row_with(
+    store: &SqliteStore,
+    name: &str,
+    digest: u8,
+    claimed_at: i64,
+    messages: u8,
+) -> Result<DeliveryRow, Box<dyn std::error::Error>> {
     use board_store::ChannelExclusion;
 
-    let agent = queued_agent(store, name, digest).await?;
+    let agent = queued_agent_with(store, name, digest, messages).await?;
     let batch = store
         .claim_delivery(Timestamp(claimed_at), &ChannelExclusion::new())
         .await?
@@ -908,9 +931,13 @@ async fn a_finish_leaves_the_batch_of_another_channel_with_the_same_key_alone() 
     let path = dir.path().join("delivery-finish-scope.db");
     let store = SqliteStore::open(&path)?;
     let (first, second) = two_claimed_with_one_key(&store, &path).await?;
-    // The second batch finishes while the first is still in flight: its
-    // failing time counts from its own start (4), and the first batch stays
-    // as it was.
+    Connection::open(&path)?.execute(
+        "UPDATE deliveries SET interval_at=NULL WHERE channel_id=?",
+        params![second.claimed.channel.id],
+    )?;
+    // The second batch finishes while the first is still in flight: it has no
+    // interval start, so its failing time counts from its own start (4), and
+    // the first batch stays as it was.
     store
         .finish_delivery(
             &second.claimed,
@@ -1028,6 +1055,89 @@ async fn a_probe_claim_skips_a_channel_whose_record_names_another_channel() -> T
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
     assert_eq!(before, after, "the skipped channel is not written");
+    store.close().await?;
+    Ok(())
+}
+
+/// A batch with a member of another attempt stays whole: no member changes
+/// and no notice is sent for it; the sound batch is reclaimed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_batch_with_a_member_of_another_attempt_stays_intact_in_recovery() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("delivery-member-attempt.db");
+    let store = SqliteStore::open(&path)?;
+    let damaged = delivery_row_with(&store, "row-damaged", 61, 3, 2).await?;
+    let sound = delivery_row(&store, "row-sound", 62, 4).await?;
+    store.close().await?;
+    let store = SqliteStore::open(&path)?;
+    let conn = Connection::open(&path)?;
+    conn.execute(
+        "UPDATE deliveries SET started_at=1 WHERE batch_key=?",
+        params![damaged.batch],
+    )?;
+    conn.execute(
+        "UPDATE deliveries SET attempt=9 WHERE batch_key=? AND batch_data IS NULL",
+        params![damaged.batch],
+    )?;
+    store.maintain_deliveries(Timestamp(200_000)).await?;
+    let members: Vec<(String, i64)> = conn
+        .prepare("SELECT state,attempt FROM deliveries WHERE batch_key=? ORDER BY seq")?
+        .query_map(params![damaged.batch], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    assert_eq!(
+        members,
+        vec![("in_flight".to_owned(), 1), ("in_flight".to_owned(), 9)]
+    );
+    assert_eq!(maybe_started_notices(&store, damaged.agent).await?, 0);
+    assert_eq!(delivery_state(&path, &sound.batch)?, "retrying");
+    assert_eq!(maybe_started_notices(&store, sound.agent).await?, 1);
+    store.close().await?;
+    Ok(())
+}
+
+/// A probe claim goes on past the channels it skips until it has claimed the
+/// number asked for, in due order; the skipped channels are not written.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_probe_claim_goes_on_past_skipped_channels_to_the_number_asked_for() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("delivery-probe-limit.db");
+    let store = SqliteStore::open(&path)?;
+    let bad_first = queued_agent(&store, "probe-bad-first", 75).await?;
+    let bad_second = queued_agent(&store, "probe-bad-second", 76).await?;
+    let good_first = queued_agent(&store, "probe-good-first", 77).await?;
+    let good_second = queued_agent(&store, "probe-good-second", 78).await?;
+    let conn = Connection::open(&path)?;
+    conn.execute("UPDATE delivery_channels SET state='degraded'", [])?;
+    for (due, agent) in [
+        (1, bad_first),
+        (2, bad_second),
+        (3, good_first),
+        (4, good_second),
+    ] {
+        conn.execute(
+            "UPDATE delivery_channels SET next_probe_at=? WHERE agent=?",
+            params![due, agent.to_string()],
+        )?;
+    }
+    for agent in [bad_first, bad_second] {
+        conn.execute(
+            "UPDATE delivery_channels SET data=(SELECT data FROM delivery_channels WHERE agent=?) WHERE agent=?",
+            params![good_first.to_string(), agent.to_string()],
+        )?;
+    }
+    let skipped_rows = |conn: &Connection| -> Result<Vec<(String, Option<i64>)>, rusqlite::Error> {
+        conn.prepare("SELECT data,next_probe_at FROM delivery_channels WHERE agent IN (?,?) ORDER BY next_probe_at")?
+            .query_map(
+                params![bad_first.to_string(), bad_second.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?
+            .collect()
+    };
+    let before = skipped_rows(&conn)?;
+    let probes = store.claim_channel_probes(Timestamp(10), None, 2).await?;
+    let claimed: Vec<_> = probes.iter().map(|probe| probe.agent.id).collect();
+    assert_eq!(claimed, vec![good_first, good_second]);
+    assert_eq!(skipped_rows(&conn)?, before);
     store.close().await?;
     Ok(())
 }
