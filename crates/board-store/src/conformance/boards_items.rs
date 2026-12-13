@@ -4449,3 +4449,91 @@ async fn board_alias_cap_contract(store: &Arc<dyn Store>, ctx: &WriteCtx) -> Cas
     assert_eq!(renamed.value.aliases.len(), 32);
     Ok(())
 }
+
+/// Expiring a delegate that owns a task releases the task in the expiry
+/// transaction, and the next sweep has nothing left to expire.
+pub async fn expired_item_owner_release_contract(store: Arc<dyn Store>) -> CaseResult {
+    use board_core::{
+        ActorRef, AgentKind, AgentName, AgentState, HandOffReason as Reason, NewAgent,
+        ReleaseDetail, TokenDigest,
+    };
+    // Expiry is checked at the later of the request time and the store clock.
+    let now = Timestamp::now().0;
+    let creator = context(store.as_ref(), now).await?;
+    let board = make_board(&store, "expired-item-owner", now)
+        .await?
+        .board
+        .id;
+    let admin = |at: i64| WriteCtx {
+        actor: ActorRef::LocalAdmin,
+        now: Timestamp(at),
+        idempotency: None,
+        surface: None,
+    };
+    let delegate = NewAgent {
+        name: AgentName::parse("expired-item-owner-delegate")?,
+        parent: Some(AgentLookup::Id(id(&creator)?)),
+        ttl_secs: Some(60),
+        kind: AgentKind::Agent,
+        display_name: None,
+        harness: None,
+        harness_ref: None,
+        delivery_channels: Vec::new(),
+    };
+    let digest = TokenDigest::new([97; 32]);
+    let delegate = store
+        .register_agent(&admin(now - 120_000), delegate, digest)
+        .await?
+        .value
+        .id;
+    let item = make_item(&store, board, None, "Owned by an expired delegate", now)
+        .await?
+        .item;
+    let assign = SetOwner {
+        owner: Some(delegate),
+        ..SetOwner::default()
+    };
+    let assigned = store
+        .set_owner(&creator, item.id, assign, Precondition::default())
+        .await?
+        .value;
+    assert_eq!(assigned.owner.map(|o| o.id), Some(delegate));
+
+    let expired = store.expire_agents(&admin(now), 10).await?;
+    assert_eq!(expired.value, vec![delegate]);
+    let releases: Vec<_> = expired
+        .events
+        .iter()
+        .filter_map(|event| match &event.body {
+            EventBody::ItemReleased {
+                item,
+                previous_owner,
+                reason,
+                detail,
+                ..
+            } => Some((item.id, previous_owner.id, *reason, *detail)),
+            _ => None,
+        })
+        .collect();
+    let release = (
+        item.id,
+        delegate,
+        Some(Reason::AgentDisabled),
+        Some(ReleaseDetail::Expired),
+    );
+    assert_eq!(releases, vec![release]);
+    let after = store.get_item(item.id).await?.value.card;
+    assert!(after.owner.is_none() && after.claimed_at.is_none() && after.owner_active_at.is_none());
+    assert_eq!(
+        (after.status_id, after.version),
+        (assigned.status_id, assigned.version + 1)
+    );
+    let state = store.get_agent(&AgentLookup::Id(delegate)).await?.state;
+    assert_eq!(state, AgentState::Disabled);
+
+    // Nothing is left to expire: the sweep does not stall on the owner.
+    let again = store.expire_agents(&admin(now + 1), 10).await?;
+    assert!(again.value.is_empty() && again.events.is_empty());
+    assert_eq!(store.next_agent_expiry().await?, None);
+    Ok(())
+}

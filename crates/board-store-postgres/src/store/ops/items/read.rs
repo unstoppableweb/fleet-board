@@ -1,0 +1,295 @@
+use board_core::{
+    AgentId, AgentRef, BoardId, DescriptionRevision, ItemCard, ItemDetail, ItemId, ItemKind,
+    ItemRef, ItemSort, OwnerFilter, PageRequest, StatusId, StoreId, Timestamp, input::ItemQuery,
+};
+use board_store::{BoardColumn, BoardView, Snapshot, StoreError};
+
+use super::{Query, cards, load, require_unlinked, subscribers};
+use crate::store::{
+    Conn, Result,
+    db::{col, deferred, enum_text, head, integer, invalid},
+    ops::{labels, page, statuses, token},
+};
+
+/// An item id from its id, board number or board key. A moved task keeps
+/// its old number and key on the board it left.
+pub(in crate::store) fn resolve_item(
+    c: &mut Conn<'_, '_>,
+    reference: &ItemRef,
+    member: Option<AgentId>,
+) -> Result<ItemId> {
+    let board = |c: &mut Conn<'_, '_>, board| match member {
+        Some(member) => crate::store::hosted::board(c, board, member),
+        None => crate::store::ops::resolve_board(c, board),
+    };
+    // One statement each, so a concurrent move cannot fall between lookups.
+    let row = match reference {
+        ItemRef::Id(id) => {
+            let item: ItemDetail = c.data("items", id, "item")?;
+            if let Some(member) = member {
+                crate::store::ops::require_member(c, item.card.board_id, member)
+                    .map_err(|_| StoreError::NotFound { what: "item" })?;
+            }
+            return Ok(*id);
+        }
+        ItemRef::Number(reference, number) => {
+            let board = board(c, reference)?.to_string();
+            c.row(
+                "SELECT COALESCE((SELECT id FROM @.items WHERE board_id=$1 AND number=$2),\
+                 (SELECT item_id FROM @.item_aliases WHERE board_id=$1 AND number=$2))",
+                &[&board, &integer(*number)?],
+            )?
+        }
+        ItemRef::Key(reference, key) => {
+            let board = board(c, reference)?.to_string();
+            c.row(
+                "SELECT COALESCE((SELECT id FROM @.items WHERE board_id=$1 AND key=$2),\
+                 (SELECT item_id FROM @.item_key_aliases WHERE board_id=$1 AND key=$2))",
+                &[&board, &key.as_str()],
+            )?
+        }
+    };
+    col::<Option<&str>>(&row, 0)?
+        .ok_or(StoreError::NotFound { what: "item" })?
+        .parse()
+        .map_err(invalid)
+}
+
+/// An item and its subscriptions. A hosted reader must be a member of its
+/// board.
+pub(in crate::store) fn item_snapshot(
+    c: &mut Conn<'_, '_>,
+    store: StoreId,
+    id: ItemId,
+    member: Option<AgentId>,
+) -> Result<Snapshot<ItemDetail>> {
+    let mut detail = load(c, id, "item")?;
+    if let Some(member) = member {
+        crate::store::ops::require_member(c, detail.card.board_id, member)
+            .map_err(|_| StoreError::NotFound { what: "item" })?;
+    }
+    require_unlinked(c, id)?;
+    detail.dependencies.clear();
+    detail.dependents.clear();
+    detail.mentions.clear();
+    detail.subscribers = subscribers(c, id)?;
+    Ok(Snapshot {
+        value: detail,
+        cursor: head(c, store)?,
+    })
+}
+
+/// The filters of an item list, after its board, kind and status.
+fn filters(c: &mut Conn<'_, '_>, q: &ItemQuery, query: &mut Query) -> Result<()> {
+    match q.owner {
+        OwnerFilter::Any => {}
+        OwnerFilter::Unowned => query.push(" AND items.owner IS NULL"),
+        OwnerFilter::Is(owner) => query.bind(" AND items.owner=?", owner.to_string()),
+    }
+    if let Some(state) = q.owner_state {
+        query.bind(
+            " AND EXISTS(SELECT 1 FROM @.agents a WHERE a.id=items.owner AND a.state=?)",
+            enum_text(&state)?,
+        );
+    }
+    if let Some(label) = &q.label {
+        let id = labels::resolve_label(c, q.board, label)?;
+        query.bind(
+            " AND EXISTS(SELECT 1 FROM @.item_labels l WHERE l.item_id=items.id AND l.label_id=?)",
+            id.to_string(),
+        );
+    }
+    let pull = q.pull_request.as_ref();
+    let repos = pull
+        .map(|r| (r.owner(), r.repo(), Some(r.number())))
+        .into_iter()
+        .chain(q.repo.as_ref().map(|r| (r.owner(), r.repo(), None)));
+    for (owner, repo, number) in repos {
+        query.bind(
+            " AND items.id IN (SELECT item FROM @.item_pull_requests WHERE owner=?",
+            owner.to_owned(),
+        );
+        query.bind(" AND repo=?", repo.to_owned());
+        if let Some(number) = number {
+            query.bind(" AND number=?", i64::from(number));
+        }
+        query.push(")");
+    }
+    if let Some(subscriber) = q.subscriber {
+        query.bind(
+            " AND EXISTS(SELECT 1 FROM @.item_subscribers w WHERE w.item=items.id AND w.agent=?)",
+            subscriber.to_string(),
+        );
+    }
+    if let Some(project) = q.project {
+        query.bind(" AND items.project_id=?", project.to_string());
+    }
+    if let Some(parent) = q.parent {
+        query.bind(" AND items.parent_id=?", parent.to_string());
+    }
+    match q.blocked {
+        Some(true) => query.push(" AND items.open_deps>0"),
+        Some(false) => query.push(" AND items.open_deps=0"),
+        None => {}
+    }
+    for field in &q.fields {
+        query.bind(
+            " AND EXISTS(SELECT 1 FROM @.item_fields f WHERE f.item=items.id AND f.key=?",
+            field.key.as_str().to_owned(),
+        );
+        query.bind(" AND f.value=?)", field.value.as_str().to_owned());
+    }
+    Ok(())
+}
+
+/// Item cards in status column order, then rank. Activity order and the
+/// `active_before` filter come with the owner activity queries.
+pub(in crate::store) fn list_items(
+    c: &mut Conn<'_, '_>,
+    store: StoreId,
+    q: &ItemQuery,
+    request: &PageRequest,
+) -> Result<board_core::Page<ItemCard>> {
+    q.validate().map_err(invalid)?;
+    if q.sort == ItemSort::Activity || q.active_before.is_some() {
+        return Err(deferred("activity-ordered item lists"));
+    }
+    let statuses = statuses(c, q.board, q.kind)?;
+    if q.status
+        .is_some_and(|id| !statuses.iter().any(|s| s.id == id))
+    {
+        return Err(invalid("status belongs to another board"));
+    }
+    let after: Option<(StatusId, String, String)> = token(request)?;
+    let start = match &after {
+        Some((anchor, ..)) => statuses
+            .iter()
+            .position(|s| s.id == *anchor)
+            .ok_or_else(|| invalid("page token refers to a deleted status; re-read the board"))?,
+        None => 0,
+    };
+    let wanted = usize::try_from(request.limit).map_err(invalid)? + 1;
+    let mut found = Vec::new();
+    // One indexed (status, rank, id) range per column, in column order.
+    for status in statuses.iter().skip(start) {
+        if q.status.is_some_and(|id| status.id != id) {
+            continue;
+        }
+        let mut query = Query::new(
+            "SELECT items.card,s.category FROM @.items items JOIN @.statuses s \
+             ON s.id=items.status_id WHERE items.board_id=$1 AND items.status_id=$2",
+        );
+        query.params.push(Box::new(q.board.to_string()));
+        query.params.push(Box::new(status.id.to_string()));
+        filters(c, q, &mut query)?;
+        if let Some((anchor, rank, id)) = &after
+            && status.id == *anchor
+        {
+            query.bind(" AND (items.rank,items.id)>(?", rank.clone());
+            query.bind(",?)", id.clone());
+        }
+        let left = i64::try_from(wanted - found.len()).map_err(invalid)?;
+        query.bind(" ORDER BY items.rank,items.id LIMIT ?", left);
+        found.extend(cards(&query.rows(c)?)?);
+        if found.len() >= wanted {
+            break;
+        }
+    }
+    page(found, request, head(c, store)?, |card: &ItemCard| {
+        (card.status_id, card.rank.to_string(), card.id.to_string())
+    })
+}
+
+/// The first page of each status column, with totals and the labels.
+pub(in crate::store) fn board_view(
+    c: &mut Conn<'_, '_>,
+    store: StoreId,
+    board: BoardId,
+    kind: ItemKind,
+    per_status: u32,
+) -> Result<BoardView> {
+    if per_status == 0 || per_status > board_core::limits::MAX_BOARD_PER_STATUS {
+        return Err(invalid("per_status must be 1 to 200"));
+    }
+    let record: board_core::Board = c.data("boards", board, "board")?;
+    let mut columns = Vec::new();
+    let request = PageRequest {
+        limit: per_status,
+        after: None,
+    };
+    for status in statuses(c, board, kind)? {
+        let id = status.id.to_string();
+        let rows = c.rows(
+            "SELECT i.card,s.category FROM @.items i JOIN @.statuses s ON s.id=i.status_id \
+             WHERE i.status_id=$1 ORDER BY i.rank,i.id LIMIT $2",
+            &[&id, &i64::from(per_status + 1)],
+        )?;
+        let total: i64 = col(
+            &c.row("SELECT count(*) FROM @.items WHERE status_id=$1", &[&id])?,
+            0,
+        )?;
+        let first = page(
+            cards(&rows)?,
+            &request,
+            head(c, store)?,
+            |card: &ItemCard| (card.status_id, card.rank.to_string(), card.id.to_string()),
+        )?;
+        columns.push(BoardColumn {
+            status,
+            items: first.items,
+            total: crate::store::db::unsigned(total)?,
+            next: first.next,
+        });
+    }
+    Ok(BoardView {
+        board: record,
+        columns,
+        labels: c.datas(
+            "SELECT data FROM @.labels WHERE board_id=$1 ORDER BY name_fold,id",
+            &[&board.to_string()],
+        )?,
+        cursor: head(c, store)?,
+    })
+}
+
+/// One retained description revision and the text before it.
+pub(in crate::store) fn description_revision(
+    c: &mut Conn<'_, '_>,
+    store: StoreId,
+    item: ItemId,
+    revision: u64,
+) -> Result<Snapshot<DescriptionRevision>> {
+    let read = |c: &mut Conn<'_, '_>, revision: u64| {
+        c.opt(
+            "SELECT text,author,at FROM @.item_description_revisions WHERE item=$1 AND revision=$2",
+            &[&item.to_string(), &integer(revision)?],
+        )
+    };
+    let row = read(c, revision)?.ok_or(StoreError::NotFound {
+        what: "description revision",
+    })?;
+    let previous_text = match revision.checked_sub(1) {
+        Some(previous) => read(c, previous)?
+            .map(|row| col::<String>(&row, 0))
+            .transpose()?,
+        None => None,
+    };
+    let author = col::<Option<&str>>(&row, 1)?
+        .map(|id| {
+            let id: AgentId = id.parse().map_err(invalid)?;
+            c.data::<board_core::Agent>("agents", id, "agent")
+                .map(|agent| AgentRef::from(&agent))
+        })
+        .transpose()?;
+    Ok(Snapshot {
+        value: DescriptionRevision {
+            item,
+            revision,
+            text: col(&row, 0)?,
+            author,
+            at: Timestamp(col(&row, 2)?),
+            previous_text,
+        },
+        cursor: head(c, store)?,
+    })
+}

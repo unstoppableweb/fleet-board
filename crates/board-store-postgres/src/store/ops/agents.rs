@@ -1,10 +1,10 @@
 use board_core::{
     Agent, AgentId, AgentKind, AgentLookup, AgentPatch, AgentRef, AgentState,
-    DeliveryChannelRegistration, EventBody, Timestamp,
+    DeliveryChannelRegistration, EventBody, HandOffReason, ReleaseDetail, Timestamp,
 };
 use board_store::StoreError;
 
-use super::{Conn, Mutation, Result, get_agent, members};
+use super::{Conn, Mutation, Result, get_agent, items, members};
 use crate::store::db::{col, deferred, encode, enum_text, invalid};
 
 pub(super) fn is_active(agent: &Agent, at: Timestamp) -> bool {
@@ -55,11 +55,16 @@ pub(in crate::store) fn next_agent_expiry(c: &mut Conn<'_, '_>) -> Result<Option
     Ok(col::<Option<i64>>(&row, 0)?.map(Timestamp))
 }
 
-pub(in crate::store) fn touch_agent(m: &mut Mutation<'_, '_>, id: AgentId) -> Result<()> {
-    let mut agent: Agent = m.c.data("agents", id, "agent")?;
-    if agent.last_seen_at.is_none_or(|seen| seen < m.ctx.now) {
-        agent.last_seen_at = Some(m.ctx.now);
-        save_agent(&mut m.c, &agent)?;
+/// Records last-seen telemetry: one row, with no event.
+pub(in crate::store) fn touch_agent(
+    c: &mut Conn<'_, '_>,
+    id: AgentId,
+    now: Timestamp,
+) -> Result<()> {
+    let mut agent: Agent = c.data("agents", id, "agent")?;
+    if agent.last_seen_at.is_none_or(|seen| seen < now) {
+        agent.last_seen_at = Some(now);
+        save_agent(c, &agent)?;
     }
     Ok(())
 }
@@ -124,17 +129,17 @@ pub(in crate::store) fn update_agent(
 }
 
 pub(in crate::store) fn disable_agent(m: &mut Mutation<'_, '_>, id: AgentId) -> Result<Agent> {
+    disable(m, id, None)
+}
+
+/// Disables the agent and releases the items that it owns, in the same
+/// transaction (`detail` says why).
+fn disable(m: &mut Mutation<'_, '_>, id: AgentId, detail: Option<ReleaseDetail>) -> Result<Agent> {
     let mut agent: Agent = m.c.data("agents", id, "agent")?;
     if agent.state == AgentState::Disabled {
         return Ok(agent);
     }
     let id_text = id.to_string();
-    if m.c.flag(
-        "SELECT EXISTS(SELECT 1 FROM @.items WHERE owner=$1)",
-        &[&id_text],
-    )? {
-        return Err(deferred("release owned items"));
-    }
     if m.c.flag(
         "SELECT EXISTS(SELECT 1 FROM @.delivery_channels c JOIN @.deliveries d ON d.channel_id=c.id \
          WHERE c.agent=$1 AND d.state IN ('pending','retrying','in_flight'))", &[&id_text],
@@ -143,6 +148,7 @@ pub(in crate::store) fn disable_agent(m: &mut Mutation<'_, '_>, id: AgentId) -> 
     }
     agent.state = AgentState::Disabled;
     save_agent(&mut m.c, &agent)?;
+    items::release_owned_items(m, id, HandOffReason::AgentDisabled, detail)?;
     members::promote_admins(m, id)?;
     m.emit(
         None,
@@ -162,7 +168,7 @@ pub(in crate::store) fn expire_agents(
         &[&m.ctx.now.0, &i64::from(limit)],
     )?.iter().map(|row| col::<&str>(row, 0)?.parse().map_err(invalid)).collect::<Result<Vec<_>>>()?;
     for &id in &ids {
-        let agent = disable_agent(m, id)?;
+        let agent = disable(m, id, Some(ReleaseDetail::Expired))?;
         if agent.kind != AgentKind::Human
             && m.c.flag(
                 "SELECT EXISTS(SELECT 1 FROM @.items WHERE waiting_on=$1)",

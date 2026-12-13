@@ -107,9 +107,10 @@ pub use boards_items::{
     atomic_key_replay_contract, board_alias_release_contract, board_aliases_contract,
     board_move_policy_contract, board_roles_admin_operations_contract,
     board_roles_last_admin_contract, bounds_contract, claim_next_filters_contract,
-    label_catalog_contract, label_membership_counter_races_contract, labels_contract,
-    membership_ownership_contract, projects_messages_instructions_contract,
-    released_alias_keyed_retry_contract, status_category_completion_contract,
+    expired_item_owner_release_contract, label_catalog_contract,
+    label_membership_counter_races_contract, labels_contract, membership_ownership_contract,
+    projects_messages_instructions_contract, released_alias_keyed_retry_contract,
+    status_category_completion_contract,
 };
 mod board_watches;
 pub use board_watches::{
@@ -3127,6 +3128,7 @@ where
     bounds_contract(factory().await).await?;
     claim_next_filters_contract(factory().await).await?;
     membership_ownership_contract(factory().await).await?;
+    expired_item_owner_release_contract(factory().await).await?;
     board_aliases_contract(factory().await).await?;
     board_roles_admin_operations_contract(factory().await).await?;
     board_move_policy_contract(factory().await).await?;
@@ -3930,6 +3932,12 @@ macro_rules! __conformance_tests {
                 let factory = $factory;
                 let $pattern = factory().await;
                 $crate::conformance::membership_ownership_contract($store).await
+            }
+            #[tokio::test(flavor = "multi_thread")]
+            async fn expired_item_owner_release() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::expired_item_owner_release_contract($store).await
             }
             #[tokio::test(flavor = "multi_thread")]
             async fn board_aliases() -> Result<(), $crate::StoreError> {
