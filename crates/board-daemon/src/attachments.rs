@@ -166,6 +166,8 @@ pub struct AttachmentService {
     /// Bytes reserved by uploads that are staging or not yet published, so
     /// concurrent uploads can't all spend the same free space.
     staging_reserved: Arc<Mutex<Reservations>>,
+    /// Count of spawned request-triggered erases still active.
+    active_erases: Arc<tokio::sync::watch::Sender<usize>>,
     /// A test's hold on an upload after its admission and before it takes
     /// the publication lock; `None` in production.
     admitted_hook: Option<HookSlot>,
@@ -223,6 +225,7 @@ impl AttachmentService {
                 u64::try_from(COLLECTION_GRACE.as_millis()).unwrap_or(u64::MAX),
             ),
             staging_reserved: Arc::new(Mutex::new(Reservations::default())),
+            active_erases: Arc::new(tokio::sync::watch::channel(0).0),
             admitted_hook: None,
         }
     }
@@ -241,9 +244,20 @@ impl AttachmentService {
         self.collection_wake.notified().await;
     }
 
-    /// Waits for any in-flight guarded blob unlink or erasure update to release
-    /// the exclusive blob lock.
+    /// Tracks one spawned request-triggered erase until its guard drops.
+    pub(crate) fn track_erase(&self) -> EraseGuard {
+        self.active_erases
+            .send_modify(|count| *count = count.saturating_add(1));
+        EraseGuard {
+            active: Arc::clone(&self.active_erases),
+        }
+    }
+
+    /// Waits for every tracked request-triggered erase and any in-flight
+    /// guarded blob unlink or erasure update to complete.
     pub async fn drain(&self) {
+        let mut active = self.active_erases.subscribe();
+        let _ = active.wait_for(|count| *count == 0).await;
         let _ = self.lock.exclusive().await;
     }
 
@@ -1312,6 +1326,18 @@ impl Drop for SpaceReservation {
             reservations.bytes = reservations.bytes.saturating_sub(self.bytes);
             reservations.releases = reservations.releases.wrapping_add(1);
         }
+    }
+}
+
+/// Decrements the active request-triggered erase count when dropped.
+pub(crate) struct EraseGuard {
+    active: Arc<tokio::sync::watch::Sender<usize>>,
+}
+
+impl Drop for EraseGuard {
+    fn drop(&mut self) {
+        self.active
+            .send_modify(|count| *count = count.saturating_sub(1));
     }
 }
 

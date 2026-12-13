@@ -3078,3 +3078,68 @@ async fn cancelled_collection_keeps_exclusive_lock_until_queued_unlink_finishes(
     run_case(b"cancelled-erase-pass-unlink-blob", true).await?;
     Ok(())
 }
+
+/// Concurrency guard: shutdown drain waits for a spawned request-triggered
+/// erase even while paused prior to its first exclusive blob-lock poll.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shutdown_drain_waits_for_spawned_erase_prior_to_lock_acquisition() -> TestResult {
+    const BYTES: &[u8] = b"spawned-erase-drain-pending-blob";
+    let temp = tempfile::tempdir()?;
+    let local = Arc::new(LocalBlobStore::open(temp.path().join("attachments")).await?);
+    let blobs: Arc<dyn BlobStore> = Arc::clone(&local) as Arc<dyn BlobStore>;
+    let (_board_home, board, actor, item) = Box::pin(setup(blobs)).await?;
+    let service = Arc::clone(board.attachments().ok_or("attachments were not enabled")?);
+    let comment = erase_case_comment(&board, &actor, item).await?;
+    erase_case_upload(&board, &actor, item, &comment, BYTES).await?;
+
+    let (entered, release) = board_daemon::test_support::hold_next_erase_start(&board);
+    let request = tokio::spawn({
+        let (board, actor) = (Arc::clone(&board), actor.clone());
+        async move {
+            dispatch(
+                &board,
+                &actor,
+                json!({"method":"delete_comment","params":{"comment":comment}}),
+            )
+            .await
+        }
+    });
+    let wait = Duration::from_secs(15);
+    timeout(wait, entered)
+        .await
+        .map_err(|_| "timed out waiting for spawned erase start")??;
+
+    // Detach the caller request while the spawned erase pauses prior to taking the lock.
+    request.abort();
+    let _ = request.await;
+
+    let drain_blocked_immediately =
+        futures::FutureExt::now_or_never(std::pin::pin!(service.drain())).is_none();
+    let drain = tokio::spawn({
+        let service = Arc::clone(&service);
+        async move {
+            service.drain().await;
+        }
+    });
+    tokio::task::yield_now().await;
+    let drain_stayed_pending = !drain.is_finished();
+
+    let _ = release.send(());
+    timeout(wait, drain)
+        .await
+        .map_err(|_| "timed out waiting for attachment drain")??;
+
+    assert!(
+        drain_blocked_immediately && drain_stayed_pending,
+        "shutdown drain returned while a spawned erase had not acquired the blob lock"
+    );
+    assert!(
+        !holds_file(&local, BYTES).await?,
+        "spawned erase did not remove the blob prior to drain completion"
+    );
+    assert!(
+        board.store().pending_blob_erasures().await?.is_empty(),
+        "pending blob erasure remained after drain completion"
+    );
+    Ok(())
+}

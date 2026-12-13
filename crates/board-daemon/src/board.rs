@@ -1634,7 +1634,15 @@ impl Board {
         };
         let service = Arc::clone(attachments);
         let store = Arc::clone(&self.store);
+        let tracked = service.track_erase();
+        #[cfg(feature = "test-support")]
+        let hold = self.hooks.take_erase_start_hold();
         let finished = tokio::spawn(async move {
+            #[cfg(feature = "test-support")]
+            if let Some((entered, release)) = hold {
+                let _ = entered.send(());
+                let _ = release.await;
+            }
             match service.erase_pending_blobs().await {
                 Ok(report) if report.failed > 0 => {
                     tracing::warn!(failed = report.failed, "attachment.erase.incomplete");
@@ -1642,10 +1650,13 @@ impl Board {
                 Ok(_) => {}
                 Err(error) => tracing::warn!(error_class = ?error.code, "attachment.erase.failed"),
             }
-            match source {
+            let result = match source {
                 Some(source) => store.delete_blob_erasures(source).await,
                 None => Ok(Vec::new()),
-            }
+            };
+            drop(store);
+            drop(tracked);
+            result
         })
         .await;
         let what = match source {
