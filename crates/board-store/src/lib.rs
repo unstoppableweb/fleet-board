@@ -40,6 +40,8 @@ pub use board_core::wiki::{WikiPage, WikiPageHead};
 pub use wiki::WikiRevision;
 
 pub mod commit_note;
+mod read_watch;
+pub use read_watch::ReadWatch;
 #[cfg(feature = "conformance")]
 pub mod conformance;
 pub mod write_scope;
@@ -981,25 +983,26 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
     }
 
     /// Watches for changes that can revoke a hosted attachment read.
-    /// Register before checking access. A relevant write sets the flag
-    /// before commit. Dropping the last reference ends the watch.
+    /// Register before checking access. A relevant write marks the watch
+    /// pending before its commit and settles it after the commit or the
+    /// rollback. Dropping the last reference ends the watch.
     async fn watch_attachment_grant(
         &self,
         agent: AgentId,
         attachment: &Attachment,
-    ) -> Result<Arc<std::sync::atomic::AtomicBool>, StoreError> {
+    ) -> Result<Arc<ReadWatch>, StoreError> {
         let _ = (agent, attachment);
         Err(hosted_read_unavailable())
     }
 
     /// Watches board grants for a hosted event read. An empty board list
     /// watches every grant of this agent. Register before reading access or
-    /// payloads and check the flag before handoff.
+    /// payloads and check the watch before handoff.
     async fn watch_event_grants(
         &self,
         agent: AgentId,
         boards: &[BoardId],
-    ) -> Result<Arc<std::sync::atomic::AtomicBool>, StoreError> {
+    ) -> Result<Arc<ReadWatch>, StoreError> {
         let _ = (agent, boards);
         Err(hosted_read_unavailable())
     }

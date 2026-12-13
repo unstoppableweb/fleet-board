@@ -262,6 +262,9 @@ pub(crate) struct SendCheck<'a> {
     disable: Option<(&'a Hold, u64)>,
     /// When the receiver's credential expires: from then on, nothing is sent.
     expires_at: Option<Timestamp>,
+    /// The recipient's grants behind a quoted comment preview: a grant end
+    /// that begins after the preview read makes the attempt stale.
+    preview: Option<Arc<board_store::ReadWatch>>,
     pause: Option<&'a SendPause>,
 }
 
@@ -271,6 +274,7 @@ impl SendCheck<'_> {
         generation: 0,
         disable: None,
         expires_at: None,
+        preview: None,
         pause: None,
     };
 
@@ -298,6 +302,7 @@ impl SendCheck<'_> {
             && disable
                 .is_none_or(|(hold, noted)| hold.epochs().epoch.load(Ordering::SeqCst) == noted)
             && self.expires_at.is_none_or(|at| Timestamp::now() < at)
+            && self.preview.as_ref().is_none_or(|watch| watch.is_open())
     }
 
     /// [`Self::is_current`], owned, for a request body that runs it when the
@@ -312,6 +317,7 @@ impl SendCheck<'_> {
             generation: self.generation,
             disable: None,
             expires_at: self.expires_at,
+            preview: self.preview.clone(),
             pause: None,
         };
         move || check.is_current_with_disable(disable.as_ref().map(|(hold, noted)| (hold, *noted)))
@@ -674,6 +680,7 @@ async fn deliver_batch(
                 Ok(None) | Err(_) => return None,
             }
         }
+        let mut preview = None;
         let mention_source = if matches!(
             batch.channel.registration,
             DeliveryChannelRegistration::Fleet {
@@ -685,14 +692,25 @@ async fn deliver_batch(
             batch.payload.newest_summary_comment(Topic::Mentioned)
         {
             // Hosted mode reads the body only through the recipient's
-            // current grant on the comment's board.
+            // current grant on the comment's board. The watch on every grant
+            // of the recipient is registered before that read: a grant end
+            // after it makes the attempt stale, and the next attempt reads
+            // the comment again.
             if store.admin_grants_only() {
-                store
-                    .get_comment_for_member(comment, batch.agent.id)
-                    .await
-                    .ok()
-                    .filter(|comment| !comment.is_deleted() && !comment.redacted)
-                    .map(|comment| comment.body)
+                preview = store.watch_event_grants(batch.agent.id, &[]).await.ok();
+                let body = match &preview {
+                    Some(_) => store
+                        .get_comment_for_member(comment, batch.agent.id)
+                        .await
+                        .ok()
+                        .filter(|comment| !comment.is_deleted() && !comment.redacted)
+                        .map(|comment| comment.body),
+                    None => None,
+                };
+                if body.is_none() {
+                    preview = None;
+                }
+                body
             } else {
                 store.get_live_comment_body(comment).await.ok().flatten()
             }
@@ -746,6 +764,7 @@ async fn deliver_batch(
             generation,
             disable: Some((&epochs.hold, epoch)),
             expires_at,
+            preview: preview.clone(),
             pause: pause.as_deref(),
         };
         match attempt_checked(
@@ -1114,6 +1133,7 @@ async fn deliver_probe(
             generation: 0,
             disable: Some((&epochs.hold, epoch)),
             expires_at: receiver.expires_at,
+            preview: None,
             pause: None,
         };
         match attempt(
@@ -1233,6 +1253,7 @@ async fn deliver_channel_probe(
         generation: 0,
         disable: Some((&epochs.hold, epoch)),
         expires_at: receiver.expires_at,
+        preview: None,
         pause: None,
     };
     let result = match attempt(

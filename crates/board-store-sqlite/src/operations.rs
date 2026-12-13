@@ -4354,12 +4354,12 @@ impl Store for SqliteStore {
         &self,
         agent: AgentId,
         attachment: &board_core::Attachment,
-    ) -> Result<Arc<std::sync::atomic::AtomicBool>> {
+    ) -> Result<Arc<board_store::ReadWatch>> {
         let mut watches = self.read_watches.lock().await;
         watches
             .attachments
             .retain(|(_, watch)| watch.strong_count() > 0);
-        let watch = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let watch = Arc::new(board_store::ReadWatch::default());
         let scope = crate::AttachmentScope(
             agent,
             attachment.board_id,
@@ -4374,12 +4374,12 @@ impl Store for SqliteStore {
         &self,
         agent: AgentId,
         boards: &[BoardId],
-    ) -> Result<Arc<std::sync::atomic::AtomicBool>> {
+    ) -> Result<Arc<board_store::ReadWatch>> {
         let mut watches = self.read_watches.lock().await;
         watches
             .events
             .retain(|(_, _, watch)| watch.strong_count() > 0);
-        let watch = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let watch = Arc::new(board_store::ReadWatch::default());
         watches
             .events
             .push((agent, boards.to_vec(), Arc::downgrade(&watch)));

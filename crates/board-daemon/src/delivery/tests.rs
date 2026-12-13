@@ -2321,6 +2321,14 @@ async fn process_payload_after_a_revision_purge_after_launch_is_not_written() ->
     delete_across_a_claimed_batch(DeleteAt::MentionPurgeAfterLaunch).await
 }
 
+/// Hosted mode: the worker read the mention's comment through the
+/// receiver's grant, and the grant ends after the fleet channel's check. The
+/// send carries no preview of the comment.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn process_payload_after_a_grant_end_after_launch_has_no_preview() -> TestResult {
+    delete_across_a_claimed_batch(DeleteAt::MentionGrantEndAfterLaunch).await
+}
+
 /// G4b, with the child alive past its deadline: the run found the payload
 /// stale before its first byte, and the timeout keeps that outcome, so the
 /// worker reloads at once instead of counting a failed attempt.
@@ -2830,6 +2838,9 @@ enum DeleteAt {
     MentionDeleteAfterLaunch,
     MentionRetryAfterDelete,
     MentionPurgeAfterLaunch,
+    /// Hosted mode: the receiver's board grant ends after the fleet
+    /// channel's check, while its `send` process starts.
+    MentionGrantEndAfterLaunch,
     /// As `AfterTheFleetStart`, and that `send` child never exits.
     AfterTheFleetStartThenTimeout,
     /// While the fleet `send` writes its payload to a full pipe.
@@ -2916,6 +2927,7 @@ impl DeleteAt {
                 | Self::MentionDeleteAfterLaunch
                 | Self::MentionRetryAfterDelete
                 | Self::MentionPurgeAfterLaunch
+                | Self::MentionGrantEndAfterLaunch
         )
     }
 
@@ -3254,6 +3266,9 @@ async fn delete_across_a_claimed_batch(at: DeleteAt) -> TestResult {
         .value
         .comment;
 
+    if matches!(at, DeleteAt::MentionGrantEndAfterLaunch) {
+        store.set_admin_grants_only(true);
+    }
     // The worker notes the generation, claims the batch (its summary quotes
     // the comment), and the delete commits before the send.
     let mut generation = store.redaction_generation().finished;
@@ -3352,6 +3367,7 @@ async fn delete_across_a_claimed_batch(at: DeleteAt) -> TestResult {
         | DeleteAt::PurgeAfterTheFleetStart
         | DeleteAt::MentionDeleteAfterLaunch
         | DeleteAt::MentionPurgeAfterLaunch
+        | DeleteAt::MentionGrantEndAfterLaunch
         | DeleteAt::AfterTheFleetStartThenTimeout
         | DeleteAt::AfterTheFleetStartThenCancel
         | DeleteAt::AfterTheFleetStartThenMarkRead
@@ -3374,6 +3390,7 @@ async fn delete_across_a_claimed_batch(at: DeleteAt) -> TestResult {
             | DeleteAt::PurgeAfterTheFleetStart
             | DeleteAt::MentionDeleteAfterLaunch
             | DeleteAt::MentionPurgeAfterLaunch
+            | DeleteAt::MentionGrantEndAfterLaunch
             | DeleteAt::AfterTheFleetStartThenTimeout
             | DeleteAt::AfterTheFleetStartThenCancel
             | DeleteAt::AfterTheFleetStartThenMarkRead
@@ -3683,6 +3700,12 @@ async fn delete_across_a_claimed_batch(at: DeleteAt) -> TestResult {
                 let purged = store.purge_comment_revisions(&author, comment.id).await?;
                 assert_eq!(purged.value, 1, "the previous revision was purged");
             }
+            DeleteAt::MentionGrantEndAfterLaunch => {
+                let receiver = board_core::AgentLookup::Id(receiver_id);
+                store
+                    .remove_member(&admin, board.id, receiver, false)
+                    .await?;
+            }
             DeleteAt::MentionPurgeAfterLaunch => {
                 store
                     .edit_comment(
@@ -3890,6 +3913,7 @@ async fn delete_across_a_claimed_batch(at: DeleteAt) -> TestResult {
                 | DeleteAt::PurgeAfterTheFleetStart
                 | DeleteAt::MentionDeleteAfterLaunch
                 | DeleteAt::MentionRetryAfterDelete
+                | DeleteAt::MentionGrantEndAfterLaunch
         ) {
             assert!(
                 !sent[0].contains("Preview for message "),

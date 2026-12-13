@@ -74,15 +74,21 @@ struct Job {
 pub type CommitProbe = Arc<dyn Fn(&[serde_json::Value], &[Arc<board_core::Event>]) + Send + Sync>;
 
 /// Where the writer finds the test's commit probe, whether it drops the
-/// feed copies of the next batch, and whether it fails the commit of the
-/// next batch that ends a read grant (`test-support` only).
+/// feed copies of the next batch, whether it fails the commit of the next
+/// batch that ends a read grant, and the hold after the commit of the next
+/// such batch (`test-support` only).
 #[cfg(feature = "test-support")]
 #[derive(Clone, Default)]
 struct CommitProbeSlot(
     Arc<Mutex<Option<CommitProbe>>>,
     Arc<AtomicBool>,
     Arc<AtomicBool>,
+    Arc<Mutex<Option<RevokingCommitHold>>>,
 );
+
+/// Tells the test that the writer reached the hold, and waits for its release.
+#[cfg(feature = "test-support")]
+type RevokingCommitHold = (std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>);
 
 #[cfg(feature = "test-support")]
 impl CommitProbeSlot {
@@ -113,6 +119,16 @@ impl CommitProbeSlot {
     fn fails_commit(&self) -> bool {
         self.2.swap(false, Ordering::SeqCst)
     }
+
+    /// Holds the writer after the commit of a batch that ends a read grant,
+    /// before it settles the watches (`test_support::hold_next_revoking_commit`).
+    fn hold_after_revoking_commit(&self) {
+        let hold = self.3.lock().ok().and_then(|mut slot| slot.take());
+        if let Some((reached, release)) = hold {
+            let _ = reached.send(());
+            let _ = release.recv();
+        }
+    }
 }
 
 /// Without `test-support` the writer has no commit probe: nothing to look
@@ -136,6 +152,10 @@ impl CommitProbeSlot {
     fn fails_commit(&self) -> bool {
         let _ = self;
         false
+    }
+
+    fn hold_after_revoking_commit(&self) {
+        let _ = self;
     }
 }
 
@@ -237,8 +257,8 @@ type ReadWatches = tokio::sync::Mutex<ReadWatchLists>;
 
 #[derive(Debug, Default)]
 struct ReadWatchLists {
-    attachments: Vec<(AttachmentScope, Weak<AtomicBool>)>,
-    events: Vec<(AgentId, Vec<BoardId>, Weak<AtomicBool>)>,
+    attachments: Vec<(AttachmentScope, Weak<board_store::ReadWatch>)>,
+    events: Vec<(AgentId, Vec<BoardId>, Weak<board_store::ReadWatch>)>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -949,38 +969,42 @@ fn writer_loop(
             .filter_map(|(_, result)| result.as_ref().ok())
             .flat_map(Outcome::read_revocations)
             .collect();
-        // Registration waits for this commit before its first read. The
-        // watches that a revocation ends are flagged only after the commit:
-        // a batch that rolls back ends no read.
+        // Registration waits for this commit before its first read. Each
+        // watch that a revocation ends is pending from before the commit
+        // until the outcome: a reader that checks it meanwhile waits, then
+        // sees the end after a commit and the open access after a rollback.
         let fence = (!revocations.is_empty()).then(|| read_watches.blocking_lock());
-        let mut ended = Vec::new();
+        let mut pending = Vec::new();
         if let Some(watches) = &fence {
-            for (scope, watch) in &watches.attachments {
-                if revocations
+            let attachments = watches.attachments.iter().filter_map(|(scope, watch)| {
+                revocations
                     .iter()
                     .any(|change| change.matches_attachment(*scope))
-                {
-                    ended.extend(watch.upgrade());
-                }
-            }
-            for (agent, boards, watch) in &watches.events {
-                if revocations
+                    .then_some(watch)
+            });
+            let events = watches.events.iter().filter_map(|(agent, boards, watch)| {
+                revocations
                     .iter()
                     .any(|change| change.matches_events(*agent, boards))
-                {
-                    ended.extend(watch.upgrade());
-                }
-            }
+                    .then_some(watch)
+            });
+            pending.extend(
+                attachments
+                    .chain(events)
+                    .filter_map(Weak::upgrade)
+                    .filter(|watch| watch.mark_pending()),
+            );
         }
         let committed = if fence.is_some() && commit_probe.fails_commit() {
             Err(rusqlite::Error::InvalidQuery)
         } else {
             conn.execute_batch("COMMIT")
         };
-        if committed.is_ok() {
-            for watch in ended {
-                watch.store(true, Ordering::Release);
-            }
+        if !pending.is_empty() {
+            commit_probe.hold_after_revoking_commit();
+        }
+        for watch in pending {
+            watch.settle(committed.is_ok());
         }
         drop(fence);
         if redacting {
@@ -1600,6 +1624,21 @@ pub mod test_support {
             .commit_probe
             .2
             .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Holds the writer after the commit of the next batch that ends a read
+    /// grant, before it settles that batch's read watches. The first
+    /// receiver gets a message when the writer holds; a message on the
+    /// returned sender (or its drop) releases it.
+    pub fn hold_next_revoking_commit(
+        store: &crate::SqliteStore,
+    ) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+        let (reached, at_hold) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        if let Ok(mut slot) = store.commit_probe.3.lock() {
+            *slot = Some((reached, released));
+        }
+        (at_hold, release)
     }
 
     /// Leaves the feed copies of the next committed batch with events out

@@ -291,8 +291,12 @@ messages and enforces ownership.
   summary quotes a comment, only while the recipient holds a grant on its
   current board. A duplicate notice names the other task only to a recipient
   with a grant on that task's board. A hosted `mark_duplicate` needs a grant on
-  the board of every child duplicate that it rewrites. A rolled-back write
-  ends no hosted download or event read. A membership removal also removes the board watch. Hosted
+  the board of every child duplicate that it rewrites. A write that ends a
+  hosted download or event read marks its watch pending before the commit;
+  a read that checks the watch meanwhile waits for the outcome, so a
+  committed end stops it and a rolled-back write ends no read. A retried or
+  reclaimed delivery checks its item names against the grants of that
+  claim, and a fleet mention preview is not sent after the grant ends. A membership removal also removes the board watch. Hosted
   history, activity and event feeds include only events covered by current
   membership grants. Statistics and HTTP MCP task waits remain unavailable.
   The wiki Store methods have their own access checks and no RPC methods.

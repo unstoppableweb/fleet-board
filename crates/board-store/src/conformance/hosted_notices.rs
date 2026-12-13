@@ -7,8 +7,9 @@ use crate::{
     write_scope::{Target, run},
 };
 use board_core::{
-    ActorRef, AgentId, AgentLookup, AgentPatch, BoardId, DeliveryChannelRegistration, ItemId,
-    ItemRef, MessageBody, MessageRef, PageRequest, Position, Precondition, Timestamp, Topic,
+    ActorRef, AgentId, AgentLookup, AgentPatch, BoardId, BoardRef, BoardSlug,
+    DeliveryChannelRegistration, ItemId, ItemRef, MessageBody, MessageRef, PageRequest, Position,
+    Precondition, Timestamp, Topic,
 };
 use std::sync::Arc;
 
@@ -47,6 +48,92 @@ async fn task(
     let mut new = item_input(board, None, title, Position::default(), None, None)?;
     new.subscribers = subscribers;
     Ok(store.create_item(owner, new, None).await?.value.item.id)
+}
+
+/// Sets an exec channel on `reader` and queues one message to it for each
+/// new task of `titles`. Returns the tasks in order.
+async fn queue_notices(
+    s: &dyn Store,
+    owner: &WriteCtx,
+    reader: &WriteCtx,
+    titles: [(BoardId, &str); 3],
+) -> CaseResult<Vec<ItemId>> {
+    let channel = DeliveryChannelRegistration::Exec {
+        argv: vec!["/unused/test-relay".to_owned()],
+        cwd: None,
+        timeout_secs: 30,
+        env: vec![],
+        content: board_core::DeliveryContent::Notice,
+        escalate_to: None,
+    };
+    let patch = AgentPatch {
+        delivery_channels: Some(vec![channel]),
+        ..AgentPatch::default()
+    };
+    let reader_id = id_of(reader)?;
+    s.update_agent(&admin(), reader_id, patch).await?;
+    let mut queued = Vec::new();
+    for (board, title) in titles {
+        let item = task(s, owner, board, title, vec![]).await?;
+        let message = SendMessage {
+            recipients: vec![reader_id],
+            subject: None,
+            body: MessageBody::parse("queued notice")?,
+            reference: Some(MessageRef {
+                board: Some(board),
+                item: Some(item),
+                ..MessageRef::default()
+            }),
+            urgent: false,
+        };
+        s.send_message(reader, message).await?;
+        queued.push(item);
+    }
+    Ok(queued)
+}
+
+async fn move_to(s: &dyn Store, item: ItemId, board: BoardId) -> CaseResult {
+    let precondition = Precondition::default();
+    s.move_item_board(
+        &admin(),
+        item,
+        board,
+        None,
+        None,
+        None,
+        precondition,
+        u64::MAX,
+    )
+    .await
+    .map(|_| ())
+}
+
+async fn claim(s: &dyn Store, now: i64) -> CaseResult<crate::DeliveryBatch> {
+    s.claim_delivery(Timestamp(now), &crate::ChannelExclusion::new())
+        .await?
+        .ok_or_else(|| StoreError::Internal("no queued batch".into()))
+}
+
+type Named = Option<(Option<String>, Option<String>)>;
+
+fn named(item_ref: &str, title: &str) -> (Option<String>, Option<String>) {
+    (Some(item_ref.to_owned()), Some(title.to_owned()))
+}
+
+/// The item reference and title that `batch` gives each task of `queued`;
+/// `None` for a task whose names the batch leaves out.
+fn names(batch: &crate::DeliveryBatch, queued: &[ItemId]) -> Vec<Named> {
+    let messages = &batch.payload.messages;
+    let names = |item: &ItemId| {
+        let message = messages
+            .iter()
+            .find(|message| message.reference.as_ref().and_then(|r| r.item) == Some(*item))?;
+        match (&message.item_ref, &message.item_title) {
+            (None, None) => None,
+            (item_ref, title) => Some((item_ref.clone(), title.clone())),
+        }
+    };
+    queued.iter().map(names).collect()
 }
 
 fn mark() -> MarkDuplicate {
@@ -96,40 +183,12 @@ pub async fn hosted_notice_scope_contract(store: Arc<dyn Store>) -> CaseResult {
         grant(s, board, agent).await?;
     }
 
-    let channel = DeliveryChannelRegistration::Exec {
-        argv: vec!["/unused/test-relay".to_owned()],
-        cwd: None,
-        timeout_secs: 30,
-        env: vec![],
-        content: board_core::DeliveryContent::Notice,
-        escalate_to: None,
-    };
-    let patch = AgentPatch {
-        delivery_channels: Some(vec![channel]),
-        ..AgentPatch::default()
-    };
-    s.update_agent(&admin(), reader_id, patch).await?;
-    let mut queued = Vec::new();
-    for (board, title) in [
+    let titles = [
         (revoked, "Revoked title"),
         (kept, "Moved title"),
         (kept, "Kept title"),
-    ] {
-        let item = task(s, &owner, board, title, vec![]).await?;
-        let message = SendMessage {
-            recipients: vec![reader_id],
-            subject: None,
-            body: MessageBody::parse("queued notice")?,
-            reference: Some(MessageRef {
-                board: Some(board),
-                item: Some(item),
-                ..MessageRef::default()
-            }),
-            urgent: false,
-        };
-        s.send_message(&reader, message).await?;
-        queued.push(item);
-    }
+    ];
+    let queued = queue_notices(s, &owner, &reader, titles).await?;
 
     let source = task(s, &owner, src, "Source task", vec![solo, both]).await?;
     let canonical = task(s, &owner, dst, "Canonical task", vec![]).await?;
@@ -141,40 +200,10 @@ pub async fn hosted_notice_scope_contract(store: Arc<dyn Store>) -> CaseResult {
     store.set_admin_grants_only(true);
     s.remove_member(&admin(), revoked, AgentLookup::Id(reader_id), false)
         .await?;
-    s.move_item_board(
-        &admin(),
-        queued[1],
-        away,
-        None,
-        None,
-        None,
-        Precondition::default(),
-        u64::MAX,
-    )
-    .await?;
-    let batch = s
-        .claim_delivery(Timestamp(10), &crate::ChannelExclusion::new())
-        .await?
-        .ok_or_else(|| StoreError::Internal("no queued batch".into()))?;
-    let shown = queued
-        .iter()
-        .map(|item| {
-            let message = batch
-                .payload
-                .messages
-                .iter()
-                .find(|message| message.reference.as_ref().and_then(|r| r.item) == Some(*item));
-            message.map(|message| (message.item_ref.clone(), message.item_title.clone()))
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(
-        shown,
-        vec![
-            Some((None, None)),
-            Some((None, None)),
-            Some((Some("hn-kept#2".into()), Some("Kept title".into()))),
-        ]
-    );
+    move_to(s, queued[1], away).await?;
+    let batch = claim(s, 10).await?;
+    let kept_name = Some(named("hn-kept#2", "Kept title"));
+    assert_eq!(names(&batch, &queued), [None, None, kept_name]);
 
     let target = Target::Relation(ItemRef::Id(source), ItemRef::Id(canonical));
     let write = s.mark_duplicate(&owner, source, canonical, mark());
@@ -212,5 +241,126 @@ pub async fn hosted_notice_scope_contract(store: Arc<dyn Store>) -> CaseResult {
     let write = s.mark_duplicate(&marker, parent, other, mark());
     run(marker_id, "mark_duplicate", target(), write).await?;
     assert_eq!(duplicate_of(child).await?, Some(other));
+    Ok(())
+}
+
+/// A retried or reclaimed delivery batch names an item only while its
+/// recipient holds a grant on the item's current board at that claim; the
+/// batch keeps its key.
+#[doc(hidden)]
+pub async fn hosted_delivery_retry_scope_contract(store: Arc<dyn Store>) -> CaseResult {
+    let s = store.as_ref();
+    let owner = context_as(s, "retry-owner", 1).await?;
+    let reader = context_as(s, "retry-reader", 1).await?;
+    let reader_id = id_of(&reader)?;
+    let mut boards = Vec::new();
+    for slug in ["hr-revoked", "hr-kept", "hr-away"] {
+        boards.push(board(s, &owner, slug).await?);
+    }
+    let [revoked, kept, away] = boards[..] else {
+        return Err(StoreError::Internal("three boards expected".into()));
+    };
+    for board in [revoked, kept] {
+        grant(s, board, reader_id).await?;
+    }
+    let titles = [
+        (revoked, "Revoked title"),
+        (kept, "Moved title"),
+        (kept, "Kept title"),
+    ];
+    let queued = queue_notices(s, &owner, &reader, titles).await?;
+    store.set_admin_grants_only(true);
+    let first = claim(s, 10).await?;
+    let (moved_name, kept_name) = (
+        Some(named("hr-kept#1", "Moved title")),
+        Some(named("hr-kept#2", "Kept title")),
+    );
+    let all = [
+        Some(named("hr-revoked#1", "Revoked title")),
+        moved_name.clone(),
+        kept_name.clone(),
+    ];
+    assert_eq!(names(&first, &queued), all);
+
+    s.remove_member(&admin(), revoked, AgentLookup::Id(reader_id), false)
+        .await?;
+    s.maintain_deliveries(Timestamp(90_100)).await?;
+    let reclaimed = claim(s, 90_100).await?;
+    assert_eq!(reclaimed.key, first.key);
+    assert_eq!(
+        names(&reclaimed, &queued),
+        [None, moved_name, kept_name.clone()]
+    );
+
+    let due = crate::DeliveryOutcome::Retry {
+        next_at: Timestamp(90_120),
+    };
+    s.finish_delivery(&reclaimed, due, Timestamp(90_110))
+        .await?;
+    move_to(s, queued[1], away).await?;
+    let retried = claim(s, 90_120).await?;
+    assert_eq!(retried.key, first.key);
+    assert_eq!(names(&retried, &queued), [None, None, kept_name]);
+    Ok(())
+}
+
+/// The grant-scoped inbox list returns only the messages of a granted
+/// board, and the same `NotFound` for a missing board and an ungranted one.
+#[doc(hidden)]
+pub async fn hosted_inbox_board_filter_contract(store: Arc<dyn Store>) -> CaseResult {
+    let s = store.as_ref();
+    let owner = context_as(s, "filter-owner", 1).await?;
+    let reader = context_as(s, "filter-reader", 1).await?;
+    let reader_id = id_of(&reader)?;
+    let granted = board(s, &owner, "hf-granted").await?;
+    let ungranted = board(s, &owner, "hf-ungranted").await?;
+    for board in [granted, ungranted] {
+        grant(s, board, reader_id).await?;
+        let message = SendMessage {
+            recipients: vec![reader_id],
+            subject: None,
+            body: MessageBody::parse("filtered notice")?,
+            reference: Some(MessageRef {
+                board: Some(board),
+                ..MessageRef::default()
+            }),
+            urgent: false,
+        };
+        s.send_message(&reader, message).await?;
+    }
+    s.remove_member(&admin(), ungranted, AgentLookup::Id(reader_id), false)
+        .await?;
+    let list = |board| {
+        s.list_inbox_for_member(
+            reader_id,
+            board,
+            InboxFilter::default(),
+            PageRequest::first(),
+        )
+    };
+    let page = list(BoardRef::Id(granted)).await?;
+    let boards = page
+        .items
+        .iter()
+        .map(|message| message.reference.as_ref().and_then(|r| r.board))
+        .collect::<Vec<_>>();
+    assert!(
+        boards.iter().all(|board| *board == Some(granted)),
+        "{boards:?}"
+    );
+    assert!(
+        page.items
+            .iter()
+            .any(|message| message.body.as_str() == "filtered notice")
+    );
+    let hidden = list(BoardRef::Id(ungranted)).await.err();
+    let missing = list(BoardRef::Slug(BoardSlug::parse("hf-missing")?))
+        .await
+        .err();
+    assert!(
+        matches!(hidden, Some(StoreError::NotFound { what: "board" })),
+        "{hidden:?}"
+    );
+    assert_eq!(format!("{hidden:?}"), format!("{missing:?}"));
     Ok(())
 }

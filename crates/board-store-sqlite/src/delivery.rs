@@ -338,14 +338,41 @@ pub(crate) fn hides_item_title(
     .map_err(db::error)
 }
 
-/// Adds sender names, item references and titles, and status names. With
-/// `member` (hosted mode), a message names its item only while `member`
-/// holds a grant on the item's current board.
-fn enrich_payload(
+/// Clears the item reference and title of each message whose item's
+/// current board has no grant for `member` (hosted mode).
+fn hide_ungranted_items(
     conn: &Connection,
     payload: &mut DeliveryPayload,
-    member: Option<AgentId>,
+    member: AgentId,
 ) -> Result<()> {
+    for message in &mut payload.messages {
+        let Some(item) = message.reference.as_ref().and_then(|r| r.item) else {
+            continue;
+        };
+        if message.item_ref.is_none() && message.item_title.is_none() {
+            continue;
+        }
+        let board: Option<String> = conn
+            .query_row(
+                "SELECT board_id FROM items WHERE id=?",
+                [item.to_string()],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(db::error)?;
+        let granted = match board {
+            Some(board) => db::is_board_member(conn, board.parse().map_err(db::invalid)?, member)?,
+            None => false,
+        };
+        if !granted {
+            message.item_ref = None;
+            message.item_title = None;
+        }
+    }
+    Ok(())
+}
+
+fn enrich_payload(conn: &Connection, payload: &mut DeliveryPayload) -> Result<()> {
     for message in &mut payload.messages {
         if message.sender_name.is_none() {
             message.sender_name = Some(match message.sender {
@@ -366,23 +393,15 @@ fn enrich_payload(
             .as_ref()
             .and_then(|reference| reference.item)
         {
-            let display: Option<(String, i64, String, String)> = conn
+            let display: Option<(String, i64, String)> = conn
                 .query_row(
-                    "SELECT b.slug,i.number,i.title,b.id FROM items i JOIN boards b ON b.id=i.board_id WHERE i.id=?",
+                    "SELECT b.slug,i.number,i.title FROM items i JOIN boards b ON b.id=i.board_id WHERE i.id=?",
                     [item.to_string()],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                 )
                 .optional()
                 .map_err(db::error)?;
-            let display = match (display, member) {
-                (Some((.., board)), Some(member))
-                    if !db::is_board_member(conn, board.parse().map_err(db::invalid)?, member)? =>
-                {
-                    None
-                }
-                (display, _) => display,
-            };
-            if let Some((board, number, title, _)) = display {
+            if let Some((board, number, title)) = display {
                 message.item_ref = Some(format!("{board}#{number}"));
                 if !hides_item_title(conn, message.topic, seq_of(message))? {
                     message.item_title = Some(title);
@@ -1224,6 +1243,12 @@ fn claim_head(
                 Err(error) => return Err(error.into()),
             };
         }
+        // A retry or a reclaim checks the frozen item names against the
+        // recipient's grants as they are at this claim, and stores the
+        // result with the batch under the same key.
+        if m.admin_grants_only {
+            hide_ungranted_items(m.conn, &mut batch.payload, batch.agent.id)?;
+        }
         batch
     } else {
         let channel = channel_row(m.conn, id).map_err(record_read)?;
@@ -1296,11 +1321,10 @@ fn claim_head(
             crate::inbox::unread(m.conn, agent.id)?,
             channel.registration.content(),
         );
-        enrich_payload(
-            m.conn,
-            &mut payload,
-            m.admin_grants_only.then_some(agent.id),
-        )?;
+        enrich_payload(m.conn, &mut payload)?;
+        if m.admin_grants_only {
+            hide_ungranted_items(m.conn, &mut payload, agent.id)?;
+        }
         payload.session = agent.harness_ref.clone().unwrap_or_default();
         // Only a digest batch names its lane: an immediate payload stays
         // byte for byte what it was before lanes.

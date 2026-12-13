@@ -38,7 +38,7 @@ use rmcp::model::{CancelledNotificationParam, RequestId};
 use rmcp::transport::streamable_http_server::session::never::NeverSessionManager;
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
 use serde_json::{Value, json};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
@@ -804,7 +804,8 @@ impl EgressGate {
                         ENDED_BY_REDACTION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         return (frame, Verdict::End);
                     }
-                    if membership.is_some_and(|watch| watch.load(Ordering::Acquire)) {
+                    // No await here: a pending grant end counts as an end.
+                    if membership.is_some_and(|watch| !watch.is_open()) {
                         return (frame, Verdict::End);
                     }
                     let keep = match &frame {
@@ -835,7 +836,7 @@ async fn recheck_event_frame(
     agent: AgentId,
     selected: &[BoardId],
     frame: &[u8],
-) -> Option<Arc<AtomicBool>> {
+) -> Option<Arc<board_store::ReadWatch>> {
     let mut boards = selected.to_vec();
     for line in std::str::from_utf8(frame).ok()?.lines() {
         let Some(data) = line
@@ -1127,9 +1128,9 @@ struct WakeScan {
     watch: LogWatch,
     /// The caller's grant snapshot at the start of the scan.
     grants: Option<HashSet<BoardId>>,
-    /// Registered before that snapshot: the store sets it before a later
-    /// end of any grant of the caller commits.
-    revoked: Option<Arc<AtomicBool>>,
+    /// Registered before that snapshot: an end of any grant of the caller
+    /// that commits after it marks it pending before that commit.
+    revoked: Option<Arc<board_store::ReadWatch>>,
     /// The private position of a scan stopped at its deadline, or the head
     /// read before a scan that reached the end of the log.
     position: board_core::Cursor,
@@ -1146,7 +1147,7 @@ impl WakeScan {
         let ended = self
             .revoked
             .as_ref()
-            .is_some_and(|revoked| revoked.load(Ordering::Acquire));
+            .is_some_and(|revoked| !revoked.is_open());
         (self.watch == *watch && self.grants.as_ref() == grants && !ended).then_some(self.position)
     }
 }
@@ -1161,7 +1162,7 @@ pub(crate) struct Calls {
     wrote: std::sync::atomic::AtomicBool,
     /// `u64::MAX` until a read of the reply's data notes its generation.
     floor: AtomicU64,
-    event_grants: OnceLock<Arc<AtomicBool>>,
+    event_grants: OnceLock<Arc<board_store::ReadWatch>>,
     event_boards: OnceLock<Vec<BoardId>>,
     /// A credential check of this request answered the retryable
     /// pending-change error: the reply's last check answers the same, also
