@@ -614,8 +614,8 @@ export function BoardView(props: {
   // `/` goes to the search field; ⌘K / Ctrl+K opens quick open (also from a field).
   onCleanup(registerShortcut({ id: "search.focus", key: "/", scope: "board", label: "Search", when: () => !unavailable() && !pageOpen(), run: () => searchField?.focus() }));
   onCleanup(registerShortcut({ ...QUICK_OPEN, when: () => !openerBusy(), run: () => setPaletteOpen(true) }));
-  /** What quick open lists: this board's loaded cards (fuzzy), then the daemon's title search. */
-  const paletteProviders = ({ loadedCards, titleSearch }: PaletteKit): PaletteProvider[] => {
+  /** What quick open lists: this board's loaded cards, the daemon's title search, then boards returned by the board list (plus Unified). */
+  const paletteProviders = ({ loadedCards, titleSearch, boards }: PaletteKit): PaletteProvider[] => {
     const describe = (card: ItemCard, slug?: string): { detail: string; open: () => void } => {
       const cardSlug = slug ?? boardSlug(card.board_id) ?? card.board_id;
       const status = card.board_id === store.board()?.id ? store.status(card.status_id)?.name : undefined;
@@ -638,7 +638,8 @@ export function BoardView(props: {
       }
     };
     const server = titleSearch("daemon", props.client, { kind, preferBoard: () => store.board()?.id, slugOf: (board) => boardSlug(board), describe });
-    return server === null ? [loadedCards("board", known)] : [loadedCards("board", known), server];
+    const boardsProvider = boards("boards", props.client);
+    return server === null ? [loadedCards("board", known, kind), boardsProvider] : [loadedCards("board", known, kind), server, boardsProvider];
   };
   /** Opens the create form (from a column's "+", with its status preset). */
   const openCreate = (preset?: StatusId): void => {
@@ -1346,7 +1347,7 @@ export function BoardView(props: {
         )}
       </Show>
       <Show when={!unavailable() && paletteOpen()}>
-        <Palette providers={paletteProviders} placeholder={kind === "project" ? "Find a project" : "Find a task"} onClose={() => setPaletteOpen(false)} />
+        <Palette providers={paletteProviders} placeholder={kind === "project" ? "Find a project or board" : "Find a task or board"} onClose={() => setPaletteOpen(false)} />
       </Show>
       {picker.menu()}
       {toast()}
