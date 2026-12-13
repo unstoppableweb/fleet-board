@@ -24,7 +24,7 @@
 // refuses the drop, and its column shows as not droppable while dragging.
 // There is no reordering within a column (rank is per board). Opening a card
 // shows its normal item panel over this view.
-import { createEffect, createMemo, createResource, createSignal, For, getOwner, onCleanup, onMount, runWithOwner, Show, untrack, type JSX } from "solid-js";
+import { createEffect, createMemo, createResource, createSignal, For, getOwner, onCleanup, onMount, Show, untrack, type JSX } from "solid-js";
 import { relocate } from "../navGuard";
 import { Button } from "../ui/Button";
 import { errorCode, errorReason, isApiError, type ApiClient } from "../api/client";
@@ -50,6 +50,7 @@ import { MenuButton, type MenuItem } from "../ui/Menu";
 import { DropMessage, type PendingDrop } from "./BoardView";
 import { readSettings } from "../settings";
 import { bridge, type View } from "./bridge";
+import { Entries } from "./entries";
 import { Card } from "./Card";
 import { minuteNow } from "./clock";
 import { OVERSCAN, PREFETCH, ROW, type BoardCtx } from "./context";
@@ -177,17 +178,18 @@ function Unified(props: UnifiedViewProps & { boards: readonly BoardSummary[] }):
   const filtering = (): boolean => labelName() !== "" || prFilter() !== null || staleMs() > 0 || query().trim() !== "";
 
   const slugById = new Map<string, string>();
-  const byId = new Map<string, Entry>();
+  const byId = new Entries<Entry>(getOwner());
   const [entries, setEntries] = createSignal<Entry[]>([]);
-  const owner = getOwner();
   const makeEntry = (summary: BoardSummary, order: number): Entry => {
     const controller = new BoardController(props.client.rpc, summary.id, {
       kind: "task", self: props.client.agent?.id ?? null, roles,
       onUnavailable: selfJoinAllowed ? undefined : () => {
         stream.queueRestart();
         queueServerReset();
+        queuePrune();
       },
     });
+    onCleanup(() => controller.dispose());
     const view = bridge(controller.store);
     const entry: Entry = {
       id: summary.id,
@@ -199,9 +201,10 @@ function Unified(props: UnifiedViewProps & { boards: readonly BoardSummary[] }):
       view,
       ctx: undefined as unknown as BoardCtx,
     };
+    let lastSlug = summary.slug;
     const slug = (): string => {
       view.board();
-      return controller.store.board()?.slug ?? summary.slug;
+      return (lastSlug = controller.store.board()?.slug ?? lastSlug);
     };
     entry.ctx = {
       controller,
@@ -313,7 +316,10 @@ function Unified(props: UnifiedViewProps & { boards: readonly BoardSummary[] }):
     poll: true,
     onState: setConn,
     onUnauthorized: props.onUnauthorized,
-    onBoards: (boards) => addBoards(boards),
+    onBoards: (boards) => {
+      queuePrune();
+      return addBoards(boards);
+    },
     onEvent: (envelope, entry) => {
       if (entry !== undefined) serverEvent(entry, envelope);
       props.waiting?.applyBoardEvent(envelope);
@@ -324,35 +330,37 @@ function Unified(props: UnifiedViewProps & { boards: readonly BoardSummary[] }):
   // first board loaded and a slow or failing board holds up no other; a board
   // that loads later, from an older cursor, gets its events replayed.
   const [loading, setLoading] = createSignal(0);
-  const addBoards = (boards: readonly BoardSummary[]): void => {
+  const addBoards = (boards: readonly BoardSummary[]): Promise<void> | undefined => {
     const added: Entry[] = [];
     for (const summary of boards) {
-      if (byId.has(summary.id)) continue;
-      const entry = runWithOwner(owner, () => makeEntry(summary, byId.size))!;
-      slugById.set(entry.id, entry.slug);
-      byId.set(entry.id, entry);
-      added.push(entry);
-      stream.attach(entry, {
-        onSubsequent: () => {
-          void props.waiting?.feed.load();
-          // The board's store was replaced: the cards its pages held are gone.
-          queueServerReset();
-        },
+      if (byId.get(summary.id) !== undefined) continue;
+      const order = byId.size;
+      const entry = byId.open(summary.id, () => {
+        const entry = makeEntry(summary, order);
+        onCleanup(stream.attach(entry, {
+          onSubsequent: () => {
+            void props.waiting?.feed.load();
+            queueServerReset();
+          },
+        }));
+        return entry;
       });
+      slugById.set(entry.id, entry.slug);
+      added.push(entry);
     }
     if (added.length === 0) return;
     setLoading((n) => n + added.length);
     setEntries((held) => [...held, ...added]);
-    for (const entry of added) {
-      void stream.load(entry).catch((error: unknown) => {
+    return Promise.all(added.map((entry) =>
+      stream.load(entry).catch((error: unknown) => {
         if (isApiError(error) && error.code === "unauthorized") props.onUnauthorized();
-        else setFailed((names) => [...names, entry.name]);
-      }).finally(() => setLoading((n) => n - 1));
-    }
+        else if (byId.get(entry.id) === entry) setFailed((names) => [...names, entry.name]);
+      }).finally(() => setLoading((n) => n - 1)),
+    )).then(() => undefined);
   };
   onCleanup(() => {
     stream.dispose();
-    for (const entry of byId.values()) entry.controller.dispose();
+    byId.dropAll();
     disposeToast();
   });
 
@@ -455,7 +463,7 @@ function Unified(props: UnifiedViewProps & { boards: readonly BoardSummary[] }):
   };
   /** Drops every column's pages and loads each first page again. */
   const resetServer = (): void => {
-    if (!serverOrder) return;
+    if (closed || !serverOrder || !boardsReady()) return;
     for (const category of UNIFIED_CATEGORIES) {
       server.set(category, newServerColumn((server.get(category)?.generation ?? 0) + 1));
     }
@@ -481,6 +489,7 @@ function Unified(props: UnifiedViewProps & { boards: readonly BoardSummary[] }):
     if (!serverOrder) return;
     const data = typeof envelope.data === "object" && envelope.data !== null ? (envelope.data as Record<string, unknown>) : {};
     if (envelope.kind === "column_reranked") {
+      if (!boardsReady()) return;
       // Ranks changed in one status: its category's pages are stale.
       const status = typeof data.status_id === "string" ? entry.store.status(data.status_id) : undefined;
       if (status === undefined || status.category === "unknown") queueServerReset();
@@ -677,7 +686,8 @@ function Unified(props: UnifiedViewProps & { boards: readonly BoardSummary[] }):
     props.client.rpc("get_board", { board: slug }).then(
       (info) => {
         failures.delete(slug);
-        if (byId.has(info.board.id)) setAliases((held) => new Map(held).set(slug, info.board.id));
+        resolving.delete(slug);
+        if (byId.get(info.board.id) !== undefined) setAliases((held) => new Map(held).set(slug, info.board.id));
       },
       (error: unknown) => {
         const code = errorCode(error);
@@ -696,13 +706,39 @@ function Unified(props: UnifiedViewProps & { boards: readonly BoardSummary[] }):
     );
   });
   // The open item's board, and what its panel needs.
-  const open = createMemo(() => {
+  const open = createMemo<{ entry: Entry; number: number; slug: string } | null>((held) => {
     const item = props.item();
     if (item === null) return null;
+    if (held?.slug === item.slug && held.number === item.number && held.entry.store.boardUnavailable) {
+      held.entry.view.board();
+      return held;
+    }
     const entry = bySlugOrAlias(item.slug);
     if (entry === undefined) return null;
     entry.view.board();
-    return !selfJoinAllowed && entry.store.boardDeleted ? null : { entry, number: item.number };
+    return !selfJoinAllowed && entry.store.boardDeleted ? null : { entry, ...item };
+  }, null);
+  let pruneQueued = false;
+  const queuePrune = (): void => {
+    if (pruneQueued || selfJoinAllowed) return;
+    pruneQueued = true;
+    queueMicrotask(() => {
+      pruneQueued = false;
+      if (closed) return;
+      const size = byId.size;
+      stream.pruneUnavailable(open()?.entry, (entry) => {
+        stream.drop(entry);
+        slugById.delete(entry.id);
+        byId.drop(entry.id);
+      });
+      if (byId.size === size) return;
+      setEntries(byId.values());
+      setAliases((held) => new Map([...held].filter(([, id]) => byId.get(id) !== undefined)));
+    });
+  };
+  createEffect(() => {
+    open();
+    queuePrune();
   });
   const opener = itemOpener({
     root: () => root,
@@ -746,7 +782,7 @@ function Unified(props: UnifiedViewProps & { boards: readonly BoardSummary[] }):
     return current === null ? undefined : `${current.entry.id} ${current.number} ${panelMount()}`;
   };
 
-  addBoards(props.boards);
+  void addBoards(props.boards);
   stream.queueRestart();
   return (
     <div class="app">

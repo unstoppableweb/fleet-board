@@ -2,7 +2,8 @@ import { afterEach, expect, it, vi } from "vitest";
 import type { ApiClient } from "../api/client";
 import type { BoardSummary } from "../api/types";
 import { EventStream, type StreamOptions } from "../api/sse";
-import { MultiBoardStream, type BoardEntry } from "./multiBoard";
+import { ItemPanel } from "./BoardView";
+import { createMultiBoardPanelState, MultiBoardItemPanel, MultiBoardStream, type BoardEntry } from "./multiBoard";
 
 vi.mock("../api/sse", () => ({
   EventStream: vi.fn(class {
@@ -32,11 +33,13 @@ function hostedStream(onBoards?: (boards: BoardSummary[]) => void, count = 201) 
     let reloaded: ((cursor: string) => void) | undefined;
     const controller = {
       onReloaded: (listener: (cursor: string) => void) => { reloaded = listener; return () => {}; },
-      store: { cursor, lastSeq: 1, boardUnavailable: false },
+      store: { cursor, lastSeq: 1, boardUnavailable: false, roles: true, admin: null, membershipFailed: true },
+      retryMembership: vi.fn(),
       applyEvent: vi.fn(),
       isDisposed: false,
       suspendGrant: vi.fn(() => { controller.store.boardUnavailable = true; }),
       reset: vi.fn(async () => {
+        await Promise.resolve();
         if (missing.has(id)) {
           controller.suspendGrant();
         } else if (!controller.isDisposed) {
@@ -45,7 +48,7 @@ function hostedStream(onBoards?: (boards: BoardSummary[]) => void, count = 201) 
         }
       }),
     };
-    const entry = { id, controller } as unknown as BoardEntry;
+    const entry = { id, controller, view: { board: vi.fn() } } as unknown as BoardEntry;
     entries.set(id, entry);
     stream.attach(entry);
     return entry;
@@ -66,7 +69,7 @@ function hostedStream(onBoards?: (boards: BoardSummary[]) => void, count = 201) 
   });
   for (let n = 0; n < count; n++) add(`brd_${n}`);
   stream.queueRestart();
-  return { stream, rpc, entries, missing, omitted, discovered, add };
+  return { stream, rpc, client, entries, missing, omitted, discovered, add };
 }
 
 it("uses the hosted all-board SSE path above 200 loaded boards", async () => {
@@ -210,6 +213,93 @@ it("refreshes retained dependency counts when the grant inventory changes", asyn
     missing.add("brd_0");
     await vi.advanceTimersByTimeAsync(15_000);
     expect(retained?.reset).toHaveBeenCalledOnce();
+  } finally {
+    stream.dispose();
+  }
+});
+
+it("supersedes a pending snapshot when the stream resets", async () => {
+  const { stream, entries, missing } = hostedStream(undefined, 2);
+  try {
+    missing.clear();
+    await Promise.resolve();
+    const entry = entries.get("brd_0")!;
+    const reset = vi.mocked(entry.controller.reset);
+    let respond = () => {};
+    reset.mockImplementationOnce(() => new Promise<void>((resolve) => { respond = resolve; }));
+    const pending = stream.load(entry, true);
+    vi.mocked(EventStream).mock.lastCall?.[0].handlers.reset?.();
+    expect(reset).toHaveBeenCalledTimes(2);
+    respond();
+    await pending;
+  } finally {
+    stream.dispose();
+  }
+});
+
+it("keeps retained snapshots while a newly listed board loads", async () => {
+  vi.useFakeTimers();
+  let finishDiscovery = () => {};
+  const discovery = new Promise<void>((resolve) => { finishDiscovery = resolve; });
+  const { stream, entries, missing, discovered } = hostedStream(() => discovery, 1);
+  try {
+    missing.clear();
+    await vi.advanceTimersByTimeAsync(15_000);
+    discovered.push({ id: "brd_new", slug: "new", name: "New" } as BoardSummary);
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(entries.get("brd_0")?.controller.reset).not.toHaveBeenCalled();
+    finishDiscovery();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(entries.get("brd_0")?.controller.reset).toHaveBeenCalledOnce();
+  } finally {
+    stream.dispose();
+  }
+});
+
+it("offers a hosted membership retry while admin proof is unknown", () => {
+  const { stream, entries, client } = hostedStream(undefined, 1);
+  try {
+    const entry = entries.get("brd_0")!;
+    MultiBoardItemPanel({
+      client, identity: "signed-in", entry, stream, state: createMultiBoardPanelState(client),
+      number: 1, mount: 0, kind: "task", slug: () => "board", boardSlug: () => undefined,
+      agents: () => [], presence: null, notify: vi.fn(), relocate: vi.fn(), close: vi.fn(),
+      deleted: vi.fn(), remount: vi.fn(), onUnauthorized: vi.fn(),
+    });
+    const props = vi.mocked(ItemPanel).mock.lastCall?.[0];
+    expect(props?.admin?.()).toBe(false);
+    expect(props).toHaveProperty("membershipFailed", true);
+    expect(props).toHaveProperty("retryMembership", expect.any(Function));
+    props?.retryMembership?.();
+    expect(entry.controller.retryMembership).toHaveBeenCalledOnce();
+  } finally {
+    stream.dispose();
+  }
+});
+
+it("paces scoped probes of a suspended board outside inventory", async () => {
+  vi.useFakeTimers();
+  const { stream, rpc } = hostedStream(undefined, 1);
+  try {
+    await vi.advanceTimersByTimeAsync(150_000);
+    const checks = rpc.mock.calls.filter(([method]) => method === "get_board");
+    expect(checks.length).toBeGreaterThan(0);
+    expect(checks.length).toBeLessThan(5);
+  } finally {
+    stream.dispose();
+  }
+});
+
+it("prunes suspended omitted entries except the mounted panel's board", async () => {
+  vi.useFakeTimers();
+  const { stream, entries, missing } = hostedStream(undefined, 3);
+  try {
+    missing.add("brd_1");
+    await vi.advanceTimersByTimeAsync(15_000);
+    const kept = entries.get("brd_0");
+    const drop = vi.fn();
+    stream.pruneUnavailable(kept, drop);
+    expect(drop).toHaveBeenCalledExactlyOnceWith(entries.get("brd_1"));
   } finally {
     stream.dispose();
   }

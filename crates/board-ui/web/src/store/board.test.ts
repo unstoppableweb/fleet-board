@@ -2502,6 +2502,22 @@ describe("BoardController membership and instructions", () => {
     controller.dispose();
   });
 
+  it("releases the board snapshot and its cards on grant suspension", async () => {
+    const fake = deferredRpc();
+    const task = card("tsk_1", todo, "a0", 1);
+    const controller = await loadedController(fake, snapshot(boardA, 1, [
+      { status: status(todo, 0), items: [task], total: 1 },
+    ]));
+    expect(controller.store.card(task.id)).toBeDefined();
+    controller.suspendGrant();
+    expect(controller.store.board()).toBeNull();
+    expect(controller.store.card(task.id)).toBeUndefined();
+    expect(controller.store.columnIds(todo)).toEqual([]);
+    expect(controller.store.cursor).toBeNull();
+    expect(controller.isDisposed).toBe(false);
+    controller.dispose();
+  });
+
   it("a reset snapshot's failed re-read is reported; another store's snapshot forgets the role", async () => {
     const fake = deferredRpc();
     const controller = await loadedController(fake, snapshot(boardA, 1, [{ status: status(todo, 0), total: 0 }]), { self, roles: true });

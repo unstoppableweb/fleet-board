@@ -35,6 +35,9 @@ export interface BoardEntry {
   view: View;
 }
 
+const GRANT_CHECK_MS = 15_000;
+const MAX_GRANT_PROBE_MS = 5 * 60_000;
+
 export interface MultiBoardStreamOptions<E extends BoardEntry> {
   client: ApiClient;
   entries: {
@@ -49,7 +52,8 @@ export interface MultiBoardStreamOptions<E extends BoardEntry> {
   onUnauthorized: () => void;
   /** View handler after the board controller and before the panel listeners. */
   onEvent: (envelope: EventEnvelope, entry: E | undefined) => void;
-  onBoards?: (boards: BoardSummary[]) => void;
+  /** Returns a promise while newly discovered entries load their first snapshots. */
+  onBoards?: (boards: BoardSummary[]) => Promise<void> | void;
   /** Extra handler after a stream reset has queued every board's controller reset. */
   onReset?: () => void;
 }
@@ -63,7 +67,8 @@ export class MultiBoardStream<E extends BoardEntry> {
   private stream: EventStream | null = null;
   private position: string | null = null;
   private readonly fresh = new Set<E>();
-  private readonly awaiting = new Set<E>();
+  private readonly awaiting = new Map<E, Promise<void>>();
+  private readonly probes = new Map<E, { next: number; delay: number }>();
   private readonly taps = new Set<(event: EventEnvelope) => void>();
   private readonly reloads = new Map<E, Set<() => void>>();
   private grantCheck?: ReturnType<typeof setTimeout>;
@@ -112,6 +117,14 @@ export class MultiBoardStream<E extends BoardEntry> {
     this.reloads.delete(entry);
     this.awaiting.delete(entry);
     this.fresh.delete(entry);
+    this.probes.delete(entry);
+  }
+
+  /** Drops suspended entries outside the current inventory, except the open panel's board. */
+  pruneUnavailable(keep: E | undefined, drop: (entry: E) => void): void {
+    for (const entry of this.opts.entries.values()) {
+      if (entry !== keep && entry.controller.store.boardUnavailable && this.inventory?.has(entry.id) === false) drop(entry);
+    }
   }
 
   /** Coalesces stream restarts within one microtask. */
@@ -201,7 +214,7 @@ export class MultiBoardStream<E extends BoardEntry> {
           this.position = null;
           this.fresh.clear();
           for (const entry of this.opts.entries.values()) {
-            if (!entry.controller.store.boardUnavailable) this.refresh(entry);
+            if (!entry.controller.store.boardUnavailable || this.awaiting.has(entry)) this.refresh(entry, true);
           }
           this.opts.onReset?.();
         },
@@ -228,44 +241,76 @@ export class MultiBoardStream<E extends BoardEntry> {
       const inventory = new Set(boards.map((board) => board.id));
       const previous = this.inventory ?? new Set(entries.map((entry) => entry.id));
       const changed = inventory.size !== previous.size || [...inventory].some((id) => !previous.has(id));
-      this.inventory = inventory;
-      if (changed) this.opts.onBoards?.(boards);
+      if (changed || this.inventory === undefined) this.inventory = inventory;
+      const discovery = changed ? this.opts.onBoards?.(boards) : undefined;
       for (const entry of entries) {
         if (entry.controller.isDisposed) continue;
         const unavailable = entry.controller.store.boardUnavailable;
-        const listed = inventory.has(entry.id);
-        if (listed ? changed || unavailable : changed && !unavailable) this.refresh(entry);
-        else if (!listed && !this.awaiting.has(entry)) this.checkOmitted(entry);
+        if (inventory.has(entry.id)) {
+          this.probes.delete(entry);
+          if (unavailable || (changed && discovery === undefined)) this.refresh(entry);
+        } else if (previous.has(entry.id) && (!unavailable || this.awaiting.has(entry))) {
+          this.refresh(entry, true);
+        } else if (changed && discovery === undefined && !unavailable) {
+          this.refresh(entry);
+        } else if (!this.awaiting.has(entry)) {
+          this.checkOmitted(entry);
+        }
       }
-    }, 15_000);
+      if (discovery !== undefined) void discovery.then(() => {
+        if (this.disposed || this.inventory !== inventory) return;
+        for (const entry of entries) if (!entry.controller.store.boardUnavailable) this.refresh(entry);
+      });
+    }, GRANT_CHECK_MS);
   }
 
-  load(entry: E, reset = false): Promise<void> {
-    if (entry.controller.isDisposed || this.awaiting.has(entry)) return Promise.resolve();
-    this.awaiting.add(entry);
-    return (reset ? entry.controller.reset() : entry.controller.load()).finally(() => this.awaiting.delete(entry));
+  load(entry: E, reset = false, supersede = false): Promise<void> {
+    if (entry.controller.isDisposed) return Promise.resolve();
+    const pending = this.awaiting.get(entry);
+    if (pending !== undefined && !supersede) return pending;
+    const read = (reset ? entry.controller.reset() : entry.controller.load()).finally(() => {
+      const active = this.awaiting.get(entry);
+      if (active === read) this.awaiting.delete(entry);
+      else return active;
+    });
+    this.awaiting.set(entry, read);
+    return read;
   }
 
-  private refresh(entry: E): void {
-    void this.load(entry, true).catch(() => undefined);
+  private refresh(entry: E, supersede = false): void {
+    void this.load(entry, true, supersede).catch(() => undefined);
   }
 
-  private refreshGrants(changed: E): void {
+  private refreshGrants(changed: E, readable = true): void {
+    if (readable) this.refresh(changed, true);
+    else {
+      this.awaiting.delete(changed);
+      changed.controller.suspendGrant();
+    }
     for (const entry of this.opts.entries.values()) {
-      if (entry === changed || !entry.controller.store.boardUnavailable) this.refresh(entry);
+      if (entry !== changed && !entry.controller.store.boardUnavailable) this.refresh(entry);
     }
   }
 
   // Scoped reads confirm access for boards outside the capped inventory.
   private checkOmitted(entry: E): void {
-    const confirmed = (readable: boolean): void => {
-      if (this.disposed || this.opts.entries.get(entry.id) !== entry || this.inventory?.has(entry.id) ||
-          readable !== entry.controller.store.boardUnavailable) return;
-      this.refreshGrants(entry);
+    const probe = this.probes.get(entry) ?? { next: 0, delay: GRANT_CHECK_MS };
+    if (Date.now() < probe.next) return;
+    probe.next = Infinity;
+    this.probes.set(entry, probe);
+    const confirmed = (readable?: boolean): void => {
+      if (this.disposed || this.probes.get(entry) !== probe) return;
+      const unavailable = entry.controller.store.boardUnavailable;
+      if (!unavailable || readable === true) this.probes.delete(entry);
+      else {
+        probe.delay = Math.min(MAX_GRANT_PROBE_MS, probe.delay * 2);
+        probe.next = Date.now() + probe.delay;
+      }
+      if (readable === unavailable) this.refreshGrants(entry, readable);
     };
     void this.opts.client.rpc("get_board", { board: entry.id }).then(
       () => confirmed(true),
-      (error: unknown) => { if (errorCode(error) === "not_found") confirmed(false); },
+      (error: unknown) => confirmed(errorCode(error) === "not_found" ? false : undefined),
     );
   }
 }
@@ -319,7 +364,7 @@ export function MultiBoardItemPanel<E extends BoardEntry>(props: MultiBoardItemP
   });
   const admin = createMemo(() => {
     props.entry.view.board();
-    return store.roles && requiresGrant ? store.admin === true : store.admin;
+    return store.roles && requiresGrant ? store.admin === true && !store.membershipFailed : store.admin;
   });
   return (
     <ItemPanel
@@ -328,6 +373,8 @@ export function MultiBoardItemPanel<E extends BoardEntry>(props: MultiBoardItemP
       boardId={props.entry.id}
       boardUnavailable={(props.entry.view.board(), store.boardUnavailable)}
       retryBoard={() => props.stream.load(props.entry, true)}
+      membershipFailed={requiresGrant && (props.entry.view.board(), store.membershipFailed)}
+      retryMembership={() => props.entry.controller.retryMembership()}
       addressBoard={props.addressBoard}
       slug={props.slug}
       estimateScale={() => {

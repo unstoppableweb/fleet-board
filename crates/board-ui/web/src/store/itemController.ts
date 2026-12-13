@@ -365,6 +365,7 @@ export class ItemController {
   private readonly historyPage: number | undefined;
   private uploading = 0;
   private failedLoad: unknown = null;
+  private revalidation = false;
   private readonly requiresGrant: boolean;
   private readonly writesBlocked: (() => boolean) | undefined;
   /** The dependency-row re-read: none, one in flight, or one in flight with another owed after it. */
@@ -460,6 +461,19 @@ export class ItemController {
     this.settleReload();
   }
 
+  /** Invalidates reads and blocks writes until a fresh item load succeeds. */
+  suspendForRevalidation(): void {
+    this.epoch += 1;
+    this.loaded = false;
+    this.revalidation = true;
+    this.pending = [];
+    this.pendingOverflowed = false;
+    this.recoveryOwed = false;
+    if (this.recoveryTimer !== null) this.clearTimer(this.recoveryTimer);
+    this.recoveryTimer = null;
+    this.endReloadPending();
+  }
+
   statusName(id: string): string | undefined {
     return this.statusNames.get(id)?.name;
   }
@@ -528,6 +542,7 @@ export class ItemController {
       }
       this.everLoaded = true;
       if (!recover) {
+        this.revalidation = false;
         // This read started after any earlier overflow and lost nothing itself.
         this.recoveryOwed = false;
         this.recoveryFailures = 0;
@@ -546,7 +561,7 @@ export class ItemController {
       }
       // Keep grant guidance if a retry fails for a different reason.
       if (this.requiresGrant && errorCode(this.failedLoad) === "not_found") throw error;
-      if (first) {
+      if (first || this.revalidation) {
         this.failedLoad = error;
         this.store.touch();
         if (this.recoveryOwed) this.scheduleRecovery();
@@ -1618,7 +1633,7 @@ export class ItemController {
   }
 
   private get unavailable(): boolean {
-    return this.disposed || this.failedLoad !== null || !!this.writesBlocked?.();
+    return this.disposed || this.revalidation || this.failedLoad !== null || !!this.writesBlocked?.();
   }
 
   /** An upload already in progress can continue through an ordinary reload. */

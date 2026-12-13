@@ -1790,6 +1790,38 @@ describe("ItemController: reload after a gap (findings 2-4)", () => {
     c.dispose();
   });
 
+  it("requires a fresh item read after its board becomes unavailable", async () => {
+    let answer: (value: unknown) => void = () => undefined;
+    const busy = new Error("temporarily unavailable");
+    const fresh = { item: detail(12, "current detail"), cursor: cursor(52) };
+    let reads = 0;
+    const fake = reloadable(() => {
+      switch (++reads) {
+        case 1: return new Promise((resolve) => (answer = resolve));
+        case 2: throw busy;
+        default: return fresh;
+      }
+    });
+    const c = new ItemController(fake.rpc, `${boardId}#4`, boardId, { requiresGrant: true });
+    await c.load();
+
+    const old = c.load();
+    c.suspendForRevalidation();
+    answer({ item: detail(11, "superseded detail"), cursor: cursor(51) });
+    await expect(old).resolves.toBeUndefined();
+    expect(c.store.description).toBe("ten");
+
+    await expect(c.load()).rejects.toBe(busy);
+    expect(c.loadError).toBe(busy);
+    expect(c.isDisposed).toBe(false);
+    await expect(c.addComment("draft", "comment")).rejects.toThrow("the item is closed");
+    await expect(c.load()).resolves.toBe(true);
+    expect(c.store.description).toBe("current detail");
+    expect(c.loadError).toBeNull();
+    await expect(c.repull()).resolves.toEqual(fresh.item);
+    c.dispose();
+  });
+
   it.each(["reload", "re-pull"] as const)("blocks writes after a hosted %s returns not_found", async (read) => {
     const missing = new ApiError({ code: "not_found", message: "not found", retryable: false }, 404);
     const fake = reloadable(() => { throw missing; });
