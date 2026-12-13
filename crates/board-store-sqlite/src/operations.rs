@@ -7924,10 +7924,14 @@ impl Store for SqliteStore {
         filter: &EventFilter,
         limit: u32,
     ) -> Result<Vec<Arc<Event>>> {
-        Ok(self
-            .read_event_page(cursor, filter, limit, false)
-            .await?
-            .events)
+        // Without a lookahead row, a continuation means the scan stopped at its deadline.
+        let page = self.read_event_page(cursor, filter, limit, false).await?;
+        if page.continuation.is_some() {
+            return Err(StoreError::QueryBudget(
+                "hosted event replay stopped at its deadline".into(),
+            ));
+        }
+        Ok(page.events)
     }
     async fn events_after_page(
         &self,

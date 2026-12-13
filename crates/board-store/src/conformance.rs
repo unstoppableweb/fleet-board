@@ -2643,7 +2643,7 @@ pub async fn concurrent_event_order_contract(store: Arc<dyn Store>) -> CaseResul
     Ok(())
 }
 
-/// Checks the event feed, cursor validation, ordered event replay, and filters.
+/// Checks private continuations of hosted event scans across withheld rows.
 #[doc(hidden)]
 pub async fn hosted_event_scan_continuation_contract(store: Arc<dyn Store>) -> CaseResult {
     let writer = context(store.as_ref(), 1).await?;
@@ -2727,9 +2727,14 @@ pub async fn hosted_event_scan_continuation_contract(store: Arc<dyn Store>) -> C
             )
             .await?;
     }
-    let filtered = store.events_after_page(&from, &filter, 1).await?;
+    let (mut filtered, mut pages) = (store.events_after_page(&from, &filter, 1).await?, 0);
+    while let Some(next) = filtered.continuation {
+        assert!(pages < 64 && filtered.events.is_empty());
+        filtered = store.events_after_page(&next, &filter, 1).await?;
+        assert_ne!(filtered.continuation, Some(next));
+        pages += 1;
+    }
     assert_eq!(filtered.events, [] as [Arc<board_core::Event>; 0]);
-    assert!(filtered.continuation.is_none());
 
     let mut visible_events = Vec::new();
     for title in ["First visible event", "Second visible event"] {
@@ -2793,6 +2798,7 @@ pub async fn hosted_event_scan_continuation_contract(store: Arc<dyn Store>) -> C
     Ok(())
 }
 
+/// Checks the event feed, cursor validation, ordered event replay, and filters.
 #[doc(hidden)]
 pub async fn events_feed_cursor_contract(store: Arc<dyn Store>) -> CaseResult {
     assert_eq!(EVENT_FEED_CAPACITY, 4096);

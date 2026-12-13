@@ -2685,9 +2685,10 @@ async fn hosted_event_scans_resume_after_their_deadline() -> TestResult {
         Some(Arc::new({
             let (checks, stop_at) = (Arc::clone(&checks), Arc::clone(&stop_at));
             move |step, _| {
-                if step == Step::EventScan
-                    && checks.fetch_add(1, Ordering::SeqCst) + 1 == stop_at.load(Ordering::SeqCst)
-                {
+                let stop = stop_at.load(Ordering::SeqCst);
+                let scan =
+                    step == Step::EventScan && checks.fetch_add(1, Ordering::SeqCst) + 1 == stop;
+                if scan || (step == Step::End && stop == 0) {
                     std::thread::sleep(Duration::from_millis(250));
                 }
             }
@@ -2731,7 +2732,7 @@ async fn hosted_event_scans_resume_after_their_deadline() -> TestResult {
     );
 
     // A deadline inside a withheld range returns a private position.
-    let (status, page) = poll(first["result"]["cursor"].clone(), 2).await?;
+    let (status, page) = poll(first["result"]["cursor"].clone(), 3).await?;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(page["result"]["events"], json!([]));
     assert_eq!(page["result"]["has_more"], true);
@@ -2740,7 +2741,79 @@ async fn hosted_event_scans_resume_after_their_deadline() -> TestResult {
         drain(page["result"]["cursor"].clone()).await?,
         last["result"]["cursor"]
     );
+
+    // SSE replay resets when its scan stops inside a withheld range.
+    checks.store(0, Ordering::SeqCst);
+    stop_at.store(3, Ordering::SeqCst);
+    let bearer = format!("Bearer {token}");
+    let after = first["result"]["cursor"].as_str().ok_or("missing cursor")?;
+    let path = format!("/api/v1/events?board=granted&item=granted%231&after={after}");
+    let auth = [("Authorization", bearer.as_str())];
+    assert_event_reset(&mut h.tcp(&path, &auth).await?.into_body()).await?;
+
+    // A scan that examined no row keeps its deadline.
+    let (status, _) = poll(last["result"]["cursor"].clone(), 0).await?;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     set_query_probe(&h.sqlite, None);
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_event_scans_resume_before_an_unfinished_row() -> TestResult {
+    use board_store_sqlite::test_support::{AuthAction, AuthContext, Authorization};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static STALL: AtomicBool = AtomicBool::new(false);
+
+    let h = Harness::start_gated(None, None, "127.0.0.1:0", McpMode::Off, None, true).await?;
+    let token = event_test_boards(&h, &["granted"]).await?;
+    let created = event_test_write(&h, "granted").await?;
+    let comment = json!({"method":"add_comment","params":{"item":"granted#1","body":"Reply"}});
+    let (_, comment) = h.rpc(comment).await?;
+    // Hydration reads enough rows to reach the progress handler after a late prepare.
+    board_store_sqlite::test_support::Connection::open(h.temp.path().join("board.db"))?.execute(
+        "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<256)
+         INSERT INTO attachments(id,board_id,item_id,comment_id,blob_key,name,size,content_type,
+             sha256,uploader,uploader_name,created_at)
+         SELECT 'att_'||printf('%025d',i)||'0',(SELECT board_id FROM items WHERE id=item_id),
+             item_id,id,'blob','a.txt',0,'text/plain',?,author,author_name,0 FROM comments,n",
+        ["0".repeat(64)],
+    )?;
+    board_store_sqlite::test_support::on_every_reader(&h.sqlite, |conn| {
+        conn.authorizer(Some(|ctx: AuthContext<'_>| {
+            let read = matches!(
+                ctx.action,
+                AuthAction::Read {
+                    table_name: "attachments",
+                    ..
+                }
+            );
+            if read && STALL.swap(false, Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(250));
+            }
+            Authorization::Allow
+        }))
+        .map_err(|error| board_store::StoreError::Internal(error.to_string()))
+    })
+    .await?;
+    board_store_sqlite::test_support::set_query_budget(&h.sqlite, Duration::from_millis(200));
+    STALL.store(true, Ordering::SeqCst);
+    let (mut params, mut delivered) = (json!({"item":"granted#1","limit":1}), Vec::new());
+    for _ in 0..4 {
+        let read = json!({"method":"item_history","params":params});
+        let (status, page) = h.rpc_as(true, Some(&token), read).await?;
+        if status == StatusCode::OK {
+            let items = page["result"]["items"].as_array().ok_or("missing items")?;
+            delivered.extend(items.iter().map(|event| event["cursor"].clone()));
+            params["after"] = page["result"]["next"].clone();
+            if params["after"].is_null() {
+                break;
+            }
+        }
+    }
+    assert_eq!(
+        delivered,
+        [json!(created), comment["result"]["cursor"].clone()]
+    );
     h.finish().await
 }
 

@@ -1564,12 +1564,13 @@ fn read_event_rows(
                 }
                 let mut event = event(event_row(row).map_err(db::error)?)?;
                 seen += 1;
-                position = Some(event.seq.0);
-                examined = Some((event.seq, event.tag));
+                // A row counts as examined once it is skipped or kept.
+                let done = (event.seq, event.tag);
                 if let Some(member) = member {
                     if (!replay || event.body.is_dependency_recount())
                         && !event_scope_visible(conn, &event, member, &mut grants)?
                     {
+                        (position, examined) = (Some(done.0.0), Some(done));
                         continue;
                     }
                     attachments::hydrate_comment_events(
@@ -1579,6 +1580,7 @@ fn read_event_rows(
                     )?;
                 }
                 events.push(event);
+                (position, examined) = (Some(done.0.0), Some(done));
                 if events.len() == limit as usize {
                     return Ok(());
                 }
@@ -1590,6 +1592,9 @@ fn read_event_rows(
                 return Ok(());
             }
             // Every authorized row of the window is read: continue after its last candidate.
+            if let Some(deadline) = deadline {
+                deadline.check(Step::EventScan, conn)?;
+            }
             let (window, values) = query(start, SCAN_WINDOW)?;
             let (count, end, tag) = conn
                 .prepare_cached(&format!("SELECT count(*),{edge}(seq),tag FROM ({window})"))
@@ -1625,6 +1630,7 @@ fn read_event_rows(
         resume = examined;
     }
     if member.is_some()
+        && examined.is_some()
         && let Some(deadline) = deadline
     {
         deadline.retain_event_progress();
