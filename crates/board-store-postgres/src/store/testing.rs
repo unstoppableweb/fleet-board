@@ -5,7 +5,15 @@ use std::{
     any::Any,
     error::Error,
     future::Future,
-    sync::{Arc, Mutex},
+    io::{self, Read as _, Write as _},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpListener, TcpStream},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc,
+    },
+    thread,
+    time::{Duration, Instant},
 };
 
 use board_core::{
@@ -18,7 +26,7 @@ use board_store::{EventFilter, Idempotency, Store, StoreError, WriteCtx, conform
 use postgres::{Config, NoTls};
 
 use super::{PgStore, READERS, Slot, check_in, pool};
-use crate::RuntimeOpenError;
+use crate::{MigrateError, RuntimeOpenError};
 
 type TestResult = Result<(), Box<dyn Error>>;
 
@@ -395,14 +403,17 @@ struct WorkspaceWriteBlocker {
 
 impl WorkspaceWriteBlocker {
     fn new(workspace: &Fixture) -> Result<Self, Box<dyn Error>> {
-        let mut locker = workspace.admin.connect(NoTls)?;
+        let mut locker = workspace.admin.connect(NoTls).map_err(MigrateError::from)?;
         let blocker: i32 = locker
-            .query_one("SELECT pg_backend_pid()", &[])?
-            .try_get(0)?;
+            .query_one("SELECT pg_backend_pid()", &[])
+            .and_then(|row| row.try_get(0))
+            .map_err(MigrateError::from)?;
         let role = workspace.runtime.get_user().ok_or("no runtime user")?;
         Ok(Self {
             locker: Arc::new(Mutex::new(locker)),
-            observer: Arc::new(Mutex::new(workspace.admin.connect(NoTls)?)),
+            observer: Arc::new(Mutex::new(
+                workspace.admin.connect(NoTls).map_err(MigrateError::from)?,
+            )),
             waiting: format!(
                 "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE usename='{role}' \
                  AND {blocker}=ANY(pg_blocking_pids(pid)))"
@@ -415,58 +426,57 @@ impl WorkspaceWriteBlocker {
         })
     }
 
-    /// Holds the workspace write lock until `expiry` passes while `write`
-    /// waits for it. The blocking clients stay with `self` and drop outside
-    /// the runtime.
-    async fn hold_through_expiry<T>(
+    /// Runs a fixture action once the writer waits for the workspace lock.
+    async fn hold_while<T>(
         &self,
-        expiry: Timestamp,
         write: impl Future<Output = T>,
+        while_blocked: impl Future<Output = TestResult>,
     ) -> Result<T, Box<dyn Error>> {
-        use std::time::Duration;
-
         assert!(as_admin(&self.locker, self.lock.clone()).await?);
         let (written, unlocked) = tokio::join!(write, async {
-            let waited = tokio::time::timeout(Duration::from_secs(2), async {
+            let observed = tokio::time::timeout(Duration::from_secs(3), async {
                 while !as_admin(&self.observer, self.waiting.clone()).await? {
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
-                let observed = Timestamp::now();
-                if observed >= expiry {
-                    return Err("delegate expires before the lock wait is observed".into());
-                }
-                Ok::<_, Box<dyn Error>>(observed)
+                while_blocked.await
             })
             .await;
-            if let Ok(Ok(observed)) = &waited {
-                let remaining = u64::try_from(expiry.0 - observed.0)?;
-                tokio::time::sleep(Duration::from_millis(remaining + 1)).await;
-            }
             let unlocked = as_admin(&self.locker, "ROLLBACK".into()).await;
-            waited??;
-            assert!(
-                Timestamp::now() >= expiry,
-                "delegate expires during the lock wait"
-            );
+            observed??;
             unlocked
         });
         unlocked?;
         Ok(written)
     }
+
+    async fn hold_through_expiry<T>(
+        &self,
+        store: &PgStore,
+        expiry: Timestamp,
+        write: impl Future<Output = T>,
+    ) -> Result<T, Box<dyn Error>> {
+        self.hold_while(write, async {
+            store.test_clock.store(expiry.0, Ordering::Relaxed);
+            Ok(())
+        })
+        .await
+    }
 }
 
-/// Registers a delegate of `parent` whose credential expires in about
-/// three seconds.
-async fn register_delegate_near_expiry(
+const CLOCK_START: Timestamp = Timestamp(10_000);
+
+async fn register_queued_delegate(
     store: &PgStore,
     parent: board_core::AgentId,
+    name: &str,
     digest: TokenDigest,
+    at: Timestamp,
 ) -> Result<board_core::Agent, Box<dyn Error>> {
     Ok(store
         .register_agent(
-            &admin(Timestamp::now().0 - 57_000),
+            &admin(at.0),
             NewAgent {
-                name: AgentName::parse("queued-delegate")?,
+                name: AgentName::parse(name)?,
                 parent: Some(board_core::AgentLookup::Id(parent)),
                 ttl_secs: Some(60),
                 kind: AgentKind::Agent,
@@ -481,6 +491,15 @@ async fn register_delegate_near_expiry(
         .value)
 }
 
+async fn register_clocked_delegate(
+    store: &PgStore,
+    parent: board_core::AgentId,
+    digest: TokenDigest,
+) -> Result<board_core::Agent, Box<dyn Error>> {
+    store.test_clock.store(CLOCK_START.0, Ordering::Relaxed);
+    register_queued_delegate(store, parent, "queued-delegate", digest, CLOCK_START).await
+}
+
 /// A queued delegate write checks credential expiry under the workspace lock.
 pub fn queued_delegate_write_checks_expiry(new: NewFixture<'_>) -> TestResult {
     let (workspace, store) = workspace(new)?;
@@ -488,8 +507,11 @@ pub fn queued_delegate_write_checks_expiry(new: NewFixture<'_>) -> TestResult {
     run(async {
         let parent = agent(&store, "expiry-parent").await?;
         let parent_id = parent.actor.id().ok_or(StoreError::Unauthorized)?;
+        let at = Timestamp(Timestamp::now().0 + 60_000);
+        store.test_clock.store(at.0, Ordering::Relaxed);
         let digest = TokenDigest::new([81; 32]);
-        let delegate = register_delegate_near_expiry(&store, parent_id, digest).await?;
+        let delegate =
+            register_queued_delegate(&store, parent_id, "queued-delegate", digest, at).await?;
         let expiry = delegate.expires_at.ok_or("delegate expiry missing")?;
         let before = store.head().await?;
         let ctx = WriteCtx {
@@ -497,7 +519,7 @@ pub fn queued_delegate_write_checks_expiry(new: NewFixture<'_>) -> TestResult {
                 agent: (&delegate).into(),
                 token_digest: digest,
             },
-            ..admin(Timestamp::now().0)
+            ..admin(at.0)
         };
         let patch = board_core::AgentPatch {
             display_name: Some(Some("Queued profile".into())),
@@ -512,7 +534,17 @@ pub fn queued_delegate_write_checks_expiry(new: NewFixture<'_>) -> TestResult {
             .await;
         expect!(future_write, Err(StoreError::Unauthorized));
         let written = blocker
-            .hold_through_expiry(expiry, store.update_agent(&ctx, delegate.id, patch))
+            .hold_while(
+                store.update_agent(&ctx, delegate.id, patch.clone()),
+                async {
+                    assert!(as_admin(&blocker.observer, format!(
+                    "SELECT EXTRACT(EPOCH FROM pg_catalog.clock_timestamp()) * 1000 < {}",
+                    expiry.0
+                )).await?, "the database clock still precedes expiry");
+                    store.test_clock.store(expiry.0, Ordering::Relaxed);
+                    Ok(())
+                },
+            )
             .await?;
         expect!(written, Err(StoreError::Unauthorized));
         assert_eq!(store.head().await?, before);
@@ -520,6 +552,47 @@ pub fn queued_delegate_write_checks_expiry(new: NewFixture<'_>) -> TestResult {
             .get_agent(&board_core::AgentLookup::Id(delegate.id))
             .await?;
         assert_eq!(current, delegate);
+
+        store.test_clock.store(i64::MIN, Ordering::Relaxed);
+        let at = Timestamp::now();
+        let digest = TokenDigest::new([89; 32]);
+        let delegate =
+            register_queued_delegate(&store, parent_id, "queued-wall-clock", digest, at).await?;
+        let ctx = WriteCtx {
+            actor: ActorRef::Agent {
+                agent: (&delegate).into(),
+                token_digest: digest,
+            },
+            ..admin(at.0)
+        };
+        let before = store.head().await?;
+        let written = blocker
+            .hold_while(store.update_agent(&ctx, delegate.id, patch), async {
+                // The expiry falls after the writer reaches the lock.
+                let expiry = Timestamp(Timestamp::now().0 + 30);
+                as_admin(
+                    &blocker.observer,
+                    format!(
+                        "UPDATE {}.agents SET expires_at = {at}, data = \
+                     jsonb_set(data::jsonb, '{{expires_at}}', to_jsonb({at}::bigint))::text \
+                     WHERE id = '{}'",
+                        workspace.schema,
+                        delegate.id,
+                        at = expiry.0
+                    ),
+                )
+                .await?;
+                while Timestamp::now() < expiry {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                Ok(())
+            })
+            .await?;
+        assert!(
+            matches!(written, Err(StoreError::Unauthorized)),
+            "the daemon clock rejects the queued write"
+        );
+        assert_eq!(store.head().await?, before);
         Ok(())
     })
 }
@@ -535,9 +608,9 @@ pub fn queued_demotion_checks_backup_admin_expiry(new: NewFixture<'_>) -> TestRe
         let board = store_board(&store, &owner, "queued-demotion").await?;
         let owner_id = owner.actor.id().ok_or(StoreError::Unauthorized)?;
         let delegate =
-            register_delegate_near_expiry(&store, owner_id, TokenDigest::new([82; 32])).await?;
+            register_clocked_delegate(&store, owner_id, TokenDigest::new([82; 32])).await?;
         let expiry = delegate.expires_at.ok_or("delegate expiry missing")?;
-        owner.now = Timestamp::now();
+        owner.now = CLOCK_START;
         store
             .add_member(
                 &owner,
@@ -549,6 +622,7 @@ pub fn queued_demotion_checks_backup_admin_expiry(new: NewFixture<'_>) -> TestRe
         let before = store.list_members(board, PageRequest::first()).await?;
         let demoted = blocker
             .hold_through_expiry(
+                &store,
                 expiry,
                 store.set_member_role(&owner, board, AgentLookup::Id(owner_id), BoardRole::Member),
             )
@@ -572,10 +646,10 @@ pub fn queued_add_and_registration_check_expiry(new: NewFixture<'_>) -> TestResu
         let owner_id = owner.actor.id().ok_or(StoreError::Unauthorized)?;
         let board = store_board(&store, &owner, "queued-add").await?;
         let delegate =
-            register_delegate_near_expiry(&store, owner_id, TokenDigest::new([84; 32])).await?;
+            register_clocked_delegate(&store, owner_id, TokenDigest::new([84; 32])).await?;
         let expiry = delegate.expires_at.ok_or("delegate expiry missing")?;
-        owner.now = Timestamp::now();
-        let local = admin(Timestamp::now().0);
+        owner.now = CLOCK_START;
+        let local = admin(CLOCK_START.0);
         let child = NewAgent {
             name: AgentName::parse("queued-child")?,
             parent: Some(AgentLookup::Id(delegate.id)),
@@ -588,7 +662,7 @@ pub fn queued_add_and_registration_check_expiry(new: NewFixture<'_>) -> TestResu
         };
         let before = store.head().await?;
         let (added, registered) = blocker
-            .hold_through_expiry(expiry, async {
+            .hold_through_expiry(&store, expiry, async {
                 tokio::join!(
                     store.add_member(
                         &owner,
@@ -620,23 +694,24 @@ pub fn queued_removal_keeps_expired_sole_admin(new: NewFixture<'_>) -> TestResul
         let member = agent(&store, "sole-admin-member").await?;
         let member_id = member.actor.id().ok_or(StoreError::Unauthorized)?;
         let digest = TokenDigest::new([83; 32]);
-        let delegate = register_delegate_near_expiry(&store, parent_id, digest).await?;
+        let delegate = register_clocked_delegate(&store, parent_id, digest).await?;
         let expiry = delegate.expires_at.ok_or("delegate expiry missing")?;
         let delegate_ctx = WriteCtx {
             actor: ActorRef::Agent {
                 agent: (&delegate).into(),
                 token_digest: digest,
             },
-            now: Timestamp::now(),
+            now: CLOCK_START,
             idempotency: None,
             surface: None,
         };
         let board = store_board(&store, &delegate_ctx, "queued-sole-admin").await?;
         store.join_board(&member, board).await?;
         let before = store.list_members(board, PageRequest::first()).await?;
-        let local = admin(Timestamp::now().0);
+        let local = admin(CLOCK_START.0);
         let removed = blocker
             .hold_through_expiry(
+                &store,
                 expiry,
                 store.remove_member(&local, board, AgentLookup::Id(delegate.id), false),
             )
@@ -646,7 +721,7 @@ pub fn queued_removal_keeps_expired_sole_admin(new: NewFixture<'_>) -> TestResul
             store.list_members(board, PageRequest::first()).await?,
             before
         );
-        let swept = store.expire_agents(&admin(Timestamp::now().0), 10).await?;
+        let swept = store.expire_agents(&admin(expiry.0), 10).await?;
         assert!(swept.value.contains(&delegate.id));
         let roles = store
             .list_members(board, PageRequest::first())
@@ -927,7 +1002,12 @@ pub fn driver_debug_logs_hold_no_bind_values(new: NewFixture<'_>) -> TestResult 
     static CAPTURE: Capture = Capture(Mutex::new(String::new()));
     log::set_logger(&CAPTURE).map_err(|e| e.to_string())?;
     log::set_max_level(log::LevelFilter::Debug);
-    let (_workspace, store) = workspace(new)?;
+    let workspace = new()?;
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+    let proxy = Proxy::listen(&workspace, listener, Startup::Notice)?;
+    let mut config = proxy.config(&workspace, "127.0.0.1", std::time::Duration::from_secs(2));
+    config.ssl_mode(postgres::config::SslMode::Disable);
+    let store = PgStore::open(&config, NoTls, &workspace.schema, None)?;
     run(async {
         let ctx = agent(&store, "logged-agent-5c1e").await?;
         let mut new = board("logged-board-5c1e")?;
@@ -939,6 +1019,10 @@ pub fn driver_debug_logs_hold_no_bind_values(new: NewFixture<'_>) -> TestResult 
     assert!(text.contains("executing statement"), "no statement");
     assert!(text.contains("<hidden>"), "no hidden value");
     assert!(!text.contains("5c1e"), "a bind value reached the log");
+    assert!(
+        !text.contains("startup-notice-9d3f"),
+        "startup notice reached the log"
+    );
     // `agent` derives the digest from the name length (17): no byte list either.
     assert!(
         !text.contains(&format!("{:?}", [17_u8; 32].as_slice())),
@@ -1052,8 +1136,8 @@ impl Endpoint {
 }
 
 /// Host lists follow the driver's rules, and `load_balance_hosts=random`
-/// changes the order of the host attempts (no server needed).
-pub fn host_lists_follow_the_driver_rules(_new: NewFixture<'_>) -> TestResult {
+/// changes the order of the host attempts. A probe error advances the list.
+pub fn host_lists_follow_the_driver_rules(new: NewFixture<'_>) -> TestResult {
     use super::client::{async_configs, attempt_order};
     for bad in [
         "host=a,b port=1,2,3",
@@ -1070,45 +1154,165 @@ pub fn host_lists_follow_the_driver_rules(_new: NewFixture<'_>) -> TestResult {
         .map(|_| attempt_order(&good)[0].get_ports().to_vec())
         .collect();
     assert_eq!(firsts.len(), 2, "the host order never changed");
+    let workspace = new()?;
+    let canceled = Proxy::listen(
+        &workspace,
+        TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?,
+        Startup::CancelProbe,
+    )?;
+    let live = Proxy::start(&workspace, Ipv4Addr::LOCALHOST.into())?;
+    let mut config = canceled.config(&workspace, "127.0.0.1", Duration::from_secs(1));
+    config
+        .host("127.0.0.1")
+        .port(live.port)
+        .ssl_mode(postgres::config::SslMode::Disable);
+    let store = PgStore::open(&config, NoTls, &workspace.schema, None)?;
+    run(async { Ok(store.head().await.map(|_| ())?) })?;
+    assert_eq!(canceled.accepted.load(Ordering::SeqCst), READERS + 1);
+    assert_eq!(live.accepted.load(Ordering::SeqCst), READERS + 1);
     Ok(())
 }
 
-/// Pipes `client` to `endpoint` both ways, on two threads. While `hold` is
-/// set, what the client sends waits in the proxy and the socket stays open.
+#[derive(Clone, Copy)]
+enum Startup {
+    Normal,
+    Notice,
+    StallSetup,
+    CancelProbe,
+    SlowSetup,
+    RejectSetup(&'static [u8]),
+}
+
+#[derive(Clone, Copy)]
+enum Ready {
+    Forward,
+    Notice,
+    Cancel,
+    Delay(Duration),
+    Reject(&'static [u8]),
+}
+
+/// Forwards a response through its `ReadyForQuery` boundary.
+fn through_ready(
+    server: &mut impl io::Read,
+    client: &mut TcpStream,
+    ready: Ready,
+) -> io::Result<()> {
+    loop {
+        let mut header = [0; 5];
+        server.read_exact(&mut header)?;
+        let size = u32::from_be_bytes([header[1], header[2], header[3], header[4]]);
+        if !(4..=1024 * 1024).contains(&size) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid fixture frame",
+            ));
+        }
+        let mut body = vec![0; (size - 4) as usize];
+        server.read_exact(&mut body)?;
+        if header[0] != b'Z' && matches!(ready, Ready::Cancel | Ready::Reject(_)) {
+            continue;
+        }
+        if header[0] == b'Z' {
+            let extra: Option<(u8, &[u8])> = match ready {
+                Ready::Notice => Some((b'N', b"SNOTICE\0C00000\0Mstartup-notice-9d3f\0\0")),
+                Ready::Cancel => {
+                    Some((b'E', b"SERROR\0C57014\0Mfixture cancels primary probe\0\0"))
+                }
+                Ready::Delay(duration) => {
+                    thread::sleep(duration);
+                    None
+                }
+                Ready::Forward => None,
+                Ready::Reject(payload) => Some((b'E', payload)),
+            };
+            if let Some((tag, payload)) = extra {
+                let size = u32::try_from(payload.len()).unwrap_or_default() + 4;
+                client.write_all(&[tag])?;
+                client.write_all(&size.to_be_bytes())?;
+                client.write_all(payload)?;
+                if matches!(ready, Ready::Reject(_)) {
+                    return Ok(());
+                }
+            }
+        }
+        client.write_all(&header)?;
+        client.write_all(&body)?;
+        if header[0] == b'Z' {
+            return Ok(());
+        }
+    }
+}
+
+/// Pipes a client and server in both directions. A hold pauses frontend
+/// traffic; a setup stall pauses responses after the primary probe.
 fn forward(
-    client: std::net::TcpStream,
+    client: TcpStream,
     endpoint: &Endpoint,
-    hold: Arc<std::sync::atomic::AtomicBool>,
-) -> std::io::Result<()> {
-    fn pipe<S: std::io::Read + std::io::Write + Send + 'static>(
-        client: std::net::TcpStream,
+    startup: Startup,
+    hold: Arc<AtomicBool>,
+) -> io::Result<()> {
+    fn pipe<S: io::Read + io::Write + Send + 'static>(
+        client: TcpStream,
         (mut to_server, mut from_server): (S, S),
-        hold: Arc<std::sync::atomic::AtomicBool>,
-        close: fn(&S) -> std::io::Result<()>,
-    ) -> std::io::Result<()> {
+        startup: Startup,
+        hold: Arc<AtomicBool>,
+        close: fn(&S) -> io::Result<()>,
+    ) -> io::Result<()> {
         let (mut from_client, mut to_client) = (client.try_clone()?, client);
-        std::thread::spawn(move || -> std::io::Result<()> {
+        thread::spawn(move || -> io::Result<()> {
             let mut buffer = [0; 8192];
             loop {
-                let read = std::io::Read::read(&mut from_client, &mut buffer)?;
-                while hold.load(std::sync::atomic::Ordering::SeqCst) {
-                    std::thread::sleep(std::time::Duration::from_millis(10));
-                }
+                let read = from_client.read(&mut buffer)?;
                 if read == 0 {
-                    // The server ends the session, also after an abort.
                     return close(&to_server);
+                }
+                while hold.load(Ordering::SeqCst) {
+                    thread::sleep(Duration::from_millis(10));
                 }
                 to_server.write_all(&buffer[..read])?;
             }
         });
-        std::thread::spawn(move || std::io::copy(&mut from_server, &mut to_client));
+        thread::spawn(move || -> io::Result<u64> {
+            match startup {
+                Startup::Normal => {}
+                Startup::Notice => through_ready(&mut from_server, &mut to_client, Ready::Notice)?,
+                Startup::StallSetup => {
+                    through_ready(&mut from_server, &mut to_client, Ready::Forward)?;
+                    through_ready(&mut from_server, &mut to_client, Ready::Forward)?;
+                    return io::copy(&mut from_server, &mut io::sink());
+                }
+                Startup::CancelProbe => {
+                    through_ready(&mut from_server, &mut to_client, Ready::Forward)?;
+                    through_ready(&mut from_server, &mut to_client, Ready::Cancel)?;
+                }
+                Startup::RejectSetup(payload) => {
+                    through_ready(&mut from_server, &mut to_client, Ready::Forward)?;
+                    through_ready(&mut from_server, &mut to_client, Ready::Forward)?;
+                    through_ready(&mut from_server, &mut to_client, Ready::Reject(payload))?;
+                }
+                Startup::SlowSetup => {
+                    through_ready(
+                        &mut from_server,
+                        &mut to_client,
+                        Ready::Delay(Duration::from_millis(750)),
+                    )?;
+                    through_ready(
+                        &mut from_server,
+                        &mut to_client,
+                        Ready::Delay(Duration::from_millis(400)),
+                    )?;
+                }
+            }
+            io::copy(&mut from_server, &mut to_client)
+        });
         Ok(())
     }
     match endpoint {
         Endpoint::Tcp(host, port) => {
-            let server = std::net::TcpStream::connect((host.as_str(), *port))?;
-            let close = |server: &std::net::TcpStream| server.shutdown(std::net::Shutdown::Write);
-            pipe(client, (server.try_clone()?, server), hold, close)
+            let server = TcpStream::connect((host.as_str(), *port))?;
+            let close = |server: &TcpStream| server.shutdown(std::net::Shutdown::Write);
+            pipe(client, (server.try_clone()?, server), startup, hold, close)
         }
         #[cfg(unix)]
         Endpoint::Unix(path) => {
@@ -1116,7 +1320,7 @@ fn forward(
             let close = |server: &std::os::unix::net::UnixStream| {
                 server.shutdown(std::net::Shutdown::Write)
             };
-            pipe(client, (server.try_clone()?, server), hold, close)
+            pipe(client, (server.try_clone()?, server), startup, hold, close)
         }
     }
 }
@@ -1130,21 +1334,31 @@ impl Drop for Release<'_> {
     }
 }
 
-/// A local TCP proxy to the fixture server. Once `stall` is set, it accepts
-/// and never answers (`held` keeps those sockets). `holds[i]` holds what
-/// connection `i` sends (see [`forward`]).
+/// The accept and EOF timestamps for one stalled startup.
+type Stall = thread::JoinHandle<io::Result<(Instant, Instant)>>;
+
+/// A local TCP proxy to the fixture server. The accept thread owns the
+/// listener. Each stalled connection independently records its lifetime.
 struct Proxy {
     port: u16,
-    stall: Arc<std::sync::atomic::AtomicBool>,
-    accepted: Arc<std::sync::atomic::AtomicUsize>,
-    held: Arc<Mutex<Vec<std::net::TcpStream>>>,
-    holds: Arc<Mutex<Vec<Arc<std::sync::atomic::AtomicBool>>>>,
+    stall: Arc<AtomicBool>,
+    accepted: Arc<AtomicUsize>,
+    held: Arc<Mutex<Vec<Stall>>>,
+    holds: Arc<Mutex<Vec<Arc<AtomicBool>>>>,
+    stop: mpsc::Sender<()>,
+    listener: Option<thread::JoinHandle<()>>,
 }
 
 impl Proxy {
-    /// Listens on `ip`, any port.
-    fn start(workspace: &Fixture, ip: std::net::IpAddr) -> Result<Self, Box<dyn Error>> {
-        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    fn start(workspace: &Fixture, ip: IpAddr) -> Result<Self, Box<dyn Error>> {
+        Self::listen(workspace, TcpListener::bind((ip, 0))?, Startup::Normal)
+    }
+
+    fn listen(
+        workspace: &Fixture,
+        listener: TcpListener,
+        startup: Startup,
+    ) -> Result<Self, Box<dyn Error>> {
         // The first fixture endpoint that answers, in order (a host address
         // before its host, as libpq): a TCP name or a Unix socket directory.
         let config = &workspace.runtime;
@@ -1170,13 +1384,16 @@ impl Proxy {
             })
             .find(Endpoint::answers)
             .ok_or("no fixture endpoint answers")?;
-        let listener = std::net::TcpListener::bind((ip, 0))?;
-        let proxy = Self {
+        listener.set_nonblocking(true)?;
+        let (stop, stopped) = mpsc::channel();
+        let mut proxy = Self {
             port: listener.local_addr()?.port(),
             stall: Arc::new(AtomicBool::new(false)),
             accepted: Arc::new(AtomicUsize::new(0)),
             held: Arc::new(Mutex::new(Vec::new())),
             holds: Arc::new(Mutex::new(Vec::new())),
+            stop,
+            listener: None,
         };
         let (stall, accepted, held, holds) = (
             Arc::clone(&proxy.stall),
@@ -1184,22 +1401,68 @@ impl Proxy {
             Arc::clone(&proxy.held),
             Arc::clone(&proxy.holds),
         );
-        std::thread::spawn(move || {
-            for client in listener.incoming().flatten() {
-                accepted.fetch_add(1, Ordering::SeqCst);
-                let hold = Arc::new(AtomicBool::new(false));
-                holds
-                    .lock()
-                    .map(|mut holds| holds.push(Arc::clone(&hold)))
-                    .ok();
-                if stall.load(Ordering::SeqCst) {
-                    held.lock().map(|mut held| held.push(client)).ok();
+        proxy.listener = Some(thread::Builder::new().spawn(move || {
+            while stopped.try_recv() == Err(mpsc::TryRecvError::Empty) {
+                let (mut client, _) = match listener.accept() {
+                    Ok(connection) => connection,
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                        if stopped.recv_timeout(Duration::from_millis(2))
+                            != Err(mpsc::RecvTimeoutError::Timeout)
+                        {
+                            break;
+                        }
+                        continue;
+                    }
+                    Err(_) => break,
+                };
+                let at = Instant::now();
+                if client.set_nonblocking(false).is_err() || client.set_nodelay(true).is_err() {
                     continue;
                 }
-                let _ = forward(client, &server, hold);
+                let hold = Arc::new(AtomicBool::new(false));
+                let Ok(mut entries) = holds.lock() else {
+                    break;
+                };
+                entries.push(Arc::clone(&hold));
+                accepted.fetch_add(1, Ordering::SeqCst);
+                drop(entries);
+                if stall.load(Ordering::SeqCst) {
+                    if let Ok(mut held) = held.lock() {
+                        held.push(thread::spawn(move || {
+                            client.set_read_timeout(Some(Duration::from_secs(6)))?;
+                            while client.read(&mut [0; 512])? != 0 {}
+                            Ok((at, Instant::now()))
+                        }));
+                    }
+                } else {
+                    let _ = forward(client, &server, startup, hold);
+                }
             }
-        });
+        })?);
         Ok(proxy)
+    }
+
+    async fn expect_accepted(&self, expected: usize) {
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while self.accepted.load(Ordering::SeqCst) < expected && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert_eq!(self.accepted.load(Ordering::SeqCst), expected);
+    }
+
+    fn check_stalled_sockets(&self, expected: usize, deadline: Duration) -> TestResult {
+        let sockets = std::mem::take(&mut *self.held.lock().map_err(|e| e.to_string())?);
+        assert_eq!(sockets.len(), expected);
+        let scheduling = Duration::from_millis(300);
+        for (i, socket) in sockets.into_iter().enumerate() {
+            let (accepted, eof) = socket.join().map_err(|_| "socket observer stopped")??;
+            let elapsed = eof.duration_since(accepted);
+            assert!(
+                elapsed >= deadline.saturating_sub(scheduling) && elapsed <= deadline + scheduling,
+                "socket {i}: {elapsed:?}, deadline {deadline:?}, tolerance {scheduling:?}"
+            );
+        }
+        Ok(())
     }
 
     /// The runtime role's configuration through the proxy at `host`.
@@ -1218,8 +1481,22 @@ impl Proxy {
     fn hold(&self, index: usize, hold: bool) -> Result<(), Box<dyn Error>> {
         let holds = self.holds.lock().map_err(|e| e.to_string())?;
         let flag = holds.get(index).ok_or("no such proxy connection")?;
-        flag.store(hold, std::sync::atomic::Ordering::SeqCst);
+        flag.store(hold, Ordering::SeqCst);
         Ok(())
+    }
+}
+
+impl Drop for Proxy {
+    fn drop(&mut self) {
+        let _ = self.stop.send(());
+        if let Some(listener) = self.listener.take() {
+            let _ = listener.join();
+        }
+        if let Ok(holds) = self.holds.lock() {
+            for hold in &*holds {
+                hold.store(false, Ordering::SeqCst);
+            }
+        }
     }
 }
 
@@ -1227,45 +1504,77 @@ impl Proxy {
 /// reconnect that outlives it) closes, and never stays in the pool.
 pub fn sessions_close_after_the_store(new: NewFixture<'_>) -> TestResult {
     let (workspace, store) = workspace(new)?;
-    let mut admin = workspace.admin.connect(NoTls)?;
-    // Idle readers, and a reconnect still in flight when the store is
-    // dropped: its checks wait on a lock of `meta` until after the drop.
+    let mut admin = workspace.admin.connect(NoTls).map_err(MigrateError::from)?;
+    let mut observer = workspace.admin.connect(NoTls).map_err(MigrateError::from)?;
+    let role = workspace.runtime.get_user().ok_or("no runtime user")?;
     let idle = std::mem::replace(&mut pool(&store.readers)?.slots, [Slot::Empty].into());
     let schema = &workspace.schema;
-    admin.batch_execute(&format!(
-        "BEGIN; LOCK TABLE ONLY {schema}.meta IN ACCESS EXCLUSIVE MODE"
-    ))?;
+    admin
+        .batch_execute(&format!(
+            "BEGIN; LOCK TABLE ONLY {schema}.meta IN ACCESS EXCLUSIVE MODE"
+        ))
+        .map_err(MigrateError::from)?;
+    let blocker: i32 = admin
+        .query_one("SELECT pg_backend_pid()", &[])
+        .and_then(|row| row.try_get(0))
+        .map_err(MigrateError::from)?;
     let start = board_core::Cursor::start(store.store_id());
     let polled = run(async {
         Ok(store
-            .events_after_budgeted(&start, &EventFilter::default(), 10)
+            .events_after_budgeted(&start, &EventFilter::default(), 100)
             .await)
     })?;
     expect!(polled, Err(StoreError::QueryBudget(_)));
+    let until = Instant::now() + Duration::from_secs(3);
+    loop {
+        let waiting: bool = observer
+            .query_one(
+                "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE usename = $1 \
+                 AND $2 = ANY(pg_blocking_pids(pid)))",
+                &[&role, &blocker],
+            )
+            .and_then(|row| row.try_get(0))
+            .map_err(MigrateError::from)?;
+        if waiting {
+            break;
+        }
+        assert!(Instant::now() < until, "the reconnect must wait on meta");
+        thread::sleep(Duration::from_millis(5));
+    }
     pool(&store.readers)?.slots.extend(idle);
     let readers = Arc::clone(&store.readers);
     let (reconnect, store_id) = (Arc::clone(&store.reconnect), store.store_id);
-    drop(store);
-    admin.batch_execute("ROLLBACK")?;
+    run(async { Ok(tokio::spawn(async move { drop(store) }).await?) })?;
+    admin
+        .batch_execute("ROLLBACK")
+        .map_err(MigrateError::from)?;
+
+    let until = Instant::now() + Duration::from_secs(5);
+    while reconnect.running.load(Ordering::SeqCst) != 0 {
+        assert!(Instant::now() < until, "the blocked reconnect must finish");
+        thread::sleep(Duration::from_millis(5));
+    }
     let (client, _) = reconnect.open.as_ref()(Some(store_id), Some(reconnect.attempt))?;
     check_in(&readers, Slot::Live(Box::new(client)))?;
     assert!(
         pool(&readers)?.slots.is_empty(),
         "a session stayed in the pool of a dropped store"
     );
-    // No runtime session stays open: the writer, the readers, the late ones.
-    let role = format!("{}_rt", workspace.schema);
     let count = "SELECT count(*) FROM pg_stat_activity WHERE usename = $1";
-    let mut open = -1;
-    for _ in 0..50 {
-        open = admin.query_one(count, &[&role])?.get::<_, i64>(0);
+    loop {
+        let open: i64 = admin
+            .query_one(count, &[&role])
+            .and_then(|row| row.try_get(0))
+            .map_err(MigrateError::from)?;
         if open == 0 {
-            break;
+            return Ok(());
         }
-        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(
+            Instant::now() < until,
+            "{open} runtime sessions stayed open"
+        );
+        thread::sleep(Duration::from_millis(5));
     }
-    assert_eq!(open, 0, "runtime sessions stayed open after the drop");
-    Ok(())
 }
 
 /// A refused write ends its transaction before it returns: another handle
@@ -1281,8 +1590,36 @@ pub fn refused_writes_release_the_write_lock(new: NewFixture<'_>) -> TestResult 
         let begun = std::time::Instant::now();
         store_board(&second, &ctx, "after").await?;
         assert!(begun.elapsed() < std::time::Duration::from_secs(2));
+        let refused = first.get_board(board_core::BoardId::new()).await;
+        expect!(refused, Err(StoreError::NotFound { .. }));
         Ok(())
-    })
+    })?;
+    let mut admin = workspace.admin.connect(NoTls).map_err(MigrateError::from)?;
+    let role = workspace.runtime.get_user().ok_or("no runtime user")?;
+    let idle: bool = admin
+        .query_one(
+            "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE usename = $1 \
+             AND state LIKE 'idle in transaction%')",
+            &[&role],
+        )
+        .and_then(|row| row.try_get(0))
+        .map_err(MigrateError::from)?;
+    assert!(!idle, "a refused read holds its snapshot");
+
+    let (mut client, _) = first.reconnect.open.as_ref()(Some(first.store_id), None)?;
+    let mut tx = client
+        .transaction(postgres::IsolationLevel::RepeatableRead, true)
+        .map_err(MigrateError::from)?;
+    let schema = &workspace.schema;
+    crate::open::Sql::batch_execute(&mut tx, &format!("SELECT 1 FROM {schema}.events LIMIT 0"))
+        .map_err(MigrateError::from)?;
+    drop(tx);
+    admin
+        .batch_execute(&format!(
+            "BEGIN; LOCK TABLE ONLY {schema}.events IN ACCESS EXCLUSIVE MODE NOWAIT; ROLLBACK"
+        ))
+        .map_err(MigrateError::from)?;
+    Ok(())
 }
 
 /// A warm reader whose server stops answering ends with its poll's budget,
@@ -1293,17 +1630,12 @@ pub fn refused_writes_release_the_write_lock(new: NewFixture<'_>) -> TestResult 
 /// to the healthy server, and a host (or one address of a host name) that
 /// never answers leaves time for the next one.
 pub fn stalled_reconnect_frees_the_poll(new: NewFixture<'_>) -> TestResult {
-    use std::{net::TcpListener, sync::atomic::Ordering};
     let workspace = new()?;
     let loopback = std::net::Ipv4Addr::LOCALHOST.into();
     let proxy = Proxy::start(&workspace, loopback)?;
-    let (port, stall, accepted, held) = (proxy.port, &proxy.stall, &proxy.accepted, &proxy.held);
-    // Each reconnect attempt ends at 1.5 s, past the 500 ms poll budget.
-    let proxied = proxy.config(
-        &workspace,
-        "127.0.0.1",
-        std::time::Duration::from_millis(1500),
-    );
+    let (stall, accepted) = (&proxy.stall, &proxy.accepted);
+    let connect_deadline = Duration::from_millis(1500);
+    let proxied = proxy.config(&workspace, "127.0.0.1", connect_deadline);
     let store = PgStore::open(&proxied, NoTls, &workspace.schema, None)?;
     let (start, filter) = (
         board_core::Cursor::start(store.store_id()),
@@ -1346,12 +1678,12 @@ pub fn stalled_reconnect_frees_the_poll(new: NewFixture<'_>) -> TestResult {
         drop(back);
         let second = store.events_after_budgeted(&start, &filter, 10).await;
         expect!(second, Err(StoreError::QueryBudget(_)));
-        assert_eq!(accepted.load(Ordering::SeqCst), before + 2);
+        proxy.expect_accepted(before + 2).await;
         // Polls reconnect at most two slots; an ordinary read still can.
         let third = store.events_after_budgeted(&start, &filter, 10).await;
         assert!(third.is_err() && accepted.load(Ordering::SeqCst) == before + 2);
         assert!(store.head().await.is_err());
-        assert_eq!(accepted.load(Ordering::SeqCst), before + 3);
+        proxy.expect_accepted(before + 3).await;
         // More stalled attempts than reader slots, each after the last one's
         // deadline: each one ends there and frees its thread and socket.
         let pause = std::time::Duration::from_millis(1600);
@@ -1359,7 +1691,7 @@ pub fn stalled_reconnect_frees_the_poll(new: NewFixture<'_>) -> TestResult {
             tokio::time::sleep(pause).await;
             let stalled = store.events_after_budgeted(&start, &filter, 10).await;
             expect!(stalled, Err(StoreError::QueryBudget(_)));
-            assert_eq!(accepted.load(Ordering::SeqCst), before + attempt);
+            proxy.expect_accepted(before + attempt).await;
         }
         // Once the server answers again, the next read opens a healthy reader.
         stall.store(false, Ordering::SeqCst);
@@ -1369,38 +1701,171 @@ pub fn stalled_reconnect_frees_the_poll(new: NewFixture<'_>) -> TestResult {
         Ok(())
     });
     result?;
-    // Each stalled attempt closed its socket at its deadline: after what
-    // it sent, the proxy's end reads the end of the stream.
-    for socket in held.lock().map_err(|e| e.to_string())?.iter_mut() {
-        socket.set_read_timeout(Some(std::time::Duration::from_secs(1)))?;
-        while std::io::Read::read(socket, &mut [0; 512])? > 0 {}
+    proxy.check_stalled_sockets(READERS + 3, connect_deadline)?;
+    session_failover(&workspace)
+}
+
+fn session_failover(workspace: &Fixture) -> TestResult {
+    use super::client::{PgClient, async_configs, budget};
+
+    const STALLED: usize = 6;
+
+    let live = Proxy::start(workspace, Ipv6Addr::LOCALHOST.into())?;
+    let dead = Proxy::listen(
+        workspace,
+        TcpListener::bind((Ipv4Addr::LOCALHOST, live.port))?,
+        Startup::Normal,
+    )?;
+    dead.stall.store(true, Ordering::SeqCst);
+    let per_address = Duration::from_millis(300);
+    let mut config = live.config(workspace, "first.test", per_address);
+    config.ssl_mode(postgres::config::SslMode::Disable);
+    let setup = |client: &mut PgClient| {
+        client
+            .batch_execute("SELECT 1")
+            .map_err(crate::open::SetupError::initialize)
+    };
+    let connect =
+        |config: &Config, resolve: &dyn Fn(&str, u16, Instant) -> Vec<IpAddr>| -> TestResult {
+            let configs = async_configs(config).ok_or("invalid failover fixture")?;
+            let deadline = Instant::now() + budget(configs.len(), per_address);
+            let (client, ()) =
+                PgClient::connect(&configs, &NoTls, per_address, deadline, &resolve, setup)?;
+            drop(client);
+            Ok(())
+        };
+    let bad = IpAddr::from(Ipv4Addr::LOCALHOST);
+    let good = IpAddr::from(Ipv6Addr::LOCALHOST);
+    let stalled = || vec![bad; STALLED];
+    connect(&config, &|name, _, _| {
+        assert_eq!(name, "first.test");
+        let mut addresses = stalled();
+        addresses.push(good);
+        addresses
+    })?;
+    assert_eq!(dead.accepted.load(Ordering::SeqCst), STALLED);
+    assert_eq!(live.accepted.load(Ordering::SeqCst), 1);
+
+    config.host("second.test");
+    let order = Mutex::new(Vec::new());
+    connect(&config, &|name, _, until| {
+        order
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(name.to_owned());
+        assert!(until > Instant::now(), "lookup has time left");
+        if name == "first.test" {
+            stalled()
+        } else {
+            vec![good]
+        }
+    })?;
+    assert_eq!(
+        order.into_inner().map_err(|e| e.to_string())?,
+        ["first.test", "second.test"]
+    );
+    assert_eq!(dead.accepted.load(Ordering::SeqCst), 2 * STALLED);
+    assert_eq!(live.accepted.load(Ordering::SeqCst), 2);
+
+    let stalls_setup = Proxy::listen(
+        workspace,
+        TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?,
+        Startup::StallSetup,
+    )?;
+    let mut config = stalls_setup.config(workspace, "127.0.0.1", per_address);
+    config
+        .host("::1")
+        .port(live.port)
+        .ssl_mode(postgres::config::SslMode::Disable);
+    connect(&config, &super::client::resolve)?;
+    assert_eq!(stalls_setup.accepted.load(Ordering::SeqCst), 1);
+    assert_eq!(live.accepted.load(Ordering::SeqCst), 3);
+
+    let slow = Proxy::listen(
+        workspace,
+        TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?,
+        Startup::SlowSetup,
+    )?;
+    let per_address = Duration::from_secs(1);
+    let mut config = slow.config(workspace, "127.0.0.1", per_address);
+    config
+        .host("::1")
+        .port(live.port)
+        .ssl_mode(postgres::config::SslMode::Disable);
+    let configs = async_configs(&config).ok_or("invalid slow setup fixture")?;
+    let start = Instant::now();
+    let (connected, _) = PgClient::connect(
+        &configs,
+        &NoTls,
+        per_address,
+        start + budget(configs.len(), per_address),
+        &super::client::resolve,
+        |client| {
+            let check = client
+                .transaction(postgres::IsolationLevel::ReadCommitted, true)
+                .map_err(|_| RuntimeOpenError::Database)?;
+            crate::open::validate(check, &workspace.schema, None)
+        },
+    )?;
+    assert!(start.elapsed() > per_address);
+    assert_eq!(slow.accepted.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        live.accepted.load(Ordering::SeqCst),
+        3,
+        "the first address completes workspace validation"
+    );
+    drop(connected);
+    setup_error_failover(workspace, &live)?;
+
+    let mut config = workspace.runtime.clone();
+    config.connect_timeout(Duration::from_hours(120));
+    let store = PgStore::open(&config, NoTls, &workspace.schema, None)?;
+    store.forget_readers()?;
+    run(async { Ok(store.head().await.map(|_| ())?) })
+}
+
+fn setup_error_failover(workspace: &Fixture, live: &Proxy) -> TestResult {
+    let responses: &[(&[u8], bool)] = &[
+        (b"SFATAL\0C57P01\0Mfixture-setup-sentinel\0\0", true),
+        (b"SFATAL\0C57P02\0Mfixture-setup-sentinel\0\0", true),
+        (b"SFATAL\0C57P03\0Mfixture-setup-sentinel\0\0", true),
+        (b"SFATAL\0C08006\0Mfixture-setup-sentinel\0\0", true),
+        (b"SERROR\0C42501\0Mfixture-setup-sentinel\0\0", false),
+        (b"SFATAL\0C28P01\0Mfixture-setup-sentinel\0\0", false),
+    ];
+    for &(response, retry) in responses {
+        let first = Proxy::listen(
+            workspace,
+            TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?,
+            Startup::RejectSetup(response),
+        )?;
+        let mut config = first.config(workspace, "127.0.0.1", Duration::from_secs(2));
+        config
+            .host("::1")
+            .port(live.port)
+            .ssl_mode(postgres::config::SslMode::Disable);
+        let before = live.accepted.load(Ordering::SeqCst);
+        let opened = PgStore::open(&config, NoTls, &workspace.schema, None);
+        if retry {
+            let store = opened?;
+            run(async { Ok(store.head().await.map(|_| ())?) })?;
+            assert_eq!(first.accepted.load(Ordering::SeqCst), READERS + 1);
+            assert_eq!(live.accepted.load(Ordering::SeqCst) - before, READERS + 1);
+        } else {
+            expect!(opened, Err(RuntimeOpenError::Database));
+            assert_eq!(first.accepted.load(Ordering::SeqCst), 1);
+            assert_eq!(live.accepted.load(Ordering::SeqCst), before);
+        }
     }
-    held.lock().map(|mut held| held.clear()).ok();
-    // A first host that never answers (a listener that never accepts).
-    let dead = TcpListener::bind("127.0.0.1:0")?;
-    let mut failover = Config::new();
-    failover.host("127.0.0.1").port(dead.local_addr()?.port());
-    failover.host("127.0.0.1").port(port);
-    failover.connect_timeout(std::time::Duration::from_secs(1));
-    failover.user(workspace.runtime.get_user().unwrap_or_default());
-    failover.dbname(workspace.runtime.get_dbname().unwrap_or("postgres"));
-    if let Some(password) = workspace.runtime.get_password() {
-        failover.password(password);
-    }
-    PgStore::open(&failover, NoTls, &workspace.schema, None)?;
-    // One host name with two addresses (`localhost` where it has two): the
-    // first never answers, the second is a proxy.
-    let ips: Vec<std::net::IpAddr> = std::net::ToSocketAddrs::to_socket_addrs(&("localhost", 0))?
-        .map(|addr| addr.ip())
-        .collect();
-    if let [first, second, ..] = ips[..]
-        && first != second
-    {
-        let live = Proxy::start(&workspace, second)?;
-        let _dead = TcpListener::bind((first, live.port))?;
-        let named = live.config(&workspace, "localhost", std::time::Duration::from_secs(1));
-        PgStore::open(&named, NoTls, &workspace.schema, None)?;
-    }
+
+    let first = Proxy::start(workspace, Ipv4Addr::LOCALHOST.into())?;
+    let mut config = first.config(workspace, "127.0.0.1", Duration::from_secs(2));
+    config.host("::1").port(live.port);
+    let before = live.accepted.load(Ordering::SeqCst);
+    let opened = PgStore::open(&config, NoTls, &workspace.schema, Some(StoreId::new()));
+    expect!(opened, Err(RuntimeOpenError::StoreIdMismatch));
+    assert_eq!(first.accepted.load(Ordering::SeqCst), 1);
+    assert_eq!(live.accepted.load(Ordering::SeqCst), before);
     Ok(())
 }
 
@@ -1533,10 +1998,19 @@ pub fn failed_writer_checks_close_the_session(new: NewFixture<'_>) -> TestResult
     let workspace = new()?;
     let role = format!("{}_rt", workspace.schema);
     let schema = &workspace.schema;
-    let admin = Arc::new(Mutex::new(workspace.admin.connect(NoTls)?));
-    let locker = Arc::new(Mutex::new(workspace.admin.connect(NoTls)?));
+    let admin = Arc::new(Mutex::new(
+        workspace.admin.connect(NoTls).map_err(MigrateError::from)?,
+    ));
+    let locker = Arc::new(Mutex::new(
+        workspace.admin.connect(NoTls).map_err(MigrateError::from)?,
+    ));
     let limit = format!("ALTER ROLE {role} CONNECTION LIMIT {}", READERS + 1);
-    workspace.admin.connect(NoTls)?.batch_execute(&limit)?;
+    workspace
+        .admin
+        .connect(NoTls)
+        .map_err(MigrateError::from)?
+        .batch_execute(&limit)
+        .map_err(MigrateError::from)?;
     let proxy = Proxy::start(&workspace, std::net::Ipv4Addr::LOCALHOST.into())?;
     let config = proxy.config(&workspace, "127.0.0.1", std::time::Duration::from_secs(2));
     let store = PgStore::open(&config, NoTls, schema, None)?;
@@ -1548,6 +2022,7 @@ pub fn failed_writer_checks_close_the_session(new: NewFixture<'_>) -> TestResult
             format!("FROM pg_stat_activity WHERE usename = '{role}' AND wait_event_type = 'Lock'");
         // The writer (the first session) waits on the lock. Its next messages
         // are held, so the health check after the canceled write times out.
+        let release = Release(&proxy, 0);
         let steps = async {
             let mut seen = false;
             for _ in 0..100 {
@@ -1565,22 +2040,38 @@ pub fn failed_writer_checks_close_the_session(new: NewFixture<'_>) -> TestResult
         let (written, steps) = tokio::join!(store.create_board(&ctx, board("held")?), steps);
         let canceled = steps?;
         expect!(written, Err(StoreError::Unavailable(_)));
-        // The reply waits for the health check (2 s), not for a graceful close.
+        // Rollback and session cleanup bound the refused write's reply.
         let replied = canceled.elapsed();
         assert!(replied < std::time::Duration::from_secs(4), "{replied:?}");
         as_admin(&locker, "ROLLBACK".into()).await?;
-        proxy.hold(0, false)?;
+        drop(release);
         // The next write opens a new session at once: the server can still
         // hold the old one for a moment.
         store.create_board(&ctx, board("after")?).await?;
+
+        as_admin(&admin, format!("ALTER ROLE {role} CONNECTION LIMIT 0")).await?;
+        as_admin(&admin, format!(
+            "SELECT pg_terminate_backend(pid, 3000) FROM pg_stat_activity WHERE usename = '{role}'"
+        )).await?;
+        let before = proxy.accepted.load(Ordering::SeqCst);
+        let (first, second, third) = tokio::time::timeout(Duration::from_secs(3), async {
+            Ok::<_, StoreError>(tokio::join!(
+                store.create_board(&ctx, board("limited-a")?),
+                store.create_board(&ctx, board("limited-b")?),
+                store.create_board(&ctx, board("limited-c")?),
+            ))
+        })
+        .await??;
+        expect!(first, Err(StoreError::Unavailable(_)));
+        expect!(second, Err(StoreError::Unavailable(_)));
+        expect!(third, Err(StoreError::Unavailable(_)));
+        assert_eq!(proxy.accepted.load(Ordering::SeqCst) - before, 2);
         Ok(())
     })
 }
 
-/// A keyed hosted result is stored as `hosted:` and its JSON ledger. A
-/// reader that decodes the column as JSON (an older build, or the
-/// non-hosted lookup) refuses it, and the hosted replay refuses a result
-/// stored without a proof.
+/// Hosted replay checks access for prefixed and bare ledgers. Plain
+/// readers refuse both forms.
 pub fn hosted_results_refuse_plain_readers(new: NewFixture<'_>) -> TestResult {
     use board_store::write_scope::{Target, run as scoped};
     let (workspace, store) = workspace(new)?;
@@ -1602,6 +2093,12 @@ pub fn hosted_results_refuse_plain_readers(new: NewFixture<'_>) -> TestResult {
         })
     };
     let (plain, hosted) = (keyed("plain")?, keyed("hosted")?);
+    let lookalike = serde_json::json!({
+        "hosted_scope": { "boards": [], "items": [], "named": [] },
+        "payload": null
+    });
+    assert!(super::hosted::remember_plain(&lookalike).is_err());
+
     let store = &store;
     let update = |ctx: WriteCtx| async move {
         let target = Target::Board(BoardRef::Id(id));
@@ -1620,14 +2117,13 @@ pub fn hosted_results_refuse_plain_readers(new: NewFixture<'_>) -> TestResult {
             .await?;
         store.set_grants_only(true);
         update(hosted.clone()).await?;
-        assert!(update(hosted).await?.replayed, "no hosted replay");
-        let refused = update(plain).await;
+        assert!(update(hosted.clone()).await?.replayed, "no hosted replay");
+        let refused = update(plain.clone()).await;
         expect!(refused, Err(StoreError::NotFound { .. }));
         store.set_grants_only(false);
         Ok(())
     })?;
-    // The plain lookup and replay refuse the stored form, and a bare JSON
-    // ledger (as an older build stored it) too.
+    // Plain lookup and replay refuse each ledger format.
     let plain_readers = || {
         run(async {
             let key = IdempotencyKey::parse("hosted")?;
@@ -1646,7 +2142,13 @@ pub fn hosted_results_refuse_plain_readers(new: NewFixture<'_>) -> TestResult {
         "SELECT result FROM {}.idempotency WHERE key = 'hosted'",
         workspace.schema
     );
-    let text: String = workspace.admin.connect(NoTls)?.query_one(&sql, &[])?.get(0);
+    let text: String = workspace
+        .admin
+        .connect(NoTls)
+        .map_err(MigrateError::from)?
+        .query_one(&sql, &[])
+        .and_then(|row| row.try_get(0))
+        .map_err(MigrateError::from)?;
     assert!(
         text.starts_with("hosted:"),
         "the hosted result has no prefix"
@@ -1657,8 +2159,40 @@ pub fn hosted_results_refuse_plain_readers(new: NewFixture<'_>) -> TestResult {
         "UPDATE {}.idempotency SET result = substr(result, 8) WHERE key = 'hosted'",
         workspace.schema
     );
-    workspace.admin.connect(NoTls)?.batch_execute(&bare)?;
-    plain_readers()
+    workspace
+        .admin
+        .connect(NoTls)
+        .map_err(MigrateError::from)?
+        .batch_execute(&bare)
+        .map_err(MigrateError::from)?;
+    plain_readers()?;
+    run(async {
+        store.set_grants_only(true);
+        assert!(update(hosted.clone()).await?.replayed, "no legacy replay");
+        store.set_grants_only(false);
+        let outsider = agent(store, "ledger-outsider").await?;
+        store.join_board(&outsider, id).await?;
+        let outsider_id = outsider.actor.id().ok_or("no outsider")?;
+        store
+            .set_member_role(
+                &ctx,
+                id,
+                board_core::AgentLookup::Id(outsider_id),
+                board_core::BoardRole::Admin,
+            )
+            .await?;
+        store.leave_board(&ctx, id).await?;
+        store.set_grants_only(true);
+        let revoked = scoped(
+            member,
+            "update_board",
+            Target::Global,
+            store.update_board(&hosted, id, BoardPatch::default()),
+        )
+        .await;
+        expect!(revoked, Err(StoreError::NotFound { .. }));
+        Ok(())
+    })
 }
 
 pub fn agents_contract(new: NewFixture<'_>) -> TestResult {
@@ -1670,7 +2204,10 @@ pub fn shared_board_members_contract(new: NewFixture<'_>) -> TestResult {
 }
 
 pub fn write_time_expiry_contract(new: NewFixture<'_>) -> TestResult {
-    conformance_case(new, conformance::write_time_expiry_contract)
+    let (_workspace, store) = workspace(new)?;
+    let clock = Arc::clone(&store.test_clock);
+    let store: Arc<dyn Store> = Arc::new(store);
+    run(async move { Ok(conformance::write_time_expiry_contract((store, clock)).await?) })
 }
 
 pub fn member_board_reads_contract(new: NewFixture<'_>) -> TestResult {

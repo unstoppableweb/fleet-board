@@ -20216,3 +20216,20 @@ async fn wait_marker_checks_each_wait_row() -> TestResult {
     store.close().await?;
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn hosted_keyed_retry_checks_expiry_at_the_store_clock() -> TestResult {
+    use std::sync::atomic::{AtomicI64, Ordering};
+
+    let dir = tempfile::tempdir()?;
+    let store = Arc::new(SqliteStore::open(&dir.path().join("board.db"))?);
+    let clock = Arc::new(AtomicI64::new(0));
+    let reader = Arc::clone(&clock);
+    test_support::set_writer_clock(
+        &store,
+        Arc::new(move || Timestamp(reader.load(Ordering::Relaxed))),
+    );
+    let store: Arc<dyn Store> = store;
+    board_store::conformance::write_time_expiry_contract((store, clock)).await?;
+    Ok(())
+}

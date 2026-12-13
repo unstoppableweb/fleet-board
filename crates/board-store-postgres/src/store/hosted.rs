@@ -18,6 +18,7 @@ use super::{
 };
 
 #[derive(Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct Proof {
     boards: Vec<(BoardId, bool)>,
     named: Vec<BoardId>,
@@ -25,27 +26,52 @@ pub(crate) struct Proof {
 }
 
 #[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 struct Ledger {
     hosted_scope: Proof,
     payload: Value,
 }
 
-/// The start of a stored hosted result. The text after it is the JSON
-/// [`Ledger`]. A reader that decodes the whole column as JSON (the non-hosted
-/// lookup, or an older build) refuses it, so it never returns the proof.
+/// The prefix that marks a PostgreSQL hosted ledger.
 const LEDGER: &str = "hosted:";
 
-/// A stored result for a reader with no hosted scope. A hosted result is
-/// refused: the stored form is not JSON, and a bare JSON ledger (as an older
-/// build stored it) has the proof.
+fn has_envelope(value: &Value) -> bool {
+    value.get("hosted_scope").is_some() && value.get("payload").is_some()
+}
+
+fn scoped_result_required() -> StoreError {
+    StoreError::Internal("stored result needs the hosted scope".into())
+}
+
+/// Plain results reserve the hosted envelope used by legacy ledgers.
+pub(super) fn remember_plain(payload: &Value) -> Result<String> {
+    if has_envelope(payload) {
+        return Err(scoped_result_required());
+    }
+    encode(payload)
+}
+
+/// Plain lookup and replay accept results without a hosted proof.
 pub(crate) fn plain(stored: &str) -> Result<Value> {
+    if stored.starts_with(LEDGER) {
+        return Err(scoped_result_required());
+    }
     let value: Value = decode(stored)?;
-    if value.get("hosted_scope").is_some() && value.get("payload").is_some() {
-        return Err(StoreError::Internal(
-            "stored result needs the hosted scope".into(),
-        ));
+    if has_envelope(&value) {
+        return Err(scoped_result_required());
     }
     Ok(value)
+}
+
+fn ledger(stored: &str) -> Option<Ledger> {
+    let raw = stored.strip_prefix(LEDGER).unwrap_or(stored);
+    let ledger: Ledger = decode(raw).ok()?;
+    let proof = &ledger.hosted_scope;
+    proof
+        .named
+        .iter()
+        .all(|named| proof.boards.iter().any(|(board, _)| board == named))
+        .then_some(ledger)
 }
 
 /// An outsider sees a missing board, never a membership conflict.
@@ -173,10 +199,7 @@ pub(crate) fn replay(
         Some(authorize(c, member, scope)?)
     };
     // A result written without a hosted scope has no proof: refused.
-    let saved: Ledger = col::<&str>(&row, 2)?
-        .strip_prefix(LEDGER)
-        .and_then(|ledger| decode(ledger).ok())
-        .ok_or(StoreError::NotFound { what: "board" })?;
+    let saved = ledger(col(&row, 2)?).ok_or(StoreError::NotFound { what: "board" })?;
     if matched
         && let Some(current) = &current
         && !current

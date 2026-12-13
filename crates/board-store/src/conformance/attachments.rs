@@ -75,6 +75,21 @@ pub async fn attachment_key_contract(store: Arc<dyn Store>) -> CaseResult {
         .list_attachments(item.id, None, PageRequest::first())
         .await?;
     assert_eq!(listed.items, Vec::<board_core::Attachment>::new());
+    let keyed = WriteCtx {
+        idempotency: Some(Idempotency {
+            key: IdempotencyKey::parse("attachment-key-replay")?,
+            method: "attachment.add".into(),
+            fingerprint: board_core::Fingerprint::from_bytes([0xa4; 32]),
+        }),
+        ..actor
+    };
+    let mut new = attachment_input(item.id, None, "key-check", "file.bin", 1, 100, None)?;
+    let written = store.add_attachment(&keyed, new.clone()).await?;
+    new.blob.key = "invalid-key".into();
+    let replay = store.add_attachment(&keyed, new).await?;
+    assert!(replay.replayed);
+    assert_eq!(replay.value, written.value);
+    assert_eq!(replay.cursor, written.cursor);
     Ok(())
 }
 
