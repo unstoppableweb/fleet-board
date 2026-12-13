@@ -7,7 +7,9 @@ use board_core::{
         Precondition, SetOwner,
     },
 };
-use board_store::{EventFilter, Idempotency, Store, StoreError, WriteCtx};
+use board_store::{
+    EventFilter, Idempotency, Store, StoreError, WriteCtx, conformance::fixture_blob_digest,
+};
 use board_store_sqlite::{
     SCHEMA_VERSION, SqliteStore,
     test_support::{self, CompactionCounts},
@@ -10844,6 +10846,91 @@ async fn estimate_column_follows_the_card_through_every_write() -> TestResult {
     Ok(())
 }
 
+#[tokio::test]
+async fn legacy_attachment_blob_key_survives_store_operations() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("board.db");
+    let store = SqliteStore::open(&path)?;
+    let ctx = WriteCtx {
+        actor: named_actor(&store, "legacy-uploader", 12).await?,
+        now: Timestamp(10),
+        idempotency: None,
+        surface: None,
+    };
+    let board = store
+        .create_board(&ctx, board_input("legacy")?)
+        .await?
+        .value;
+    let task = task_input(board.board.id, "Legacy attachment")?;
+    let item = store.create_item(&ctx, task, None).await?.value.item.id;
+    let keyed = WriteCtx {
+        idempotency: Some(Idempotency {
+            key: board_core::IdempotencyKey::parse("legacy-upload")?,
+            method: "attachment.add".into(),
+            fingerprint: board_core::Fingerprint::from_bytes([1; 32]),
+        }),
+        ..ctx.clone()
+    };
+    let mut input = board_store::NewAttachment {
+        item,
+        comment: None,
+        blob: fixture_blob_digest("legacy-file", 4)?,
+        name: board_core::AttachmentName::sanitize("file.bin"),
+        content_type: board_core::ContentType::parse("application/octet-stream")?,
+        quota_bytes: u64::MAX,
+        total_quota_bytes: u64::MAX,
+        if_owner: None,
+    };
+    let written = store.add_attachment(&keyed, input.clone()).await?;
+    let attachment = written.value;
+    store.close().await?;
+
+    let legacy = "legacy-key".to_owned();
+    assert_eq!(Connection::open(&path)?.execute(
+        "INSERT OR REPLACE INTO attachments
+         (id,board_id,item_id,comment_id,blob_key,name,size,content_type,sha256,uploader,uploader_name,created_at)
+         SELECT id,board_id,item_id,comment_id,?1,name,size,content_type,sha256,uploader,uploader_name,created_at
+         FROM attachments WHERE id=?2",
+        params![legacy, attachment.id.to_string()],
+    )?, 1);
+    let store = SqliteStore::open(&path)?;
+    assert_eq!(store.get_attachment(attachment.id).await?.value, attachment);
+    let listed = store
+        .list_attachments(item, None, PageRequest::first())
+        .await?;
+    assert_eq!(listed.items.as_slice(), std::slice::from_ref(&attachment));
+    assert_eq!(
+        store.attachment_blob(attachment.id).await?.value,
+        (attachment.clone(), legacy.clone())
+    );
+    let keys = std::slice::from_ref(&legacy);
+    assert_eq!(
+        store.attachment_keys_referenced(keys).await?,
+        [legacy.clone()].into()
+    );
+
+    input.blob.key = legacy.clone();
+    let replay = store.add_attachment(&keyed, input).await?;
+    assert!(replay.replayed);
+    assert_eq!(replay.cursor, written.cursor);
+    assert_eq!(replay.value, attachment);
+
+    let deleted = store.delete_attachment(&ctx, attachment.id, None).await?;
+    assert_eq!(deleted.value, attachment);
+    assert_eq!(
+        store.attachment_keys_referenced(keys).await?,
+        std::collections::BTreeSet::new()
+    );
+    store.record_blob_erasure(legacy.clone()).await?;
+    assert_eq!(store.pending_blob_erasures().await?, vec![legacy.clone()]);
+    store
+        .finish_blob_erasures(vec![board_store::BlobErasure::Erased(legacy)])
+        .await?;
+    assert_eq!(store.pending_blob_erasures().await?, Vec::<String>::new());
+    store.close().await?;
+    Ok(())
+}
+
 async fn named_actor(
     store: &SqliteStore,
     name: &str,
@@ -11203,11 +11290,7 @@ async fn deleted_comment_text_is_in_no_table_or_file_byte() -> TestResult {
         Ok(board_store::NewAttachment {
             item: item.id,
             comment: Some(comment.id),
-            blob: board_core::BlobDigest {
-                key: "lvp08-secret-blob".to_owned(),
-                size: 4,
-                sha256: board_core::Sha256Hex::parse(&"b".repeat(64))?,
-            },
+            blob: fixture_blob_digest("lvp08-secret-blob", 4)?,
             name: board_core::AttachmentName::sanitize(FILE_NAME),
             content_type: board_core::ContentType::parse("text/plain")?,
             quota_bytes: u64::MAX,
@@ -11861,6 +11944,7 @@ async fn deleted_item_and_board_text_is_in_no_table_or_file_byte() -> TestResult
             Timestamp(10),
         )
         .await?;
+    let exclusive_key = fixture_blob_digest("item112-exclusive-blob", 4)?.key;
     // Two attachments: an exclusive file, and a file that a remaining item
     // on another board also uses (D5).
     let other = store
@@ -11870,16 +11954,12 @@ async fn deleted_item_and_board_text_is_in_no_table_or_file_byte() -> TestResult
         .item;
     let attachment = |item: board_core::ItemId,
                       comment: Option<board_core::CommentId>,
-                      key: &str|
+                      label: &str|
      -> Result<board_store::NewAttachment, Box<dyn std::error::Error>> {
         Ok(board_store::NewAttachment {
             item,
             comment,
-            blob: board_core::BlobDigest {
-                key: key.to_owned(),
-                size: 4,
-                sha256: board_core::Sha256Hex::parse(&"c".repeat(64))?,
-            },
+            blob: fixture_blob_digest(label, 4)?,
             name: board_core::AttachmentName::sanitize(FILE_NAME),
             content_type: board_core::ContentType::parse("text/plain")?,
             quota_bytes: u64::MAX,
@@ -12029,13 +12109,13 @@ async fn deleted_item_and_board_text_is_in_no_table_or_file_byte() -> TestResult
     // shared file stays.
     assert_eq!(
         store.pending_blob_erasures().await?,
-        vec!["item112-exclusive-blob".to_owned()]
+        vec![exclusive_key.clone()]
     );
     assert_eq!(
         store
             .delete_blob_erasures(board_store::ErasureSource::Item(item.id))
             .await?,
-        vec!["item112-exclusive-blob".to_owned()]
+        vec![exclusive_key.clone()]
     );
     // R1-D01: a reopen of the duplicate after the delete clears the
     // relation and writes its transfer record into a new event.
@@ -12059,10 +12139,7 @@ async fn deleted_item_and_board_text_is_in_no_table_or_file_byte() -> TestResult
 
     // The record survives a restart (the daemon erases it at its start).
     let store = SqliteStore::open(&path)?;
-    assert_eq!(
-        store.pending_blob_erasures().await?,
-        vec!["item112-exclusive-blob".to_owned()]
-    );
+    assert_eq!(store.pending_blob_erasures().await?, vec![exclusive_key]);
     // D2: a board delete removes the board's text and its items' text.
     let remaining = store
         .create_item(&author, task_input(board.id, OTHER_TITLE)?, None)
@@ -15016,11 +15093,7 @@ async fn redaction_sweep_steps(seed: u64) -> TestResult {
                         board_store::NewAttachment {
                             item: item.id,
                             comment: Some(comment.id),
-                            blob: board_core::BlobDigest {
-                                key: format!("sweep-{seed}-blob-{key}"),
-                                size: 4,
-                                sha256: board_core::Sha256Hex::parse(&"d".repeat(64))?,
-                            },
+                            blob: fixture_blob_digest(&format!("sweep-{seed}-blob-{key}"), 4)?,
                             name: board_core::AttachmentName::sanitize(&format!(
                                 "{}.txt",
                                 markers.text(doomed)
@@ -16090,11 +16163,7 @@ async fn renumbered_rowids_break_no_reference() -> TestResult {
                     board_store::NewAttachment {
                         item,
                         comment: Some(comment),
-                        blob: board_core::BlobDigest {
-                            key: format!("rowid-blob-{n}-{k}"),
-                            size: 4,
-                            sha256: board_core::Sha256Hex::parse(&"e".repeat(64))?,
-                        },
+                        blob: fixture_blob_digest(&format!("rowid-blob-{n}-{k}"), 4)?,
                         name: board_core::AttachmentName::sanitize(&format!("f{n}{k}.txt")),
                         content_type: board_core::ContentType::parse("text/plain")?,
                         quota_bytes: u64::MAX,

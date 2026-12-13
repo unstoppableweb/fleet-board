@@ -11,9 +11,9 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
 use board_core::{
-    AgentId, BlobDigest, BoardId, ContentType, Description, FieldKey, FieldValue, ItemCard,
-    ItemFields, ItemId, ItemKind, LabelAppliesTo, LabelName, LabelRef, NewLabel, PageRequest,
-    Priority, PullRequestRef, Sha256Hex, StatusCategory, Timestamp, WaitingQuestion,
+    AgentId, BoardId, ContentType, Description, FieldKey, FieldValue, ItemCard, ItemFields, ItemId,
+    ItemKind, LabelAppliesTo, LabelName, LabelRef, NewLabel, PageRequest, Priority, PullRequestRef,
+    StatusCategory, Timestamp, WaitingQuestion,
     filter::{
         Catalog, CatalogBoard, CatalogLabel, CatalogStatus, Direction, FilterField, FilterOp,
         QueryOrder, ResolvedFilter,
@@ -350,11 +350,7 @@ async fn filter_fixture(store: Arc<dyn Store>) -> CaseResult<FilterFixture> {
             NewAttachment {
                 item: w3.id,
                 comment: None,
-                blob: BlobDigest {
-                    key: "query-fixture".into(),
-                    size: 4,
-                    sha256: Sha256Hex::parse(&"a".repeat(64)).map_err(internal)?,
-                },
+                blob: super::attachments::fixture_blob_digest("query-fixture", 4)?,
                 name: board_core::AttachmentName::sanitize("notes.txt"),
                 content_type: ContentType::parse("text/plain").map_err(internal)?,
                 quota_bytes: u64::MAX,

@@ -89,7 +89,7 @@ pub struct NewAttachment {
     pub item: ItemId,
     /// Comment to attach the blob to, when present.
     pub comment: Option<CommentId>,
-    /// Content-addressed blob reference produced by the blob layer.
+    /// Blob reference with a `sha256/<digest>` key for a new write.
     pub blob: BlobDigest,
     /// Sanitised display name.
     pub name: AttachmentName,
@@ -2224,6 +2224,9 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
     }
 
     /// Atomically records an uploaded blob and updates its item counters/events.
+    /// A new write requires `blob.key` to equal `sha256/` followed by the
+    /// lowercase hexadecimal `blob.sha256`, or returns [`StoreError::Invalid`].
+    /// Idempotency replays return the stored result without validating the key.
     async fn add_attachment(
         &self,
         ctx: &WriteCtx,
