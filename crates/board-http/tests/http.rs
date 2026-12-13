@@ -2635,6 +2635,154 @@ async fn hosted_event_page_retains_authorized_progress_at_deadline() -> TestResu
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_event_scans_resume_after_their_deadline() -> TestResult {
+    use board_store_sqlite::test_support::{Step, set_query_budget, set_query_probe};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let h = Harness::start_gated(None, None, "127.0.0.1:0", McpMode::Off, None, true).await?;
+    let token = event_test_boards(&h, &["granted", "hidden"]).await?;
+    for board in ["granted", "hidden"] {
+        event_test_write(&h, board).await?;
+    }
+    let write = |params| async { h.rpc(params).await };
+    let (status, _) = write(json!({"method":"update_item","params":{
+        "item":"granted#1","add_dependencies":["hidden#1"]
+    }}))
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    let start = h.board.store().head().await?;
+    let (status, first) = write(json!({"method":"update_item","params":{
+        "item":"granted#1","title":"Visible before the withheld range"
+    }}))
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = write(json!({"method":"move_item","params":{
+        "item":"hidden#1","to":{"status":"Done"}
+    }}))
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    let recount = i64::try_from(h.board.store().head().await?.seq.0)?;
+    let db = board_store_sqlite::test_support::Connection::open(h.temp.path().join("board.db"))?;
+    db.execute(
+        "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<4096)
+         INSERT INTO events(tag,at,board_id,item_id,actor,actor_name,kind,data)
+         SELECT tag,at,board_id,item_id,actor,actor_name,kind,data FROM events,n WHERE seq=?",
+        [recount],
+    )?;
+    drop(db);
+    let (status, last) = write(json!({"method":"update_item","params":{
+        "item":"granted#1","title":"Visible after the withheld range"
+    }}))
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+
+    // The probe stops the next read at its chosen scan check.
+    let checks = Arc::new(AtomicUsize::new(0));
+    let stop_at = Arc::new(AtomicUsize::new(usize::MAX));
+    set_query_budget(&h.sqlite, Duration::from_millis(200));
+    set_query_probe(
+        &h.sqlite,
+        Some(Arc::new({
+            let (checks, stop_at) = (Arc::clone(&checks), Arc::clone(&stop_at));
+            move |step, _| {
+                if step == Step::EventScan
+                    && checks.fetch_add(1, Ordering::SeqCst) + 1 == stop_at.load(Ordering::SeqCst)
+                {
+                    std::thread::sleep(Duration::from_millis(250));
+                }
+            }
+        })),
+    );
+    let poll = |after: Value, stop: usize| {
+        checks.store(0, Ordering::SeqCst);
+        stop_at.store(stop, Ordering::SeqCst);
+        h.rpc_as(
+            true,
+            Some(&token),
+            json!({"method":"events_after","params":{
+                "item":"granted#1","after":after,"limit":1
+            }}),
+        )
+    };
+    let drain = |mut cursor: Value| async move {
+        for _ in 0..16 {
+            let (status, page) = poll(cursor, usize::MAX).await?;
+            assert_eq!(status, StatusCode::OK);
+            if let Some(event) = page["result"]["events"].get(0) {
+                return TestResult::<Value>::Ok(event["cursor"].clone());
+            }
+            assert_eq!(page["result"]["has_more"], true);
+            cursor = page["result"]["cursor"].clone();
+        }
+        Err("the scan did not reach the next visible event".into())
+    };
+
+    // A deadline before the lookahead row keeps the page open.
+    let (status, page) = poll(json!(start), 3).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        page["result"]["events"][0]["cursor"],
+        first["result"]["cursor"]
+    );
+    assert_eq!(page["result"]["has_more"], true);
+    assert_eq!(
+        drain(page["result"]["cursor"].clone()).await?,
+        last["result"]["cursor"]
+    );
+
+    // A deadline inside a withheld range returns a private position.
+    let (status, page) = poll(first["result"]["cursor"].clone(), 2).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(page["result"]["events"], json!([]));
+    assert_eq!(page["result"]["has_more"], true);
+    assert_ne!(page["result"]["cursor"], first["result"]["cursor"]);
+    assert_eq!(
+        drain(page["result"]["cursor"].clone()).await?,
+        last["result"]["cursor"]
+    );
+    set_query_probe(&h.sqlite, None);
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_mcp_poll_ends_a_withheld_gap_at_the_log_end() -> TestResult {
+    let h = Harness::start_gated(None, None, "127.0.0.1:0", McpMode::Events, None, true).await?;
+    let token = event_test_boards(&h, &["granted", "hidden"]).await?;
+    event_test_write(&h, "granted").await?;
+    let poll = |cursor: Value| {
+        mcp_events(
+            1,
+            "events/poll",
+            &json!({"name":"fleet_board.board_event","cursor":cursor,"maxEvents":1}),
+        )
+    };
+    let opened = h.mcp(true, Some(&token), &poll(Value::Null)).await?;
+    let (status, _) = h
+        .rpc(json!({"method":"move_item_board","params":{"item":"granted#1","to_board":"hidden"}}))
+        .await?;
+    assert_eq!(status, StatusCode::OK);
+    let gap = h
+        .mcp(true, Some(&token), &poll(opened.rpc_ok()["cursor"].clone()))
+        .await?;
+    let gap = gap.rpc_ok();
+    assert_eq!(gap["events"], json!([]));
+    assert_eq!(gap["truncated"], true);
+    assert_eq!(gap["hasMore"], false);
+    let after = h
+        .mcp(true, Some(&token), &poll(gap["cursor"].clone()))
+        .await?;
+    let after = after.rpc_ok();
+    assert_eq!(after["events"], json!([]));
+    assert_eq!(after["truncated"], false, "the gap must not repeat");
+    let next = event_test_write(&h, "granted").await?;
+    let fresh = h
+        .mcp(true, Some(&token), &poll(after["cursor"].clone()))
+        .await?;
+    assert_eq!(fresh.rpc_ok()["events"][0]["data"]["cursor"], next);
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hosted_event_pages_continue_after_filtered_scan_limits() -> TestResult {
     let h = Harness::start_gated(None, None, "127.0.0.1:0", McpMode::Off, None, true).await?;
     let token = event_test_boards(&h, &["granted", "hidden"]).await?;

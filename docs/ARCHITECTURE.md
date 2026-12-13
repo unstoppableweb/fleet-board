@@ -3140,10 +3140,18 @@ appends `comment_revisions_purged` when it removed anything.
   the RPC event page, including a page read by stdio MCP. Hosted
   `activity` and `item_history` check the current board and filter events in
   the page's read transaction. SQLite applies a server-side time budget
-  to hosted replay, polling, activity, and history. The store applies SQL
-  selectors before decoding candidates. A poll, activity or history page
-  continues only when another authorized row follows. Replay retains ordinary
-  partial-scope events for the transport's snapshot decision.
+  to hosted replay, polling, activity, and history. The store reads the SQL
+  selectors in windows of at most 1,024 candidate rows and applies the grant
+  predicate inside each window, before it decodes candidates. So a long
+  withheld range costs bounded work per statement. A poll, activity or history page
+  continues when another authorized row follows. It also continues when the
+  deadline stops the scan after it examined rows: the page keeps the
+  authorized rows that it read, and its private continuation resumes after
+  the last examined row. A scan that examined no row fails as `query_budget`.
+  Replay retains ordinary partial-scope events for the transport's snapshot
+  decision. SSE replay that stops as `query_busy` or `query_budget` sends a
+  `snapshot_required` reset. When an MCP poll ends at a withheld event at the
+  end of the log, its gap ends at the head that it reads after the scan.
   SQLite issues private scan continuations for these pages. The token binds
   the authenticated caller and the selectors, including order, kinds and
   bounds where applicable. The token keeps the existing cursor format and

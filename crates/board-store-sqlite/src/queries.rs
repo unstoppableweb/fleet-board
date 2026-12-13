@@ -1,6 +1,6 @@
 use crate::{
     Result, attachments,
-    budget::Deadline,
+    budget::{Deadline, Step},
     continuations::{Continuations, Scope},
     db,
 };
@@ -1212,17 +1212,14 @@ pub(crate) fn events(
         sql.push_str(" AND item_id=?");
         values.push(item.to_string().into());
     }
-    if let Some(member) = filter.member {
-        sql.push_str(EVENT_MEMBER_PREDICATE);
-        bind_event_member(&mut values, member);
-    }
     sql.push_str(" ORDER BY seq LIMIT ?");
     let read = limit + u32::from(lookahead && filter.member.is_some());
-    let (mut events, _) = read_event_rows(
+    let (mut events, resume) = read_event_rows(
         conn,
         read,
         filter.member,
         true,
+        false,
         deadline,
         |position, batch| {
             let mut values = values.clone();
@@ -1233,16 +1230,14 @@ pub(crate) fn events(
             Ok((sql.clone(), values))
         },
     )?;
+    // A scan that stopped at its deadline resumes after the last row it examined.
     let continuation = if events.len() > limit as usize {
         events.pop();
-        events.last().map(|event| Cursor {
-            seq: event.seq,
-            tag: event.tag,
-            ..cursor
-        })
+        events.last().map(|event| (event.seq, event.tag))
     } else {
-        None
-    };
+        resume
+    }
+    .map(|(seq, tag)| Cursor { seq, tag, ..cursor });
     if filter.member.is_none() {
         attachments::hydrate_comment_events(conn, &mut events, None)?;
     }
@@ -1503,27 +1498,61 @@ fn event_sql_limit(limit: u32, member: Option<AgentId>) -> i64 {
     })
 }
 
+/// The candidate rows that one hosted statement reads before it applies the
+/// grant predicate, so a long withheld range costs bounded work per statement.
+const SCAN_WINDOW: i64 = 1024;
+
+/// The sequence and tag of an examined event row.
+type EventPosition = (Seq, EventTag);
+
 /// Read small, ordered batches. Only rows that pass the full grant check
 /// count towards the result. Replay preserves ordinary partial-scope rows
 /// so the transport can request a snapshot.
+///
+/// `query` returns the cheap selectors in scan order, with a final `LIMIT ?`.
+/// A hosted read applies the grant predicate to one window of at most
+/// [`SCAN_WINDOW`] of those rows per statement. When the deadline stops a
+/// hosted read after it examined rows, the read keeps the authorized rows
+/// and returns the last examined position, which a private continuation
+/// resumes after.
 fn read_event_rows(
     conn: &Connection,
     limit: u32,
     member: Option<AgentId>,
     replay: bool,
+    newest_first: bool,
     deadline: Option<&Deadline>,
     query: impl Fn(Option<u64>, i64) -> Result<(String, Vec<Value>)>,
-) -> Result<(Vec<Event>, bool)> {
+) -> Result<(Vec<Event>, Option<EventPosition>)> {
     let batch = event_sql_limit(limit, member);
+    let (order, edge) = if newest_first {
+        (" DESC", "min")
+    } else {
+        ("", "max")
+    };
     let mut position = None;
+    let mut examined = None;
     let mut events = Vec::new();
     let mut grants = HashMap::new();
     let scan = (|| -> Result<()> {
         loop {
             if let Some(deadline) = deadline {
-                deadline.expiry().check()?;
+                deadline.check(Step::EventScan, conn)?;
             }
-            let (sql, values) = query(position, batch)?;
+            let start = position;
+            let (sql, values) = if let Some(member) = member {
+                let (window, mut values) = query(start, SCAN_WINDOW)?;
+                bind_event_member(&mut values, member);
+                values.push(batch.into());
+                (
+                    format!(
+                        "SELECT * FROM ({window}) AS events WHERE 1{EVENT_MEMBER_PREDICATE} ORDER BY seq{order} LIMIT ?"
+                    ),
+                    values,
+                )
+            } else {
+                query(start, batch)?
+            };
             let mut statement = conn.prepare_cached(&sql).map_err(db::error)?;
             let mut rows = statement
                 .query(rusqlite::params_from_iter(values))
@@ -1531,11 +1560,12 @@ fn read_event_rows(
             let mut seen = 0;
             while let Some(row) = rows.next().map_err(db::error)? {
                 if let Some(deadline) = deadline {
-                    deadline.expiry().check()?;
+                    deadline.check(Step::EventScan, conn)?;
                 }
                 let mut event = event(event_row(row).map_err(db::error)?)?;
                 seen += 1;
                 position = Some(event.seq.0);
+                examined = Some((event.seq, event.tag));
                 if let Some(member) = member {
                     if (!replay || event.body.is_dependency_recount())
                         && !event_scope_visible(conn, &event, member, &mut grants)?
@@ -1553,31 +1583,53 @@ fn read_event_rows(
                     return Ok(());
                 }
             }
-            if seen < batch {
+            if seen == batch {
+                continue;
+            }
+            if member.is_none() {
+                return Ok(());
+            }
+            // Every authorized row of the window is read: continue after its last candidate.
+            let (window, values) = query(start, SCAN_WINDOW)?;
+            let (count, end, tag) = conn
+                .prepare_cached(&format!("SELECT count(*),{edge}(seq),tag FROM ({window})"))
+                .map_err(db::error)?
+                .query_row(rusqlite::params_from_iter(values), |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, Option<i64>>(1)?,
+                        row.get::<_, Option<u32>>(2)?,
+                    ))
+                })
+                .map_err(db::error)?;
+            if let (Some(end), Some(tag)) = (end, tag) {
+                let end = u64::try_from(end).map_err(db::invalid)?;
+                position = Some(end);
+                examined = Some((Seq(end), EventTag(tag)));
+            }
+            if count < SCAN_WINDOW {
                 return Ok(());
             }
         }
     })();
-    let interrupted = if let Err(error) = scan {
+    let mut resume = None;
+    if let Err(error) = scan {
         let error = if let Some(deadline) = deadline {
             deadline.explain(error)
         } else {
             error
         };
-        if member.is_none() || events.is_empty() || !matches!(error, StoreError::QueryBudget(_)) {
+        if member.is_none() || examined.is_none() || !matches!(error, StoreError::QueryBudget(_)) {
             return Err(error);
         }
-        true
-    } else {
-        false
-    };
+        resume = examined;
+    }
     if member.is_some()
-        && !events.is_empty()
         && let Some(deadline) = deadline
     {
         deadline.retain_event_progress();
     }
-    Ok((events, interrupted))
+    Ok((events, resume))
 }
 
 fn event_scope_visible(
@@ -1607,26 +1659,26 @@ type ScopedEventRead<'a> = (AgentId, &'a Deadline, &'a Continuations);
 fn event_page_token(
     items: &mut Vec<Event>,
     request: &PageRequest,
-    interrupted: bool,
+    resume: Option<EventPosition>,
     encode_visible: impl FnOnce(u64) -> Result<String>,
     scoped: Option<(&Continuations, Scope, StoreId)>,
 ) -> Result<Option<PageToken>> {
-    if items.len() <= request.limit as usize && !interrupted {
-        return Ok(None);
-    }
-    items.truncate(request.limit as usize);
-    let Some(event) = items.last() else {
+    let (seq, tag) = if items.len() > request.limit as usize {
+        items.truncate(request.limit as usize);
+        let Some(event) = items.last() else {
+            return Ok(None);
+        };
+        (event.seq, event.tag)
+    } else if let Some(resume) = resume {
+        resume
+    } else {
         return Ok(None);
     };
     let token = if let Some((scans, scope, store_id)) = scoped {
-        let position = Cursor {
-            store_id,
-            seq: event.seq,
-            tag: event.tag,
-        };
+        let position = Cursor { store_id, seq, tag };
         db::encode(&scans.issue(position, position, scope)?)?
     } else {
-        encode_visible(event.seq.0)?
+        encode_visible(seq.0)?
     };
     Ok(Some(PageToken(token)))
 }
@@ -1665,12 +1717,7 @@ pub(crate) fn history_newest_first(
 /// The statement of [`history_page`]. Newest first orders by `seq`
 /// descending; a continuation (newest first only) also bounds `seq`; a time
 /// `since` also bounds `at`.
-pub(crate) fn history_sql(
-    newest_first: bool,
-    continuation: bool,
-    since_at: bool,
-    member: Option<AgentId>,
-) -> String {
+pub(crate) fn history_sql(newest_first: bool, continuation: bool, since_at: bool) -> String {
     let mut sql = String::from(
         "SELECT seq,tag,at,board_id,item_id,actor,actor_name,actor_parent,via,surface,redacted,kind,data FROM events WHERE item_id=? AND seq>? AND kind<>'owner_activity' AND NOT (kind='item_board_changed' AND json_extract(data,'$.departure')=1)",
     );
@@ -1679,9 +1726,6 @@ pub(crate) fn history_sql(
     }
     if since_at {
         sql.push_str(" AND at>=?");
-    }
-    if member.is_some() {
-        sql.push_str(EVENT_MEMBER_PREDICATE);
     }
     sql.push_str(if newest_first {
         " ORDER BY seq DESC LIMIT ?"
@@ -1738,11 +1782,12 @@ pub(crate) fn history_page(
         None => {}
     }
     let head = db::head(conn, timeline)?;
-    let (mut items, interrupted) = read_event_rows(
+    let (mut items, resume) = read_event_rows(
         conn,
         request.limit + 1,
         member,
         false,
+        newest_first,
         access.map(|(_, deadline, _)| deadline),
         |position, batch| {
             let after = if newest_first {
@@ -1751,16 +1796,13 @@ pub(crate) fn history_page(
                 position.or(token_seq).unwrap_or(0).max(since_seq)
             };
             let before = newest_first.then(|| position.or(token_seq)).flatten();
-            let sql = history_sql(newest_first, before.is_some(), since_at.is_some(), member);
+            let sql = history_sql(newest_first, before.is_some(), since_at.is_some());
             let mut values: Vec<Value> = vec![item.to_string().into(), db::integer(after)?.into()];
             if let Some(before) = before {
                 values.push(db::integer(before)?.into());
             }
             if let Some(at) = since_at {
                 values.push(at.into());
-            }
-            if let Some(member) = member {
-                bind_event_member(&mut values, member);
             }
             values.push(batch.into());
             Ok((sql, values))
@@ -1772,7 +1814,7 @@ pub(crate) fn history_page(
     let next = event_page_token(
         &mut items,
         request,
-        interrupted,
+        resume,
         |seq| {
             if newest_first {
                 db::encode(&newest(seq, NewestRead::History, item, bound))
@@ -1894,14 +1936,14 @@ pub(crate) fn activity(
         mentions: include_mentions,
         waiting: include_waiting,
         relations: include_relations,
-        member,
     };
     let head = db::head(conn, timeline)?;
-    let (mut items, interrupted) = read_event_rows(
+    let (mut items, resume) = read_event_rows(
         conn,
         request.limit + 1,
         member,
         false,
+        true,
         access.map(|(_, deadline, _)| deadline),
         |position, batch| {
             activity_sql(
@@ -1918,13 +1960,7 @@ pub(crate) fn activity(
     if member.is_none() {
         attachments::hydrate_comment_events(conn, &mut items, None)?;
     }
-    let next = event_page_token(
-        &mut items,
-        request,
-        interrupted,
-        |seq| db::encode(&seq),
-        scoped,
-    )?;
+    let next = event_page_token(&mut items, request, resume, |seq| db::encode(&seq), scoped)?;
     Ok(Page {
         items,
         next,
@@ -1943,7 +1979,6 @@ struct ActivityExtraFilters {
     mentions: bool,
     waiting: bool,
     relations: bool,
-    member: Option<AgentId>,
 }
 
 fn activity_sql(
@@ -1960,10 +1995,6 @@ fn activity_sql(
     let mut sql;
     let mut values;
     let limit = |sql: &mut String, values: &mut Vec<Value>| {
-        if let Some(member) = extra_filters.member {
-            sql.push_str(EVENT_MEMBER_PREDICATE);
-            bind_event_member(values, member);
-        }
         sql.push_str(" ORDER BY seq DESC LIMIT ?");
         values.push(fetch_limit.into());
     };

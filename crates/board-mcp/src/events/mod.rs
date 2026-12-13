@@ -527,10 +527,16 @@ pub(crate) async fn read_page<B: Backend>(
                 Err(error) => return Err(error),
             };
             if batch.snapshot_required == Some(true) {
-                return Ok(Page {
-                    has_more: batch.has_more.unwrap_or(false),
-                    ..gap(cursor, batch.cursor)
-                });
+                if batch.has_more == Some(true) {
+                    return Ok(Page {
+                        has_more: true,
+                        ..gap(cursor, batch.cursor)
+                    });
+                }
+                // The scan reached the end of the log. Its cursor stays at the
+                // last delivered position, before the withheld event, so the
+                // gap ends at a head read after the scan.
+                return Ok(gap(cursor, board_head(backend, bound).await?));
             }
             let mut page = Collect::new(cursor);
             for envelope in &batch.events {

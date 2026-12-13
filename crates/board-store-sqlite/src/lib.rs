@@ -593,8 +593,9 @@ impl SqliteStore {
                 end?;
             }
             tx.commit().map_err(db::error)?;
+            let commit = deadline.check(budget::Step::Commit, armed.connection());
             if !progress {
-                deadline.check(budget::Step::Commit, armed.connection())?;
+                commit?;
             }
             Ok((value, progress))
         })
@@ -1533,7 +1534,7 @@ pub mod test_support {
 
     /// The statement of an item history read, for the plan test.
     pub fn history_sql(newest_first: bool, continuation: bool, since_at: bool) -> String {
-        crate::queries::history_sql(newest_first, continuation, since_at, None)
+        crate::queries::history_sql(newest_first, continuation, since_at)
     }
     pub use rusqlite::Connection;
     pub use rusqlite::hooks::{AuthAction, AuthContext, Authorization};

@@ -100,6 +100,8 @@ pub enum Step {
     SmallSet,
     /// Before each statement of a `stats` read.
     Stats,
+    /// Before each statement and each row of a hosted event scan.
+    EventScan,
     /// After the page's work: its statements and its card decode.
     End,
     /// After the commit, before the result goes back to the caller.
