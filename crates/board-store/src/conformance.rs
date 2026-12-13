@@ -2803,6 +2803,49 @@ pub async fn hosted_event_scan_continuation_contract(store: Arc<dyn Store>) -> C
         );
         assert!(next.continuation.is_none());
     }
+
+    // A continuation that the caller's own later scans evict before its
+    // delivery cursor is bound has no delivery cursor. The page's delivered
+    // durable cursor still resumes the scan.
+    let page = store.events_after_page(&from, &filter, 1).await?;
+    let token = page
+        .continuation
+        .ok_or_else(|| StoreError::Internal("missing event continuation".into()))?;
+    let delivered = page
+        .events
+        .last()
+        .map_or(page.durable_after, |event| Cursor {
+            store_id: store.store_id(),
+            seq: event.seq,
+            tag: event.tag,
+        });
+    let mut crowd = filter.clone();
+    for _ in 0..40 {
+        crowd.boards = vec![visible.board.id, BoardId::new()];
+        assert!(
+            store
+                .events_after_page(&from, &crowd, 1)
+                .await?
+                .continuation
+                .is_some()
+        );
+    }
+    assert!(matches!(
+        store.events_after_page(&token, &filter, 10).await,
+        Err(StoreError::SnapshotRequired)
+    ));
+    assert!(matches!(
+        store.event_delivery_cursor(token, &filter, delivered),
+        Err(StoreError::SnapshotRequired)
+    ));
+    let next = store.events_after_page(&delivered, &filter, 10).await?;
+    assert_eq!(
+        next.events
+            .iter()
+            .map(|event| event.seq)
+            .collect::<Vec<_>>(),
+        vec![visible_events[1]]
+    );
     Ok(())
 }
 

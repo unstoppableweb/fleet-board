@@ -355,7 +355,7 @@ async fn follow<B: Backend>(
             ))
         })
     };
-    let mut cursor = opened.cursor.at(opened.cursor.pos);
+    let mut cursor = opened.cursor.resumed();
     if let Err(end) = sender.active(&cursor, false).await {
         return end;
     }

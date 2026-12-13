@@ -4404,11 +4404,21 @@ impl Board {
                     .event_envelopes(events.iter().map(Arc::as_ref), &filter)
                     .await?;
                 let delivered = events.last().map_or(durable_after, |event| event.cursor);
-                let cursor = continuation
+                let cursor = match continuation
                     .map(|token| self.store.event_delivery_cursor(token, &filter, delivered))
                     .transpose()
-                    .map_err(events_read_error)?
-                    .unwrap_or(delivered);
+                {
+                    Ok(cursor) => cursor.unwrap_or(delivered),
+                    // An evicted continuation: a page that delivered events
+                    // and withheld none resumes after the last one. Any other
+                    // page asks for a snapshot.
+                    Err(StoreError::SnapshotRequired)
+                        if !events.is_empty() && snapshot_required.is_none() =>
+                    {
+                        delivered
+                    }
+                    Err(error) => return Err(events_read_error(error)),
+                };
                 value(&EventBatch {
                     has_more,
                     events,

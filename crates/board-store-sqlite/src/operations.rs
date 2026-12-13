@@ -3491,10 +3491,14 @@ impl SqliteStore {
             };
             let mut page = queries::events(c, cursor, filter, limit, Some(deadline), lookahead)?;
             page.durable_after = durable_after;
-            page.continuation = page
-                .continuation
-                .map(|position| scans.issue(position, durable_after, scope))
-                .transpose()?;
+            // Without a lookahead row the caller reports a continuation as a
+            // deadline stop and never resumes it, so it takes no cache slot.
+            if lookahead {
+                page.continuation = page
+                    .continuation
+                    .map(|position| scans.issue(position, durable_after, scope))
+                    .transpose()?;
+            }
             Ok(page)
         })
         .await

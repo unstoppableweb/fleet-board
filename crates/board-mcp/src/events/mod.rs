@@ -498,6 +498,13 @@ pub(crate) async fn read_page<B: Backend>(
     let full = |count: usize| count >= usize::try_from(limit).unwrap_or(usize::MAX);
     match &request.parsed.subscription {
         Subscription::Board(filter) => {
+            // A head read before the scan: where an open gap ends when its
+            // continuation finds no event up to the end of the log.
+            let before = if cursor.gap_open() {
+                Some(board_head(backend, bound).await?)
+            } else {
+                None
+            };
             let batch = read_as::<_, EventsAfterMethod>(
                 backend,
                 EventsAfterParams {
@@ -528,8 +535,13 @@ pub(crate) async fn read_page<B: Backend>(
             };
             if batch.snapshot_required == Some(true) {
                 if batch.has_more == Some(true) {
+                    // The continuation can fall back to the last delivered
+                    // position, before the withheld event: the gap stays
+                    // open until a later page delivers an event.
                     return Ok(Page {
                         has_more: true,
+                        gaps: vec![(0, cursor.in_gap(batch.cursor))],
+                        next: cursor.in_gap(batch.cursor),
                         ..gap(cursor, batch.cursor)
                     });
                 }
@@ -537,6 +549,16 @@ pub(crate) async fn read_page<B: Backend>(
                 // last delivered position, before the withheld event, so the
                 // gap ends at a head read after the scan.
                 return Ok(gap(cursor, board_head(backend, bound).await?));
+            }
+            if batch.events.is_empty()
+                && let Some(before) = before
+            {
+                let has_more = batch.has_more == Some(true);
+                let mut page = Collect::new(cursor).page(before, has_more);
+                if has_more {
+                    page.next = cursor.in_gap(batch.cursor);
+                }
+                return Ok(page);
             }
             let mut page = Collect::new(cursor);
             for envelope in &batch.events {

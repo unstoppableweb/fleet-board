@@ -8,7 +8,7 @@
 //! it answers, as `/api/v1/rpc` does. The agent's call and wait caps are
 //! shared across its requests.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use axum::body::Body;
@@ -421,6 +421,7 @@ async fn serve_request(
         calls: Arc::clone(&calls),
         hosted_stream,
         unread,
+        wake_scan: Mutex::new(None),
     };
     // Built per request: the server is bound to this request's agent.
     let backend = Mutex::new(Some(backend));
@@ -1079,6 +1080,38 @@ struct HttpBackend {
     hosted_stream: bool,
     /// The reply's unread budget, shared with the guard (R1-D01).
     unread: crate::UnreadBudget,
+    /// The last private position of this stream's wake scan, with the watch,
+    /// the grant snapshot and the grant watch it scans for.
+    wake_scan: Mutex<Option<WakeScan>>,
+}
+
+/// A saved wake scan position.
+struct WakeScan {
+    /// The log watch of the scan.
+    watch: LogWatch,
+    /// The caller's grant snapshot at the start of the scan.
+    grants: Option<HashSet<BoardId>>,
+    /// Registered before that snapshot: the store sets it before a later
+    /// end of any grant of the caller commits.
+    revoked: Option<Arc<AtomicBool>>,
+    /// The private position.
+    position: board_core::Cursor,
+}
+
+impl WakeScan {
+    /// The saved position, for a scan of `watch` with `grants` and no grant
+    /// of the caller ended since the saved scan started.
+    fn resume(
+        &self,
+        watch: &LogWatch,
+        grants: Option<&HashSet<BoardId>>,
+    ) -> Option<board_core::Cursor> {
+        let ended = self
+            .revoked
+            .as_ref()
+            .is_some_and(|revoked| revoked.load(Ordering::Acquire));
+        (self.watch == *watch && self.grants.as_ref() == grants && !ended).then_some(self.position)
+    }
 }
 
 /// What the calls of one `/mcp` request did: a keyed replay, a write (a
@@ -1164,6 +1197,13 @@ impl Drop for ReadsUnlessEnded<'_> {
 }
 
 impl HttpBackend {
+    /// The saved position of this stream's wake scan.
+    fn wake_scan(&self) -> std::sync::MutexGuard<'_, Option<WakeScan>> {
+        self.wake_scan
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     /// A typed read through [`Backend::call`].
     async fn read<M: Method>(&self, params: M::Params) -> Result<M::Result, ApiError> {
         let body = serde_json::from_value(json!({ "method": M::NAME, "params": params }))
@@ -2059,6 +2099,7 @@ impl Backend for HttpBackend {
     async fn log_moved(&self, watch: LogWatch) -> Result<(), ApiError> {
         // The hub is pull-based: a stream that waits here, or that stops
         // reading, never holds up a writer or another subscriber.
+        let key = watch.clone();
         let moved = match watch {
             LogWatch::Board {
                 after,
@@ -2074,24 +2115,72 @@ impl Backend for HttpBackend {
                 let mut filter = self.board.event_filter(boards, &self.auth.actor()).await?;
                 filter.item = item;
                 let mut feed = self.board.store().feed();
-                let mut grants =
-                    if let Some(member) = filter.member.filter(|_| filter.boards.is_empty()) {
-                        Some(
-                            self.board
-                                .store()
-                                .board_memberships(member, &[])
-                                .await
-                                .map_err(wake_error)?,
-                        )
-                    } else {
-                        None
-                    };
-                match self
-                    .board
-                    .store()
-                    .events_after_page(&after, &filter, 1)
-                    .await
-                {
+                // Registered before the grant snapshot, so a later end of a
+                // grant sets it before the end commits.
+                let revoked = if let Some(member) = filter.member {
+                    Some(
+                        self.board
+                            .store()
+                            .watch_event_grants(member, &[])
+                            .await
+                            .map_err(wake_error)?,
+                    )
+                } else {
+                    None
+                };
+                let mut grants = if let Some(member) = filter.member {
+                    Some(
+                        self.board
+                            .store()
+                            .board_memberships(member, &[])
+                            .await
+                            .map_err(wake_error)?,
+                    )
+                } else {
+                    None
+                };
+                // A scan that stops at its deadline inside withheld rows goes
+                // on from its private position: the stream wakes only for a
+                // row that it can read. The stream keeps the position, and
+                // the wake after a heartbeat resumes the scan there while the
+                // grant snapshot is the same and no grant of the caller ended.
+                // Any other wake starts the scan again at the watch's own
+                // position.
+                let saved = self
+                    .wake_scan()
+                    .as_ref()
+                    .and_then(|scan| scan.resume(&key, grants.as_ref()));
+                let mut position = saved.unwrap_or(after);
+                let read = loop {
+                    let read = self
+                        .board
+                        .store()
+                        .events_after_page(&position, &filter, 1)
+                        .await;
+                    match &read {
+                        Ok(board_store::EventScan {
+                            events,
+                            continuation: Some(next),
+                            ..
+                        }) if events.is_empty() => {
+                            position = *next;
+                            *self.wake_scan() = Some(WakeScan {
+                                watch: key.clone(),
+                                grants: grants.clone(),
+                                revoked: revoked.clone(),
+                                position,
+                            });
+                        }
+                        // The cache does not hold the saved position: the
+                        // scan starts again at the watch's own position.
+                        Err(board_store::StoreError::SnapshotRequired) if position != after => {
+                            position = after;
+                            *self.wake_scan() = None;
+                        }
+                        _ => break read,
+                    }
+                };
+                match read {
                     Ok(page) if page.events.is_empty() && page.continuation.is_none() => loop {
                         match feed.recv().await {
                             Ok(event) if filter.matches_access_loss(&event) => break true,
