@@ -922,6 +922,9 @@ fn notify_repoint_refused(
     )
 }
 
+/// The number of due channels a scheduled probe claim reads at a time.
+const PROBE_SCAN_PAGE: i64 = 32;
+
 pub(crate) fn claim_probes(
     m: &mut Mutation<'_>,
     agent: Option<AgentId>,
@@ -931,36 +934,62 @@ pub(crate) fn claim_probes(
         return Ok(Vec::new());
     }
     let agent_id = agent.map(|id| id.to_string());
-    let candidates: Vec<String> = {
-        let mut statement = m.conn.prepare("SELECT c.id FROM delivery_channels c JOIN agents a ON a.id=c.agent WHERE c.active=1 AND c.state='degraded' AND a.state='active' AND (? IS NULL OR c.agent=?) AND (? IS NOT NULL OR c.next_probe_at IS NULL OR c.next_probe_at<=?) ORDER BY c.next_probe_at,c.id").map_err(db::error)?;
-        let rows = statement
-            .query_map(params![agent_id, agent_id, agent_id, m.ctx.now.0], |row| {
-                row.get(0)
-            })
-            .map_err(db::error)?;
-        rows.collect::<std::result::Result<_, _>>()
-            .map_err(db::error)?
+    // The due channels are read in pages, in due order, so a large backlog is
+    // not collected at once. A claimed channel leaves the due set of a
+    // scheduled pass (its next probe is in the future) and a skipped one
+    // stays, so the next page starts after the skipped ones. A pass for one
+    // agent keeps every channel due, so it reads them all in one page (an
+    // agent has few).
+    let page = if agent_id.is_some() {
+        i64::MAX
+    } else {
+        PROBE_SCAN_PAGE
     };
-    // The candidates come in due order with no limit of their own: a channel
-    // that fails the check is skipped and the scan goes on, until `limit`
-    // channels are claimed or no due candidate is left.
     let wanted = usize::try_from(limit).unwrap_or(usize::MAX);
-    let mut probes = Vec::with_capacity(candidates.len().min(wanted));
+    let mut probes = Vec::new();
     let mut skipped = 0_u32;
-    for id in candidates {
-        if probes.len() >= wanted {
-            break;
-        }
-        // A channel whose records do not name it is skipped: the others
-        // still claim, and nothing is written for it.
-        let Ok((mut channel, mut owner)) = health_records(m.conn, &id) else {
-            skipped += 1;
-            continue;
+    'scan: loop {
+        // An id that cannot be read counts as a skipped channel.
+        let candidates: Vec<Option<String>> = {
+            let mut statement = m
+                .conn
+                .prepare("SELECT c.id FROM delivery_channels c JOIN agents a ON a.id=c.agent WHERE c.active=1 AND c.state='degraded' AND a.state='active' AND (? IS NULL OR c.agent=?) AND (? IS NOT NULL OR c.next_probe_at IS NULL OR c.next_probe_at<=?) ORDER BY c.next_probe_at,c.id LIMIT ? OFFSET ?")
+                .map_err(db::error)?;
+            let rows = statement
+                .query_map(
+                    params![
+                        agent_id,
+                        agent_id,
+                        agent_id,
+                        m.ctx.now.0,
+                        page,
+                        i64::from(skipped)
+                    ],
+                    |row| Ok(row.get::<_, String>(0).ok()),
+                )
+                .map_err(db::error)?;
+            rows.collect::<std::result::Result<_, _>>()
+                .map_err(db::error)?
         };
-        channel.next_probe_at = Some(Timestamp(
-            m.ctx.now.0.saturating_add(CHANNEL_PROBE_INTERVAL_MS),
-        ));
-        m.conn
+        let full = i64::try_from(candidates.len()).unwrap_or(i64::MAX) >= page;
+        for candidate in candidates {
+            if probes.len() >= wanted {
+                break 'scan;
+            }
+            // A channel whose records do not name it is skipped: the others
+            // still claim, and nothing is written for it.
+            let Some(id) = candidate else {
+                skipped += 1;
+                continue;
+            };
+            let Ok((mut channel, mut owner)) = health_records(m.conn, &id) else {
+                skipped += 1;
+                continue;
+            };
+            channel.next_probe_at = Some(Timestamp(
+                m.ctx.now.0.saturating_add(CHANNEL_PROBE_INTERVAL_MS),
+            ));
+            m.conn
             .execute(
                 "UPDATE delivery_channels SET next_probe_at=?,data=? WHERE id=? AND active=1 AND state='degraded'",
                 params![
@@ -970,27 +999,31 @@ pub(crate) fn claim_probes(
                 ],
             )
             .map_err(db::error)?;
-        if let Some(current) = owner
-            .delivery_channels
-            .iter_mut()
-            .find(|current| current.id == id)
-        {
-            *current = channel.clone();
+            if let Some(current) = owner
+                .delivery_channels
+                .iter_mut()
+                .find(|current| current.id == id)
+            {
+                *current = channel.clone();
+            }
+            m.conn
+                .execute(
+                    "UPDATE agents SET data=? WHERE id=?",
+                    params![db::encode(&owner)?, owner.id.to_string()],
+                )
+                .map_err(db::error)?;
+            // Probe scheduling is the worker's bookkeeping, like an outbox
+            // row's `next_at` (ARCHITECTURE §5): no event. Events carry no
+            // channel routing anyway, so one would say nothing.
+            probes.push(ProbeClaim {
+                agent: AgentRef::from(&owner),
+                channel,
+                session: owner.harness_ref.unwrap_or_default(),
+            });
         }
-        m.conn
-            .execute(
-                "UPDATE agents SET data=? WHERE id=?",
-                params![db::encode(&owner)?, owner.id.to_string()],
-            )
-            .map_err(db::error)?;
-        // Probe scheduling is the worker's bookkeeping, like an outbox
-        // row's `next_at` (ARCHITECTURE §5): no event. Events carry no
-        // channel routing anyway, so one would say nothing.
-        probes.push(ProbeClaim {
-            agent: AgentRef::from(&owner),
-            channel,
-            session: owner.harness_ref.unwrap_or_default(),
-        });
+        if !full || probes.len() >= wanted {
+            break;
+        }
     }
     if skipped > 0 {
         tracing::warn!(

@@ -1106,6 +1106,7 @@ async fn a_probe_claim_goes_on_past_skipped_channels_to_the_number_asked_for() -
     let bad_second = queued_agent(&store, "probe-bad-second", 76).await?;
     let good_first = queued_agent(&store, "probe-good-first", 77).await?;
     let good_second = queued_agent(&store, "probe-good-second", 78).await?;
+    let good_third = queued_agent(&store, "probe-good-third", 79).await?;
     let conn = Connection::open(&path)?;
     conn.execute("UPDATE delivery_channels SET state='degraded'", [])?;
     for (due, agent) in [
@@ -1113,6 +1114,7 @@ async fn a_probe_claim_goes_on_past_skipped_channels_to_the_number_asked_for() -
         (2, bad_second),
         (3, good_first),
         (4, good_second),
+        (5, good_third),
     ] {
         conn.execute(
             "UPDATE delivery_channels SET next_probe_at=? WHERE agent=?",
@@ -1138,6 +1140,65 @@ async fn a_probe_claim_goes_on_past_skipped_channels_to_the_number_asked_for() -
     let claimed: Vec<_> = probes.iter().map(|probe| probe.agent.id).collect();
     assert_eq!(claimed, vec![good_first, good_second]);
     assert_eq!(skipped_rows(&conn)?, before);
+    // The third sound channel is past the number asked for: it is not touched,
+    // and the next claim takes it.
+    let third_due: Option<i64> = conn.query_row(
+        "SELECT next_probe_at FROM delivery_channels WHERE agent=?",
+        params![good_third.to_string()],
+        |row| row.get(0),
+    )?;
+    assert_eq!(third_due, Some(5));
+    let next = store.claim_channel_probes(Timestamp(10), None, 2).await?;
+    let claimed: Vec<_> = next.iter().map(|probe| probe.agent.id).collect();
+    assert_eq!(claimed, vec![good_third]);
+    store.close().await?;
+    Ok(())
+}
+
+/// A probe claim reads the due channels page by page: damaged channels that
+/// fill more than a page, one with an id that cannot be read, do not keep the
+/// sound channels behind them from being claimed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_probe_claim_goes_on_past_a_page_of_skipped_channels() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("delivery-probe-pages.db");
+    let store = SqliteStore::open(&path)?;
+    let mut bad = Vec::new();
+    for number in 0..34_u8 {
+        bad.push(queued_agent(&store, &format!("probe-page-bad-{number}"), 100 + number).await?);
+    }
+    let good_first = queued_agent(&store, "probe-page-good-first", 150).await?;
+    let good_second = queued_agent(&store, "probe-page-good-second", 151).await?;
+    let conn = Connection::open(&path)?;
+    conn.execute("UPDATE delivery_channels SET state='degraded'", [])?;
+    for (due, agent) in bad.iter().enumerate() {
+        conn.execute(
+            "UPDATE delivery_channels SET next_probe_at=? WHERE agent=?",
+            params![i64::try_from(due)? + 1, agent.to_string()],
+        )?;
+        // Every damaged channel carries the record of a sound one, so its own
+        // id does not match; the first one has an id that is not text.
+        conn.execute(
+            "UPDATE delivery_channels SET data=(SELECT data FROM delivery_channels WHERE agent=?) WHERE agent=?",
+            params![good_first.to_string(), agent.to_string()],
+        )?;
+    }
+    // A hand-damaged database does not keep its references: the id of the
+    // first damaged channel is set to bytes that are not text.
+    conn.execute_batch("PRAGMA foreign_keys=OFF")?;
+    conn.execute(
+        "UPDATE delivery_channels SET id=CAST(x'ff' AS BLOB) WHERE agent=?",
+        params![bad[0].to_string()],
+    )?;
+    for (due, agent) in [(100, good_first), (101, good_second)] {
+        conn.execute(
+            "UPDATE delivery_channels SET next_probe_at=? WHERE agent=?",
+            params![due, agent.to_string()],
+        )?;
+    }
+    let probes = store.claim_channel_probes(Timestamp(200), None, 2).await?;
+    let claimed: Vec<_> = probes.iter().map(|probe| probe.agent.id).collect();
+    assert_eq!(claimed, vec![good_first, good_second]);
     store.close().await?;
     Ok(())
 }
