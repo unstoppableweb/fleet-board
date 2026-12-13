@@ -114,15 +114,18 @@ pub(crate) fn attempt_order(configs: &[tokio_postgres::Config]) -> Vec<&tokio_po
     order
 }
 
-/// The addresses of one host name that an attempt tries, at most, so the
-/// budget of an attempt is known before any lookup (see [`budget`]).
-const MAX_ADDRESSES: usize = 4;
+/// The addresses of one host name that the budget of an attempt counts, so
+/// it is known before any lookup (see [`budget`]). More addresses are tried
+/// while the attempt's deadline allows.
+const BUDGETED_ADDRESSES: usize = 4;
 
 /// The longest connect attempt over `hosts` host entries: one `per_address`
-/// for each host's lookup and for each of its addresses, and one for the
-/// session's setup and checks. No host is looked up before it is reached.
+/// for each host's lookup and for each of [`BUDGETED_ADDRESSES`], and one for
+/// the session's setup and checks. No host is looked up before it is reached.
 pub(crate) fn budget(hosts: usize, per_address: Duration) -> Duration {
-    let steps = hosts.saturating_mul(MAX_ADDRESSES + 1).saturating_add(1);
+    let steps = hosts
+        .saturating_mul(BUDGETED_ADDRESSES + 1)
+        .saturating_add(1);
     per_address.saturating_mul(u32::try_from(steps).unwrap_or(u32::MAX))
 }
 
@@ -145,7 +148,8 @@ fn lookup_ended() {
 /// The addresses of a host name, looked up on a thread of its own. While
 /// [`MAX_LOOKUPS`] lookups run, it first waits for a free slot. It waits for
 /// the slot and the lookup until `until`, and is empty when either comes
-/// late or the lookup fails. A literal address needs no lookup.
+/// late or the lookup fails. No slot is taken at or after `until`. A literal
+/// address needs no lookup.
 fn resolve(name: &str, port: u16, until: Instant) -> Vec<IpAddr> {
     if let Ok(ip) = name.parse() {
         return vec![ip];
@@ -160,7 +164,7 @@ fn resolve(name: &str, port: u16, until: Instant) -> Vec<IpAddr> {
                 .ok()
         })
         .map(|(mut running, _)| {
-            let free = *running < MAX_LOOKUPS;
+            let free = *running < MAX_LOOKUPS && Instant::now() < until;
             if free {
                 *running += 1;
             }
@@ -195,10 +199,9 @@ fn resolve(name: &str, port: u16, until: Instant) -> Vec<IpAddr> {
 }
 
 /// The connect targets of one host entry: a host address or a Unix socket
-/// as it is; a host name once for each of the first [`MAX_ADDRESSES`]
-/// addresses that it resolves to, in the lookup's order (shuffled with
-/// `load_balance_hosts=random`), each with that address as its `hostaddr`
-/// (the name stays for TLS).
+/// as it is; a host name once for each address that it resolves to, in the
+/// lookup's order (shuffled with `load_balance_hosts=random`), each with
+/// that address as its `hostaddr` (the name stays for TLS).
 pub(crate) fn targets(one: &tokio_postgres::Config, until: Instant) -> Vec<tokio_postgres::Config> {
     let name = match one.get_hosts() {
         [Host::Tcp(name)] if one.get_hostaddrs().is_empty() => name,
@@ -209,7 +212,6 @@ pub(crate) fn targets(one: &tokio_postgres::Config, until: Instant) -> Vec<tokio
     if one.get_load_balance_hosts() == LoadBalanceHosts::Random {
         ips.shuffle(&mut rand::rng());
     }
-    ips.truncate(MAX_ADDRESSES);
     ips.into_iter()
         .map(|ip| {
             let mut at = one.clone();
@@ -249,9 +251,10 @@ impl PgClient {
     /// Opens a session on the first address that answers (see [`targets`]).
     /// Each host name's lookup, each address (TCP, TLS, startup and
     /// authentication) and then the session's setup get their own
-    /// `per_address`, and all of them end by `deadline`. With no session,
-    /// `Err(true)` when the last address refused it for the server's
-    /// connection limit (SQLSTATE 53300). Until [`Self::ready`], the session
+    /// `per_address`, and all of them end by `deadline`: no host is looked
+    /// up and no address is tried after it. With no session, `Err(true)` when
+    /// any address refused it for the server's connection limit (SQLSTATE
+    /// 53300). Until [`Self::ready`], the session
     /// ends at the end of its setup time.
     pub(crate) fn connect<T>(
         configs: &[tokio_postgres::Config],
@@ -270,7 +273,9 @@ impl PgClient {
         let mut busy = false;
         let opened = attempt_order(configs)
             .into_iter()
+            .take_while(|_| Instant::now() < deadline)
             .flat_map(|one| targets(one, until()))
+            .take_while(|_| Instant::now() < deadline)
             .find_map(|one| {
                 let runtime = tokio::runtime::Builder::new_current_thread()
                     .enable_all()
@@ -285,7 +290,7 @@ impl PgClient {
                 match runtime.block_on(connect) {
                     Ok(Ok(opened)) => Some((runtime, opened)),
                     failed => {
-                        busy = matches!(&failed, Ok(Err(error))
+                        busy |= matches!(&failed, Ok(Err(error))
                             if error.code() == Some(&SqlState::TOO_MANY_CONNECTIONS));
                         runtime.shutdown_background();
                         None
