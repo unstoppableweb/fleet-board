@@ -3988,38 +3988,36 @@ async fn paused_wake_read(
     held_wake_read(gate.pause_next_wake_scan(), reads, during).await
 }
 
-/// Reads the wake reads from `read` up to the first that finds a row. A
-/// read that reaches the end of the log first is an error.
-async fn found_from(
-    mut read: board_http::test_support::McpWakeRead,
+/// Waits until a wake scan waits at `pause`, armed with
+/// `pause_next_wake_grants` (before its grant watch and its grant
+/// snapshot), drops each earlier wake read, runs `change` while the scan
+/// waits, and checks the first read of the held scan: it starts at the
+/// stream's cursor and finds a row.
+async fn found_after_grant_change(
+    pause: WakePause,
     reads: &mut WakeReads,
+    change: impl Future<Output = TestResult>,
 ) -> TestResult {
     use board_http::test_support::McpWakeOutcome;
-    while read.outcome != McpWakeOutcome::Found {
-        assert_ne!(
-            read.outcome,
-            McpWakeOutcome::End,
-            "the wake scan missed the readable row"
-        );
-        read = next_wake_read(reads).await?;
-    }
+    let first = held_wake_read(pause, reads, change).await?;
+    assert_eq!(
+        (first.from, first.outcome),
+        (first.after, McpWakeOutcome::Found),
+        "the held wake scan did not find the row from the stream's cursor"
+    );
     Ok(())
 }
 
-/// Reads the wake reads after a grant change up to the first that finds a
-/// row. One scan that started before the change can reach the end of the
-/// log first; the next scan starts at the stream's cursor.
-async fn found_from_the_cursor(reads: &mut WakeReads) -> TestResult {
-    use board_http::test_support::McpWakeOutcome;
-    let mut read = next_wake_read(reads).await?;
-    if read.outcome == McpWakeOutcome::End {
-        read = next_wake_read(reads).await?;
-    }
-    assert_eq!(
-        read.from, read.after,
-        "the wake scan did not start at the stream's cursor"
-    );
-    found_from(read, reads).await
+/// The next message of `stream` that `keep` accepts. One bound holds for
+/// the whole wait: heartbeats and other messages count against it.
+async fn next_within(
+    stream: &mut SseStream,
+    limit: Duration,
+    keep: impl Fn(&Value) -> bool,
+) -> TestResult<Value> {
+    tokio::time::timeout(limit, stream.next_where(keep))
+        .await
+        .map_err(|_| "the stream did not send the message in time")?
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -4089,9 +4087,10 @@ async fn assert_idle_stream_settles(heartbeat: Option<Duration>) -> TestResult {
     let (_, stops) = settled?;
     assert!(stops > 0, "the wake scan took {stops} deadline stops");
     let next = event_test_write(&h, "granted").await?;
-    stream
-        .next_where(|message| message["params"]["data"]["cursor"] == next)
-        .await?;
+    next_within(&mut stream, Duration::from_secs(15), |message| {
+        message["params"]["data"]["cursor"] == next
+    })
+    .await?;
     drop(stream);
     h.finish().await
 }
@@ -4102,7 +4101,10 @@ async fn hosted_mcp_wake_scan_restarts_after_a_grant() -> TestResult {
 
     let tuning = board_http::test_support::McpTuning {
         stream_timing: board_mcp::StreamTiming {
-            heartbeat: Duration::from_millis(250),
+            // Longer than any step while a wake scan waits at a pause: a
+            // pause holds only a scan that a heartbeat starts, and the next
+            // heartbeat comes one interval later.
+            heartbeat: Duration::from_secs(2),
             ..board_mcp::StreamTiming::default()
         },
         ..board_http::test_support::McpTuning::default()
@@ -4162,27 +4164,33 @@ async fn hosted_mcp_wake_scan_restarts_after_a_grant() -> TestResult {
         set_query_probe(&h.sqlite, None);
     }
     settled?;
-    // The grant makes the first recount readable; the next wake scan
-    // starts again at the stream's cursor and finds it.
-    assert_eq!(
-        h.rpc_as(
-            false,
-            None,
-            json!({"method":"add_member","params":{"board":"hidden","agent":"event-reader"}}),
-        )
-        .await?
-        .0,
-        StatusCode::OK
-    );
-    let found = found_from_the_cursor(&mut reads).await;
-    let recount = tokio::time::timeout(
-        Duration::from_secs(10),
-        stream.next_where(|message| notification(message) == "notifications/events/event"),
-    )
-    .await;
+    // The grant commits while the next wake scan waits before its grant
+    // snapshot. The grant makes the first recount readable: the scan
+    // starts again at the stream's cursor and finds it at its first read.
     set_query_probe(&h.sqlite, None);
-    found?;
-    let recount = recount.map_err(|_| "the wake did not see the newly granted recount")??;
+    set_query_budget(
+        &h.sqlite,
+        Duration::from_millis(board_core::limits::QUERY_PAGE_BUDGET_MS),
+    );
+    found_after_grant_change(gate.pause_next_wake_grants(), &mut reads, async {
+        assert_eq!(
+            h.rpc_as(
+                false,
+                None,
+                json!({"method":"add_member","params":{"board":"hidden","agent":"event-reader"}}),
+            )
+            .await?
+            .0,
+            StatusCode::OK
+        );
+        Ok(())
+    })
+    .await?;
+    let recount = next_within(&mut stream, Duration::from_secs(15), |message| {
+        notification(message) == "notifications/events/event"
+    })
+    .await
+    .map_err(|_| "the wake did not see the newly granted recount")?;
     assert_eq!(recount["params"]["data"]["kind"], "item_updated");
     drop(stream);
     h.finish().await
@@ -4307,7 +4315,10 @@ async fn hosted_mcp_wake_scan_keeps_the_head_after_the_end_of_the_log() -> TestR
 
     let tuning = board_http::test_support::McpTuning {
         stream_timing: board_mcp::StreamTiming {
-            heartbeat: Duration::from_secs(1),
+            // Longer than any step while a wake scan waits at a pause: a
+            // pause holds only a scan that a heartbeat starts, and the next
+            // heartbeat comes one interval later.
+            heartbeat: Duration::from_secs(3),
             ..board_mcp::StreamTiming::default()
         },
         ..board_http::test_support::McpTuning::default()
@@ -4392,6 +4403,10 @@ async fn hosted_mcp_wake_scan_keeps_the_head_after_the_end_of_the_log() -> TestR
         let mut end_pause = None;
         let next = paused_wake_read(&gate, &mut reads, async {
             set_query_probe(&h.sqlite, Some(Arc::clone(&counted)));
+            set_query_budget(
+                &h.sqlite,
+                Duration::from_millis(board_core::limits::QUERY_PAGE_BUDGET_MS),
+            );
             evict_scan_continuations(&h.sqlite);
             examined.store(0, SeqCst);
             end_pause = Some(gate.pause_next_wake_end());
@@ -4419,27 +4434,37 @@ async fn hosted_mcp_wake_scan_keeps_the_head_after_the_end_of_the_log() -> TestR
             .map_err(|()| "the paused wake scan ended")?;
         // The scan keeps the head that it read before its first read: the
         // next scan starts there, before the appended event, and reads it.
-        let next = paused_wake_read(&gate, &mut reads, async { Ok(()) }).await?;
+        let mut grants_pause = None;
+        let next = paused_wake_read(&gate, &mut reads, async {
+            grants_pause = Some(gate.pause_next_wake_grants());
+            Ok(())
+        })
+        .await?;
         assert_eq!((next.after, next.from, next.outcome), (end.after, head, McpWakeOutcome::End));
 
-        // A new grant: the next wake scan starts at the stream's cursor and
-        // finds the recount that the grant makes readable.
-        assert_eq!(member("add_member").await?.0, StatusCode::OK);
-        found_from_the_cursor(&mut reads).await?;
-        let recount = stream
-            .next_where(|message| notification(message) == "notifications/events/event")
-            .await?;
+        // A new grant commits while the next wake scan waits before its
+        // grant snapshot: that scan starts at the stream's cursor and finds
+        // the recount that the grant makes readable.
+        let pause = grants_pause.take().ok_or("the grant pause is not armed")?;
+        found_after_grant_change(pause, &mut reads, async {
+            assert_eq!(member("add_member").await?.0, StatusCode::OK);
+            Ok(())
+        })
+        .await?;
+        let recount = next_within(&mut stream, Duration::from_secs(15), |message| {
+            notification(message) == "notifications/events/event"
+        })
+        .await?;
         assert_eq!(recount["params"]["data"]["kind"], "item_updated");
         let (end, _) = wake_scan_end(&mut reads).await?;
         let head = h.board.store().head().await?;
-        let next = paused_wake_read(&gate, &mut reads, async { Ok(()) }).await?;
-        assert_eq!((next.after, next.from, next.outcome), (end.after, head, McpWakeOutcome::End));
 
-        // A revoke and a regrant: the scan that reads the head pauses after
-        // its grant snapshot. During the pause the grant ends and a recount
-        // from `hidden` commits. The scan reaches the end of the log and
-        // keeps the head with the ended grant's watch.
-        let mut grants_pause = None;
+        // A revoke and a regrant: the next scan starts at the head that the
+        // last scan kept, and pauses after its grant snapshot. During the
+        // pause the grant ends and a recount from `hidden` commits, and the
+        // pause of the next scan before its grant snapshot is armed. The
+        // scan reaches the end of the log and keeps the head with the ended
+        // grant's watch.
         let paused = paused_wake_read(&gate, &mut reads, async {
             assert_eq!(member("remove_member").await?.0, StatusCode::OK);
             assert_eq!(
@@ -4451,27 +4476,25 @@ async fn hosted_mcp_wake_scan_keeps_the_head_after_the_end_of_the_log() -> TestR
             Ok(())
         })
         .await?;
-        assert_eq!((paused.from, paused.outcome), (head, McpWakeOutcome::End));
-        // The next scan waits before its grant watch and its grant snapshot
-        // until the regrant commits: no scan runs with the smaller grant
-        // set, and the next grant snapshot is the same as the paused
-        // scan's.
-        let pause = grants_pause.ok_or("the grant pause is not armed")?;
-        let release = wake_held(pause, &mut reads).await?;
-        assert_eq!(member("add_member").await?.0, StatusCode::OK);
-        release
-            .send(())
-            .map_err(|()| "the held wake scan ended")?;
-        // Only the ended grant makes the scan start at the stream's cursor.
-        let restart = next_wake_read(&mut reads).await?;
         assert_eq!(
-            restart.from, restart.after,
-            "the wake scan did not start at the stream's cursor"
+            (paused.after, paused.from, paused.outcome),
+            (end.after, head, McpWakeOutcome::End)
         );
-        found_from(restart, &mut reads).await?;
-        let recount = stream
-            .next_where(|message| notification(message) == "notifications/events/event")
-            .await?;
+        // The regrant commits while the next scan waits before its grant
+        // watch and its grant snapshot: no scan runs with the smaller grant
+        // set, and the next grant snapshot is the same as the paused
+        // scan's. Only the ended grant makes that scan start at the
+        // stream's cursor.
+        let pause = grants_pause.take().ok_or("the grant pause is not armed")?;
+        found_after_grant_change(pause, &mut reads, async {
+            assert_eq!(member("add_member").await?.0, StatusCode::OK);
+            Ok(())
+        })
+        .await?;
+        let recount = next_within(&mut stream, Duration::from_secs(15), |message| {
+            notification(message) == "notifications/events/event"
+        })
+        .await?;
         assert_eq!(recount["params"]["data"]["kind"], "item_updated");
         TestResult::Ok(())
     }
