@@ -68,6 +68,27 @@ pub(crate) fn has_control(s: &str) -> bool {
     s.chars().any(char::is_control)
 }
 
+/// Whether a character is a terminal control or a Unicode direction or line control.
+#[must_use]
+pub fn needs_terminal_escape(character: char) -> bool {
+    character.is_control()
+        || matches!(character, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
+/// Escapes controls in untrusted text. The caller emits layout newlines separately.
+#[must_use]
+pub fn escape_terminal_text(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for character in text.chars() {
+        if needs_terminal_escape(character) {
+            escaped.extend(character.escape_default());
+        } else {
+            escaped.push(character);
+        }
+    }
+    escaped
+}
+
 /// Validates single-line text: trimmed, non-empty, at most `max_chars`
 /// characters, no control characters. Returns the trimmed text.
 pub(crate) fn single_line(

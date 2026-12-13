@@ -42,6 +42,11 @@ test("a click opens the task page with a sticky gutter; J/K walk the filtered vi
   await page.getByTestId("page-copy-branch").click();
   expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(`${board}-${tasks[2].item.number}-match-two`);
 
+  // Comments render oldest to newest, with the composer below the feed.
+  await expect(panel(page).getByTestId("comment-body").first()).toHaveText("Comment 0");
+  await expect(panel(page).getByTestId("comment-body").last()).toHaveText("Comment 59");
+  expect((await panel(page).getByTestId("feed").boundingBox())!.y).toBeLessThan((await panel(page).getByTestId("comment-form").boundingBox())!.y);
+
   // Restore the first revision of the description.
   await openFeedGroups(page);
   const toggles = page.getByTestId("revision-toggle");

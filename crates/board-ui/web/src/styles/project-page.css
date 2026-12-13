@@ -4,7 +4,7 @@
    the Activity and Tasks tabs at the lane's width. Colors are tokens; the
    burndown's geometry is its SVG attributes. */
 
-@media (max-width: 900px) {
+@container (max-width: 900px) {
   .item-page .project-page .page-grid {
     grid-template-areas:
       "top"
@@ -29,8 +29,14 @@
   display: none;
 }
 
-.project-panel > .item-section > .comment-form {
-  margin-bottom: var(--space-group);
+.project-panel .activity-item {
+  scroll-margin-bottom: var(--space-inline);
+}
+
+.project-panel .activity-item:focus {
+  outline: 2px solid var(--line-focus);
+  outline-offset: 2px;
+  border-radius: var(--radius-sm);
 }
 
 .project-panel .activity-item > a {

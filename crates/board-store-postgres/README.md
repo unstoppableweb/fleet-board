@@ -1,0 +1,80 @@
+# PostgreSQL workspace schema
+
+This crate migrates and validates the PostgreSQL workspace schema for the
+store, and stages the first part of the PostgreSQL `Store`. It is not wired
+into `boardd` and is not ready for production use until the store wiring
+follow-up lands. It requires
+PostgreSQL 17 and a UTF8 database. Version 5 matches the ported tables of
+SQLite schema 44 and adds the hosted blob state. Upgrades preserve the store
+ID and existing rows.
+
+| Migration | Schema changes |
+| --- | --- |
+| `0001_replica_inputs.sql` | Metadata, agents, events, messages, and inbox events |
+| `0002_operational_tables.sql` | Settings, idempotency, hooks, inbox overflow, and delivery |
+| `0003_boards_and_catalog.sql` | Boards, membership, aliases, statuses, watches, labels, and instruction revisions |
+| `0004_board_slug_triggers.sql` | ASCII-folded slug reservations across boards and aliases. A conflict reports `FB001` (`slug_reserved`). |
+| `0005_items_comments_attachments_wiki.sql` | Item graph, comments, mentions, attachments, blob state and erasure, wiki, and the metadata write lock |
+
+The schema owner (the migrating role) is trusted. The verifier detects
+accidental schema changes that would break the store at runtime. It does not
+defend against a hostile owner. Rules, policies, table access method, and
+inheritance are controlled by the owner.
+
+`open_runtime` uses the same verifier in a read-only transaction. It checks
+one explicit workspace and returns its stored identity. The runtime role
+needs read access to the tables from migrations `0001` through `0004`
+(`agents`, `board_aliases`, `board_members`, `board_watches`, `boards`, `deliveries`,
+`delivery_channels`, `events`, `hook_cursors`, `idempotency`,
+`inbox_events`, `inbox_overflow_items`, `inbox_overflow_topics`,
+`instruction_revisions`, `labels`, `messages`, `meta`, `settings` and
+`statuses`). Grant those tables and the migration `0005` tables below by
+name. Keep `migration_lock`, `board_slug_locks`, and `item_key_locks` private
+to the schema owner. A schema-wide table grant would expose those tables
+and fail verification. The verifier takes `ACCESS SHARE` locks on runtime
+tables before it reads the catalog and metadata, so it sees
+changes from any `ACCESS EXCLUSIVE` lock holder it had to wait for. Each lock
+wait stops after 5 s with a retryable `LockTimeout`. It reads `meta` only from
+the relation that it locked. When the caller gives the expected `store_id`, a
+workspace with another `store_id` is refused. Each refusal has its own
+`RuntimeOpenError` variant (for example `Older`, `Newer`, `SchemaCorrupt`,
+`PermissionDenied` or `StoreIdMismatch`), and no variant holds server text. It
+does not run migrations or require access to the private lock tables.
+
+`PgStore` (crate private; built only with `pg-tests`) opens one writer and
+five readers as the runtime role. `boardd` does not construct it, and this
+staged backend is not ready for production use until its wiring follow-up
+lands. Every session needs the read-write primary,
+passes `open_runtime` with the same `store_id`, and uses the search path
+`pg_catalog, pg_temp`. Grant only the table write privileges the store needs,
+by name: `INSERT` only (append-only) on `events` and `instruction_revisions`;
+`INSERT` and `UPDATE` on `agents`, `boards` and `settings` (including row
+locking on the write-lock row); `INSERT` and `DELETE` on `board_aliases` and
+`idempotency`; and `INSERT`, `UPDATE` and `DELETE` on `board_members`,
+`board_watches`, `labels` and `statuses`.
+
+Pin `log_parameter_max_length = 0` and `debug_print_plan = off`
+(and `auto_explain.log_min_duration = -1` when that module is loaded) with
+`ALTER ROLE` or `ALTER DATABASE`; a session refuses a configuration-file
+value, because a reload can change it. Store errors
+hold the SQLSTATE only, server notices are dropped, and the driver's debug
+log shows each bind value as `<hidden>`.
+
+Migration `0005` runtime privileges are listed below. Revision tables
+permit inserts and deletion for retention. The erasure ledger permits a
+generation update after the worker rechecks the state and references.
+The runtime role has `SELECT` access on `meta`. Migration, administrative
+metadata edits, and wiki path writes use a shared settings lock. The
+migration takes it before the table DDL.
+
+Wiki path lookups use the board ID and `left(path, 256)` as index keys.
+Check the full path for equality and order results by the full path. The
+path trigger reports SQLSTATE `23505` for a duplicate. Both wiki Markdown
+columns accept validated UTF-8 bytes as `bytea`.
+
+| Privileges | Tables |
+| --- | --- |
+| `SELECT, INSERT, UPDATE, DELETE` | `attachments`, `blob_erasures`, `comments`, `item_relations`, `item_subscribers`, `items` |
+| `SELECT, INSERT, UPDATE` | `blob_states`, `mention_events`, `mention_sources`, `wiki_pages`, `wiki_vault_usage` |
+| `SELECT, INSERT, DELETE` | `comment_reaction_notices`, `comment_reactions`, `comment_revisions`, `comment_thread_participants`, `item_description_revisions`, `item_fields`, `item_labels`, `item_links`, `item_pull_requests`, `mentions`, `task_deps`, `wiki_revisions` |
+| `SELECT, INSERT` | `blob_erasure_sources`, `item_aliases`, `item_key_aliases` |

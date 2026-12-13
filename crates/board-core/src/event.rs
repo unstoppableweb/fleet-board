@@ -7,7 +7,7 @@ use crate::attachment::Attachment;
 use crate::board::{BoardChange, BoardRole, BoardSlug, BoardSummary};
 use crate::comment::{Comment, ReactionName};
 use crate::cursor::{Cursor, EventTag, Seq};
-use crate::id::{AgentId, BoardId, CommentId, LabelId, ProjectId, StatusId, TaskId};
+use crate::id::{AgentId, BoardId, CommentId, LabelId, ProjectId, StatusId, TaskId, WikiPageId};
 use crate::input::StatusMessage;
 use crate::item::{ItemBoard, ItemCard, ItemId, ItemTitle, Priority, RelatedItem, Relation};
 use crate::label::{Label, LabelName};
@@ -59,6 +59,174 @@ pub struct Event {
     pub redacted: bool,
     #[serde(flatten)]
     pub body: EventBody,
+}
+
+impl Event {
+    /// Board access required to send this event, including boards named by
+    /// structured links and moves. Empty for daemon-wide events and private
+    /// dependency recounts.
+    #[must_use]
+    pub fn board_scope(&self) -> Vec<BoardId> {
+        self.body.board_scope(self.board)
+    }
+}
+
+impl EventBody {
+    /// Board access required to send this payload and its owning board.
+    #[must_use]
+    pub fn board_scope(&self, board: Option<BoardId>) -> Vec<BoardId> {
+        let Some(board) = board else {
+            return Vec::new();
+        };
+        let mut boards = vec![board];
+        if self.is_dependency_recount() {
+            let Self::ItemUpdated {
+                dependency_recount_boards,
+                ..
+            } = self
+            else {
+                return Vec::new();
+            };
+            if dependency_recount_boards.is_empty() {
+                return Vec::new();
+            }
+            boards.extend(dependency_recount_boards.iter().copied());
+        }
+        let changes = match self {
+            EventBody::ItemBoardChanged {
+                from, to, changes, ..
+            } => {
+                boards.extend([from.board_id, to.board_id]);
+                changes.as_slice()
+            }
+            EventBody::RelationsChanged { added, removed, .. } => {
+                boards.extend(
+                    added
+                        .iter()
+                        .chain(removed.iter())
+                        .map(|link| link.item.board_id),
+                );
+                &[]
+            }
+            EventBody::ItemMoved {
+                changes,
+                cleared_relation,
+                ..
+            }
+            | EventBody::ItemClaimed {
+                changes,
+                cleared_relation,
+                ..
+            }
+            | EventBody::ItemReleased {
+                changes,
+                cleared_relation,
+                ..
+            } => {
+                if let Some(relation) = cleared_relation {
+                    boards.push(relation.canonical.board_id);
+                    boards.extend(
+                        relation
+                            .repointed
+                            .iter()
+                            .flat_map(|link| [link.dependent.board_id, link.to.board_id]),
+                    );
+                }
+                changes.as_deref().unwrap_or_default()
+            }
+            EventBody::ItemCreated { changes, .. }
+            | EventBody::ItemUpdated { changes, .. }
+            | EventBody::CommentAdded { changes, .. }
+            | EventBody::CommentEdited { changes, .. } => changes.as_deref().unwrap_or_default(),
+            _ => &[],
+        };
+        for change in changes {
+            match change {
+                ItemChange::ProjectId { from, to } | ItemChange::ParentId { from, to } => {
+                    boards.extend(
+                        from.iter()
+                            .chain(to.iter())
+                            .filter_map(|item| item.board.as_ref().map(|board| board.id)),
+                    );
+                }
+                ItemChange::Board { from, to } => boards.extend([from.board_id, to.board_id]),
+                ItemChange::Dependencies { added, removed }
+                | ItemChange::Dependents { added, removed } => {
+                    boards.extend(
+                        added
+                            .iter()
+                            .chain(removed.iter())
+                            .filter_map(|item| item.board.as_ref().map(|board| board.id)),
+                    );
+                }
+                ItemChange::Relations {
+                    added,
+                    removed,
+                    repointed,
+                } => {
+                    boards.extend(
+                        added
+                            .iter()
+                            .chain(removed.iter())
+                            .map(|link| link.item.board_id),
+                    );
+                    boards.extend(repointed.iter().map(|item| item.board_id));
+                }
+                _ => {}
+            }
+        }
+        if let Some(card) = self.card() {
+            boards.push(card.board_id);
+            boards.extend(card.duplicate_of.iter().map(|item| item.board_id));
+        }
+        match self {
+            EventBody::AttachmentAdded { attachment, .. }
+            | EventBody::AttachmentRemoved { attachment, .. } => boards.push(attachment.board_id),
+            EventBody::CommentAdded { comment, .. }
+            | EventBody::CommentEdited { comment, .. }
+            | EventBody::ThreadResolved { root: comment }
+            | EventBody::ThreadReopened { root: comment } => {
+                boards.extend(
+                    comment
+                        .attachments
+                        .iter()
+                        .map(|attachment| attachment.board_id),
+                );
+            }
+            _ => {}
+        }
+        boards.sort_unstable();
+        boards.dedup();
+        boards
+    }
+
+    /// Whether only the derived dependency counts changed.
+    #[must_use]
+    pub fn is_dependency_recount(&self) -> bool {
+        matches!(self, Self::ItemUpdated { fields, changes, dependency_recount_boards, .. }
+            if !dependency_recount_boards.is_empty()
+                || (!fields.is_empty()
+                    && fields.iter().all(|field| matches!(field.as_str(), "dep_count" | "open_deps"))
+                    && changes.as_ref().is_none_or(Vec::is_empty)))
+    }
+
+    fn card(&self) -> Option<&ItemCard> {
+        match self {
+            EventBody::ItemBoardChanged { item, .. }
+            | EventBody::ItemCreated { item, .. }
+            | EventBody::ItemUpdated { item, .. }
+            | EventBody::ItemMoved { item, .. }
+            | EventBody::ItemClaimed { item, .. }
+            | EventBody::ItemReleased { item, .. }
+            | EventBody::OwnerChanged { item, .. }
+            | EventBody::SubscribersChanged { item, .. }
+            | EventBody::DescriptionRevisionsPurged { item }
+            | EventBody::AttachmentAdded { item, .. }
+            | EventBody::AttachmentRemoved { item, .. } => Some(item),
+            EventBody::RelationsChanged { item, .. } => item.as_ref(),
+            _ => None,
+        }
+    }
 }
 
 /// Authority that made a change on behalf of the recorded actor.
@@ -508,6 +676,20 @@ pub enum RelationChangeReason {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "data", rename_all = "snake_case")]
 pub enum EventBody {
+    /// A wiki page was created, without recording its path or text.
+    WikiPageCreated {
+        /// Stable page identity.
+        page_id: WikiPageId,
+        /// Initial revision.
+        revision: u64,
+    },
+    /// A wiki page's content changed, without recording its path or text.
+    WikiPageUpdated {
+        /// Stable page identity.
+        page_id: WikiPageId,
+        /// New current revision.
+        revision: u64,
+    },
     /// A board was created.
     BoardCreated {
         /// Event-safe board metadata, excluding instructions text.
@@ -671,6 +853,9 @@ pub enum EventBody {
         /// activity details were introduced.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         changes: Option<Vec<ItemChange>>,
+        /// Boards involved in the dependency change that caused this recount.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        dependency_recount_boards: Vec<BoardId>,
     },
     /// An item changed status or position.
     ItemMoved {
@@ -966,6 +1151,10 @@ pub enum EventBody {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EventKind {
+    /// A wiki page was created.
+    WikiPageCreated,
+    /// A wiki page's content changed.
+    WikiPageUpdated,
     /// `board_created`
     BoardCreated,
     /// `board_updated`
@@ -1055,7 +1244,7 @@ pub enum EventKind {
 
 impl EventKind {
     /// Every event kind understood by this build.
-    pub const ALL: [Self; 41] = [
+    pub const ALL: [Self; 43] = [
         Self::BoardCreated,
         Self::BoardUpdated,
         Self::BoardDeleted,
@@ -1097,6 +1286,8 @@ impl EventKind {
         Self::CommentRevisionsPurged,
         Self::ReactionAdded,
         Self::ReactionRemoved,
+        Self::WikiPageCreated,
+        Self::WikiPageUpdated,
     ];
 
     /// Wire spelling.
@@ -1136,6 +1327,8 @@ impl EventKind {
             Self::ReactionAdded => "reaction_added",
             Self::ReactionRemoved => "reaction_removed",
             Self::AttachmentAdded => "attachment_added",
+            Self::WikiPageCreated => "wiki_page_created",
+            Self::WikiPageUpdated => "wiki_page_updated",
             Self::AttachmentRemoved => "attachment_removed",
             Self::LabelCreated => "label_created",
             Self::LabelUpdated => "label_updated",
@@ -1194,6 +1387,8 @@ impl EventBody {
             Self::ReactionAdded { .. } => EventKind::ReactionAdded,
             Self::ReactionRemoved { .. } => EventKind::ReactionRemoved,
             Self::AttachmentAdded { .. } => EventKind::AttachmentAdded,
+            Self::WikiPageCreated { .. } => EventKind::WikiPageCreated,
+            Self::WikiPageUpdated { .. } => EventKind::WikiPageUpdated,
             Self::AttachmentRemoved { .. } => EventKind::AttachmentRemoved,
             Self::LabelCreated { .. } => EventKind::LabelCreated,
             Self::LabelUpdated { .. } => EventKind::LabelUpdated,
@@ -1434,6 +1629,7 @@ mod tests {
                 item: item.clone(),
                 fields: vec!["title".to_owned()],
                 changes: None,
+                dependency_recount_boards: Vec::new(),
             },
             EventBody::ItemClaimed {
                 item: item.clone(),

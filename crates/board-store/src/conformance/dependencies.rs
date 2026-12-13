@@ -116,7 +116,7 @@ pub async fn dependencies_contract(store: Arc<dyn Store>) -> CaseResult {
     assert_eq!(added.value.item.dep_count, Some(2));
     assert!(added.events.iter().any(|event| matches!(
         &event.body,
-        EventBody::ItemUpdated { item, fields, changes: Some(changes) }
+        EventBody::ItemUpdated { item, fields, changes: Some(changes), .. }
             if item.id == dependent.id
                 && fields.contains(&"dependencies".to_owned())
                 && changes.iter().any(|change| matches!(change,
@@ -496,7 +496,7 @@ pub async fn cross_board_dependency_contract(store: Arc<dyn Store>) -> CaseResul
     )));
     assert!(created.events.iter().any(|event| matches!(
         &event.body,
-        EventBody::ItemUpdated { item, fields, changes: Some(changes) }
+        EventBody::ItemUpdated { item, fields, changes: Some(changes), .. }
             if item.id == blocker.id
                 && item.version == blocker.version + 1
                 && event.board == Some(blocker_board.board.id)
@@ -572,7 +572,7 @@ pub async fn cross_board_dependency_contract(store: Arc<dyn Store>) -> CaseResul
     )));
     assert!(removed.events.iter().any(|event| matches!(
         &event.body,
-        EventBody::ItemUpdated { item, fields, changes: Some(changes) }
+        EventBody::ItemUpdated { item, fields, changes: Some(changes), .. }
             if item.id == blocker.id
                 && item.version == blocker_detail.card.version + 1
                 && fields == &["dependents"]
@@ -599,7 +599,7 @@ pub async fn cross_board_dependency_contract(store: Arc<dyn Store>) -> CaseResul
         .await?;
     assert!(added.events.iter().any(|event| matches!(
         &event.body,
-        EventBody::ItemUpdated { item, fields, changes: Some(changes) }
+        EventBody::ItemUpdated { item, fields, changes: Some(changes), .. }
             if item.id == blocker.id
                 && fields == &["dependents"]
                 && changes.iter().any(|change| matches!(change,
@@ -607,6 +607,100 @@ pub async fn cross_board_dependency_contract(store: Arc<dyn Store>) -> CaseResul
                         if added.iter().any(|snapshot| snapshot.id == dependent.id)
                             && removed.is_empty()))
     )));
+    let destination = make_board(&store, "cross-deps-recount-destination", 3).await?;
+    let canonical = make_item(&store, destination.board.id, None, "Canonical task", 3)
+        .await?
+        .item;
+    let before = store.get_item(dependent.id).await?.value.card.version;
+    let admin = WriteCtx {
+        actor: board_core::ActorRef::LocalAdmin,
+        ..at(4)
+    };
+    store.set_admin_grants_only(true);
+    let moved = store
+        .move_item_board(
+            &admin,
+            blocker.id,
+            destination.board.id,
+            Some(board_core::StatusRef::Id(destination.task_statuses[5].id)),
+            None,
+            None,
+            Precondition::default(),
+            u64::MAX,
+        )
+        .await?;
+    let recount = moved
+        .events
+        .iter()
+        .find(|event| event.item == Some(dependent.id) && event.body.is_dependency_recount())
+        .ok_or_else(|| StoreError::Internal("missing cross-board recount".into()))?;
+    let mut scope = vec![
+        blocker_board.board.id,
+        dependent_board.board.id,
+        destination.board.id,
+    ];
+    scope.sort_unstable();
+    assert_eq!(
+        store.get_item(dependent.id).await?.value.card.version,
+        before
+    );
+    assert_eq!(recount.board_scope(), scope);
+    store
+        .move_item_board(
+            &admin,
+            blocker.id,
+            blocker_board.board.id,
+            Some(board_core::StatusRef::Id(blocker_board.task_statuses[0].id)),
+            None,
+            None,
+            Precondition::default(),
+            u64::MAX,
+        )
+        .await?;
+    let author = at(4);
+    let author = WriteCtx {
+        actor: board_core::ActorRef::LocalAdminOnBehalfOf {
+            agent: author
+                .actor
+                .as_agent()
+                .ok_or(StoreError::Unauthorized)?
+                .clone(),
+        },
+        ..author
+    };
+    let marked = store
+        .mark_duplicate(
+            &author,
+            blocker.id,
+            canonical.id,
+            board_core::input::MarkDuplicate {
+                repoint_deps: false,
+                message: None,
+                precondition: Precondition::default(),
+            },
+        )
+        .await?;
+    let reopened = store
+        .move_item(
+            &author,
+            blocker.id,
+            MoveTo {
+                status: blocker_board.task_statuses[0].id,
+                position: Position::Bottom,
+            },
+            None,
+            Precondition::default(),
+        )
+        .await?;
+    for events in [marked.events, reopened.events] {
+        let recount = events
+            .iter()
+            .find(|event| event.item == Some(dependent.id) && event.body.is_dependency_recount())
+            .ok_or_else(|| StoreError::Internal("missing duplicate recount".into()))?;
+        assert_eq!(recount.board_scope(), scope);
+    }
+    store.set_admin_grants_only(false);
+
     let done_status = blocker_board.task_statuses[5].id;
     store
         .move_item(
@@ -708,7 +802,7 @@ pub async fn cross_board_dependency_contract(store: Arc<dyn Store>) -> CaseResul
         .await?;
     assert!(dependent_delete.events.iter().any(|event| matches!(
         &event.body,
-        EventBody::ItemUpdated { item, fields, changes: Some(changes) }
+        EventBody::ItemUpdated { item, fields, changes: Some(changes), .. }
             if item.id == blocker.id
                 && fields == &["dependents"]
                 && changes.iter().any(|change| matches!(change,
@@ -797,7 +891,7 @@ pub async fn cross_board_dependency_contract(store: Arc<dyn Store>) -> CaseResul
         .await?;
     assert!(deleted.events.iter().any(|event| matches!(
         &event.body,
-        EventBody::ItemUpdated { item, fields, changes: Some(changes) }
+        EventBody::ItemUpdated { item, fields, changes: Some(changes), .. }
             if item.id == deleted_dependency_user.id
                 && fields.contains(&"dependencies".to_owned())
                 && changes.iter().any(|change| matches!(change,
@@ -871,7 +965,7 @@ pub async fn cross_board_dependency_contract(store: Arc<dyn Store>) -> CaseResul
     let board_deleted = store.delete_board(&ctx, doomed_board.board.id).await?;
     assert!(board_deleted.events.iter().any(|event| matches!(
         &event.body,
-        EventBody::ItemUpdated { item, fields, changes: Some(changes) }
+        EventBody::ItemUpdated { item, fields, changes: Some(changes), .. }
             if item.id == outside_dependent.id
                 && fields.contains(&"dependencies".to_owned())
                 && fields.contains(&"open_deps".to_owned())
@@ -885,7 +979,7 @@ pub async fn cross_board_dependency_contract(store: Arc<dyn Store>) -> CaseResul
     )));
     assert!(board_deleted.events.iter().any(|event| matches!(
         &event.body,
-        EventBody::ItemUpdated { item, fields, changes: Some(changes) }
+        EventBody::ItemUpdated { item, fields, changes: Some(changes), .. }
             if item.id == outside_blocker.id
                 && item.version == outside_blocker_before.card.version + 1
                 && fields == &["dependents"]
@@ -1177,7 +1271,7 @@ pub async fn dependency_counter_maintenance_contract(store: Arc<dyn Store>) -> C
             &ctx,
             ClaimNext {
                 board: board.board.id,
-                owner: actor_id,
+                owner: board_core::ClaimNextOwner::Unowned(actor_id),
                 from: vec![backlog],
                 to_status: Some(active),
                 project: None,
@@ -1477,7 +1571,7 @@ pub async fn dependency_counter_maintenance_contract(store: Arc<dyn Store>) -> C
     assert_eq!(deleted_dependent.card.dep_count, None);
     assert!(deletion.events.iter().any(|event| matches!(
         &event.body,
-        EventBody::ItemUpdated { item, fields, changes: Some(changes) }
+        EventBody::ItemUpdated { item, fields, changes: Some(changes), .. }
             if item.id == deletion_dependent.id
                 && fields.contains(&"open_deps".to_owned())
                 && fields.contains(&"dep_count".to_owned())
@@ -1772,7 +1866,7 @@ pub async fn claim_next_dependencies_contract(store: Arc<dyn Store>) -> CaseResu
                     },
                     ClaimNext {
                         board: board.board.id,
-                        owner,
+                        owner: board_core::ClaimNextOwner::Unowned(owner),
                         from: vec![queued],
                         to_status: Some(board.task_statuses[2].id),
                         project: None,

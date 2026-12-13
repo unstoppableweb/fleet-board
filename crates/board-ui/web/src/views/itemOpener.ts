@@ -21,6 +21,8 @@ export type ItemLayout = "page" | "peek";
 export interface PageWalk {
   key: Accessor<string | null>;
   order: () => Iterable<string>;
+  /** Keep the selected row for stepping but hide its ordinal. */
+  anchorOnly?: Accessor<boolean>;
   card: (id: string) => Openable | undefined;
   open: (item: Openable) => void;
 }
