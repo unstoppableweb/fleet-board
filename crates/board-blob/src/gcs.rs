@@ -16,9 +16,15 @@
 //! logs nothing, and its errors carry fixed text only: never the bearer
 //! token, a URL, a response body or the text of an I/O error.
 
+#[cfg(unix)]
+use std::os::unix::fs::FileExt;
+#[cfg(windows)]
+use std::os::windows::fs::FileExt;
 use std::{
     collections::HashSet,
-    fmt, io,
+    fmt,
+    fs::File as StdFile,
+    io,
     net::{IpAddr, Ipv4Addr},
     path::PathBuf,
     sync::Arc,
@@ -26,7 +32,7 @@ use std::{
 };
 
 use async_trait::async_trait;
-use futures::stream;
+use futures::{Stream, TryStreamExt, pin_mut, stream};
 use reqwest::{
     Client, ClientBuilder, Method, RequestBuilder, Response, StatusCode,
     header::{CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, DATE},
@@ -37,13 +43,12 @@ use serde::{
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use tempfile::NamedTempFile;
 use tokio::{
     fs::File,
-    io::{AsyncRead, AsyncReadExt, AsyncSeekExt, AsyncWriteExt, SeekFrom},
+    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
     sync::Mutex,
 };
-use tokio_util::io::{ReaderStream, StreamReader};
+use tokio_util::io::StreamReader;
 use url::{Host, Url};
 
 use crate::{
@@ -134,12 +139,13 @@ const METADATA_TOKEN_PATH: &str = "computeMetadata/v1/instance/service-accounts/
 const METADATA_FLAVOR: &str = "metadata-flavor";
 const MAX_TOKEN_REPLY: usize = 8 * 1024;
 const TOKEN_REFRESH_MARGIN: Duration = Duration::from_secs(30);
+const TOKEN_FAILURE_COOLDOWN: Duration = Duration::from_secs(1);
 
 /// Refreshes credentials for the instance's default GCP service account.
 pub struct GcpMetadataTokenProvider {
     client: Client,
     endpoint: Url,
-    cached: Mutex<Option<CachedToken>>,
+    cached: Mutex<TokenCache>,
 }
 
 impl fmt::Debug for GcpMetadataTokenProvider {
@@ -152,6 +158,19 @@ impl fmt::Debug for GcpMetadataTokenProvider {
 struct CachedToken {
     token: Arc<str>,
     refresh_at: Instant,
+    expires_at: Instant,
+}
+
+#[derive(Default)]
+struct TokenCache {
+    current: Option<CachedToken>,
+    retry_at: Option<Instant>,
+}
+
+impl TokenCache {
+    fn valid_at(&self, now: Instant) -> Option<&CachedToken> {
+        self.current.as_ref().filter(|token| now < token.expires_at)
+    }
 }
 
 #[derive(Deserialize)]
@@ -194,7 +213,7 @@ impl GcpMetadataTokenProvider {
         Ok(Self {
             client,
             endpoint,
-            cached: Mutex::new(None),
+            cached: Mutex::default(),
         })
     }
 
@@ -227,13 +246,18 @@ impl GcpMetadataTokenProvider {
         }
         let lifetime = Duration::from_secs(reply.expires_in);
         let margin = TOKEN_REFRESH_MARGIN.min(lifetime / 2);
-        let refresh_at = started
-            .checked_add(lifetime.saturating_sub(margin))
-            .filter(|_| lifetime > started.elapsed())
-            .ok_or_else(|| unavailable("the metadata server sent an invalid token lifetime"))?;
+        let invalid_lifetime = || unavailable("the metadata server sent an invalid token lifetime");
+        let expires_at = started
+            .checked_add(lifetime)
+            .filter(|expiry| *expiry > Instant::now())
+            .ok_or_else(invalid_lifetime)?;
+        let refresh_at = expires_at
+            .checked_sub(margin)
+            .ok_or_else(invalid_lifetime)?;
         Ok(CachedToken {
             token: Arc::from(reply.access_token),
             refresh_at,
+            expires_at,
         })
     }
 }
@@ -242,26 +266,53 @@ impl GcpMetadataTokenProvider {
 impl BearerTokenProvider for GcpMetadataTokenProvider {
     async fn token(&self, rejected: Option<&Arc<str>>) -> Result<Arc<str>, BlobError> {
         // One task holds the refresh lock for the bounded token request.
-        let mut cached = self.cached.lock().await;
-        if let Some(current) = cached.as_ref()
-            && current.refresh_at > Instant::now()
-            && rejected.is_none_or(|rejected| !Arc::ptr_eq(rejected, &current.token))
+        let mut cache = self.cached.lock().await;
+        cache
+            .current
+            .take_if(|current| rejected.is_some_and(|rejected| *rejected == current.token));
+        let now = Instant::now();
+        if let Some(current) = cache.valid_at(now)
+            && (rejected.is_some() || now < current.refresh_at)
         {
             return Ok(Arc::clone(&current.token));
         }
-        *cached = None;
-        let current = self.fetch().await?;
-        let token = Arc::clone(&current.token);
-        *cached = Some(current);
-        Ok(token)
+        if cache.retry_at.is_some_and(|retry_at| now < retry_at) {
+            return cache.valid_at(now).map_or_else(
+                || Err(unavailable("the metadata token refresh is in cooldown")),
+                |current| Ok(Arc::clone(&current.token)),
+            );
+        }
+        let result = self.fetch().await.and_then(|current| {
+            if rejected.is_some_and(|rejected| *rejected == current.token) {
+                return Err(unavailable("the metadata server returned a rejected token"));
+            }
+            Ok(current)
+        });
+        match result {
+            Ok(current) => {
+                let token = Arc::clone(&current.token);
+                cache.current = Some(current);
+                cache.retry_at = None;
+                Ok(token)
+            }
+            Err(error) => {
+                let now = Instant::now();
+                cache.retry_at = now.checked_add(TOKEN_FAILURE_COOLDOWN);
+                cache
+                    .valid_at(now)
+                    .map_or(Err(error), |current| Ok(Arc::clone(&current.token)))
+            }
+        }
     }
 }
+
+const STAGING_CHUNK: usize = 8 * 1024;
 
 struct GcsStaged {
     endpoint: Url,
     bucket: String,
     workspace: WorkspaceId,
-    file: NamedTempFile,
+    file: Arc<StdFile>,
     crc32c: u32,
 }
 
@@ -566,10 +617,14 @@ impl GcsBlobStore {
         if token == replacement {
             return Ok(response);
         }
+        let request = make_request().await?;
+        let current = provider.token(None).await.map_err(token_error)?;
+        if token == current {
+            return Ok(response);
+        }
         drop(response);
-        make_request()
-            .await?
-            .bearer_auth(&*replacement)
+        request
+            .bearer_auth(&*current)
             .send()
             .await
             .map_err(transport)
@@ -762,21 +817,20 @@ impl BlobStore for GcsBlobStore {
         max_bytes: u64,
     ) -> Result<Staged, BlobError> {
         let directory = self.config.staging_dir.clone();
-        let staged = tokio::task::spawn_blocking(move || match directory {
-            Some(directory) => NamedTempFile::new_in(directory),
-            None => NamedTempFile::new(),
+        let file = tokio::task::spawn_blocking(move || match directory {
+            Some(directory) => tempfile::tempfile_in(directory),
+            None => tempfile::tempfile(),
         })
         .await
         .map_err(|_| unavailable("blob staging task failed"))?
         .map_err(|_| unavailable("blob staging file creation failed"))?;
-        let (file, path) = staged.into_parts();
         let mut file = File::from_std(file);
         let mut reader = body.take(max_bytes.saturating_add(1));
         let mut hasher = Sha256::new();
         let mut crc32c = !0_u32;
         let mut size = 0_u64;
         let mut head = Vec::with_capacity(512);
-        let mut buffer = [0_u8; 8 * 1024];
+        let mut buffer = [0_u8; STAGING_CHUNK];
         loop {
             let read = reader
                 .read(&mut buffer)
@@ -805,7 +859,7 @@ impl BlobStore for GcsBlobStore {
             endpoint: self.config.endpoint.clone(),
             bucket: self.config.bucket.clone(),
             workspace: self.config.workspace.clone(),
-            file: NamedTempFile::from_parts(file.into_std().await, path),
+            file: Arc::new(file.into_std().await),
             crc32c: !crc32c,
         };
         Ok(Staged::new(size, sha256, head, staged))
@@ -846,21 +900,18 @@ impl BlobStore for GcsBlobStore {
             .append_pair("name", &name)
             .append_pair("ifGenerationMatch", "0")
             .append_pair("fields", "name,generation,size,crc32c");
-        let file = Arc::new(file);
         let response = self
             .send_with(|| {
                 let (file, blob, url) = (Arc::clone(&file), &blob, url.clone());
                 async move {
-                    let reader = verified_stage(file, blob).await?;
+                    verify_stage(Arc::clone(&file), blob).await?;
                     self.check_permanent_erasure().await.map_err(retryable)?;
                     Ok(self
                         .client
                         .post(url)
                         .header(CONTENT_TYPE, "application/octet-stream")
                         .header(CONTENT_LENGTH, size)
-                        .body(reqwest::Body::wrap_stream(ReaderStream::new(
-                            reader.take(size),
-                        ))))
+                        .body(reqwest::Body::wrap_stream(staged_chunks(file, size))))
                 }
             })
             .await?;
@@ -1375,36 +1426,65 @@ fn modification_time<'de, D: Deserializer<'de>>(input: D) -> Result<SystemTime, 
     time.ok_or_else(|| de::Error::custom("invalid object modification time"))
 }
 
-/// Reopens the same private file for each attempt and checks its size and
-/// digest before returning a reader at byte zero.
-async fn verified_stage(file: Arc<NamedTempFile>, blob: &BlobRef) -> Result<File, BlobError> {
-    let file = tokio::task::spawn_blocking(move || file.reopen())
+/// Reads from byte zero with an independent offset for each stream.
+fn staged_chunks(file: Arc<StdFile>, limit: u64) -> impl Stream<Item = io::Result<Vec<u8>>> {
+    stream::try_unfold((file, 0_u64), move |(file, offset)| async move {
+        if offset == limit {
+            return Ok(None);
+        }
+        let count = usize::try_from(limit - offset)
+            .unwrap_or(usize::MAX)
+            .min(STAGING_CHUNK);
+        let (file, bytes) = tokio::task::spawn_blocking(move || {
+            let mut bytes = vec![0; count];
+            let read = loop {
+                #[cfg(unix)]
+                let result = file.read_at(&mut bytes, offset);
+                #[cfg(windows)]
+                let result = file.seek_read(&mut bytes, offset);
+                match result {
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                    result => break result?,
+                }
+            };
+            bytes.truncate(read);
+            Ok::<_, io::Error>((file, bytes))
+        })
         .await
-        .map_err(|_| unavailable("blob staging task failed"))?
-        .map_err(|_| unavailable("blob staging file reopen failed"))?;
-    let mut reader = File::from_std(file).take(blob.size.saturating_add(1));
+        .map_err(|_| io::Error::other("blob staging task failed"))??;
+        if bytes.is_empty() {
+            return Ok(None);
+        }
+        let next = offset + bytes.len() as u64;
+        Ok(Some((bytes, (file, next))))
+    })
+}
+
+async fn verify_stage(file: Arc<StdFile>, blob: &BlobRef) -> Result<(), BlobError> {
+    let chunks = staged_chunks(file, blob.size.saturating_add(1));
+    pin_mut!(chunks);
     let mut hasher = Sha256::new();
     let mut size = 0_u64;
-    let mut buffer = [0_u8; 8 * 1024];
-    loop {
-        let read = reader
-            .read(&mut buffer)
-            .await
-            .map_err(|_| unavailable("blob staging read failed"))?;
-        if read == 0 {
-            break;
-        }
-        size = size.saturating_add(read as u64);
-        hasher.update(&buffer[..read]);
+    while let Some(chunk) = chunks
+        .try_next()
+        .await
+        .map_err(|_| unavailable("blob staging read failed"))?
+    {
+        size += chunk.len() as u64;
+        hasher.update(&chunk);
     }
     if size != blob.size || lower_hex(&hasher.finalize()) != blob.sha256 {
         return Err(BlobError::Corrupt("invalid staged blob".to_owned()));
     }
-    let mut file = reader.into_inner();
-    file.seek(SeekFrom::Start(0))
-        .await
-        .map_err(|_| unavailable("blob staging seek failed"))?;
-    Ok(file)
+    Ok(())
+}
+
+/// Gives conformance fixtures a weak reference to the staged file handle.
+#[cfg(feature = "conformance")]
+pub fn fixture_gcs_staged_file(staged: &Staged) -> Option<std::sync::Weak<StdFile>> {
+    staged
+        .backend_ref::<GcsStaged>()
+        .map(|staged| Arc::downgrade(&staged.file))
 }
 
 /// The `crc32c` value that Cloud Storage reports for `bytes`, for fixtures.

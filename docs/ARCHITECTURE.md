@@ -1805,16 +1805,16 @@ Download: `GET /api/v1/attachments/{id}/content`, 200 with the bytes streamed.
   `attachment_board_quota_bytes`, `attachment_total_bytes` and
   `presence_window_secs` when configured (§3).
 - **Hosted object storage** (`GcsBlobStore` in `board-blob`). This backend
-  uses the Google Cloud Storage JSON API over HTTPS. It accepts plain HTTP
-  only for a loopback host, for tests. Its calls are blob I/O under the
-  exception above: they go only to the endpoint and bucket that the operator
-  configures, and only through the `BlobStore` calls of the attachment
-  routes, the collector and `backup`. `boardd` does not wire or open this
-  backend yet, and it is not ready for production use until the store-side
-  wiring, state-row guards, and real-bucket verification land. `open`
-  checks the endpoint and the bucket name (the Cloud Storage rules, also no
-  IPv4 address form, no `goog` prefix and no `google`) before it
-  makes a client or a request, and refuses bad input as `Internal`.
+  uses the Google Cloud Storage JSON API over HTTPS and permits loopback
+  HTTP for storage fixtures. The blob I/O exception covers storage requests
+  to the operator's configured endpoint and bucket and the default GCP
+  credential request to the fixed link-local address `169.254.169.254` over
+  plain HTTP with `Metadata-Flavor: Google`. The credential request uses
+  bounded timeouts and an 8 KiB response cap, with proxies and redirects
+  disabled. Both endpoints support the `BlobStore` calls of the attachment
+  routes, the collector and `backup`. `open` checks the endpoint and bucket
+  name before it makes a client or a request. It applies Cloud Storage's
+  bucket naming rules and refuses bad input as `Internal`.
   - **Workspace keys.** One handle serves one workspace in one bucket. The
     object name is `<workspace>/sha256/<hex>`. A `WorkspaceId` holds only
     ASCII letters, digits, `-` and `_`, and a `BlobKey` is `sha256/` and 64
@@ -1835,13 +1835,13 @@ Download: `GET /api/v1/attachments/{id}/content`, 200 with the bytes streamed.
     checked against the calendar and compared in UTC to the nanosecond.
   - **Create-only publish.** Staging hashes the input as it writes to a
     private temporary file and enforces the byte cap before writing. The
-    file lives in the configured staging directory or the system temporary
-    directory, with mode 0600 on Unix. It is removed on cancellation,
-    discard, or completion. Staged bytes are bound to one endpoint, bucket
-    and workspace. `publish_new` checks the staged size and SHA-256 and the
-    bucket settings, then streams the file with `ifGenerationMatch=0`. The
-    service creates the object with a new generation, or refuses with 412
-    when an object exists.
+    file uses the configured staging directory or the system temporary
+    directory. On Unix it has mode 0600 and no directory entry. The file
+    handle closes on cancellation, discard, or completion. Staged bytes are
+    bound to one endpoint, bucket and workspace. `publish_new` verifies
+    the staged size, SHA-256 and bucket settings, then streams the file
+    with `ifGenerationMatch=0`. The service creates the object with a new
+    generation, or refuses with 412 when an object exists.
     Only 200 is a create, and the reply must name the object and give a
     generation, the staged `size` and the staged `crc32c`. On 412 the backend
     reads the existing object and compares its size and SHA-256 with the
@@ -1915,11 +1915,17 @@ Download: `GET /api/v1/attachments/{id}/content`, 200 with the bytes streamed.
     `copy_to_dir` reports as `Corrupt`. Object metadata and workspace
     listings require a valid RFC 3339 `updated`. `stat` returns it as the
     modification time for the collector's age check. `list` returns keys.
-  - **Bearer credentials.** The GCP metadata provider caches the default
-    service account's token and serializes refreshes. It refreshes up to
-    30 seconds before expiry. A 401 triggers a refresh and one retry with
-    the replacement token. An upload retry starts at byte zero. Metadata
-    requests have a two-second deadline and an 8 KiB response cap.
+  - **Bearer credentials.** The GCP metadata provider sends plain HTTP to
+    `169.254.169.254` with `Metadata-Flavor: Google` under the blob I/O
+    exception. It disables proxies and redirects, uses a one-second
+    connect timeout and a two-second request deadline, and caps the
+    response at 8 KiB. The provider caches the default service account's
+    token and serializes refreshes. It refreshes up to 30 seconds before
+    expiration. A refresh failure pauses metadata requests for one second
+    and preserves an unexpired credential until GCS rejects it. A 401
+    invalidates the rejected credential and permits one retry with the
+    current credential. The upload retry starts at byte zero and resolves
+    the credential after the bucket check.
     Fixtures can use a static token or an unsigned emulator endpoint.
   - **Secrets.** The backend logs nothing. The bearer token goes only in the
     `Authorization` header, and `Debug` does not show it. An error carries
