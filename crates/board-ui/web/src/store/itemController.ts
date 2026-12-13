@@ -431,6 +431,7 @@ export class ItemController {
    * set and when it clears.
    */
   get loadError(): unknown { return this.failedLoad; }
+  get revalidating(): boolean { return this.revalidation; }
   get commentsLoading(): boolean { return this.commentsEpoch === this.epoch; }
   get historyLoading(): boolean { return this.historyEpoch === this.epoch; }
   /** The last comment page request's failure, until a retry succeeds. */
@@ -471,7 +472,8 @@ export class ItemController {
     this.recoveryOwed = false;
     if (this.recoveryTimer !== null) this.clearTimer(this.recoveryTimer);
     this.recoveryTimer = null;
-    this.endReloadPending();
+    if (this.reloadPending) this.endReloadPending();
+    else this.store.touch();
   }
 
   statusName(id: string): string | undefined {
@@ -542,16 +544,16 @@ export class ItemController {
       }
       this.everLoaded = true;
       if (!recover) {
-        this.revalidation = false;
         // This read started after any earlier overflow and lost nothing itself.
         this.recoveryOwed = false;
         this.recoveryFailures = 0;
+        if (this.revalidation || this.failedLoad !== null) {
+          this.revalidation = false;
+          this.failedLoad = null;
+          this.store.touch();
+        }
+        this.replayPending();
       }
-      if (this.failedLoad !== null) {
-        this.failedLoad = null;
-        this.store.touch();
-      }
-      if (!recover) this.replayPending();
     } catch (error) {
       if (epoch !== this.epoch) return;
       if (!first) this.endReloadPending();

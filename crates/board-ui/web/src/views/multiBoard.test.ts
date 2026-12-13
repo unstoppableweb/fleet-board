@@ -1,10 +1,15 @@
 import { afterEach, expect, it, vi } from "vitest";
 import type { ApiClient } from "../api/client";
-import type { BoardSummary } from "../api/types";
+import type { Board, BoardSummary } from "../api/types";
 import { EventStream, type StreamOptions } from "../api/sse";
 import { ItemPanel } from "./BoardView";
+import { settingsSnapshot } from "./BoardSettings";
 import { createMultiBoardPanelState, MultiBoardItemPanel, MultiBoardStream, type BoardEntry } from "./multiBoard";
 
+vi.mock("solid-js/web", async (importOriginal) => ({
+  ...await importOriginal<typeof import("solid-js/web")>(),
+  delegateEvents: vi.fn(),
+}));
 vi.mock("../api/sse", () => ({
   EventStream: vi.fn(class {
     readonly resumePoint: string;
@@ -251,6 +256,82 @@ it("keeps retained snapshots while a newly listed board loads", async () => {
     finishDiscovery();
     await vi.advanceTimersByTimeAsync(0);
     expect(entries.get("brd_0")?.controller.reset).toHaveBeenCalledOnce();
+  } finally {
+    stream.dispose();
+  }
+});
+
+it("revalidates retained panels when a grant is lost during discovery", async () => {
+  vi.useFakeTimers();
+  const discovery = new Promise<void>(() => {});
+  const { stream, entries, missing, discovered } = hostedStream(() => discovery, 2);
+  try {
+    missing.clear();
+    const retained = entries.get("brd_1")!;
+    const revalidate = vi.fn();
+    stream.onReload(retained, revalidate);
+    await vi.advanceTimersByTimeAsync(15_000);
+    missing.add("brd_0");
+    discovered.push({ id: "brd_new", slug: "new", name: "New" } as BoardSummary);
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(entries.get("brd_0")?.controller.store.boardUnavailable).toBe(true);
+    expect(revalidate).toHaveBeenCalledOnce();
+  } finally {
+    stream.dispose();
+  }
+});
+
+it("settles discovery from the active snapshot while the superseded read remains pending", async () => {
+  vi.useFakeTimers();
+  const { stream, entries, missing } = hostedStream(undefined, 2);
+  try {
+    missing.clear();
+    const entry = entries.get("brd_0")!;
+    vi.mocked(entry.controller.reset).mockImplementationOnce(() => new Promise<void>(() => {}));
+    const settled = vi.fn();
+    void stream.load(entry, true).then(settled);
+    await vi.advanceTimersByTimeAsync(0);
+    vi.mocked(EventStream).mock.lastCall?.[0].handlers.reset?.();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(settled).toHaveBeenCalledOnce();
+  } finally {
+    stream.dispose();
+  }
+});
+
+it("keeps the settings mount bound to the last snapshot during grant recovery", () => {
+  const previous = { id: "brd_settings", name: "Settings", slug: "settings" } as Board;
+  const fresh = { ...previous, name: "Updated" };
+  expect(settingsSnapshot(null, previous)).toBe(previous);
+  expect(settingsSnapshot(fresh, previous)).toBe(fresh);
+});
+
+it("scopes a self-grant for a pruned board before applying the all-board filter", async () => {
+  vi.useFakeTimers();
+  const collect = vi.fn();
+  const { stream, entries, rpc, missing } = hostedStream(collect, 202);
+  try {
+    await vi.advanceTimersByTimeAsync(15_000);
+    const board = { id: "brd_0", slug: "restored", name: "Restored" };
+    stream.pruneUnavailable(undefined, (entry) => {
+      stream.drop(entry);
+      entries.delete(entry.id);
+    });
+    expect(entries.has(board.id)).toBe(false);
+    stream.queueRestart();
+    await vi.advanceTimersByTimeAsync(0);
+    collect.mockClear();
+    const event = vi.mocked(EventStream).mock.lastCall?.[0].handlers.event;
+    const joined = { cursor: "dbs_test.3.tag", seq: 3, at: 3, actor: null, actor_name: "admin",
+      kind: "member_joined", board: board.id, data: { agent: { id: "agt_self" } } };
+    event?.(joined);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(collect).not.toHaveBeenCalled();
+    missing.clear();
+    rpc.mockResolvedValueOnce({ board, cursor: joined.cursor });
+    event?.(joined);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(collect).toHaveBeenCalledExactlyOnceWith([board]);
   } finally {
     stream.dispose();
   }

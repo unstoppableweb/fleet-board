@@ -67,7 +67,8 @@ export class MultiBoardStream<E extends BoardEntry> {
   private stream: EventStream | null = null;
   private position: string | null = null;
   private readonly fresh = new Set<E>();
-  private readonly awaiting = new Map<E, Promise<void>>();
+  private readonly awaiting = new Map<E, { promise: Promise<void>; settle: (read?: Promise<void>) => void }>();
+  private readonly discovering = new Set<string>();
   private readonly probes = new Map<E, { next: number; delay: number }>();
   private readonly taps = new Set<(event: EventEnvelope) => void>();
   private readonly reloads = new Map<E, Set<() => void>>();
@@ -102,7 +103,7 @@ export class MultiBoardStream<E extends BoardEntry> {
   ): () => void {
     let first = true;
     return entry.controller.onReloaded(() => {
-      this.awaiting.delete(entry);
+      this.finish(entry);
       this.fresh.add(entry);
       for (const reload of this.reloads.get(entry) ?? []) reload();
       if (!first) hooks?.onSubsequent?.();
@@ -115,7 +116,7 @@ export class MultiBoardStream<E extends BoardEntry> {
   /** Removes a dropped board from stream bookkeeping. */
   drop(entry: E): void {
     this.reloads.delete(entry);
-    this.awaiting.delete(entry);
+    this.finish(entry);
     this.fresh.delete(entry);
     this.probes.delete(entry);
   }
@@ -139,6 +140,7 @@ export class MultiBoardStream<E extends BoardEntry> {
 
   dispose(): void {
     this.disposed = true;
+    for (const entry of this.awaiting.keys()) this.finish(entry);
     this.cancelGrantChecks();
     this.stream?.close();
     this.stream = null;
@@ -168,10 +170,10 @@ export class MultiBoardStream<E extends BoardEntry> {
     this.fresh.clear();
     if (ready.length === 0 || after === null) return;
     this.position = after;
-    const possible = hosted ? entries : ready;
     // The daemon scopes an unfiltered hosted stream to current grants.
-    const boards = possible.length > 200 ? [] : ready.map((entry) => entry.id);
-    const localFilter = boards.length === 0 ? new Set(possible.map((entry) => entry.id)) : null;
+    const all = (hosted ? entries : ready).length > 200;
+    const boards = all ? [] : ready.map((entry) => entry.id);
+    const localFilter = all && !hosted ? new Set(ready.map((entry) => entry.id)) : null;
     const query = boards.map((id) => `board=${encodeURIComponent(id)}`).join("&");
     const presenceStream = this.opts.presence !== null && !this.opts.hasInbox;
     this.stream = new EventStream({
@@ -188,17 +190,16 @@ export class MultiBoardStream<E extends BoardEntry> {
           this.opts.client.onStreamConnected?.();
         },
         event: (envelope) => {
-          if (localFilter !== null && (envelope.board === undefined || !localFilter.has(envelope.board))) return;
-          const entry = envelope.board === undefined ? undefined : this.opts.entries.get(envelope.board);
-          if (entry !== undefined) {
-            const self = this.opts.client.agent?.id;
-            if (hosted && envelope.kind === "member_joined" && self !== undefined &&
-                envelope.seq > entry.controller.store.lastSeq &&
-                (envelope.data as { agent?: { id?: string } } | null)?.agent?.id === self) {
-              this.refreshGrants(entry);
-            }
-            if (entry.controller.store.cursor !== null) entry.controller.applyEvent(envelope);
+          const id = envelope.board;
+          const entry = id === undefined ? undefined : this.opts.entries.get(id);
+          const self = this.opts.client.agent?.id;
+          if (hosted && id !== undefined && envelope.kind === "member_joined" && self !== undefined &&
+              (envelope.data as { agent?: { id?: string } } | null)?.agent?.id === self) {
+            if (entry === undefined) this.discoverGrant(id);
+            else if (envelope.seq > entry.controller.store.lastSeq) this.refreshGrants(entry);
           }
+          if (all && (entry === undefined || localFilter?.has(entry.id) === false)) return;
+          if (entry?.controller.store.cursor != null) entry.controller.applyEvent(envelope);
           this.opts.onEvent(envelope, entry);
           for (const tap of this.taps) {
             try {
@@ -228,6 +229,16 @@ export class MultiBoardStream<E extends BoardEntry> {
     this.grantCheck = undefined;
   }
 
+  private discoverGrant(id: string): void {
+    const onBoards = this.opts.onBoards;
+    if (onBoards === undefined || this.discovering.has(id) || this.discovering.size >= 200) return;
+    this.discovering.add(id);
+    void this.opts.client.rpc("get_board", { board: id }).catch(() => undefined).then((info) => {
+      this.discovering.delete(id);
+      if (!this.disposed && info) void onBoards([info.board]);
+    });
+  }
+
   // All-board subscriptions cannot report loss of a specific selector.
   private scheduleGrantCheck(): void {
     this.grantCheck ??= setTimeout(async () => {
@@ -242,22 +253,23 @@ export class MultiBoardStream<E extends BoardEntry> {
       const previous = this.inventory ?? new Set(entries.map((entry) => entry.id));
       const changed = inventory.size !== previous.size || [...inventory].some((id) => !previous.has(id));
       if (changed || this.inventory === undefined) this.inventory = inventory;
+      const lost = [...previous].some((id) => !inventory.has(id));
       const discovery = changed ? this.opts.onBoards?.(boards) : undefined;
+      const deferred = lost ? undefined : discovery;
+      const refresh = changed && deferred === undefined;
       for (const entry of entries) {
         if (entry.controller.isDisposed) continue;
         const unavailable = entry.controller.store.boardUnavailable;
         if (inventory.has(entry.id)) {
           this.probes.delete(entry);
-          if (unavailable || (changed && discovery === undefined)) this.refresh(entry);
-        } else if (previous.has(entry.id) && (!unavailable || this.awaiting.has(entry))) {
-          this.refresh(entry, true);
-        } else if (changed && discovery === undefined && !unavailable) {
-          this.refresh(entry);
+          if (unavailable || refresh) this.refresh(entry, lost);
+        } else if ((refresh && !unavailable) || (previous.has(entry.id) && this.awaiting.has(entry))) {
+          this.refresh(entry, lost);
         } else if (!this.awaiting.has(entry)) {
           this.checkOmitted(entry);
         }
       }
-      if (discovery !== undefined) void discovery.then(() => {
+      if (deferred !== undefined) void deferred.then(() => {
         if (this.disposed || this.inventory !== inventory) return;
         for (const entry of entries) if (!entry.controller.store.boardUnavailable) this.refresh(entry);
       });
@@ -267,14 +279,22 @@ export class MultiBoardStream<E extends BoardEntry> {
   load(entry: E, reset = false, supersede = false): Promise<void> {
     if (entry.controller.isDisposed) return Promise.resolve();
     const pending = this.awaiting.get(entry);
-    if (pending !== undefined && !supersede) return pending;
-    const read = (reset ? entry.controller.reset() : entry.controller.load()).finally(() => {
-      const active = this.awaiting.get(entry);
-      if (active === read) this.awaiting.delete(entry);
-      else return active;
-    });
-    this.awaiting.set(entry, read);
-    return read;
+    if (pending !== undefined && !supersede) return pending.promise;
+    let settle!: (read?: Promise<void>) => void;
+    const promise = pending?.promise ?? new Promise<void>((resolve) => { settle = resolve; });
+    const active = { promise, settle: pending?.settle ?? settle };
+    this.awaiting.set(entry, active);
+    const read = reset ? entry.controller.reset() : entry.controller.load();
+    const done = (): void => {
+      if (this.awaiting.get(entry) === active) this.finish(entry, read);
+    };
+    void read.then(done, done);
+    return promise;
+  }
+
+  private finish(entry: E, read?: Promise<void>): void {
+    this.awaiting.get(entry)?.settle(read);
+    this.awaiting.delete(entry);
   }
 
   private refresh(entry: E, supersede = false): void {
@@ -284,11 +304,11 @@ export class MultiBoardStream<E extends BoardEntry> {
   private refreshGrants(changed: E, readable = true): void {
     if (readable) this.refresh(changed, true);
     else {
-      this.awaiting.delete(changed);
+      this.finish(changed);
       changed.controller.suspendGrant();
     }
     for (const entry of this.opts.entries.values()) {
-      if (entry !== changed && !entry.controller.store.boardUnavailable) this.refresh(entry);
+      if (entry !== changed && !entry.controller.store.boardUnavailable) this.refresh(entry, !readable);
     }
   }
 

@@ -294,14 +294,11 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
   const requiresGrant = !allowsBoardSelfJoin(props.features);
   const selfJoinAllowed = (): boolean => !joinRefused() && !requiresGrant;
   const ref = `${props.boardId}#${props.number}`;
-  const [check, setCheck] = createSignal<"pending" | "failed">();
   const boardBlocked = (): boolean => !!props.hidden || !!props.boardUnavailable;
-  const hidden = (): boolean => boardBlocked() || !!check();
+  const hidden = (): boolean => boardBlocked() || (track(), controller.revalidating);
   const controller = new ItemController(props.rpc, ref, props.boardId, { attachments: props.attachments, requiresGrant, writesBlocked: hidden });
   createEffect(() => {
-    if (!boardBlocked()) return;
-    setCheck("pending");
-    controller.suspendForRevalidation();
+    if (boardBlocked()) controller.suspendForRevalidation();
   });
   const store = controller.store;
   const [tick, setTick] = createSignal(0, { equals: false });
@@ -326,11 +323,10 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
   const runLoad = async (): Promise<void> => {
     if (boardBlocked()) return;
     try {
-      if (await controller.load() && !controller.isDisposed && !boardBlocked()) setCheck(undefined);
+      await controller.load();
     } catch (error: unknown) {
       if (isApiError(error) && error.code === "unauthorized") return props.onUnauthorized();
-      if (check()) setCheck("failed");
-      else if (controller.loadError === null && !controller.isDisposed) setNotice("Could not refresh this item; it may be out of date.");
+      if (controller.loadError === null && !controller.isDisposed) setNotice("Could not refresh this item; it may be out of date.");
     }
   };
   const offReload = props.onReload(() => void runLoad());
@@ -415,7 +411,8 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
 
   const unavailable = (): boolean => {
     track();
-    return props.boardUnavailable || check() === "failed" || (requiresGrant && errorCode(controller.loadError) === "not_found");
+    const error = controller.loadError;
+    return props.boardUnavailable || (error !== null && (controller.revalidating || (requiresGrant && errorCode(error) === "not_found")));
   };
   const blocked = createMemo(() => hidden() || unavailable());
   const loadFailed = (): string | null => {
@@ -827,7 +824,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
             </Button>
           </p>
         </Show>
-        <Show when={check() === "pending" && !boardBlocked() && !loadFailed()}>
+        <Show when={hidden() && !boardBlocked() && !loadFailed()}>
           <p class="muted" id="item-revalidation" role="status">Checking item access…</p>
         </Show>
         <Show when={loadFailed()}>
@@ -841,7 +838,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
           )}
         </Show>
         <HiddenDialog.Provider value={blocked}>{<Switch>
-          <Match when={!card() && !check() && !loadFailed()}>
+          <Match when={!card() && !hidden() && !loadFailed()}>
             <p class="muted">Loading…</p>
           </Match>
           <Match when={card()}>

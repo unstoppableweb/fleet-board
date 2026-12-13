@@ -43,7 +43,7 @@ import { QUICK_OPEN, registerShortcut } from "../ui/shortcuts";
 import { itemOpener, type Openable } from "./itemOpener";
 import { listAgents } from "../store/agents";
 import { BoardController } from "../store/controller";
-import { applyServerPage, CATEGORY_LABEL, categoryOf, newServerColumn, serverHasMore, statusesWithMore, statusNote, targetStatus, unifiedColumn, UNIFIED_CATEGORIES, type ServerColumn, type UnifiedBoard } from "../store/unified";
+import { applyServerPage, CATEGORY_LABEL, categoryOf, newServerColumn, resetServerColumn, serverHasMore, statusesWithMore, statusNote, targetStatus, unifiedColumn, UNIFIED_CATEGORIES, type ServerColumn, type UnifiedBoard } from "../store/unified";
 import { autoRetryDelay, PageQueue } from "../store/unifiedLoad";
 import { allBoards } from "./BoardPicker";
 import { MenuButton, type MenuItem } from "../ui/Menu";
@@ -177,8 +177,8 @@ function Unified(props: UnifiedViewProps & { boards: readonly BoardSummary[] }):
   let searchField: HTMLInputElement | undefined;
   const filtering = (): boolean => labelName() !== "" || prFilter() !== null || staleMs() > 0 || query().trim() !== "";
 
-  const slugById = new Map<string, string>();
   const byId = new Entries<Entry>(getOwner());
+  const boardSlug = (id: string): string | undefined => byId.get(id)?.slug;
   const [entries, setEntries] = createSignal<Entry[]>([]);
   const makeEntry = (summary: BoardSummary, order: number): Entry => {
     const controller = new BoardController(props.client.rpc, summary.id, {
@@ -214,7 +214,7 @@ function Unified(props: UnifiedViewProps & { boards: readonly BoardSummary[] }):
       selfJoinAllowed,
       presence: props.presence,
       slug,
-      boardSlug: (id) => slugById.get(id),
+      boardSlug,
       dragging,
       filtering,
       sortedByActivity: () => false,
@@ -338,14 +338,11 @@ function Unified(props: UnifiedViewProps & { boards: readonly BoardSummary[] }):
       const entry = byId.open(summary.id, () => {
         const entry = makeEntry(summary, order);
         onCleanup(stream.attach(entry, {
-          onSubsequent: () => {
-            void props.waiting?.feed.load();
-            queueServerReset();
-          },
+          onSubsequent: () => void props.waiting?.feed.load(),
+          onAny: queueServerReset,
         }));
         return entry;
       });
-      slugById.set(entry.id, entry.slug);
       added.push(entry);
     }
     if (added.length === 0) return;
@@ -364,12 +361,9 @@ function Unified(props: UnifiedViewProps & { boards: readonly BoardSummary[] }):
     disposeToast();
   });
 
-  // The daemon's cross-board order (feature `board.unified_column`): each
-  // column's server pages, once every board has loaded (a board's first
-  // snapshot would replace the cards a page handed it).
+  // The daemon's cross-board order for boards with snapshots.
   const server = new Map<Category, ServerColumn>(UNIFIED_CATEGORIES.map((category) => [category, newServerColumn()]));
   const [serverTick, setServerTick] = createSignal(0, { equals: false });
-  const boardsReady = (): boolean => loading() === 0;
   /** Whether a column is on the screen now. Without a layout (a unit test), every column is. */
   const columnVisible = (category: string): boolean => {
     const column = root?.querySelector(`[data-status="${category}"]`);
@@ -395,12 +389,12 @@ function Unified(props: UnifiedViewProps & { boards: readonly BoardSummary[] }):
   });
   const loadServerPage = (category: Category, manual: boolean): void => {
     const column = server.get(category);
-    if (column === undefined || !serverOrder || !boardsReady() || column.loading || !serverHasMore(column)) return;
+    if (closed || column === undefined || !serverOrder || column.loading || !serverHasMore(column)) return;
     if (column.failed && !manual) return;
-    const shown = included();
+    const shown = included().filter((entry) => entry.store.cursor !== null);
     if (shown.length === 0) {
       // No board to show: nothing more to load (the next page, if any, was another selection's).
-      column.through = undefined;
+      column.through = null;
       column.next = undefined;
       setServerTick(0);
       return;
@@ -411,8 +405,8 @@ function Unified(props: UnifiedViewProps & { boards: readonly BoardSummary[] }):
     setServerTick(0);
     const shownIds = new Set(shown.map((entry) => entry.id));
     // Every board, unless the Board filter picks some (and not too many to name).
-    const boards = chosen().length === 0 || shown.length > MAX_NAMED_BOARDS ? undefined : shown.map((entry) => entry.id);
-    const params = { category, ...(boards === undefined ? {} : { boards }), limit: SERVER_PAGE, ...(column.next === undefined ? {} : { after: column.next }) };
+    const boards = shown.length <= MAX_NAMED_BOARDS && shown.length !== entries().length ? [...shownIds] : undefined;
+    const params = { category, boards, limit: SERVER_PAGE, after: column.next ?? undefined };
     /** The column, while this request is still its current one. */
     const current = (): ServerColumn | undefined => {
       const now = server.get(category);
@@ -421,7 +415,7 @@ function Unified(props: UnifiedViewProps & { boards: readonly BoardSummary[] }):
     const send = (attempt: number): void =>
       pageQueue.add({
         category,
-        first: column.through === null,
+        first: column.next === null,
         run: async () => {
           if (current() === undefined) return;
           try {
@@ -461,43 +455,34 @@ function Unified(props: UnifiedViewProps & { boards: readonly BoardSummary[] }):
       });
     send(0);
   };
-  /** Drops every column's pages and loads each first page again. */
-  const resetServer = (): void => {
-    if (closed || !serverOrder || !boardsReady()) return;
-    for (const category of UNIFIED_CATEGORIES) {
-      server.set(category, newServerColumn((server.get(category)?.generation ?? 0) + 1));
-    }
-    setServerTick(0);
-    for (const category of UNIFIED_CATEGORIES) loadServerPage(category, false);
-  };
   let resetQueued = false;
   const queueServerReset = (): void => {
-    if (resetQueued || !serverOrder) return;
+    if (!serverOrder) return;
+    for (const column of server.values()) resetServerColumn(column);
+    if (resetQueued) return;
+    pageQueue.clear();
     resetQueued = true;
     queueMicrotask(() => {
       resetQueued = false;
-      resetServer();
+      for (const category of server.keys()) loadServerPage(category, false);
     });
   };
-  // Once every board has loaded, and again for another Board filter.
   createEffect(() => {
     chosen();
-    if (boardsReady()) queueServerReset();
+    queueServerReset();
   });
   /** A stream event that moves cards in the order without touching their versions. */
   const serverEvent = (entry: Entry, envelope: EventEnvelope): void => {
     if (!serverOrder) return;
     const data = typeof envelope.data === "object" && envelope.data !== null ? (envelope.data as Record<string, unknown>) : {};
     if (envelope.kind === "column_reranked") {
-      if (!boardsReady()) return;
       // Ranks changed in one status: its category's pages are stale.
       const status = typeof data.status_id === "string" ? entry.store.status(data.status_id) : undefined;
       if (status === undefined || status.category === "unknown") queueServerReset();
       else {
         const column = server.get(status.category);
         if (column !== undefined) {
-          server.set(status.category, newServerColumn(column.generation + 1));
-          setServerTick(0);
+          resetServerColumn(column);
           queueMicrotask(() => loadServerPage(status.category as Category, false));
         }
       }
@@ -572,7 +557,7 @@ function Unified(props: UnifiedViewProps & { boards: readonly BoardSummary[] }):
   onCleanup(registerShortcut({ ...QUICK_OPEN, when: () => pendingDrop() === null && !modalOpen(), run: () => setPaletteOpen(true) }));
   /** What quick open lists: every shown board's loaded cards (fuzzy), then the daemon's title search across boards. */
   const paletteProviders = ({ loadedCards, titleSearch }: PaletteKit): PaletteProvider[] => {
-    const slugOf = (board: string): string | undefined => byId.get(board)?.ctx.slug() ?? slugById.get(board);
+    const slugOf = (board: string): string | undefined => byId.get(board)?.ctx.slug();
     const describe = (card: ItemCard, slug?: string): { detail: string; open: () => void } => {
       const entry = byId.get(card.board_id);
       const cardSlug = slug ?? slugOf(card.board_id) ?? card.board_id;
@@ -728,7 +713,6 @@ function Unified(props: UnifiedViewProps & { boards: readonly BoardSummary[] }):
       const size = byId.size;
       stream.pruneUnavailable(open()?.entry, (entry) => {
         stream.drop(entry);
-        slugById.delete(entry.id);
         byId.drop(entry.id);
       });
       if (byId.size === size) return;
@@ -903,13 +887,13 @@ function Unified(props: UnifiedViewProps & { boards: readonly BoardSummary[] }):
               mount={panelMount()}
               kind="task"
               slug={entry.ctx.slug}
-              boardSlug={(id) => slugById.get(id)}
+              boardSlug={boardSlug}
               agents={agents}
               presence={props.presence}
               notify={notify}
               relocate={(to, number, toSlug) => {
                 // Its board's panel here when the view has that board, else the board view (a board it does not list).
-                const known = slugById.get(to);
+                const known = boardSlug(to);
                 const hash = known !== undefined ? unifiedItemHash(known, number) : itemHash(toSlug ?? to, "task", number);
                 relocate(hash);
               }}
