@@ -1031,7 +1031,7 @@ pub fn stalled_reconnect_frees_the_poll(new: NewFixture<'_>) -> TestResult {
     let mut failover = Config::new();
     failover.host("127.0.0.1").port(dead.local_addr()?.port());
     failover.host("127.0.0.1").port(port);
-    failover.connect_timeout(std::time::Duration::from_millis(300));
+    failover.connect_timeout(std::time::Duration::from_secs(1));
     failover.user(workspace.runtime.get_user().unwrap_or_default());
     failover.dbname(workspace.runtime.get_dbname().unwrap_or("postgres"));
     if let Some(password) = workspace.runtime.get_password() {
