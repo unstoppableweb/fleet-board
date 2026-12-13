@@ -1341,12 +1341,12 @@ async fn a_claim_skips_a_damaged_head_channel_and_keeps_the_order_of_the_others(
             params![bad.batch],
         )?;
         let rows_of_bad =
-            |conn: &Connection| -> Result<Vec<(String, String, i64)>, rusqlite::Error> {
+            |conn: &Connection| -> Result<Vec<(String, String, i64, String)>, rusqlite::Error> {
                 conn.prepare(
-                    "SELECT state,quote(attempt),next_at FROM deliveries WHERE batch_key=?",
+                    "SELECT state,quote(attempt),next_at,quote(batch_data) FROM deliveries WHERE batch_key=?",
                 )?
                 .query_map(params![bad.batch], |row| {
-                    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
                 })?
                 .collect()
             };
@@ -1393,12 +1393,14 @@ async fn claims_at_once_skip_a_damaged_head_and_claim_each_healthy_batch_once() 
         "UPDATE deliveries SET batch_data='{not json' WHERE batch_key=?",
         params![bad.batch],
     )?;
-    let rows = |conn: &Connection| -> Result<Vec<(String, i64, i64)>, rusqlite::Error> {
-        conn.prepare("SELECT state,attempt,next_at FROM deliveries WHERE batch_key=?")?
-            .query_map(params![bad.batch], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-            })?
-            .collect()
+    let rows = |conn: &Connection| -> Result<Vec<(String, i64, i64, String)>, rusqlite::Error> {
+        conn.prepare(
+            "SELECT state,attempt,next_at,quote(batch_data) FROM deliveries WHERE batch_key=?",
+        )?
+        .query_map(params![bad.batch], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })?
+        .collect()
     };
     let before = rows(&conn)?;
     let calls: Vec<_> = (0..5)
