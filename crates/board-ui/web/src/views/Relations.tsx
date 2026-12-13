@@ -133,7 +133,7 @@ export default function RelationsSection(p: RelationsProps): JSX.Element {
     const inSection = (target: EventTarget | null): boolean => target instanceof Node && section?.contains(target) === true;
     const restoreFocus = (): void => {
       const at = document.activeElement;
-      if (at === null || at === document.body) opener?.focus();
+      if (at === null || at === document.body || at.getAttribute("data-testid") === "item-panel") opener?.focus();
     };
     const done = (): void => {
       waiting = false;
