@@ -1354,12 +1354,12 @@ async fn errors_never_carry_reader_or_transport_text() {
         .expect_err("failing reader");
     let closed = "http://127.0.0.1:1/".parse().expect("closed port");
     let unreachable = open_at(closed, BUCKET).await.expect_err("no server");
-    for error in [staged, unreachable] {
+    for (case, error) in (0..).zip([staged, unreachable]) {
         let text = format!("{error} {error:?}");
-        assert!(matches!(error, BlobError::Unavailable(_)), "{text}");
+        assert!(matches!(error, BlobError::Unavailable(_)), "case {case}");
         assert!(
             !text.contains("MARKER") && !text.contains("127.0.0.1"),
-            "{text}"
+            "case {case}"
         );
     }
 }
@@ -1710,8 +1710,93 @@ async fn metadata_retains_both_rejected_bearers() -> Result<(), BlobError> {
     }
 
     clock.advance(Duration::from_secs(3600));
-    assert_eq!(store.list(None, 1).await?, Vec::<BlobKey>::new());
+    assert!(unavailable(&store.list(None, 1).await), "A stays rejected");
+    assert_eq!(server.bucket().requests, requests);
     assert_eq!(server.bucket().metadata_fetches, 4);
+    Ok(())
+}
+
+fn unavailable<T>(result: &Result<T, BlobError>) -> bool {
+    matches!(result, Err(BlobError::Unavailable(_)))
+}
+
+#[tokio::test]
+async fn metadata_records_a_late_rejection_after_rotation() -> Result<(), BlobError> {
+    let server = Server::start().await;
+    let clock = MetadataClock::default();
+    server.bucket().token_lifetime = Some(4);
+    let provider = clock.provider(&server).await?;
+    let first = provider.token(None).await?;
+    clock.advance(Duration::from_secs(5));
+    let second = provider.token(None).await?;
+    provider.invalidate(first.generation).await;
+    server.bucket().pinned_metadata_generation = Some(1);
+    let refused = provider.token(Some(second.generation)).await;
+    assert!(unavailable(&refused), "the late rejection holds");
+    Ok(())
+}
+
+#[test]
+fn metadata_refresh_recovers_after_its_runtime_stops() -> Result<(), BlobError> {
+    let runtime = || tokio::runtime::Runtime::new().expect("runtime");
+    let (first, second) = (runtime(), runtime());
+    let server = second.block_on(Server::start());
+    let clock = MetadataClock::default();
+    let provider = second.block_on(clock.provider(&server))?;
+    let (requested, _resume) = server.pause_metadata();
+    first.block_on(async {
+        let waiting = provider.token(None);
+        tokio::pin!(waiting);
+        assert!(futures::poll!(&mut waiting).is_pending());
+        metadata_requested(requested).await;
+    });
+    drop(first);
+    second.block_on(async {
+        assert!(unavailable(&provider.token(None).await), "cooldown");
+        assert_eq!(server.bucket().metadata_fetches, 1);
+        clock.advance(Duration::from_secs(1));
+        assert!(provider.token(None).await.is_ok(), "new refresh");
+        Ok(())
+    })
+}
+
+#[tokio::test]
+async fn static_token_rejection_ends_its_use() {
+    let server = Server::start().await;
+    let store = server.open("first").await;
+    server.bucket().metadata_generation = 9;
+    assert!(unavailable(&store.list(None, 1).await));
+    let requests = server.bucket().requests;
+    assert!(unavailable(&store.list(None, 1).await));
+    assert_eq!(server.bucket().requests, requests, "no new request");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn staging_store_owns_a_file_it_fails_to_unlink() -> Result<(), BlobError> {
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    static FAILURES: AtomicUsize = AtomicUsize::new(4);
+    let server = Server::start().await;
+    let directory = tempfile::tempdir().expect("staging directory");
+    let config = GcsConfig::without_auth(server.base.clone(), BUCKET, "first".parse()?)
+        .with_staging_dir(directory.path())
+        .with_token_provider(Arc::new(StaticToken::new(TOKEN)))
+        .with_staging_unlink(|path| {
+            let failing = FAILURES.try_update(SeqCst, SeqCst, |n| n.checked_sub(1));
+            if failing.is_ok() {
+                return Err(io::Error::other("fixture unlink failure"));
+            }
+            std::fs::remove_file(path)
+        });
+    let store = GcsBlobStore::open(config).await?;
+    let mut body: &[u8] = b"attachment";
+    for _ in 0..2 {
+        assert!(unavailable(&store.stage(&mut body, 64).await));
+        assert_eq!(staged_files(directory.path()).len(), 1, "owned");
+    }
+    assert_eq!(body, b"attachment", "staging reads no bytes");
+    drop(store);
+    assert_eq!(staged_files(directory.path()), Vec::<path::PathBuf>::new());
     Ok(())
 }
 
@@ -1918,6 +2003,11 @@ async fn metadata_proactive_refresh_serves_the_cached_bearer() -> Result<(), Blo
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn metadata_delayed_reply_shares_the_refresh_window() -> Result<(), BlobError> {
+    delayed_reply_shares_the_refresh_window(1200).await?;
+    delayed_reply_shares_the_refresh_window(650).await
+}
+
+async fn delayed_reply_shares_the_refresh_window(delay: u64) -> Result<(), BlobError> {
     let server = Server::start().await;
     let clock = MetadataClock::default();
     server.bucket().token_lifetime = Some(1);
@@ -1926,7 +2016,7 @@ async fn metadata_delayed_reply_shares_the_refresh_window() -> Result<(), BlobEr
     let calls = futures::future::join_all((0..12).map(|_| provider.token(None)));
     let (results, ()) = tokio::join!(calls, async {
         metadata_requested(requested).await;
-        clock.advance(Duration::from_millis(650));
+        clock.advance(Duration::from_millis(delay));
         resume.send(()).expect("release metadata reply");
     });
     assert!(
@@ -1938,7 +2028,7 @@ async fn metadata_delayed_reply_shares_the_refresh_window() -> Result<(), BlobEr
     assert_eq!(server.bucket().metadata_fetches, 1);
 
     let (requested, resume) = server.pause_metadata();
-    clock.advance(Duration::from_millis(824 - 650));
+    clock.advance(Duration::from_millis(499));
     assert_eq!(provider.token(None).await?.generation, 1);
     assert!(
         provider.fixture_refresh_completion().await.is_none(),

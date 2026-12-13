@@ -1840,8 +1840,9 @@ Download: `GET /api/v1/attachments/{id}/content`, 200 with the bytes streamed.
   - **Create-only publish.** Staging hashes the input as it writes to a
     private temporary file and enforces the byte cap before writing. The
     file uses the configured staging directory or the system temporary
-    directory. Linux uses `O_TMPFILE` on supported filesystems. The
-    Unix named fallback keeps a cleanup guard through unlink. Unix
+    directory. Linux uses `O_TMPFILE` on supported filesystems. The store
+    removes a named fallback file that fails to unlink twice at the next
+    `stage` or on drop. Its fault hook exists only under `conformance`. Unix
     staging sets mode 0600 and checks the mode and zero links before
     writing attachment bytes. Staging and streaming use chunks of up to
     256 KiB. The file handle closes on cancellation, discard, or
@@ -1936,9 +1937,10 @@ Download: `GET /api/v1/attachments/{id}/content`, 200 with the bytes streamed.
     expired cache share the in-flight refresh, including during cooldown,
     and a waiter that finds no valid credential when its refresh ends
     joins a newer active refresh, for at most three refreshes in total.
-    The refresh updates the cache even if callers cancel. Expiry uses the
-    request start time. The refresh window starts before expiry by the
-    lesser of 30 seconds and half the lifetime left when the reply arrives.
+    The refresh updates the cache even if callers cancel. Expiry counts
+    from the reply arrival. The refresh window starts before expiry by the
+    lesser of 30 seconds and half the lifetime. A refresh task that ends
+    without a result, as on a runtime shutdown, is a refresh failure.
     A refresh failure pauses new metadata requests for one second and
     preserves an unexpired credential until GCS rejects it. A 401
     invalidates the rejected credential and permits one retry with the
@@ -1946,17 +1948,15 @@ Download: `GET /api/v1/attachments/{id}/content`, 200 with the bytes streamed.
     the request. Installing a different bearer value or filling an empty
     cache advances the generation. A refresh with the same bearer value
     updates its expiry and keeps its generation.
-    The provider keeps digests for up to 128 credential generations and
-    refuses a new generation when the history is full. It records the
-    first rejection of a tracked bearer even after local expiry. Rejected
-    digests stay through expiry or two seconds after rejection, whichever
-    is later, and the digest of the last rejected current bearer stays
-    until the provider installs a different bearer. An active refresh checks the history before installation.
+    The provider maps the latest 128 generations to digests and keeps up
+    to 128 rejected digests for its lifetime. A full rejected set refuses
+    every new credential. An active refresh checks the set first.
     Duplicate rejections and rejections of a different bearer leave the
     current credential and refresh deadline in place. The upload retry
     starts at byte zero and resolves the credential after the bucket
     check.
-    Fixtures can use a static token or an unsigned emulator endpoint.
+    Fixtures can use a static token, which fails after its first
+    rejection, or an unsigned emulator endpoint.
   - **Secrets.** The backend logs nothing. The bearer token goes only in the
     `Authorization` header, and `Debug` does not show it. An error carries
     fixed text or the HTTP status only, never a response body, a token, a URL

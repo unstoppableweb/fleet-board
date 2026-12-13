@@ -29,7 +29,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -65,6 +65,16 @@ pub struct GcsBlobStore {
     config: GcsConfig,
 }
 
+type StagingCleanup = std::sync::Mutex<Vec<PathBuf>>;
+/// A test-only replacement for the unlink of a named staging file.
+type StagingUnlink = Option<fn(&Path) -> io::Result<()>>;
+
+impl Drop for GcsBlobStore {
+    fn drop(&mut self) {
+        sweep_staging(&self.config.cleanup);
+    }
+}
+
 /// Configuration for one workspace in a Cloud Storage bucket.
 #[must_use]
 pub struct GcsConfig {
@@ -73,6 +83,9 @@ pub struct GcsConfig {
     workspace: WorkspaceId,
     tokens: Option<Arc<dyn BearerTokenProvider>>,
     staging_dir: Option<PathBuf>,
+    cleanup: Arc<StagingCleanup>,
+    #[cfg(feature = "conformance")]
+    unlink: StagingUnlink,
 }
 
 impl GcsConfig {
@@ -84,6 +97,9 @@ impl GcsConfig {
             workspace,
             tokens: None,
             staging_dir: None,
+            cleanup: Arc::default(),
+            #[cfg(feature = "conformance")]
+            unlink: None,
         }
     }
 
@@ -97,6 +113,14 @@ impl GcsConfig {
     /// temporary directory.
     pub fn with_staging_dir(mut self, path: impl Into<PathBuf>) -> Self {
         self.staging_dir = Some(path.into());
+        self
+    }
+
+    /// Uses a fixture call to unlink named staging files.
+    #[cfg(feature = "conformance")]
+    #[doc(hidden)]
+    pub fn with_staging_unlink(mut self, unlink: fn(&Path) -> io::Result<()>) -> Self {
+        self.unlink = Some(unlink);
         self
     }
 }
@@ -135,12 +159,12 @@ pub trait BearerTokenProvider: Send + Sync {
     async fn invalidate(&self, _rejected: u64) {}
 }
 
-/// A fixed bearer credential for fixtures.
-pub struct StaticToken(Arc<str>);
+/// A fixed bearer credential for fixtures. A rejection ends its use.
+pub struct StaticToken(Arc<str>, AtomicBool);
 
 impl StaticToken {
     pub fn new(token: impl Into<Arc<str>>) -> Self {
-        Self(token.into())
+        Self(token.into(), AtomicBool::new(false))
     }
 }
 
@@ -152,11 +176,21 @@ impl fmt::Debug for StaticToken {
 
 #[async_trait]
 impl BearerTokenProvider for StaticToken {
-    async fn token(&self, _: Option<u64>) -> Result<BearerCredential, BlobError> {
+    async fn token(&self, rejected: Option<u64>) -> Result<BearerCredential, BlobError> {
+        if rejected.is_some() {
+            self.1.store(true, Ordering::Release);
+        }
+        if self.1.load(Ordering::Acquire) {
+            return Err(unavailable("the static credential was rejected"));
+        }
         Ok(BearerCredential {
             token: Arc::clone(&self.0),
             generation: 0,
         })
+    }
+
+    async fn invalidate(&self, _: u64) {
+        self.1.store(true, Ordering::Release);
     }
 }
 
@@ -210,41 +244,26 @@ struct CachedToken {
     expires_at: Instant,
 }
 
-struct IssuedToken {
-    digest: [u8; 32],
-    retain_until: Instant,
-    rejected: bool,
-}
-
 #[derive(Default)]
 struct TokenCache {
     generation: u64,
     current: Option<CachedToken>,
     retry_at: Option<Instant>,
-    issued: HashMap<u64, IssuedToken>,
-    /// The digest of the last rejected current bearer. Pruning keeps it,
-    /// and it stays until the cache installs a different bearer.
-    last_rejected: Option<[u8; 32]>,
+    issued: HashMap<u64, [u8; 32]>,
+    rejected: HashSet<[u8; 32]>,
     refresh: Option<watch::Receiver<Option<&'static str>>>,
 }
 
 impl TokenCache {
-    fn reject(&mut self, generation: u64, at: Instant) -> bool {
-        let Some(entry) = self.issued.get(&generation) else {
+    fn reject(&mut self, generation: u64) -> bool {
+        let Some(&digest) = self.issued.get(&generation) else {
             return false;
         };
-        if entry.rejected {
+        if self.rejected.contains(&digest) {
             return false;
         }
-        let digest = entry.digest;
-        let retain_until = at.checked_add(METADATA_REQUEST_TIMEOUT).unwrap_or(at);
-        for entry in self
-            .issued
-            .values_mut()
-            .filter(|entry| entry.digest == digest)
-        {
-            entry.rejected = true;
-            entry.retain_until = entry.retain_until.max(retain_until);
+        if self.rejected.len() < MAX_TOKEN_GENERATIONS {
+            self.rejected.insert(digest);
         }
         if self
             .current
@@ -252,7 +271,6 @@ impl TokenCache {
             .is_some_and(|token| token.digest == digest)
         {
             self.current = None;
-            self.last_rejected = Some(digest);
             return true;
         }
         false
@@ -262,39 +280,40 @@ impl TokenCache {
         if token.expires_at <= at {
             return Err("the metadata server sent an invalid token lifetime");
         }
-        if self.last_rejected == Some(token.digest)
-            || self
-                .issued
-                .values()
-                .any(|entry| entry.rejected && entry.digest == token.digest)
-        {
+        if self.rejected.contains(&token.digest) {
             return Err("the metadata server returned a rejected token");
         }
-        self.issued.retain(|_, entry| entry.retain_until > at);
+        if self.rejected.len() == MAX_TOKEN_GENERATIONS {
+            return Err("the metadata credential cache is full");
+        }
         if self
             .current
             .as_ref()
             .is_none_or(|current| current.token != token.token)
         {
-            if self.issued.len() == MAX_TOKEN_GENERATIONS {
-                return Err("the metadata credential cache is full");
+            if self.issued.len() == MAX_TOKEN_GENERATIONS
+                && let Some(oldest) = self.issued.keys().min().copied()
+            {
+                self.issued.remove(&oldest);
             }
             self.generation = self
                 .generation
                 .checked_add(1)
                 .ok_or("the metadata credential generations are exhausted")?;
+            self.issued.insert(self.generation, token.digest);
         }
-        self.issued
-            .entry(self.generation)
-            .and_modify(|entry| entry.retain_until = entry.retain_until.max(token.expires_at))
-            .or_insert(IssuedToken {
-                digest: token.digest,
-                retain_until: token.expires_at,
-                rejected: false,
-            });
-        self.last_rejected = None;
         self.current = Some(token);
         Ok(())
+    }
+
+    /// Clears a refresh whose task ended without a result.
+    fn clear_dead_refresh(&mut self, at: Instant) {
+        if let Some(refresh) = &self.refresh
+            && refresh.has_changed().is_err()
+        {
+            self.refresh = None;
+            self.retry_at = at.checked_add(TOKEN_FAILURE_COOLDOWN);
+        }
     }
 
     fn credential(&self, current: &CachedToken) -> BearerCredential {
@@ -373,7 +392,6 @@ impl GcpMetadataTokenProvider {
     }
 
     async fn fetch(&self) -> Result<CachedToken, &'static str> {
-        let started = self.clock.time();
         let response = self
             .client
             .get(self.endpoint.clone())
@@ -402,13 +420,13 @@ impl GcpMetadataTokenProvider {
         {
             return Err("the metadata server sent an invalid token");
         }
-        let expires_at = started
-            .checked_add(Duration::from_secs(reply.expires_in))
-            .filter(|expiry| *expiry > received)
+        let lifetime = Duration::from_secs(reply.expires_in);
+        let expires_at = received
+            .checked_add(lifetime)
+            .filter(|_| !lifetime.is_zero())
             .ok_or("the metadata server sent an invalid token lifetime")?;
-        let margin = TOKEN_REFRESH_MARGIN.min((expires_at - received) / 2);
         let refresh_at = expires_at
-            .checked_sub(margin)
+            .checked_sub(TOKEN_REFRESH_MARGIN.min(lifetime / 2))
             .ok_or("the metadata server sent an invalid token lifetime")?;
         Ok(CachedToken {
             digest: Sha256::digest(reply.access_token.as_bytes()).into(),
@@ -418,15 +436,7 @@ impl GcpMetadataTokenProvider {
         })
     }
 
-    fn start_refresh(
-        &self,
-        cache: &mut TokenCache,
-        at: Instant,
-    ) -> watch::Receiver<Option<&'static str>> {
-        let current = cache.current.as_ref().map(|_| cache.generation);
-        cache
-            .issued
-            .retain(|generation, entry| Some(*generation) == current || entry.retain_until > at);
+    fn start_refresh(&self, cache: &mut TokenCache) -> watch::Receiver<Option<&'static str>> {
         let (complete, pending) = watch::channel(None);
         cache.refresh = Some(pending.clone());
         let provider = self.clone();
@@ -449,8 +459,9 @@ impl BearerTokenProvider for GcpMetadataTokenProvider {
         let mut refresh = {
             let mut cache = self.cached.lock().await;
             let at = self.clock.time();
+            cache.clear_dead_refresh(at);
             if let Some(rejected) = rejected {
-                cache.reject(rejected, at);
+                cache.reject(rejected);
             }
             let cooling = cache.retry_at.is_some_and(|retry_at| at < retry_at);
             if let Some(current) = cache.valid_at(at) {
@@ -460,7 +471,7 @@ impl BearerTokenProvider for GcpMetadataTokenProvider {
                     && !cooling
                     && cache.refresh.is_none()
                 {
-                    self.start_refresh(&mut cache, at);
+                    self.start_refresh(&mut cache);
                 }
                 return Ok(credential);
             }
@@ -469,12 +480,13 @@ impl BearerTokenProvider for GcpMetadataTokenProvider {
             } else if cooling {
                 return Err(unavailable("the metadata token refresh is in cooldown"));
             } else {
-                self.start_refresh(&mut cache, at)
+                self.start_refresh(&mut cache)
             }
         };
         for _ in 0..MAX_REFRESH_WAITS {
             let _ = refresh.changed().await;
-            let cache = self.cached.lock().await;
+            let mut cache = self.cached.lock().await;
+            cache.clear_dead_refresh(self.clock.time());
             if let Some(current) = cache.valid_at(self.clock.time()) {
                 return Ok(cache.credential(current));
             }
@@ -493,7 +505,7 @@ impl BearerTokenProvider for GcpMetadataTokenProvider {
     async fn invalidate(&self, rejected: u64) {
         let mut cache = self.cached.lock().await;
         let at = self.clock.time();
-        if cache.reject(rejected, at) {
+        if cache.reject(rejected) {
             cache.retry_at = at.checked_add(TOKEN_FAILURE_COOLDOWN);
         }
     }
@@ -1025,9 +1037,15 @@ impl BlobStore for GcsBlobStore {
         max_bytes: u64,
     ) -> Result<Staged, BlobError> {
         let directory = self.config.staging_dir.clone();
+        #[cfg(feature = "conformance")]
+        let unlink = self.config.unlink;
+        #[cfg(not(feature = "conformance"))]
+        let unlink = None;
+        let cleanup = Arc::clone(&self.config.cleanup);
         let file = tokio::task::spawn_blocking(move || {
+            sweep_staging(&cleanup);
             let directory = directory.unwrap_or_else(tempfile::env::temp_dir);
-            let file = open_staging_file(&directory)
+            let file = open_staging_file(&directory, unlink, &cleanup)
                 .map_err(|_| unavailable("blob staging file creation failed"))?;
             #[cfg(unix)]
             prepare_staging_file(&file)?;
@@ -1649,8 +1667,21 @@ fn modification_time<'de, D: Deserializer<'de>>(input: D) -> Result<SystemTime, 
     time.ok_or_else(|| de::Error::custom("invalid object modification time"))
 }
 
+/// Removes queued staging paths and keeps each one that fails to go.
+fn sweep_staging(cleanup: &StagingCleanup) {
+    if let Ok(mut paths) = cleanup.lock() {
+        paths.retain(|path| {
+            std::fs::remove_file(path).is_err_and(|error| error.kind() != io::ErrorKind::NotFound)
+        });
+    }
+}
+
 #[cfg(unix)]
-fn open_staging_file(directory: &Path) -> io::Result<StdFile> {
+fn open_staging_file(
+    directory: &Path,
+    unlink: StagingUnlink,
+    cleanup: &StagingCleanup,
+) -> io::Result<StdFile> {
     #[cfg(target_os = "linux")]
     {
         use nix::libc::{EISDIR, ENOENT, EOPNOTSUPP, O_TMPFILE};
@@ -1664,6 +1695,7 @@ fn open_staging_file(directory: &Path) -> io::Result<StdFile> {
             .open(directory)
         {
             Err(error) if matches!(error.raw_os_error(), Some(EISDIR | ENOENT | EOPNOTSUPP)) => {}
+            Ok(_) if unlink.is_some() => {}
             result => return result,
         }
     }
@@ -1671,15 +1703,23 @@ fn open_staging_file(directory: &Path) -> io::Result<StdFile> {
         .permissions(std::fs::Permissions::from_mode(STAGING_MODE))
         .tempfile_in(directory)?
         .into_parts();
-    // The path guard retries cleanup if unlink returns an error.
-    std::fs::remove_file(&path)?;
+    let unlink = unlink.unwrap_or(|path| std::fs::remove_file(path));
+    if let Err(error) = unlink(&path) {
+        // The store owns the path when the retry also fails.
+        if unlink(&path).is_err()
+            && let (Ok(kept), Ok(mut queue)) = (path.keep(), cleanup.lock())
+        {
+            queue.push(kept);
+        }
+        return Err(error);
+    }
     path.disable_cleanup(true);
     Ok(file)
 }
 
 #[cfg(not(unix))]
-fn open_staging_file(directory: &Path) -> io::Result<StdFile> {
-    tempfile::tempfile_in(directory)
+fn open_staging_file(dir: &Path, _: StagingUnlink, _: &StagingCleanup) -> io::Result<StdFile> {
+    tempfile::tempfile_in(dir)
 }
 
 #[cfg(unix)]
@@ -1935,7 +1975,7 @@ mod tests {
         provider.invalidate(1).await;
         let cache = provider.cached.lock().await;
         assert_eq!(cache.retry_at, None);
-        assert!(cache.issued.get(&1).is_some_and(|entry| entry.rejected));
+        assert!(cache.rejected.contains(&cache.issued[&1]));
         assert!(
             cache
                 .valid_at(now)
@@ -1977,14 +2017,14 @@ mod tests {
         assert!(meta(
             br#"{"name":"n","generation":"7","size":"1","updated":"2026-01-01T00:00:00Z"}"#
         ));
-        for body in [
+        for (case, body) in (0..).zip([
             &br#"["n","7","1","2026-01-01T00:00:00Z"]"#[..],
             br#"{"name":"n","name":"n","generation":"7","size":"1","updated":"2026-01-01T00:00:00Z"}"#,
             br#"{"name":"n","generation":"7","size":"1","updated":"2026-01-01T00:00:00Z","crc32c":"AAAAAA=="}"#,
             br#"{"name":"n","generation":"0","size":"1","updated":"2026-01-01T00:00:00Z"}"#,
             br#"{"name":"n","generation":"+7","size":"1","updated":"2026-01-01T00:00:00Z"}"#,
-        ] {
-            assert!(!meta(body), "{}", String::from_utf8_lossy(body));
+        ]) {
+            assert!(!meta(body), "case {case}");
         }
         let upload = br#"{"name":"n","generation":"7","size":"1"}"#;
         assert!(serde_json::from_slice::<Obj<UploadReply>>(upload).is_err());
@@ -2041,7 +2081,7 @@ mod tests {
         let required = json!({ "reason": "SoftDeletePolicyRequired", "domain": "global" });
         let required = error(400, json!([required]));
         assert!(soft_delete_policy_required(required.as_bytes()));
-        for body in [
+        for (case, body) in (0..).zip([
             error(400, json!([{ "reason": "invalidArgument" }])),
             error(
                 400,
@@ -2055,11 +2095,8 @@ mod tests {
             error(500, json!([{ "reason": "SoftDeletePolicyRequired" }])),
             required.replace("\"m\"", "null"),
             "Bad Request".to_owned(),
-        ] {
-            assert!(
-                !soft_delete_policy_required(body.as_bytes()),
-                "accepted {body}"
-            );
+        ]) {
+            assert!(!soft_delete_policy_required(body.as_bytes()), "case {case}");
         }
     }
 
@@ -2133,16 +2170,16 @@ mod tests {
             let url = endpoint.parse().expect("valid URL");
             assert!(validate_endpoint(&url).is_ok(), "refused {endpoint}");
         }
-        for endpoint in [
+        for (case, endpoint) in (0..).zip([
             "http://storage.example.test/",
             "http://10.0.0.1/",
             "https://user:secret@storage.example.test/",
             "https://storage.example.test/?x=1",
             "https://storage.example.test/#x",
             "data:text/plain,x",
-        ] {
+        ]) {
             let url = endpoint.parse().expect("valid URL");
-            assert!(validate_endpoint(&url).is_err(), "accepted {endpoint}");
+            assert!(validate_endpoint(&url).is_err(), "case {case}");
         }
     }
 
