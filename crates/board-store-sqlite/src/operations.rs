@@ -3463,6 +3463,43 @@ fn apply_labels(
 }
 
 impl SqliteStore {
+    async fn read_event_page(
+        &self,
+        cursor: &Cursor,
+        filter: &EventFilter,
+        limit: u32,
+        lookahead: bool,
+    ) -> Result<board_store::EventScan> {
+        #[cfg(feature = "test-support")]
+        if let Some(error) = self
+            .next_events_after_error
+            .lock()
+            .ok()
+            .and_then(|mut next| next.take())
+        {
+            return Err(error);
+        }
+        let cursor = *cursor;
+        let scope = crate::continuations::Scope::Poll(filter.clone());
+        let scans = Arc::clone(&self.scan_continuations);
+        // The progress handler stops the scan at the deadline: a selective
+        // filter over an old cursor cannot hold a reader.
+        self.read_budgeted(move |c, b, deadline| {
+            let cursor = scans.resolve(c, b, cursor, &scope)?;
+            let crate::continuations::Scope::Poll(filter) = &scope else {
+                return Err(StoreError::Internal("missing event filter".into()));
+            };
+            let mut page =
+                queries::events(c, cursor, filter, limit, Some(deadline.expiry()), lookahead)?;
+            page.continuation = page
+                .continuation
+                .map(|position| scans.issue(position, scope))
+                .transpose()?;
+            Ok(page)
+        })
+        .await
+    }
+
     /// A scoped read: the catalog of `scope`, then
     /// `resolve`, then `run` on the request that `resolve` returns. One read
     /// transaction and one time budget hold the three steps, so the request
@@ -6929,7 +6966,7 @@ impl Store for SqliteStore {
         query: board_core::ActivityQuery,
         page: PageRequest,
     ) -> Result<Page<Event>> {
-        self.read(move |conn, timeline| queries::activity(conn, timeline, &query, &page, None))
+        self.read(move |conn, timeline| queries::activity(conn, timeline, query, &page, None))
             .await
     }
     async fn activity_for_member(
@@ -6943,7 +6980,7 @@ impl Store for SqliteStore {
             queries::activity(
                 conn,
                 timeline,
-                &query,
+                query,
                 &page,
                 Some((member, deadline.expiry(), &scans)),
             )
@@ -7877,7 +7914,7 @@ impl Store for SqliteStore {
         let filter = filter.clone();
         self.read(move |c, b| {
             db::check_cursor(c, b, &cursor)?;
-            Ok(queries::events(c, cursor, &filter, limit, None)?.events)
+            Ok(queries::events(c, cursor, &filter, limit, None, false)?.events)
         })
         .await
     }
@@ -7887,12 +7924,10 @@ impl Store for SqliteStore {
         filter: &EventFilter,
         limit: u32,
     ) -> Result<Vec<Arc<Event>>> {
-        let scan = self.events_after_page(cursor, filter, limit).await?;
-        if scan.continuation.is_some() {
-            // The replay interface resumes only from delivered events.
-            return Err(StoreError::SnapshotRequired);
-        }
-        Ok(scan.events)
+        Ok(self
+            .read_event_page(cursor, filter, limit, false)
+            .await?
+            .events)
     }
     async fn events_after_page(
         &self,
@@ -7900,33 +7935,7 @@ impl Store for SqliteStore {
         filter: &EventFilter,
         limit: u32,
     ) -> Result<board_store::EventScan> {
-        #[cfg(feature = "test-support")]
-        if let Some(error) = self
-            .next_events_after_error
-            .lock()
-            .ok()
-            .and_then(|mut next| next.take())
-        {
-            return Err(error);
-        }
-        let cursor = *cursor;
-        let scope = crate::continuations::Scope::Poll(filter.clone());
-        let scans = Arc::clone(&self.scan_continuations);
-        // The progress handler stops the scan at the deadline: a selective
-        // filter over an old cursor cannot hold a reader.
-        self.read_budgeted(move |c, b, deadline| {
-            let cursor = scans.resolve(c, b, cursor, &scope)?;
-            let crate::continuations::Scope::Poll(filter) = &scope else {
-                return Err(StoreError::Internal("missing event filter".into()));
-            };
-            let mut page = queries::events(c, cursor, filter, limit, Some(deadline.expiry()))?;
-            page.continuation = page
-                .continuation
-                .map(|position| scans.issue(position, scope))
-                .transpose()?;
-            Ok(page)
-        })
-        .await
+        self.read_event_page(cursor, filter, limit, true).await
     }
 }
 fn move_one(

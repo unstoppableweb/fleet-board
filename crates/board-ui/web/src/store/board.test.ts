@@ -212,6 +212,25 @@ describe("BoardController reconciliation", () => {
     expect(controller.store.card(task.id)).toMatchObject({ version: 1, open_deps: 0 });
   });
 
+  it("refreshes an unloaded card before accepting a page older than its recount", async () => {
+    const fake = deferredRpc();
+    const task = card("tsk_recount", todo, "a0", 1, { dep_count: 1, open_deps: 1 });
+    const controller = await loadedController(fake, snapshot(boardA, 1, [
+      { status: status(todo, 0), items: [], total: 1, next: "more" },
+    ]));
+    const loading = controller.loadMore(todo);
+    controller.applyEvent(event(boardA, 3, "item_updated", {
+      item: card(task.id, todo, "a0"), fields: [], dependency_counts_omitted: true,
+      dependency_recount_boards: ["brd_other"],
+    }));
+    fake.resolve("list_items", page(boardA, 2, [task]));
+    await loading;
+    expect(controller.store.card(task.id)).toBeUndefined();
+    fake.resolve("get_item", { item: { ...task, open_deps: 0 }, cursor: cursor(boardA, 3) });
+    await Promise.resolve();
+    expect(controller.store.card(task.id)?.open_deps).toBe(0);
+  });
+
   it("accepts scoped counts read before a newer event omitted them", async () => {
     const fake = deferredRpc();
     const task = card("tsk_recount", todo, "a0", 1, { dep_count: 1, open_deps: 1 });

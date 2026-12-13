@@ -3,6 +3,7 @@
 use std::{
     collections::{HashMap, VecDeque},
     sync::Mutex,
+    time::{Duration, Instant},
 };
 
 use board_core::{
@@ -13,7 +14,9 @@ use rusqlite::Connection;
 
 use crate::{Result, db};
 
-const CAPACITY: usize = 4_096;
+const CALLER_LIMIT: usize = 128;
+const ENTRY_LIMIT: usize = 32;
+const CALLER_IDLE: Duration = Duration::from_secs(300);
 // Durable SQLite row IDs fit in i64. The high bit reserves a separate
 // namespace while preserving the existing Cursor representation.
 const PRIVATE: u64 = 1 << 63;
@@ -25,14 +28,30 @@ pub(crate) enum Scope {
     Activity(AgentId, ActivityQuery),
 }
 
-#[derive(Debug, Default)]
-struct Slots {
-    entries: HashMap<Cursor, (Cursor, Scope)>,
-    order: VecDeque<Cursor>,
+impl Scope {
+    fn caller(&self) -> Option<AgentId> {
+        match self {
+            Self::Poll(filter) => filter.member,
+            Self::History(caller, ..) | Self::Activity(caller, _) => Some(*caller),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct Entry {
+    token: Cursor,
+    position: Cursor,
+    scope: Scope,
+}
+
+#[derive(Debug)]
+struct Caller {
+    entries: VecDeque<Entry>,
+    last_used: Instant,
 }
 
 #[derive(Debug, Default)]
-pub(crate) struct Continuations(Mutex<Slots>);
+pub(crate) struct Continuations(Mutex<HashMap<AgentId, Caller>>);
 
 impl Continuations {
     pub(crate) fn resolve(
@@ -43,11 +62,18 @@ impl Continuations {
         scope: &Scope,
     ) -> Result<Cursor> {
         let position = if token.seq.0 & PRIVATE != 0 {
-            let slots = self.0.lock().map_err(db::invalid)?;
-            match slots.entries.get(&token) {
-                Some((position, owner)) if owner == scope => *position,
-                _ => return Err(StoreError::SnapshotRequired),
-            }
+            let mut callers = self.0.lock().map_err(db::invalid)?;
+            let caller = scope
+                .caller()
+                .and_then(|id| callers.get_mut(&id))
+                .ok_or(StoreError::SnapshotRequired)?;
+            let entry = caller
+                .entries
+                .iter()
+                .find(|entry| entry.token == token && &entry.scope == scope)
+                .ok_or(StoreError::SnapshotRequired)?;
+            caller.last_used = Instant::now();
+            entry.position
         } else {
             token
         };
@@ -56,24 +82,47 @@ impl Continuations {
     }
 
     pub(crate) fn issue(&self, position: Cursor, scope: Scope) -> Result<Cursor> {
-        let mut slots = self.0.lock().map_err(db::invalid)?;
+        let id = scope.caller().ok_or(StoreError::SnapshotRequired)?;
+        let mut callers = self.0.lock().map_err(db::invalid)?;
+        let now = Instant::now();
+        if callers.len() == CALLER_LIMIT && !callers.contains_key(&id) {
+            callers.retain(|_, caller| now.duration_since(caller.last_used) < CALLER_IDLE);
+            if callers.len() == CALLER_LIMIT {
+                return Err(StoreError::QueryBusy(
+                    "hosted continuation capacity in use".into(),
+                ));
+            }
+        }
+        let caller = callers.entry(id).or_insert_with(|| Caller {
+            entries: VecDeque::new(),
+            last_used: now,
+        });
+        caller.last_used = now;
+        if let Some(entry) = caller
+            .entries
+            .iter()
+            .find(|entry| entry.position == position && entry.scope == scope)
+        {
+            return Ok(entry.token);
+        }
         let token = loop {
             let token = Cursor {
                 store_id: position.store_id,
                 seq: Seq(rand::random::<u64>() | PRIVATE),
                 tag: EventTag(rand::random()),
             };
-            if !slots.entries.contains_key(&token) {
+            if !caller.entries.iter().any(|entry| entry.token == token) {
                 break token;
             }
         };
-        if slots.entries.len() == CAPACITY
-            && let Some(expired) = slots.order.pop_front()
-        {
-            slots.entries.remove(&expired);
+        if caller.entries.len() == ENTRY_LIMIT {
+            caller.entries.pop_front();
         }
-        slots.entries.insert(token, (position, scope));
-        slots.order.push_back(token);
+        caller.entries.push_back(Entry {
+            token,
+            position,
+            scope,
+        });
         Ok(token)
     }
 

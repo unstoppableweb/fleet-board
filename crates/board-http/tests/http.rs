@@ -2436,6 +2436,68 @@ async fn assert_hosted_board_event_reset(mutation: Value, raw_field: &str) -> Te
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_activity_continuations_bind_distinct_kinds() -> TestResult {
+    let h = Harness::start_gated(None, None, "127.0.0.1:0", McpMode::Off, None, true).await?;
+    let token = event_test_boards(&h, &["granted", "hidden"]).await?;
+    for board in ["granted", "hidden"] {
+        event_test_write(&h, board).await?;
+    }
+    for title in ["First edit", "Second edit"] {
+        assert_eq!(
+            h.rpc(json!({"method":"update_item","params":{
+                "item":"granted#1","title":title
+            }}))
+            .await?
+            .0,
+            StatusCode::OK
+        );
+    }
+    assert_eq!(
+        h.rpc(json!({"method":"update_item","params":{
+            "item":"granted#1","add_dependencies":["hidden#1"]
+        }}))
+        .await?
+        .0,
+        StatusCode::OK
+    );
+    {
+        let db =
+            board_store_sqlite::test_support::Connection::open(h.temp.path().join("board.db"))?;
+        db.execute(
+            "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<4096)
+             INSERT INTO events(tag,at,board_id,item_id,actor,actor_name,kind,data)
+             SELECT tag,at,board_id,item_id,actor,actor_name,kind,data FROM events,n
+             WHERE seq=(SELECT MAX(seq) FROM events WHERE kind='item_updated')",
+            [],
+        )?;
+    }
+    let read = |kinds: Vec<&'static str>, after: Value| {
+        h.rpc_as(true, Some(&token), json!({
+        "method":"activity","params":{"item":"granted#1","kinds":kinds,"limit":1,"after":after}
+    }))
+    };
+    let mut kinds = vec!["edits"; 1024];
+    kinds.push("deps");
+    let (status, first) = read(kinds, Value::Null).await?;
+    assert_eq!(status, StatusCode::OK);
+    let next = first["result"]["next"].clone();
+    assert!(next.is_string());
+    let (status, _) = read(vec!["deps", "edits"], next.clone()).await?;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "equivalent filters must accept the continuation"
+    );
+    let (status, _) = read(vec!["edits"], next).await?;
+    assert_eq!(
+        status,
+        StatusCode::GONE,
+        "a continuation must bind the event kinds"
+    );
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hosted_event_pages_continue_after_filtered_scan_limits() -> TestResult {
     let h = Harness::start_gated(None, None, "127.0.0.1:0", McpMode::Off, None, true).await?;
     let token = event_test_boards(&h, &["granted", "hidden"]).await?;
@@ -2463,10 +2525,38 @@ async fn hosted_event_pages_continue_after_filtered_scan_limits() -> TestResult 
         Ok(())
     };
     duplicate()?;
-    assert_eq!(write(json!({"method":"update_item","params":{"item":"granted#1","title":"Visible between scans"}})).await?, StatusCode::OK);
-    duplicate()?;
-    let latest = h.board.store().head().await?;
-    let mut leaks = Vec::new();
+    for method in ["events_after", "activity", "item_history"] {
+        let params = if method == "events_after" {
+            json!({"item":"granted#1","after":start,"limit":1})
+        } else {
+            json!({"item":"granted#1","since":start,"limit":1})
+        };
+        let (status, page) = h
+            .rpc_as(true, Some(&token), json!({"method":method,"params":params}))
+            .await?;
+        assert_eq!(status, StatusCode::OK);
+        if method == "events_after" {
+            assert_eq!(
+                page["result"]["has_more"], false,
+                "hidden rows must not extend a page"
+            );
+            assert_eq!(page["result"]["cursor"], json!(start));
+        } else {
+            assert!(
+                page["result"]["next"].is_null(),
+                "hidden rows must not extend {method}"
+            );
+        }
+    }
+    for title in ["First visible edit", "Second visible edit"] {
+        assert_eq!(
+            write(json!({"method":"update_item","params":{"item":"granted#1","title":title}}))
+                .await?,
+            StatusCode::OK
+        );
+        duplicate()?;
+    }
+    let mut invalid_positions = Vec::new();
     for (method, newest) in [
         ("events_after", false),
         ("activity", true),
@@ -2488,25 +2578,19 @@ async fn hosted_event_pages_continue_after_filtered_scan_limits() -> TestResult 
             .rpc_as(true, Some(&token), json!({"method":method,"params":params}))
             .await?;
         assert_eq!(status, StatusCode::OK, "{method}");
-        assert_eq!(first["result"][items], json!([]));
-        assert!(first["result"][next].is_string());
-        if method == "events_after" {
-            assert_eq!(first["result"]["has_more"], true);
-        }
-        let boundary = if newest {
-            latest.seq.0 - 4095
-        } else {
-            u64::try_from(recount)? + 4095
-        };
+        assert_eq!(
+            first["result"][items][0]["data"]["item"]["title"],
+            if newest {
+                "Second visible edit"
+            } else {
+                "First visible edit"
+            }
+        );
         let issued = first["result"][next]
             .as_str()
             .ok_or("missing continuation")?;
-        if method == "events_after" {
-            let cursor: board_core::Cursor = issued.parse()?;
-            if cursor.seq.0 == boundary {
-                leaks.push(method);
-            }
-            // The cursor belongs to this selector, even if the caller can read the board.
+        let cursor: board_core::Cursor = if method == "events_after" {
+            assert_eq!(first["result"]["has_more"], true);
             let (status, _) = h
                 .rpc_as(
                     true,
@@ -2516,14 +2600,17 @@ async fn hosted_event_pages_continue_after_filtered_scan_limits() -> TestResult 
                     }),
                 )
                 .await?;
-            if status != StatusCode::GONE {
-                leaks.push("poll cursor accepted under different selectors");
-            }
+            assert_eq!(
+                status,
+                StatusCode::GONE,
+                "a poll cursor must bind its selectors"
+            );
+            issued.parse()?
         } else {
-            let encoded: Value = serde_json::from_str(issued)?;
-            if encoded == boundary || encoded["newest_first"] == boundary {
-                leaks.push(method);
-            }
+            serde_json::from_str(issued)?
+        };
+        if i64::try_from(cursor.seq.0).is_ok() {
+            invalid_positions.push(method);
         }
         params["after"] = first["result"][next].clone();
         let (status, second) = h
@@ -2532,12 +2619,21 @@ async fn hosted_event_pages_continue_after_filtered_scan_limits() -> TestResult 
         assert_eq!(status, StatusCode::OK, "{method} continuation");
         assert_eq!(
             second["result"][items][0]["data"]["item"]["title"],
-            "Visible between scans"
+            if newest {
+                "First visible edit"
+            } else {
+                "Second visible edit"
+            }
         );
+        if method == "events_after" {
+            assert_eq!(second["result"]["has_more"], false);
+        } else {
+            assert!(second["result"]["next"].is_null());
+        }
     }
     assert!(
-        leaks.is_empty(),
-        "continuations exposed scan positions: {leaks:?}"
+        invalid_positions.is_empty(),
+        "continuations must not reveal scan positions: {invalid_positions:?}"
     );
     h.finish().await
 }

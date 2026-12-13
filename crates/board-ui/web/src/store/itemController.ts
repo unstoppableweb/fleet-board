@@ -763,13 +763,16 @@ export class ItemController {
     const epoch = this.epoch;
     this.historyEpoch = epoch;
     this.historyError = null;
+    const after = list.next;
     this.store.touch();
     try {
-      const after = list.next;
       const page = await this.call("item_history", { item: id, limit: this.historyLimit(), newest_first: true, ...(after === undefined ? {} : { after }) });
       if (epoch === this.epoch && this.sameStore(page.cursor)) this.store.applyHistoryPage(page);
     } catch (error) {
-      if (epoch === this.epoch && !this.disposed) this.historyError = error;
+      if (epoch === this.epoch && !this.disposed) {
+        if (after !== undefined && errorCode(error) === "snapshot_required") list.reset();
+        this.historyError = error;
+      }
     } finally {
       if (this.historyEpoch === epoch) this.historyEpoch = -1;
       this.store.touch();

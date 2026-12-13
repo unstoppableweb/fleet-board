@@ -5,6 +5,7 @@ import { isApiError, type ApiClient } from "../api/client";
 import { EventStream, type ConnectionState } from "../api/sse";
 import {
   cursorSeq,
+  isPrivateCursor,
   CROSS_BOARD_DEPENDENCIES_FEATURE,
   ITEM_DUE_FEATURE,
   ITEM_FIELDS_FEATURE,
@@ -148,7 +149,7 @@ export class MultiBoardStream<E extends BoardEntry> {
     }
     let after = this.position;
     // A private polling continuation has no comparable event sequence.
-    const rewind = this.fresh.size > 0 && after !== null && cursorSeq(after) === 0 && after.split(".")[1] !== "0";
+    const rewind = this.fresh.size > 0 && after !== null && isPrivateCursor(after);
     if (rewind) after = null;
     for (const entry of ready) {
       const cursor = entry.controller.store.cursor;
@@ -232,21 +233,23 @@ export class MultiBoardStream<E extends BoardEntry> {
       if (boards === undefined) return;
       const granted = new Set(boards.map((board) => board.id));
       const previous = this.grantedBoards ?? new Set([...this.opts.entries.values()].map((entry) => entry.id));
-      if (granted.size !== previous.size || [...granted].some((id) => !previous.has(id))) this.applyGrants(granted);
+      const changed = granted.size !== previous.size || [...granted].some((id) => !previous.has(id));
+      this.applyGrants(granted, changed);
     }, 15_000);
   }
 
-  private applyGrants(granted: Set<string>): void {
+  private applyGrants(granted: Set<string>, changed = true): void {
     this.grantedBoards = granted;
     for (const entry of this.opts.entries.values()) {
       if (granted.has(entry.id)) {
+        if (!changed && !entry.controller.store.boardDeleted) continue;
         this.awaiting.add(entry);
         void entry.controller.reset().catch(() => undefined);
-      } else {
+      } else if (changed) {
         entry.controller.suspendGrant();
       }
     }
-    this.queueRestart();
+    if (changed) this.queueRestart();
   }
 
 }

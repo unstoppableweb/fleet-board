@@ -1191,6 +1191,7 @@ pub(crate) fn events(
     filter: &EventFilter,
     limit: u32,
     expiry: Option<Expiry>,
+    lookahead: bool,
 ) -> Result<EventScan> {
     if limit == 0 || limit > 500 {
         return Err(StoreError::Invalid("event limit must be 1 to 500".into()));
@@ -1216,13 +1217,23 @@ pub(crate) fn events(
         values.push(member.to_string().into());
     }
     sql.push_str(" ORDER BY seq LIMIT ?");
-    values.push(i64::from(event_scan_limit(limit, filter.member)).into());
-    let (mut events, scanned) =
-        read_event_rows(conn, &sql, values, limit, filter.member, true, expiry)?;
+    let read = limit + u32::from(lookahead && filter.member.is_some());
+    values.push(event_sql_limit(read, filter.member).into());
+    let mut events = read_event_rows(conn, &sql, values, read, filter.member, true, expiry)?;
+    let continuation = if events.len() > limit as usize {
+        events.pop();
+        events.last().map(|event| Cursor {
+            seq: event.seq,
+            tag: event.tag,
+            ..cursor
+        })
+    } else {
+        None
+    };
     attachments::hydrate_comment_events(conn, &mut events, None)?;
     Ok(EventScan {
         events: events.into_iter().map(Arc::new).collect(),
-        continuation: scanned.map(|(seq, tag)| Cursor { seq, tag, ..cursor }),
+        continuation,
     })
 }
 
@@ -1439,17 +1450,14 @@ fn event_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<EventRow> {
 
 const EVENT_OWNER_PREDICATE: &str =
     " AND board_id IN (SELECT board_id FROM board_members WHERE agent_id=?)";
-const HOSTED_EVENT_SCAN_ROWS: u32 = 4_096;
-
-fn event_scan_limit(limit: u32, member: Option<AgentId>) -> u32 {
-    member.map_or(limit, |_| HOSTED_EVENT_SCAN_ROWS + 1)
+// Hosted reads stop at an authorized page or the read deadline.
+fn event_sql_limit(limit: u32, member: Option<AgentId>) -> i64 {
+    member.map_or(i64::from(limit), |_| -1)
 }
 
-type EventRows = (Vec<Event>, Option<(Seq, EventTag)>);
-
-/// Apply the cheap SQL selectors before decoding a bounded number of rows.
-/// Replay keeps ordinary partial-scope events for the transport's reset
-/// decision. History and activity page only through fully visible events.
+/// Apply the cheap SQL selectors before decoding. Replay keeps ordinary
+/// partial-scope events for the transport's reset decision. History and
+/// activity page only through fully visible events.
 fn read_event_rows(
     conn: &Connection,
     sql: &str,
@@ -1458,25 +1466,18 @@ fn read_event_rows(
     member: Option<AgentId>,
     replay: bool,
     expiry: Option<Expiry>,
-) -> Result<EventRows> {
+) -> Result<Vec<Event>> {
     let mut statement = conn.prepare(sql).map_err(db::error)?;
     let mut rows = statement
         .query(rusqlite::params_from_iter(values))
         .map_err(db::error)?;
     let mut events = Vec::new();
     let mut grants = HashMap::new();
-    let mut scanned = None;
-    let mut candidates = 0;
     while let Some(row) = rows.next().map_err(db::error)? {
         if let Some(expiry) = expiry {
             expiry.check()?;
         }
-        if member.is_some() && candidates == HOSTED_EVENT_SCAN_ROWS {
-            return Ok((events, scanned));
-        }
         let event = event(event_row(row).map_err(db::error)?)?;
-        candidates += 1;
-        scanned = Some((event.seq, event.tag));
         if let Some(member) = member
             && (!replay || event.body.is_dependency_recount())
         {
@@ -1506,7 +1507,7 @@ fn read_event_rows(
             break;
         }
     }
-    Ok((events, None))
+    Ok(events)
 }
 
 type ScopedEventRead<'a> = (AgentId, Expiry, &'a Continuations);
@@ -1514,25 +1515,27 @@ type ScopedEventRead<'a> = (AgentId, Expiry, &'a Continuations);
 fn event_page_token(
     items: &mut Vec<Event>,
     request: &PageRequest,
-    scanned: Option<(Seq, EventTag)>,
     encode_visible: impl FnOnce(u64) -> Result<String>,
     scoped: Option<(&Continuations, Scope, StoreId)>,
 ) -> Result<Option<PageToken>> {
-    if let Some((seq, tag)) = scanned {
-        let (scans, scope, store_id) = scoped.ok_or(StoreError::SnapshotRequired)?;
-        return Ok(Some(PageToken(db::encode(
-            &scans.issue(Cursor { store_id, seq, tag }, scope)?,
-        )?)));
+    if items.len() <= request.limit as usize {
+        return Ok(None);
     }
-    if items.len() > request.limit as usize {
-        items.truncate(request.limit as usize);
-        items
-            .last()
-            .map(|event| encode_visible(event.seq.0).map(PageToken))
-            .transpose()
+    items.truncate(request.limit as usize);
+    let Some(event) = items.last() else {
+        return Ok(None);
+    };
+    let token = if let Some((scans, scope, store_id)) = scoped {
+        let position = Cursor {
+            store_id,
+            seq: event.seq,
+            tag: event.tag,
+        };
+        db::encode(&scans.issue(position, scope)?)?
     } else {
-        Ok(None)
-    }
+        encode_visible(event.seq.0)?
+    };
+    Ok(Some(PageToken(token)))
 }
 
 pub(crate) fn history(
@@ -1665,8 +1668,8 @@ pub(crate) fn history_page(
     if let Some(member) = member {
         values.push(member.to_string().into());
     }
-    values.push(i64::from(event_scan_limit(request.limit + 1, member)).into());
-    let (mut items, scanned) = read_event_rows(
+    values.push(event_sql_limit(request.limit + 1, member).into());
+    let mut items = read_event_rows(
         conn,
         &sql,
         values,
@@ -1679,7 +1682,6 @@ pub(crate) fn history_page(
     let next = event_page_token(
         &mut items,
         request,
-        scanned,
         |seq| {
             if newest_first {
                 db::encode(&newest(seq, NewestRead::History, item, bound))
@@ -1699,7 +1701,7 @@ pub(crate) fn history_page(
 pub(crate) fn activity(
     conn: &Connection,
     timeline: StoreId,
-    query: &ActivityQuery,
+    mut query: ActivityQuery,
     request: &PageRequest,
     access: Option<ScopedEventRead<'_>>,
 ) -> Result<Page<Event>> {
@@ -1719,6 +1721,8 @@ pub(crate) fn activity(
             }
         }
     }
+    query.kinds.sort_unstable_by_key(|kind| *kind as u8);
+    query.kinds.dedup();
     let scoped =
         access.map(|(member, _, scans)| (scans, Scope::Activity(member, query.clone()), timeline));
     let private = scoped
@@ -1802,15 +1806,15 @@ pub(crate) fn activity(
         member,
     };
     let (sql, values) = activity_sql(
-        query,
+        &query,
         after,
         since_seq,
         since_at,
         &kinds,
         extra_filters,
-        event_scan_limit(request.limit + 1, member),
+        event_sql_limit(request.limit + 1, member),
     )?;
-    let (mut items, scanned) = read_event_rows(
+    let mut items = read_event_rows(
         conn,
         &sql,
         values,
@@ -1820,7 +1824,7 @@ pub(crate) fn activity(
         access.map(|(_, expiry, _)| expiry),
     )?;
     attachments::hydrate_comment_events(conn, &mut items, member)?;
-    let next = event_page_token(&mut items, request, scanned, |seq| db::encode(&seq), scoped)?;
+    let next = event_page_token(&mut items, request, |seq| db::encode(&seq), scoped)?;
     Ok(Page {
         items,
         next,
@@ -1849,7 +1853,7 @@ fn activity_sql(
     since_at: Option<i64>,
     kinds: &[&str],
     extra_filters: ActivityExtraFilters,
-    fetch_limit: u32,
+    fetch_limit: i64,
 ) -> Result<(String, Vec<Value>)> {
     const PROJECTION: &str =
         "seq,tag,at,board_id,item_id,actor,actor_name,actor_parent,via,surface,redacted,kind,data";
@@ -1861,7 +1865,7 @@ fn activity_sql(
             values.push(member.to_string().into());
         }
         sql.push_str(" ORDER BY seq DESC LIMIT ?");
-        values.push(i64::from(fetch_limit).into());
+        values.push(fetch_limit.into());
     };
     match &query.scope {
         ActivityScope::Board(board) => {
@@ -1923,7 +1927,7 @@ fn activity_sql(
                 "WITH matching AS (SELECT * FROM ({project_arm}) UNION SELECT * FROM ({from_project_arm})) SELECT {PROJECTION} FROM matching ORDER BY seq DESC LIMIT ?"
             );
             project_values.extend(from_project_values);
-            project_values.push(i64::from(fetch_limit).into());
+            project_values.push(fetch_limit.into());
             values = project_values;
         }
     }
@@ -2750,6 +2754,6 @@ pub fn activity_sql_without_extra_filters(
         since_at,
         kinds,
         ActivityExtraFilters::default(),
-        fetch_limit,
+        i64::from(fetch_limit),
     )
 }

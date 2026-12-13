@@ -17,6 +17,7 @@
 import { hasLevelChange, hasMentionChange, isSubscriberEcho } from "../history";
 import { itemHash } from "../route";
 import { redactText } from "../safeLinks";
+import { errorCode } from "../api/client";
 import { cursorSeq, cursorStoreId, type ActivityKind, type EventEnvelope, type ItemKind, type PageToken, type Rpc } from "../api/types";
 
 export const ACTIVITY_PAGE = 50;
@@ -193,7 +194,7 @@ export class ActivityFeed {
 
   /** Retries the failed request (the first page, or the next one). */
   retry(): Promise<void> {
-    return this.loaded ? this.loadMore() : this.load();
+    return this.more ? this.loadMore() : this.load();
   }
 
   private async page(epoch: number, after: PageToken | undefined): Promise<void> {
@@ -234,7 +235,10 @@ export class ActivityFeed {
         for (const event of held) this.applyEvent(event);
       }
     } catch (error) {
-      if (epoch === this.epoch && !this.disposed) this.error = error;
+      if (epoch === this.epoch && !this.disposed) {
+        if (after !== undefined && errorCode(error) === "snapshot_required") this.next = undefined;
+        this.error = error;
+      }
     } finally {
       if (epoch === this.epoch) {
         this.loading = false;

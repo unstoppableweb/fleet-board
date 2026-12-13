@@ -4407,10 +4407,7 @@ impl Board {
                         tag: event.tag,
                     })
                 });
-                let has_more = filter.member.map(|_| {
-                    continuation.is_some()
-                        || events.len() >= usize::try_from(limit).unwrap_or(usize::MAX)
-                });
+                let has_more = filter.member.map(|_| continuation.is_some());
                 let (events, snapshot_required) = self
                     .event_envelopes(events.iter().map(Arc::as_ref), &filter)
                     .await?;

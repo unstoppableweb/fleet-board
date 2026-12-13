@@ -317,6 +317,7 @@ export class BoardStore {
   private columns = new Map<StatusId, ColumnState>();
   private cards = new Map<ItemId, ItemCard>();
   private cardCounterSeq = new Map<ItemId, CardCounterSeq>();
+  private readonly recountSeq = new Map<ItemId, number>();
   private tombstones = new Set<ItemId>();
   /**
    * Tasks that moved to another board (`item_board_changed`'s departure), by
@@ -569,6 +570,7 @@ export class BoardStore {
       this.columns.clear();
       this.cards.clear();
       this.cardCounterSeq.clear();
+      this.recountSeq.clear();
       this.tombstones.clear();
       this.departed.clear();
       this.staleRank.clear();
@@ -874,6 +876,9 @@ export class BoardStore {
         case "relations_changed": {
           const item = eventCard();
           if (partialCounts && item !== undefined && ours(item.kind) && Array.isArray(data.dependency_recount_boards)) {
+            if (!this.mayHold(item)) break;
+            this.recountSeq.set(item.id, event.seq);
+            if (this.recountSeq.size > this.mapLimit) this.overflow = true;
             if (this.cards.has(item.id) || this.floor.has(item.id)) readCard(item);
             break;
           }
@@ -1513,6 +1518,7 @@ export class BoardStore {
       this.changedCards.add(id);
     }
     this.floor.delete(id);
+    this.recountSeq.delete(id);
     this.activitySeq.delete(id);
     this.pendingActivity.delete(id);
     this.removeUnplaced(id);
@@ -1556,6 +1562,13 @@ export class BoardStore {
     if (this.currentBoard !== null && card.board_id !== undefined && card.board_id !== this.currentBoard.id) return false;
     this.departed.delete(card.id);
     const previous = this.cards.get(card.id);
+    if (!partialCounts && this.recountSeq.has(card.id)) {
+      if (sourceSeq < (this.recountSeq.get(card.id) ?? 0)) {
+        if (previous === undefined) this.incomplete.add(card.id);
+        return false;
+      }
+      this.recountSeq.delete(card.id);
+    }
     if (previous === undefined) {
       const seen = this.floor.get(card.id);
       if (seen !== undefined) {

@@ -127,6 +127,23 @@ it("keeps checking grants and restores a board after dropping from 201 to 200", 
   }
 });
 
+it("restores a suspended controller when the inventory stays the same", async () => {
+  vi.useFakeTimers();
+  const { stream, entries, missing } = hostedStream();
+  try {
+    missing.clear();
+    await Promise.resolve();
+    await vi.advanceTimersByTimeAsync(15_000);
+    const restored = entries.get("brd_0")?.controller;
+    restored?.suspendGrant();
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(restored?.store.boardDeleted).toBe(false);
+    expect(vi.mocked(EventStream).mock.calls.length).toBeGreaterThan(1);
+  } finally {
+    stream.dispose();
+  }
+});
+
 it("refreshes retained dependency counts when the grant inventory changes", async () => {
   vi.useFakeTimers();
   const { stream, entries, missing } = hostedStream();

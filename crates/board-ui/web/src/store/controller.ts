@@ -284,7 +284,10 @@ export class BoardController {
       });
       if (epoch !== this.epoch) return;
       if (!this.acceptCursor(page.cursor, epoch)) return;
-      if (this.store.applyPage(status, request.generation, page)) this.reloadOnOverflow();
+      if (this.store.applyPage(status, request.generation, page)) {
+        this.reloadOnOverflow();
+        this.repullIncomplete(epoch, true);
+      }
     } catch (error) {
       if (epoch !== this.epoch) return;
       if (hasCode(error, "snapshot_required")) {
@@ -505,6 +508,7 @@ export class BoardController {
     if (!this.acceptCursor(cursor, this.epoch)) return false;
     for (const card of cards) this.store.applyHeldCard(card, cursor);
     this.reloadOnOverflow();
+    this.repullIncomplete(this.epoch, true);
     return true;
   }
 
@@ -635,7 +639,11 @@ export class BoardController {
     if (effect.rerank !== undefined) void this.reloadRerankedColumn(effect.rerank.status, effect.rerank.generation, this.epoch);
     if (effect.reload || this.store.takeReloadRequest()) void this.startLoad().catch(() => undefined);
     const scoped = isRecord(event.data) && event.data.dependency_counts_omitted === true;
-    for (const id of this.store.takeIncomplete()) void this.repullConflictedItem(id, this.epoch, true, scoped);
+    this.repullIncomplete(this.epoch, scoped);
+  }
+
+  private repullIncomplete(epoch: number, scoped: boolean): void {
+    for (const id of this.store.takeIncomplete()) void this.repullConflictedItem(id, epoch, true, scoped);
   }
 
   /**
@@ -654,7 +662,10 @@ export class BoardController {
       });
       if (epoch !== this.epoch) return;
       if (!this.acceptCursor(page.cursor, epoch)) return;
-      if (this.store.applyPage(status, generation, page)) this.reloadOnOverflow();
+      if (this.store.applyPage(status, generation, page)) {
+        this.reloadOnOverflow();
+        this.repullIncomplete(epoch, true);
+      }
     } catch (error) {
       if (epoch !== this.epoch) return;
       if (hasCode(error, "snapshot_required")) {

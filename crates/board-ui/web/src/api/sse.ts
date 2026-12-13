@@ -1,7 +1,7 @@
 // The event stream over `fetch` (ARCHITECTURE §5, §9): EventSource cannot send
 // the bearer token, so this reads `text/event-stream` itself, resumes with
 // `Last-Event-ID` and reconnects with backoff. Framework-agnostic.
-import type { EventEnvelope, PresenceFrame } from "./types";
+import { isPrivateCursor, type EventEnvelope, type PresenceFrame } from "./types";
 import { errorCode, errorReason, isApiError, PROTOCOL } from "./client";
 
 export interface SseMessage {
@@ -160,6 +160,10 @@ export class EventStream<E extends { cursor: string } = EventEnvelope> {
   }
 
   private async open(): Promise<void> {
+    if (isPrivateCursor(this.lastId)) {
+      void this.poll();
+      return;
+    }
     try {
       const locks = navigator.locks;
       if (locks) for (const name of SSE_SLOTS) {

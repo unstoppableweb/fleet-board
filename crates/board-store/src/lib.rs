@@ -582,12 +582,12 @@ pub struct EventFilter {
     pub member: Option<AgentId>,
 }
 
-/// A durable event page and its cursor when the scan hits the candidate cap.
+/// An event page and a scoped continuation when another authorized row follows.
 #[derive(Debug)]
 pub struct EventScan {
     /// Events retained by the store's filters.
     pub events: Vec<Arc<Event>>,
-    /// The opaque progress cursor of a capped scan, even on an empty page.
+    /// An opaque continuation for this caller and its selectors.
     pub continuation: Option<Cursor>,
 }
 
@@ -2452,7 +2452,7 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         limit: u32,
     ) -> Result<Vec<Arc<Event>>, StoreError>;
 
-    /// Reads a budgeted event page that can continue after a filtered scan.
+    /// Reads a budgeted event page and its continuation.
     async fn events_after_page(
         &self,
         cursor: &Cursor,

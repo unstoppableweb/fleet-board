@@ -3088,9 +3088,10 @@ appends `comment_revisions_purged` when it removed anything.
 
 - A **cursor** is `<store_id>.<seq>.<tag>` everywhere (responses, SSE ids,
   `--after`), opaque to clients; `<store_id>.0.0` means "from the
-  beginning". `store_id` is a random id created with the database; `tag` is
-  a random 32-bit value stored on each event row when it is written. A
-  cursor is **self-verifying**: it is answered with `snapshot_required` when
+  beginning". `store_id` is a random id created with the database. In a
+  durable event cursor, `tag` is a random 32-bit value stored on the event
+  row when it is written. A durable cursor is **self-verifying**: it is
+  answered with `snapshot_required` when
   its `store_id` differs (another or recreated database), when no event has
   its `seq` (the log is behind: a restored backup), or when the event at its
   `seq` has a different `tag` (the log was rewound and the seq range reused:
@@ -3139,14 +3140,26 @@ appends `comment_revisions_purged` when it removed anything.
   the RPC event page, including a page read by stdio MCP. Hosted
   `activity` and `item_history` check the current board and filter events in
   the page's read transaction. SQLite applies a server-side time budget
-  to hosted replay, polling, activity, and history. Each page decodes
-  at most 4,096 candidates after the initial SQL filters. A capped history,
-  activity, or polling page returns a continuation even when every candidate
-  is filtered. SSE resets if replay needs a new snapshot at that boundary.
+  to hosted replay, polling, activity, and history. The store applies SQL
+  selectors before decoding candidates. A poll, activity or history page
+  continues only when another authorized row follows. Replay retains ordinary
+  partial-scope events for the transport's snapshot decision.
+  SQLite issues private scan continuations for these pages. The token binds
+  the authenticated caller and the selectors, including order, kinds and
+  bounds where applicable. The token keeps the existing cursor format and
+  holds a random position identifier. The process-local cache keeps the
+  actual event position so neither its sequence nor its validation tag is
+  encoded in the token. The cache reuses a token for the same scoped position.
+  The per-caller limit is 32 positions, and the cache holds up to 128 callers.
+  A caller evicts its own oldest positions. At the caller limit, admission reclaims callers
+  idle for five minutes or returns `query_busy` while all slots are in use.
+  An evicted token, a restart, or a scope mismatch returns `snapshot_required`.
+  Re-read a snapshot for polling, or restart activity or history at the first
+  page. Keep polling with a private cursor until a durable cursor is available
+  for `Last-Event-ID`.
   A hosted `events_after` reply can include `snapshot_required: true`: reload
-  the snapshot before applying events. `has_more` signals that the store page
-  may have more rows, even if the response has no visible events. Use the
-  returned cursor to continue scans. Filtered gaps do not invalidate a cursor.
+  the snapshot before applying events. Use the returned cursor with the same
+  selectors when `has_more` is true.
   The live hub skips events on boards outside the caller's grants before
   it queues frames. HTTP MCP checks selected boards before it resumes a
   stream. Its all-board wake filter uses a grant snapshot and updates it

@@ -2727,27 +2727,30 @@ pub async fn hosted_event_scan_continuation_contract(store: Arc<dyn Store>) -> C
             )
             .await?;
     }
-    let withheld = store.head().await?;
-    let visible = store
-        .create_item(
-            &writer,
-            item_input(
-                visible.board.id,
+    let filtered = store.events_after_page(&from, &filter, 1).await?;
+    assert_eq!(filtered.events, [] as [Arc<board_core::Event>; 0]);
+    assert!(filtered.continuation.is_none());
+
+    let mut visible_events = Vec::new();
+    for title in ["First visible event", "Second visible event"] {
+        let visible = store
+            .create_item(
+                &writer,
+                item_input(visible.board.id, None, title, Position::Bottom, None, None)?,
                 None,
-                "Visible after the scan",
-                Position::Bottom,
-                None,
-                None,
-            )?,
-            None,
-        )
-        .await?;
-    let first = store.events_after_page(&from, &filter, 10).await?;
-    assert_eq!(first.events, [] as [Arc<board_core::Event>; 0]);
+            )
+            .await?;
+        visible_events.push(visible.cursor.seq);
+    }
+    let first = store.events_after_page(&from, &filter, 1).await?;
+    assert_eq!(first.events.len(), 1);
+    assert_eq!(first.events[0].seq, visible_events[0]);
     let continuation = first
         .continuation
-        .ok_or_else(|| StoreError::Internal("missing capped scan continuation".into()))?;
-    assert_ne!(continuation.seq, withheld.seq);
+        .ok_or_else(|| StoreError::Internal("missing event continuation".into()))?;
+    assert_ne!(continuation.seq, visible_events[0]);
+    let repeated = store.events_after_page(&from, &filter, 1).await?;
+    assert_eq!(repeated.continuation, Some(continuation));
     let mut wrong = filter.clone();
     wrong.boards.clear();
     assert!(matches!(
@@ -2760,6 +2763,18 @@ pub async fn hosted_event_scan_continuation_contract(store: Arc<dyn Store>) -> C
         store.events_after_page(&continuation, &wrong, 10).await,
         Err(StoreError::SnapshotRequired)
     ));
+    // A caller with access to the same board has its own continuation slots.
+    let mut other = wrong.clone();
+    for _ in 0..40 {
+        other.boards = vec![visible.board.id, BoardId::new()];
+        assert!(
+            store
+                .events_after_page(&from, &other, 1)
+                .await?
+                .continuation
+                .is_some()
+        );
+    }
     assert!(matches!(
         store.check_cursor(&continuation).await,
         Err(StoreError::SnapshotRequired)
@@ -2771,7 +2786,7 @@ pub async fn hosted_event_scan_continuation_contract(store: Arc<dyn Store>) -> C
                 .iter()
                 .map(|event| event.seq)
                 .collect::<Vec<_>>(),
-            vec![visible.cursor.seq]
+            vec![visible_events[1]]
         );
         assert!(next.continuation.is_none());
     }

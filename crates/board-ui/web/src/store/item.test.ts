@@ -1084,6 +1084,25 @@ describe("ItemController", () => {
     expect(c.store.history.items.map((e) => e.seq)).toEqual([1, 6]);
   });
 
+  it("retries expired history pagination from the first page", async () => {
+    const fake = fakeRpc({
+      get_item: () => ({ item: detail(1, ""), cursor: cursor(5) }),
+      get_board: () => boardInfo,
+      list_comments: () => page([], 5),
+      item_history: ({ after }) => {
+        if (after !== undefined) throw new ApiError({ code: "snapshot_required", message: "Reload", retryable: false }, 410);
+        return page([], 5, "expired");
+      },
+    });
+    const controller = new ItemController(fake.rpc, itemId, boardId);
+    await controller.load();
+    await settle();
+    await controller.loadMoreHistory();
+    await controller.loadMoreHistory();
+    expect(fake.calls.filter((call) => call.method === "item_history").map((call) => call.params.after))
+      .toEqual([undefined, "expired", undefined]);
+  });
+
   it("uses project page sizes for a project and pages older with each list's own token", async () => {
     const fake = fakeRpc({
       get_item: () => ({ item: detail(1, "", { id: "prj_1", kind: "project" }), cursor: cursor(5) }),
