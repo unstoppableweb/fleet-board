@@ -360,6 +360,7 @@ pub async fn admin_on_behalf_of_event_and_self_notice_contract(
             &EventFilter {
                 boards: vec![board.id],
                 item: Some(item.id),
+                member: None,
             },
             20,
         )

@@ -12,6 +12,7 @@ pub mod rpc;
 pub mod serde_util;
 pub mod sse;
 pub mod stored_text;
+pub mod wiki;
 
 /// Reexports the validated domain types used by the wire protocol.
 pub use board_core;
@@ -57,7 +58,7 @@ pub const HEADER_X_BOARD_ITEM: &str = "X-Board-Item";
 pub const HEADER_X_BOARD_COMMENT: &str = "X-Board-Comment";
 /// Percent-encoded UTF-8 upload name header.
 pub const HEADER_X_BOARD_ATTACHMENT_NAME: &str = "X-Board-Attachment-Name";
-/// Optional upload idempotency key header.
+/// Optional attachment or wiki write idempotency key header.
 pub const HEADER_X_BOARD_IDEMPOTENCY_KEY: &str = "X-Board-Idempotency-Key";
 /// Optional upload owner guard header.
 pub const HEADER_X_BOARD_IF_OWNER: &str = "X-Board-If-Owner";

@@ -43,6 +43,13 @@ describe("routes", () => {
     expect(parseRoute("#/b/%E0%A4%A")).toBeNull();
   });
 
+  it("refuses invalid Waiting on you addresses", () => {
+    const parseWaitingRoute = (hash: string) => parseUnifiedRoute(hash, "waiting");
+    expect(parseWaitingRoute("#/waiting/b/%E0%A4%A/i/7")).toEqual({});
+    for (const bad of ["#/waiting/b/web", "#/waiting/b/web/i/0", "#/waiting/b/web/i/x", "#/waiting/i/7", "#/waitingx", "#/b/web", "#/waiting/b/web/a/att_1", "#/waiting/b/web/i/7/a/javascript:alert(1)"]) {
+      expect(parseWaitingRoute(bad)).toBeNull();
+    }
+  });
 });
 
 describe("attachment previews in the address", () => {

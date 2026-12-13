@@ -32,6 +32,8 @@ export interface ControllerOptions {
   roles?: boolean;
   /** Task view: also keep the board's projects, for the project filter. */
   projectList?: boolean;
+  /** Hosted board reads use the same not_found for a missing board and a missing grant. */
+  onUnavailable?: () => void;
   /** Clock and timers, injectable for tests. */
   now?: () => number;
   setTimer?: (fn: () => void, ms: number) => unknown;
@@ -142,6 +144,7 @@ export class BoardController {
   private board: string;
   readonly kind: ItemKind;
   private readonly projectList: boolean;
+  private readonly onUnavailable: (() => void) | undefined;
   private readonly now: () => number;
   private readonly setTimer: (fn: () => void, ms: number) => unknown;
   private readonly clearTimer: (handle: unknown) => void;
@@ -155,7 +158,7 @@ export class BoardController {
   private readonly resources = new Set<{ close(): void }>();
   private snapshotLoading = false;
   /** A reset is pending: the next snapshot may start another timeline. */
-  private rewound = false;
+  private rewound: boolean | "unavailable" = false;
   private bufferedEvents: EventEnvelope[] = [];
   private readonly reloadListeners = new Set<(cursor: Cursor) => void>();
   private readonly moveListeners = new Set<(written: ItemWritten) => void>();
@@ -164,6 +167,7 @@ export class BoardController {
     this.board = board;
     this.kind = options.kind ?? "task";
     this.projectList = (options.projectList ?? false) && this.kind === "task";
+    this.onUnavailable = options.onUnavailable;
     this.perStatus = options.perStatus ?? 50;
     this.pageSize = options.pageSize ?? 100;
     this.store = new BoardStore(options.mapLimit ?? 50_000, this.kind, options.self ?? null, options.roles ?? false);
@@ -227,7 +231,7 @@ export class BoardController {
    * seqs), so the store counts a new one (`BoardStore.timeline`).
    */
   reset(): Promise<void> {
-    this.rewound = true;
+    this.rewound ||= true;
     return this.startLoad();
   }
 
@@ -583,6 +587,12 @@ export class BoardController {
         await this.fetchSnapshot(epoch, retries + 1, failures);
         return;
       }
+      if (hasCode(error, "not_found") && this.onUnavailable !== undefined) {
+        this.snapshotLoading = false;
+        this.rewound = "unavailable";
+        this.onUnavailable();
+        return;
+      }
       // The id resolved once and no longer does: the board was deleted.
       if (hasCode(error, "not_found") && this.store.board() !== null) {
         this.snapshotLoading = false;
@@ -623,6 +633,7 @@ export class BoardController {
     if (effect.refreshBoard) void this.refreshBoard(this.epoch);
     if (effect.rerank !== undefined) void this.reloadRerankedColumn(effect.rerank.status, effect.rerank.generation, this.epoch);
     if (effect.reload || this.store.takeReloadRequest()) void this.startLoad().catch(() => undefined);
+    for (const id of this.store.takeIncomplete()) void this.repullConflictedItem(id, this.epoch, true);
   }
 
   /**
@@ -750,13 +761,21 @@ export class BoardController {
    * only by the strictly-newer version rule. Otherwise it is dropped: the
    * conflicting change's own event, and the columns' fresh pages, decide.
    */
-  private async repullConflictedItem(item: ItemId, epoch: number): Promise<void> {
+  private async repullConflictedItem(item: ItemId, epoch: number, incomplete = false): Promise<void> {
     const mark = this.store.generationMark;
+    // A read for an incomplete event is dropped only when the column that receives the card changed meanwhile.
+    const columns = incomplete ? this.store.columnGenerations() : undefined;
     try {
       const result = await this.call("get_item", { item });
       if (epoch !== this.epoch) return;
       if (!this.acceptCursor(result.cursor, epoch)) return;
-      if (this.store.generationMark !== mark) return;
+      if (columns === undefined) {
+        if (this.store.generationMark !== mark) return;
+      } else {
+        // The column that receives the card must have been observed when the read began, and must not have changed.
+        const seen = columns.get(result.item.status_id);
+        if (seen === undefined || this.store.columnGeneration(result.item.status_id) !== seen) return;
+      }
       this.store.applyFetchedItem(result.item, result.cursor);
       this.reloadOnOverflow();
     } catch (error) {

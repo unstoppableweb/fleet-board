@@ -842,7 +842,7 @@ pub async fn done_claim_reopen_contract(store: Arc<dyn Store>) -> CaseResult {
             &creator,
             ClaimNext {
                 board: board.board.id,
-                owner: actor_id(&creator)?,
+                owner: board_core::ClaimNextOwner::Unowned(actor_id(&creator)?),
                 from: vec![done],
                 to_status: Some(active),
                 project: None,
@@ -866,7 +866,7 @@ pub async fn done_claim_reopen_contract(store: Arc<dyn Store>) -> CaseResult {
             &creator,
             ClaimNext {
                 board: board.board.id,
-                owner: actor_id(&creator)?,
+                owner: board_core::ClaimNextOwner::Unowned(actor_id(&creator)?),
                 from: vec![done],
                 to_status: Some(active),
                 project: None,

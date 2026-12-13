@@ -6,9 +6,11 @@ use super::{
 };
 use crate::{ActivityQuery, InboxFilter, SendMessage};
 use board_core::{
-    ActivityKind, ActivityScope, ActorRef, AgentKind, AgentName, AgentRef, Instructions,
-    ItemChange, ItemId, ItemPatch, MessageBody, MessageSubject, NewAgent, SubscriptionLevel,
+    ActivityKind, ActivityScope, ActorRef, AgentKind, AgentLookup, AgentName, AgentRef, BoardId,
+    BoardRef, BoardWatchLevel, Event, InboxEventBody, Instructions, ItemChange, ItemId, ItemPatch,
+    ItemRef, Message, MessageBody, MessageRef, MessageSubject, NewAgent, SubscriptionLevel,
     TokenDigest, Topic, WaitAnswer, WaitOption, WaitQuestion, WaitingQuestion,
+    input::MarkDuplicate,
 };
 
 fn actor_id(ctx: &WriteCtx) -> CaseResult<AgentId> {
@@ -47,6 +49,340 @@ async fn unread_topic_count(store: &dyn Store, agent: AgentId, topic: Topic) -> 
         .items
         .len())
 }
+
+/// Board notifications follow the store's configured access policy.
+pub async fn inbox_board_access_contract(
+    store: &dyn Store,
+    admin: &WriteCtx,
+    board: BoardId,
+    other: BoardId,
+    recipient: AgentId,
+) -> CaseResult {
+    use crate::write_scope::{Target, run};
+    let actor = actor_id(admin)?;
+    let agent = board_core::AgentLookup::Id(recipient);
+    let agent_name = store.get_agent(&agent).await?.name;
+    let board_ref = board_core::BoardRef::Id(board);
+    let admin_target = Target::AdminBoard(board_ref.clone());
+    run(
+        actor,
+        "add_member",
+        admin_target.clone(),
+        store.add_member(admin, board, agent.clone(), None),
+    )
+    .await?;
+    let item = run(
+        actor,
+        "create_item",
+        Target::Board(board_ref),
+        store.create_item(
+            admin,
+            super::item_input(board, None, "Inbox access", Position::Bottom, None, None)?,
+            None,
+        ),
+    )
+    .await?
+    .value
+    .item;
+    let item_target = Target::Item(board_core::ItemRef::Id(item.id), None);
+    run(
+        actor,
+        "add_subscribers",
+        item_target.clone(),
+        store.add_subscribers(
+            admin,
+            item.id,
+            vec![recipient],
+            Some(SubscriptionLevel::All),
+            Precondition::default(),
+        ),
+    )
+    .await?;
+    let add_comment = |body| {
+        run(
+            actor,
+            "add_comment",
+            item_target.clone(),
+            store.add_comment(
+                admin,
+                item.id,
+                body,
+                CommentKind::Comment,
+                None,
+                Precondition::default(),
+            ),
+        )
+    };
+    let first = add_comment(CommentBody::parse("First comment")?)
+        .await?
+        .value
+        .comment
+        .id;
+    let removal = run(
+        actor,
+        "remove_member",
+        admin_target,
+        store.remove_member(admin, board, agent, false),
+    )
+    .await?;
+    let next = add_comment(CommentBody::parse("Next comment")?)
+        .await?
+        .value
+        .comment
+        .id;
+    let mention = add_comment(CommentBody::parse(&format!("For @{agent_name}"))?)
+        .await?
+        .value;
+    let inbox = store
+        .list_inbox(recipient, InboxFilter::default(), PageRequest::first())
+        .await?;
+    let got_notice = |topic, id| {
+        inbox.items.iter().any(|message| {
+            message.topic == Some(topic)
+                && message.reference.as_ref().and_then(|r| r.comment) == Some(id)
+        })
+    };
+    assert!(got_notice(Topic::Comment, first));
+    assert!(inbox.items.iter().any(|message| {
+        message.topic == Some(Topic::MemberRemoved)
+            && removal
+                .events
+                .iter()
+                .any(|event| message.reference.as_ref().and_then(|r| r.seq) == Some(event.seq))
+    }));
+    assert_eq!(
+        got_notice(Topic::Comment, next),
+        !store.admin_grants_only(),
+        "fresh comment notice must follow current board access"
+    );
+    assert_eq!(
+        got_notice(Topic::Mentioned, mention.comment.id),
+        !store.admin_grants_only()
+    );
+    assert_eq!(
+        mention.mentions.mention_notices.is_empty(),
+        store.admin_grants_only()
+    );
+    quoted_board_notices(store, admin, board, other, recipient).await
+}
+
+/// Checks board notice admission with the store's default policy.
+pub async fn inbox_board_access_local_contract(store: Arc<dyn Store>) -> CaseResult {
+    let admin = context(store.as_ref(), 1).await?;
+    let recipient = context_as(store.as_ref(), "inbox-recipient", 2).await?;
+    let local_admin = WriteCtx {
+        actor: ActorRef::LocalAdminOnBehalfOf {
+            agent: admin
+                .actor
+                .as_agent()
+                .cloned()
+                .ok_or(StoreError::Unauthorized)?,
+        },
+        ..admin.clone()
+    };
+    let create_board = async |slug| {
+        Ok::<_, StoreError>(
+            store
+                .create_board(&local_admin, super::board_input(slug, None)?)
+                .await?
+                .value
+                .board
+                .id,
+        )
+    };
+    let board = create_board("inbox-board").await?;
+    let other = create_board("inbox-other").await?;
+    inbox_board_access_contract(store.as_ref(), &admin, board, other, actor_id(&recipient)?).await
+}
+
+async fn quoted_board_notices(
+    store: &dyn Store,
+    admin: &WriteCtx,
+    source: BoardId,
+    destination: BoardId,
+    recipient: AgentId,
+) -> CaseResult {
+    use crate::write_scope::{Target, run};
+
+    let actor = actor_id(admin)?;
+    let precondition = Precondition::default();
+    let watcher = WriteCtx {
+        actor: ActorRef::LocalAdminOnBehalfOf {
+            agent: AgentRef::from(&store.get_agent(&AgentLookup::Id(recipient)).await?),
+        },
+        ..admin.clone()
+    };
+    let source_board = store.get_board(source).await?.value;
+    let source_slug = source_board.board.slug;
+    let done = source_board
+        .task_statuses
+        .into_iter()
+        .find(|status| status.category == StatusCategory::Done && status.role.is_none())
+        .ok_or_else(|| StoreError::Internal("fixture needs an ordinary done status".into()))?
+        .id;
+    let create = async |board, title, owner, subscribers| {
+        let mut input = super::item_input(board, None, title, Position::Bottom, None, None)?;
+        input.owner = owner;
+        input.subscribers = subscribers;
+        Ok::<_, StoreError>(
+            run(
+                actor,
+                "create_item",
+                Target::Board(BoardRef::Id(board)),
+                store.create_item(admin, input, None),
+            )
+            .await?
+            .value
+            .item
+            .id,
+        )
+    };
+    for (source_grant, destination_grant) in [(true, true), (true, false), (false, true)] {
+        for board in [source, destination] {
+            run(
+                actor,
+                "add_member",
+                Target::AdminBoard(BoardRef::Id(board)),
+                store.add_member(admin, board, AgentLookup::Id(recipient), None),
+            )
+            .await?;
+        }
+        let duplicate = create(source, "Duplicate", Some(actor), vec![recipient]).await?;
+        let canonical = create(destination, "Canonical", Some(recipient), vec![]).await?;
+        let to_move = create(source, "Moving task", None, vec![recipient]).await?;
+        for (board, granted) in [(source, source_grant), (destination, destination_grant)] {
+            if !granted {
+                run(
+                    actor,
+                    "remove_member",
+                    Target::AdminBoard(BoardRef::Id(board)),
+                    store.remove_member(admin, board, AgentLookup::Id(recipient), false),
+                )
+                .await?;
+            }
+        }
+        let mark = || {
+            run(
+                actor,
+                "mark_duplicate",
+                Target::Relation(ItemRef::Id(duplicate), ItemRef::Id(canonical)),
+                store.mark_duplicate(
+                    admin,
+                    duplicate,
+                    canonical,
+                    MarkDuplicate {
+                        repoint_deps: false,
+                        message: None,
+                        precondition,
+                    },
+                ),
+            )
+        };
+        let first = mark().await?;
+        // Moving to another done status keeps the relation. The next mark
+        // changes status without adding a relation.
+        run(
+            actor,
+            "move_item",
+            Target::Item(ItemRef::Id(duplicate), None),
+            store.move_item(
+                admin,
+                duplicate,
+                MoveTo {
+                    status: done,
+                    position: Position::Bottom,
+                },
+                None,
+                precondition,
+            ),
+        )
+        .await?;
+        let repeat = mark().await?;
+        assert_ne!(repeat.events.len(), 0);
+        let moved = if destination_grant {
+            store
+                .watch_board(&watcher, destination, BoardWatchLevel::New)
+                .await?;
+            Some(
+                run(
+                    actor,
+                    "move_item_board",
+                    Target::Move(ItemRef::Id(to_move), BoardRef::Id(destination)),
+                    store.move_item_board(
+                        admin,
+                        to_move,
+                        destination,
+                        None,
+                        None,
+                        None,
+                        precondition,
+                        u64::MAX,
+                    ),
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
+        let inbox = store
+            .list_inbox(recipient, InboxFilter::default(), PageRequest::first())
+            .await?;
+        let refers_to_event = |message: &Message, id, events: &[Arc<Event>]| {
+            message.reference.as_ref().is_some_and(|reference| {
+                reference.item == Some(id)
+                    && events.iter().any(|event| reference.seq == Some(event.seq))
+            })
+        };
+        let has_notice = |topic, id, events: &[Arc<Event>]| {
+            inbox
+                .items
+                .iter()
+                .any(|message| message.topic == Some(topic) && refers_to_event(message, id, events))
+        };
+        let expected = !store.admin_grants_only() || (source_grant && destination_grant);
+        for (events, mark) in [(&first.events, "first"), (&repeat.events, "repeat")] {
+            assert_eq!(
+                has_notice(Topic::Duplicate, duplicate, events),
+                expected,
+                "{mark} mark on the duplicate board"
+            );
+            assert_eq!(
+                has_notice(Topic::Duplicate, canonical, events),
+                expected,
+                "{mark} mark on the canonical board"
+            );
+        }
+        if let Some(moved) = moved {
+            let notices: Vec<_> = inbox
+                .items
+                .iter()
+                .filter(|message| refers_to_event(message, to_move, &moved.events))
+                .collect();
+            assert_eq!(
+                notices.len(),
+                1,
+                "recipient must get one notice for the move"
+            );
+            let notice = notices[0];
+            let expected_topic = if expected {
+                Topic::Board
+            } else {
+                Topic::ItemCreated
+            };
+            assert_eq!(notice.topic, Some(expected_topic));
+            if !expected {
+                assert!(!notice.body.as_str().contains(source_slug.as_str()));
+                assert!(
+                    notice.subject.as_ref().is_some_and(|subject| {
+                        !subject.as_str().contains(source_slug.as_str())
+                    })
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 async fn subscription_levels(
     store: &dyn Store,
     item: ItemId,
@@ -70,6 +406,22 @@ pub async fn inbox_direct_contract(store: Arc<dyn Store>) -> CaseResult {
     let c = context_as(store.as_ref(), "stranger", 102).await?;
     let start = store.inbox_head(actor_id(&b)?).await?;
     let mut command = direct(actor_id(&b)?)?;
+    command.reference = Some(MessageRef {
+        channel: Some("chn_\0bad".into()),
+        ..MessageRef::default()
+    });
+    assert!(
+        matches!(
+            store.send_message(&a, command).await,
+            Err(StoreError::Invalid(_))
+        ),
+        "a channel with NUL must be refused"
+    );
+    let mut command = direct(actor_id(&b)?)?;
+    command.reference = Some(MessageRef {
+        channel: Some("chn_123".into()),
+        ..MessageRef::default()
+    });
     command.recipients.push(actor_id(&c)?);
     let sent = store.send_message(&a, command).await?;
     assert_eq!(sent.value.ids.len(), 2);
@@ -78,6 +430,14 @@ pub async fn inbox_direct_contract(store: Arc<dyn Store>) -> CaseResult {
         .list_inbox(actor_id(&b)?, InboxFilter::default(), PageRequest::first())
         .await?;
     let id = list.items[0].id;
+    assert!(
+        list.items[0]
+            .reference
+            .as_ref()
+            .and_then(|reference| reference.channel.as_deref())
+            == Some("chn_123"),
+        "the valid message channel did not persist"
+    );
     assert_eq!(list.items[0].thread, Some(sent.value.thread));
     assert!(store.read_messages(&c, vec![id]).await.is_err());
     let first = store.read_messages(&b, vec![id]).await?;
@@ -88,6 +448,14 @@ pub async fn inbox_direct_contract(store: Arc<dyn Store>) -> CaseResult {
     assert_eq!(store.unread_count(actor_id(&b)?).await?, 0);
     let events = store.inbox_after(actor_id(&b)?, &start, 500).await?;
     assert_eq!(events.len(), 2);
+    assert!(
+        events.iter().any(|event| {
+            matches!(&event.body, InboxEventBody::MessageReceived { message }
+                if message.reference.as_ref().and_then(|reference| reference.channel.as_deref())
+                    == Some("chn_123"))
+        }),
+        "the inbox event did not preserve the valid message channel"
+    );
     assert!(
         events
             .iter()
@@ -471,8 +839,15 @@ pub async fn comment_threads_contract(store: Arc<dyn Store>) -> CaseResult {
         );
     }
     assert_eq!(second_reply.author.id, second_id);
+    let outsider = context_as(store.as_ref(), "thread-outsider", 120).await?;
+    assert!(matches!(
+        store
+            .list_thread_for_member(root.id, PageRequest::first(), actor_id(&outsider)?)
+            .await,
+        Err(StoreError::NotFound { what: "comment" })
+    ));
     let thread_first = store
-        .list_thread(root.id, PageRequest::new(Some(1), None)?)
+        .list_thread_for_member(root.id, PageRequest::new(Some(1), None)?, root_id)
         .await?;
     assert_eq!(thread_first.items.len(), 1);
     assert_eq!(thread_first.items[0].id, first_reply.value.comment.id);
@@ -3426,6 +3801,12 @@ pub async fn wait_reactivate_contract(store: Arc<dyn Store>) -> CaseResult {
     let item = make_item(&store, board.id, None, "Reactivate wait", 500)
         .await?
         .item;
+    assert!(matches!(
+        store
+            .get_wait_for_member(&board_core::ItemRef::Id(item.id), None, actor_id(&other)?)
+            .await,
+        Err(StoreError::NotFound { what: "item" })
+    ));
     for member in [&asker, &target, &other] {
         store.join_board(member, board.id).await?;
     }
@@ -3458,7 +3839,7 @@ pub async fn wait_reactivate_contract(store: Arc<dyn Store>) -> CaseResult {
         .wait_id
         .ok_or_else(|| StoreError::Internal("structured wait has no id".into()))?;
     let active = store
-        .get_wait(item.id)
+        .get_wait_for_member(&board_core::ItemRef::Id(item.id), None, asker_id)
         .await?
         .wait
         .ok_or_else(|| StoreError::Internal("no active wait".into()))?;

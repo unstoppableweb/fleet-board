@@ -13,6 +13,7 @@ certainty.
   narration about how the UI works.
 - Every section, notice and explanation answers a new question.
 - Sentence case for every label, heading, button and menu item.
+  Exception: Use “Task Activity” as the heading on the project page.
 - Label actions specifically: `Create task`, not `Submit`.
 - No em dashes in interface copy.
 - Empty states say why the state exists and what to do next.

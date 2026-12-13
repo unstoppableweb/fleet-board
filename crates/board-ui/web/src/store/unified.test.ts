@@ -170,7 +170,7 @@ describe("the unified view's model", () => {
     expect(ids()).toEqual(["tsk_3", "tsk_4"]);
 
     // A live event raises a card neither page loaded above the last shown card: it shows.
-    const a5 = card(a.id, "tsk_5", aActive.id, "a7", "urgent", 2);
+    const a5: ItemCard = { ...card(a.id, "tsk_5", aActive.id, "a7", "urgent", 2), status_category: "active" };
     controllerA.applyEvent(event(3, a.id, "item_updated", { item: a5, fields: ["priority"] }));
     expect(ids()).toEqual(["tsk_5", "tsk_3", "tsk_4"]);
     // One lowered below it leaves the column until a page reaches it.

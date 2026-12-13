@@ -19,6 +19,8 @@ export interface InboxUi {
   stream: Accessor<ConnectionState>;
   /** Subscribes to the private stream's events (after the inbox applied each); returns the unsubscribe. */
   onEvent(fn: (event: InboxEventEnvelope) => void): () => void;
+  /** Subscribes to private stream resets; returns the unsubscribe. */
+  onReset(fn: () => void): () => void;
 }
 
 /** Starts the session's inbox: first page and count, then the private stream. Disposed with its owner. */
@@ -33,6 +35,7 @@ export function createInbox(client: ApiClient, onUnauthorized: () => void, prese
     if (isApiError(error) && error.code === "unauthorized") onUnauthorized();
   };
   const eventListeners = new Set<(event: InboxEventEnvelope) => void>();
+  const resetListeners = new Set<() => void>();
   let events: EventStream<InboxEventEnvelope> | null = null;
   const offReloaded = controller.onReloaded((cursor) => {
     events?.close();
@@ -56,6 +59,9 @@ export function createInbox(client: ApiClient, onUnauthorized: () => void, prese
           client.onStreamConnected?.();
         },
         reset: () => {
+          for (const fn of resetListeners) {
+            try { fn(); } catch { /* A listener cannot interrupt the inbox stream. */ }
+          }
           presence?.cache.resync();
           void controller.load().catch(fail);
         },
@@ -76,7 +82,11 @@ export function createInbox(client: ApiClient, onUnauthorized: () => void, prese
     eventListeners.add(fn);
     return () => eventListeners.delete(fn);
   };
-  return { controller, tick: () => void tick(), open, setOpen, stream, onEvent };
+  const onReset = (fn: () => void): (() => void) => {
+    resetListeners.add(fn);
+    return () => resetListeners.delete(fn);
+  };
+  return { controller, tick: () => void tick(), open, setOpen, stream, onEvent, onReset };
 }
 
 function badgeText(count: number): string {

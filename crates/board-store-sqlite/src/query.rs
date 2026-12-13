@@ -101,6 +101,7 @@ pub(crate) struct Compile {
     /// page walks the order's index and stops at the limit, instead of
     /// sorting every card of the matching priorities.
     priority: &'static str,
+    member: Option<board_core::AgentId>,
 }
 
 impl Compile {
@@ -139,12 +140,18 @@ impl Compile {
         Self {
             scope,
             now: query.now.0,
+            member: None,
             priority: if by_priority {
                 "items.priority"
             } else {
                 "+items.priority"
             },
         }
+    }
+
+    pub(crate) fn for_member(mut self, member: Option<board_core::AgentId>) -> Self {
+        self.member = member;
+        self
     }
 }
 
@@ -343,6 +350,7 @@ fn condition_sql(condition: &ResolvedCondition, compile: Compile, sql: &mut Sql)
         scope,
         now,
         priority,
+        member,
     } = compile;
     let op = condition.op;
     let none: [String; 0] = [];
@@ -606,7 +614,11 @@ fn condition_sql(condition: &ResolvedCondition, compile: Compile, sql: &mut Sql)
             Ok(())
         }
         (FilterField::Blocked, ResolvedValues::None) => {
-            flag("items.open_deps>0", op, condition, sql)
+            flag(blocked_expression(member), op, condition, sql)?;
+            if let Some(member) = member {
+                sql.bind(member.to_string());
+            }
+            Ok(())
         }
         (FilterField::HasPr, ResolvedValues::None) => flag(
             "EXISTS(SELECT 1 FROM item_pull_requests t WHERE t.item=items.id)",
@@ -845,9 +857,10 @@ pub(crate) fn query_items(
     page: &PageRequest,
     deadline: &Deadline,
     small_set_cap: usize,
+    member: Option<board_core::AgentId>,
 ) -> Result<Page<ItemCard>> {
     query.validate(page)?;
-    let boards = scope(conn, query)?;
+    let boards = scope(conn, query, member)?;
     let (items, next) = cards(conn, query, &boards, page, deadline, small_set_cap)?;
     Ok(Page {
         items,
@@ -856,8 +869,29 @@ pub(crate) fn query_items(
     })
 }
 
-/// The query's boards, each named once. An unknown board is `NotFound`.
-pub(crate) fn scope(conn: &Connection, query: &FilterQuery) -> Result<BTreeSet<BoardId>> {
+#[derive(Debug)]
+pub(crate) struct BoardScope {
+    boards: BTreeSet<BoardId>,
+    pub(crate) member: Option<board_core::AgentId>,
+}
+
+pub(crate) fn blocked_expression(member: Option<board_core::AgentId>) -> &'static str {
+    if member.is_some() {
+        "EXISTS(SELECT 1 FROM task_deps d JOIN items target ON target.id=d.depends_on
+         JOIN statuses status ON status.id=target.status_id
+         JOIN board_members grant_row ON grant_row.board_id=target.board_id AND grant_row.agent_id=?
+         WHERE d.task=items.id AND status.category!='done')"
+    } else {
+        "items.open_deps>0"
+    }
+}
+
+/// The explicit board list and a separate membership restriction.
+pub(crate) fn scope(
+    conn: &Connection,
+    query: &FilterQuery,
+    member: Option<board_core::AgentId>,
+) -> Result<BoardScope> {
     let boards: BTreeSet<BoardId> = query.boards.iter().copied().collect();
     // Only the existence of each board. The page decodes no board record.
     let mut exists = conn
@@ -868,7 +902,7 @@ pub(crate) fn scope(conn: &Connection, query: &FilterQuery) -> Result<BTreeSet<B
             return Err(StoreError::NotFound { what: "board" });
         }
     }
-    Ok(boards)
+    Ok(BoardScope { boards, member })
 }
 
 /// One page of the cards a query matches, after `page.after`, with no
@@ -879,17 +913,22 @@ pub(crate) fn scope(conn: &Connection, query: &FilterQuery) -> Result<BTreeSet<B
 pub(crate) fn cards(
     conn: &Connection,
     query: &FilterQuery,
-    boards: &BTreeSet<BoardId>,
+    boards: &BoardScope,
     page: &PageRequest,
     deadline: &Deadline,
     small_set_cap: usize,
 ) -> Result<CardPage> {
     let driver = page_driver(conn, query, small_set_cap, deadline)?;
-    match (key_columns(query.order), &driver) {
+    let (mut items, next) = match (key_columns(query.order), &driver) {
         (Some(keys), _) => keyed(conn, query, boards, &keys, page, deadline, driver.as_ref()),
         (None, Some(driver)) => small_segments(conn, query, boards, page, deadline, driver),
         (None, None) => segments(conn, query, boards, page, deadline),
+    }?;
+    if let Some(member) = boards.member {
+        crate::queries::redact_card_links(conn, &mut items, member)?;
+        deadline.check(Step::Segment, conn)?;
     }
+    Ok((items, next))
 }
 
 /// The driver of a page: the small set ([`small_set`]), else, for the
@@ -955,9 +994,15 @@ pub(crate) fn check_bound(sql: &Sql) -> Result<()> {
     Ok(())
 }
 
-fn scope_sql(column: &str, boards: &BTreeSet<BoardId>, sql: &mut Sql) {
-    if let Some(list) = sql.list(boards.iter().map(ToString::to_string)) {
+fn scope_sql(column: &str, scope: &BoardScope, sql: &mut Sql) {
+    if let Some(list) = sql.list(scope.boards.iter().map(ToString::to_string)) {
         sql.push(&format!(" AND {column} IN {list}"));
+    }
+    if let Some(member) = scope.member {
+        sql.push(&format!(
+            " AND {column} IN (SELECT board_id FROM board_members WHERE agent_id=?)"
+        ));
+        sql.bind(member.to_string());
     }
 }
 
@@ -968,7 +1013,7 @@ fn scope_sql(column: &str, boards: &BTreeSet<BoardId>, sql: &mut Sql) {
 fn keyed(
     conn: &Connection,
     query: &FilterQuery,
-    boards: &BTreeSet<BoardId>,
+    boards: &BoardScope,
     keys: &[KeyColumn],
     page: &PageRequest,
     deadline: &Deadline,
@@ -1062,7 +1107,7 @@ type KeyedRow = (String, String, Vec<Value>);
 struct Range<'a> {
     conn: &'a Connection,
     query: &'a FilterQuery,
-    boards: &'a BTreeSet<BoardId>,
+    boards: &'a BoardScope,
     select: &'a [KeyColumn],
     deadline: &'a Deadline,
     driver: Option<&'a Driver>,
@@ -1150,7 +1195,7 @@ impl Range<'_> {
         scope_sql("items.board_id", self.boards, &mut sql);
         compile_terms(
             &self.query.filter.all,
-            Compile::new(Scope::Item, self.query),
+            Compile::new(Scope::Item, self.query).for_member(self.boards.member),
             |term| skipped.is_none_or(|skip| !std::ptr::eq(skip, term)),
             &mut sql,
         )?;
@@ -1189,7 +1234,10 @@ pub(crate) fn keyed_page_plan(
     small_set_cap: usize,
     after: Option<Vec<Value>>,
 ) -> Result<Vec<String>> {
-    let boards: BTreeSet<BoardId> = query.boards.iter().copied().collect();
+    let boards = BoardScope {
+        boards: query.boards.iter().copied().collect(),
+        member: None,
+    };
     let deadline = Deadline::start(std::time::Duration::from_secs(60), None);
     let driver = page_driver(conn, query, small_set_cap, &deadline)?;
     let keys = key_columns(query.order)
@@ -1516,7 +1564,7 @@ fn level_allowed(terms: &[ResolvedTerm], level: i64) -> bool {
 pub(crate) fn statuses(
     conn: &Connection,
     query: &FilterQuery,
-    boards: &BTreeSet<BoardId>,
+    boards: &BoardScope,
 ) -> Result<Vec<Segment>> {
     let mut select = Sql::default();
     select.push(
@@ -1609,7 +1657,7 @@ fn owner_seek(query: &FilterQuery) -> Option<(usize, OwnerSeek)> {
 fn segments(
     conn: &Connection,
     query: &FilterQuery,
-    boards: &BTreeSet<BoardId>,
+    boards: &BoardScope,
     page: &PageRequest,
     deadline: &Deadline,
 ) -> Result<CardPage> {
@@ -1627,7 +1675,7 @@ fn segments(
     let mut residual = Sql::default();
     compile_terms(
         &query.filter.all,
-        Compile::new(Scope::Item, query),
+        Compile::new(Scope::Item, query).for_member(boards.member),
         |term| !status_level(term) && !seek_term.is_some_and(|seek| std::ptr::eq(seek, term)),
         &mut residual,
     )?;
@@ -2121,7 +2169,7 @@ fn small_set(
 fn small_segments(
     conn: &Connection,
     query: &FilterQuery,
-    boards: &BTreeSet<BoardId>,
+    boards: &BoardScope,
     page: &PageRequest,
     deadline: &Deadline,
     driver: &Driver,
@@ -2149,7 +2197,7 @@ fn small_segments(
     )?;
     compile_terms(
         &query.filter.all,
-        Compile::new(Scope::Item, query),
+        Compile::new(Scope::Item, query).for_member(boards.member),
         |term| !status_level(term),
         &mut sql,
     )?;
@@ -2229,13 +2277,18 @@ pub(crate) fn filter_catalog(conn: &Connection, query: &CatalogQuery) -> Result<
     let mut catalog = ScopeCatalog::default();
     match &query.boards {
         None => {
-            let mut statement = conn
-                .prepare_cached("SELECT id,slug FROM boards ORDER BY slug COLLATE BINARY")
-                .map_err(db::error)?;
+            let sql = if query.member.is_some() {
+                "SELECT b.id,b.slug FROM board_members m JOIN boards b ON b.id=m.board_id \
+                 WHERE m.agent_id=? ORDER BY b.slug COLLATE BINARY"
+            } else {
+                "SELECT id,slug FROM boards ORDER BY slug COLLATE BINARY"
+            };
+            let mut statement = conn.prepare_cached(sql).map_err(db::error)?;
             let rows = statement
-                .query_map([], |row| {
-                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-                })
+                .query_map(
+                    rusqlite::params_from_iter(query.member.map(|member| member.to_string())),
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+                )
                 .map_err(db::error)?;
             for row in rows {
                 let (id, slug) = row.map_err(db::error)?;
@@ -2250,8 +2303,31 @@ pub(crate) fn filter_catalog(conn: &Connection, query: &CatalogQuery) -> Result<
                 let board = scope_board(conn, reference)?;
                 // A board named two times (or by slug and id) is one board.
                 if catalog.boards.iter().all(|known| known.id != board.id) {
+                    if let Some(member) = query.member {
+                        db::require_board_member(conn, board.id, member)?;
+                    }
                     catalog.boards.push(board);
                 }
+            }
+        }
+    }
+    if let Some(member) = query.member {
+        let default_board = match catalog.boards.as_slice() {
+            [board] => Some(board_core::BoardRef::Id(board.id)),
+            _ => None,
+        };
+        for name in &query.item_names {
+            let Ok(reference) =
+                board_core::ItemRef::parse_with_default(name, default_board.as_ref())
+            else {
+                continue;
+            };
+            match crate::queries::hosted_item(conn, &reference, member) {
+                Ok(item) => {
+                    catalog.items.insert(name.clone(), item);
+                }
+                Err(StoreError::NotFound { .. } | StoreError::Invalid(_)) => {}
+                Err(error) => return Err(error),
             }
         }
     }
