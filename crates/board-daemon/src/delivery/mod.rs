@@ -1896,6 +1896,7 @@ pub(crate) async fn run(
             &shutdown,
         )
         .await;
+        let held = reservations.channels.len();
         if second_join(
             &mut reservations,
             &mut recovery_tasks,
@@ -1904,6 +1905,11 @@ pub(crate) async fn run(
             &mut restarts,
         ) {
             continue;
+        }
+        // A channel released after the claim may hold a batch due now that
+        // the claim could not take: that is no skipped head.
+        if reservations.channels.len() < held {
+            idle_claim_at = None;
         }
         start_channel_probes(
             &store,

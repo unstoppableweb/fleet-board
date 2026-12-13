@@ -1110,7 +1110,7 @@ pub(crate) fn claim(m: &mut Mutation<'_>, excluded: &str) -> Result<Option<Deliv
         );
         // The channel is read first: a column of the head that cannot be
         // decoded then names the channel to skip.
-        let found: Option<(String, rusqlite::Result<Head>)> = m
+        let found: Option<(String, rusqlite::Result<Head>)> = match m
             .conn
             .query_row(&sql, params![exclusion, m.ctx.now.0], |r| {
                 let channel: String = r.get(0)?;
@@ -1126,7 +1126,13 @@ pub(crate) fn claim(m: &mut Mutation<'_>, excluded: &str) -> Result<Option<Deliv
                 Ok((channel, head))
             })
             .optional()
-            .map_err(db::error)?;
+        {
+            Ok(found) => found,
+            Err(error) => {
+                log_skipped(&skipped);
+                return Err(db::error(error));
+            }
+        };
         let Some((channel, head)) = found else {
             break None;
         };
