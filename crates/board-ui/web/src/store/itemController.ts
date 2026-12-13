@@ -875,7 +875,7 @@ export class ItemController {
     for (const file of files) {
       const timeline = this.timelineCount;
       try {
-        this.requireId();
+        this.requireId(true);
         const result = await transport.upload({ item: id, name: file.name, ...(comment !== undefined ? { comment } : {}), ...(file.key !== undefined ? { idempotency_key: file.key } : {}) }, file.blob, this.abort.signal);
         if (result.replayed) void this.fetchAttachment(result.attachment.id);
         else if (this.current(timeline) && this.sameStore(result.cursor)) this.store.applyOwnAttachment(result.attachment);
@@ -1612,11 +1612,11 @@ export class ItemController {
     return !this.disposed && timeline === this.timelineCount;
   }
 
-  /** The item to write to; refuses while the panel is closed or a reload is pending. */
-  private requireId(): string {
+  /** An upload already in progress can continue through an ordinary reload. */
+  private requireId(duringReload = false): string {
     const id = this.store.id;
     if (this.disposed || this.failedLoad !== null || id === null || this.writesBlocked?.()) throw new Error("the item is closed");
-    if (this.reloadPending) throw new ReloadPendingError();
+    if (!duringReload && this.reloadPending) throw new ReloadPendingError();
     return id;
   }
 

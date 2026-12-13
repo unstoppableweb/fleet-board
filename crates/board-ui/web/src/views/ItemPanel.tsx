@@ -290,7 +290,10 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
   const requiresGrant = !allowsBoardSelfJoin(props.features);
   const selfJoinAllowed = (): boolean => !joinRefused() && !requiresGrant;
   const ref = `${props.boardId}#${props.number}`;
-  const controller = new ItemController(props.rpc, ref, props.boardId, { attachments: props.attachments, requiresGrant, writesBlocked: () => !!props.hidden });
+  const [check, setCheck] = createSignal<"pending" | "failed">();
+  const hidden = (): boolean => !!props.hidden || !!check();
+  createEffect(() => { if (props.hidden) setCheck("pending"); });
+  const controller = new ItemController(props.rpc, ref, props.boardId, { attachments: props.attachments, requiresGrant, writesBlocked: hidden });
   const store = controller.store;
   const [tick, setTick] = createSignal(0, { equals: false });
   /** Writes in flight: each runs its whole submission (a comment and then its files) before it settles. */
@@ -313,10 +316,14 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
    */
   const runLoad = (): Promise<void> =>
     controller.load().then(
-      () => void setTick(0),
+      () => {
+        if (controller.isLoaded && !controller.isDisposed && !props.hidden) setCheck(undefined);
+        setTick(0);
+      },
       (error: unknown) => {
         if (isApiError(error) && error.code === "unauthorized") return props.onUnauthorized();
-        if (controller.loadError === null && !controller.isDisposed) setNotice("Could not refresh this item; it may be out of date.");
+        if (check()) setCheck("failed");
+        else if (controller.loadError === null && !controller.isDisposed) setNotice("Could not refresh this item; it may be out of date.");
       },
     );
   const offReload = props.onReload(() => void runLoad());
@@ -400,14 +407,16 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
 
   const unavailable = (): boolean => {
     track();
-    return requiresGrant && errorCode(controller.loadError) === "not_found";
+    return check() === "failed" || (requiresGrant && errorCode(controller.loadError) === "not_found");
   };
-  const blocked = (): boolean => !!props.hidden || unavailable();
+  const blocked = (): boolean => hidden() || unavailable();
   const loadFailed = (): string | null => {
     track();
     const error = controller.loadError;
+    if (unavailable()) return errorCode(error) === "not_found"
+      ? `This item is unavailable. ${boardMembershipGuidance("", false)}`
+      : "This item is unavailable.";
     if (error === null || error === undefined) return null;
-    if (unavailable()) return `This item is unavailable. ${boardMembershipGuidance("", false)}`;
     return errorCode(error) === "not_found" ? `There is no item #${props.number} on this board.` : "Could not load this item.";
   };
 
@@ -699,7 +708,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
 
   // The same button in either header (the page's or the peek's), a node of its own in each.
   const moveButton = (): JSX.Element => (
-    <Show when={!unavailable() && props.features?.includes(MOVE_BOARD_FEATURE) === true && card()?.kind === "task"}>
+    <Show when={!blocked() && props.features?.includes(MOVE_BOARD_FEATURE) === true && card()?.kind === "task"}>
       <Button
         size="sm"
         testid="item-move-board"
@@ -728,7 +737,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
       data-mount={props.mount ?? 0}
       data-timeline={timeline()}
       data-reloading={reloading() ? "true" : "false"}
-      data-loaded={card() && !unavailable() ? "true" : "false"}
+      data-loaded={card() && !blocked() ? "true" : "false"}
       aria-labelledby={unavailable() ? "item-unavailable" : "item-title"}
       onKeyDown={onKeyDown}
       onDragOver={onPanelDrag}
@@ -760,11 +769,12 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
           slug={props.slug()}
           addressBoard={props.addressBoard}
           boardHref={boardHash(addressBoard(), props.kind)}
-          middle={unavailable() ? undefined : crumb()}
-          title={unavailable() ? "" : card()?.title ?? ""}
+          blocked={blocked()}
+          middle={blocked() ? undefined : crumb()}
+          title={blocked() ? "" : card()?.title ?? ""}
           kind={props.kind}
           number={props.number}
-          siblings={siblings?.() ?? null}
+          siblings={blocked() ? null : siblings?.() ?? null}
           close={() => props.close()}
           notify={(text, ok) => (ok ? setCopied(text) : setNotice(text))}
         >
@@ -773,7 +783,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
               Refreshing…
             </span>
           </Show>
-          <Show when={copied()}>
+          <Show when={!blocked() && copied()}>
             {(text) => (
               <span class="muted page-copied" role="status" data-testid="page-copied">
                 {text()}
@@ -784,7 +794,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
         </PageHeader>
       </Show>
       <div class="panel-body item-body">
-        <Show when={notice()}>
+        <Show when={!blocked() && notice()}>
           {(text) => (
             <p class="notice error item-notice" role="alert" data-testid="item-notice">
               {redactText(text())}
@@ -926,14 +936,14 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
                   <AttachmentsSection env={attachEnv} frozen={reloading} />
                 </Show>
               );
-              const activity = <Activity controller={controller} track={track} write={write} now={now} props={props} directory={directory} namer={namer} agent={actorAgent} attach={controller.attachmentsEnabled ? attachEnv : undefined} />;
+              const activity = <Activity controller={controller} track={track} blocked={blocked} write={write} now={now} props={props} directory={directory} namer={namer} agent={actorAgent} attach={controller.attachmentsEnabled ? attachEnv : undefined} />;
               const body = <>{description}{subTasks}{attachments}</>;
               // One DOM for both layouts, in the page's reading order: the peek shows the same
               // containers as a single column (`display: contents`), so expanding a peek moves no
               // node, and the visual order is the DOM's for Tab and screen readers.
               // `extra` adds gutter sections; `lane` adds activity or tab panels; `overview` wraps the body for the project page.
               const grid = (extra?: JSX.Element, lane?: JSX.Element, pageTop?: JSX.Element, overview?: (body: JSX.Element) => JSX.Element): JSX.Element => (
-                <div class="page-grid" hidden={unavailable()}>
+                <div class="page-grid" hidden={blocked()}>
                   {pageTop}
                   {/* Linear's sidebar: pull requests pinned first, then the properties and the relationships. */}
                   <section class="page-gutter" data-testid="page-gutter" aria-label="Properties">
@@ -1982,12 +1992,12 @@ function Links(p: { controller: ItemController; track: () => void; write: Write 
  * demand), and the comment form at the bottom. Both lists read newest first
  * and render oldest to newest; "Load older" sits above the feed.
  */
-function Activity(p: { controller: ItemController; track: () => void; write: Write; now: Accessor<number>; props: ItemPanelProps; directory: MentionDirectory | undefined; namer: MentionNamer; agent: (id: string) => Agent | undefined; attach?: AttachmentsEnv }): JSX.Element {
+function Activity(p: { controller: ItemController; track: () => void; blocked: () => boolean; write: Write; now: Accessor<number>; props: ItemPanelProps; directory: MentionDirectory | undefined; namer: MentionNamer; agent: (id: string) => Agent | undefined; attach?: AttachmentsEnv }): JSX.Element {
   const store = p.controller.store;
   /** A reload's read is in flight: nothing may start a page or a write. */
   const frozen = (): boolean => {
     p.track();
-    return p.controller.reloading;
+    return p.blocked() || p.controller.reloading;
   };
   const [body, setBody] = createSignal("");
   let form: HTMLFormElement | undefined;

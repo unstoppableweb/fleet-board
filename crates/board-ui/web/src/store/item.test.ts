@@ -742,6 +742,41 @@ describe("ItemController: replies and resolutions", () => {
     expect(c.uploadCount).toBe(0);
     c.dispose();
   });
+
+  it.each([false, true])("continues queued uploads during an ordinary reload (hosted: %s)", async (requiresGrant) => {
+    const detailPage = { item: detail(1, ""), cursor: cursor(5) };
+    let finishReload = (): void => undefined;
+    const fake = fakeRpc({
+      get_item: (_params, n) => n === 1 ? detailPage : new Promise((resolve) => { finishReload = () => resolve(detailPage); }),
+      get_board: () => boardInfo,
+      list_comments: () => page([], 5),
+      item_history: () => page([], 5),
+      list_attachments: () => page([], 5),
+    });
+    const attachment: Attachment = { id: "att_one", board_id: boardId, item_id: itemId, name: "one.txt", size: 3, content_type: "text/plain", sha256: "0".repeat(64), uploader: human, created_at: 9 };
+    const written = { attachment, cursor: cursor(9), replayed: false };
+    let finishUpload = (): void => undefined;
+    const upload = vi.fn<AttachmentTransport["upload"]>(async () => written).mockImplementationOnce(
+      () => new Promise((resolve) => { finishUpload = () => resolve(written); }),
+    );
+    const c = new ItemController(fake.rpc, `${boardId}#4`, boardId, {
+      attachments: { upload, download: () => Promise.reject(new Error("unused")) },
+      requiresGrant,
+    });
+    await c.load();
+    const uploading = c.uploadAttachments(["one.txt", "two.txt"].map((name) => ({ name, blob: new Blob(["one"]) })));
+    const reloading = c.load();
+    expect(c.reloading).toBe(true);
+    finishUpload();
+    const outcome = await uploading;
+    finishReload();
+    await reloading;
+
+    expect(upload.mock.calls.map(([meta]) => meta.name)).toEqual(["one.txt", "two.txt"]);
+    expect(outcome.attached).toHaveLength(2);
+    expect(outcome.failed).toEqual([]);
+    c.dispose();
+  });
 });
 
 // ---- The controller ----------------------------------------------------------

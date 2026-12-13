@@ -2,7 +2,7 @@
 // actions and previous / next within the view the page was opened from. It
 // rides in the item panel's lazy chunk; the page and the peek share every
 // section below it (ItemPanel.tsx), only the layout differs.
-import { createMemo, onCleanup, Show, type Accessor, type JSX } from "solid-js";
+import { createEffect, createMemo, onCleanup, Show, type Accessor, type JSX } from "solid-js";
 import type { ItemKind } from "../api/types";
 import type { Openable, PageWalk } from "./itemOpener";
 import { itemHash, parseRoute } from "../route";
@@ -89,6 +89,7 @@ export interface PageHeaderProps {
   boardHref: string;
   /** The task's project or parent, as a crumb: its text and address. */
   middle?: { text: string; href: string } | undefined;
+  blocked: boolean;
   title: string;
   kind: ItemKind;
   number: number;
@@ -126,14 +127,17 @@ export function PageHeader(props: PageHeaderProps): JSX.Element {
   // Linear's keys: ⌘. copies the ID, ⌘⇧. the branch, ⌘⇧, the link. A shifted
   // `.` arrives as `>` on most layouts (`,` as `<`), so the shifted spellings
   // are registered too, and the unshifted chord checks Shift itself.
-  const offs = [
-    registerShortcut({ id: "page.copy-ref", key: "Mod+.", scope: "panel", label: "Copy ID", run: (e) => (e.shiftKey ? copyBranch() : copyRef()) }),
-    registerShortcut({ id: "page.copy-branch", key: "Mod+>", scope: "panel", label: "Copy branch name", run: copyBranch }),
-    registerShortcut({ id: "page.copy-link", key: "Mod+<", scope: "panel", label: "Copy link", run: copyLink }),
-    registerShortcut({ id: "page.next", key: "j", scope: "panel", label: "Next task", run: () => step(props.siblings?.next) }),
-    registerShortcut({ id: "page.prev", key: "k", scope: "panel", label: "Previous task", run: () => step(props.siblings?.prev) }),
-  ];
-  onCleanup(() => offs.forEach((off) => off()));
+  createEffect(() => {
+    if (props.blocked) return;
+    const offs = [
+      registerShortcut({ id: "page.copy-ref", key: "Mod+.", scope: "panel", label: "Copy ID", run: (e) => (e.shiftKey ? copyBranch() : copyRef()) }),
+      registerShortcut({ id: "page.copy-branch", key: "Mod+>", scope: "panel", label: "Copy branch name", run: copyBranch }),
+      registerShortcut({ id: "page.copy-link", key: "Mod+<", scope: "panel", label: "Copy link", run: copyLink }),
+      registerShortcut({ id: "page.next", key: "j", scope: "panel", label: "Next task", run: () => step(props.siblings?.next) }),
+      registerShortcut({ id: "page.prev", key: "k", scope: "panel", label: "Previous task", run: () => step(props.siblings?.prev) }),
+    ];
+    onCleanup(() => offs.forEach((off) => off()));
+  });
   return (
     <header class="panel-head page-head" data-testid="page-head">
       <nav class="page-crumbs" aria-label="Breadcrumbs">
@@ -160,11 +164,13 @@ export function PageHeader(props: PageHeaderProps): JSX.Element {
         </span>
       </nav>
       <span class="spacer" />
-      <div class="page-copy" role="group" aria-label="Copy">
-        <IconButton size="sm" label="Copy ID" shortcut="Mod+." icon={HashIcon} testid="page-copy-ref" onClick={copyRef} />
-        <IconButton size="sm" label="Copy branch name" shortcut="Mod+Shift+." icon={BranchIcon} testid="page-copy-branch" onClick={copyBranch} />
-        <IconButton size="sm" label="Copy link" shortcut="Mod+Shift+," icon={LinkIcon} testid="page-copy-link" onClick={copyLink} />
-      </div>
+      <Show when={!props.blocked}>
+        <div class="page-copy" role="group" aria-label="Copy">
+          <IconButton size="sm" label="Copy ID" shortcut="Mod+." icon={HashIcon} testid="page-copy-ref" onClick={copyRef} />
+          <IconButton size="sm" label="Copy branch name" shortcut="Mod+Shift+." icon={BranchIcon} testid="page-copy-branch" onClick={copyBranch} />
+          <IconButton size="sm" label="Copy link" shortcut="Mod+Shift+," icon={LinkIcon} testid="page-copy-link" onClick={copyLink} />
+        </div>
+      </Show>
       {props.children}
       <Show when={props.siblings}>
         {(s) => (
