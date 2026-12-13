@@ -1936,20 +1936,24 @@ pub(crate) async fn run(
             seed.observe(&reservations, &recovery_tasks);
         }
         let now = Timestamp::now();
-        let due = if tasks.len() < DELIVERY_SLOTS && !store_failed && !reservations.full() {
+        let delivery_due = if tasks.len() < DELIVERY_SLOTS && !store_failed && !reservations.full()
+        {
             store
                 .next_delivery_due(&reservations.excluded())
                 .await
                 .ok()
                 .flatten()
-                .map_or(maintenance, |due| due.min(maintenance))
         } else {
-            maintenance
+            None
         };
+        let due = delivery_due.map_or(maintenance, |due| due.min(maintenance));
         // A batch due when a claim found nothing, and not hidden by the
         // exclusion, is one the claim skipped (a damaged record): wait as
-        // after a store failure, not at zero delay.
-        let skipped_due = idle_claim_at.is_some_and(|at| due.0 <= at.0);
+        // after a store failure, not at zero delay. The maintenance deadline
+        // is no batch.
+        let skipped_due = idle_claim_at
+            .zip(delivery_due)
+            .is_some_and(|(at, due)| due.0 <= at.0);
         let delay = if store_failed || skipped_due {
             Duration::from_secs(1)
         } else {
