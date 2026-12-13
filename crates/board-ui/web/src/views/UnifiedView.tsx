@@ -24,7 +24,7 @@
 // refuses the drop, and its column shows as not droppable while dragging.
 // There is no reordering within a column (rank is per board). Opening a card
 // shows its normal item panel over this view.
-import { createEffect, createMemo, createResource, createSignal, For, getOwner, on, onCleanup, onMount, Show, untrack, type Accessor, type JSX } from "solid-js";
+import { createEffect, createMemo, createResource, createSignal, For, getOwner, onCleanup, onMount, Show, untrack, type Accessor, type JSX } from "solid-js";
 import { relocate } from "../navGuard";
 import { Button } from "../ui/Button";
 import { errorCode, errorReason, isApiError, type ApiClient } from "../api/client";
@@ -86,13 +86,15 @@ export function watchBoardAlias(
   lookup: (slug: string) => Promise<BoardInfo> | undefined,
   found: (slug: string, id: string) => void,
 ): void {
-  createEffect(on([boards, target], ([, slug]) => {
+  createEffect(() => {
+    boards();
+    const slug = target();
     if (slug !== undefined) onCleanup(readScopedBoard(
       () => lookup(slug),
       (info) => { if (info) found(slug, info.board.id); },
       ALIAS_RETRY_MS, ALIAS_RETRIES,
     ));
-  }));
+  });
 }
 /** Where the Board filter is remembered, per viewer (this browser). */
 const BOARD_FILTER_KEY = "board.unified.boards";
@@ -218,10 +220,10 @@ function Unified(props: UnifiedViewProps & { boards: readonly BoardSummary[] }):
       ctx: undefined as unknown as BoardCtx,
     };
     let lastSlug = summary.slug;
-    const slug = (): string => {
+    const slug = createMemo(() => {
       view.board();
       return (lastSlug = controller.store.board()?.slug ?? lastSlug);
-    };
+    });
     entry.ctx = {
       controller,
       store: controller.store,
@@ -678,9 +680,9 @@ function Unified(props: UnifiedViewProps & { boards: readonly BoardSummary[] }):
   const open = createMemo<{ entry: Entry; number: number; slug: string } | null>((held) => {
     const item = props.item();
     if (item === null) return null;
-    if (held?.slug === item.slug && held.number === item.number && held.entry.store.boardUnavailable) {
+    if (held?.slug === item.slug && held.number === item.number && byId.get(held.entry.id) === held.entry) {
       held.entry.view.board();
-      return held;
+      if (!held.entry.store.boardDeleted) return held;
     }
     const entry = bySlugOrAlias(item.slug);
     if (entry === undefined) return null;
@@ -726,15 +728,17 @@ function Unified(props: UnifiedViewProps & { boards: readonly BoardSummary[] }):
   });
   // The address names the board's current slug (an alias resolved, or a
   // rename seen live), without a new history entry or a re-route.
-  createEffect(() => {
+  createEffect<string | undefined>((written) => {
     const current = open();
     if (current === null) return;
     const shown = parseUnifiedRoute(location.hash)?.item;
-    if (shown === undefined || shown.number !== current.number || bySlugOrAlias(shown.slug) !== current.entry) return;
+    if (shown === undefined || shown.number !== current.number || (shown.slug !== current.slug && shown.slug !== written)) return;
     // The search the address carries wins (Back or Forward to it); typing never re-runs this.
     const q = untrack(() => (location.hash.includes("?") ? hashQuery(location.hash) : query()));
-    const hash = withQuery(unifiedItemHash(current.entry.ctx.slug(), current.number), q);
+    const slug = current.entry.ctx.slug();
+    const hash = withQuery(unifiedItemHash(slug, current.number), q);
     if (location.hash !== hash) replaceAddress(history.state, location.search + hash);
+    return slug;
   });
   const [agentsWanted, setAgentsWanted] = createSignal(false);
   createEffect(() => {

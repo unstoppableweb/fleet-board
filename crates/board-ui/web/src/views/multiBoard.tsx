@@ -40,17 +40,20 @@ const GRANT_CHECK_MS = 15_000;
 const MAX_GRANT_PROBE_MS = 5 * 60_000;
 const grantBackoff = (delay: number): number => Math.min(MAX_GRANT_PROBE_MS, delay * 2);
 
-/** Reads board access with a cancellable retry on transient errors. */
+/** Reads board access with backoff. The handle advances a grant seq or cancels without one. */
 export function readScopedBoard(
   lookup: () => Promise<BoardInfo> | undefined,
   settled: ((info?: BoardInfo) => void) | undefined,
   delay: number,
   retries = Infinity,
-): () => void {
+  seq = 0,
+) {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const read = (): void => {
+    const started = seq;
     void lookup()?.then((info) => settled?.(info), (error: unknown) => {
       if (!settled) return;
+      if (started !== seq) return read();
       const code = errorCode(error);
       if (retries-- > 0 && code !== "not_found" && code !== "forbidden" && code !== "unauthorized" &&
           (!isApiError(error) || error.retryable || error.status >= 500)) {
@@ -60,9 +63,11 @@ export function readScopedBoard(
     });
   };
   read();
-  return () => {
-    settled = undefined;
-    clearTimeout(timer);
+  return (grant?: number): void => {
+    if (grant === undefined) {
+      settled = undefined;
+      clearTimeout(timer);
+    } else seq = Math.max(seq, grant);
   };
 }
 
@@ -96,7 +101,7 @@ export class MultiBoardStream<E extends BoardEntry> {
   private position: string | null = null;
   private readonly fresh = new Set<E>();
   private readonly awaiting = new Map<E, { promise: Promise<void>; settle: (read?: Promise<void>) => void }>();
-  private readonly discovering = new Map<string, () => void>();
+  private readonly discovering = new Map<string, ReturnType<typeof readScopedBoard>>();
   private readonly probes = new Map<E, { next: number; delay: number }>();
   private readonly taps = new Set<(event: EventEnvelope) => void>();
   private readonly reloads = new Map<E, Set<() => void>>();
@@ -227,7 +232,7 @@ export class MultiBoardStream<E extends BoardEntry> {
           const self = this.opts.client.agent?.id;
           if (hosted && id !== undefined && envelope.kind === "member_joined" && self !== undefined &&
               (envelope.data as { agent?: { id?: string } } | null)?.agent?.id === self) {
-            if (entry === undefined) this.discoverGrant(id);
+            if (entry === undefined) this.discoverGrant(id, envelope.seq);
             else if (envelope.seq > entry.controller.store.lastSeq) this.refreshGrants(entry);
           }
           if (all && (entry === undefined || localFilter?.has(entry.id) === false)) return;
@@ -256,16 +261,22 @@ export class MultiBoardStream<E extends BoardEntry> {
       },
     });
   }
-  private discoverGrant(id: string): void {
+  private discoverGrant(id: string, seq: number): void {
+    const pending = this.discovering.get(id);
+    if (pending) return pending(seq);
     const onBoards = this.opts.onBoards;
-    if (this.disposed || !onBoards || this.discovering.has(id) || this.discovering.size >= 200) return;
+    if (this.disposed || !onBoards || this.discovering.size >= 200) return;
     this.discovering.set(id, readScopedBoard(
       () => this.opts.client.rpc("get_board", { board: id }),
-      (info) => {
+      async (info) => {
         this.discovering.delete(id);
-        if (info) void onBoards([info.board]);
+        if (info) {
+          const retained = [...this.opts.entries.values()];
+          await onBoards([info.board]);
+          this.refreshGrants(undefined, true, retained);
+        }
       },
-      GRANT_CHECK_MS,
+      GRANT_CHECK_MS, Infinity, seq,
     ));
   }
 
@@ -281,9 +292,9 @@ export class MultiBoardStream<E extends BoardEntry> {
       const entries = [...this.opts.entries.values()];
       const inventory = new Set(boards.map((board) => board.id));
       const previous = this.inventory ?? new Set(entries.map((entry) => entry.id));
-      const changed = inventory.size !== previous.size || [...inventory].some((id) => !previous.has(id));
-      if (changed || this.inventory === undefined) this.inventory = inventory;
       const lost = [...previous].some((id) => !inventory.has(id));
+      const changed = lost || inventory.size !== previous.size;
+      if (changed || this.inventory === undefined) this.inventory = inventory;
       const discovery = changed ? this.opts.onBoards?.(boards) : undefined;
       const deferred = lost ? undefined : discovery;
       const refresh = changed && deferred === undefined;
@@ -300,8 +311,7 @@ export class MultiBoardStream<E extends BoardEntry> {
         }
       }
       if (deferred !== undefined) void deferred.then(() => {
-        if (this.disposed || this.inventory !== inventory) return;
-        for (const entry of entries) if (!entry.controller.store.boardUnavailable) this.refresh(entry);
+        if (this.inventory === inventory) this.refreshGrants(undefined, true, entries);
       });
     }, GRANT_CHECK_MS);
   }
@@ -333,14 +343,17 @@ export class MultiBoardStream<E extends BoardEntry> {
     void this.load(entry, true, supersede).catch(() => undefined);
   }
 
-  private refreshGrants(changed: E, readable = true): void {
-    if (readable) this.refresh(changed, true);
-    else {
-      this.finish(changed);
-      changed.controller.suspendGrant();
+  private refreshGrants(changed?: E, readable = true, entries = this.opts.entries.values()): void {
+    if (this.disposed) return;
+    if (changed !== undefined) {
+      if (readable) this.refresh(changed, true);
+      else {
+        this.finish(changed);
+        changed.controller.suspendGrant();
+      }
     }
-    for (const entry of this.opts.entries.values()) {
-      if (entry !== changed && !entry.controller.store.boardUnavailable) this.refresh(entry, !readable);
+    for (const entry of entries) {
+      if (!entry.controller.store.boardUnavailable) this.refresh(entry, !readable);
     }
   }
 

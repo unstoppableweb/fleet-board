@@ -1,7 +1,7 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { createRoot, createSignal } from "solid-js";
 import type { ApiClient } from "../api/client";
-import type { Board, BoardSummary } from "../api/types";
+import type { Board, BoardInfo, BoardSummary } from "../api/types";
 import { EventStream, type StreamOptions } from "../api/sse";
 import { ItemPanel } from "./BoardView";
 import { settingsSnapshot } from "./BoardSettings";
@@ -282,6 +282,87 @@ it("resolves a denied former slug when its board returns to the view", async () 
     expect(found).toHaveBeenCalledExactlyOnceWith("old", "brd_returned");
   } finally {
     dispose();
+  }
+});
+
+it("resolves the open item's route when the same board changes slug twice", async () => {
+  const [slug, rename] = createSignal("alpha");
+  const [route, replaceRoute] = createSignal("alpha");
+  const boards = ["brd_renamed"];
+  const found = vi.fn();
+  const read = vi.fn((address: string) => address === slug() ? undefined
+    : Promise.resolve({ board: { id: boards[0], slug: slug() } } as BoardInfo));
+  const dispose = createRoot((dispose) => {
+    watchBoardAlias(() => boards, route, read, found);
+    return dispose;
+  });
+  try {
+    rename("beta");
+    replaceRoute("beta");
+    await Promise.resolve();
+    found.mockClear();
+    rename("gamma");
+    await Promise.resolve();
+    expect(found).toHaveBeenCalledExactlyOnceWith("beta", "brd_renamed");
+  } finally {
+    dispose();
+  }
+});
+
+it("retries a denied discovery when a newer self-grant is pending", async () => {
+  vi.useFakeTimers();
+  const { stream, entries, rpc, add } = hostedStream((boards) => {
+    for (const { id } of boards) add(id);
+  });
+  try {
+    const board = { id: "brd_outside", slug: "outside", name: "Outside" };
+    let deny = (_error: unknown) => {};
+    rpc.mockImplementationOnce(() => new Promise((_, reject) => { deny = reject; }))
+      .mockResolvedValueOnce({ board });
+    await vi.advanceTimersByTimeAsync(0);
+    const event = vi.mocked(EventStream).mock.lastCall?.[0].handlers.event;
+    const joined = { cursor: "dbs_test.2.tag", seq: 2, at: 2, actor: null, actor_name: "admin",
+      kind: "member_joined", board: board.id, data: { agent: { id: "agt_self" } } };
+    event?.(joined);
+    event?.({ ...joined, seq: 3, cursor: "dbs_test.3.tag" } as typeof joined);
+    expect(rpc).toHaveBeenCalledOnce();
+    deny({ code: "not_found" });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(rpc).toHaveBeenCalledTimes(2);
+    expect(entries.has(board.id)).toBe(true);
+  } finally {
+    stream.dispose();
+  }
+});
+
+it("refreshes retained panels when a self-grant adds a board outside inventory", async () => {
+  vi.useFakeTimers();
+  let loaded = () => {};
+  const { stream, entries, rpc, add, missing } = hostedStream((boards) => {
+    for (const { id } of boards) add(id);
+    return new Promise<void>((resolve) => { loaded = resolve; });
+  });
+  try {
+    missing.clear();
+    const board = { id: "brd_outside", slug: "outside", name: "Outside" };
+    const retained = entries.get("brd_0")!;
+    const reload = vi.fn();
+    stream.onReload(retained, reload);
+    rpc.mockResolvedValueOnce({ board });
+    await vi.advanceTimersByTimeAsync(0);
+    const joined = { cursor: "dbs_test.2.tag", seq: 2, at: 2, actor: null, actor_name: "admin",
+      kind: "member_joined", board: board.id, data: { agent: { id: "agt_self" } } };
+    vi.mocked(EventStream).mock.lastCall?.[0].handlers.event(joined);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(entries.has(board.id)).toBe(true);
+    expect(reload).not.toHaveBeenCalled();
+    loaded();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(retained.controller.reset).toHaveBeenCalledOnce();
+    expect(reload).toHaveBeenCalledOnce();
+    expect(entries.get(board.id)?.controller.reset).not.toHaveBeenCalled();
+  } finally {
+    stream.dispose();
   }
 });
 
