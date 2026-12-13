@@ -42,6 +42,7 @@ const BUCKET: &str = "fixture-bucket";
 const OTHER_BUCKET: &str = "fixture-bucket-2";
 const CREATED: &str = "2026-01-01T00:00:00Z";
 const TOKEN: &str = "fixture-token";
+const AUTH_ERROR_BODY: &str = "fixture unauthorized response";
 const UPDATED: &str = "2026-01-02T01:00:00.123456789+01:00";
 const METADATA_PATH: &str = "computeMetadata/v1/instance/service-accounts/default/token";
 /// A page holds at most this many names, so listing must follow page tokens.
@@ -373,7 +374,7 @@ async fn upload(
         resume.await.expect("release terminal upload response");
     }
     if rejected {
-        return (StatusCode::UNAUTHORIZED, TOKEN).into_response();
+        return (StatusCode::UNAUTHORIZED, AUTH_ERROR_BODY).into_response();
     }
     assert_eq!(query.get("uploadType").map(String::as_str), Some("media"));
     let name = query.get("name").expect("object name").clone();
@@ -1243,7 +1244,7 @@ async fn unexpected_statuses_fail_closed_without_the_token() -> Result<(), BlobE
     ));
     assert!(
         errors.iter().all(|error| !error.contains(TOKEN)),
-        "{errors:?}"
+        "error output omits the bearer value"
     );
     Ok(())
 }
@@ -1717,11 +1718,15 @@ async fn upload_replays_from_start_after_one_unauthorized() -> Result<(), BlobEr
         .publish(staged)
         .await
         .expect_err("second 401 ends the request");
+    let diagnostic = format!("{store:?} {error:?} {error}");
+    assert!(
+        !diagnostic.contains(TOKEN) && !diagnostic.contains(AUTH_ERROR_BODY),
+        "diagnostic omits the bearer value and response body"
+    );
     assert_eq!(
         error,
         BlobError::Unavailable("blob storage returned HTTP 401".to_owned())
     );
-    assert!(!format!("{store:?} {error:?} {error}").contains(TOKEN));
     assert_eq!(server.bucket().metadata_fetches, 3);
     assert_eq!(server.bucket().attempted_uploads.len(), 4);
     assert_eq!(staged_files(directory.path()), Vec::<path::PathBuf>::new());
@@ -1818,7 +1823,10 @@ async fn duplicate_unauthorized_keeps_the_original_cooldown() -> Result<(), Blob
     tokio::time::sleep(Duration::from_secs(1)).await;
     provider.invalidate(replacement.generation).await;
     let current = provider.token(None).await?;
-    assert_ne!(current.token, replacement.token);
+    assert!(
+        current.token.ne(&replacement.token),
+        "replacement bearer differs"
+    );
     assert_eq!(current.generation, 3);
     assert_eq!(server.bucket().metadata_fetches, 3);
     Ok(())
@@ -1935,10 +1943,7 @@ async fn same_value_refresh_preserves_pending_rejection() -> Result<(), BlobErro
         let bucket = server.bucket();
         (bucket.metadata_fetches, bucket.metadata_generation)
     };
-    assert_eq!(
-        (published.as_ref().map(|_| ()), fetches, generation),
-        (Ok(()), 3, 2)
-    );
+    assert_eq!((published.is_ok(), fetches, generation), (true, 3, 2));
     assert_eq!(listed, vec![published?.key]);
     Ok(())
 }

@@ -1750,9 +1750,11 @@ mod tests {
         provider.invalidate(1).await;
         let cache = provider.cached.lock().await;
         assert_eq!(cache.retry_at, None);
-        assert_eq!(
-            cache.valid_at(now).map(|token| &token.token),
-            Some(&current)
+        assert!(
+            cache
+                .valid_at(now)
+                .is_some_and(|token| token.token == current),
+            "cached bearer stays the same"
         );
     }
 
