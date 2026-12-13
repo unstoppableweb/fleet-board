@@ -1203,6 +1203,75 @@ async fn a_probe_claim_goes_on_past_a_page_of_skipped_channels() -> TestResult {
     Ok(())
 }
 
+/// A sound channel at the end of a page and one at the start of the next page
+/// are both claimed, behind damaged channels that were read before them: the
+/// next page starts after the skipped channels, not after every channel read.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_probe_claim_pages_on_after_a_claim_at_the_end_of_a_page() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("delivery-probe-boundary.db");
+    let store = SqliteStore::open(&path)?;
+    let mut bad = Vec::new();
+    for number in 0..31_u8 {
+        bad.push(queued_agent(&store, &format!("probe-edge-bad-{number}"), 100 + number).await?);
+    }
+    let good_first = queued_agent(&store, "probe-edge-good-first", 150).await?;
+    let good_second = queued_agent(&store, "probe-edge-good-second", 151).await?;
+    let conn = Connection::open(&path)?;
+    conn.execute("UPDATE delivery_channels SET state='degraded'", [])?;
+    for (due, agent) in bad.iter().enumerate() {
+        conn.execute(
+            "UPDATE delivery_channels SET next_probe_at=? WHERE agent=?",
+            params![i64::try_from(due)? + 1, agent.to_string()],
+        )?;
+        conn.execute(
+            "UPDATE delivery_channels SET data=(SELECT data FROM delivery_channels WHERE agent=?) WHERE agent=?",
+            params![good_first.to_string(), agent.to_string()],
+        )?;
+    }
+    // 31 damaged channels, then the first sound one is the 32nd row of the
+    // first page and the second sound one the first row of the next page.
+    for (due, agent) in [(32, good_first), (33, good_second)] {
+        conn.execute(
+            "UPDATE delivery_channels SET next_probe_at=? WHERE agent=?",
+            params![due, agent.to_string()],
+        )?;
+    }
+    let probes = store.claim_channel_probes(Timestamp(200), None, 2).await?;
+    let claimed: Vec<_> = probes.iter().map(|probe| probe.agent.id).collect();
+    assert_eq!(claimed, vec![good_first, good_second]);
+    store.close().await?;
+    Ok(())
+}
+
+/// A scheduled claim at the last timestamp, where a claimed channel stays due,
+/// returns each channel once, also over more than one page.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_probe_claim_at_the_last_timestamp_returns_each_channel_once() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("delivery-probe-last-time.db");
+    let store = SqliteStore::open(&path)?;
+    let mut agents = Vec::new();
+    for number in 0..34_u8 {
+        agents.push(queued_agent(&store, &format!("probe-late-{number}"), 100 + number).await?);
+    }
+    let conn = Connection::open(&path)?;
+    conn.execute("UPDATE delivery_channels SET state='degraded'", [])?;
+    for (due, agent) in agents.iter().enumerate() {
+        conn.execute(
+            "UPDATE delivery_channels SET next_probe_at=? WHERE agent=?",
+            params![i64::try_from(due)? + 1, agent.to_string()],
+        )?;
+    }
+    let probes = store
+        .claim_channel_probes(Timestamp(i64::MAX), None, 40)
+        .await?;
+    let claimed: Vec<_> = probes.iter().map(|probe| probe.agent.id).collect();
+    assert_eq!(claimed, agents);
+    store.close().await?;
+    Ok(())
+}
+
 /// A finish whose agent record names another agent is an error and writes
 /// nothing: the other agent's record and the batch stay as they were.
 #[tokio::test(flavor = "multi_thread")]

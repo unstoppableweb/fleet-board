@@ -939,8 +939,10 @@ pub(crate) fn claim_probes(
     // scheduled pass (its next probe is in the future) and a skipped one
     // stays, so the next page starts after the skipped ones. A pass for one
     // agent keeps every channel due, so it reads them all in one page (an
-    // agent has few).
-    let page = if agent_id.is_some() {
+    // agent has few). So does a pass at a time so late that a claimed
+    // channel stays due.
+    let stays_due = m.ctx.now.0.saturating_add(CHANNEL_PROBE_INTERVAL_MS) <= m.ctx.now.0;
+    let page = if agent_id.is_some() || stays_due {
         i64::MAX
     } else {
         PROBE_SCAN_PAGE
@@ -982,9 +984,15 @@ pub(crate) fn claim_probes(
                 skipped += 1;
                 continue;
             };
-            let Ok((mut channel, mut owner)) = health_records(m.conn, &id) else {
-                skipped += 1;
-                continue;
+            let (mut channel, mut owner) = match health_records(m.conn, &id) {
+                Ok(records) => records,
+                // A database error that ended the transaction is not a
+                // damaged record: the claim stops and reports it.
+                Err(error) if m.conn.is_autocommit() => return Err(error),
+                Err(_) => {
+                    skipped += 1;
+                    continue;
+                }
             };
             channel.next_probe_at = Some(Timestamp(
                 m.ctx.now.0.saturating_add(CHANNEL_PROBE_INTERVAL_MS),
