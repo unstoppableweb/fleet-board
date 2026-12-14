@@ -5508,7 +5508,7 @@ impl HeldCase {
         let held_relay = dir.join("held.sh");
         script(
             &held_relay,
-            "#!/bin/sh\n/bin/cat > /dev/null\nif [ -f \"$1/hang\" ]; then\n echo run >> \"$1/h-runs\"\n echo $$ > \"$1/h.pid.tmp\"\n /bin/mv \"$1/h.pid.tmp\" \"$1/h.pid\"\n exec /bin/sleep 30\nfi\necho ok >> \"$1/h-delivered\"\n",
+            "#!/bin/sh\nif [ -f \"$1/save-payload\" ]; then /bin/cat > \"$1/h-payload\"; else /bin/cat > /dev/null; fi\nif [ -f \"$1/hang\" ]; then\n echo run >> \"$1/h-runs\"\n echo $$ > \"$1/h.pid.tmp\"\n /bin/mv \"$1/h.pid.tmp\" \"$1/h.pid\"\n exec /bin/sleep 30\nfi\necho ok >> \"$1/h-delivered\"\n",
         )
         .await?;
         let other_relay = dir.join("other.sh");
@@ -7115,5 +7115,49 @@ async fn a_redaction_refresh_refuses_a_mismatched_envelope() -> TestResult {
         assert!(overdue.is_none(), "{kind}");
         assert!(!dir.path().join("h-delivered").exists(), "{kind}");
     }
+    Ok(())
+}
+
+/// Redaction refresh adopts and sends a stored batch envelope whose channel,
+/// batch key, attempt, and recipient match the claimed batch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_redaction_refresh_adopts_a_matching_envelope() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let case = HeldCase::new(dir.path()).await?;
+    tokio::fs::write(dir.path().join("save-payload"), b"").await?;
+    case.send(&case.held, &case.held_ctx).await?;
+    let mut batch = case
+        .store
+        .claim_delivery(Timestamp::now(), &board_store::ChannelExclusion::new())
+        .await?
+        .ok_or("claimed")?;
+    batch.payload.session = "kept-session".to_owned();
+    rusqlite::Connection::open(dir.path().join("scheduler.db"))?.execute(
+        "UPDATE deliveries SET batch_data=json_set(batch_data,'$.payload.unread',77) WHERE batch_key=?",
+        rusqlite::params![batch.key],
+    )?;
+    let stale_gen = case.store.redaction_generation().finished.wrapping_add(1);
+    let epochs = Disables::default().watch(batch.agent.id, inactive_shutdown());
+    let t = transports(dir.path());
+    let overdue = deliver_batch(
+        Arc::clone(&case.store),
+        ExecChannel::real(),
+        t.webhook,
+        t.fleet,
+        batch,
+        stale_gen,
+        epochs,
+        None,
+    )
+    .await;
+    assert!(overdue.is_none());
+    assert!(
+        dir.path().join("h-delivered").exists(),
+        "matching refreshed envelope must be delivered"
+    );
+    let sent: DeliveryPayload =
+        serde_json::from_slice(&tokio::fs::read(dir.path().join("h-payload")).await?)?;
+    assert_eq!(sent.unread, 77, "refreshed stored payload must be adopted");
+    assert_eq!(sent.session, "kept-session", "repoint session must be kept");
     Ok(())
 }

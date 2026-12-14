@@ -325,17 +325,33 @@ pub(crate) fn hides_item_title(
     topic: Option<Topic>,
     seq: Option<board_core::Seq>,
 ) -> Result<bool> {
+    hides_item_title_checked(conn, topic, seq).map_err(head_failure_to_store)
+}
+
+fn hides_item_title_checked(
+    conn: &Connection,
+    topic: Option<Topic>,
+    seq: Option<board_core::Seq>,
+) -> std::result::Result<bool, HeadFailure> {
     let (Some(Topic::WaitingOn), Some(seq)) = (topic, seq) else {
         return Ok(false);
     };
-    conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM events e WHERE e.seq=?1 AND e.kind='item_updated' \
-         AND EXISTS (SELECT 1 FROM json_each(e.data,'$.changes') c \
-                     WHERE json_extract(c.value,'$.target_expired')=1))",
-        [i64::try_from(seq.0).map_err(db::invalid)?],
-        |row| row.get(0),
-    )
-    .map_err(db::error)
+    let seq = i64::try_from(seq.0).map_err(|_| HeadFailure::Record)?;
+    let found: Option<Option<bool>> = conn
+        .query_row(
+            "SELECT CASE WHEN json_valid(e.data) THEN EXISTS (SELECT 1 FROM json_each(e.data,'$.changes') c \
+             WHERE json_extract(c.value,'$.target_expired')=1) ELSE NULL END \
+             FROM events e WHERE e.seq=?1 AND e.kind='item_updated'",
+            [seq],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(record_read)?;
+    match found {
+        None => Ok(false),
+        Some(Some(hidden)) => Ok(hidden),
+        Some(None) => Err(HeadFailure::Record),
+    }
 }
 
 /// The current board of `item` with the item's number and title, when
@@ -344,7 +360,7 @@ fn granted_item(
     conn: &Connection,
     item: board_core::ItemId,
     member: AgentId,
-) -> Result<Option<(String, i64, String)>> {
+) -> std::result::Result<Option<(String, i64, String)>, HeadFailure> {
     let current: Option<(String, i64, String, String)> = conn
         .query_row(
             "SELECT b.slug,i.number,i.title,b.id FROM items i JOIN boards b ON b.id=i.board_id WHERE i.id=?",
@@ -352,12 +368,30 @@ fn granted_item(
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
         .optional()
-        .map_err(db::error)?;
+        .map_err(record_read)?;
     let Some((slug, number, title, board)) = current else {
         return Ok(None);
     };
-    let granted = db::is_board_member(conn, board.parse().map_err(db::invalid)?, member)?;
+    let board = board.parse().map_err(|_| HeadFailure::Record)?;
+    let granted = db::is_board_member(conn, board, member)?;
     Ok(granted.then_some((slug, number, title)))
+}
+
+fn read_message_record(
+    conn: &Connection,
+    id: MessageId,
+) -> std::result::Result<Option<Message>, HeadFailure> {
+    let data: Option<String> = conn
+        .query_row(
+            "SELECT data FROM messages WHERE id=?",
+            [id.to_string()],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(record_read)?;
+    data.as_deref()
+        .map(|raw| db::decode(raw).map_err(|_| HeadFailure::Record))
+        .transpose()
 }
 
 /// Sets the names of a hosted payload from the current state for `member`,
@@ -381,6 +415,15 @@ pub(crate) fn scope_item_names(
     member: AgentId,
     summary_mode: bool,
 ) -> Result<()> {
+    scope_item_names_checked(conn, payload, member, summary_mode).map_err(head_failure_to_store)
+}
+
+fn scope_item_names_checked(
+    conn: &Connection,
+    payload: &mut DeliveryPayload,
+    member: AgentId,
+    summary_mode: bool,
+) -> std::result::Result<(), HeadFailure> {
     for message in &mut payload.messages {
         let Some(item) = message.reference.as_ref().and_then(|r| r.item) else {
             continue;
@@ -389,7 +432,7 @@ pub(crate) fn scope_item_names(
         message.item_title = None;
         if let Some((slug, number, title)) = granted_item(conn, item, member)? {
             message.item_ref = Some(format!("{slug}#{number}"));
-            if !hides_item_title(conn, message.topic, seq_of(message))? {
+            if !hides_item_title_checked(conn, message.topic, seq_of(message))? {
                 message.item_title = Some(title);
             }
         }
@@ -414,11 +457,8 @@ pub(crate) fn scope_item_names(
         None => true,
     };
     if item_granted && board_granted {
-        payload.summary = match db::one::<Message>(conn, "messages", newest.id, "message") {
-            Ok(source) => Some(board_core::DeliverySummary::of(&source)),
-            Err(StoreError::NotFound { .. }) => None,
-            Err(error) => return Err(error),
-        };
+        payload.summary = read_message_record(conn, newest.id)?
+            .map(|source| board_core::DeliverySummary::of(&source));
     }
     Ok(())
 }
@@ -1152,6 +1192,13 @@ enum HeadFailure {
     Store(StoreError),
 }
 
+fn head_failure_to_store(failure: HeadFailure) -> StoreError {
+    match failure {
+        HeadFailure::Store(error) => error,
+        HeadFailure::Record => StoreError::Internal("unreadable delivery record".into()),
+    }
+}
+
 impl From<StoreError> for HeadFailure {
     fn from(error: StoreError) -> Self {
         Self::Store(error)
@@ -1183,8 +1230,9 @@ fn record_read(error: rusqlite::Error) -> HeadFailure {
 /// it is written, the claim goes on with the next due head in `seq` order, and
 /// the rows of the skipped channel stay as they were. Every read of a record
 /// of the head comes before the first write, so a skip has nothing to undo.
-/// A failure of the store itself fails the call. The skip is counted in one
-/// log line; no id or text is logged.
+/// A failure of the store itself fails the call. Each skipped head logs its
+/// delivery row id (and well-formed channel id) once per row with the manual
+/// clear path; no message text, payload or token is logged.
 pub(crate) fn claim(m: &mut Mutation<'_>, excluded: &str) -> Result<Option<DeliveryBatch>> {
     let mut skipped: Vec<String> = Vec::new();
     let claimed = loop {
@@ -1193,14 +1241,15 @@ pub(crate) fn claim(m: &mut Mutation<'_>, excluded: &str) -> Result<Option<Deliv
         // This also handles recovery from older binaries and incomplete legacy
         // rows.
         let sql = format!(
-            "SELECT d.channel_id,d.state,d.batch_key,d.lane,d.attempt,d.failing_ms,c.agent {DUE_HEADS} AND d.next_at<=?2 ORDER BY d.seq LIMIT 1"
+            "SELECT d.channel_id,d.state,d.batch_key,d.lane,d.attempt,d.failing_ms,c.agent,d.seq {DUE_HEADS} AND d.next_at<=?2 ORDER BY d.seq LIMIT 1"
         );
         // The channel is read first: a column of the head that cannot be
         // decoded then names the channel to skip.
-        let found: Option<(String, rusqlite::Result<Head>)> = match m
+        let found: Option<(String, i64, rusqlite::Result<Head>)> = m
             .conn
             .query_row(&sql, params![exclusion, m.ctx.now.0], |r| {
                 let channel: String = r.get(0)?;
+                let seq: i64 = r.get(7)?;
                 let head = (|| {
                     Ok(Head {
                         channel: channel.clone(),
@@ -1212,17 +1261,11 @@ pub(crate) fn claim(m: &mut Mutation<'_>, excluded: &str) -> Result<Option<Deliv
                         owner: r.get(6)?,
                     })
                 })();
-                Ok((channel, head))
+                Ok((channel, seq, head))
             })
             .optional()
-        {
-            Ok(found) => found,
-            Err(error) => {
-                log_skipped(&skipped);
-                return Err(db::error(error));
-            }
-        };
-        let Some((channel, head)) = found else {
+            .map_err(db::error)?;
+        let Some((channel, seq, head)) = found else {
             break None;
         };
         let outcome = match head {
@@ -1231,25 +1274,46 @@ pub(crate) fn claim(m: &mut Mutation<'_>, excluded: &str) -> Result<Option<Deliv
         };
         match outcome {
             Ok(batch) => break batch,
-            Err(HeadFailure::Record) => skipped.push(channel),
-            Err(HeadFailure::Store(error)) => {
-                log_skipped(&skipped);
-                return Err(error);
+            Err(HeadFailure::Record) => {
+                log_skipped_head(seq, &channel);
+                skipped.push(channel);
             }
+            Err(HeadFailure::Store(error)) => return Err(error),
         }
     };
-    log_skipped(&skipped);
     Ok(claimed)
 }
 
-/// Counts the channels one claim skipped in one log line; no id is logged.
-fn log_skipped(skipped: &[String]) {
-    if !skipped.is_empty() {
-        tracing::warn!(
-            unreadable = u32::try_from(skipped.len()).unwrap_or(u32::MAX),
-            "delivery.claim.channels_skipped"
-        );
+/// Logs the delivery row id and well-formed channel id once per skipped row
+/// (bounded set cleared past its cap) with the manual clear path. Never logs
+/// message text, payload or tokens.
+fn log_skipped_head(seq: i64, channel: &str) {
+    const MAX_LOGGED_SKIPS: usize = 512;
+    static SEEN: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<(String, i64)>>> =
+        std::sync::LazyLock::new(Default::default);
+    let mut seen = SEEN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let key = (channel.to_owned(), seq);
+    if !seen.insert(key) {
+        return;
     }
+    if seen.len() > MAX_LOGGED_SKIPS {
+        seen.clear();
+        seen.insert((channel.to_owned(), seq));
+    }
+    drop(seen);
+    let safe_channel = (channel.starts_with("chn_")
+        && channel.len() <= 64
+        && channel
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_'))
+    .then_some(channel);
+    tracing::warn!(
+        delivery_seq = seq,
+        channel = safe_channel,
+        "delivery.claim.head_skipped: clear by replacing the channel or disabling the agent"
+    );
 }
 
 /// The exclusion snapshot of the caller with the channels skipped so far.
@@ -1270,6 +1334,9 @@ fn claim_head(
     let id = head.channel.as_str();
     let lane = head.lane.as_str();
     let mut batch = if let Some(key) = &head.key {
+        if head.state != "retrying" {
+            return Err(HeadFailure::Record);
+        }
         let data: Option<String> = m
             .conn
             .query_row(
@@ -1302,10 +1369,9 @@ fn claim_head(
             && newest.topic == Some(Topic::Comment)
             && let Some(summary) = &mut batch.payload.summary
         {
-            summary.body_excerpt = match db::one(m.conn, "messages", newest.id, "message") {
-                Ok(source) => board_core::DeliverySummary::of(&source).body_excerpt,
-                Err(StoreError::NotFound { .. }) => String::new(),
-                Err(error) => return Err(error.into()),
+            summary.body_excerpt = match read_message_record(m.conn, newest.id)? {
+                Some(source) => board_core::DeliverySummary::of(&source).body_excerpt,
+                None => String::new(),
             };
         }
         // A retry or a reclaim sets the frozen item names from the items'
@@ -1314,7 +1380,7 @@ fn claim_head(
         if m.admin_grants_only {
             let summary_mode =
                 batch.channel.registration.content() == board_core::DeliveryContent::Summary;
-            scope_item_names(m.conn, &mut batch.payload, batch.agent.id, summary_mode)?;
+            scope_item_names_checked(m.conn, &mut batch.payload, batch.agent.id, summary_mode)?;
         }
         batch
     } else {
@@ -1395,7 +1461,7 @@ fn claim_head(
         if m.admin_grants_only {
             let summary_mode =
                 channel.registration.content() == board_core::DeliveryContent::Summary;
-            scope_item_names(m.conn, &mut payload, agent.id, summary_mode)?;
+            scope_item_names_checked(m.conn, &mut payload, agent.id, summary_mode)?;
         }
         payload.session = agent.harness_ref.clone().unwrap_or_default();
         // Only a digest batch names its lane: an immediate payload stays
