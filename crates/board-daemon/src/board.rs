@@ -1655,9 +1655,29 @@ impl Board {
                 retry,
             )
         };
+        let finish_check = |result: Result<Vec<String>, StoreError>| match result {
+            Ok(own) if own.is_empty() => Ok(()),
+            Ok(_) => Err(pending_error()),
+            Err(error) => {
+                tracing::warn!(
+                    error_class = store_error_class(&error),
+                    "attachment.erase.check_failed"
+                );
+                Err(ApiError::unavailable(
+                    format!(
+                        "the {what} is deleted, but its file erase could not be checked; {next}"
+                    ),
+                    retry,
+                ))
+            }
+        };
         let service = Arc::clone(attachments);
         let Some(tracked) = service.track_erase() else {
-            return Err(pending_error());
+            let result = match source {
+                Some(source) => self.store.delete_blob_erasures(source).await,
+                None => Ok(Vec::new()),
+            };
+            return finish_check(result);
         };
         let store = Arc::clone(&self.store);
         #[cfg(feature = "test-support")]
@@ -1685,20 +1705,8 @@ impl Board {
         })
         .await;
         match finished {
-            Ok(Ok(own)) if own.is_empty() => Ok(()),
-            Ok(Ok(_)) | Err(_) => Err(pending_error()),
-            Ok(Err(error)) => {
-                tracing::warn!(
-                    error_class = store_error_class(&error),
-                    "attachment.erase.check_failed"
-                );
-                Err(ApiError::unavailable(
-                    format!(
-                        "the {what} is deleted, but its file erase could not be checked; {next}"
-                    ),
-                    retry,
-                ))
-            }
+            Ok(result) => finish_check(result),
+            Err(_) => Err(pending_error()),
         }
     }
 
