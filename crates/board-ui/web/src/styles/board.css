@@ -31,8 +31,7 @@
   padding: var(--space-inline) var(--space-item) var(--space-inline);
 }
 
-.board-notice,
-.board-empty {
+.board-notice {
   margin: var(--space-item) var(--space-group) 0;
 }
 

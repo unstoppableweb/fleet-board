@@ -820,7 +820,7 @@ export function BoardView(props: {
     setStaleFilter(0);
   };
   const noMatches = createMemo(() =>
-    loaded() && !deleted() && !unavailable() && !settingsOpen() && (filtersActive(filters()) || !!queryFilter()) &&
+    loaded() && !deleted() && !unavailable() && !outOfSync() && !settingsOpen() && (filtersActive(filters()) || !!queryFilter()) &&
     columnIds().length > 0 && columnIds().every((c) => c.empty())
   );
 
@@ -1140,17 +1140,18 @@ export function BoardView(props: {
         )}
       </Show>
       <Show when={noMatches()}>
-        <NoMatches
-          noun={noun}
-          inert={pageOpen()}
-          query={queryFilter() ? query().trim() : undefined}
-          label={labelFilter() ? (view.labels(), store.label(labelFilter())?.name) : undefined}
-          project={projectFilter() === "none" ? "No project" : projectOptions().find((x) => x.id === projectFilter())?.title}
-          category={CATEGORY_NAME[categoryFilter()]}
-          pr={prFilter() ? prFilterText().trim() : undefined}
-          stale={ownerActivity && staleFilter() > 0 ? STALE_OPTIONS.find((o) => o.ms === staleFilter())?.label : undefined}
-          onClear={clearFilters}
-        />
+        <div class="board-notice" inert={pageOpen()}>
+          <NoMatches
+            noun={noun}
+            query={queryFilter() ? query().trim() : undefined}
+            label={labelFilter() ? (view.labels(), store.label(labelFilter())?.name) : undefined}
+            project={projectFilter() === "none" ? "No project" : projectOptions().find((x) => x.id === projectFilter())?.title}
+            category={CATEGORY_NAME[categoryFilter()]}
+            pr={prFilter() ? prFilterText().trim() : undefined}
+            stale={ownerActivity && staleFilter() > 0 ? STALE_OPTIONS.find((o) => o.ms === staleFilter())?.label : undefined}
+            onClear={clearFilters}
+          />
+        </div>
       </Show>
       <main
         class="board"

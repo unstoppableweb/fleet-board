@@ -5,7 +5,6 @@ import { Button } from "../ui/Button";
 
 export interface NoMatchesProps {
   noun: string;
-  inert: boolean;
   query?: string;
   label?: string;
   project?: string;
@@ -33,7 +32,7 @@ export function NoMatches(props: NoMatchesProps): JSX.Element {
     return redactText(s ? `${s[0]!.toUpperCase()}${s.slice(1)} ${p.length === 1 ? "hides" : "hide"} every ${props.noun}.` : `Current filters hide every ${props.noun}.`);
   };
   return (
-    <div class="board-empty" role="status" data-testid="no-matches" inert={props.inert}>
+    <div class="board-empty" role="status" data-testid="no-matches">
       <span class="board-empty-text">
         <strong>No matches.</strong> {text()}
       </span>
