@@ -154,6 +154,10 @@
   padding-top: var(--space-item);
 }
 
+textarea.editor[data-testid="description-editor"] {
+  font-family: inherit;
+}
+
 /* A narrow gutter or panel wraps whole controls onto a new line, never a label. */
 .section-head {
   display: flex;
