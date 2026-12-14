@@ -5496,8 +5496,8 @@ Decision record: `docs/decisions/0001-web-ui-stack.md`.
   does not measure what a user loads. The first-load cap is the owner's; the
   total cap is the fleet-board lead's, set by the cap rule in docs/agents/web.md.
   The current cap is main's CI-measured total after the description editor
-  font change (311,610 B), plus 1,154 B for the board view changes (312,764
-  B), leaving 83 B of room. The cap before it (311,674 B) was main's CI-
+  font change (311,610 B), plus 1,198 B for the board view changes (312,808
+  B), leaving 39 B of room. The cap before it (311,674 B) was main's CI-
   measured total after the Task Activity focus change (311,450 B), plus 124 B
   for the Jump to newest slot, plus 100 B of room. The one before that
   (311,631 B) was main's CI-measured total after Quick open boards (311,370

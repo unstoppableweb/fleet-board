@@ -30,8 +30,8 @@
 #   does not measure what a user loads.
 #
 # The current total cap is main's CI-measured total after the description
-# editor font change (311,610 B), plus 1,154 B for the board view changes
-# (312,764 B), leaving 83 B of room. The cap before it (311,674 B) was
+# editor font change (311,610 B), plus 1,198 B for the board view changes
+# (312,808 B), leaving 39 B of room. The cap before it (311,674 B) was
 # main's CI-measured total after the Task Activity focus change (311,450 B),
 # plus 124 B for the Jump to newest slot, plus 100 B of room. The one before
 # that (311,631 B) was main's CI-measured total after Quick open boards
@@ -165,7 +165,7 @@ fi
 
 limit=$((budget_kb * 1024))
 # The default uses exact bytes. UI_TOTAL_BUDGET_KB overrides it in whole kilobytes.
-# Main's CI-measured total (311,610 B) plus 1,154 B, with 83 B of room.
+# Main's CI-measured total (311,610 B) plus 1,198 B, with 39 B of room.
 total_limit=$((${total_budget_kb:-0} > 0 ? total_budget_kb * 1024 : 312847))
 echo "UI first load: $first_total B gzipped JS + CSS (budget $limit B = $budget_kb KB)"
 echo "UI lazy chunks: $lazy_total B gzipped"
