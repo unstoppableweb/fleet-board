@@ -4133,7 +4133,150 @@ async fn hosted_sse_goes_on_after_refused_and_rolled_back_writes() -> TestResult
     assert_eq!(h.rpc(delete).await?.0, StatusCode::SERVICE_UNAVAILABLE);
     let _ = release.send(());
     next_event(&cursor).await?;
+
+    // A comment delete that begins and rolls back after a chunk's last
+    // check ends no stream.
+    let (handoff_at, go) = gate.pause_next_handoff();
+    let cursor = event_test_write(&h, "granted").await?;
+    tokio::time::timeout(handoff, handoff_at).await??;
+    board_store_sqlite::test_support::fail_next_revoking_commit(&h.sqlite);
+    let delete = json!({"method":"delete_comment","params":{"comment":comment}});
+    assert_eq!(h.rpc(delete).await?.0, StatusCode::SERVICE_UNAVAILABLE);
+    let _ = go.send(());
+    next_event(&cursor).await?;
+    let cursor = event_test_write(&h, "granted").await?;
+    next_event(&cursor).await?;
     drop(live);
+    h.finish().await
+}
+
+/// A hosted SSE chunk whose checks outlast its budget takes no credential
+/// decision, also on a free lock: the stream ends with no event.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_sse_chunk_past_its_budget_ends_the_stream() -> TestResult {
+    let (gate, _queued) = board_http::test_support::EgressGate::new();
+    gate.open();
+    let h = Harness::start_gated(
+        None,
+        None,
+        "127.0.0.1:0",
+        McpMode::Off,
+        Some(Arc::clone(&gate)),
+        true,
+    )
+    .await?;
+    let token = event_test_boards(&h, &["granted"]).await?;
+    let bearer = format!("Bearer {token}");
+    let mut live = h
+        .tcp(
+            "/api/v1/events?board=granted",
+            &[("Authorization", &bearer)],
+        )
+        .await?
+        .into_body();
+    let (row, release) = gate.hold_next_row();
+    let cursor = event_test_write(&h, "granted").await?;
+    tokio::time::timeout(Duration::from_secs(10), row).await??;
+    tokio::time::sleep(Duration::from_millis(5_500)).await;
+    let _ = release.send(());
+    let mut parser = SseParser::new();
+    while let Ok(message) = next_message(&mut live, &mut parser).await {
+        assert_ne!(
+            message.id.as_deref(),
+            Some(cursor.as_str()),
+            "an event past the budget"
+        );
+    }
+    h.finish().await
+}
+
+/// A hosted inbox SSE notice queued while a board grant is valid does not
+/// go out after a committed end of that grant: the stream ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_inbox_sse_sends_no_queued_notice_after_a_grant_end() -> TestResult {
+    let (gate, _queued) = board_http::test_support::EgressGate::new();
+    let h = Harness::start_gated(
+        None,
+        None,
+        "127.0.0.1:0",
+        McpMode::Off,
+        Some(Arc::clone(&gate)),
+        true,
+    )
+    .await?;
+    let token = event_test_boards(&h, &["granted"]).await?;
+    event_test_write(&h, "granted").await?;
+    let bearer = format!("Bearer {token}");
+    let mut inbox = h
+        .tcp("/api/v1/inbox/events", &[("Authorization", &bearer)])
+        .await?
+        .into_body();
+    let owner = json!({"method":"set_owner","params":{"item":"granted#1","owner":"event-reader"}});
+    assert_eq!(h.rpc(owner).await?.0, StatusCode::OK);
+    let mut queued = false;
+    for _ in 0..100 {
+        if gate.queued_at("Event test item").is_some() {
+            queued = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(queued, "the notice was not queued");
+    let remove =
+        json!({"method":"remove_member","params":{"board":"granted","agent":"event-reader"}});
+    assert_eq!(h.rpc_as(false, None, remove).await?.0, StatusCode::OK);
+    gate.open();
+    let mut parser = SseParser::new();
+    while let Ok(message) = next_message(&mut inbox, &mut parser).await {
+        assert!(
+            !message.data.contains("Event test item"),
+            "a queued notice went out after the grant end"
+        );
+    }
+    h.finish().await
+}
+
+/// A filtered hosted MCP inbox wait that times out while a grant end is
+/// pending (it rolls back after the deadline) answers its timeout at its deadline,
+/// with no grant wait and no `snapshot_required`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_mcp_wait_timeout_has_no_grant_wait() -> TestResult {
+    let h = Harness::start_gated(None, None, "127.0.0.1:0", McpMode::On(None), None, true).await?;
+    let token = event_test_boards(&h, &["granted"]).await?;
+    let read = json!({"method":"mark_read","params":{"all":true}});
+    assert_eq!(h.rpc_as(true, Some(&token), read).await?.0, StatusCode::OK);
+    let arguments = json!({"board":"granted","timeout_secs":1});
+    let call = mcp_call(5, "board_inbox_wait", &arguments);
+    let handoff = Duration::from_secs(10);
+    let steps = async {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        board_store_sqlite::test_support::fail_next_revoking_commit(&h.sqlite);
+        let (at_hold, writer) =
+            board_store_sqlite::test_support::hold_next_revoking_commit(&h.sqlite);
+        let remove =
+            json!({"method":"remove_member","params":{"board":"granted","agent":"event-reader"}});
+        let order = async {
+            tokio::task::spawn_blocking(move || at_hold.recv_timeout(handoff)).await??;
+            tokio::time::sleep(Duration::from_millis(6_500)).await;
+            writer.send(())?;
+            TestResult::Ok(())
+        };
+        let (removed, ordered) = tokio::join!(h.rpc_as(false, None, remove), order);
+        ordered?;
+        assert_eq!(removed?.0, StatusCode::SERVICE_UNAVAILABLE);
+        TestResult::Ok(())
+    };
+    let wait = async {
+        let started = tokio::time::Instant::now();
+        let reply = h.mcp(true, Some(&token), &call).await;
+        (reply, started.elapsed())
+    };
+    let ((reply, elapsed), stepped) = tokio::join!(wait, steps);
+    stepped?;
+    assert!(elapsed < Duration::from_secs(4), "the timeout reply waited");
+    let reply = reply?;
+    assert_eq!(reply.status, StatusCode::OK);
+    assert_eq!(reply.tool_ok()["matched"], false);
     h.finish().await
 }
 
@@ -4234,8 +4377,12 @@ async fn hosted_mcp_inbox_wait_ends_when_its_board_grant_ends() -> TestResult {
         !text.contains("Removed from board"),
         "the wait gave the notice"
     );
-    assert_eq!(reply.status, StatusCode::GONE);
-    assert_eq!(reply.body["error"]["code"], "snapshot_required");
+    let code = if reply.status == StatusCode::GONE {
+        &reply.body["error"]["code"]
+    } else {
+        &reply.body["result"]["structuredContent"]["error"]["code"]
+    };
+    assert_eq!(code, "snapshot_required");
     h.finish().await
 }
 

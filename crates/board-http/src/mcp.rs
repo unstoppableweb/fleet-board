@@ -1347,28 +1347,31 @@ impl HttpBackend {
     async fn inbox_match(&self, filter: InboxWaitFilter) -> Result<InboxWaitMatch, ApiError> {
         // A hosted wait with a board or item filter watches the caller's
         // grants from before the filter resolves: a grant end during the
-        // wait ends it with no message. The reply's last check reads the
-        // same watch.
+        // wait ends it with no message. A matched message's reply hands the
+        // same watch to its last check; a reply with no message (a timeout)
+        // has no grant wait.
         let grants = match self.board.hosted_read_member(&self.auth.actor()) {
-            Some(agent) if filter.board.is_some() || filter.about.is_some() => {
-                let watch = self
-                    .board
+            Some(agent) if filter.board.is_some() || filter.about.is_some() => Some(
+                self.board
                     .store()
                     .watch_event_grants(agent, &[])
                     .await
-                    .map_err(crate::map_store_error)?;
-                let _ = self.calls.event_grants.set(Arc::clone(&watch));
-                Some(watch)
-            }
+                    .map_err(crate::map_store_error)?,
+            ),
             _ => None,
         };
         let watched = grants.as_ref();
+        let calls = &self.calls;
         let matched = |message: MessageSummary, cursor: Cursor| async move {
             match watched {
                 Some(watch) if watch.revoked().await => Err(ApiError::snapshot_required(
                     "board access changed; read a new snapshot",
                 )),
-                _ => Ok(InboxWaitMatch { message, cursor }),
+                Some(watch) => {
+                    let _ = calls.event_grants.set(Arc::clone(watch));
+                    Ok(InboxWaitMatch { message, cursor })
+                }
+                None => Ok(InboxWaitMatch { message, cursor }),
             }
         };
         let filters = self.resolve(&filter).await?;

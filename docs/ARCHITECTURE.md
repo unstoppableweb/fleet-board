@@ -309,10 +309,13 @@ messages and enforces ownership.
   the recipient holds a grant for, and has a neutral body. `inbox_after`
   and the replay of a resumed inbox stream project each `message_received`
   summary the same way and keep each event's `seq`, so the inbox cursors
-  are as stored. A duplicate notice names the other task only with a grant on that
+  are as stored. A hosted inbox stream registers a watch on the
+  recipient's grants before it reads an inbox event: a committed grant end
+  closes the stream at its next chunk, and the client resumes from its last
+  cursor with a new projection. A duplicate notice names the other task only with a grant on that
   task's board, as the notice's source event gives it; otherwise, or when
   that event is gone, it has the wording that names only the recipient's
-  own task. A member-removed notice keeps only its removal headline, with
+  own task, read from the task's current board and title. A member-removed notice keeps only its removal headline, with
   no claim list, and names its board only under a grant on that board. An
   overflow digest names tasks of many boards and has a neutral body. A
   queued delivery keeps its stored references for its retries, and each
@@ -323,7 +326,7 @@ messages and enforces ownership.
   A hosted MCP inbox wait with a board or item filter registers a watch on
   the caller's grants before it resolves the filter; a grant end during the
   wait ends it at once with `snapshot_required` and gives no message; a
-  rolled-back end lets it go on.
+  rolled-back end lets it go on. A wait that times out has no grant wait.
 - **Wait for settlement.** A write that ends a
   hosted download or event read marks its watch pending before the commit;
   a read that checks the watch meanwhile waits for the outcome, so a
@@ -339,7 +342,8 @@ messages and enforces ownership.
   reads the grant, the credential and its expiry together after its last
   wait. An SSE chunk waits for a pending redaction and its grant and
   credential checks within one budget, and runs them again when a delete
-  begins during the checks. An event reply answers a confirmed credential
+  begins during the checks; a hosted chunk has no other redaction check. A
+  chunk past its budget takes no credential decision. An event reply answers a confirmed credential
   revocation or expiry before an ended grant. After the
   wait the read checks the credential and its expiry again, and an event
   reply also the redaction generation. An SSE frame and an event reply, like

@@ -2097,10 +2097,21 @@ async fn inbox_events(
             Err(error) => return api_error(map_store_error(error)),
         },
     };
-    let hosted_stream = match state.hosted_sse(&auth) {
+    let mut hosted_stream = match state.hosted_sse(&auth) {
         Ok(stream) => stream,
         Err(error) => return api_error(error),
     };
+    if let Some(stream) = &mut hosted_stream {
+        match state
+            .board
+            .store()
+            .watch_event_grants(auth.agent.id, &[])
+            .await
+        {
+            Ok(watch) => stream.grants = Some(watch),
+            Err(error) => return api_error(map_store_error(error)),
+        }
+    }
     let hosted_auth = hosted_stream
         .as_ref()
         .map(|stream| Arc::new(stream.auth.clone()));
@@ -2213,6 +2224,11 @@ struct HostedEvent {
 struct HostedSse {
     auth: Authenticated,
     selected: Vec<BoardId>,
+    /// A hosted inbox stream's watch on every grant of its agent,
+    /// registered before the stream reads or projects an inbox event: a
+    /// committed grant end closes the stream at its next chunk, and the
+    /// client resumes from its last cursor with a new projection.
+    grants: Option<Arc<board_store::ReadWatch>>,
     _permit: HostedStreamPermit,
 }
 
@@ -2253,6 +2269,7 @@ impl HttpState {
         Ok(Some(HostedSse {
             auth: auth.clone(),
             selected: Vec::new(),
+            grants: None,
             _permit: HostedStreamPermit(Arc::clone(&self.hosted_streams), agent),
         }))
     }
@@ -2283,7 +2300,7 @@ async fn hosted_egress(
             return Err(());
         }
         let membership = if required.is_empty() {
-            None
+            hosted.grants.clone()
         } else {
             let watch = store.watch_event_grants(auth.agent.id, &required);
             match tokio::time::timeout_at(deadline, watch).await {
@@ -2294,15 +2311,15 @@ async fn hosted_egress(
         let reset = if required.is_empty() {
             None
         } else {
-            let granted = store
-                .board_memberships(auth.agent.id, &required)
-                .await
-                .map_err(|_| ())?;
+            let granted = store.board_memberships(auth.agent.id, &required);
+            let Ok(Ok(granted)) = tokio::time::timeout_at(deadline, granted).await else {
+                return Err(());
+            };
             if let Some(gate) = gate {
                 gate.row_held().await;
             }
             if !hosted.selected.iter().all(|board| granted.contains(board)) {
-                Some(store.head().await.map_err(|_| ())?)
+                Some(head_within(store, deadline).await?)
             } else if !boards.iter().all(|board| granted.contains(board)) {
                 if !chunk
                     .access
@@ -2314,7 +2331,7 @@ async fn hosted_egress(
                 }
                 // The reset names a head read after the grant check, never
                 // the cursor of the withheld event.
-                Some(store.head().await.map_err(|_| ())?)
+                Some(head_within(store, deadline).await?)
             } else {
                 None
             }
@@ -2328,12 +2345,19 @@ async fn hosted_egress(
         {
             return Err(());
         }
-        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-        let Some(decision) = auth.credential.decide(left).await else {
+        // A chunk past its budget takes no decision, also on a free lock.
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return Err(());
+        }
+        let Some(decision) = auth.credential.decide(deadline - now).await else {
             return Err(());
         };
         if let Some(gate) = gate {
             gate.at_decision().await;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(());
         }
         let (refused, pending) = mcp::credential_answers(auth);
         if refused.is_some() || pending.is_some() {
@@ -2354,6 +2378,17 @@ async fn hosted_egress(
             },
             None => chunk,
         }));
+    }
+}
+
+/// The store head, read within `deadline`.
+async fn head_within(
+    store: &dyn board_store::Store,
+    deadline: tokio::time::Instant,
+) -> Result<board_core::Cursor, ()> {
+    match tokio::time::timeout_at(deadline, store.head()).await {
+        Ok(Ok(head)) => Ok(head),
+        _ => Err(()),
     }
 }
 
@@ -2413,12 +2448,19 @@ fn egress(
                         .generation
                         .is_none_or(|generation| store.redaction_generation().started == generation)
                     {
+                        // The check above is a hosted chunk's last one: the
+                        // chunk goes to the client with no other await.
+                        if let Some(gate) = &gate {
+                            gate.at_handoff().await;
+                        }
                         break;
                     }
                 }
-                if chunk
-                    .generation
-                    .is_some_and(|generation| store.redaction_generation().started != generation)
+                // A local chunk's redaction check.
+                if hosted.is_none()
+                    && chunk.generation.is_some_and(|generation| {
+                        store.redaction_generation().started != generation
+                    })
                 {
                     tracing::debug!("sse.egress.redacted: the stream ends for a reload");
                     return None;
@@ -2704,6 +2746,8 @@ pub mod test_support {
         dispatched: std::sync::Mutex<Option<ReplyHold>>,
         /// A pause of the next `/mcp` frame at its credential decision.
         decision: std::sync::Mutex<Option<ReplyHold>>,
+        /// A pause of the next hosted SSE chunk after its last check.
+        handoff: std::sync::Mutex<Option<ReplyHold>>,
         /// A pause of the next `/mcp` wait result before its credential check.
         wait_check: std::sync::Mutex<Option<ReplyHold>>,
         /// A pause of the next `/mcp` cancellation before its effect.
@@ -2765,6 +2809,7 @@ pub mod test_support {
                     row: std::sync::Mutex::new(None),
                     dispatched: std::sync::Mutex::new(None),
                     decision: std::sync::Mutex::new(None),
+                    handoff: std::sync::Mutex::new(None),
                     wait_check: std::sync::Mutex::new(None),
                     cancel: std::sync::Mutex::new(None),
                     cancel_effect: std::sync::Mutex::new(None),
@@ -2831,6 +2876,23 @@ pub mod test_support {
 
         pub(crate) async fn at_decision(&self) {
             Self::held(&self.decision).await;
+        }
+
+        /// Pauses the next hosted SSE chunk after its last check, before it
+        /// goes to the client. The first end fires there; the chunk goes on
+        /// when the second end sends or drops.
+        #[must_use]
+        pub fn pause_next_handoff(
+            &self,
+        ) -> (
+            tokio::sync::oneshot::Receiver<()>,
+            tokio::sync::oneshot::Sender<()>,
+        ) {
+            Self::arm(&self.handoff)
+        }
+
+        pub(crate) async fn at_handoff(&self) {
+            Self::held(&self.handoff).await;
         }
 
         /// From now on, reports each `/mcp` stream frame that starts to wait
@@ -3206,6 +3268,10 @@ mod test_support {
         }
 
         pub(crate) fn at_decision(&self) -> std::future::Ready<()> {
+            match *self {}
+        }
+
+        pub(crate) fn at_handoff(&self) -> std::future::Ready<()> {
             match *self {}
         }
 

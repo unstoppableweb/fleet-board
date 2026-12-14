@@ -248,6 +248,7 @@ pub async fn hosted_notice_scope_contract(store: Arc<dyn Store>) -> CaseResult {
 
     first_read_after_revocation(s, &owner, &both_ctx, dst).await?;
     board_notices_after_revocation(s, &owner).await?;
+    long_title_duplicates(s, &owner).await?;
 
     let target = || Target::Relation(ItemRef::Id(parent), ItemRef::Id(other));
     let write = s.mark_duplicate(&marker, parent, other, mark());
@@ -345,6 +346,60 @@ async fn first_read_after_revocation(
             .iter()
             .all(|message| message.instructions.is_none())
     );
+    Ok(())
+}
+
+/// Duplicate notices of tasks with 250-character titles keep the wording
+/// that names the recipient's own task in full, for the duplicate's
+/// subscriber and for the canonical task's owner, after the grant on the
+/// other task's board ends.
+async fn long_title_duplicates(s: &dyn Store, owner: &WriteCtx) -> CaseResult {
+    s.set_admin_grants_only(false);
+    let reader = id_of(&context_as(s, "notice-long", 1).await?)?;
+    let own = board(s, owner, "hl-own").await?;
+    let other = board(s, owner, "hl-other").await?;
+    for board in [own, other] {
+        grant(s, board, reader).await?;
+    }
+    let first = "D".repeat(250);
+    let second = "C".repeat(250);
+    let duplicate = task(s, owner, own, &first, vec![reader]).await?;
+    let canonical = task(s, owner, own, &second, vec![]).await?;
+    let assign = SetOwner {
+        owner: Some(reader),
+        ..SetOwner::default()
+    };
+    s.set_owner(owner, canonical, assign, Precondition::default())
+        .await?;
+    let elsewhere = task(s, owner, other, "Other canonical", vec![]).await?;
+    let child = task(s, owner, other, "Other duplicate", vec![]).await?;
+    s.mark_duplicate(owner, duplicate, elsewhere, mark())
+        .await?;
+    s.mark_duplicate(owner, child, canonical, mark()).await?;
+    s.remove_member(&admin(), other, AgentLookup::Id(reader), false)
+        .await?;
+    s.set_admin_grants_only(true);
+    let filter = InboxFilter {
+        topic: Some(Topic::Duplicate),
+        ..InboxFilter::default()
+    };
+    let notices = s.list_inbox(reader, filter, PageRequest::first()).await?;
+    let bodies: Vec<_> = notices.items.iter().map(|m| m.body.as_str()).collect();
+    for (side, expected) in [
+        (
+            "duplicate",
+            format!("hl-own#1 {first} was marked as a duplicate."),
+        ),
+        (
+            "canonical",
+            format!("A task was marked as a duplicate of your hl-own#2 {second}."),
+        ),
+    ] {
+        assert!(
+            bodies.contains(&expected.as_str()),
+            "{side}: own-task wording"
+        );
+    }
     Ok(())
 }
 

@@ -582,20 +582,49 @@ pub(crate) fn project_hosted(
         message.instructions = None;
     }
     if message.topic == Some(Topic::Duplicate) && !named_board_granted(conn, member, message)? {
-        let subject = message
-            .subject
-            .as_ref()
-            .map_or("", |subject| subject.as_str());
-        let text = if let Some(own) = subject.strip_suffix(": Duplicate marked") {
-            board_core::inbox::own_task_duplicate_body(own, true)
-        } else if let Some(own) = subject.strip_suffix(": Marked as duplicate") {
-            board_core::inbox::own_task_duplicate_body(own, false)
-        } else {
-            "A task was marked as a duplicate.".to_owned()
+        let text = match own_duplicate_task(conn, &reference)? {
+            Some((own, canonical)) => board_core::inbox::own_task_duplicate_body(&own, canonical),
+            None => "A task was marked as a duplicate.".to_owned(),
         };
         message.body = board_core::MessageBody::parse(&text).map_err(StoreError::from)?;
     }
     Ok(())
+}
+
+/// The recipient's own task of a duplicate notice, as `board#number title`
+/// read from the task's current board and title, and whether the task is
+/// the canonical one: a relation event is about the canonical task, and a
+/// move or release event about the duplicate, so a notice whose task is not
+/// that event's task is the canonical owner's. `None` when the task or the
+/// source event is gone.
+fn own_duplicate_task(
+    conn: &Connection,
+    reference: &board_core::MessageRef,
+) -> Result<Option<(String, bool)>> {
+    let (Some(item), Some(seq)) = (reference.item, reference.seq) else {
+        return Ok(None);
+    };
+    let event: Option<(Option<String>, String)> = conn
+        .query_row(
+            "SELECT item_id,kind FROM events WHERE seq=?",
+            [db::integer(seq.0)?],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(db::error)?;
+    let Some((Some(event_item), kind)) = event else {
+        return Ok(None);
+    };
+    let canonical = kind == "relations_changed" || event_item != item.to_string();
+    let own: Option<(String, i64, String)> = conn
+        .query_row(
+            "SELECT b.slug,i.number,i.title FROM items i JOIN boards b ON b.id=i.board_id WHERE i.id=?",
+            [item.to_string()],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()
+        .map_err(db::error)?;
+    Ok(own.map(|(slug, number, title)| (format!("{slug}#{number} {title}"), canonical)))
 }
 
 /// Whether `member` holds a grant on the current board of `item`; `false`
