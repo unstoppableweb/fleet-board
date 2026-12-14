@@ -1,4 +1,4 @@
-import { createEffect, createMemo, createResource, createSignal, For, onCleanup, Show, untrack, type Accessor, type JSX } from "solid-js";
+import { createEffect, createMemo, createResource, createSignal, For, mapArray, onCleanup, Show, untrack, type Accessor, type JSX } from "solid-js";
 import { countEdits, registerDraft, relocate } from "../navGuard";
 import { errorReason, isApiError, type ApiClient } from "../api/client";
 import { createBoardSlugs } from "./boardSlugs";
@@ -303,6 +303,17 @@ export function BoardView(props: {
     return f(card, boardSlugNow(), labelName);
   };
 
+  const rawIds = (status: StatusId): readonly string[] => {
+    const all = store.columnIds(status);
+    const shown = filtering()
+      ? all.filter((id) => {
+          const card = store.card(id);
+          return card !== undefined && matches(card);
+        })
+      : all;
+    return sortedByActivity() ? sortByActivity(shown, (id) => store.card(id)) : shown;
+  };
+
   const ctx: BoardCtx = {
     controller,
     store,
@@ -325,16 +336,7 @@ export function BoardView(props: {
     filtering,
     allEmpty: () => noMatches(),
     sortedByActivity,
-    ids: (status) => {
-      const all = store.columnIds(status);
-      const shown = filtering()
-        ? all.filter((id) => {
-            const card = store.card(id);
-            return card !== undefined && matches(card);
-          })
-        : all;
-      return sortedByActivity() ? sortByActivity(shown, (id) => store.card(id)) : shown;
-    },
+    ids: (status) => columnIds().find((c) => c.id === status)?.ids() ?? rawIds(status),
   };
 
   const picker = propertyPicker((text) => notify(text), () => props.onUnauthorized(), (status) => ctx.ids(status), unavailable);
@@ -443,6 +445,19 @@ export function BoardView(props: {
       return !store.hidesColumn(status.id);
     }),
   );
+  const columnIds = mapArray(shownStatuses, (status) => {
+    const ids = createMemo((): readonly string[] => {
+      view.column(status.id);
+      if (!filtering() && !sortedByActivity()) return store.columnIds(status.id);
+      for (const id of store.columnIds(status.id)) view.card(id);
+      return rawIds(status.id);
+    }, undefined, { equals: false });
+    const empty = createMemo(() => {
+      view.column(status.id);
+      return !store.hasMore(status.id) && ids().length === 0;
+    });
+    return { id: status.id, ids, empty };
+  });
   const board = createMemo(() => {
     view.board();
     return unavailable() ? null : store.board();
@@ -812,21 +827,20 @@ export function BoardView(props: {
   };
   const noMatches = createMemo(() =>
     loaded() && !deleted() && !unavailable() && !settingsOpen() && filtering() &&
-    shownStatuses().length > 0 &&
-    shownStatuses().every((s) => {
-      view.column(s.id);
-      const ids = store.columnIds(s.id);
-      for (const id of ids) view.card(id);
-      return !store.hasMore(s.id) && ctx.ids(s.id).length === 0;
-    })
+    columnIds().length > 0 && columnIds().every((c) => c.empty())
   );
   const noMatchesText = (): string => {
     const p: string[] = [];
     const add = (k: string, v?: string, q = true): void => {
-      if (v) p.push(q ? `${k} “${v}”` : `${k} ${v}`);
+      if (!v) return;
+      const safe = redactText(v);
+      p.push(q ? `${k} “${safe}”` : `${k} ${safe}`);
     };
-    add("search", query().trim());
-    add("label", store.label(labelFilter())?.name);
+    if (queryFilter()) add("search", query().trim());
+    if (labelFilter()) {
+      view.labels();
+      add("label", store.label(labelFilter())?.name);
+    }
     add("project", projectFilter() === "none" ? "No project" : projectOptions().find((x) => x.id === projectFilter())?.title);
     add("category", CATEGORY_NAME[categoryFilter()], false);
     add("PR", prFilter() ? prFilterText().trim() : undefined, false);
@@ -1107,7 +1121,7 @@ export function BoardView(props: {
       <Show when={outOfSync() && !deleted() && !unavailable()}>
         <div class="board-notice">
           <Notice
-            intent="danger"
+            intent={loaded() ? "info" : "danger"}
             testid="out-of-sync"
             actions={!loaded() ? <Button variant="link" size="sm" testid="board-retry" onClick={() => void controller.load().catch(fail)}>Retry</Button> : undefined}
           >
@@ -1152,7 +1166,7 @@ export function BoardView(props: {
       </Show>
       <Show when={noMatches()}>
         <div class="board-empty" role="status" data-testid="no-matches" inert={pageOpen()}>
-          <strong>No matches.</strong> {noMatchesText()}{" "}
+          <span class="board-empty-text"><strong>No matches.</strong> {noMatchesText()}</span>
           <Button variant="link" size="sm" testid="no-matches-clear" onClick={clearFilters}>
             Clear filters
           </Button>

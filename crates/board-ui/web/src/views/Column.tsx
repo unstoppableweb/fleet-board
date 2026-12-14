@@ -13,16 +13,7 @@ export function Column(props: { status: Status; ctx: BoardCtx }): JSX.Element {
   const [top, setTop] = createSignal(0);
   const [height, setHeight] = createSignal(800);
 
-  // The shown ids. With a filter or the activity sort on, a card's own change
-  // (a label added or removed, its owner active again) can change whether it
-  // matches or where it sorts, so each loaded card is tracked.
-  const ids = createMemo((): readonly string[] => {
-    ctx.view.column(id());
-    if (!ctx.filtering() && !ctx.sortedByActivity()) return ctx.store.columnIds(id());
-    for (const card of ctx.store.columnIds(id())) ctx.view.card(card);
-    return ctx.ids(id());
-    // The store splices its id arrays in place: every notice is a change.
-  }, undefined, { equals: false });
+  const ids = (): readonly string[] => ctx.ids(id());
   const length = (): number => ids().length;
   const noun = (): string => (ctx.kind === "project" ? "projects" : "tasks");
   const total = (): number => {

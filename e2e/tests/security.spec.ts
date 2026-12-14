@@ -335,6 +335,13 @@ test("the token gate G2 to G4: no surface shows a token", async ({ page }) => {
   await page.goto(`${boardUrl(state, board)}?q=${encodeURIComponent(gateForm("G3", body))}`);
   await expect(page.locator('[role="searchbox"]').first()).toBeVisible({ timeout: 15_000 });
   expect.soft(await readerFindsOnPage(page, parts), "G3 query").toEqual(none);
+  // A relative access link typed into search leaves no token part in the no-matches banner.
+  const relTok = "opaque_no_matches_token_9876543210";
+  await page.getByTestId("board-search").fill(`/?token=${relTok}`);
+  const noMatches = page.getByTestId("no-matches");
+  await expect(noMatches).toBeVisible({ timeout: 15_000 });
+  const bannerText = (await noMatches.textContent()) ?? "";
+  expect.soft(bannerText.includes(relTok.slice(0, 12)) || bannerText.includes(relTok.slice(-12)), "no-matches relative access link").toBe(false);
   const attachment = await upload(state, { item: g1Ref, name: "notes.txt", type: "text/plain" }, Buffer.from("notes\n"));
   await page.addInitScript(() => {
     Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText: async (text: string) => void ((window as unknown as { __copied?: string }).__copied = text) } });

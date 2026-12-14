@@ -46,6 +46,12 @@
   color: var(--fg-tertiary);
 }
 
+.board-empty-text {
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
 .board-empty strong {
   font-weight: var(--font-weight-medium);
   color: var(--fg-primary);

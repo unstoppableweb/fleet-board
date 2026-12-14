@@ -6,6 +6,6 @@
 import "../styles/activity.css";
 import "../styles/attachments.css";
 import "../styles/markdown.css";
+import "../styles/mentions.css";
 import "../styles/item-prs.css";
 import "../styles/item-detail.css";
-import "../styles/create-form.css";
