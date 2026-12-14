@@ -3784,7 +3784,8 @@ async fn hosted_event_reply_checks_credential_and_redaction_after_a_pending_gran
 /// check waits for the outcome without the credential decision, within one
 /// budget. After one or two rollbacks the frame goes out and the stream is
 /// open; after a commit, a redaction that began during the wait, or a new
-/// decision that ends past the budget, the stream ends.
+/// decision that ends past the budget, the stream ends. The budget starts
+/// before the frame registers its grant watch.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hosted_mcp_frame_waits_for_a_pending_grant_end() -> TestResult {
     let budget = Duration::from_secs(2);
@@ -3796,11 +3797,12 @@ async fn hosted_mcp_frame_waits_for_a_pending_grant_end() -> TestResult {
         "rollback",
         "two rollbacks",
         "past the budget",
+        "registration past the budget",
         "commit",
         "redaction",
     ];
     for outcome in outcomes {
-        let (gate, _queued) = board_http::test_support::EgressGate::new();
+        let (gate, queued) = board_http::test_support::EgressGate::new();
         let h = Harness::start_gated(
             None,
             None,
@@ -3810,9 +3812,15 @@ async fn hosted_mcp_frame_waits_for_a_pending_grant_end() -> TestResult {
             true,
         )
         .await?;
-        let token = event_test_boards(&h, &["granted"]).await?;
+        let token = event_test_boards(&h, &["granted", "other"]).await?;
         let params = json!({"name":"fleet_board.board_event","arguments":{"boards":["granted"]},"cursor":null});
         let mut stream = h.open_stream(&token, &params).await?;
+        if outcome == "registration past the budget" {
+            registration_past_the_budget(&h, &gate, queued, &mut stream, budget).await?;
+            drop(stream);
+            h.finish().await?;
+            continue;
+        }
         gate.open();
         stream
             .next_where(|message| notification(message) == "notifications/events/active")
@@ -3897,6 +3905,56 @@ async fn hosted_mcp_frame_waits_for_a_pending_grant_end() -> TestResult {
         drop(stream);
         h.finish().await?;
     }
+    Ok(())
+}
+
+/// A held frame registers its grant watch while a grant end of another
+/// board waits after a failed commit, so the registration waits for most of
+/// the budget; after the rollback the frame's decision is held for less
+/// than a whole budget but past the end of the first one. The stream ends
+/// with no event.
+async fn registration_past_the_budget(
+    h: &Harness,
+    gate: &board_http::test_support::EgressGate,
+    queued: tokio::sync::mpsc::UnboundedReceiver<Bytes>,
+    stream: &mut SseStream,
+    budget: Duration,
+) -> TestResult {
+    let handoff = Duration::from_secs(10);
+    let mut held = StreamHold {
+        queued,
+        buffer: String::new(),
+        messages: Vec::new(),
+    };
+    held.until("notifications/events/active", 1, "stream did not start")
+        .await?;
+    event_test_write(h, "granted").await?;
+    held.until("notifications/events/event", 1, "no held board event")
+        .await?;
+    board_store_sqlite::test_support::fail_next_revoking_commit(&h.sqlite);
+    let (at_hold, writer) = board_store_sqlite::test_support::hold_next_revoking_commit(&h.sqlite);
+    let (checked, release) = gate.pause_next_decision();
+    let remove =
+        json!({"method":"remove_member","params":{"board":"other","agent":"event-reader"}});
+    let steps = async {
+        tokio::task::spawn_blocking(move || at_hold.recv_timeout(handoff)).await??;
+        gate.open();
+        tokio::time::sleep(budget * 3 / 5).await;
+        writer.send(())?;
+        tokio::time::timeout(handoff, checked).await??;
+        tokio::time::sleep(budget / 2).await;
+        let _ = release.send(());
+        TestResult::Ok(())
+    };
+    let (removed, stepped) = tokio::join!(h.rpc_as(false, None, remove), steps);
+    stepped?;
+    assert_eq!(removed?.0, StatusCode::SERVICE_UNAVAILABLE);
+    let left = drain(stream).await?;
+    assert!(
+        left.iter()
+            .all(|message| notification(message) != "notifications/events/event"),
+        "a frame went out past its budget"
+    );
     Ok(())
 }
 

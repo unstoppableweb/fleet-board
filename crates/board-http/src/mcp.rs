@@ -769,6 +769,10 @@ impl EgressGate {
                     if let Some(hold) = &checkpoint {
                         hold.waits_at_lock(matches!(&frame, Ok(bytes) if ends_the_stream(bytes)));
                     }
+                    // One budget for every wait of this frame: its grant
+                    // watch registration, its credential decisions and its
+                    // waits on a pending grant end.
+                    let deadline = tokio::time::Instant::now() + wait;
                     let membership = if let Some((calls, agent)) = &calls
                         && let Some(selected) = calls.event_boards.get()
                     {
@@ -778,7 +782,10 @@ impl EgressGate {
                             selected,
                             frame.as_deref().unwrap_or_default(),
                         );
-                        let Some(watch) = tokio::time::timeout(wait, check).await.ok().flatten()
+                        let Some(watch) = tokio::time::timeout_at(deadline, check)
+                            .await
+                            .ok()
+                            .flatten()
                         else {
                             return (frame, Verdict::End);
                         };
@@ -786,9 +793,6 @@ impl EgressGate {
                     } else {
                         None
                     };
-                    // One budget for every wait of this frame on a pending
-                    // grant end.
-                    let deadline = tokio::time::Instant::now() + wait;
                     let _decision = loop {
                         let left = deadline.saturating_duration_since(tokio::time::Instant::now());
                         if left.is_zero() {
