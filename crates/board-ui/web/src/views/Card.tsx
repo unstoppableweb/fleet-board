@@ -239,7 +239,7 @@ export function Card(props: { id: string; top: number; ctx: BoardCtx }): JSX.Ele
           <div class="card-meta">
             <Show when={props.ctx.statusNote?.(c())}>
               {(name) => (
-                <span class="status-note" data-testid="status-note" title="Its board's status">
+                <span class="status-note" data-testid="status-note" title={`Board status: ${redactText(name())}`}>
                   {redactText(name())}
                 </span>
               )}

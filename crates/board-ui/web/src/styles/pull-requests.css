@@ -50,7 +50,7 @@ a.pr-chip:focus-visible {
   direction: rtl;
   text-align: left;
   min-width: 0;
-  max-width: 110px;
+  max-width: 7rem;
 }
 
 .card-prs .pr-chip.pr-more {
