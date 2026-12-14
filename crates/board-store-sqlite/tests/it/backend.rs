@@ -3483,6 +3483,45 @@ async fn hosted_activation_preserves_only_memberships_left_after_audit() -> Test
     Ok(())
 }
 
+/// A read watch that a revoking write ends is pending from before the
+/// commit until the writer settles it: a check right after the commit never
+/// sees the access open, and a waiting check answers once the watch settles.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_revoking_commit_holds_its_read_watches_until_they_settle() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let store = Arc::new(SqliteStore::open(&dir.path().join("board.db"))?);
+    let agent = fixture_actor(&store, "watched-reader", 31, 10)
+        .await?
+        .id()
+        .ok_or("missing agent")?;
+    let watch = store.watch_event_grants(agent, &[]).await?;
+    assert!(watch.is_open());
+    let (at_hold, release) = test_support::hold_next_revoking_commit(&store);
+    let disable = tokio::spawn({
+        let store = Arc::clone(&store);
+        let admin = WriteCtx {
+            actor: ActorRef::LocalAdmin,
+            now: Timestamp(11),
+            idempotency: None,
+            surface: None,
+        };
+        async move { store.disable_agent(&admin, agent).await }
+    });
+    let wait = std::time::Duration::from_secs(10);
+    tokio::task::spawn_blocking(move || at_hold.recv_timeout(wait)).await??;
+    assert!(!watch.is_open(), "the committed revocation reads as open");
+    let mut check = tokio::spawn({
+        let watch = Arc::clone(&watch);
+        async move { watch.revoked().await }
+    });
+    let short = std::time::Duration::from_millis(200);
+    assert!(tokio::time::timeout(short, &mut check).await.is_err());
+    release.send(())?;
+    assert!(tokio::time::timeout(wait, check).await??);
+    tokio::time::timeout(wait, disable).await???;
+    Ok(())
+}
+
 #[tokio::test]
 async fn scoped_detail_rebuilds_dependencies_from_legacy_saved_data() -> TestResult {
     let fixture = ScopedReadFixture::new().await?;

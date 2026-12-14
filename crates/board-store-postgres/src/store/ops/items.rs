@@ -1,9 +1,14 @@
 //! PostgreSQL item operations, as in the SQLite store: the stored rows,
-//! their events and the helpers that reads, writes and owner releases
-//! share. Inbox notices of item events come with the inbox.
+//! their events and the helpers that reads, writes, moves and ownership
+//! changes share. Inbox notices of item events come with the inbox.
 
+mod owners;
 mod read;
 mod write;
+
+pub(in crate::store) use owners::{
+    claim_item, claim_next_task, heartbeat_item, move_item, release_item, set_owner,
+};
 
 pub(in crate::store) use read::{
     board_view, description_revision, item_snapshot, list_items, member_item, member_list,
@@ -17,8 +22,8 @@ use std::sync::Arc;
 
 use board_core::{
     AgentId, AgentRef, Board, BoardId, ConflictReason, EventBody, Fingerprint, ItemBoard, ItemCard,
-    ItemChange, ItemDetail, ItemId, ItemSnapshot, Rank, Status, StatusCategory, StatusId,
-    SubscriptionLevel,
+    ItemChange, ItemDetail, ItemId, ItemSnapshot, MovePolicy, Rank, Status, StatusCategory,
+    StatusId, StatusRole, SubscriptionLevel,
     input::{Position, Precondition},
 };
 use board_store::StoreError;
@@ -242,6 +247,42 @@ fn member(m: &mut Mutation<'_, '_>, board: BoardId, what: &'static str) -> Resul
     })
 }
 
+/// Under the owner move policy only the owner, a board admin or the local
+/// administrator moves an owned item. An unowned item is open to a claim
+/// when `unowned_claim` is set.
+fn move_policy(m: &mut Mutation<'_, '_>, item: &ItemCard, unowned_claim: bool) -> Result<()> {
+    let board: Board = m.c.data("boards", item.board_id, "board")?;
+    let owner = item.owner.as_ref().map(|o| o.id);
+    if board.move_policy != MovePolicy::Owner
+        || (unowned_claim && owner.is_none())
+        || m.ctx.actor.is_local_admin()
+        || owner.is_some_and(|o| Some(o) == m.ctx.actor.id())
+        || uses_board_admin(m, item.board_id)?
+    {
+        return Ok(());
+    }
+    Err(StoreError::Conflict(ConflictReason::OwnerOnly {
+        owner: item.owner.clone(),
+    }))
+}
+
+/// Whether the actor is an admin of `board`. A hosted keyed result keeps
+/// that admin grant in its proof.
+fn uses_board_admin(m: &mut Mutation<'_, '_>, board: BoardId) -> Result<bool> {
+    let Some(agent) = m.ctx.actor.id() else {
+        return Ok(false);
+    };
+    let admin = m.c.flag(
+        "SELECT EXISTS(SELECT 1 FROM @.board_members WHERE board_id=$1 AND agent_id=$2 \
+         AND role='admin')",
+        &[&board.to_string(), &agent.to_string()],
+    )?;
+    if admin && m.admin_grants_only && !m.checked_boards.contains(&(board, true)) {
+        m.checked_boards.push((board, true));
+    }
+    Ok(admin)
+}
+
 /// An active agent, refused when it is not.
 fn active_agent(c: &mut Conn<'_, '_>, id: AgentId) -> Result<AgentRef> {
     let agent: board_core::Agent = c.data("agents", id, "agent")?;
@@ -277,6 +318,46 @@ fn target(
                 fallback.as_str()
             ))
         })
+}
+
+/// A task enters a Duplicate status only through `mark_duplicate`.
+fn guard_duplicate(c: &mut Conn<'_, '_>, item: &ItemCard, to: &Status) -> Result<()> {
+    if item.kind == board_core::ItemKind::Task
+        && to.role == Some(StatusRole::Duplicate)
+        && to.id != item.status_id
+        && !c.flag(
+            "SELECT EXISTS(SELECT 1 FROM @.item_relations WHERE kind='duplicates' AND a=$1)",
+            &[&item.id.to_string()],
+        )?
+    {
+        return Err(StoreError::Conflict(
+            ConflictReason::MarkDuplicateRequired { status: to.id },
+        ));
+    }
+    Ok(())
+}
+
+/// The status change of a transition, or `None` within one status.
+fn status_change(
+    c: &mut Conn<'_, '_>,
+    from: StatusId,
+    to: StatusId,
+) -> Result<Option<Vec<ItemChange>>> {
+    if from == to {
+        return Ok(None);
+    }
+    let mut snapshot = |id| {
+        status(c, id).map(|s| board_core::StatusSnapshot {
+            id: s.id,
+            name: s.name,
+            category: s.category,
+        })
+    };
+    let from = snapshot(from)?;
+    Ok(Some(vec![ItemChange::Status {
+        from,
+        to: snapshot(to)?,
+    }]))
 }
 
 /// A snapshot of `id`, with its board when that is not `board`.
@@ -569,6 +650,49 @@ fn rank(
         position,
         refreshed.as_ref().map(|t| &t.card),
     )
+}
+
+/// Puts the item at `position` in `status`, with its parent and project
+/// counters and its status times.
+fn relocate(
+    m: &mut Mutation<'_, '_>,
+    t: &mut ItemDetail,
+    status: &Status,
+    position: Position,
+) -> Result<()> {
+    t.card.rank = rank(m, t.card.board_id, status.id, position, Some(&t.card))?;
+    if t.card.status_id != status.id {
+        let open = i64::from(status.category != StatusCategory::Done)
+            - i64::from(is_open(&mut m.c, t.card.status_id)?);
+        counters(m, &t.card, 0, open)?;
+        t.card.status_id = status.id;
+        t.card.status_changed_at = m.ctx.now;
+        t.card.completed_at = (status.category == StatusCategory::Done).then_some(m.ctx.now);
+    }
+    Ok(())
+}
+
+/// Moves the item into a status of its board (`id`, else the first of
+/// `fallback`). With a `position` the item is placed in that column, its
+/// own column too; without one only a new column moves it, to the bottom.
+/// A change of open state refuses an item with dependencies or relations.
+fn enter(
+    m: &mut Mutation<'_, '_>,
+    t: &mut ItemDetail,
+    id: Option<StatusId>,
+    fallback: StatusCategory,
+    position: Option<Position>,
+) -> Result<()> {
+    let card = &t.card;
+    let status = target(&mut m.c, card.board_id, card.kind, id, fallback)?;
+    guard_duplicate(&mut m.c, card, &status)?;
+    if position.is_none() && status.id == card.status_id {
+        return Ok(());
+    }
+    if is_open(&mut m.c, card.status_id)? != (status.category != StatusCategory::Done) {
+        require_unlinked(&mut m.c, card.id)?;
+    }
+    relocate(m, t, &status, position.unwrap_or(Position::Bottom))
 }
 
 /// Item writes that need tables of a later change of this backend refuse

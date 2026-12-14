@@ -268,12 +268,15 @@ pub(crate) fn replay(
     };
     // A result written without a hosted scope has no proof: refused.
     let mut saved = ledger(col(&row, 2)?).ok_or(StoreError::NotFound { what: "board" })?;
-    // A keyed create's proof holds the item that it created: a retry that
+    // A keyed create's proof holds the item that it created, and a keyed
+    // claim-next's proof the item that it claimed or moved: a retry that
     // resolves the item by its key matches, and the grant check below
     // covers that item too.
     let created = saved.payload.pointer("/item/id").and_then(Value::as_str);
-    if method == "create_item"
-        && let Some(item) = created
+    if matches!(
+        method,
+        "create_item" | "claim_next_task" | "claim_next_owned_task"
+    ) && let Some(item) = created
     {
         saved
             .hosted_scope

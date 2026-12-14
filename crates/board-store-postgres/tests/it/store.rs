@@ -97,7 +97,13 @@ mod items {
     // The cases that these item methods carry end to end. The others need
     // methods that this backend does not have yet.
     contracts! {
-        due_write_contract, estimate_write_contract, hosted_keyed_create_retry_contract, idempotency_contract, member_item_statuses_contract, pagination_board_contract, snapshot_read_race_contract, stale_credential_writes_contract, unresolved_mentions_contract,
+        board_move_policy_contract, claim_next_concurrency_contract, claim_next_filters_contract,
+        default_categories_contract, due_write_contract, estimate_write_contract,
+        expired_item_owner_release_contract, heartbeat_idempotency_contract,
+        heartbeat_steal_race_contract, hosted_keyed_create_retry_contract, idempotency_contract,
+        label_membership_counter_races_contract, member_item_statuses_contract,
+        open_child_count_races_contract, pagination_board_contract, snapshot_read_race_contract,
+        stale_credential_writes_contract, unresolved_mentions_contract,
     }
 }
 
@@ -247,6 +253,109 @@ mod rerank {
             rank.len() <= 3 && rank == detail && rank == raw,
             "{rank} {detail} {raw}"
         );
+        Ok(())
+    }
+}
+
+/// A heartbeat writes the owner's activity time in the item row, its
+/// stored card and its detail, and leaves the child rows of the item alone.
+mod heartbeat {
+    use std::error::Error;
+
+    use board_core::{EventBody, ItemKind, PageRequest};
+    use board_store_postgres::conformance_store;
+    use serde_json::json;
+
+    use super::{
+        fixtures::{agent, input},
+        items::{runtime, workspace},
+        rerank::child_rows,
+    };
+    use crate::harness::TestResult;
+
+    #[test]
+    fn heartbeat_writes_only_the_activity_time() -> TestResult {
+        let workspace = workspace()?;
+        let store = conformance_store(&workspace.runtime_config(), &workspace.schema, None)?;
+        let runtime = runtime()?;
+        let (ctx, board, item) = runtime.block_on(async {
+            let (ctx, watcher) = (
+                agent(&store, "beat-owner", 91).await?,
+                agent(&store, "beat-watcher", 92).await?,
+            );
+            let board = store
+                .create_board(&ctx, input(json!({ "slug": "beat", "name": "beat" }))?)
+                .await?
+                .value
+                .board
+                .id;
+            let new = json!({
+                "board": board, "kind": "task", "title": "beat", "creator_level": "none",
+                "owner": ctx.actor.id(), "labels": ["kept"], "create_missing": true,
+                "fields": { "team": "core" }, "pull_requests": ["acme/repo#7"],
+                "links": [{ "kind": "url", "target": "https://example.invalid/kept" }],
+                "subscribers": [watcher.actor.id()],
+            });
+            let item = store.create_item(&ctx, input(new)?, None).await?.value.item;
+            Ok::<_, Box<dyn Error>>((ctx, board, item))
+        })?;
+        let mut admin = workspace.admin()?;
+        let before = child_rows(&mut admin, &workspace.schema, &item.id.to_string())?;
+        assert_eq!(before.len(), 5, "{before:?}");
+        let mut beat_ctx = ctx.clone();
+        beat_ctx.now = board_core::Timestamp(item.owner_active_at.ok_or("activity")?.0 + 1_000);
+        let beat = runtime.block_on(store.heartbeat_item(&beat_ctx, item.id))?;
+        let at = beat.value.owner_active_at.ok_or("activity")?;
+        assert_eq!(at, beat_ctx.now);
+        assert!(
+            matches!(beat.events[..], [ref e] if matches!(e.body, EventBody::OwnerActivity { at: a, .. } if a == at))
+        );
+        assert_eq!(
+            (beat.value.version, beat.value.updated_at),
+            (item.version, item.updated_at)
+        );
+        assert_eq!(
+            child_rows(&mut admin, &workspace.schema, &item.id.to_string())?,
+            before
+        );
+        let sql = format!(
+            "SELECT owner_active_at,(card::jsonb->>'owner_active_at')::int8,\
+             (data::jsonb->>'owner_active_at')::int8 FROM {}.items WHERE id=$1",
+            workspace.schema
+        );
+        let row = admin.query_one(&sql, &[&item.id.to_string()])?;
+        let stored: (Option<i64>, i64, i64) = (row.get(0), row.get(1), row.get(2));
+        assert_eq!(stored, (Some(at.0), at.0, at.0));
+        runtime.block_on(async {
+            let detail = store.get_item(item.id).await?.value;
+            assert_eq!(detail.card.owner_active_at, Some(at));
+            let (card, subscribers) = (&detail.card, detail.subscribers.len());
+            assert_eq!(
+                (
+                    card.labels.len(),
+                    card.fields.len(),
+                    card.pull_requests.len()
+                ),
+                (1, 1, 1)
+            );
+            assert_eq!(
+                (detail.links.len(), subscribers, card.subscriber_count),
+                (1, 1, 1)
+            );
+            let query =
+                input::<board_core::input::ItemQuery>(json!({ "board": board, "kind": "task" }))?;
+            let listed = store.list_items(query, PageRequest::first()).await?;
+            assert_eq!(listed.items[0].owner_active_at, Some(at));
+            let view = store.get_board_view(board, ItemKind::Task, 10).await?;
+            let card = view
+                .columns
+                .iter()
+                .flat_map(|c| &c.items)
+                .find(|c| c.id == item.id)
+                .ok_or("card")?;
+            assert_eq!(card.owner_active_at, Some(at));
+            Ok::<_, Box<dyn Error>>(())
+        })?;
         Ok(())
     }
 }
@@ -462,11 +571,12 @@ mod hosted {
     use std::error::Error;
 
     use board_core::{
-        AgentLookup, BoardRef, BoardRole, Fingerprint, IdempotencyKey, ItemRef,
-        input::{ItemPatch, Precondition},
+        AgentLookup, BoardRef, BoardRole, ConflictReason, EventBody, Fingerprint, IdempotencyKey,
+        ItemRef, StatusCategory,
+        input::{ClaimItem, ItemPatch, MoveTo, Position, Precondition, ReleaseItem, SetOwner},
     };
     use board_store::{
-        Idempotency, StoreError, WriteCtx,
+        ForbiddenReason, Idempotency, StoreError, WriteCtx,
         write_scope::{Target, run},
     };
     use board_store_postgres::conformance_store;
@@ -477,6 +587,227 @@ mod hosted {
         items::{runtime, workspace},
     };
     use crate::harness::TestResult;
+
+    fn keyed(ctx: &WriteCtx, key: &str, method: &str, byte: u8) -> Result<WriteCtx, StoreError> {
+        let key = IdempotencyKey::parse(key).map_err(|e| StoreError::Invalid(e.to_string()))?;
+        let fingerprint = Fingerprint::from_bytes([byte; 32]);
+        #[rustfmt::skip]
+        let idempotency = Some(Idempotency { key, method: method.into(), fingerprint });
+        Ok(WriteCtx {
+            idempotency,
+            ..ctx.clone()
+        })
+    }
+
+    /// Hosted moves, claims, owner changes, releases and heartbeats: an
+    /// outsider sees a missing item (at the gate and in the transaction), a
+    /// member's refusals keep their reason, a keyed replay checks the grant,
+    /// the admin grant and the claimed item again, and a stored row that
+    /// cannot be read is an internal error.
+    #[test]
+    fn hosted_moves_claims_and_owners() -> TestResult {
+        let workspace = workspace()?;
+        let store = conformance_store(&workspace.runtime_config(), &workspace.schema, None)?;
+        let runtime = runtime()?;
+        let (board, gone, kept, editor) = runtime.block_on(async {
+            let (owner, editor, outsider) = (agent(&store, "hosted-move-owner", 34).await?, agent(&store, "hosted-move-editor", 35).await?, agent(&store, "hosted-move-outsider", 36).await?);
+            let (own, eid, oid) = (owner.actor.id().ok_or("id")?, editor.actor.id().ok_or("id")?, outsider.actor.id().ok_or("id")?);
+            let made = store.create_board(&owner, input(json!({ "slug": "hosted-moves", "name": "moves" }))?).await?.value;
+            let board = made.board.id;
+            store.add_member(&owner, board, AgentLookup::Id(eid), Some(BoardRole::Member)).await?;
+            let status = |category| made.task_statuses.iter().find(|s| s.category == category).map(|s| s.id).ok_or("status");
+            let (queued, review) = (status(StatusCategory::Queued)?, status(StatusCategory::Review)?);
+            let task = |board, title: &str, owner: Option<board_core::AgentId>| input::<board_core::input::NewItem>(json!({ "board": board, "kind": "task", "title": title, "status": queued, "owner": owner, "creator_level": "none" }));
+            let item = store.create_item(&owner, task(board, "a", None)?, None).await?.value.item.id;
+            let next = store.create_item(&owner, task(board, "b", None)?, None).await?.value.item.id;
+            let owned = store.create_item(&owner, task(board, "c", Some(own))?, None).await?.value.item.id;
+            let elsewhere = store.create_board(&outsider, input(json!({ "slug": "hosted-moves-other", "name": "other" }))?).await?.value.board.id;
+            let theirs = json!({ "board": elsewhere, "kind": "task", "title": "theirs", "creator_level": "none" });
+            let theirs = store.create_item(&outsider, input(theirs)?, None).await?.value.item.id;
+            let local = WriteCtx { actor: board_core::ActorRef::LocalAdmin, ..owner.clone() };
+            store.set_admin_grants_only(true);
+            let (none, at) = (Precondition::default(), |id| Target::Item(ItemRef::Id(id), None));
+            let on = |board| Target::Board(BoardRef::Id(board));
+            let to = |status| MoveTo { status, position: Position::Bottom };
+            let claim = |owner| ClaimItem { owner, to_status: None, message: None, steal: false, reopen: false };
+            let assign = |owner| SetOwner { owner: Some(owner), ..SetOwner::default() };
+            let next_for = |owner, min: Option<&str>| input::<board_core::input::ClaimNext>(json!({ "board": board, "owner": { "Unowned": owner }, "min_priority": min }));
+            // An outsider sees no item: at the gate, and in the transaction
+            // when its scope names its own item or board.
+            for scope in [at(item), at(theirs)] {
+                let s = || scope.clone();
+                let refused = [
+                    run(oid, "move_item", s(), store.move_item(&outsider, item, to(review), None, none)).await.map(drop),
+                    run(oid, "claim_item", s(), store.claim_item(&outsider, item, claim(oid), none)).await.map(drop),
+                    run(oid, "set_owner", s(), store.set_owner(&outsider, item, assign(oid), none)).await.map(drop),
+                    run(oid, "release_item", s(), store.release_item(&outsider, item, ReleaseItem::default(), none)).await.map(drop),
+                    run(oid, "heartbeat_item", s(), store.heartbeat_item(&outsider, item)).await.map(drop),
+                ];
+                assert!(refused.iter().all(|r| matches!(r, Err(StoreError::NotFound { what: "item" }))), "{refused:?}");
+            }
+            for scope in [on(board), on(elsewhere)] {
+                let refused = run(oid, "claim_next_task", scope, store.claim_next_task(&outsider, next_for(oid, None)?)).await;
+                assert!(matches!(refused, Err(StoreError::NotFound { .. })), "{refused:?}");
+            }
+            // A member's refusals keep their reason: an owner outside the
+            // board needs an admin to join it, and a hosted claim does not
+            // enroll its owner.
+            let refused = run(eid, "set_owner", at(item), store.set_owner(&editor, item, assign(oid), none)).await;
+            assert!(matches!(refused, Err(StoreError::Forbidden(ForbiddenReason::AdminRequired { board: b })) if b == board), "{refused:?}");
+            let refused = run(eid, "claim_item", at(item), store.claim_item(&editor, item, claim(oid), none)).await;
+            assert!(matches!(refused, Err(StoreError::Conflict(ConflictReason::NotAMember { board: b })) if b == board), "{refused:?}");
+            // A member claims, heartbeats, moves and releases.
+            let ctx = keyed(&editor, "hosted-claim", "claim_item", 1)?;
+            let claimed = run(eid, "claim_item", at(item), store.claim_item(&ctx, item, claim(eid), none)).await?;
+            let again = run(eid, "claim_item", at(item), store.claim_item(&ctx, item, claim(eid), none)).await?;
+            assert!(!claimed.replayed && again.replayed && again.value.item.version == claimed.value.item.version);
+            let reused = run(eid, "claim_item", at(item), store.claim_item(&keyed(&editor, "hosted-claim", "claim_item", 2)?, item, claim(eid), none)).await;
+            assert!(matches!(reused, Err(StoreError::Conflict(ConflictReason::IdempotencyKeyReused))), "{reused:?}");
+            let beat = run(eid, "heartbeat_item", at(item), store.heartbeat_item(&editor, item)).await?;
+            assert!(matches!(beat.events[..], [ref e] if matches!(e.body, EventBody::OwnerActivity { .. })));
+            let moved = run(eid, "move_item", at(item), store.move_item(&editor, item, to(review), None, none)).await?;
+            assert_eq!(moved.value.item.status_id, review);
+            let released = run(eid, "release_item", at(item), store.release_item(&editor, item, ReleaseItem::default(), none)).await?;
+            assert_eq!(released.value.item.owner, None);
+            // A keyed claim-next replays its task, or its empty result.
+            let ctx = keyed(&editor, "hosted-next", "claim_next_task", 3)?;
+            let first = run(eid, "claim_next_task", on(board), store.claim_next_task(&ctx, next_for(eid, None)?)).await?;
+            let again = run(eid, "claim_next_task", on(board), store.claim_next_task(&ctx, next_for(eid, None)?)).await?;
+            let ids = (first.value.as_ref().map(|t| t.item.id), again.value.as_ref().map(|t| t.item.id));
+            assert!(again.replayed && ids == (Some(next), Some(next)), "{ids:?}");
+            let empty = keyed(&editor, "hosted-empty", "claim_next_task", 4)?;
+            let nothing = run(eid, "claim_next_task", on(board), store.claim_next_task(&empty, next_for(eid, Some("urgent"))?)).await?;
+            assert!(nothing.value.is_none() && !nothing.replayed);
+            // A member's retry replays the empty result, with an urgent task
+            // on the board and no new event; a new key claims that task.
+            let urgent = json!({ "board": board, "kind": "task", "title": "urgent", "status": queued, "priority": "urgent", "creator_level": "none" });
+            let urgent = run(own, "create_item", on(board), store.create_item(&owner, input(urgent)?, None)).await?.value.item.id;
+            let head = store.head().await?.seq;
+            let replayed = run(eid, "claim_next_task", on(board), store.claim_next_task(&empty, next_for(eid, Some("urgent"))?)).await?;
+            assert!(replayed.replayed && replayed.value.is_none() && replayed.events.is_empty());
+            assert_eq!(store.head().await?.seq, head);
+            let fresh = keyed(&editor, "hosted-urgent", "claim_next_task", 6)?;
+            let claimed = run(eid, "claim_next_task", on(board), store.claim_next_task(&fresh, next_for(eid, Some("urgent"))?)).await?;
+            assert_eq!(claimed.value.map(|t| t.item.id), Some(urgent));
+            // Under the owner policy an admin moves another's task; the
+            // keyed replay needs that admin grant again.
+            let policy = input::<board_core::BoardPatch>(json!({ "move_policy": "owner" }))?;
+            store.update_board(&local, board, policy).await?;
+            store.set_member_role(&local, board, AgentLookup::Id(eid), BoardRole::Admin).await?;
+            let ctx = keyed(&editor, "hosted-admin-move", "move_item", 5)?;
+            run(eid, "move_item", at(owned), store.move_item(&ctx, owned, to(review), None, none)).await?;
+            store.set_member_role(&local, board, AgentLookup::Id(eid), BoardRole::Member).await?;
+            let refused = run(eid, "move_item", at(owned), store.move_item(&ctx, owned, to(review), None, none)).await;
+            assert!(matches!(refused, Err(StoreError::Forbidden(ForbiddenReason::AdminRequired { .. }))), "{refused:?}");
+            let refused = run(eid, "move_item", at(owned), store.move_item(&editor, owned, to(queued), None, none)).await;
+            assert!(matches!(refused, Err(StoreError::Conflict(ConflictReason::OwnerOnly { .. }))), "{refused:?}");
+            // After the grant is gone no keyed result replays.
+            store.remove_member(&local, board, AgentLookup::Id(eid), false).await?;
+            let claim_again = run(eid, "claim_item", at(item), store.claim_item(&keyed(&editor, "hosted-claim", "claim_item", 1)?, item, claim(eid), none)).await;
+            let empty_again = run(eid, "claim_next_task", on(board), store.claim_next_task(&empty, next_for(eid, Some("urgent"))?)).await;
+            assert!(matches!(claim_again, Err(StoreError::NotFound { .. })) && matches!(empty_again, Err(StoreError::NotFound { .. })), "{claim_again:?} {empty_again:?}");
+            store.add_member(&local, board, AgentLookup::Id(eid), Some(BoardRole::Member)).await?;
+            store.set_admin_grants_only(false);
+            Ok::<_, Box<dyn std::error::Error>>((board, next, item, editor))
+        })?;
+        // A keyed claim-next does not replay a task that is gone, and a row
+        // that cannot be read is an internal error, not a missing item.
+        let mut admin = workspace.admin()?;
+        let s = &workspace.schema;
+        admin.execute(
+            &format!("DELETE FROM {s}.items WHERE id=$1"),
+            &[&gone.to_string()],
+        )?;
+        admin.execute(
+            &format!("UPDATE {s}.items SET data='{{' WHERE id=$1"),
+            &[&kept.to_string()],
+        )?;
+        runtime.block_on(async {
+            let eid = editor.actor.id().ok_or("id")?;
+            store.set_admin_grants_only(true);
+            let next = input::<board_core::input::ClaimNext>(
+                json!({ "board": board, "owner": { "Unowned": eid } }),
+            )?;
+            let ctx = keyed(&editor, "hosted-next", "claim_next_task", 3)?;
+            let replay = run(
+                eid,
+                "claim_next_task",
+                Target::Board(BoardRef::Id(board)),
+                store.claim_next_task(&ctx, next),
+            )
+            .await;
+            assert!(
+                matches!(replay, Err(StoreError::NotFound { what: "item" })),
+                "{replay:?}"
+            );
+            let (at, none) = (
+                || Target::Item(ItemRef::Id(kept), None),
+                Precondition::default(),
+            );
+            let to = MoveTo {
+                status: board_core::StatusId::new(),
+                position: Position::Bottom,
+            };
+            let claim = ClaimItem {
+                owner: eid,
+                to_status: None,
+                message: None,
+                steal: false,
+                reopen: false,
+            };
+            let broken = [
+                run(
+                    eid,
+                    "move_item",
+                    at(),
+                    store.move_item(&editor, kept, to, None, none),
+                )
+                .await
+                .map(drop),
+                run(
+                    eid,
+                    "claim_item",
+                    at(),
+                    store.claim_item(&editor, kept, claim, none),
+                )
+                .await
+                .map(drop),
+                run(
+                    eid,
+                    "set_owner",
+                    at(),
+                    store.set_owner(&editor, kept, SetOwner::default(), none),
+                )
+                .await
+                .map(drop),
+                run(
+                    eid,
+                    "release_item",
+                    at(),
+                    store.release_item(&editor, kept, ReleaseItem::default(), none),
+                )
+                .await
+                .map(drop),
+                run(
+                    eid,
+                    "heartbeat_item",
+                    at(),
+                    store.heartbeat_item(&editor, kept),
+                )
+                .await
+                .map(drop),
+            ];
+            store.set_admin_grants_only(false);
+            assert!(
+                broken
+                    .iter()
+                    .all(|r| matches!(r, Err(StoreError::Internal(_)))),
+                "{broken:?}"
+            );
+            Ok::<_, Box<dyn std::error::Error>>(())
+        })?;
+        Ok(())
+    }
 
     #[test]
     fn hosted_item_writes_and_replay() -> TestResult {
@@ -530,8 +861,8 @@ mod hosted {
 }
 
 /// Item writes race through two pools on one workspace: one precondition
-/// winner, one keyed create, and a hosted keyed-create retry that resolves
-/// the created item by its key replays.
+/// winner, one keyed create, a hosted keyed-create retry that resolves the
+/// created item by its key replays, and one winner of each claim.
 mod races {
     use std::error::Error;
 
@@ -603,6 +934,110 @@ mod races {
             .await?;
             assert!(retry.replayed && retry.value.item.id == first.value.item.id);
             left.set_admin_grants_only(false);
+            Ok::<_, Box<dyn Error>>(())
+        })
+    }
+
+    /// One winner when two pools claim one task, three claim-next calls
+    /// share two tasks, and concurrent writes check `if_version`, `if_status`
+    /// and `if_owner`.
+    #[test]
+    fn item_claims_and_preconditions_across_pools() -> TestResult {
+        use board_core::{
+            ItemId, StatusCategory, StatusId,
+            input::{ClaimItem, MoveTo, Position, ReleaseItem, SetOwner},
+        };
+        /// One `Ok` and one conflict, in either order.
+        fn one_wins<T: std::fmt::Debug>(
+            results: (Result<T, StoreError>, Result<T, StoreError>),
+        ) -> Result<(T, ConflictReason), String> {
+            match results {
+                (Ok(won), Err(StoreError::Conflict(lost)))
+                | (Err(StoreError::Conflict(lost)), Ok(won)) => Ok((won, lost)),
+                results => Err(format!("expected one winner and one conflict: {results:?}")),
+            }
+        }
+        let workspace = workspace()?;
+        let config = workspace.runtime_config();
+        let left = conformance_store(&config, &workspace.schema, None)?;
+        let right = conformance_store(&config, &workspace.schema, Some(left.store_id()))?;
+        runtime()?.block_on(async {
+            let (alice, bob) = (agent(&left, "claim-left", 83).await?, agent(&right, "claim-right", 84).await?);
+            let ids = (alice.actor.id().ok_or("id")?, bob.actor.id().ok_or("id")?);
+            let made = left.create_board(&alice, input(json!({ "slug": "pool-claims", "name": "claims" }))?).await?.value;
+            let board = made.board.id;
+            right.join_board(&bob, board).await?;
+            let status = |category| made.task_statuses.iter().find(|s| s.category == category).map(|s| s.id).ok_or("status");
+            let (queued, review) = (status(StatusCategory::Queued)?, status(StatusCategory::Review)?);
+            let none = Precondition::default();
+            let task = async |store: &std::sync::Arc<dyn board_store::Store>, ctx: &WriteCtx, status: StatusId| {
+                let new = json!({ "board": board, "kind": "task", "title": "race", "status": status, "creator_level": "none" });
+                Ok::<ItemId, Box<dyn Error>>(store.create_item(ctx, input(new)?, None).await?.value.item.id)
+            };
+
+            // One claim of one task wins; the loser names the winner.
+            let item = task(&left, &alice, queued).await?;
+            let claim = |owner| ClaimItem { owner, to_status: None, message: None, steal: false, reopen: false };
+            let (won, lost) = one_wins(tokio::join!(
+                left.claim_item(&alice, item, claim(ids.0), none),
+                right.claim_item(&bob, item, claim(ids.1), none),
+            ))?;
+            let winner = won.value.item.owner.as_ref().ok_or("owner")?.id;
+            assert!(matches!(lost, ConflictReason::AlreadyOwned { ref owner } if owner.id == winner), "{lost:?}");
+            assert_eq!(won.value.item.version, 2);
+
+            // Three claim-next calls for two open tasks: each task once.
+            let mut expected = vec![task(&left, &alice, queued).await?, task(&right, &bob, queued).await?];
+            let next = |owner| input::<board_core::input::ClaimNext>(json!({ "board": board, "owner": { "Unowned": owner } }));
+            let (one, two, three) = tokio::join!(
+                left.claim_next_task(&alice, next(ids.0)?),
+                right.claim_next_task(&bob, next(ids.1)?),
+                left.claim_next_task(&alice, next(ids.0)?),
+            );
+            let mut claimed: Vec<ItemId> = [one?, two?, three?].into_iter().filter_map(|w| w.value.map(|t| t.item.id)).collect();
+            claimed.sort();
+            expected.sort();
+            assert_eq!(claimed, expected);
+            let (first, second) = (expected[0], expected[1]);
+
+            // `if_version`: one edit of the current version wins.
+            let version = left.get_item(first).await?.value.card.version;
+            let pre = Precondition { if_version: Some(version), ..none };
+            let edit = |title: &str| input::<ItemPatch>(json!({ "title": title }));
+            let (won, lost) = one_wins(tokio::join!(
+                left.update_item(&alice, first, edit("left")?, pre),
+                right.update_item(&bob, first, edit("right")?, pre),
+            ))?;
+            assert!(matches!(lost, ConflictReason::VersionMismatch { current_version } if current_version == won.value.item.version), "{lost:?}");
+
+            // `if_status`: one move out of the current column wins.
+            let current = left.get_item(second).await?.value.card.status_id;
+            let pre = Precondition { if_status: Some(current), ..none };
+            let to = |status| MoveTo { status, position: Position::Bottom };
+            let (won, lost) = one_wins(tokio::join!(
+                left.move_item(&alice, second, to(review), None, pre),
+                right.move_item(&bob, second, to(queued), None, pre),
+            ))?;
+            assert!(matches!(lost, ConflictReason::StatusMismatch { current_status } if current_status == won.value.item.status_id), "{lost:?}");
+
+            // `if_owner`: the owner's release runs with a steal that expects the
+            // same owner; the loser sees the owner that the winner left.
+            let (owner, thief, thief_id) = if winner == ids.0 { (&alice, &bob, ids.1) } else { (&bob, &alice, ids.0) };
+            let pre = Precondition { if_owner: Some(Some(winner)), ..none };
+            let steal = SetOwner { owner: Some(thief_id), steal: true, ..SetOwner::default() };
+            let (release, take) = if winner == ids.0 { (&left, &right) } else { (&right, &left) };
+            let results = tokio::join!(
+                release.release_item(owner, item, ReleaseItem::default(), pre),
+                take.set_owner(thief, item, steal, pre),
+            );
+            let after = left.get_item(item).await?.value.card.owner.map(|o| o.id);
+            match results {
+                (Ok(_), Err(StoreError::Conflict(ConflictReason::OwnerMismatch { owner: None }))) => assert_eq!(after, None),
+                (Err(StoreError::Conflict(ConflictReason::OwnerMismatch { owner: Some(o) })), Ok(_)) => {
+                    assert!(o.id == thief_id && after == Some(thief_id));
+                }
+                results => return Err(format!("expected one owner change: {results:?}").into()),
+            }
             Ok::<_, Box<dyn Error>>(())
         })
     }

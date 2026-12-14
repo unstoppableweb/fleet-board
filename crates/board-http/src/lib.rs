@@ -25,10 +25,7 @@ use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     os::unix::fs::PermissionsExt,
     path::Path,
-    sync::{
-        Arc, OnceLock,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, OnceLock},
     time::Duration,
 };
 
@@ -901,7 +898,7 @@ enum LastCheck {
     /// A hosted event page, before its membership snapshot and serialization.
     HostedEvents {
         generation: u64,
-        membership: Arc<AtomicBool>,
+        membership: Arc<board_store::ReadWatch>,
     },
     /// A `/mcp` JSON reply, read after `generation` (a keyed replay when
     /// `replay`; `None` for a reply that holds no stored data). It never
@@ -910,7 +907,7 @@ enum LastCheck {
     /// checks met one (`pending`) and the change has ended since.
     Mcp {
         generation: Option<u64>,
-        membership: Option<Arc<AtomicBool>>,
+        membership: Option<Arc<board_store::ReadWatch>>,
         replay: bool,
         pending: bool,
     },
@@ -969,6 +966,9 @@ async fn last_check(
                     state.board.still_valid(authentication).await?;
                 }
             }
+            // A hosted download reads its attachment's own watch, which a
+            // delete of the attachment, its comment, item or board, or an
+            // end of the caller's grant ends; a delete elsewhere does not.
             membership.is_none().then_some(generation)
         }
         LastCheck::Reply(generation)
@@ -999,6 +999,16 @@ async fn last_check(
     if let Some(gate) = &state.egress {
         gate.at_credential_read().await;
     }
+    // A pending grant end is waited for before the checks below, which read
+    // the credential and the redaction generation after its outcome.
+    if let LastCheck::HostedEvents { membership, .. }
+    | LastCheck::Mcp {
+        membership: Some(membership),
+        ..
+    } = &check
+    {
+        let _ = membership.revoked().await;
+    }
     if let LastCheck::Download {
         membership: Some(ref grant),
         ..
@@ -1006,7 +1016,7 @@ async fn last_check(
     {
         let auth = identity.ok_or_else(|| ApiError::unauthorized("an agent token is required"))?;
         check_download_grant(state, auth, grant).await?;
-        if !grant.valid() {
+        if !grant.valid().await {
             return Err(download_grant_busy());
         }
     }
@@ -1032,7 +1042,9 @@ async fn last_check(
         LastCheck::Mcp { membership, .. } => membership,
         _ => None,
     };
-    if event_membership.is_some_and(|watch| watch.load(Ordering::Acquire)) {
+    // No await from here: a grant end that began after the wait above
+    // counts as an end.
+    if event_membership.is_some_and(|watch| !watch.is_open()) {
         return Err(ApiError::snapshot_required(
             "board access changed; read a new snapshot",
         ));
@@ -1406,9 +1418,11 @@ async fn download_attachment(
                     if let Some(gate) = &gate {
                         gate.at_body_read().await;
                     }
-                    return authentication.refusal().is_none()
-                        && !mcp::expired(authentication.agent.expires_at)
-                        && grant.valid();
+                    // The watch wait comes first: the credential and expiry
+                    // checks read their state after its outcome.
+                    return grant.valid().await
+                        && authentication.refusal().is_none()
+                        && !mcp::expired(authentication.agent.expires_at);
                 }
                 store.redaction_generation().started == generation
             }
@@ -1456,14 +1470,17 @@ async fn download_attachment(
 #[derive(Debug)]
 struct DownloadGrant {
     initial: board_core::Attachment,
-    watch: OnceLock<Arc<AtomicBool>>,
+    watch: OnceLock<Arc<board_store::ReadWatch>>,
 }
 
 impl DownloadGrant {
-    fn valid(&self) -> bool {
-        self.watch
-            .get()
-            .is_some_and(|flag| !flag.load(Ordering::Acquire))
+    /// Whether the checked access is open. A pending end of it is waited
+    /// for: its commit ends the download, its rollback lets it go on.
+    async fn valid(&self) -> bool {
+        match self.watch.get() {
+            Some(watch) => !watch.revoked().await,
+            None => false,
+        }
     }
 }
 
@@ -1487,7 +1504,7 @@ async fn check_download_grant(
         if let Some(gate) = &state.egress {
             gate.row_held().await;
         }
-        if flag.load(Ordering::Acquire) {
+        if flag.revoked().await {
             continue;
         }
         let live = live?.value;
@@ -2187,11 +2204,18 @@ async fn hosted_egress(
                 None
             }
         };
+        // A pending grant end is waited for; one that begins after this
+        // wait counts as an end.
+        if let Some(watch) = &membership
+            && watch.revoked().await
+        {
+            return Err(());
+        }
         if let Some(_decision) = auth.credential.try_decide() {
             let (refused, pending) = mcp::credential_answers(auth);
             return if refused.is_none()
                 && pending.is_none()
-                && !membership.is_some_and(|watch| watch.load(Ordering::Acquire))
+                && membership.as_ref().is_none_or(|watch| watch.is_open())
             {
                 Ok(Some(match reset {
                     Some(cursor) => EgressChunk {

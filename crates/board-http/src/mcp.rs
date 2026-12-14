@@ -38,7 +38,7 @@ use rmcp::model::{CancelledNotificationParam, RequestId};
 use rmcp::transport::streamable_http_server::session::never::NeverSessionManager;
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
 use serde_json::{Value, json};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
@@ -769,6 +769,10 @@ impl EgressGate {
                     if let Some(hold) = &checkpoint {
                         hold.waits_at_lock(matches!(&frame, Ok(bytes) if ends_the_stream(bytes)));
                     }
+                    // One budget for every wait of this frame: its grant
+                    // watch registration, its credential decisions and its
+                    // waits on a pending grant end.
+                    let deadline = tokio::time::Instant::now() + wait;
                     let membership = if let Some((calls, agent)) = &calls
                         && let Some(selected) = calls.event_boards.get()
                     {
@@ -778,7 +782,10 @@ impl EgressGate {
                             selected,
                             frame.as_deref().unwrap_or_default(),
                         );
-                        let Some(watch) = tokio::time::timeout(wait, check).await.ok().flatten()
+                        let Some(watch) = tokio::time::timeout_at(deadline, check)
+                            .await
+                            .ok()
+                            .flatten()
                         else {
                             return (frame, Verdict::End);
                         };
@@ -786,27 +793,47 @@ impl EgressGate {
                     } else {
                         None
                     };
-                    let Some(_decision) = credential.decide(wait).await else {
-                        return (frame, Verdict::End);
+                    let _decision = loop {
+                        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+                        if left.is_zero() {
+                            return (frame, Verdict::End);
+                        }
+                        let Some(decision) = credential.decide(left).await else {
+                            return (frame, Verdict::End);
+                        };
+                        if let Some(hold) = &checkpoint {
+                            hold.at_decision().await;
+                        }
+                        if tokio::time::Instant::now() >= deadline {
+                            return (frame, Verdict::End);
+                        }
+                        if credential.unknowns() != unknowns {
+                            return (frame, Verdict::End);
+                        }
+                        // The redaction boundary (ARCHITECTURE "Buffered
+                        // copies"): no await from here (the redaction and the
+                        // credential checks) to the hand-off to hyper, so the
+                        // frame leaves in the poll that checked it.
+                        if store.redaction_generation().started != noted {
+                            #[cfg(feature = "test-support")]
+                            ENDED_BY_REDACTION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            return (frame, Verdict::End);
+                        }
+                        let Some(watch) = membership.as_ref().filter(|watch| !watch.is_open())
+                        else {
+                            break decision;
+                        };
+                        // A pending grant end: wait for its outcome without
+                        // the decision, within the frame's budget, then
+                        // decide and check again. A committed end or the end
+                        // of the budget ends the stream; a rollback lets the
+                        // frame go on to a new decision.
+                        drop(decision);
+                        let settled = tokio::time::timeout_at(deadline, watch.revoked()).await;
+                        if !matches!(settled, Ok(false)) {
+                            return (frame, Verdict::End);
+                        }
                     };
-                    if let Some(hold) = &checkpoint {
-                        hold.at_decision().await;
-                    }
-                    if credential.unknowns() != unknowns {
-                        return (frame, Verdict::End);
-                    }
-                    // The redaction boundary (ARCHITECTURE "Buffered
-                    // copies"): no await from here (the redaction and the
-                    // credential checks) to the hand-off to hyper, so the
-                    // frame leaves in the poll that checked it.
-                    if store.redaction_generation().started != noted {
-                        #[cfg(feature = "test-support")]
-                        ENDED_BY_REDACTION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        return (frame, Verdict::End);
-                    }
-                    if membership.is_some_and(|watch| watch.load(Ordering::Acquire)) {
-                        return (frame, Verdict::End);
-                    }
                     let keep = match &frame {
                         Ok(bytes) => {
                             (!*revoked.borrow() && !expired(expires_at)) || ends_the_stream(bytes)
@@ -835,7 +862,7 @@ async fn recheck_event_frame(
     agent: AgentId,
     selected: &[BoardId],
     frame: &[u8],
-) -> Option<Arc<AtomicBool>> {
+) -> Option<Arc<board_store::ReadWatch>> {
     let mut boards = selected.to_vec();
     for line in std::str::from_utf8(frame).ok()?.lines() {
         let Some(data) = line
@@ -1127,9 +1154,9 @@ struct WakeScan {
     watch: LogWatch,
     /// The caller's grant snapshot at the start of the scan.
     grants: Option<HashSet<BoardId>>,
-    /// Registered before that snapshot: the store sets it before a later
-    /// end of any grant of the caller commits.
-    revoked: Option<Arc<AtomicBool>>,
+    /// Registered before that snapshot: an end of any grant of the caller
+    /// that commits after it marks it pending before that commit.
+    revoked: Option<Arc<board_store::ReadWatch>>,
     /// The private position of a scan stopped at its deadline, or the head
     /// read before a scan that reached the end of the log.
     position: board_core::Cursor,
@@ -1146,7 +1173,7 @@ impl WakeScan {
         let ended = self
             .revoked
             .as_ref()
-            .is_some_and(|revoked| revoked.load(Ordering::Acquire));
+            .is_some_and(|revoked| !revoked.is_open());
         (self.watch == *watch && self.grants.as_ref() == grants && !ended).then_some(self.position)
     }
 }
@@ -1161,7 +1188,7 @@ pub(crate) struct Calls {
     wrote: std::sync::atomic::AtomicBool,
     /// `u64::MAX` until a read of the reply's data notes its generation.
     floor: AtomicU64,
-    event_grants: OnceLock<Arc<AtomicBool>>,
+    event_grants: OnceLock<Arc<board_store::ReadWatch>>,
     event_boards: OnceLock<Vec<BoardId>>,
     /// A credential check of this request answered the retryable
     /// pending-change error: the reply's last check answers the same, also

@@ -833,6 +833,9 @@ pub struct NotificationChange<'a> {
     pub notify_self: bool,
     /// Board-log position of the event.
     pub seq: Seq,
+    /// Whether a duplicate notice leaves out the task on the other board:
+    /// its board slug, number and title.
+    pub counterpart_hidden: bool,
 }
 
 /// A generated notification ready to be stored as an inbox message.
@@ -1038,15 +1041,22 @@ pub fn notifications(change: NotificationChange<'_>) -> Vec<Notification> {
                         targets(&change, Topic::Duplicate, recipients, Roles::Item(&[])),
                         Topic::Duplicate,
                         &item_subject(&change.board.slug, item, "Marked as duplicate"),
-                        &format!(
-                            "{}#{} {} was marked as a duplicate of {}#{} {}.",
-                            change.board.slug,
-                            item.number,
-                            item.title,
-                            canonical_board,
-                            canonical.number,
-                            canonical.title
-                        ),
+                        &if change.counterpart_hidden {
+                            format!(
+                                "{}#{} {} was marked as a duplicate.",
+                                change.board.slug, item.number, item.title
+                            )
+                        } else {
+                            format!(
+                                "{}#{} {} was marked as a duplicate of {}#{} {}.",
+                                change.board.slug,
+                                item.number,
+                                item.title,
+                                canonical_board,
+                                canonical.number,
+                                canonical.title
+                            )
+                        },
                         &item_reference(change.board.id, item.id, None, change.seq),
                     );
                 }
@@ -1069,14 +1079,10 @@ pub fn notifications(change: NotificationChange<'_>) -> Vec<Notification> {
                         ),
                         Topic::Duplicate,
                         &subject,
-                        &format!(
-                            "{}#{} {} is now a duplicate of your {}#{} {}.",
-                            change.board.slug,
-                            item.number,
-                            item.title,
-                            canonical_board,
-                            canonical.number,
-                            canonical.title
+                        &duplicate_of_yours(
+                            &change,
+                            (&change.board.slug, item.number, &item.title),
+                            (canonical_board, canonical.number, &canonical.title),
                         ),
                         &item_reference(canonical.board_id, canonical.id, None, change.seq),
                     );
@@ -1232,14 +1238,14 @@ pub fn notifications(change: NotificationChange<'_>) -> Vec<Notification> {
                 ),
                 Topic::Duplicate,
                 &item_subject(&change.board.slug, &canonical.item, "Duplicate marked"),
-                &format!(
-                    "{}#{} {} is now a duplicate of your {}#{} {}.",
-                    duplicate_board,
-                    duplicate.number,
-                    duplicate.title,
-                    change.board.slug,
-                    canonical.item.number,
-                    canonical.item.title
+                &duplicate_of_yours(
+                    &change,
+                    (duplicate_board, duplicate.number, &duplicate.title),
+                    (
+                        &change.board.slug,
+                        canonical.item.number,
+                        &canonical.item.title,
+                    ),
                 ),
                 &item_reference(change.board.id, canonical.item.id, None, change.seq),
             );
@@ -1979,6 +1985,22 @@ fn owner_roles(
         .collect()
 }
 
+/// The body of a canonical owner's duplicate notice. With a hidden
+/// counterpart it names only the owner's own task.
+fn duplicate_of_yours(
+    change: &NotificationChange<'_>,
+    (board, number, title): (&BoardSlug, u64, &ItemTitle),
+    (own_board, own_number, own_title): (&BoardSlug, u64, &ItemTitle),
+) -> String {
+    if change.counterpart_hidden {
+        format!("A task was marked as a duplicate of your {own_board}#{own_number} {own_title}.")
+    } else {
+        format!(
+            "{board}#{number} {title} is now a duplicate of your {own_board}#{own_number} {own_title}."
+        )
+    }
+}
+
 fn push_notifications(
     out: &mut Vec<Notification>,
     recipients: Vec<(AgentId, RecipientRole)>,
@@ -2256,6 +2278,7 @@ mod tests {
             actor_name: "actor",
             notify_self,
             seq: Seq(17),
+            counterpart_hidden: false,
         }
     }
 
