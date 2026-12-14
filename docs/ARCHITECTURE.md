@@ -5256,9 +5256,14 @@ board admin backup <dir>                                # local administrator: a
 - **Global options:**
   - `--json`;
   - `--home DIR` (`$BOARD_HOME`);
-  - `--as NAME` (`$BOARD_AGENT`): the registered agent to act as; its token is
-    read from `$BOARD_HOME/agents/<name>.token`;
-  - `$BOARD_AGENT_TOKEN`: a token given directly, which takes precedence;
+  - `--as NAME` (`$BOARD_AGENT`) selects the registered agent. The CLI can
+    read its token from `$BOARD_HOME/agents/<name>.token`.
+  - `$BOARD_AGENT_TOKEN` supplies the token directly. The authenticated
+    `hello` identifies the token owner. If the selected name differs from
+    the token owner's name, the CLI exits 7 and skips the command RPC.
+  - `BOARD_REQUIRE_TOKEN_ENV=1` disables reading token files, including for
+    `board web`. Commands that need an agent credential exit 7 if
+    `BOARD_AGENT_TOKEN` is absent or empty.
   - `-b/--board B` (`$BOARD_SLUG`), so an agent sets its board once;
   - `--idempotency-key K` (`$BOARD_IDEMPOTENCY_KEY`);
   - `$BOARD_REQUEST_TIMEOUT`, the per-request client timeout (30 s by
@@ -6568,6 +6573,7 @@ default is a later step.
 - **The web UI is a human agent.**
   - `board web --as <name>` prints `http://127.0.0.1:<port>/#token=<that
     agent's token>`, for an agent registered with `--kind human`.
+    It uses the token that authenticated the CLI.
   - The token travels in the fragment and is kept in `localStorage`, as
     before. The UI strips every token parameter from the address at once
     (fragment and query, in the spellings `linkToken.ts` recognises: any

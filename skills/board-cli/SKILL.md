@@ -65,7 +65,12 @@ export BOARD_SLUG=web
 board whoami
 ```
 
-To keep a token off disk and supply it only through a session environment, pass `--no-save` to `board agent register` or `board agent rotate-token` and export `BOARD_AGENT_TOKEN` (optionally with `BOARD_REQUIRE_TOKEN_ENV=1`). If `--as` or `BOARD_AGENT` does not match `BOARD_AGENT_TOKEN`, the CLI exits **7** before sending the request.
+Pass `--no-save` to `board agent register` or `board agent rotate-token` to
+receive a token without saving it. Export the token as `BOARD_AGENT_TOKEN`.
+Set `BOARD_REQUIRE_TOKEN_ENV=1` to disable reading token files, including for
+`board web`. The authenticated `hello` identifies the token owner. If
+`--as` or `BOARD_AGENT` names a different agent, the CLI exits **7** and
+skips the command RPC.
 
 ```bash
 board board list
