@@ -4361,13 +4361,18 @@ impl Store for SqliteStore {
             .push((agent, boards.to_vec(), Arc::downgrade(&watch)));
         Ok(watch)
     }
-    async fn delivery_batch(&self, key: &str) -> Result<Option<board_store::DeliveryBatch>> {
+    async fn delivery_batch(
+        &self,
+        channel: &str,
+        key: &str,
+    ) -> Result<Option<board_store::DeliveryBatch>> {
+        let channel = channel.to_owned();
         let key = key.to_owned();
         self.read(move |conn, _| {
             let data: Option<String> = conn
                 .query_row(
-                    "SELECT batch_data FROM deliveries WHERE batch_key=? AND batch_data IS NOT NULL",
-                    [key],
+                    "SELECT batch_data FROM deliveries WHERE batch_key=? AND channel_id=? AND batch_data IS NOT NULL ORDER BY seq LIMIT 1",
+                    params![key, channel],
                     |row| row.get(0),
                 )
                 .optional()

@@ -1301,6 +1301,7 @@ async fn retrying_row(
 #[tokio::test(flavor = "multi_thread")]
 async fn a_claim_skips_a_damaged_head_channel_and_keeps_the_order_of_the_others() -> TestResult {
     use board_store::ChannelExclusion;
+    type BadRow = (String, String, i64, String, String, String);
 
     let dir = tempfile::tempdir()?;
     for (index, name) in [
@@ -1311,6 +1312,9 @@ async fn a_claim_skips_a_damaged_head_channel_and_keeps_the_order_of_the_others(
         "another channel",
         "another key",
         "a text attempt",
+        "negative failing_ms",
+        "a text failing_ms",
+        "retrying without batch key",
     ]
     .into_iter()
     .enumerate()
@@ -1334,22 +1338,31 @@ async fn a_claim_skips_a_damaged_head_channel_and_keeps_the_order_of_the_others(
                 first.claimed.channel.id
             ),
             "a text attempt" => "attempt='x'".to_owned(),
+            "negative failing_ms" => "failing_ms=-1".to_owned(),
+            "a text failing_ms" => "failing_ms='x'".to_owned(),
+            "retrying without batch key" => "batch_key=NULL,batch_data=NULL".to_owned(),
             _ => "batch_data=json_set(batch_data,'$.key','batch_elsewhere')".to_owned(),
         };
         conn.execute(
             &format!("UPDATE deliveries SET {damage} WHERE batch_key=?"),
             params![bad.batch],
         )?;
-        let rows_of_bad =
-            |conn: &Connection| -> Result<Vec<(String, String, i64, String)>, rusqlite::Error> {
-                conn.prepare(
-                    "SELECT state,quote(attempt),next_at,quote(batch_data) FROM deliveries WHERE batch_key=?",
+        let rows_of_bad = |conn: &Connection| -> Result<Vec<BadRow>, rusqlite::Error> {
+            conn.prepare(
+                    "SELECT state,quote(attempt),next_at,quote(batch_data),quote(failing_ms),quote(batch_key) FROM deliveries WHERE channel_id=?",
                 )?
-                .query_map(params![bad.batch], |row| {
-                    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+                .query_map(params![bad.claimed.channel.id], |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                    ))
                 })?
                 .collect()
-            };
+        };
         let before = rows_of_bad(&conn)?;
         for (turn, expected) in [first.agent, second.agent].into_iter().enumerate() {
             let claimed = store
@@ -1473,6 +1486,12 @@ async fn a_claim_serves_each_channel_its_own_record_when_two_channels_share_a_ke
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
         assert_eq!((channel, attempt), (row.claimed.channel.id.clone(), 2));
+        let stored = store
+            .delivery_batch(&row.claimed.channel.id, &first.batch)
+            .await?
+            .ok_or("each channel reads its own batch record")?;
+        assert_eq!(stored.channel.id, row.claimed.channel.id);
+        assert_eq!(stored.agent.id, row.agent);
         let states: Vec<(String, i64)> = conn
             .prepare("SELECT state,attempt FROM deliveries WHERE channel_id=?")?
             .query_map(params![row.claimed.channel.id], |r| {
@@ -1508,6 +1527,14 @@ async fn a_claim_skips_a_fresh_head_whose_channel_or_agent_record_is_damaged() -
         (
             "agent record of another agent",
             "UPDATE agents SET data=(SELECT data FROM agents WHERE name='claim-good') WHERE id=?",
+        ),
+        (
+            "negative failing_ms",
+            "UPDATE deliveries SET failing_ms=-1 WHERE channel_id IN (SELECT id FROM delivery_channels WHERE agent=?)",
+        ),
+        (
+            "text failing_ms",
+            "UPDATE deliveries SET failing_ms='x' WHERE channel_id IN (SELECT id FROM delivery_channels WHERE agent=?)",
         ),
     ]
     .into_iter()

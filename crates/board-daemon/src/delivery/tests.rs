@@ -996,6 +996,8 @@ async fn an_overdue_repoint_lookup_stops_the_repoint_until_its_reap() -> TestRes
 pub(super) struct SchedulerSeed {
     failed_reap: bool,
     sample: std::sync::Mutex<Option<oneshot::Sender<(bool, bool)>>>,
+    release_channels: std::sync::Mutex<Vec<String>>,
+    release_each_pass: std::sync::Mutex<VecDeque<(oneshot::Sender<()>, tokio::task::AbortHandle)>>,
 }
 
 impl SchedulerSeed {
@@ -1005,9 +1007,20 @@ impl SchedulerSeed {
             Arc::new(Self {
                 failed_reap,
                 sample: std::sync::Mutex::new(Some(sample)),
+                release_channels: std::sync::Mutex::new(Vec::new()),
+                release_each_pass: std::sync::Mutex::new(VecDeque::new()),
             }),
             received,
         )
+    }
+
+    fn release_each_pass(channels: Vec<String>) -> Arc<Self> {
+        Arc::new(Self {
+            failed_reap: false,
+            sample: std::sync::Mutex::new(None),
+            release_channels: std::sync::Mutex::new(channels),
+            release_each_pass: std::sync::Mutex::new(VecDeque::new()),
+        })
     }
 
     pub(super) async fn prepare(
@@ -1016,6 +1029,23 @@ impl SchedulerSeed {
         deliveries: &mut Jobs,
         recoveries: &mut Jobs,
     ) {
+        let channels = std::mem::take(&mut *self.release_channels.lock().unwrap());
+        if !channels.is_empty() {
+            let mut queued = self.release_each_pass.lock().unwrap();
+            for channel in channels {
+                let (go, wait) = oneshot::channel::<()>();
+                let handle = deliveries.spawn(async move {
+                    let _ = wait.await;
+                    None
+                });
+                reservations
+                    .channels
+                    .insert(channel.clone(), Reservation::Running);
+                reservations.tasks.insert(handle.id(), channel);
+                queued.push_back((go, handle));
+            }
+            return;
+        }
         if self.failed_reap {
             let reap = tokio::spawn(std::future::pending::<()>());
             reap.abort();
@@ -1050,6 +1080,16 @@ impl SchedulerSeed {
         }
         while ready.iter().any(|job| !job.is_finished()) {
             tokio::task::yield_now().await;
+        }
+    }
+
+    pub(super) async fn before_second_join(&self) {
+        let next = self.release_each_pass.lock().unwrap().pop_front();
+        if let Some((go, handle)) = next {
+            let _ = go.send(());
+            while !handle.is_finished() {
+                tokio::task::yield_now().await;
+            }
         }
     }
 
@@ -4791,6 +4831,7 @@ async fn a_reap_past_the_bound_records_nothing_and_leaves_the_batch_in_flight() 
     let dir = tempfile::tempdir()?;
     let (store, agent, batch, pid_file) = backstop_case(dir.path()).await?;
     let key = batch.key.clone();
+    let channel = batch.channel.id.clone();
     let (seams, release, held) = overdue_reap_seams();
     let task = deliver_with_seams(&store, dir.path(), batch, seams);
     let overdue = tokio::time::timeout(Duration::from_secs(30), task).await??;
@@ -4804,7 +4845,7 @@ async fn a_reap_past_the_bound_records_nothing_and_leaves_the_batch_in_flight() 
         "no retry is recorded"
     );
     assert!(
-        store.delivery_batch(&key).await?.is_some(),
+        store.delivery_batch(&channel, &key).await?.is_some(),
         "the batch stays in flight"
     );
     held_until_the_reap(overdue, &release, &pid_file).await
@@ -6807,4 +6848,163 @@ async fn a_probe_taken_by_the_wait_counts_toward_the_next_pass() -> TestResult {
     );
     paused.reap().await?;
     paused.stop().await
+}
+
+/// Scheduler wait after a skipped head: waits one second, ends at once
+/// on an inbox wake, resets when a channel is released after an empty claim,
+/// and does not wait for an overdue maintenance deadline.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn scheduler_wait_after_skipped_head_reset_maintenance_and_wake() -> TestResult {
+    use process::WaitEvent;
+
+    async fn next(rx: &mut mpsc::UnboundedReceiver<WaitEvent>) -> TestResult<Option<WaitEvent>> {
+        Ok(tokio::time::timeout(Duration::from_secs(10), rx.recv()).await?)
+    }
+    let spawn = |store: &Arc<dyn Store>, dir: &Path, seams: process::Seams| {
+        let (probes, receiver) = mpsc::channel(PROBE_QUEUE);
+        let (nudges, nudge_receiver) = mpsc::channel(16);
+        let (shutdown, stop) = watch::channel(false);
+        let task = tokio::spawn(process::SEAMS.scope(
+            seams,
+            run(
+                Arc::clone(store),
+                Disables::default(),
+                delivery_config(dir),
+                Arc::default(),
+                receiver,
+                nudge_receiver,
+                stop,
+            ),
+        ));
+        (task, probes, nudges, shutdown)
+    };
+
+    // Wait after a skipped head, then wake on an inbox message.
+    {
+        let dir = tempfile::tempdir()?;
+        let case = HeldCase::new(dir.path()).await?;
+        case.send(&case.held, &case.held_ctx).await?;
+        rusqlite::Connection::open(dir.path().join("scheduler.db"))?.execute(
+            "UPDATE delivery_channels SET data='{not json' WHERE id=?",
+            rusqlite::params![case.held.delivery_channels[0].id],
+        )?;
+        let (wait_tx, mut wait_rx) = mpsc::unbounded_channel();
+        let seams = process::Seams {
+            waits: Some(wait_tx),
+            ..Default::default()
+        };
+        let (task, _probes, _nudges, shutdown) = spawn(&case.store, dir.path(), seams);
+        assert_eq!(
+            next(&mut wait_rx).await?,
+            Some(WaitEvent::Delay(Duration::from_secs(1)))
+        );
+        let waited_at = tokio::time::Instant::now();
+        assert_eq!(next(&mut wait_rx).await?, Some(WaitEvent::Wake("sleep")));
+        assert!(waited_at.elapsed() >= Duration::from_millis(900));
+        assert_eq!(
+            next(&mut wait_rx).await?,
+            Some(WaitEvent::Delay(Duration::from_secs(1)))
+        );
+        case.send(&case.other, &case.other_ctx).await?;
+        assert_eq!(next(&mut wait_rx).await?, Some(WaitEvent::Wake("inbox")));
+        wait_for_file(&dir.path().join("o-delivered")).await?;
+        shutdown.send_replace(true);
+        tokio::time::timeout(Duration::from_secs(10), task).await??;
+    }
+
+    // A channel released after an empty claim clears the skipped-head wait.
+    {
+        let dir = tempfile::tempdir()?;
+        let case = HeldCase::new(dir.path()).await?;
+        case.send(&case.held, &case.held_ctx).await?;
+        let mut channels: Vec<String> = (0..MAX_JOIN_RESTARTS)
+            .map(|i| format!("dummy-{i}"))
+            .collect();
+        channels.push(case.held.delivery_channels[0].id.clone());
+        let (wait_tx, mut wait_rx) = mpsc::unbounded_channel();
+        let seams = process::Seams {
+            scheduler: Some(SchedulerSeed::release_each_pass(channels)),
+            waits: Some(wait_tx),
+            ..Default::default()
+        };
+        let (task, _probes, _nudges, shutdown) = spawn(&case.store, dir.path(), seams);
+        assert_eq!(
+            next(&mut wait_rx).await?,
+            Some(WaitEvent::Delay(Duration::ZERO))
+        );
+        wait_for_file(&dir.path().join("h-delivered")).await?;
+        shutdown.send_replace(true);
+        tokio::time::timeout(Duration::from_secs(10), task).await??;
+    }
+
+    // An overdue maintenance pass does not take the one-second wait.
+    {
+        let dir = tempfile::tempdir()?;
+        let store = empty_store(dir.path()).await?;
+        let (wait_tx, mut wait_rx) = mpsc::unbounded_channel();
+        let seams = process::Seams {
+            waits: Some(wait_tx),
+            maintenance_interval_ms: Some(0),
+            ..Default::default()
+        };
+        let (task, _probes, _nudges, shutdown) = spawn(&store, dir.path(), seams);
+        let events = [
+            next(&mut wait_rx).await?,
+            next(&mut wait_rx).await?,
+            next(&mut wait_rx).await?,
+        ];
+        shutdown.send_replace(true);
+        tokio::time::timeout(Duration::from_secs(10), task).await??;
+        assert_eq!(
+            events,
+            [
+                Some(WaitEvent::Delay(Duration::ZERO)),
+                Some(WaitEvent::Wake("sleep")),
+                Some(WaitEvent::Delay(Duration::ZERO)),
+            ]
+        );
+    }
+
+    Ok(())
+}
+
+/// Redaction refresh rejects any stored batch envelope whose attempt, channel,
+/// batch key, or recipient disagrees with the claimed batch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_redaction_refresh_refuses_a_mismatched_envelope() -> TestResult {
+    for kind in ["attempt", "payload_recipient", "batch_agent", "channel"] {
+        let dir = tempfile::tempdir()?;
+        let case = HeldCase::new(dir.path()).await?;
+        case.send(&case.held, &case.held_ctx).await?;
+        let batch = case
+            .store
+            .claim_delivery(Timestamp::now(), &board_store::ChannelExclusion::new())
+            .await?
+            .ok_or("claimed")?;
+        let sql = match kind {
+            "attempt" => "UPDATE deliveries SET batch_data=json_set(batch_data,'$.attempt',9) WHERE batch_key=?".to_owned(),
+            "payload_recipient" => format!("UPDATE deliveries SET batch_data=json_set(batch_data,'$.payload.agent.id','{}') WHERE batch_key=?", case.other.id),
+            "batch_agent" => format!("UPDATE deliveries SET batch_data=json_set(batch_data,'$.agent.id','{}') WHERE batch_key=?", case.other.id),
+            _ => format!("UPDATE deliveries SET batch_data=json_set(batch_data,'$.channel.id','{}') WHERE batch_key=?", case.other.delivery_channels[0].id),
+        };
+        rusqlite::Connection::open(dir.path().join("scheduler.db"))?
+            .execute(&sql, rusqlite::params![batch.key])?;
+        let stale_gen = case.store.redaction_generation().finished.wrapping_add(1);
+        let epochs = Disables::default().watch(batch.agent.id, inactive_shutdown());
+        let t = transports(dir.path());
+        let overdue = deliver_batch(
+            Arc::clone(&case.store),
+            ExecChannel::real(),
+            t.webhook,
+            t.fleet,
+            batch,
+            stale_gen,
+            epochs,
+            None,
+        )
+        .await;
+        assert!(overdue.is_none(), "{kind}");
+        assert!(!dir.path().join("h-delivered").exists(), "{kind}");
+    }
+    Ok(())
 }

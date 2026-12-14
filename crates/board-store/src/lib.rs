@@ -991,11 +991,15 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         Err(hosted_read_unavailable())
     }
 
-    /// Reads a claimed delivery batch again by its key, with the payload as
-    /// stored now (a delete rewrites a frozen excerpt); none when no row
-    /// holds the batch any more.
-    async fn delivery_batch(&self, key: &str) -> Result<Option<DeliveryBatch>, StoreError> {
-        let _ = key;
+    /// Reads a claimed delivery batch again by its channel and key, with the
+    /// payload as stored now (a delete rewrites a frozen excerpt); none when
+    /// no row holds the batch any more.
+    async fn delivery_batch(
+        &self,
+        channel: &str,
+        key: &str,
+    ) -> Result<Option<DeliveryBatch>, StoreError> {
+        let _ = (channel, key);
         Ok(None)
     }
 

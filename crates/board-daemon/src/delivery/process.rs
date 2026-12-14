@@ -204,6 +204,25 @@ pub(super) struct Seams {
     /// until it ends.
     pub(super) hold_attempt_timeout: bool,
     pub(super) scheduler: Option<std::sync::Arc<super::tests::SchedulerSeed>>,
+    /// Records each wait delay and wake arm of the scheduler loop.
+    pub(super) waits: Option<tokio::sync::mpsc::UnboundedSender<WaitEvent>>,
+    /// Overrides the maintenance period in milliseconds (default `60_000`).
+    pub(super) maintenance_interval_ms: Option<i64>,
+}
+
+/// One scheduler wait observation (tests only).
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum WaitEvent {
+    Delay(Duration),
+    Wake(&'static str),
+}
+
+#[cfg(test)]
+pub(super) fn wait_event(event: WaitEvent) {
+    if let Some(waits) = seams().waits {
+        let _ = waits.send(event);
+    }
 }
 
 #[cfg(test)]
