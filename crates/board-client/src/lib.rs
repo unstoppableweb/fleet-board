@@ -593,6 +593,11 @@ impl Client {
         &self.welcome
     }
 
+    /// Returns the credential used for the handshake.
+    pub fn credential(&self) -> &Credential {
+        &self.options.credential
+    }
+
     /// Calls one manifest-supported typed protocol method.
     ///
     /// Methods absent from the daemon manifest fail locally with

@@ -4961,7 +4961,7 @@ fn mention_json_results_list_current_sources_and_unresolved_names() -> Result<()
 }
 
 #[test]
-fn web_links_require_a_human_and_use_that_humans_file() -> Result<()> {
+fn web_links_require_a_human_and_use_the_resolved_credential() -> Result<()> {
     let board = Board::new()?;
     board.json(&["agent", "register", "test"])?;
     board.json(&["agent", "register", "person", "--kind", "human"])?;
@@ -4996,6 +4996,24 @@ fn web_links_require_a_human_and_use_that_humans_file() -> Result<()> {
             .ends_with(&format!("/#token={}", token.trim())),
         "web token precedence failed"
     );
+    let file = board.home.path().join("agents/person.token");
+    fs::remove_file(&file)?;
+    let env_only = [("BOARD_REQUIRE_TOKEN_ENV", "1")];
+    let args = ["web", "--as", "person"];
+    for local_file in [None, Some(format!("{}_{}", "bat", "a".repeat(52)))] {
+        if let Some(local_file) = local_file {
+            fs::write(&file, local_file)?;
+        }
+        let out = board
+            .cli()
+            .with_identity_env(&args, None, Some(token.trim()), 0, &env_only)?;
+        assert!(
+            String::from_utf8(out.stdout)?
+                .trim_end()
+                .ends_with(&format!("/#token={}", token.trim())),
+            "web link has wrong credential"
+        );
+    }
     Ok(())
 }
 
@@ -9788,6 +9806,19 @@ fn no_save_register_and_rotate_omit_token_files() -> Result<()> {
     let ok: Value = serde_json::from_slice(&ok.stdout)?;
     assert_eq!(ok["agent"]["name"], "saved-agent");
 
+    let other_token = format!("{}_{}", "bat", "b".repeat(52));
+    fs::write(&token_path, &other_token)?;
+    let _ = board.cli().with_identity(
+        &["--json", "agent", "rotate-token", "--no-save"],
+        None,
+        Some(&new_token),
+        0,
+    )?;
+    assert!(
+        fs::read_to_string(&token_path).is_ok_and(|saved| saved == other_token),
+        "rotation must preserve a different credential"
+    );
+
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
@@ -10047,6 +10078,21 @@ fn fleet_session_id_records_client_session_and_logs_mismatch() -> Result<()> {
     assert_eq!(comment_items[0]["client_session"], "ses_actual_2");
     assert!(comment_items[1].get("client_session").is_none());
 
+    let reference = "unavailable reference";
+    let _ = board.cli().with_identity(
+        &["--json", "agent", "update", "--harness-ref", reference],
+        None,
+        Some(&token),
+        0,
+    )?;
+    let _ = board.cli().with_identity_env(
+        &["--json", "comment", "add", &task_id, "session check"],
+        None,
+        Some(&token),
+        0,
+        &[("FLEET_SESSION_ID", "ses_actual_2")],
+    )?;
+
     // Stop daemon and verify daemon log recorded actor.session_mismatch without
     // printing the bearer token.
     let _ = board
@@ -10062,6 +10108,13 @@ fn fleet_session_id_records_client_session_and_logs_mismatch() -> Result<()> {
         "expected actor.session_mismatch warning in boardd.log"
     );
     assert!(!log.contains(&token), "boardd.log holds the agent token");
+    assert!(log.lines().any(|line| {
+        line.contains("actor.session_mismatch") && line.contains("expected_session=<redacted>")
+    }));
+    assert!(
+        !log.contains(reference),
+        "boardd.log holds a harness reference"
+    );
 
     Ok(())
 }

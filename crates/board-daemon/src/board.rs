@@ -6534,10 +6534,10 @@ pub(crate) async fn check_session_mismatch(
         return;
     };
     if expected != session {
-        let expected_session = if board_core::holds_token(expected) {
-            "<redacted>"
-        } else {
+        let expected_session = if board_core::is_valid_client_session(expected) {
             expected
+        } else {
+            "<redacted>"
         };
         tracing::warn!(
             actor = %agent.id,

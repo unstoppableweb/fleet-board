@@ -94,6 +94,9 @@ pub(crate) fn path(home: &Path, name: &AgentName) -> PathBuf {
 }
 
 pub(crate) async fn exists(home: &Path, name: &AgentName) -> std::io::Result<bool> {
+    if require_token_env() {
+        return Ok(false);
+    }
     match tokio::fs::metadata(path(home, name)).await {
         Ok(metadata) => Ok(metadata.is_file()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
@@ -150,15 +153,26 @@ pub(crate) async fn resolve(home: &Path, selected: Option<&AgentName>) -> Result
         }
         found.ok_or(MissingIdentity)?
     };
-    let token = match tokio::fs::read_to_string(file).await {
-        Ok(token) if !token.trim().is_empty() => token.trim().to_owned(),
-        Ok(_) => return Err(MissingIdentity.into()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Err(MissingIdentity.into());
-        }
-        Err(error) => return Err(error).context("read agent credential file"),
-    };
-    Ok(Credential::Agent(token))
+    read_token_file(&file)
+        .await?
+        .map(Credential::Agent)
+        .ok_or_else(|| MissingIdentity.into())
+}
+
+pub(crate) async fn saved_token(home: &Path, name: &AgentName) -> Result<Option<String>> {
+    if require_token_env() {
+        return Ok(None);
+    }
+    read_token_file(&path(home, name)).await
+}
+
+async fn read_token_file(file: &Path) -> Result<Option<String>> {
+    match tokio::fs::read_to_string(file).await {
+        Ok(token) if !token.trim().is_empty() => Ok(Some(token.trim().to_owned())),
+        Ok(_) => Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).context("read agent credential file"),
+    }
 }
 
 /// Resolves a credential when exactly one local identity is available.
@@ -217,8 +231,10 @@ pub(crate) async fn save(home: &Path, name: &AgentName, token: String) -> Result
         temporary.write_all(token.as_bytes())?;
         temporary.write_all(b"\n")?;
         temporary.as_file().sync_all()?;
+        let directory = std::fs::File::open(directory)?;
+        directory.lock()?;
         temporary.persist(&file).map_err(|e| e.error)?;
-        std::fs::File::open(directory)?.sync_all()?;
+        directory.sync_all()?;
         Ok(file)
     })
     .await
@@ -226,19 +242,30 @@ pub(crate) async fn save(home: &Path, name: &AgentName, token: String) -> Result
     .context("save agent credential")
 }
 
-pub(crate) async fn remove(home: &Path, name: &AgentName) -> Result<bool> {
+pub(crate) async fn remove_matching(home: &Path, name: &AgentName, token: String) -> Result<()> {
+    if require_token_env() {
+        return Ok(());
+    }
     let file = path(home, name);
-    tokio::task::spawn_blocking(move || -> Result<bool> {
-        match std::fs::remove_file(&file) {
-            Ok(()) => {
-                if let Some(directory) = file.parent() {
-                    std::fs::File::open(directory)?.sync_all()?;
-                }
-                Ok(true)
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        let directory = file.parent().context("credential parent directory")?;
+        let directory = match std::fs::File::open(directory) {
+            Ok(directory) => directory,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error.into()),
+        };
+        // Share the lock with the atomic save.
+        directory.lock()?;
+        match std::fs::read_to_string(&file) {
+            Ok(saved) if saved.trim() == token => {
+                std::fs::remove_file(&file)?;
+                directory.sync_all()?;
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-            Err(error) => Err(error.into()),
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
         }
+        Ok(())
     })
     .await
     .context("credential removal task")?

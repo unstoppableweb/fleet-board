@@ -1602,7 +1602,7 @@ pub(crate) enum Agent {
         /// Print the new secret token; required when no local credential exists.
         #[arg(long)]
         print_token: bool,
-        /// Do not write a credential file; remove any existing local token file and print the new token once.
+        /// Print the new token once and remove any saved copy of the replaced token.
         #[arg(long)]
         no_save: bool,
     },

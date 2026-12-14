@@ -3422,6 +3422,27 @@ async fn management_client(
     Ok((client, target))
 }
 
+async fn saved_rotation_token(app: &App, name: &AgentName) -> Result<Option<String>> {
+    let Some(token) = identity::saved_token(&app.home, name).await? else {
+        return Ok(None);
+    };
+    let mut options = app.options(false, Credential::Agent(token.clone()));
+    options.unread = board_client::UnreadCount::default();
+    match Client::connect(options).await {
+        Ok(client)
+            if client
+                .welcome()
+                .agent
+                .as_ref()
+                .is_some_and(|a| &a.name == name) =>
+        {
+            Ok(Some(token))
+        }
+        Ok(_) | Err(ClientError::Unauthorized) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
 fn agent_lifetime(agent: &board_core::Agent) -> String {
     let parent = agent
         .parent
@@ -4011,7 +4032,7 @@ async fn agent_command(app: &App, command: Agent) -> Result<u8> {
                     }
                 }
             };
-            let local = if let Some(name) = &name {
+            let local = if !no_save && let Some(name) = &name {
                 identity::exists(&app.home, name).await?
             } else {
                 false
@@ -4022,6 +4043,17 @@ async fn agent_command(app: &App, command: Agent) -> Result<u8> {
                 )
                 .into());
             }
+            let replaced = if no_save
+                && !identity::require_token_env()
+                && let Some(name) = &name
+            {
+                match client.credential() {
+                    Credential::Agent(token) => Ok(Some(token.clone())),
+                    Credential::LocalAdmin => saved_rotation_token(app, name).await,
+                }
+            } else {
+                Ok(None)
+            };
             let result = client
                 .call::<RotateAgentTokenMethod>(RotateAgentTokenParams { agent })
                 .await?;
@@ -4046,10 +4078,17 @@ async fn agent_command(app: &App, command: Agent) -> Result<u8> {
                 eprintln!(
                     "board: the new token is not saved; pass BOARD_AGENT_TOKEN to the target session"
                 );
-                if let Err(error) = identity::remove(&app.home, &result.agent.name).await {
+                let cleanup = match replaced {
+                    Ok(Some(token)) => {
+                        identity::remove_matching(&app.home, &result.agent.name, token).await
+                    }
+                    Ok(None) => Ok(()),
+                    Err(error) => Err(error),
+                };
+                if let Err(error) = cleanup {
                     let file = identity::path(&app.home, &result.agent.name);
                     eprintln!(
-                        "board: warning: could not remove {}: {error:#}; the old file holds a dead token",
+                        "board: warning: could not check or remove {}: {error:#}. A dead token may remain",
                         file.display()
                     );
                 }
@@ -4121,18 +4160,15 @@ async fn web(app: &App) -> Result<u8> {
         ))
         .into());
     }
-    let token = tokio::fs::read_to_string(identity::path(&app.home, &agent.name))
-        .await
-        .map_err(|_| identity::MissingIdentity)?;
-    // Validate the credential that the browser will receive as well. A direct
-    // environment token can select an identity whose local file became stale.
-    Client::connect(app.options(true, Credential::Agent(token.trim().to_owned()))).await?;
+    let Credential::Agent(token) = client.credential() else {
+        return Err(identity::MissingIdentity.into());
+    };
     let base = client
         .daemon_info()
         .http_url
         .as_ref()
         .context("daemon has no HTTP URL")?;
-    let url = format!("{}/#token={}", base.trim_end_matches('/'), token.trim());
+    let url = format!("{}/#token={token}", base.trim_end_matches('/'));
     if app.json {
         println!("{}", json!({"url": url}));
     } else {
