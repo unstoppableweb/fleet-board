@@ -111,7 +111,7 @@ pub(super) async fn write(
         let check = LastCheck::hosted_or(
             watch.as_ref(),
             noted,
-            Redacted::Replay,
+            Redacted::Metadata,
             LastCheck::Credential,
         );
         response.extensions_mut().insert(check);

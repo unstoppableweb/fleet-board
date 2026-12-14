@@ -308,7 +308,8 @@ messages and enforces ownership.
   first-run writes (§5). Hosted wiki read, list and write replay watch the
   grant of their board. A reply whose watch ends before it leaves is HTTP
   410 `snapshot_required`, also for a move of an unrelated item on a board
-  that the agent reads; the client reads a new snapshot. A hosted download reads the watch of its own
+  that the agent reads; the client reads a new snapshot.
+  A hosted download reads the watch of its own
   attachment, which a delete of the attachment, its comment, item or board,
   or an end of the caller's grant ends; a delete elsewhere does not end it.
   Each hosted delivery claim and each attempt sets the payload's item names
@@ -2693,29 +2694,35 @@ generation right before they send:
   The last check answers in one order: a confirmed revocation or expiry
   (`unauthorized`, HTTP 401, with no `WWW-Authenticate` challenge on the
   RPC API; `/mcp` adds the challenge) first; then a hosted reply whose
-  watch ended (`snapshot_required`, HTTP 410); then the read-first `unavailable` of a
-  keyed replay whose stored result a delete removed, also while a
-  credential change is pending; then a credential change that is still
-  pending (the retryable pending-change `unavailable`); then the retryable
-  `unavailable` of a read that a delete overtook.
+  watch ended (`snapshot_required`, HTTP 410); then the read-first
+  `unavailable` of a keyed replay whose stored result a delete removed,
+  also while a credential change is pending; then a pending credential
+  change (the retryable pending-change `unavailable`);
+  then the retryable `unavailable` of a read that a delete overtook. An
+  `/mcp` JSON reply answers an ended grant (410) after a pending change.
   The table
   below gives what each class of method does when `started` changed.
-- **Hosted release decision.** A hosted RPC reply, keyed replay, wiki
-  reply and download chunk takes one decision within 5 s
+- **Hosted release decision.** A hosted RPC read, keyed replay, first-run
+  `read_messages`, wiki reply and download takes one decision within 5 s
   (`HOSTED_DECISION_BUDGET`, `crates/board-http/src/lib.rs`). It waits for
   a pending end of its watch and for a delete that began after its noted
   generation, then checks again with no await before the hand-off; a
   rollback runs the decision again. A decision that does not end in time
-  claims no delete: a read or a keyed replay gets the retryable
-  `unavailable`, and a first-run mutation the read-first `unavailable`
-  that says the change committed. An `/mcp` JSON reply does not wait: a
-  delete that began after its reads refuses it at once.
+  answers a confirmed refusal or expiry first and claims no delete: a
+  read gets the retryable `unavailable`, and a keyed replay the
+  read-first `unavailable` that says the change committed. A hosted wiki
+  write replay holds no stored text: only its watch and its credential
+  count. Every other reply (an `/mcp` JSON reply, another first-run
+  mutation, a local download, a local caller's reply) keeps the
+  immediate last check above.
 - **Hosted `read_messages`.** A first-run hosted `read_messages` reply
   checks its watch and a confirmed credential refusal. When a delete or an
-  access change withholds it, the answer is retryable (`unavailable` or
-  410) and is not counted as `rpc.first_run_reply_withheld`: the read
-  state is set, and the same `read_messages { ids }` reads the messages
-  again with a new check.
+  access change withholds it, the answer is retryable (`unavailable`, or
+  410 with `retryable: true`) and is not counted as
+  `rpc.first_run_reply_withheld`: the read state is set, and the same
+  `read_messages { ids }` reads the messages again with a new check.
+  `board inbox read --unread` sends the same ids once more after a
+  retryable answer, and prints them to stderr when that read fails too.
 - **First-run mutation replies.** The reply of an RPC mutation or an
   upload that commits (not a replay) gets its last check in the request
   guard too, after the guard's awaits. The check compares `started` with
@@ -2908,13 +2915,17 @@ a relay already received, are delivered copies.
 
 | RPC method class | Methods | When `started` changed after the noted generation |
 |---|---|---|
-| Read | every method that does not mutate, except the two below | in the handler: waits for the generation to settle and runs the read again (after three runs, a retryable `unavailable`); in the request guard: a retryable `unavailable` |
-| Keyed mutation, replayed | a mutation with an idempotency key (or a `create_item` key) whose result is a replay | waits for the generation to settle and reads the stored result again, which the delete rewrote, without running the request or a delete's erasure pass; when the stored result is gone or replaced, the read-first `unavailable` (`retryable: false`, `details.read_first`); in the request guard: the same read-first `unavailable` |
-| Mutation, first run | a mutation whose result comes from its own commit | never runs again; in the request guard, compared with the generation at the request's own commit: when it changed, the read-first `unavailable` that says the change committed; the eight methods whose replies hold no removable text are not checked (above) |
+| Read | every method that does not mutate, except the two below | in the handler: waits for the generation to settle and runs the read again (after three runs, a retryable `unavailable`); in the request guard: a retryable `unavailable` (hosted: after a wait for a rollback within 5 s, and past it with no delete claimed) |
+| Keyed mutation, replayed | a mutation with an idempotency key (or a `create_item` key) whose result is a replay | waits for the generation to settle and reads the stored result again, which the delete rewrote, without running the request or a delete's erasure pass; when the stored result is gone or replaced, the read-first `unavailable` (`retryable: false`, `details.read_first`); in the request guard: the same read-first `unavailable`, also past the 5 s budget of a hosted reply |
+| Mutation, first run | a mutation whose result comes from its own commit | never runs again; in the request guard, compared with the generation at the request's own commit: when it changed, the read-first `unavailable` that says the change committed; a hosted `read_messages` gets a retryable `unavailable`, and the same request reads its messages again; the eight methods whose replies hold no removable text are not checked (above) |
 | Upload, keyed replay | `PUT /api/v1/attachments` whose key replays | the read-first `unavailable` |
 | Upload, first run | `PUT /api/v1/attachments` that commits | as a first-run mutation |
 | Probe | `test_delivery` | not run again or stored for replay: the reply holds no stored text and gets only the last credential check |
 | Shutdown | `shutdown` | not run again: the reply holds no stored text and gets no last check |
+
+In every class a hosted reply whose watch ended gets 410 `snapshot_required`
+after a confirmed refusal or expiry (retryable for a first-run
+`read_messages`).
 
 No search index holds comment text: `find_items` and `query_items` search
 titles, fields and other item data, never comments, and there is no FTS

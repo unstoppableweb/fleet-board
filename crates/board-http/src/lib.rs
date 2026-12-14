@@ -930,6 +930,8 @@ enum Redacted {
     /// A first-run `read_messages`: its read state is set, and the same
     /// request reads the messages again with a new check.
     Messages,
+    /// A reply with no stored text: only its watch and credential count.
+    Metadata,
 }
 
 impl LastCheck {
@@ -973,30 +975,151 @@ const fn first_run_unchecked(body: &RequestBody) -> bool {
     )
 }
 
-/// Runs `check` right before the reply goes to hyper: one
-/// [`verify_before_release`] within [`HOSTED_DECISION_BUDGET`]. A download
-/// first reads its attachment row (or, hosted, its grant) in that budget.
+/// Runs `check`: an error when a delete or purge began after its generation
+/// was noted, when the downloaded attachment is gone, or when the caller's
+/// credential was revoked. For hosted downloads, the row read follows the
+/// credential lookup. The synchronous checks come last in both modes.
 async fn last_check(
     state: &HttpState,
     identity: Option<&Authenticated>,
     check: LastCheck,
 ) -> Result<(), ApiError> {
+    if matches!(
+        check,
+        LastCheck::Hosted { .. }
+            | LastCheck::Download {
+                membership: Some(_),
+                ..
+            }
+    ) {
+        return hosted_last_check(state, identity, check).await;
+    }
     let store = state.board.store();
-    let deadline = tokio::time::Instant::now() + HOSTED_DECISION_BUDGET;
-    match &check {
+    let generation = match check {
         LastCheck::Download {
+            generation,
             attachment,
-            membership: None,
-            ..
+            ref membership,
         } => {
-            let actor = identity.map_or(ActorRef::LocalAdmin, Authenticated::actor);
-            state.board.read_attachment(*attachment, &actor).await?;
+            if membership.is_none() {
+                let actor = identity.map_or(ActorRef::LocalAdmin, Authenticated::actor);
+                state.board.read_attachment(attachment, &actor).await?;
+                if let Some(gate) = &state.egress {
+                    gate.row_held().await;
+                }
+                if let Some(authentication) = identity {
+                    state.board.still_valid(authentication).await?;
+                }
+            }
+            // A hosted download reads its attachment's own watch, which a
+            // delete of the attachment, its comment, item or board, or an
+            // end of the caller's grant ends; a delete elsewhere does not.
+            membership.is_none().then_some(generation)
+        }
+        LastCheck::Reply(generation)
+        | LastCheck::Replay(generation)
+        | LastCheck::Hosted {
+            noted: generation, ..
+        } => Some(generation),
+        LastCheck::Credential => None,
+        LastCheck::Mcp { generation, .. } => {
+            identity.ok_or_else(|| ApiError::unauthorized("an agent token is required"))?;
+            generation
+        }
+        LastCheck::Committed { expected, method } => {
+            if store.redaction_generation().started == expected {
+                return Ok(());
+            }
+            let count = FIRST_RUN_WITHHELD.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            // The method name and a count only: no text and no ids.
+            tracing::warn!(method, count, "rpc.first_run_reply_withheld");
             if let Some(gate) = &state.egress {
-                gate.row_held().await;
+                gate.first_run_withheld();
             }
-            if let Some(authentication) = identity {
-                state.board.still_valid(authentication).await?;
-            }
+            return Err(board_daemon::board::first_run_reply_withheld());
+        }
+    };
+    // One answer order (ARCHITECTURE §5): confirmed revocation or expiry
+    // (401), read-first for a keyed replay whose stored result a delete
+    // removed, retryable 503 for a pending or unknown credential change,
+    // then a reply that a delete overtook.
+    if let Some(gate) = &state.egress {
+        gate.at_credential_read().await;
+    }
+    // A pending grant end is waited for before the checks below, which read
+    // the credential and the redaction generation after its outcome.
+    if let LastCheck::Hosted {
+        visibility: membership,
+        ..
+    }
+    | LastCheck::Mcp {
+        membership: Some(membership),
+        ..
+    } = &check
+    {
+        let _ = membership.revoked().await;
+    }
+    let (refused, pending) = credential_answers(&check, identity);
+    if let Some(refusal) = refused {
+        return Err(refusal);
+    }
+    // A reply that holds no stored data needs no redaction compare.
+    let overtaken =
+        generation.is_some_and(|generation| store.redaction_generation().started != generation);
+    let replay = matches!(
+        check,
+        LastCheck::Replay(_) | LastCheck::Mcp { replay: true, .. }
+    );
+    if overtaken && replay {
+        return Err(board_daemon::board::stored_result_gone());
+    }
+    if let Some(pending) = pending {
+        return Err(pending);
+    }
+    let event_membership = match check {
+        LastCheck::Hosted {
+            visibility: membership,
+            ..
+        } => Some(membership),
+        LastCheck::Mcp { membership, .. } => membership,
+        _ => None,
+    };
+    // No await from here: a grant end that began after the wait above
+    // counts as an end.
+    if event_membership.is_some_and(|watch| !watch.is_open()) {
+        return Err(ApiError::snapshot_required(
+            "board access changed; read a new snapshot",
+        ));
+    }
+    if overtaken {
+        return Err(ApiError::unavailable(
+            "a delete committed while the reply was prepared; send the request again",
+            true,
+        ));
+    }
+    Ok(())
+}
+
+/// The last check of a hosted reply or download: one
+/// [`verify_before_release`] within [`HOSTED_DECISION_BUDGET`]. A download
+/// first checks its grant in that budget.
+async fn hosted_last_check(
+    state: &HttpState,
+    identity: Option<&Authenticated>,
+    check: LastCheck,
+) -> Result<(), ApiError> {
+    let deadline = tokio::time::Instant::now() + HOSTED_DECISION_BUDGET;
+    // A hosted download reads its attachment's own watch, which a delete of
+    // the attachment, its comment, item or board, or an end of the
+    // caller's grant ends; a delete elsewhere does not.
+    let (noted, visibility, redacted) = match &check {
+        LastCheck::Hosted {
+            noted,
+            visibility,
+            redacted,
+        } => {
+            let text = !matches!(redacted, Redacted::Metadata);
+            (text.then_some(*noted), visibility, *redacted)
         }
         LastCheck::Download {
             membership: Some(grant),
@@ -1004,108 +1127,58 @@ async fn last_check(
         } => {
             let auth =
                 identity.ok_or_else(|| ApiError::unauthorized("an agent token is required"))?;
-            tokio::time::timeout_at(deadline, check_download_grant(state, auth, grant, deadline))
+            let checked = check_download_grant(state, auth, grant, deadline);
+            tokio::time::timeout_at(deadline, checked)
                 .await
                 .map_err(|_| download_grant_busy())??;
+            let watch = grant.watch.get().ok_or_else(download_grant_busy)?;
+            (None, watch, Redacted::Read)
         }
-        LastCheck::Mcp { .. } => {
-            identity.ok_or_else(|| ApiError::unauthorized("an agent token is required"))?;
-        }
-        _ => {}
-    }
+        _ => return Ok(()),
+    };
     if let Some(gate) = &state.egress {
         gate.at_credential_read().await;
     }
-    // A hosted download reads its attachment's own watch, which a delete of
-    // the attachment, its comment, item or board, or an end of the
-    // caller's grant ends; a delete elsewhere does not.
-    let (noted, visibility) = match &check {
-        LastCheck::Reply(noted)
-        | LastCheck::Replay(noted)
-        | LastCheck::Committed {
-            expected: noted, ..
-        } => (Some(*noted), None),
-        LastCheck::Download {
-            membership: Some(grant),
-            ..
-        } => (
-            None,
-            Some(grant.watch.get().ok_or_else(download_grant_busy)?),
-        ),
-        LastCheck::Download { generation, .. } => (Some(*generation), None),
-        LastCheck::Hosted {
-            noted, visibility, ..
-        } => (Some(*noted), Some(visibility)),
-        LastCheck::Credential => (None, None),
-        LastCheck::Mcp {
-            generation,
-            membership,
-            ..
-        } => (*generation, membership.as_ref()),
-    };
-    let visibility = visibility.map(AsRef::as_ref);
-    // An `/mcp` JSON reply compares the generation at once: a delete that
-    // began after its reads refuses it.
-    let settle = !matches!(check, LastCheck::Mcp { .. });
+    let store = state.board.store();
+    let watches = [visibility.as_ref()];
+    let answers = || credential_answers(&check, identity);
     let release = verify_before_release(
         store.as_ref(),
-        visibility.as_slice(),
+        &watches,
         noted,
         None,
-        settle,
-        || credential_answers(&check, identity),
+        true,
+        answers,
         deadline,
-    )
-    .await;
+    );
     // One answer order (ARCHITECTURE §5): confirmed revocation or expiry
     // (401), a changed visibility (410), read-first for a keyed replay whose
-    // stored result a delete removed, a withheld first-run reply, then a
-    // retryable 503. A decision past its deadline claims no delete.
-    let replay = matches!(
-        check,
-        LastCheck::Replay(_)
-            | LastCheck::Mcp { replay: true, .. }
-            | LastCheck::Hosted {
-                redacted: Redacted::Replay,
-                ..
-            }
-    );
-    let first_run = match check {
-        LastCheck::Committed { method, .. } => Some(method),
-        _ => None,
-    };
-    match release {
+    // stored result a delete removed or whose decision ended past its
+    // deadline, then a retryable 503 that claims no delete past it.
+    let replay = matches!(redacted, Redacted::Replay);
+    match release.await {
         ReleaseDecision::Allow(_) => Ok(()),
         ReleaseDecision::Refused(error) => Err(error),
-        ReleaseDecision::VisibilityChanged => Err(ApiError::snapshot_required(
-            "board access changed; read a new snapshot",
-        )),
-        ReleaseDecision::DeadlineExceeded => Err(match first_run {
-            Some(_) => ApiError::read_first(
-                "the change committed, but its reply was not released in time; \
-                 read the current state, and do not send this request again as it is",
-            ),
-            None => ApiError::unavailable(
-                "the reply was not released in time; send the request again",
-                true,
-            ),
-        }),
-        ReleaseDecision::Redacted if replay => Err(board_daemon::board::stored_result_gone()),
-        ReleaseDecision::Redacted => {
-            let Some(method) = first_run else {
-                return Err(ApiError::unavailable(
-                    "a delete committed while the reply was prepared; send the request again",
-                    true,
-                ));
-            };
-            let count = FIRST_RUN_WITHHELD.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-            // The method name and a count only: no text and no ids.
-            tracing::warn!(method, count, "rpc.first_run_reply_withheld");
-            if let Some(gate) = &state.egress {
-                gate.first_run_withheld();
-            }
-            Err(board_daemon::board::first_run_reply_withheld())
+        ReleaseDecision::VisibilityChanged => {
+            let mut error =
+                ApiError::snapshot_required("board access changed; read a new snapshot");
+            // The same `read_messages` reads its messages again.
+            error.retryable = matches!(redacted, Redacted::Messages);
+            Err(error)
         }
+        ReleaseDecision::DeadlineExceeded if replay => Err(ApiError::read_first(
+            "the change committed, but its reply was not released in time; \
+             read the current state, and do not send this request again as it is",
+        )),
+        ReleaseDecision::DeadlineExceeded => Err(ApiError::unavailable(
+            "the reply was not released in time; send the request again",
+            true,
+        )),
+        ReleaseDecision::Redacted if replay => Err(board_daemon::board::stored_result_gone()),
+        ReleaseDecision::Redacted => Err(ApiError::unavailable(
+            "a delete committed while the reply was prepared; send the request again",
+            true,
+        )),
     }
 }
 
@@ -1114,6 +1187,7 @@ async fn last_check(
 const HOSTED_DECISION_BUDGET: Duration = Duration::from_secs(5);
 
 /// The outcome of [`verify_before_release`].
+#[derive(Debug)]
 enum ReleaseDecision<'a> {
     /// The reply or chunk may leave, with the credential decision when the
     /// check took it. No await may come between this and the hand-off.
@@ -1152,14 +1226,14 @@ async fn verify_before_release<'a>(
     let refused_or = |other| credential().0.map_or(other, ReleaseDecision::Refused);
     loop {
         if past() {
-            return ReleaseDecision::DeadlineExceeded;
+            return refused_or(ReleaseDecision::DeadlineExceeded);
         }
         if let Some(watch) = visibility.iter().find(|watch| !watch.is_open()) {
             let ended = tokio::time::timeout_at(deadline, watch.revoked()).await;
             // A timeout polls its future first: an outcome that came past
             // the deadline is no outcome.
             if past() {
-                return ReleaseDecision::DeadlineExceeded;
+                return refused_or(ReleaseDecision::DeadlineExceeded);
             }
             if ended == Ok(true) {
                 return refused_or(ReleaseDecision::VisibilityChanged);
@@ -1172,7 +1246,7 @@ async fn verify_before_release<'a>(
             }
             match unredacted_since(store, before, deadline).await {
                 Some(after) => noted = Some(after),
-                None if past() => return ReleaseDecision::DeadlineExceeded,
+                None if past() => return refused_or(ReleaseDecision::DeadlineExceeded),
                 None => return refused_or(ReleaseDecision::Redacted),
             }
             continue;
@@ -1181,7 +1255,7 @@ async fn verify_before_release<'a>(
             Some(lock) => {
                 let left = deadline.saturating_duration_since(tokio::time::Instant::now());
                 let Some(decision) = lock.decide(left).await else {
-                    return ReleaseDecision::DeadlineExceeded;
+                    return refused_or(ReleaseDecision::DeadlineExceeded);
                 };
                 Some(decision)
             }
@@ -1190,7 +1264,7 @@ async fn verify_before_release<'a>(
         // The final barrier: no await from here to the hand-off. A pending
         // credential answer comes after a redaction or a visibility change.
         if past() {
-            return ReleaseDecision::DeadlineExceeded;
+            return refused_or(ReleaseDecision::DeadlineExceeded);
         }
         let (refused, pending) = credential();
         if let Some(error) = refused {
@@ -2550,25 +2624,17 @@ pub mod test_support {
     pub use super::{needs_credential_recheck, presence_error_chunk};
 
     /// Runs the release decision of a reply noted at `noted` with no watch,
-    /// and names it: `allow`, `refused`, `visibility`, `redacted` or
-    /// `deadline`.
+    /// and names it (`Redacted`, `Refused(..)`, ...).
     pub async fn release_decision(
         store: &dyn board_store::Store,
         noted: u64,
         credential: impl Fn() -> (Option<super::ApiError>, Option<super::ApiError>),
-    ) -> &'static str {
-        use super::ReleaseDecision as Decision;
+    ) -> String {
         let deadline = tokio::time::Instant::now() + super::HOSTED_DECISION_BUDGET;
         let noted = Some(noted);
-        match super::verify_before_release(store, &[], noted, None, true, credential, deadline)
-            .await
-        {
-            Decision::Allow(_) => "allow",
-            Decision::Refused(_) => "refused",
-            Decision::VisibilityChanged => "visibility",
-            Decision::Redacted => "redacted",
-            Decision::DeadlineExceeded => "deadline",
-        }
+        let decision =
+            super::verify_before_release(store, &[], noted, None, true, credential, deadline);
+        format!("{:?}", decision.await)
     }
 
     /// The task wait's backoff after a stopped read, with `deadline` as the

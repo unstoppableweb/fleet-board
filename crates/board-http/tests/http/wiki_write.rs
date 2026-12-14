@@ -753,7 +753,8 @@ async fn create_replace_and_append_use_guarded_keyed_writes() -> TestResult {
 }
 
 /// A hosted wiki read, list or keyed write replay whose board grant ends
-/// in the request guard answers 410 `snapshot_required`.
+/// in the request guard answers 410 `snapshot_required`. A delete of other
+/// text leaves a write replay, which holds no stored text, as it is.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hosted_wiki_replies_check_the_grant_at_release() -> TestResult {
     let (gate, _queued) = board_http::test_support::EgressGate::new();
@@ -769,7 +770,7 @@ async fn hosted_wiki_replies_check_the_grant_at_release() -> TestResult {
     let keyed = || create(&board, "page.md").header(KEY, "guarded-create");
     send_write(&harness, keyed().header("Authorization", &bearer), b"one").await?;
     let list = format!("/api/v1/wiki/pages?board={board}");
-    for case in ["read", "list", "replay"] {
+    for case in ["read", "list", "replay", "kept"] {
         let (request, body) = match case {
             "read" => (read(&board, "page.md"), ""),
             "list" => (Request::get(&list).header("Host", "localhost"), ""),
@@ -780,12 +781,23 @@ async fn hosted_wiki_replies_check_the_grant_at_release() -> TestResult {
         let (held, release) = gate.hold_next_guard();
         let revoke = async {
             tokio::time::timeout(Duration::from_secs(10), held).await??;
-            membership("remove_member").await?;
+            if case == "kept" {
+                board_store_sqlite::test_support::advance_redaction_generation(&harness.sqlite);
+            } else {
+                membership("remove_member").await?;
+            }
             let _ = release.send(());
             TestResult::Ok(())
         };
         let (response, revoked) = tokio::join!(harness.uds(request), revoke);
         revoked?;
+        if case == "kept" {
+            assert_eq!(
+                reply(response?, StatusCode::OK).await?["result"]["replayed"],
+                true
+            );
+            continue;
+        }
         let error = reply(response?, StatusCode::GONE).await?;
         assert_eq!(error["error"]["code"], "snapshot_required", "{case}");
         membership("add_member").await?;
