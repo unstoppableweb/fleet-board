@@ -790,11 +790,18 @@ impl EgressGate {
                     // grant end.
                     let deadline = tokio::time::Instant::now() + wait;
                     let _decision = loop {
-                        let Some(decision) = credential.decide(wait).await else {
+                        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+                        if left.is_zero() {
+                            return (frame, Verdict::End);
+                        }
+                        let Some(decision) = credential.decide(left).await else {
                             return (frame, Verdict::End);
                         };
                         if let Some(hold) = &checkpoint {
                             hold.at_decision().await;
+                        }
+                        if tokio::time::Instant::now() >= deadline {
+                            return (frame, Verdict::End);
                         }
                         if credential.unknowns() != unknowns {
                             return (frame, Verdict::End);

@@ -367,7 +367,14 @@ fn granted_item(
 /// target's notice gets no title), and no names otherwise. In summary mode,
 /// the summary of the newest message is read again from its inbox row when
 /// `member` holds a grant on its item's current board and on the board that
-/// the message names, and is left out otherwise.
+/// the message names, and is left out otherwise. A notice whose text names
+/// a second board (`NAMES_TWO_BOARDS`) has no summary.
+/// The notice topics whose text can name a task or board other than the
+/// one in the message reference: a duplicate notice names its counterpart,
+/// a move notice its source and target boards, and an overflow digest the
+/// tasks of many boards.
+const NAMES_TWO_BOARDS: [Topic; 3] = [Topic::Duplicate, Topic::Board, Topic::Overflow];
+
 pub(crate) fn scope_item_names(
     conn: &Connection,
     payload: &mut DeliveryPayload,
@@ -391,6 +398,12 @@ pub(crate) fn scope_item_names(
     let Some(newest) = payload.messages.last().filter(|_| summary_mode) else {
         return Ok(());
     };
+    if newest
+        .topic
+        .is_some_and(|topic| NAMES_TWO_BOARDS.contains(&topic))
+    {
+        return Ok(());
+    }
     let reference = newest.reference.clone().unwrap_or_default();
     let item_granted = match reference.item {
         Some(item) => granted_item(conn, item, member)?.is_some(),

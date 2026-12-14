@@ -966,10 +966,10 @@ async fn last_check(
                     state.board.still_valid(authentication).await?;
                 }
             }
-            // A hosted download checks the generation too, after its grant
-            // wait and before the headers: a delete that began meanwhile
-            // gives the retryable answer.
-            Some(generation)
+            // A hosted download reads its attachment's own watch, which a
+            // delete of the attachment, its comment, item or board, or an
+            // end of the caller's grant ends; a delete elsewhere does not.
+            membership.is_none().then_some(generation)
         }
         LastCheck::Reply(generation)
         | LastCheck::Replay(generation)
@@ -1418,12 +1418,11 @@ async fn download_attachment(
                     if let Some(gate) = &gate {
                         gate.at_body_read().await;
                     }
-                    // The grant wait comes first: the credential, expiry and
-                    // redaction checks read their state after its outcome.
+                    // The watch wait comes first: the credential and expiry
+                    // checks read their state after its outcome.
                     return grant.valid().await
                         && authentication.refusal().is_none()
-                        && !mcp::expired(authentication.agent.expires_at)
-                        && store.redaction_generation().started == generation;
+                        && !mcp::expired(authentication.agent.expires_at);
                 }
                 store.redaction_generation().started == generation
             }

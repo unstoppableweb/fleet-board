@@ -295,14 +295,18 @@ messages and enforces ownership.
   hosted download or event read marks its watch pending before the commit;
   a read that checks the watch meanwhile waits for the outcome, so a
   committed end stops it and a rolled-back write ends no read. After the
-  wait the read checks the credential, its expiry and the redaction
-  generation again; an MCP frame waits without the credential decision and
-  decides again; it waits for one or more rollbacks within one budget. A
-  hosted download checks the redaction generation before its headers too.
+  wait the read checks the credential and its expiry again, and an event
+  reply also the redaction generation; an MCP frame waits without the credential decision and
+  decides again; it waits for one or more rollbacks within one budget and
+  hands off no frame past it. A hosted download reads the watch of its own
+  attachment, which a delete of the attachment, its comment, item or board,
+  or an end of the caller's grant ends; a delete elsewhere does not end it.
   Each hosted delivery claim and each attempt sets the payload's item names
   from the items' current boards and titles, or leaves them out without a
   grant, and reads a summary from the newest message's inbox row only with
-  a grant on its item's current board and on the board it names. A watch on the recipient's grants and
+  a grant on its item's current board and on the board it names. A
+  duplicate notice, a move notice and an overflow digest, whose text can
+  name a second board, have no hosted summary. A watch on the recipient's grants and
   on the boards of those items, registered before these reads and the
   fleet mention preview, makes an attempt stale when a grant ends or an
   item moves. A membership removal also removes the board watch. Hosted
@@ -2777,10 +2781,12 @@ generation right before they send:
   generation is a retryable `unavailable`.
   Hosted downloads register a watch for the caller, board, item and
   attachment before the final credential and membership reads. Relevant
-  writes flag the watch before they commit. If the flag changes during
-  those reads, the download checks access again before handing off headers.
-  After handoff, each chunk checks the flag in memory. A flagged watch or
-  revoked credential ends the body before the next chunk. Local downloads
+  writes mark the watch pending before they commit and settle it after the
+  commit or the rollback. If the watch changes during those reads, the
+  download checks access again before handing off headers. After handoff,
+  each chunk waits for a pending watch, then checks it, the credential and
+  its expiry. A committed end or a revoked credential ends the body before
+  the next chunk. Local downloads
   still use the redaction generation for each chunk.
 - **Delivery payloads.** The delivery worker notes `finished` before it
   claims a batch, and while `started` differs it reloads the frozen payload

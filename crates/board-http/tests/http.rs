@@ -3781,18 +3781,31 @@ async fn hosted_event_reply_checks_credential_and_redaction_after_a_pending_gran
 }
 
 /// A hosted MCP event frame that meets a pending grant end at its last
-/// check waits for the outcome without the credential decision. After one
-/// or two rollbacks the frame goes out and the stream is open; after a
-/// commit, or a redaction that began during the wait, the stream ends.
+/// check waits for the outcome without the credential decision, within one
+/// budget. After one or two rollbacks the frame goes out and the stream is
+/// open; after a commit, a redaction that began during the wait, or a new
+/// decision that ends past the budget, the stream ends.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hosted_mcp_frame_waits_for_a_pending_grant_end() -> TestResult {
-    for outcome in ["rollback", "two rollbacks", "commit", "redaction"] {
+    let budget = Duration::from_secs(2);
+    let tuning = board_http::test_support::McpTuning {
+        credential_wait: budget,
+        ..board_http::test_support::McpTuning::default()
+    };
+    let outcomes = [
+        "rollback",
+        "two rollbacks",
+        "past the budget",
+        "commit",
+        "redaction",
+    ];
+    for outcome in outcomes {
         let (gate, _queued) = board_http::test_support::EgressGate::new();
         let h = Harness::start_gated(
             None,
             None,
             "127.0.0.1:0",
-            McpMode::Events,
+            McpMode::EventsTuned(tuning),
             Some(Arc::clone(&gate)),
             true,
         )
@@ -3817,7 +3830,8 @@ async fn hosted_mcp_frame_waits_for_a_pending_grant_end() -> TestResult {
             json!({"method":"remove_member","params":{"board":"granted","agent":"event-reader"}});
         let steps = async {
             tokio::task::spawn_blocking(move || at_hold.recv_timeout(handoff)).await??;
-            let again = (outcome == "two rollbacks").then(|| gate.pause_next_decision());
+            let again = (outcome == "two rollbacks" || outcome == "past the budget")
+                .then(|| gate.pause_next_decision());
             let _ = release.send(());
             tokio::time::sleep(Duration::from_millis(200)).await;
             if outcome == "redaction" {
@@ -3825,9 +3839,16 @@ async fn hosted_mcp_frame_waits_for_a_pending_grant_end() -> TestResult {
             }
             writer.send(())?;
             if let Some((checked, release)) = again {
+                tokio::time::timeout(handoff, checked).await??;
+                if outcome == "past the budget" {
+                    // The frame decides again after the rollback, and holds
+                    // that decision past its budget: the frame ends.
+                    tokio::time::sleep(budget).await;
+                    let _ = release.send(());
+                    return TestResult::Ok(());
+                }
                 // The frame decides again after the first rollback; a second
                 // grant end is pending at that decision and rolls back too.
-                tokio::time::timeout(handoff, checked).await??;
                 board_store_sqlite::test_support::fail_next_revoking_commit(&h.sqlite);
                 let (at_hold, writer) =
                     board_store_sqlite::test_support::hold_next_revoking_commit(&h.sqlite);
@@ -6939,15 +6960,56 @@ async fn hosted_direct_board_reads_and_downloads_require_membership() -> TestRes
     );
 
     setup("add_member", membership("z-shared")).await?;
-    let root = json!({"item":"z-shared#1","body":"Deleted comment"});
-    let root = h.fixture_rpc("add_comment", root).await?;
-    let root = root["result"]["comment"]["id"].clone();
-    let doomed = root.as_str().ok_or("missing comment id")?;
-    let doomed = upload_to_comment(&h, "z-shared#1", doomed, "d.txt", download_bytes.clone());
-    let doomed = format!("/api/v1/attachments/{}/content", doomed.await?);
-    let delete = setup("delete_comment", json!({"comment":root}));
-    let (body, _) = download_during(&h, &gate, &doomed, token, delete).await?;
-    assert!(body.is_none(), "a comment delete left the download running");
+    let full = download_bytes.len();
+    let mut own = Vec::new();
+    for body in ["Deleted comment", "Rolled-back comment"] {
+        let added = json!({"item":"z-shared#1","body":body});
+        let added = h.fixture_rpc("add_comment", added).await?;
+        let id = added["result"]["comment"]["id"]
+            .as_str()
+            .ok_or("missing comment id")?;
+        let bytes = download_bytes.clone();
+        let attachment = upload_to_comment(&h, "z-shared#1", id, "d.txt", bytes).await?;
+        own.push((
+            id.to_owned(),
+            format!("/api/v1/attachments/{attachment}/content"),
+        ));
+    }
+    let mut elsewhere = Vec::new();
+    for body in ["Unrelated comment", "Unrelated early comment"] {
+        let added = json!({"item":"a-private#1","body":body});
+        elsewhere
+            .push(h.fixture_rpc("add_comment", added).await?["result"]["comment"]["id"].clone());
+    }
+    // A delete on a board without a grant for the reader ends no download.
+    let delete = setup("delete_comment", json!({"comment":elsewhere[0]}));
+    let (_, total, _) = download_during(&h, &gate, &path, token, delete).await?;
+    assert_eq!(total, full, "a delete elsewhere cut the download");
+    let (row, row_release) = gate.hold_next_row();
+    let before_headers = async {
+        tokio::time::timeout(handoff, row).await??;
+        setup("delete_comment", json!({"comment":elsewhere[1]})).await?;
+        let _ = row_release.send(());
+        TestResult::Ok(())
+    };
+    let (response, stepped) = tokio::join!(download(), before_headers);
+    stepped?;
+    let response = response?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response.into_body().collect().await?.to_bytes();
+    assert_eq!(
+        body, download_bytes,
+        "a delete elsewhere stopped the headers"
+    );
+    // A delete of the attachment's own comment that rolls back ends nothing;
+    // one that commits stops the download at the held chunk.
+    let rollback = json!({"method":"delete_comment","params":{"comment":own[1].0}});
+    let none = async { TestResult::Ok(()) };
+    let sent = download_across_pending(&h, &gate, &own[1].1, token, rollback, none).await?;
+    assert_eq!(sent.1, full, "a rolled-back delete cut the download");
+    let delete = setup("delete_comment", json!({"comment":own[0].0}));
+    let (first, total, _) = download_during(&h, &gate, &own[0].1, token, delete).await?;
+    assert_eq!(first, total, "a chunk went out after the comment delete");
     let rolled_back = async {
         board_store_sqlite::test_support::fail_next_revoking_commit(&h.sqlite);
         let remove = json!({"method":"remove_member","params":membership("z-shared")});
@@ -6955,8 +7017,8 @@ async fn hosted_direct_board_reads_and_downloads_require_membership() -> TestRes
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
         TestResult::Ok(())
     };
-    let (body, ()) = download_during(&h, &gate, &path, token, rolled_back).await?;
-    assert_eq!(body, Some(download_bytes.clone()));
+    let (_, total, ()) = download_during(&h, &gate, &path, token, rolled_back).await?;
+    assert_eq!(total, full, "a rolled-back grant removal cut the download");
     let remove = || json!({"method":"remove_member","params":membership("z-shared")});
     let expires_at = set_agent_expiry(&h, "scope-reader", Some(1_500)).await?;
     let expiry = async {
@@ -6974,42 +7036,14 @@ async fn hosted_direct_board_reads_and_downloads_require_membership() -> TestRes
         TestResult::Ok(())
     };
     let sent = download_across_pending(&h, &gate, &path, token, remove(), redaction).await?;
-    assert_eq!(sent.0, sent.1, "a chunk went out after a redaction began");
-    // A redaction that begins during the grant wait before the headers gives
-    // the retryable answer, with no headers of the file.
-    let (row, row_release) = gate.hold_next_row();
-    let before_headers = async {
-        tokio::time::timeout(handoff, row).await??;
-        board_store_sqlite::test_support::fail_next_revoking_commit(&h.sqlite);
-        let (at_hold, writer) =
-            board_store_sqlite::test_support::hold_next_revoking_commit(&h.sqlite);
-        let steps = async {
-            tokio::task::spawn_blocking(move || at_hold.recv_timeout(handoff)).await??;
-            let _ = row_release.send(());
-            tokio::time::sleep(Duration::from_millis(200)).await;
-            board_store_sqlite::test_support::advance_redaction_generation(&h.sqlite);
-            writer.send(())?;
-            TestResult::Ok(())
-        };
-        let (removed, stepped) = tokio::join!(h.rpc_as(false, None, remove()), steps);
-        stepped?;
-        assert_eq!(removed?.0, StatusCode::SERVICE_UNAVAILABLE);
-        TestResult::Ok(())
-    };
-    let (response, stepped) = tokio::join!(download(), before_headers);
-    stepped?;
-    let response = response?;
-    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-    let reply: Value = serde_json::from_slice(&response.into_body().collect().await?.to_bytes())?;
-    assert_eq!(reply["error"]["code"], "unavailable");
-    assert_eq!(reply["error"]["retryable"], true);
+    assert_eq!(sent.1, full, "a redaction elsewhere cut the download");
     let rotate = read("rotate_agent_token", json!({}));
-    let (body, rotated) = download_during(&h, &gate, &path, token, rotate).await?;
-    assert!(body.is_none(), "a token rotation left the download running");
+    let (first, total, rotated) = download_during(&h, &gate, &path, token, rotate).await?;
+    assert_eq!(first, total, "a chunk went out after the token rotation");
     let token = rotated["result"]["token"].as_str().ok_or("missing token")?;
     let disable = setup("disable_agent", json!({"agent":"scope-reader"}));
-    let (body, _) = download_during(&h, &gate, &path, token, disable).await?;
-    assert!(body.is_none(), "a disable left the download running");
+    let (first, total, _) = download_during(&h, &gate, &path, token, disable).await?;
+    assert_eq!(first, total, "a chunk went out after the disable");
     h.finish().await
 }
 
@@ -7091,15 +7125,15 @@ async fn body_len_fails_on_a_stalled_body() -> TestResult {
 }
 
 /// Downloads `path` with `token` and runs `change` between two hosted body
-/// chunks. Returns the whole body, or `None` when the download ends early,
-/// and the value of `change`.
+/// chunks. Returns the bytes of the first chunk, the bytes of the whole
+/// download, and the value of `change`.
 async fn download_during<T>(
     h: &Harness,
     gate: &board_http::test_support::EgressGate,
     path: &str,
     token: &str,
     change: impl std::future::Future<Output = TestResult<T>>,
-) -> TestResult<(Option<Bytes>, T)> {
+) -> TestResult<(usize, usize, T)> {
     let handoff = Duration::from_secs(10);
     let bearer = format!("Bearer {token}");
     let (held, release) = gate.hold_next_body_read();
@@ -7119,15 +7153,13 @@ async fn download_during<T>(
         .await?
         .ok_or("missing first attachment frame")??
         .into_data()
-        .map_err(|_| "missing first attachment bytes")?;
+        .map_err(|_| "missing first attachment bytes")?
+        .len();
     tokio::time::timeout(handoff, next).await??;
     let value = change.await?;
     let _ = resume.send(());
-    let rest = tokio::time::timeout(handoff, body.collect()).await?;
-    let whole = rest
-        .ok()
-        .map(|rest| [first, rest.to_bytes()].concat().into());
-    Ok((whole, value))
+    let total = first + body_len(&mut body, handoff).await?;
+    Ok((first, total, value))
 }
 
 async fn assert_hidden_query_references(h: &Harness, token: &str) -> TestResult {

@@ -60,20 +60,8 @@ async fn queue_notices(
     titles: &[(BoardId, &str)],
     content: DeliveryContent,
 ) -> CaseResult<Vec<ItemId>> {
-    let channel = DeliveryChannelRegistration::Exec {
-        argv: vec!["/unused/test-relay".to_owned()],
-        cwd: None,
-        timeout_secs: 30,
-        env: vec![],
-        content,
-        escalate_to: None,
-    };
-    let patch = AgentPatch {
-        delivery_channels: Some(vec![channel]),
-        ..AgentPatch::default()
-    };
     let reader_id = id_of(reader)?;
-    s.update_agent(&admin(), reader_id, patch).await?;
+    set_channel(s, reader_id, content).await?;
     let mut queued = Vec::new();
     for &(board, title) in titles {
         let item = task(s, owner, board, title, vec![]).await?;
@@ -92,6 +80,23 @@ async fn queue_notices(
         queued.push(item);
     }
     Ok(queued)
+}
+
+/// Sets one exec channel with `content` on `agent`.
+async fn set_channel(s: &dyn Store, agent: AgentId, content: DeliveryContent) -> CaseResult {
+    let channel = DeliveryChannelRegistration::Exec {
+        argv: vec!["/unused/test-relay".to_owned()],
+        cwd: None,
+        timeout_secs: 30,
+        env: vec![],
+        content,
+        escalate_to: None,
+    };
+    let patch = AgentPatch {
+        delivery_channels: Some(vec![channel]),
+        ..AgentPatch::default()
+    };
+    s.update_agent(&admin(), agent, patch).await.map(|_| ())
 }
 
 async fn move_to(s: &dyn Store, item: ItemId, board: BoardId) -> CaseResult {
@@ -515,5 +520,55 @@ pub async fn hosted_inbox_board_filter_contract(store: Arc<dyn Store>) -> CaseRe
         "{hidden:?}"
     );
     assert_eq!(format!("{hidden:?}"), format!("{missing:?}"));
+    Ok(())
+}
+
+/// A cross-board duplicate notice in hosted summary mode keeps the names of
+/// the recipient's own task and has no summary: after the grant on the
+/// counterpart's board ends, the Fleet text and the JSON form of a retried
+/// batch and of a naming pass name neither that board nor that task.
+#[doc(hidden)]
+pub async fn hosted_duplicate_summary_contract(store: Arc<dyn Store>) -> CaseResult {
+    let s = store.as_ref();
+    let owner = context_as(s, "dup-summary-owner", 1).await?;
+    let reader = id_of(&context_as(s, "dup-summary-reader", 1).await?)?;
+    let own = board(s, &owner, "hd-own").await?;
+    let other = board(s, &owner, "hd-other").await?;
+    for board in [own, other] {
+        grant(s, board, reader).await?;
+    }
+    set_channel(s, reader, DeliveryContent::Summary).await?;
+    let duplicate = task(s, &owner, own, "Own duplicate task", vec![reader]).await?;
+    let canonical = task(s, &owner, other, "Counterpart canonical task", vec![]).await?;
+    s.mark_duplicate(&owner, duplicate, canonical, mark())
+        .await?;
+    store.set_admin_grants_only(true);
+    let first = claim(s, 10).await?;
+    let newest = first
+        .payload
+        .messages
+        .last()
+        .and_then(|message| message.topic);
+    assert_eq!(newest, Some(Topic::Duplicate));
+
+    s.remove_member(&admin(), other, AgentLookup::Id(reader), false)
+        .await?;
+    let due = crate::DeliveryOutcome::Retry {
+        next_at: Timestamp(30),
+    };
+    s.finish_delivery(&first, due, Timestamp(20)).await?;
+    let retried = claim(s, 30).await?;
+    assert_eq!(retried.key, first.key);
+    let content = DeliveryContent::Summary;
+    let scoped = s
+        .scope_delivery_items(reader, first.payload.clone(), content)
+        .await?;
+    for payload in [&retried.payload, &scoped] {
+        let text = rendered(payload)?;
+        assert!(text.contains("hd-own#1 Own duplicate task"), "{text}");
+        for hidden in ["hd-other", "Counterpart canonical task"] {
+            assert!(!text.contains(hidden), "{hidden}: {text}");
+        }
+    }
     Ok(())
 }

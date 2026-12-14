@@ -39,8 +39,8 @@ pub use lanes::{
 mod hosted_notices;
 pub use hosted_notices::{
     hosted_delivery_retry_scope_contract, hosted_delivery_scope_contract,
-    hosted_delivery_watch_contract, hosted_inbox_board_filter_contract,
-    hosted_notice_scope_contract,
+    hosted_delivery_watch_contract, hosted_duplicate_summary_contract,
+    hosted_inbox_board_filter_contract, hosted_notice_scope_contract,
 };
 mod delivery;
 pub use delivery::{
@@ -3252,6 +3252,7 @@ where
     hosted_inbox_board_filter_contract(factory().await).await?;
     hosted_delivery_scope_contract(factory().await).await?;
     hosted_delivery_watch_contract(factory().await).await?;
+    hosted_duplicate_summary_contract(factory().await).await?;
     token_rotation_contract(factory().await).await?;
     sole_admin_departure_contract(factory().await).await?;
     feed_error_contract(factory().await).await?;
@@ -4164,6 +4165,13 @@ macro_rules! __conformance_tests {
                 let factory = $factory;
                 let $pattern = factory().await;
                 $crate::conformance::hosted_delivery_watch_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn hosted_duplicate_summary_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::hosted_duplicate_summary_contract($store).await
             }
 
             #[tokio::test(flavor = "multi_thread")]
