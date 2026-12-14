@@ -2810,7 +2810,9 @@ fn board_move_status(
     explicit: Option<StatusRef>,
     item: &ItemCard,
 ) -> Result<Status> {
-    if source.role == Some(StatusRole::Duplicate) {
+    // Only a task with a duplicate relation keeps the Duplicate role: an
+    // ordinary task can sit in a done status that a mark adopted.
+    if source.role == Some(StatusRole::Duplicate) && has_duplicate_relation(m.conn, item.id)? {
         return match explicit {
             Some(_) => Err(StoreError::Invalid(
                 "a duplicate task keeps its Duplicate status when it moves; move it out of Duplicate first"
@@ -3171,6 +3173,29 @@ fn move_item_board(
             params![target_board.to_string(), id.to_string()],
         )
         .map_err(db::error)?;
+    // Each active structured wait names attachments of its own board after
+    // the move: the waits of the task, and the waits on the source board
+    // that name the attachments of the task.
+    if detail.card.waiting_on.is_some()
+        && let Some(questions) = &detail.card.waiting_questions
+    {
+        check_wait_question_contexts(m.conn, target_board, questions)?;
+    }
+    let sibling: bool = m
+        .conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM items i, json_each(i.card,'$.waiting_questions') q
+             JOIN attachments a ON a.id=json_extract(q.value,'$.context')
+             WHERE i.board_id=?1 AND i.waiting_on IS NOT NULL AND i.id<>?2 AND a.item_id=?2)",
+            params![source.id.to_string(), id.to_string()],
+            |row| row.get(0),
+        )
+        .map_err(db::error)?;
+    if sibling {
+        return Err(StoreError::Invalid(
+            "question.context must name an attachment on the item's board".into(),
+        ));
+    }
 
     detail.card.board_id = target_board;
     detail.card.number = new_number;

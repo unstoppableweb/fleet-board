@@ -14,9 +14,9 @@ use board_core::{
 use board_store::{ForbiddenReason, StoreError};
 
 use super::{
-    changed, counter, emit, emit_in, guard_duplicate, is_open, label_snapshot, load, member,
-    precondition, rank, relations::transition_changes, snapshot, status, status_change,
-    uses_board_admin, write::project_check,
+    changed, counter, deps, emit, emit_in, guard_duplicate, is_duplicate, is_open, label_snapshot,
+    load, member, precondition, rank, relations::transition_changes, snapshot, status,
+    status_change, uses_board_admin, write::project_check,
 };
 use crate::store::{
     Conn, Mutation, Result,
@@ -32,7 +32,8 @@ fn held(c: &mut Conn<'_, '_>, board: BoardId, agent: AgentId) -> Result<bool> {
 }
 
 /// The status on the target board: the one requested, else the first of
-/// the same category. A duplicate keeps the Duplicate role.
+/// the same category. A task with a duplicate relation keeps the Duplicate
+/// role.
 fn target_status(
     m: &mut Mutation<'_, '_>,
     board: BoardId,
@@ -40,7 +41,7 @@ fn target_status(
     requested: Option<StatusRef>,
     item: &ItemCard,
 ) -> Result<Status> {
-    if source.role == Some(StatusRole::Duplicate) {
+    if source.role == Some(StatusRole::Duplicate) && is_duplicate(&mut m.c, item.id)? {
         if requested.is_some() {
             return Err(invalid(
                 "a duplicate task keeps its Duplicate status when it moves; move it out of Duplicate first",
@@ -165,6 +166,29 @@ fn move_bytes(m: &mut Mutation<'_, '_>, (id, from, to): (ItemId, BoardId, BoardI
     Ok(())
 }
 
+/// Each active structured wait names attachments of its own board after the
+/// move: the waits of the task, and the waits on the source board that name
+/// the attachments of the task.
+fn check_contexts(c: &mut Conn<'_, '_>, card: &ItemCard, to: BoardId) -> Result<()> {
+    if card.waiting_on.is_some()
+        && let Some(questions) = &card.waiting_questions
+    {
+        super::waits::check_contexts(c, to, questions)?;
+    }
+    if c.flag(
+        "SELECT EXISTS(SELECT 1 FROM @.items i CROSS JOIN LATERAL \
+         jsonb_path_query(i.card::jsonb,'$.waiting_questions[*].context') q \
+         JOIN @.attachments a ON a.id=q#>>'{}' \
+         WHERE i.board_id=$1 AND i.waiting_on IS NOT NULL AND i.id<>$2 AND a.item_id=$2)",
+        &[&card.board_id.to_string(), &card.id.to_string()],
+    )? {
+        return Err(invalid(
+            "question.context must name an attachment on the item's board",
+        ));
+    }
+    Ok(())
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "one transaction, as in the SQLite store"
@@ -199,7 +223,6 @@ pub(in crate::store) fn move_item_board(
             count: unsigned(children)?,
         }));
     }
-    super::require_unlinked(&mut m.c, id)?;
     project_check(&mut m.c, to_board, to_project)?;
     let source_status = status(&mut m.c, detail.card.status_id)?;
     let to_status = target_status(m, to_board, &source_status, requested, &detail.card)?;
@@ -223,6 +246,7 @@ pub(in crate::store) fn move_item_board(
         }
     }
     move_bytes(m, (id, source.id, to_board), quota)?;
+    check_contexts(&mut m.c, &detail.card, to_board)?;
     let mut people: BTreeSet<_> = detail.card.subscriber_ids.iter().copied().collect();
     people.extend(detail.card.owner.as_ref().map(|o| o.id));
     people.extend(detail.card.waiting_on.as_ref().map(|a| a.id));
@@ -322,6 +346,9 @@ pub(in crate::store) fn move_item_board(
         None
     };
     changed(m, &mut detail, true)?;
+    if old_open != new_open {
+        deps::refresh(m, &[source.id, to_board], &[(id, unlinked.as_ref())])?;
+    }
     let to = ItemBoardPosition {
         board_id: to_board,
         slug: target.slug.clone(),

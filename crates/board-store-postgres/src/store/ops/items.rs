@@ -4,6 +4,7 @@
 
 mod board_move;
 mod comments;
+mod deps;
 mod history;
 mod owners;
 mod read;
@@ -12,16 +13,20 @@ mod waits;
 mod write;
 
 pub(in crate::store) use board_move::move_item_board;
+pub(in crate::store) use deps::counts as dependency_counts;
 pub(in crate::store) use relations::{mark_duplicate, relate_items, unrelate_items};
 pub(in crate::store) use waits::{
     answer_wait, check_replay, clear_waiting, mark_expired_waits, reactivate_wait, set_waiting,
     wait_read,
 };
+pub(in crate::store) use write::remove_label;
 
 pub(in crate::store) use comments::{
     add_comment, change_subscribers, comment, comments, set_subscription_level,
 };
-pub(in crate::store) use history::{Scan, Scans, activity, history, mentions_of, visible};
+pub(in crate::store) use history::{
+    Finish, Progress, Scan, Scans, activity, history, mentions_of, visible,
+};
 pub(in crate::store) use owners::{
     claim_item, claim_next_task, heartbeat_item, move_item, release_item, set_owner,
 };
@@ -382,15 +387,20 @@ fn target(
         })
 }
 
+/// Whether the task duplicates another one.
+fn is_duplicate(c: &mut Conn<'_, '_>, item: ItemId) -> Result<bool> {
+    c.flag(
+        "SELECT EXISTS(SELECT 1 FROM @.item_relations WHERE kind='duplicates' AND a=$1)",
+        &[&item.to_string()],
+    )
+}
+
 /// A task enters a Duplicate status only through `mark_duplicate`.
 fn guard_duplicate(c: &mut Conn<'_, '_>, item: &ItemCard, to: &Status) -> Result<()> {
     if item.kind == board_core::ItemKind::Task
         && to.role == Some(StatusRole::Duplicate)
         && to.id != item.status_id
-        && !c.flag(
-            "SELECT EXISTS(SELECT 1 FROM @.item_relations WHERE kind='duplicates' AND a=$1)",
-            &[&item.id.to_string()],
-        )?
+        && !is_duplicate(c, item.id)?
     {
         return Err(StoreError::Conflict(
             ConflictReason::MarkDuplicateRequired { status: to.id },
@@ -753,8 +763,7 @@ fn relocate(
 /// Moves the item into a status of its board (`id`, else the first of
 /// `fallback`). With a `position` the item is placed in that column, its
 /// own column too; without one only a new column moves it, to the bottom.
-/// A change of open state refuses an item with dependencies, and a task
-/// that leaves the done category loses its duplicate relation.
+/// A task that leaves the done category loses its duplicate relation.
 fn enter(
     m: &mut Mutation<'_, '_>,
     t: &mut ItemDetail,
@@ -772,9 +781,6 @@ fn enter(
         is_open(&mut m.c, card.status_id)?,
         status.category != StatusCategory::Done,
     );
-    if was_open != open {
-        require_unlinked(&mut m.c, card.id)?;
-    }
     relocate(m, t, &status, position.unwrap_or(Position::Bottom))?;
     if !was_open && open {
         return relations::clear_duplicate(m, t);
@@ -782,16 +788,156 @@ fn enter(
     Ok(None)
 }
 
-/// Item writes that need the dependency rows of this backend refuse an
-/// item that has some.
-fn require_unlinked(c: &mut Conn<'_, '_>, id: ItemId) -> Result<()> {
-    if c.flag(
-        "SELECT EXISTS(SELECT 1 FROM @.task_deps WHERE task=$1 OR depends_on=$1)",
-        &[&id.to_string()],
-    )? {
-        return Err(crate::store::db::deferred("item dependencies"));
+/// Recounts the dependents of a task whose open state changed (`was_open`
+/// before the write).
+fn reopened(
+    m: &mut Mutation<'_, '_>,
+    (card, was_open): (&ItemCard, bool),
+    cleared: Option<&board_core::ClearedRelation>,
+) -> Result<()> {
+    if was_open != is_open(&mut m.c, card.status_id)? {
+        deps::refresh(m, &[card.board_id], &[(card.id, cleared)])?;
     }
     Ok(())
+}
+
+/// The parent and project counters of the items of a status whose open
+/// state changes by `open`.
+pub(in crate::store) fn status_counters(
+    m: &mut Mutation<'_, '_>,
+    status: StatusId,
+    open: i64,
+) -> Result<()> {
+    for column in ["project_id", "parent_id"] {
+        let sql = format!(
+            "SELECT {column},count(*) FROM @.items WHERE status_id=$1 AND {column} IS NOT NULL \
+             GROUP BY {column} ORDER BY {column}"
+        );
+        for row in m.c.rows(&sql, &[&status.to_string()])? {
+            let link: ItemId = col::<&str>(&row, 0)?.parse().map_err(invalid)?;
+            counter(m, link, 0, col::<i64>(&row, 1)? * open)?;
+        }
+    }
+    Ok(())
+}
+
+/// The ids of the items of a status, in `order`.
+fn status_items(c: &mut Conn<'_, '_>, status: StatusId, order: &str) -> Result<Vec<ItemId>> {
+    let sql = format!("SELECT id FROM @.items WHERE status_id=$1 ORDER BY {order}");
+    c.rows(&sql, &[&status.to_string()])?
+        .iter()
+        .map(|row| col::<&str>(row, 0)?.parse().map_err(invalid))
+        .collect()
+}
+
+/// The items of a status whose category changed from `old`, after the
+/// status: an update event each, the duplicate relations of the tasks that
+/// leave the done category, their completion times and the recounts of
+/// their dependents.
+pub(in crate::store) fn recategorized(
+    m: &mut Mutation<'_, '_>,
+    s: &Status,
+    old: StatusCategory,
+) -> Result<()> {
+    let done = |category| category == StatusCategory::Done;
+    let (reopened, closed) = (done(old) && !done(s.category), done(s.category));
+    let (done_changed, completed_at) = (done(old) != closed, closed.then_some(m.ctx.now));
+    let (mut items, mut sources) = (Vec::new(), Vec::new());
+    for id in status_items(&mut m.c, s.id, "id")? {
+        let mut t = load(&mut m.c, id, "item")?;
+        let cleared = if reopened {
+            relations::clear_duplicate(m, &mut t)?
+        } else {
+            None
+        };
+        let mut fields = vec!["status_category".to_owned()];
+        if cleared.is_some() {
+            if t.card.completed_at != completed_at {
+                t.card.completed_at = completed_at;
+                fields.push("completed_at".to_owned());
+            }
+            changed(m, &mut t, false)?;
+            fields.push("relations".to_owned());
+        }
+        let changes = relations::transition_changes(None, cleared.as_ref());
+        #[rustfmt::skip]
+        let body = EventBody::ItemUpdated { item: t.card.clone(), fields, changes, dependency_recount_boards: Vec::new() };
+        emit(m, s.board_id, id, body)?;
+        if done_changed && t.card.kind == board_core::ItemKind::Task {
+            sources.push((id, cleared));
+        }
+        items.push(t);
+    }
+    if done_changed {
+        for mut t in items {
+            if t.card.completed_at == completed_at {
+                continue;
+            }
+            t.card.completed_at = completed_at;
+            changed(m, &mut t, false)?;
+            #[rustfmt::skip]
+            let body = EventBody::ItemUpdated {
+                item: t.card.clone(), fields: vec!["completed_at".to_owned()], changes: Some(Vec::new()),
+                dependency_recount_boards: Vec::new(),
+            };
+            emit(m, s.board_id, t.card.id, body)?;
+        }
+        let sources: Vec<_> = sources.iter().map(|(id, c)| (*id, c.as_ref())).collect();
+        deps::refresh(m, &[s.board_id], &sources)?;
+    }
+    Ok(())
+}
+
+/// Moves the items of a deleted status `from` to `to`, in column order,
+/// with a move event each; `then` removes the status, and the dependents of
+/// tasks whose open state changed are recounted last. A Duplicate status
+/// takes duplicates only. The result is the number of items.
+pub(in crate::store) fn evacuate(
+    m: &mut Mutation<'_, '_>,
+    (from, to): (&Status, &Status),
+    then: impl FnOnce(&mut Mutation<'_, '_>) -> Result<()>,
+) -> Result<u64> {
+    let ids = status_items(&mut m.c, from.id, "rank,id")?;
+    for id in ids
+        .iter()
+        .filter(|_| to.role == Some(StatusRole::Duplicate))
+    {
+        if !is_duplicate(&mut m.c, *id)? {
+            let reason = ConflictReason::MarkDuplicateRequired { status: to.id };
+            return Err(StoreError::Conflict(reason));
+        }
+    }
+    let done = |category| category == StatusCategory::Done;
+    let (reopens, flips) = (
+        done(from.category) && !done(to.category),
+        done(from.category) != done(to.category),
+    );
+    let mut sources = Vec::new();
+    for id in &ids {
+        let mut t = load(&mut m.c, *id, "item")?;
+        relocate(m, &mut t, to, Position::Bottom)?;
+        let cleared = if reopens {
+            relations::clear_duplicate(m, &mut t)?
+        } else {
+            None
+        };
+        if flips && t.card.kind == board_core::ItemKind::Task {
+            sources.push((*id, cleared.clone()));
+        }
+        changed(m, &mut t, false)?;
+        let changes = status_change(&mut m.c, from.id, t.card.status_id)?;
+        let changes = relations::transition_changes(changes, cleared.as_ref());
+        #[rustfmt::skip]
+        let body = EventBody::ItemMoved {
+            item: t.card.clone(), from_status: from.id, changes, reason: board_core::MoveReason::StatusDeleted,
+            message: None, cleared_relation: cleared,
+        };
+        emit(m, from.board_id, *id, body)?;
+    }
+    then(m)?;
+    let sources: Vec<_> = sources.iter().map(|(id, c)| (*id, c.as_ref())).collect();
+    deps::refresh(m, &[from.board_id], &sources)?;
+    u64::try_from(ids.len()).map_err(invalid)
 }
 
 /// Releases every item that `owner` holds (with a `board`, its open items

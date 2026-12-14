@@ -2,14 +2,14 @@ use std::collections::{BTreeMap, HashSet};
 
 use board_core::{
     BoardId, ConflictReason, Description, EventBody, Fingerprint, ItemCard, ItemChange, ItemDetail,
-    ItemId, ItemKey, ItemKind, LabelAppliesTo, LabelId, LabelRef, MentionOutcome, ProjectId,
-    StatusCategory, StatusRole, SubscriptionLevel, SubscriptionRef, TaskId,
+    ItemId, ItemKey, ItemKind, ItemSnapshot, LabelAppliesTo, LabelId, LabelRef, MentionOutcome,
+    ProjectId, StatusCategory, StatusRole, SubscriptionLevel, SubscriptionRef, TaskId,
     input::{ItemPatch, NewItem, NewLabel, Precondition},
 };
 use board_store::{ItemCreated, ItemUpdated, StoreError};
 
 use super::{
-    active_agent, changed, counter, counters, emit, is_open, label_snapshot, load, member,
+    active_agent, changed, counter, counters, deps, emit, is_open, label_snapshot, load, member,
     precondition, rank, save, snapshot, target,
 };
 use crate::store::{
@@ -287,9 +287,7 @@ pub(in crate::store) fn create_item(
             result => return result,
         }
     }
-    if !new.dependencies.is_empty() {
-        return Err(deferred("item dependencies"));
-    }
+    let dependencies: Vec<ItemId> = new.dependencies.iter().map(|&d| d.into()).collect();
     let mut outcome = MentionOutcome::default();
     mentions(m, new.title.as_str(), &mut outcome)?;
     mentions(m, new.description.as_str(), &mut outcome)?;
@@ -384,10 +382,22 @@ pub(in crate::store) fn create_item(
         ItemKind::Project => ItemId::from(ProjectId::new()),
         ItemKind::Unknown => return Err(invalid("unknown item kind")),
     };
+    let task = new.kind == ItemKind::Task;
+    if !task && !dependencies.is_empty() {
+        return Err(invalid("project items cannot have dependencies"));
+    }
+    let (mut added, mut open_deps) = (Vec::new(), 0_u64);
+    for dependency in &dependencies {
+        let item = deps::dependency(&mut m.c, *dependency)?;
+        deps::capacity(&mut m.c, *dependency, 1)?;
+        open_deps += u64::from(item.card.status_category != Some(StatusCategory::Done));
+        added.push(snapshot(&mut m.c, *dependency, new.board)?);
+    }
+    added.sort_by_key(|s| (s.number, s.id));
+    let dep_count = u64::try_from(dependencies.len()).map_err(invalid)?;
     if let Some(estimate) = new.estimate {
         check_estimate(&mut m.c, new.board, estimate)?;
     }
-    let task = new.kind == ItemKind::Task;
     let project = new.kind == ItemKind::Project;
     let now = m.ctx.now;
     let subscriber_count = u64::try_from(subscribers.len()).map_err(invalid)?;
@@ -401,8 +411,8 @@ pub(in crate::store) fn create_item(
         owner, subscriber_count, attachment_count: 0, subscriber_ids: subscribers,
         priority: new.priority, labels, pull_requests: new.pull_requests, fields: new.fields,
         project_id: new.project, parent_id: new.parent, version: 1, comment_count: 0,
-        child_count: task.then_some(0), open_child_count: task.then_some(0), open_deps: None,
-        dep_count: None, task_count: project.then_some(0), open_task_count: project.then_some(0),
+        child_count: task.then_some(0), open_child_count: task.then_some(0),
+        open_deps: (dep_count > 0).then_some(open_deps), dep_count: (dep_count > 0).then_some(dep_count), task_count: project.then_some(0), open_task_count: project.then_some(0),
         created_by: creator, created_at: now, updated_at: now, status_changed_at: now,
         claimed_at: None, deleted: false,
         completed_at: (status.category == StatusCategory::Done).then_some(now),
@@ -414,21 +424,30 @@ pub(in crate::store) fn create_item(
         relations: board_core::ItemRelations::default(),
     };
     save(&mut m.c, &detail, fingerprint.as_ref())?;
+    for dependency in &dependencies {
+        deps::link(&mut m.c, id, *dependency, true)?;
+    }
     save_revision(m, id, &detail.description)?;
     record_saver(m, id, &["title", "description"])?;
-    let fields = if card.fields.is_empty() {
-        Vec::new()
-    } else {
-        vec!["fields".into()]
-    };
+    let mut fields: Vec<String> = Vec::new();
+    if !card.fields.is_empty() {
+        fields.push("fields".into());
+    }
+    if dep_count > 0 {
+        fields.extend(["dependencies".into(), "dep_count".into()]);
+        fields.extend((open_deps > 0).then(|| "open_deps".into()));
+    }
+    #[rustfmt::skip]
+    let changes = (dep_count > 0).then(|| vec![ItemChange::Dependencies { added, removed: Vec::new() }]);
     let body = EventBody::ItemCreated {
         item: card.clone(),
         fields,
-        changes: None,
+        changes,
     };
     emit(m, card.board_id, id, body)?;
     let open = i64::from(status.category != StatusCategory::Done);
     counters(m, &card, 1, open)?;
+    deps::dependents_changed(m, id, (&dependencies, &[]))?;
     let mentions = outcome.reported();
     Ok(ItemCreated {
         item: card,
@@ -538,6 +557,65 @@ fn item_changes(
     Ok(changes)
 }
 
+/// The snapshots of the dependencies that a task gains and loses, and
+/// their ids; `None` when its edges stay. Its counts follow the edges.
+type Edges = (
+    Vec<ItemSnapshot>,
+    Vec<ItemSnapshot>,
+    (Vec<ItemId>, Vec<ItemId>),
+);
+
+fn update_dependencies(
+    m: &mut Mutation<'_, '_>,
+    t: &mut ItemDetail,
+    (add, remove): (&[TaskId], &[TaskId]),
+) -> Result<Option<Edges>> {
+    if add.is_empty() && remove.is_empty() {
+        return Ok(None);
+    }
+    let (id, board) = (t.card.id, t.card.board_id);
+    if t.card.kind != ItemKind::Task {
+        return Err(invalid("dependencies are task-only"));
+    }
+    let (add, remove): (Vec<ItemId>, Vec<ItemId>) = (
+        add.iter().map(|&d| d.into()).collect(),
+        remove.iter().map(|&d| d.into()).collect(),
+    );
+    for dependency in add.iter().chain(&remove) {
+        deps::dependency(&mut m.c, *dependency)?;
+    }
+    let current = deps::edges(&mut m.c, id, true)?;
+    let removals: Vec<_> = remove.into_iter().filter(|d| current.contains(d)).collect();
+    let additions: Vec<_> = add.into_iter().filter(|d| !current.contains(d)).collect();
+    if current.len() - removals.len() + additions.len() > board_core::limits::MAX_DEPENDENCIES {
+        return Err(invalid("at most 64 dependencies"));
+    }
+    let (mut added, mut removed) = (Vec::new(), Vec::new());
+    for dependency in &removals {
+        removed.push(snapshot(&mut m.c, *dependency, board)?);
+        deps::link(&mut m.c, id, *dependency, false)?;
+    }
+    for dependency in &additions {
+        if deps::cycle(&mut m.c, id, *dependency)? {
+            let reason = ConflictReason::DependencyCycle {
+                dependency: deps::task_id(*dependency)?,
+            };
+            return Err(super::relations::conflict(m, *dependency, reason)?);
+        }
+        deps::capacity(&mut m.c, *dependency, 1)?;
+        added.push(snapshot(&mut m.c, *dependency, board)?);
+        deps::link(&mut m.c, id, *dependency, true)?;
+    }
+    if added.is_empty() && removed.is_empty() {
+        return Ok(None);
+    }
+    added.sort_by_key(|s| (s.number, s.id));
+    removed.sort_by_key(|s| (s.number, s.id));
+    let counts = deps::counts(&mut m.c, id, None)?;
+    deps::set_counts(&mut t.card, counts);
+    Ok(Some((added, removed, (additions, removals))))
+}
+
 pub(in crate::store) fn update_item(
     m: &mut Mutation<'_, '_>,
     (id, patch, pre): (ItemId, ItemPatch, Precondition),
@@ -546,12 +624,6 @@ pub(in crate::store) fn update_item(
     let mut t = load(&mut m.c, id, "item")?;
     member(m, t.card.board_id, "item")?;
     precondition(&t.card, pre)?;
-    if !patch.add_dependencies.is_empty() || !patch.remove_dependencies.is_empty() {
-        if t.card.kind != ItemKind::Task {
-            return Err(invalid("dependencies are task-only"));
-        }
-        return Err(deferred("item dependencies"));
-    }
     let old = t.clone();
     let card = &mut t.card;
     if let Some(v) = patch.title {
@@ -630,6 +702,8 @@ pub(in crate::store) fn update_item(
         parent_check(&mut m.c, board, Some(id), parent)?;
         t.card.parent_id = parent;
     }
+    let edges = (&patch.add_dependencies[..], &patch.remove_dependencies[..]);
+    let edges = update_dependencies(m, &mut t, edges)?;
     let (c, o) = (&t, &old);
     let mut fields: Vec<String> = [
         ("title", c.card.title != o.card.title),
@@ -650,6 +724,15 @@ pub(in crate::store) fn update_item(
     .filter(|(_, changed)| *changed)
     .map(|(name, _)| name.to_owned())
     .collect();
+    let counts = |c: &ItemCard| (c.open_deps.unwrap_or(0), c.dep_count.unwrap_or(0));
+    let (before, after) = (counts(&old.card), counts(&t.card));
+    for (name, changed) in [
+        ("dependencies", edges.is_some()),
+        ("open_deps", before.0 != after.0),
+        ("dep_count", before.1 != after.1),
+    ] {
+        fields.extend(changed.then(|| name.to_owned()));
+    }
     if let Some(project) = patch.project {
         if kind != ItemKind::Task {
             return Err(invalid("project is task-only"));
@@ -681,13 +764,21 @@ pub(in crate::store) fn update_item(
         let revision = (t.description != old.description)
             .then(|| save_revision(m, id, &t.description))
             .transpose()?;
-        let changes = item_changes(&mut m.c, &old, &t, revision)?;
+        let mut changes = item_changes(&mut m.c, &old, &t, revision)?;
+        let ids = edges.as_ref().map(|(added, removed, ids)| {
+            #[rustfmt::skip]
+            changes.push(ItemChange::Dependencies { added: added.clone(), removed: removed.clone() });
+            ids
+        });
         changed(m, &mut t, true)?;
         #[rustfmt::skip]
         let body = EventBody::ItemUpdated {
             item: t.card.clone(), fields, changes: Some(changes), dependency_recount_boards: Vec::new(),
         };
         emit(m, board, id, body)?;
+        if let Some((added, removed)) = ids {
+            deps::dependents_changed(m, id, (added, removed))?;
+        }
         let open = i64::from(is_open(&mut m.c, t.card.status_id)?);
         let (before, after) = (&old.card, &t.card);
         let project = |card: &ItemCard| card.project_id.map(ItemId::from);
@@ -709,6 +800,29 @@ pub(in crate::store) fn update_item(
         item: t.card,
         mentions,
     })
+}
+
+/// Takes a deleted label off its items, in id order, with an update event
+/// each.
+pub(in crate::store) fn remove_label(
+    m: &mut Mutation<'_, '_>,
+    (label, board): (LabelId, BoardId),
+) -> Result<()> {
+    let sql = "SELECT item_id FROM @.item_labels WHERE label_id=$1 ORDER BY item_id";
+    for row in m.c.rows(sql, &[&label.to_string()])? {
+        let id: ItemId = col::<&str>(&row, 0)?.parse().map_err(invalid)?;
+        let mut t = load(&mut m.c, id, "item")?;
+        let before = t.clone();
+        t.card.labels.retain(|l| *l != label);
+        let changes = item_changes(&mut m.c, &before, &t, None)?;
+        changed(m, &mut t, false)?;
+        #[rustfmt::skip]
+        let body = EventBody::ItemUpdated {
+            item: t.card.clone(), fields: vec!["labels".into()], changes: Some(changes), dependency_recount_boards: Vec::new(),
+        };
+        emit(m, board, id, body)?;
+    }
+    Ok(())
 }
 
 pub(in crate::store) fn purge_description_revisions(

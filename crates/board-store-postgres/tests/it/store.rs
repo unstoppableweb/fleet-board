@@ -119,6 +119,12 @@ mod items {
         move_board_status_associations_contract, related_items_contract, wait_identity_contract,
         wait_lookup_ignores_custom_field_contract, wait_reactivate_concurrency_contract,
         wait_reactivate_duplicate_active_contract, wait_reactivate_stored_text_contract,
+        // Dependencies and claim-next order.
+        claim_next_dependencies_contract, claim_next_ordering_contract, dependencies_contract,
+        dependency_cycle_race_contract,
+        // Label deletes and status changes and deletes with items.
+        duplicate_status_role_contract, item_change_values_contract, labels_contract,
+        status_category_completion_contract, status_delete_rank_contract,
     }
 }
 
@@ -2091,28 +2097,32 @@ mod graph {
         })
     }
 
-    /// The expiry sweep commits past a failed marker, and a direct keyed
-    /// lookup refuses a stored answer whose text a new wait refuses.
+    /// The expiry sweep commits past a failed marker and skips a card that
+    /// is not the card of its row, and a direct keyed lookup refuses a
+    /// stored answer whose text a new wait refuses.
     #[test]
     #[rustfmt::skip]
     fn local_expiry_and_answer_lookup() -> TestResult {
         let workspace = workspace()?;
         let store = conformance_store(&workspace.runtime_config(), &workspace.schema, None)?;
         let (mut admin, schema, rt) = (workspace.admin()?, workspace.schema.clone(), runtime()?);
-        let (owner, temp, a, tasks) = rt.block_on(async {
+        let (owner, temp, (a, b), tasks) = rt.block_on(async {
             let owner = agent(&store, "r1-local", 151).await?;
             let local = WriteCtx { actor: board_core::ActorRef::LocalAdmin, ..owner.clone() };
             let new = input(json!({ "name": "r1-temp", "kind": "agent", "ttl_secs": 60 }))?;
             let temp = store.register_agent(&local, new, board_core::TokenDigest::new([152; 32])).await?.value.id;
-            let a = board(&store, &owner, "r1-la").await?;
+            let (a, b) = (board(&store, &owner, "r1-la").await?, board(&store, &owner, "r1-lb").await?);
             store.add_member(&owner, a, AgentLookup::Id(temp), None).await?;
-            let tasks = [task(&store, &owner, a, "t").await?, task(&store, &owner, a, "fault-marker").await?];
+            let tasks = [task(&store, &owner, a, "t").await?, task(&store, &owner, a, "fault-marker").await?, task(&store, &owner, a, "moved-card").await?];
             for t in tasks {
                 store.set_owner(&owner, t, input(json!({ "owner": temp }))?, NONE).await?;
                 store.set_waiting(&owner, t, input(json!({ "agent": temp, "question": "there?" }))?, NONE).await?;
             }
-            Ok::<_, Box<dyn Error>>((owner, temp, a, tasks))
+            Ok::<_, Box<dyn Error>>((owner, temp, (a, b), tasks))
         })?;
+        // A card that reads, but names another board than its row.
+        let sql = format!("UPDATE {schema}.items SET card=replace(card,$1,$2) WHERE id=$3");
+        admin.execute(&sql, &[&a.to_string(), &b.to_string(), &tasks[2].to_string()])?;
         admin.batch_execute(&format!("CREATE FUNCTION {schema}.fault() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
             IF NEW.data LIKE '%fault-marker%' AND NEW.data LIKE '%\"target_expired\":true%' THEN RAISE EXCEPTION 'fault'; END IF; \
             RETURN NEW; END $$; CREATE TRIGGER fault BEFORE INSERT ON {schema}.events FOR EACH ROW EXECUTE FUNCTION {schema}.fault()"))?;
@@ -2144,5 +2154,146 @@ mod graph {
         let found = rt.block_on(store.lookup_idempotency(id(&ctx)?, &idem.key, "answer_wait", &idem.fingerprint, ctx.now));
         assert!(matches!(&found, Err(StoreError::Invalid(text)) if text.contains("stored wait text")), "{found:?}");
         Ok(())
+    }
+
+    /// A member of one board sees, counts and filters by no dependency on
+    /// another board. A hosted reopen names no dependency transfer outside
+    /// the caller's grants, in its reply and its replay, and a keyed mark
+    /// whose scope names the duplicate only replays while the caller holds
+    /// the canonical's current board.
+    #[test]
+    #[rustfmt::skip]
+    fn hosted_duplicate_transfers_and_replays() -> TestResult {
+        let workspace = workspace()?;
+        let store = conformance_store(&workspace.runtime_config(), &workspace.schema, None)?;
+        runtime()?.block_on(async {
+            let (owner, editor) = (agent(&store, "t2-owner", 161).await?, agent(&store, "t2-editor", 162).await?);
+            let eid = id(&editor)?;
+            let (a, c, d, e) = (board(&store, &owner, "t2-a").await?, board(&store, &owner, "t2-c").await?, board(&store, &owner, "t2-d").await?, board(&store, &owner, "t2-e").await?);
+            for board in [a, c] {
+                store.add_member(&owner, board, AgentLookup::Id(eid), None).await?;
+            }
+            let (dup, canon, other, dependent) = (task(&store, &owner, a, "dup").await?, task(&store, &owner, c, "canon").await?, task(&store, &owner, a, "other").await?, task(&store, &owner, d, "dependent").await?);
+            store.update_item(&owner, dependent, input(json!({ "add_dependencies": [dup] }))?, NONE).await?;
+            let marked = store.mark_duplicate(&owner, dup, canon, MarkDuplicate { repoint_deps: true, ..mark() }).await?.value;
+            assert_eq!(marked.repointed.iter().map(|r| r.id).collect::<Vec<_>>(), [dependent]);
+            let (seen, hidden) = (task(&store, &owner, a, "seen").await?, task(&store, &owner, d, "hidden").await?);
+            store.update_item(&owner, seen, input(json!({ "add_dependencies": [hidden] }))?, NONE).await?;
+            let detail = store.get_item_for_member(&ItemRef::Id(seen), eid).await?.value;
+            assert!(detail.dependencies.is_empty() && detail.card.dep_count.is_none(), "{detail:?}");
+            assert_eq!(store.get_item_for_member(&ItemRef::Id(seen), id(&owner)?).await?.value.card.open_deps, Some(1));
+            for (blocked, shown) in [(true, false), (false, true)] {
+                let query = input(json!({ "board": a, "kind": "task", "blocked": blocked }))?;
+                let page = store.list_items_for_member(query, board_store::ItemListRefs::default(), PageRequest { limit: 100, after: None }, eid).await?;
+                let found: Vec<_> = page.items.iter().filter(|i| i.id == seen).collect();
+                assert!(found.len() == usize::from(shown) && found.iter().all(|i| i.dep_count.is_none()), "{found:?}");
+            }
+            let local = WriteCtx { actor: board_core::ActorRef::LocalAdmin, ..owner.clone() };
+            let backlog = status(&store.list_statuses(a, board_core::ItemKind::Task).await?.value, "Backlog")?;
+            let to_backlog = || input::<board_core::input::MoveTo>(json!({ "status": backlog }));
+            store.set_admin_grants_only(true);
+            let reopen = keyed(&editor, "t2-reopen", "move_item", 1)?;
+            for _ in 0..2 {
+                let moved = run(eid, "move_item", at(dup), store.move_item(&reopen, dup, to_backlog()?, None, NONE)).await?;
+                let cleared = moved.value.cleared_relation.ok_or("cleared relation")?;
+                assert!(cleared.canonical.id == canon && cleared.repointed.is_empty(), "{cleared:?}");
+            }
+            let narrow = keyed(&editor, "t2-mark", "mark_duplicate", 2)?;
+            run(eid, "mark_duplicate", at(other), store.mark_duplicate(&narrow, other, canon, mark())).await?;
+            assert!(run(eid, "mark_duplicate", at(other), store.mark_duplicate(&narrow, other, canon, mark())).await?.replayed);
+            store.move_item_board(&local, canon, e, None, None, None, NONE, u64::MAX).await?;
+            let replay = run(eid, "mark_duplicate", at(other), store.mark_duplicate(&narrow, other, canon, mark())).await;
+            assert!(missing(&replay, "item"), "{replay:?}");
+            store.set_admin_grants_only(false);
+            Ok::<_, Box<dyn Error>>(())
+        })
+    }
+
+    /// A board move takes the attachment bytes of the task from the source
+    /// counter to the target counter, with its attachments, at the exact
+    /// quota; a refusal before or after that transfer keeps the counters,
+    /// the numbering, the aliases and the event head. An active structured
+    /// wait keeps its attachment context on its own board.
+    #[test]
+    #[rustfmt::skip]
+    fn board_moves_carry_attachments_and_wait_contexts() -> TestResult {
+        let workspace = workspace()?;
+        let store = conformance_store(&workspace.runtime_config(), &workspace.schema, None)?;
+        let (mut admin, schema, rt) = (workspace.admin()?, workspace.schema.clone(), runtime()?);
+        let (owner, asked, (a, b), [moving, sibling, waiting, held]) = rt.block_on(async {
+            let (owner, asked) = (agent(&store, "t8-owner", 171).await?, agent(&store, "t8-asked", 172).await?);
+            let (a, b) = (board(&store, &owner, "t8-a").await?, board(&store, &owner, "t8-b").await?);
+            let tasks = [task(&store, &owner, a, "moving").await?, task(&store, &owner, a, "sibling").await?, task(&store, &owner, a, "waiting").await?, task(&store, &owner, b, "held").await?];
+            Ok::<_, Box<dyn Error>>((owner, id(&asked)?, (a, b), tasks))
+        })?;
+        let mut seed = |item: ItemId, board: BoardId, size: i64| -> Res<String> {
+            let (id, sha) = (board_core::AttachmentId::new().to_string(), format!("{size:064x}"));
+            admin.batch_execute(&format!("INSERT INTO {schema}.blob_states(key,generation) VALUES('sha256/{sha}',1)"))?;
+            admin.execute(&format!("INSERT INTO {schema}.attachments(id,board_id,item_id,blob_key,name,size,content_type,sha256,uploader,uploader_name,created_at) \
+                SELECT $1,$2,$3,'sha256/{sha}','f',$4,'text/plain','{sha}',created_by,created_by_name,0 FROM {schema}.items WHERE id=$3"), &[&id, &board.to_string(), &item.to_string(), &size])?;
+            admin.execute(&format!("UPDATE {schema}.boards SET attachment_bytes=attachment_bytes+$2 WHERE id=$1"), &[&board.to_string(), &size])?;
+            Ok(id)
+        };
+        let (blob, context) = (seed(moving, a, 7)?, seed(sibling, a, 3)?);
+        seed(held, b, 5)?;
+        let mut state = || -> Res<(i64, i64, String, String, i64, i64)> {
+            let row = admin.query_one(&format!("SELECT (SELECT attachment_bytes FROM {schema}.boards WHERE id=$1),\
+                (SELECT attachment_bytes FROM {schema}.boards WHERE id=$2),(SELECT board_id FROM {schema}.attachments WHERE id=$3),\
+                (SELECT board_id FROM {schema}.attachments WHERE id=$4),(SELECT next_number FROM {schema}.boards WHERE id=$2),\
+                (SELECT count(*) FROM {schema}.item_aliases)"), &[&a.to_string(), &b.to_string(), &blob, &context])?;
+            Ok((row.get(0), row.get(1), row.get(2), row.get(3), row.get(4), row.get(5)))
+        };
+        let before = state()?;
+        assert_eq!((before.0, before.1, &before.2, &before.3), (10, 5, &a.to_string(), &a.to_string()));
+        let head = rt.block_on(async {
+            let question = json!({ "agent": asked, "question": "q", "questions": [{ "id": "go", "header": "Go", "question": "Go?", "context": context }] });
+            store.set_waiting(&owner, waiting, input(question)?, NONE).await?;
+            let head = store.head().await?;
+            for (task, quota) in [(sibling, u64::MAX), (waiting, u64::MAX)] {
+                let refused = store.move_item_board(&owner, task, b, None, None, None, NONE, quota).await;
+                assert!(matches!(&refused, Err(StoreError::Invalid(text)) if text.contains("question.context")), "{refused:?}");
+            }
+            let refused = store.move_item_board(&owner, moving, b, None, None, None, NONE, 11).await;
+            assert!(matches!(refused, Err(StoreError::Conflict(ConflictReason::QuotaExceeded { used: 5, limit: 11 }))), "{refused:?}");
+            assert_eq!(store.head().await?, head);
+            Ok::<_, Box<dyn Error>>(head)
+        })?;
+        assert_eq!(state()?, before);
+        rt.block_on(async {
+            store.move_item_board(&owner, moving, b, None, None, None, NONE, 12).await?;
+            assert_ne!(store.head().await?, head);
+            Ok::<_, Box<dyn Error>>(())
+        })?;
+        assert_eq!(state()?, (3, 12, b.to_string(), a.to_string(), before.4 + 1, 1));
+        Ok(())
+    }
+
+    /// A refused status delete or category change leaves the statuses, the
+    /// items and the event head as they were.
+    #[test]
+    #[rustfmt::skip]
+    fn refused_status_writes_keep_items() -> TestResult {
+        let workspace = workspace()?;
+        let store = conformance_store(&workspace.runtime_config(), &workspace.schema, None)?;
+        runtime()?.block_on(async {
+            let owner = agent(&store, "t9-owner", 181).await?;
+            let a = board(&store, &owner, "t9-a").await?;
+            let (one, two) = (task(&store, &owner, a, "one").await?, task(&store, &owner, a, "two").await?);
+            store.mark_duplicate(&owner, two, one, mark()).await?;
+            let before = store.list_statuses(a, board_core::ItemKind::Task).await?.value;
+            let backlog = status(&before, "Backlog")?;
+            let role = before.iter().find(|s| s.role == Some(board_core::StatusRole::Duplicate)).ok_or("role")?.id;
+            let head = store.head().await?;
+            let empty = store.delete_status(&owner, backlog, None).await;
+            assert!(matches!(empty, Err(StoreError::Conflict(ConflictReason::NotEmpty { count: 1 }))), "{empty:?}");
+            let marked = store.delete_status(&owner, backlog, Some(role)).await;
+            assert!(matches!(marked, Err(StoreError::Conflict(ConflictReason::MarkDuplicateRequired { .. }))), "{marked:?}");
+            let reopened = store.update_status(&owner, role, input(json!({ "category": "backlog" }))?).await;
+            assert!(matches!(reopened, Err(StoreError::Conflict(ConflictReason::DuplicateStatus))), "{reopened:?}");
+            assert_eq!(store.head().await?, head);
+            assert_eq!(store.list_statuses(a, board_core::ItemKind::Task).await?.value, before);
+            assert_eq!((store.get_item(one).await?.value.card.status_id, store.get_item(two).await?.value.card.status_id), (backlog, role));
+            Ok::<_, Box<dyn Error>>(())
+        })
     }
 }
