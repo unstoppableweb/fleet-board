@@ -4385,6 +4385,32 @@ impl Store for SqliteStore {
             .push((agent, boards.to_vec(), Arc::downgrade(&watch)));
         Ok(watch)
     }
+    async fn watch_delivery_reads(
+        &self,
+        agent: AgentId,
+        items: &[ItemId],
+    ) -> Result<Arc<board_store::ReadWatch>> {
+        let mut watches = self.read_watches.lock().await;
+        watches
+            .items
+            .retain(|(_, _, watch)| watch.strong_count() > 0);
+        let watch = Arc::new(board_store::ReadWatch::default());
+        watches
+            .items
+            .push((agent, items.to_vec(), Arc::downgrade(&watch)));
+        Ok(watch)
+    }
+    async fn scope_delivery_items(
+        &self,
+        agent: AgentId,
+        mut payload: board_core::DeliveryPayload,
+    ) -> Result<board_core::DeliveryPayload> {
+        self.read(move |conn, _| {
+            crate::delivery::scope_item_names(conn, &mut payload, agent)?;
+            Ok(payload)
+        })
+        .await
+    }
     async fn delivery_batch(&self, key: &str) -> Result<Option<board_store::DeliveryBatch>> {
         let key = key.to_owned();
         self.read(move |conn, _| {

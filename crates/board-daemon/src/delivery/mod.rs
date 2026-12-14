@@ -262,9 +262,10 @@ pub(crate) struct SendCheck<'a> {
     disable: Option<(&'a Hold, u64)>,
     /// When the receiver's credential expires: from then on, nothing is sent.
     expires_at: Option<Timestamp>,
-    /// The recipient's grants behind a quoted comment preview: a grant end
-    /// that begins after the preview read makes the attempt stale.
-    preview: Option<Arc<board_store::ReadWatch>>,
+    /// Hosted mode: the recipient's grants and the boards of the payload's
+    /// items, watched since before the attempt read its item names and its
+    /// comment preview. An end of any of them makes the attempt stale.
+    reads: Option<Arc<board_store::ReadWatch>>,
     pause: Option<&'a SendPause>,
 }
 
@@ -274,7 +275,7 @@ impl SendCheck<'_> {
         generation: 0,
         disable: None,
         expires_at: None,
-        preview: None,
+        reads: None,
         pause: None,
     };
 
@@ -302,7 +303,7 @@ impl SendCheck<'_> {
             && disable
                 .is_none_or(|(hold, noted)| hold.epochs().epoch.load(Ordering::SeqCst) == noted)
             && self.expires_at.is_none_or(|at| Timestamp::now() < at)
-            && self.preview.as_ref().is_none_or(|watch| watch.is_open())
+            && self.reads.as_ref().is_none_or(|watch| watch.is_open())
     }
 
     /// [`Self::is_current`], owned, for a request body that runs it when the
@@ -317,7 +318,7 @@ impl SendCheck<'_> {
             generation: self.generation,
             disable: None,
             expires_at: self.expires_at,
-            preview: self.preview.clone(),
+            reads: self.reads.clone(),
             pause: None,
         };
         move || check.is_current_with_disable(disable.as_ref().map(|(hold, noted)| (hold, *noted)))
@@ -680,7 +681,31 @@ async fn deliver_batch(
                 Ok(None) | Err(_) => return None,
             }
         }
-        let mut preview = None;
+        // Hosted mode: the watch on the recipient's grants and on the
+        // boards of the payload's items is registered before the item names
+        // and the comment preview are read for this attempt. A grant end or
+        // an item move after these reads makes the attempt stale.
+        let reads = if store.admin_grants_only() {
+            let mut items: Vec<_> = batch
+                .payload
+                .messages
+                .iter()
+                .filter_map(|message| message.reference.as_ref()?.item)
+                .collect();
+            items.sort_unstable();
+            items.dedup();
+            let Ok(watch) = store.watch_delivery_reads(batch.agent.id, &items).await else {
+                return None;
+            };
+            let payload = batch.payload.clone();
+            match store.scope_delivery_items(batch.agent.id, payload).await {
+                Ok(payload) => batch.payload = payload,
+                Err(_) => return None,
+            }
+            Some(watch)
+        } else {
+            None
+        };
         let mention_source = if matches!(
             batch.channel.registration,
             DeliveryChannelRegistration::Fleet {
@@ -692,25 +717,14 @@ async fn deliver_batch(
             batch.payload.newest_summary_comment(Topic::Mentioned)
         {
             // Hosted mode reads the body only through the recipient's
-            // current grant on the comment's board. The watch on every grant
-            // of the recipient is registered before that read: a grant end
-            // after it makes the attempt stale, and the next attempt reads
-            // the comment again.
-            if store.admin_grants_only() {
-                preview = store.watch_event_grants(batch.agent.id, &[]).await.ok();
-                let body = match &preview {
-                    Some(_) => store
-                        .get_comment_for_member(comment, batch.agent.id)
-                        .await
-                        .ok()
-                        .filter(|comment| !comment.is_deleted() && !comment.redacted)
-                        .map(|comment| comment.body),
-                    None => None,
-                };
-                if body.is_none() {
-                    preview = None;
-                }
-                body
+            // current grant on the comment's board.
+            if reads.is_some() {
+                store
+                    .get_comment_for_member(comment, batch.agent.id)
+                    .await
+                    .ok()
+                    .filter(|comment| !comment.is_deleted() && !comment.redacted)
+                    .map(|comment| comment.body)
             } else {
                 store.get_live_comment_body(comment).await.ok().flatten()
             }
@@ -764,7 +778,7 @@ async fn deliver_batch(
             generation,
             disable: Some((&epochs.hold, epoch)),
             expires_at,
-            preview: preview.clone(),
+            reads: reads.clone(),
             pause: pause.as_deref(),
         };
         match attempt_checked(
@@ -782,7 +796,13 @@ async fn deliver_batch(
         .await
         {
             Ok(result) => break result,
-            Err(Halt::Stale) => {}
+            // A grant end or an item move that is still committing is
+            // waited for, with no spin, before the next attempt reads again.
+            Err(Halt::Stale) => {
+                if let Some(watch) = &reads {
+                    let _ = watch.revoked().await;
+                }
+            }
             // A child is not reaped: record nothing (no retry can overlap it).
             Err(Halt::Unreaped(overdue)) => return Some(overdue),
         }
@@ -1133,7 +1153,7 @@ async fn deliver_probe(
             generation: 0,
             disable: Some((&epochs.hold, epoch)),
             expires_at: receiver.expires_at,
-            preview: None,
+            reads: None,
             pause: None,
         };
         match attempt(
@@ -1253,7 +1273,7 @@ async fn deliver_channel_probe(
         generation: 0,
         disable: Some((&epochs.hold, epoch)),
         expires_at: receiver.expires_at,
-        preview: None,
+        reads: None,
         pause: None,
     };
     let result = match attempt(

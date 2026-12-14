@@ -996,6 +996,16 @@ async fn last_check(
     if let Some(gate) = &state.egress {
         gate.at_credential_read().await;
     }
+    // A pending grant end is waited for before the checks below, which read
+    // the credential and the redaction generation after its outcome.
+    if let LastCheck::HostedEvents { membership, .. }
+    | LastCheck::Mcp {
+        membership: Some(membership),
+        ..
+    } = &check
+    {
+        let _ = membership.revoked().await;
+    }
     if let LastCheck::Download {
         membership: Some(ref grant),
         ..
@@ -1029,10 +1039,9 @@ async fn last_check(
         LastCheck::Mcp { membership, .. } => membership,
         _ => None,
     };
-    // A pending grant end is waited for: its commit ends the read.
-    if let Some(watch) = event_membership
-        && watch.revoked().await
-    {
+    // No await from here: a grant end that began after the wait above
+    // counts as an end.
+    if event_membership.is_some_and(|watch| !watch.is_open()) {
         return Err(ApiError::snapshot_required(
             "board access changed; read a new snapshot",
         ));
@@ -1406,9 +1415,12 @@ async fn download_attachment(
                     if let Some(gate) = &gate {
                         gate.at_body_read().await;
                     }
-                    return authentication.refusal().is_none()
+                    // The grant wait comes first: the credential, expiry and
+                    // redaction checks read their state after its outcome.
+                    return grant.valid().await
+                        && authentication.refusal().is_none()
                         && !mcp::expired(authentication.agent.expires_at)
-                        && grant.valid().await;
+                        && store.redaction_generation().started == generation;
                 }
                 store.redaction_generation().started == generation
             }

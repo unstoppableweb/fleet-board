@@ -294,9 +294,15 @@ messages and enforces ownership.
   the board of every child duplicate that it rewrites. A write that ends a
   hosted download or event read marks its watch pending before the commit;
   a read that checks the watch meanwhile waits for the outcome, so a
-  committed end stops it and a rolled-back write ends no read. A retried or
-  reclaimed delivery checks its item names against the grants of that
-  claim, and a fleet mention preview is not sent after the grant ends. A membership removal also removes the board watch. Hosted
+  committed end stops it and a rolled-back write ends no read. After the
+  wait the read checks the credential, its expiry and the redaction
+  generation again; an MCP frame waits without the credential decision and
+  decides again. Each hosted delivery claim and each attempt sets the
+  payload's item names from the items' current boards and titles, or
+  leaves them out without a grant. A watch on the recipient's grants and
+  on the boards of those items, registered before these reads and the
+  fleet mention preview, makes an attempt stale when a grant ends or an
+  item moves. A membership removal also removes the board watch. Hosted
   history, activity and event feeds include only events covered by current
   membership grants. Statistics and HTTP MCP task waits remain unavailable.
   The wiki Store methods have their own access checks and no RPC methods.

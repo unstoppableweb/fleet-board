@@ -259,6 +259,7 @@ type ReadWatches = tokio::sync::Mutex<ReadWatchLists>;
 struct ReadWatchLists {
     attachments: Vec<(AttachmentScope, Weak<board_store::ReadWatch>)>,
     events: Vec<(AgentId, Vec<BoardId>, Weak<board_store::ReadWatch>)>,
+    items: Vec<(AgentId, Vec<ItemId>, Weak<board_store::ReadWatch>)>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -292,6 +293,16 @@ impl ReadRevocation {
             Self::Agent(id) => id == agent,
             Self::Grant(id, board) => id == agent && (boards.is_empty() || boards.contains(&board)),
             Self::Board(_) | Self::Item(_) | Self::Attachment(_) => false,
+        }
+    }
+
+    /// A delivery read ends with its agent, any grant of its agent, or a
+    /// move or delete of one of its items.
+    fn matches_items(self, agent: AgentId, items: &[ItemId]) -> bool {
+        match self {
+            Self::Agent(id) | Self::Grant(id, _) => id == agent,
+            Self::Item(id) => items.contains(&id),
+            Self::Board(_) | Self::Attachment(_) => false,
         }
     }
 }
@@ -988,9 +999,16 @@ fn writer_loop(
                     .any(|change| change.matches_events(*agent, boards))
                     .then_some(watch)
             });
+            let items = watches.items.iter().filter_map(|(agent, items, watch)| {
+                revocations
+                    .iter()
+                    .any(|change| change.matches_items(*agent, items))
+                    .then_some(watch)
+            });
             pending.extend(
                 attachments
                     .chain(events)
+                    .chain(items)
                     .filter_map(Weak::upgrade)
                     .filter(|watch| watch.mark_pending()),
             );
@@ -1624,6 +1642,20 @@ pub mod test_support {
             .commit_probe
             .2
             .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Raises the redaction generation as a delete that begins and ends
+    /// at once: readers that noted the generation before see a change.
+    pub fn advance_redaction_generation(store: &crate::SqliteStore) {
+        let started = store
+            .redaction
+            .started
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
+        store
+            .redaction
+            .finished
+            .store(started, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Holds the writer after the commit of the next batch that ends a read

@@ -1007,6 +1007,31 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         Err(hosted_read_unavailable())
     }
 
+    /// Watches the reads behind a hosted delivery to `agent`: every board
+    /// grant of `agent`, `agent` itself, and the board of each of `items`
+    /// (a move or a delete of the item ends the read). Register before the
+    /// payload's item names and comment previews are read.
+    async fn watch_delivery_reads(
+        &self,
+        agent: AgentId,
+        items: &[ItemId],
+    ) -> Result<Arc<ReadWatch>, StoreError> {
+        let _ = (agent, items);
+        Err(hosted_read_unavailable())
+    }
+
+    /// Returns `payload` with the item reference and title of each message
+    /// set from the item's current board and title when `agent` holds a
+    /// grant on that board, and cleared otherwise, read in one snapshot.
+    async fn scope_delivery_items(
+        &self,
+        agent: AgentId,
+        payload: board_core::DeliveryPayload,
+    ) -> Result<board_core::DeliveryPayload, StoreError> {
+        let _ = (agent, payload);
+        Err(hosted_read_unavailable())
+    }
+
     /// Reads a claimed delivery batch again by its key, with the payload as
     /// stored now (a delete rewrites a frozen excerpt); none when no row
     /// holds the batch any more.

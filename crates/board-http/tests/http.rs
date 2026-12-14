@@ -3713,6 +3713,152 @@ async fn hosted_mcp_drops_buffered_board_frames_after_membership_changes() -> Te
     h.finish().await
 }
 
+/// A hosted event reply that meets a pending grant end at its last check
+/// reads the credential and the redaction generation after the outcome: a
+/// rollback during which the credential expired or a redaction began does
+/// not let the reply go.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_event_reply_checks_credential_and_redaction_after_a_pending_grant_end() -> TestResult
+{
+    for expire in [true, false] {
+        let (gate, _queued) = board_http::test_support::EgressGate::new();
+        gate.open();
+        let h = Harness::start_gated(
+            None,
+            None,
+            "127.0.0.1:0",
+            McpMode::Off,
+            Some(Arc::clone(&gate)),
+            true,
+        )
+        .await?;
+        let token = event_test_boards(&h, &["granted", "other"]).await?;
+        let start = h.board.store().head().await?.to_string();
+        event_test_write(&h, "granted").await?;
+        let expires_at = if expire {
+            set_agent_expiry(&h, "event-reader", Some(1_500)).await?
+        } else {
+            0
+        };
+        let handoff = Duration::from_secs(10);
+        let (held, release) = gate.hold_next_credential_read();
+        board_store_sqlite::test_support::fail_next_revoking_commit(&h.sqlite);
+        let (at_hold, writer) =
+            board_store_sqlite::test_support::hold_next_revoking_commit(&h.sqlite);
+        let read = json!({"method":"events_after","params":{"after":start}});
+        let remove =
+            json!({"method":"remove_member","params":{"board":"other","agent":"event-reader"}});
+        let removal = async {
+            tokio::time::timeout(handoff, held).await??;
+            TestResult::Ok(h.rpc_as(false, None, remove).await?.0)
+        };
+        let steps = async {
+            tokio::task::spawn_blocking(move || at_hold.recv_timeout(handoff)).await??;
+            let _ = release.send(());
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            if expire {
+                until_past(expires_at).await;
+            } else {
+                board_store_sqlite::test_support::advance_redaction_generation(&h.sqlite);
+            }
+            writer.send(())?;
+            TestResult::Ok(())
+        };
+        let (reply, removed, stepped) =
+            tokio::join!(h.rpc_as(true, Some(&token), read), removal, steps);
+        stepped?;
+        assert_eq!(removed?, StatusCode::SERVICE_UNAVAILABLE);
+        let (status, reply) = reply?;
+        let expected = if expire {
+            StatusCode::UNAUTHORIZED
+        } else {
+            StatusCode::SERVICE_UNAVAILABLE
+        };
+        assert_eq!(status, expected, "{reply}");
+        h.finish().await?;
+    }
+    Ok(())
+}
+
+/// A hosted MCP event frame that meets a pending grant end at its last
+/// check waits for the outcome without the credential decision. After a
+/// rollback the frame goes out and the stream is open; after a commit,
+/// or a redaction that began during the wait, the stream ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_mcp_frame_waits_for_a_pending_grant_end() -> TestResult {
+    for outcome in ["rollback", "commit", "redaction"] {
+        let (gate, _queued) = board_http::test_support::EgressGate::new();
+        let h = Harness::start_gated(
+            None,
+            None,
+            "127.0.0.1:0",
+            McpMode::Events,
+            Some(Arc::clone(&gate)),
+            true,
+        )
+        .await?;
+        let token = event_test_boards(&h, &["granted"]).await?;
+        let params = json!({"name":"fleet_board.board_event","arguments":{"boards":["granted"]},"cursor":null});
+        let mut stream = h.open_stream(&token, &params).await?;
+        gate.open();
+        stream
+            .next_where(|message| notification(message) == "notifications/events/active")
+            .await?;
+        let handoff = Duration::from_secs(10);
+        let (checked, release) = gate.pause_next_decision();
+        let cursor = event_test_write(&h, "granted").await?;
+        tokio::time::timeout(handoff, checked).await??;
+        if outcome != "commit" {
+            board_store_sqlite::test_support::fail_next_revoking_commit(&h.sqlite);
+        }
+        let (at_hold, writer) =
+            board_store_sqlite::test_support::hold_next_revoking_commit(&h.sqlite);
+        let remove =
+            json!({"method":"remove_member","params":{"board":"granted","agent":"event-reader"}});
+        let steps = async {
+            tokio::task::spawn_blocking(move || at_hold.recv_timeout(handoff)).await??;
+            let _ = release.send(());
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            if outcome == "redaction" {
+                board_store_sqlite::test_support::advance_redaction_generation(&h.sqlite);
+            }
+            writer.send(())?;
+            TestResult::Ok(())
+        };
+        let (removed, stepped) = tokio::join!(h.rpc_as(false, None, remove), steps);
+        stepped?;
+        let committed = outcome == "commit";
+        let expected = if committed {
+            StatusCode::OK
+        } else {
+            StatusCode::SERVICE_UNAVAILABLE
+        };
+        assert_eq!(removed?.0, expected);
+        if outcome == "rollback" {
+            let event = stream
+                .next_where(|message| notification(message) == "notifications/events/event")
+                .await?;
+            assert_eq!(event["params"]["data"]["cursor"], cursor);
+            let cursor = event_test_write(&h, "granted").await?;
+            let fresh = stream
+                .next_where(|message| notification(message) == "notifications/events/event")
+                .await?;
+            assert_eq!(fresh["params"]["data"]["cursor"], cursor);
+        } else {
+            assert!(
+                drain(&mut stream)
+                    .await?
+                    .iter()
+                    .all(|message| notification(message) != "notifications/events/event"),
+                "{outcome}"
+            );
+        }
+        drop(stream);
+        h.finish().await?;
+    }
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hosted_mcp_resume_refuses_revoked_board_before_activation() -> TestResult {
     let h = Harness::start_gated(None, None, "127.0.0.1:0", McpMode::Events, None, true).await?;
@@ -6791,6 +6937,24 @@ async fn hosted_direct_board_reads_and_downloads_require_membership() -> TestRes
     };
     let (body, ()) = download_during(&h, &gate, &path, token, rolled_back).await?;
     assert_eq!(body, Some(download_bytes.clone()));
+    let remove = || json!({"method":"remove_member","params":membership("z-shared")});
+    let expires_at = set_agent_expiry(&h, "scope-reader", Some(1_500)).await?;
+    let expiry = async {
+        until_past(expires_at).await;
+        TestResult::Ok(())
+    };
+    let sent = download_across_pending(&h, &gate, &path, token, remove(), expiry).await?;
+    assert_eq!(
+        sent.0, sent.1,
+        "a chunk went out after the credential expired"
+    );
+    set_agent_expiry(&h, "scope-reader", None).await?;
+    let redaction = async {
+        board_store_sqlite::test_support::advance_redaction_generation(&h.sqlite);
+        TestResult::Ok(())
+    };
+    let sent = download_across_pending(&h, &gate, &path, token, remove(), redaction).await?;
+    assert_eq!(sent.0, sent.1, "a chunk went out after a redaction began");
     let rotate = read("rotate_agent_token", json!({}));
     let (body, rotated) = download_during(&h, &gate, &path, token, rotate).await?;
     assert!(body.is_none(), "a token rotation left the download running");
@@ -6799,6 +6963,59 @@ async fn hosted_direct_board_reads_and_downloads_require_membership() -> TestRes
     let (body, _) = download_during(&h, &gate, &path, token, disable).await?;
     assert!(body.is_none(), "a disable left the download running");
     h.finish().await
+}
+
+/// Downloads `path` with `token`. The second hosted body chunk reaches its
+/// check while the revoking write `remove` waits after a failed commit, so
+/// its read watch is pending; `during` runs, then the write rolls back.
+/// Returns the bytes of the first chunk and the bytes of the whole download.
+async fn download_across_pending(
+    h: &Harness,
+    gate: &board_http::test_support::EgressGate,
+    path: &str,
+    token: &str,
+    remove: Value,
+    during: impl std::future::Future<Output = TestResult>,
+) -> TestResult<(usize, usize)> {
+    let handoff = Duration::from_secs(10);
+    let bearer = format!("Bearer {token}");
+    let auth = [("Authorization", bearer.as_str())];
+    let (held, release) = gate.hold_next_body_read();
+    let (response, next) = tokio::join!(h.tcp(path, &auth), async {
+        tokio::time::timeout(handoff, held).await??;
+        let next = gate.hold_next_body_read();
+        let _ = release.send(());
+        TestResult::Ok(next)
+    });
+    let response = response?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let (next, resume) = next?;
+    let mut body = response.into_body();
+    let first = tokio::time::timeout(handoff, body.frame())
+        .await?
+        .ok_or("missing first attachment frame")??
+        .into_data()
+        .map_err(|_| "missing first attachment bytes")?
+        .len();
+    tokio::time::timeout(handoff, next).await??;
+    board_store_sqlite::test_support::fail_next_revoking_commit(&h.sqlite);
+    let (at_hold, writer) = board_store_sqlite::test_support::hold_next_revoking_commit(&h.sqlite);
+    let steps = async {
+        tokio::task::spawn_blocking(move || at_hold.recv_timeout(handoff)).await??;
+        let _ = resume.send(());
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        during.await?;
+        writer.send(())?;
+        TestResult::Ok(())
+    };
+    let (removed, stepped) = tokio::join!(h.rpc_as(false, None, remove), steps);
+    stepped?;
+    assert_eq!(removed?.0, StatusCode::SERVICE_UNAVAILABLE);
+    let mut total = first;
+    while let Ok(Some(Ok(frame))) = tokio::time::timeout(handoff, body.frame()).await {
+        total += frame.into_data().map_or(0, |bytes| bytes.len());
+    }
+    Ok((first, total))
 }
 
 /// Downloads `path` with `token` and runs `change` between two hosted body
@@ -16664,6 +16881,25 @@ async fn expire_test_agent_in(h: &Harness, after_ms: i64) -> TestResult<i64> {
     })
     .await??;
     Ok(expires_at)
+}
+
+/// Sets the credential expiry of agent `name` to `after_ms` after the clock, or
+/// clears it. Returns the expiry in milliseconds.
+async fn set_agent_expiry(h: &Harness, name: &str, after_ms: Option<i64>) -> TestResult<i64> {
+    let expires_at = after_ms.map(|after| board_core::Timestamp::now().millis() + after);
+    let (db, name) = (h.temp.path().join("board.db"), name.to_owned());
+    tokio::task::spawn_blocking(move || -> TestResult {
+        let connection = board_store_sqlite::test_support::Connection::open(db)?;
+        connection.busy_timeout(Duration::from_secs(5))?;
+        let changed = connection.execute(
+            "UPDATE agents SET expires_at=?1, data=json_set(data,'$.expires_at',?1) WHERE name=?2",
+            (expires_at, name.as_str()),
+        )?;
+        assert_eq!(changed, 1, "the agent row");
+        Ok(())
+    })
+    .await??;
+    Ok(expires_at.unwrap_or_default())
 }
 
 /// Returns once the clock has passed `expires_at` (milliseconds).

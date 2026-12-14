@@ -2323,10 +2323,18 @@ async fn process_payload_after_a_revision_purge_after_launch_is_not_written() ->
 
 /// Hosted mode: the worker read the mention's comment through the
 /// receiver's grant, and the grant ends after the fleet channel's check. The
-/// send carries no preview of the comment.
+/// send carries no preview of the comment and no name of the task.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn process_payload_after_a_grant_end_after_launch_has_no_preview() -> TestResult {
     delete_across_a_claimed_batch(DeleteAt::MentionGrantEndAfterLaunch).await
+}
+
+/// Hosted mode: the task of the mention moves to a board without a grant
+/// for the receiver after the fleet channel's check. The send carries no
+/// preview of the comment and no name of the task.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn process_payload_after_a_task_move_after_launch_has_no_preview() -> TestResult {
+    delete_across_a_claimed_batch(DeleteAt::MentionMoveAfterLaunch).await
 }
 
 /// G4b, with the child alive past its deadline: the run found the payload
@@ -2841,6 +2849,9 @@ enum DeleteAt {
     /// Hosted mode: the receiver's board grant ends after the fleet
     /// channel's check, while its `send` process starts.
     MentionGrantEndAfterLaunch,
+    /// Hosted mode: the task moves to a board without a grant for the
+    /// receiver after the fleet channel's check, while its `send` starts.
+    MentionMoveAfterLaunch,
     /// As `AfterTheFleetStart`, and that `send` child never exits.
     AfterTheFleetStartThenTimeout,
     /// While the fleet `send` writes its payload to a full pipe.
@@ -2928,6 +2939,7 @@ impl DeleteAt {
                 | Self::MentionRetryAfterDelete
                 | Self::MentionPurgeAfterLaunch
                 | Self::MentionGrantEndAfterLaunch
+                | Self::MentionMoveAfterLaunch
         )
     }
 
@@ -3266,7 +3278,30 @@ async fn delete_across_a_claimed_batch(at: DeleteAt) -> TestResult {
         .value
         .comment;
 
-    if matches!(at, DeleteAt::MentionGrantEndAfterLaunch) {
+    let away = if matches!(at, DeleteAt::MentionMoveAfterLaunch) {
+        let away = board_core::input::NewBoard {
+            slug: board_core::BoardSlug::parse("claimed-away")?,
+            name: "claimed-away".to_owned(),
+            description: String::new(),
+            task_statuses: None,
+            project_statuses: None,
+            instructions: board_core::Instructions::empty(),
+        };
+        let away = store.create_board(&author, away).await?.value.board.id;
+        // A subscriber joins the target board with the task: the receiver
+        // unsubscribes, so the move grants it nothing.
+        let precondition = board_core::input::Precondition::default();
+        store
+            .remove_subscribers(&receiver, item.id, vec![receiver_id], precondition)
+            .await?;
+        Some(away)
+    } else {
+        None
+    };
+    if matches!(
+        at,
+        DeleteAt::MentionGrantEndAfterLaunch | DeleteAt::MentionMoveAfterLaunch
+    ) {
         store.set_admin_grants_only(true);
     }
     // The worker notes the generation, claims the batch (its summary quotes
@@ -3368,6 +3403,7 @@ async fn delete_across_a_claimed_batch(at: DeleteAt) -> TestResult {
         | DeleteAt::MentionDeleteAfterLaunch
         | DeleteAt::MentionPurgeAfterLaunch
         | DeleteAt::MentionGrantEndAfterLaunch
+        | DeleteAt::MentionMoveAfterLaunch
         | DeleteAt::AfterTheFleetStartThenTimeout
         | DeleteAt::AfterTheFleetStartThenCancel
         | DeleteAt::AfterTheFleetStartThenMarkRead
@@ -3391,6 +3427,7 @@ async fn delete_across_a_claimed_batch(at: DeleteAt) -> TestResult {
             | DeleteAt::MentionDeleteAfterLaunch
             | DeleteAt::MentionPurgeAfterLaunch
             | DeleteAt::MentionGrantEndAfterLaunch
+            | DeleteAt::MentionMoveAfterLaunch
             | DeleteAt::AfterTheFleetStartThenTimeout
             | DeleteAt::AfterTheFleetStartThenCancel
             | DeleteAt::AfterTheFleetStartThenMarkRead
@@ -3706,6 +3743,27 @@ async fn delete_across_a_claimed_batch(at: DeleteAt) -> TestResult {
                     .remove_member(&admin, board.id, receiver, false)
                     .await?;
             }
+            DeleteAt::MentionMoveAfterLaunch => {
+                let away = away.ok_or("no away board")?;
+                let precondition = board_core::input::Precondition::default();
+                store
+                    .move_item_board(
+                        &admin,
+                        item.id,
+                        away,
+                        None,
+                        None,
+                        None,
+                        precondition,
+                        1 << 40,
+                    )
+                    .await?;
+                let granted = store.board_memberships(receiver_id, &[away]).await?;
+                assert!(
+                    granted.is_empty(),
+                    "the move granted the receiver its board"
+                );
+            }
             DeleteAt::MentionPurgeAfterLaunch => {
                 store
                     .edit_comment(
@@ -3914,11 +3972,24 @@ async fn delete_across_a_claimed_batch(at: DeleteAt) -> TestResult {
                 | DeleteAt::MentionDeleteAfterLaunch
                 | DeleteAt::MentionRetryAfterDelete
                 | DeleteAt::MentionGrantEndAfterLaunch
+                | DeleteAt::MentionMoveAfterLaunch
         ) {
             assert!(
                 !sent[0].contains("Preview for message "),
                 "the reloaded prompt must not preview removed text"
             );
+        }
+        if matches!(
+            at,
+            DeleteAt::MentionGrantEndAfterLaunch | DeleteAt::MentionMoveAfterLaunch
+        ) {
+            // The item line of each message: its reference and title.
+            let items = sent[0].lines().filter(|line| line.starts_with("- from "));
+            for line in items {
+                for name in ["claimed#1", "claimed batch", "claimed-away"] {
+                    assert!(!line.contains(name), "the retry names its task: {line}");
+                }
+            }
         }
         return Ok(());
     }

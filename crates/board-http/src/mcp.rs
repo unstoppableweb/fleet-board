@@ -786,28 +786,41 @@ impl EgressGate {
                     } else {
                         None
                     };
-                    let Some(_decision) = credential.decide(wait).await else {
-                        return (frame, Verdict::End);
+                    let mut waited = false;
+                    let _decision = loop {
+                        let Some(decision) = credential.decide(wait).await else {
+                            return (frame, Verdict::End);
+                        };
+                        if !waited && let Some(hold) = &checkpoint {
+                            hold.at_decision().await;
+                        }
+                        if credential.unknowns() != unknowns {
+                            return (frame, Verdict::End);
+                        }
+                        // The redaction boundary (ARCHITECTURE "Buffered
+                        // copies"): no await from here (the redaction and the
+                        // credential checks) to the hand-off to hyper, so the
+                        // frame leaves in the poll that checked it.
+                        if store.redaction_generation().started != noted {
+                            #[cfg(feature = "test-support")]
+                            ENDED_BY_REDACTION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            return (frame, Verdict::End);
+                        }
+                        let Some(watch) = membership.as_ref().filter(|watch| !watch.is_open())
+                        else {
+                            break decision;
+                        };
+                        // A pending grant end: wait for its outcome without
+                        // the decision, once and within the frame's wait,
+                        // then decide and check again. A committed end ends
+                        // the stream; a rollback lets the frame go on.
+                        drop(decision);
+                        let settled = tokio::time::timeout(wait, watch.revoked()).await;
+                        if waited || !matches!(settled, Ok(false)) {
+                            return (frame, Verdict::End);
+                        }
+                        waited = true;
                     };
-                    if let Some(hold) = &checkpoint {
-                        hold.at_decision().await;
-                    }
-                    if credential.unknowns() != unknowns {
-                        return (frame, Verdict::End);
-                    }
-                    // The redaction boundary (ARCHITECTURE "Buffered
-                    // copies"): no await from here (the redaction and the
-                    // credential checks) to the hand-off to hyper, so the
-                    // frame leaves in the poll that checked it.
-                    if store.redaction_generation().started != noted {
-                        #[cfg(feature = "test-support")]
-                        ENDED_BY_REDACTION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        return (frame, Verdict::End);
-                    }
-                    // No await here: a pending grant end counts as an end.
-                    if membership.is_some_and(|watch| !watch.is_open()) {
-                        return (frame, Verdict::End);
-                    }
                     let keep = match &frame {
                         Ok(bytes) => {
                             (!*revoked.borrow() && !expired(expires_at)) || ends_the_stream(bytes)

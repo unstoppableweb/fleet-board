@@ -338,9 +338,11 @@ pub(crate) fn hides_item_title(
     .map_err(db::error)
 }
 
-/// Clears the item reference and title of each message whose item's
-/// current board has no grant for `member` (hosted mode).
-fn hide_ungranted_items(
+/// Sets the item reference and title of each message from the item's
+/// current board and title when `member` holds a grant on that board, and
+/// clears them otherwise (hosted mode). A name that the payload leaves out
+/// is not added.
+pub(crate) fn scope_item_names(
     conn: &Connection,
     payload: &mut DeliveryPayload,
     member: AgentId,
@@ -352,19 +354,28 @@ fn hide_ungranted_items(
         if message.item_ref.is_none() && message.item_title.is_none() {
             continue;
         }
-        let board: Option<String> = conn
+        let current: Option<(String, i64, String, String)> = conn
             .query_row(
-                "SELECT board_id FROM items WHERE id=?",
+                "SELECT b.slug,i.number,i.title,b.id FROM items i JOIN boards b ON b.id=i.board_id WHERE i.id=?",
                 [item.to_string()],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
             )
             .optional()
             .map_err(db::error)?;
-        let granted = match board {
-            Some(board) => db::is_board_member(conn, board.parse().map_err(db::invalid)?, member)?,
+        let granted = match &current {
+            Some((.., board)) => {
+                db::is_board_member(conn, board.parse().map_err(db::invalid)?, member)?
+            }
             None => false,
         };
-        if !granted {
+        if let Some((slug, number, title, _)) = current.filter(|_| granted) {
+            if message.item_ref.is_some() {
+                message.item_ref = Some(format!("{slug}#{number}"));
+            }
+            if message.item_title.is_some() {
+                message.item_title = Some(title);
+            }
+        } else {
             message.item_ref = None;
             message.item_title = None;
         }
@@ -1243,11 +1254,11 @@ fn claim_head(
                 Err(error) => return Err(error.into()),
             };
         }
-        // A retry or a reclaim checks the frozen item names against the
-        // recipient's grants as they are at this claim, and stores the
-        // result with the batch under the same key.
+        // A retry or a reclaim sets the frozen item names from the items'
+        // current boards and the recipient's grants at this claim, and
+        // stores the result with the batch under the same key.
         if m.admin_grants_only {
-            hide_ungranted_items(m.conn, &mut batch.payload, batch.agent.id)?;
+            scope_item_names(m.conn, &mut batch.payload, batch.agent.id)?;
         }
         batch
     } else {
@@ -1323,7 +1334,7 @@ fn claim_head(
         );
         enrich_payload(m.conn, &mut payload)?;
         if m.admin_grants_only {
-            hide_ungranted_items(m.conn, &mut payload, agent.id)?;
+            scope_item_names(m.conn, &mut payload, agent.id)?;
         }
         payload.session = agent.harness_ref.clone().unwrap_or_default();
         // Only a digest batch names its lane: an immediate payload stays

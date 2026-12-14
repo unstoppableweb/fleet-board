@@ -56,7 +56,7 @@ async fn queue_notices(
     s: &dyn Store,
     owner: &WriteCtx,
     reader: &WriteCtx,
-    titles: [(BoardId, &str); 3],
+    titles: &[(BoardId, &str)],
 ) -> CaseResult<Vec<ItemId>> {
     let channel = DeliveryChannelRegistration::Exec {
         argv: vec!["/unused/test-relay".to_owned()],
@@ -73,7 +73,7 @@ async fn queue_notices(
     let reader_id = id_of(reader)?;
     s.update_agent(&admin(), reader_id, patch).await?;
     let mut queued = Vec::new();
-    for (board, title) in titles {
+    for &(board, title) in titles {
         let item = task(s, owner, board, title, vec![]).await?;
         let message = SendMessage {
             recipients: vec![reader_id],
@@ -188,7 +188,7 @@ pub async fn hosted_notice_scope_contract(store: Arc<dyn Store>) -> CaseResult {
         (kept, "Moved title"),
         (kept, "Kept title"),
     ];
-    let queued = queue_notices(s, &owner, &reader, titles).await?;
+    let queued = queue_notices(s, &owner, &reader, &titles).await?;
 
     let source = task(s, &owner, src, "Source task", vec![solo, both]).await?;
     let canonical = task(s, &owner, dst, "Canonical task", vec![]).await?;
@@ -244,9 +244,9 @@ pub async fn hosted_notice_scope_contract(store: Arc<dyn Store>) -> CaseResult {
     Ok(())
 }
 
-/// A retried or reclaimed delivery batch names an item only while its
-/// recipient holds a grant on the item's current board at that claim; the
-/// batch keeps its key.
+/// A retried or reclaimed delivery batch names each item from its current
+/// board and title while its recipient holds a grant on that board at the
+/// claim, and leaves the names out otherwise; the batch keeps its key.
 #[doc(hidden)]
 pub async fn hosted_delivery_retry_scope_contract(store: Arc<dyn Store>) -> CaseResult {
     let s = store.as_ref();
@@ -254,43 +254,48 @@ pub async fn hosted_delivery_retry_scope_contract(store: Arc<dyn Store>) -> Case
     let reader = context_as(s, "retry-reader", 1).await?;
     let reader_id = id_of(&reader)?;
     let mut boards = Vec::new();
-    for slug in ["hr-revoked", "hr-kept", "hr-away"] {
+    for slug in ["hr-revoked", "hr-kept", "hr-away", "hr-source"] {
         boards.push(board(s, &owner, slug).await?);
     }
-    let [revoked, kept, away] = boards[..] else {
-        return Err(StoreError::Internal("three boards expected".into()));
+    let [revoked, kept, away, source] = boards[..] else {
+        return Err(StoreError::Internal("four boards expected".into()));
     };
-    for board in [revoked, kept] {
+    for board in [revoked, kept, source] {
         grant(s, board, reader_id).await?;
     }
     let titles = [
         (revoked, "Revoked title"),
         (kept, "Moved title"),
         (kept, "Kept title"),
+        (source, "Source title"),
     ];
-    let queued = queue_notices(s, &owner, &reader, titles).await?;
+    let queued = queue_notices(s, &owner, &reader, &titles).await?;
     store.set_admin_grants_only(true);
     let first = claim(s, 10).await?;
-    let (moved_name, kept_name) = (
-        Some(named("hr-kept#1", "Moved title")),
-        Some(named("hr-kept#2", "Kept title")),
-    );
+    let moved_name = Some(named("hr-kept#1", "Moved title"));
+    let kept_name = Some(named("hr-kept#2", "Kept title"));
+    let arrived_name = Some(named("hr-kept#3", "Source title"));
     let all = [
         Some(named("hr-revoked#1", "Revoked title")),
         moved_name.clone(),
         kept_name.clone(),
+        Some(named("hr-source#1", "Source title")),
     ];
     assert_eq!(names(&first, &queued), all);
 
-    s.remove_member(&admin(), revoked, AgentLookup::Id(reader_id), false)
-        .await?;
+    move_to(s, queued[3], kept).await?;
+    for board in [revoked, source] {
+        s.remove_member(&admin(), board, AgentLookup::Id(reader_id), false)
+            .await?;
+    }
     s.maintain_deliveries(Timestamp(90_100)).await?;
     let reclaimed = claim(s, 90_100).await?;
     assert_eq!(reclaimed.key, first.key);
-    assert_eq!(
-        names(&reclaimed, &queued),
-        [None, moved_name, kept_name.clone()]
-    );
+    let expected = [None, moved_name, kept_name.clone(), arrived_name.clone()];
+    assert_eq!(names(&reclaimed, &queued), expected);
+    let text = serde_json::to_string(&reclaimed.payload)
+        .map_err(|error| StoreError::Internal(error.to_string()))?;
+    assert!(!text.contains("hr-source"), "{text}");
 
     let due = crate::DeliveryOutcome::Retry {
         next_at: Timestamp(90_120),
@@ -300,7 +305,8 @@ pub async fn hosted_delivery_retry_scope_contract(store: Arc<dyn Store>) -> Case
     move_to(s, queued[1], away).await?;
     let retried = claim(s, 90_120).await?;
     assert_eq!(retried.key, first.key);
-    assert_eq!(names(&retried, &queued), [None, None, kept_name]);
+    let expected = [None, None, kept_name, arrived_name];
+    assert_eq!(names(&retried, &queued), expected);
     Ok(())
 }
 
