@@ -20,6 +20,75 @@ impl fmt::Display for MissingIdentity {
 
 impl std::error::Error for MissingIdentity {}
 
+#[derive(Debug)]
+pub(crate) struct TokenFileDisabled;
+
+impl fmt::Display for TokenFileDisabled {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("token files disabled in this session; set BOARD_AGENT_TOKEN")
+    }
+}
+
+impl std::error::Error for TokenFileDisabled {}
+
+#[derive(Debug)]
+pub(crate) struct IdentityMismatch {
+    selected: AgentName,
+    actual: AgentName,
+    from_token_env: bool,
+}
+
+impl fmt::Display for IdentityMismatch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.from_token_env {
+            write!(
+                f,
+                "selected identity @{} does not match BOARD_AGENT_TOKEN (@{})",
+                self.selected, self.actual
+            )
+        } else {
+            write!(
+                f,
+                "selected identity @{} does not match credential (@{})",
+                self.selected, self.actual
+            )
+        }
+    }
+}
+
+impl std::error::Error for IdentityMismatch {}
+
+pub(crate) fn require_token_env() -> bool {
+    std::env::var_os("BOARD_REQUIRE_TOKEN_ENV").is_some_and(|value| value == "1")
+}
+
+pub(crate) fn env_client_session() -> Option<String> {
+    std::env::var("FLEET_SESSION_ID")
+        .ok()
+        .and_then(|raw| board_core::parse_client_session(&raw))
+}
+
+pub(crate) fn verify_selected_identity(
+    client: &board_client::Client,
+    selected: Option<&AgentName>,
+) -> Result<()> {
+    let Some(selected) = selected else {
+        return Ok(());
+    };
+    let Some(actual) = client.welcome().agent.as_ref() else {
+        return Ok(());
+    };
+    if &actual.name != selected {
+        return Err(IdentityMismatch {
+            selected: selected.clone(),
+            actual: actual.name.clone(),
+            from_token_env: std::env::var_os("BOARD_AGENT_TOKEN").is_some(),
+        }
+        .into());
+    }
+    Ok(())
+}
+
 pub(crate) fn path(home: &Path, name: &AgentName) -> PathBuf {
     home.join("agents").join(format!("{name}.token"))
 }
@@ -34,11 +103,24 @@ pub(crate) async fn exists(home: &Path, name: &AgentName) -> std::io::Result<boo
 
 pub(crate) async fn resolve(home: &Path, selected: Option<&AgentName>) -> Result<Credential> {
     if std::env::var_os("BOARD_AGENT_TOKEN").is_some() {
-        let token = std::env::var("BOARD_AGENT_TOKEN").map_err(|_| MissingIdentity)?;
+        let token = std::env::var("BOARD_AGENT_TOKEN").map_err(|_| {
+            if require_token_env() {
+                anyhow::Error::new(TokenFileDisabled)
+            } else {
+                anyhow::Error::new(MissingIdentity)
+            }
+        })?;
         if token.trim().is_empty() {
-            return Err(MissingIdentity.into());
+            return Err(if require_token_env() {
+                TokenFileDisabled.into()
+            } else {
+                MissingIdentity.into()
+            });
         }
         return Ok(Credential::Agent(token.trim().to_owned()));
+    }
+    if require_token_env() {
+        return Err(TokenFileDisabled.into());
     }
     let file = if let Some(name) = selected {
         path(home, name)
@@ -87,6 +169,9 @@ pub(crate) async fn resolve(home: &Path, selected: Option<&AgentName>) -> Result
 pub(crate) async fn resolve_if_present(home: &Path) -> Result<Option<Credential>> {
     if std::env::var_os("BOARD_AGENT_TOKEN").is_some() {
         return resolve(home, None).await.map(Some);
+    }
+    if require_token_env() {
+        return Err(TokenFileDisabled.into());
     }
     let mut entries = match tokio::fs::read_dir(home.join("agents")).await {
         Ok(entries) => entries,
@@ -139,4 +224,23 @@ pub(crate) async fn save(home: &Path, name: &AgentName, token: String) -> Result
     .await
     .context("credential writer task")?
     .context("save agent credential")
+}
+
+pub(crate) async fn remove(home: &Path, name: &AgentName) -> Result<bool> {
+    let file = path(home, name);
+    tokio::task::spawn_blocking(move || -> Result<bool> {
+        match std::fs::remove_file(&file) {
+            Ok(()) => {
+                if let Some(directory) = file.parent() {
+                    std::fs::File::open(directory)?.sync_all()?;
+                }
+                Ok(true)
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error.into()),
+        }
+    })
+    .await
+    .context("credential removal task")?
+    .context("remove agent credential")
 }

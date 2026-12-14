@@ -1533,6 +1533,9 @@ pub(crate) enum Agent {
         /// Print the secret token explicitly for use in another environment.
         #[arg(long)]
         print_token: bool,
+        /// Do not write a credential file; print the token once.
+        #[arg(long)]
+        no_save: bool,
     },
     /// List a page of registered agents.
     List {
@@ -1599,6 +1602,9 @@ pub(crate) enum Agent {
         /// Print the new secret token; required when no local credential exists.
         #[arg(long)]
         print_token: bool,
+        /// Do not write a credential file; remove any existing local token file and print the new token once.
+        #[arg(long)]
+        no_save: bool,
     },
     /// Disable an agent as local administrator, preserving its history.
     Disable {

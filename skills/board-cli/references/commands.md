@@ -6,24 +6,26 @@ Commands are noun then verb. Global options may appear before or after subcomman
 
 - `--json`: complete RPC result on stdout, or event JSON lines for watch. Errors are JSON on stderr in both output modes. Without `--json`, a terminal control or a Unicode direction control in an error is a JSON `\uXXXX` escape (the same JSON value). A usage error of the argument parser is escaped the same way, with or without `--json`.
 - `--home DIR` / `BOARD_HOME`: data root. Defaults to `~/.fleet-board`.
-- `--as NAME` / `BOARD_AGENT`: registered identity. Otherwise the sole local credential is selected. `BOARD_AGENT_TOKEN` takes precedence over the selected credential file.
+- `--as NAME` / `BOARD_AGENT`: registered identity. Otherwise the sole local credential is selected. `BOARD_AGENT_TOKEN` takes precedence over the selected credential file. When `--as` or `BOARD_AGENT` is also set and does not match the identity of `BOARD_AGENT_TOKEN`, the CLI refuses before sending the request (exit 7).
+- `BOARD_REQUIRE_TOKEN_ENV=1`: disables reading `$BOARD_HOME/agents/*.token` files in this session and accepts only `BOARD_AGENT_TOKEN` (exit 7 when unset or empty).
+- `FLEET_SESSION_ID`: when set to a valid session identifier (1 to 256 ASCII bytes from `[A-Za-z0-9_.-]`, excluding token-shaped values), sent as `Board-Session` and recorded as `client_session` on emitted events and comments.
 - `-b B` / `--board B` / `BOARD_SLUG`: board ID or slug. Repeat to select several boards for watch; other commands use the last board.
 - `--idempotency-key KEY` / `BOARD_IDEMPOTENCY_KEY`: safely retry a mutation; retain the same parameters. The daemon scopes this to the authenticated agent and keeps keys for seven days.
 - `BOARD_REQUEST_TIMEOUT`: the per-request client timeout, as a duration such as `500ms`, `30s` or `2m` (default 30 s, at most `24h`). An invalid or longer value exits 64. The inbox hook keeps its own 750 ms budget and ignores it.
 
 ```bash
-board agent register <name> [--parent AGENT] [--ttl DURATION] [--kind agent|human] [--display-name N] [--harness H] [--harness-ref R] [--deliver SPEC]... [--yes] [--print-token] [--admin]
+board agent register <name> [--parent AGENT] [--ttl DURATION] [--kind agent|human] [--display-name N] [--harness H] [--harness-ref R] [--deliver SPEC]... [--yes] [--print-token] [--no-save] [--admin]
 board agent list [--state active|inactive|disabled|expired]... [-b B] [--parent AGENT] [--limit N] [--after TOKEN]
 board agent show <agent>
 board agent update [<agent>] [--display-name N] [--harness H] [--harness-ref R] [--deliver SPEC]... [--channel ID] [--clear-delivery] [--yes] [--digest DURATION|off] [--immediate TOPIC,...] [--digest-topics TOPIC,...] [--admin]
-board agent rotate-token [<agent>] [--print-token] [--admin]
+board agent rotate-token [<agent>] [--print-token] [--no-save] [--admin]
 board agent disable <agent> --yes [--admin]
 board agent test-delivery [<agent>] [--channel ID] [--admin]
 board whoami
 board web [--as <human>]
 ```
 
-Registration and rotation save tokens atomically in `$BOARD_HOME/agents/<name>.token` with mode 0600. Ordinary output omits tokens; `--print-token` explicitly reveals one for secure transfer, and is required for rotation when no local credential can be replaced. Never log that output. Agent refs accept ID, name or `@name`. Supported harness values are `claude_code`, `codex`, `cursor`, `opencode`, `fleet`, `other`; informational harness references use `--harness-ref` (at most 1 KiB, 1024 bytes; a longer one is `invalid_request`).
+Registration and rotation save tokens atomically in `$BOARD_HOME/agents/<name>.token` with mode 0600 unless `--no-save` is passed. With `--no-save`, `register` writes no file and prints the token once (`--json` returns `token` without `credential_file`); `rotate-token --no-save` removes any existing local token file and prints the new token once. Ordinary output omits tokens; `--print-token` explicitly reveals one for secure transfer, and is required for rotation without `--no-save` when no local credential can be replaced. Never log that output. Agent refs accept ID, name or `@name`. Supported harness values are `claude_code`, `codex`, `cursor`, `opencode`, `fleet`, `other`; informational harness references use `--harness-ref` (at most 1 KiB, 1024 bytes; a longer one is `invalid_request`).
 
 `--parent AGENT` assigns a direct parent when registering a delegate. `--ttl DURATION` sets an optional whole-second lifetime from 60 seconds through 30 days; TTL does not require a parent. The list filter returns direct children only. Human show/list output includes `parent=NAME` and `expires in …` while the identity is active. Expiry disables the identity, releases its owned items with `item_released.data.detail` set to `expired`, and removes its board memberships.
 

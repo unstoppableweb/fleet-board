@@ -60,6 +60,7 @@ async fn inject(app: &App, harness: Harness, event: &str) -> Result<()> {
     };
     let credential = identity::resolve(&app.home, app.agent.as_ref()).await?;
     let client = Client::connect(hook_options(app.options(false, credential))).await?;
+    identity::verify_selected_identity(&client, app.agent.as_ref())?;
     let result = client
         .inbox_hook(InboxHookParams {
             session: session.to_owned(),

@@ -109,6 +109,9 @@ pub struct ConnectOptions {
     /// it on the events and comments this client writes. `None` sends nothing
     /// (the daemon reads that as `api`).
     pub surface: Option<board_core::Surface>,
+    /// Optional caller session sent as `Board-Session`: the daemon records
+    /// a valid non-token value on events and comments.
+    pub client_session: Option<String>,
 }
 
 impl ConnectOptions {
@@ -125,6 +128,7 @@ impl ConnectOptions {
             max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
             unread: UnreadCount::default(),
             surface: None,
+            client_session: None,
         }
     }
 }
@@ -1203,6 +1207,14 @@ impl Client {
         }
         if let Some(surface) = self.options.surface {
             builder = builder.header("Board-Client", surface.as_str());
+        }
+        if let Some(session) = self
+            .options
+            .client_session
+            .as_deref()
+            .filter(|value| board_core::is_valid_client_session(value))
+        {
+            builder = builder.header("Board-Session", session);
         }
         if let Some(content_type) = request_options.content_type {
             builder = builder.header(CONTENT_TYPE, content_type);
