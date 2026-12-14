@@ -86,40 +86,30 @@ fn key_holder(
 
 /// The labels of the target board that match the task's labels by name and
 /// apply to tasks, one per group, and the source labels left behind.
+#[rustfmt::skip]
 fn map_labels(
-    m: &mut Mutation<'_, '_>,
-    board: BoardId,
-    original: &[board_core::LabelId],
+    m: &mut Mutation<'_, '_>, board: BoardId, original: &[board_core::LabelId],
 ) -> Result<(Vec<board_core::LabelId>, Vec<board_core::LabelSnapshot>)> {
-    let target: Vec<Label> = m.c.datas(
-        "SELECT data FROM @.labels WHERE board_id=$1 ORDER BY name_fold,id",
-        &[&board.to_string()],
-    )?;
+    let sql = "SELECT data FROM @.labels WHERE board_id=$1 ORDER BY name_fold,id";
+    let target: Vec<Label> = m.c.datas(sql, &[&board.to_string()])?;
     let mut matched = BTreeMap::new();
     for label in original {
         let source: Label = m.c.data("labels", *label, "label")?;
-        let found = target
-            .iter()
-            .find(|l| l.applies_to.accepts(ItemKind::Task) && l.name.fold() == source.name.fold());
-        if let Some(found) = found {
+        let fits = |l: &&Label| l.applies_to.accepts(ItemKind::Task) && l.name.fold() == source.name.fold();
+        if let Some(found) = target.iter().find(fits) {
             matched.insert(found.id, *label);
         }
     }
     let (mut mapped, mut kept, mut groups) = (Vec::new(), BTreeSet::new(), BTreeSet::new());
     for label in &target {
-        if let Some(source) = matched.get(&label.id)
-            && label.group.is_none_or(|group| groups.insert(group))
-        {
+        if let Some(source) = matched.get(&label.id) && label.group.is_none_or(|group| groups.insert(group)) {
             mapped.push(label.id);
             kept.insert(*source);
         }
     }
     mapped.sort_unstable();
     let dropped = original.iter().filter(|l| !kept.contains(l));
-    let dropped = dropped
-        .map(|l| label_snapshot(&mut m.c, *l))
-        .collect::<Result<_>>()?;
-    Ok((mapped, dropped))
+    Ok((mapped, dropped.map(|l| label_snapshot(&mut m.c, *l)).collect::<Result<_>>()?))
 }
 
 /// A member of the source with the creator's, the owner's or a source
@@ -153,41 +143,25 @@ fn check_access(
 }
 
 /// Checks the attachment quota of the target and moves the task's bytes.
-fn move_bytes(
-    m: &mut Mutation<'_, '_>,
-    (id, from, to): (ItemId, BoardId, BoardId),
-    quota: u64,
-) -> Result<()> {
+#[rustfmt::skip]
+fn move_bytes(m: &mut Mutation<'_, '_>, (id, from, to): (ItemId, BoardId, BoardId), quota: u64) -> Result<()> {
     let sum = "SELECT COALESCE(SUM(size),0)::int8 FROM @.attachments WHERE item_id=$1";
     let bytes = unsigned(col(&m.c.row(sum, &[&id.to_string()])?, 0)?)?;
     let used = "SELECT attachment_bytes FROM @.boards WHERE id=$1";
     let used = unsigned(col(&m.c.row(used, &[&to.to_string()])?, 0)?)?;
     if used > quota || bytes > quota.saturating_sub(used) {
-        return Err(StoreError::Conflict(ConflictReason::QuotaExceeded {
-            used,
-            limit: quota,
-        }));
+        return Err(StoreError::Conflict(ConflictReason::QuotaExceeded { used, limit: quota }));
     }
     if bytes > 0 {
         let moved = integer(bytes)?;
-        let taken = m.c.exec(
-            "UPDATE @.boards SET attachment_bytes=attachment_bytes-$2 WHERE id=$1 AND attachment_bytes>=$2",
-            &[&from.to_string(), &moved],
-        )?;
-        if taken != 1 {
-            return Err(StoreError::Internal(
-                "source attachment quota counter underflow".into(),
-            ));
+        let take = "UPDATE @.boards SET attachment_bytes=attachment_bytes-$2 WHERE id=$1 AND attachment_bytes>=$2";
+        if m.c.exec(take, &[&from.to_string(), &moved])? != 1 {
+            return Err(StoreError::Internal("source attachment quota counter underflow".into()));
         }
-        m.c.exec(
-            "UPDATE @.boards SET attachment_bytes=attachment_bytes+$2 WHERE id=$1",
-            &[&to.to_string(), &moved],
-        )?;
+        let add = "UPDATE @.boards SET attachment_bytes=attachment_bytes+$2 WHERE id=$1";
+        m.c.exec(add, &[&to.to_string(), &moved])?;
     }
-    m.c.exec(
-        "UPDATE @.attachments SET board_id=$2 WHERE item_id=$1",
-        &[&id.to_string(), &to.to_string()],
-    )?;
+    m.c.exec("UPDATE @.attachments SET board_id=$2 WHERE item_id=$1", &[&id.to_string(), &to.to_string()])?;
     Ok(())
 }
 

@@ -240,8 +240,8 @@ fn keep(
     refs: Refs<'_>,
 ) -> Result<()> {
     for &(key, (board, id)) in refs {
-        let Some(item) = map
-            .get(key)
+        let reference = map.get(key);
+        let Some(item) = reference
             .and_then(|r| r.pointer(id))
             .and_then(Value::as_str)
         else {
@@ -264,52 +264,69 @@ fn keep(
     Ok(())
 }
 
-/// Drops what a hosted result names outside the member's grants, as the
-/// SQLite gate does: a card takes the canonical of the live item, and its
-/// canonical and parent, a cleared duplicate relation and the cleared
-/// project and parent of a board move are dropped when the member does
-/// not hold the board that they record or the current board of their item.
-pub(crate) fn project(c: &mut Conn<'_, '_>, member: AgentId, value: &mut Value) -> Result<()> {
-    match value {
-        Value::Array(values) => values.iter_mut().try_for_each(|v| project(c, member, v)),
-        Value::Object(map) => {
-            let card = map
-                .get("id")
-                .and_then(Value::as_str)
-                .filter(|_| map.contains_key("status_id"));
-            let card = card.map(str::to_owned);
-            let sql = "SELECT (card::jsonb->'duplicate_of')::text FROM @.items WHERE id=$1";
-            if let Some(row) = card
-                .as_ref()
-                .map(|id| c.opt(sql, &[id]))
-                .transpose()?
-                .flatten()
-            {
-                let live: Option<String> = col(&row, 0)?;
-                let live = live.map(|text| decode(&text)).transpose()?;
-                map.insert("duplicate_of".into(), live.unwrap_or(Value::Null));
-                keep(c, member, map, &[("parent_id", ("/-", ""))])?;
-            }
-            let refs = [
-                ("duplicate_of", ("/board_id", "/id")),
-                ("cleared_relation", ("/canonical/board_id", "/canonical/id")),
-            ];
-            keep(c, member, map, &refs)?;
-            if let Some(Value::Object(cleared)) = map.get_mut("cleared") {
-                keep(
-                    c,
-                    member,
-                    cleared,
-                    &[
-                        ("project", ("/board/id", "/id")),
-                        ("parent", ("/board/id", "/id")),
-                    ],
-                )?;
-            }
-            map.values_mut().try_for_each(|v| project(c, member, v))
-        }
-        _ => Ok(()),
+/// A card of a result (an object with `id` and `status_id`) takes the
+/// canonical of the live item, and drops its canonical and parent when the
+/// member does not hold the board that they record or the current board of
+/// their item.
+fn card(
+    c: &mut Conn<'_, '_>,
+    member: AgentId,
+    map: &mut serde_json::Map<String, Value>,
+) -> Result<()> {
+    let id = map
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|_| map.contains_key("status_id"));
+    let Some(id) = id.map(str::to_owned) else {
+        return Ok(());
+    };
+    let sql = "SELECT (card::jsonb->'duplicate_of')::text FROM @.items WHERE id=$1";
+    if let Some(row) = c.opt(sql, &[&id])? {
+        let live = col::<Option<String>>(&row, 0)?
+            .map(|text| decode(&text))
+            .transpose()?;
+        map.insert("duplicate_of".into(), live.unwrap_or(Value::Null));
     }
+    keep(
+        c,
+        member,
+        map,
+        &[
+            ("duplicate_of", ("/board_id", "/id")),
+            ("parent_id", ("/-", "")),
+        ],
+    )
+}
+
+/// Drops what a hosted result names outside the member's grants, as the
+/// SQLite gate does, at the positions where an item write's result holds
+/// item references: the result as a card, its `item` and `canonical`
+/// cards, its cleared duplicate relation and the cleared project and
+/// parent of a board move. No other part of a result is read.
+pub(crate) fn project(c: &mut Conn<'_, '_>, member: AgentId, value: &mut Value) -> Result<()> {
+    let Value::Object(map) = value else {
+        return Ok(());
+    };
+    card(c, member, map)?;
+    for key in ["item", "canonical"] {
+        if let Some(Value::Object(inner)) = map.get_mut(key) {
+            card(c, member, inner)?;
+        }
+    }
+    keep(
+        c,
+        member,
+        map,
+        &[("cleared_relation", ("/canonical/board_id", "/canonical/id"))],
+    )?;
+    if let Some(Value::Object(cleared)) = map.get_mut("cleared") {
+        let refs = [
+            ("project", ("/board/id", "/id")),
+            ("parent", ("/board/id", "/id")),
+        ];
+        keep(c, member, cleared, &refs)?;
+    }
+    Ok(())
 }
 
 /// The stored form of a keyed hosted result: the payload and its proof.

@@ -312,25 +312,20 @@ fn related(m: &mut Mutation<'_, '_>, a: ItemId, b: ItemId) -> Result<(bool, Rela
     Ok((found, RelationRecord { kind, a, b }))
 }
 
+#[rustfmt::skip]
 fn relate_events(m: &mut Mutation<'_, '_>, a: ItemId, b: ItemId, add: bool) -> Result<()> {
     let (item_a, item_b) = (related_item(&mut m.c, a)?, related_item(&mut m.c, b)?);
     let reason = if add { Why::Related } else { Why::Unrelated };
     for (item, other) in [(a, item_b), (b, item_a)] {
         let one = vec![relation(other, RelationKind::Related)];
-        let change = if add {
-            (one, Vec::new())
-        } else {
-            (Vec::new(), one)
-        };
+        let change = if add { (one, Vec::new()) } else { (Vec::new(), one) };
         changed_relations(m, item, change, reason, (false, false))?;
     }
     Ok(())
 }
 
-pub(in crate::store) fn relate_items(
-    m: &mut Mutation<'_, '_>,
-    (a, b): (ItemId, ItemId),
-) -> Result<RelationRecord> {
+#[rustfmt::skip]
+pub(in crate::store) fn relate_items(m: &mut Mutation<'_, '_>, (a, b): (ItemId, ItemId)) -> Result<RelationRecord> {
     let (found, record) = related(m, a, b)?;
     if found {
         return Ok(record);
@@ -338,21 +333,14 @@ pub(in crate::store) fn relate_items(
     let count = "SELECT (SELECT count(*) FROM @.item_relations WHERE kind='related' AND a=$1)\
         +(SELECT count(*) FROM @.item_relations WHERE kind='related' AND b=$1)";
     for item in [a, b] {
-        let n: i64 = col(&m.c.row(count, &[&item.to_string()])?, 0)?;
-        if n >= 64 {
+        if col::<i64>(&m.c.row(count, &[&item.to_string()])?, 0)? >= 64 {
             return Err(too_many());
         }
     }
     let actor = m.ctx.actor.id().ok_or(StoreError::Unauthorized)?;
     m.c.exec(
-        "INSERT INTO @.item_relations(kind,a,b,data,created_by,created_at) \
-         VALUES('related',$1,$2,'{}',$3,$4)",
-        &[
-            &record.a.to_string(),
-            &record.b.to_string(),
-            &actor.to_string(),
-            &m.ctx.now.0,
-        ],
+        "INSERT INTO @.item_relations(kind,a,b,data,created_by,created_at) VALUES('related',$1,$2,'{}',$3,$4)",
+        &[&record.a.to_string(), &record.b.to_string(), &actor.to_string(), &m.ctx.now.0],
     )?;
     relate_events(m, a, b, true)?;
     Ok(record)
@@ -419,77 +407,53 @@ pub(super) fn duplicate_status(m: &mut Mutation<'_, '_>, board: BoardId) -> Resu
 
 /// Copies the former owner and the subscribers of a duplicate to its
 /// canonical: an active member of the canonical's board, up to 64.
+#[rustfmt::skip]
 fn copy_subscribers(
-    m: &mut Mutation<'_, '_>,
-    duplicate: &ItemDetail,
-    canonical: &mut ItemDetail,
-    former_owner: Option<&AgentRef>,
+    m: &mut Mutation<'_, '_>, duplicate: &ItemDetail, canonical: &mut ItemDetail, former_owner: Option<&AgentRef>,
 ) -> Result<(Vec<AgentRef>, Vec<NotSubscribedRelation>)> {
     let level = board_core::SubscriptionLevel::Status;
-    let mut candidates: Vec<_> = former_owner
-        .map(|o| (o.clone(), level))
-        .into_iter()
-        .collect();
-    candidates.extend(
-        duplicate
-            .subscribers
-            .iter()
-            .map(|s| (s.agent.clone(), s.level)),
-    );
+    let mut candidates: Vec<_> = former_owner.map(|o| (o.clone(), level)).into_iter().collect();
+    candidates.extend(duplicate.subscribers.iter().map(|s| (s.agent.clone(), s.level)));
     let mut seen = BTreeSet::new();
     candidates.retain(|(agent, _)| seen.insert(agent.id));
-    let before = canonical.clone();
-    let owner = canonical.card.owner.as_ref().map(|o| o.id);
+    let (before, owner) = (canonical.clone(), canonical.card.owner.as_ref().map(|o| o.id));
     let (mut subscribed, mut skipped) = (Vec::new(), Vec::new());
     for (agent, level) in candidates {
         if Some(agent.id) == owner || canonical.card.subscriber_ids.contains(&agent.id) {
             continue;
         }
         let row = m.c.row(
-            "SELECT EXISTS(SELECT 1 FROM @.agents WHERE id=$1 AND state='active' \
-             AND (expires_at IS NULL OR expires_at>$3)),EXISTS(SELECT 1 FROM @.board_members \
-             WHERE board_id=$2 AND agent_id=$1)",
-            &[
-                &agent.id.to_string(),
-                &canonical.card.board_id.to_string(),
-                &m.now_at_write.0,
-            ],
+            "SELECT EXISTS(SELECT 1 FROM @.agents WHERE id=$1 AND state='active' AND (expires_at IS NULL \
+             OR expires_at>$3)),EXISTS(SELECT 1 FROM @.board_members WHERE board_id=$2 AND agent_id=$1)",
+            &[&agent.id.to_string(), &canonical.card.board_id.to_string(), &m.now_at_write.0],
         )?;
         let reason = if !col::<bool>(&row, 0)? {
             Some(RelationSubscriberReason::Inactive)
         } else if !col::<bool>(&row, 1)? {
             Some(RelationSubscriberReason::NotAMember)
-        } else if canonical.subscribers.len() >= LIMIT {
-            Some(RelationSubscriberReason::Limit)
         } else {
-            None
+            (canonical.subscribers.len() >= LIMIT).then_some(RelationSubscriberReason::Limit)
         };
         if let Some(reason) = reason {
             skipped.push(NotSubscribedRelation { agent, reason });
             continue;
         }
         canonical.card.subscriber_ids.push(agent.id);
-        canonical.subscribers.push(SubscriptionRef {
-            agent: agent.clone(),
-            level,
-        });
+        canonical.subscribers.push(SubscriptionRef { agent: agent.clone(), level });
         subscribed.push(agent);
     }
     if !subscribed.is_empty() {
         canonical.card.subscriber_ids.sort_unstable();
         canonical.subscribers.sort_by_key(|s| s.agent.id);
-        canonical.card.subscriber_count =
-            u64::try_from(canonical.card.subscriber_ids.len()).map_err(invalid)?;
+        canonical.card.subscriber_count = u64::try_from(canonical.card.subscriber_ids.len()).map_err(invalid)?;
         let changes = subscriber_changes(&mut m.c, &before, canonical)?;
         changed(m, canonical, false)?;
         let (board, id, card) = (canonical.card.board_id, canonical.card.id, &canonical.card);
-        #[rustfmt::skip]
         let updated = EventBody::ItemUpdated {
             item: card.clone(), fields: vec!["subscribers".into()], changes: Some(changes),
             dependency_recount_boards: Vec::new(),
         };
         emit(m, board, id, updated)?;
-        #[rustfmt::skip]
         let body = EventBody::SubscribersChanged { item: card.clone(), added: subscribed.clone(), removed: Vec::new() };
         emit(m, board, id, body)?;
     }

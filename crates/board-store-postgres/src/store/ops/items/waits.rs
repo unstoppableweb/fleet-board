@@ -195,8 +195,8 @@ pub(super) struct Ended {
     answered: bool,
     at: Timestamp,
     comment: Option<board_core::CommentId>,
-    /// The boards that the ending event names.
-    boards: Vec<board_core::BoardId>,
+    /// The board of the ending event: the item's board when the wait ended.
+    origin: Option<board_core::BoardId>,
 }
 
 /// The newest wait change in the newest `WAIT_LOOKUP_EVENTS` events of an
@@ -251,9 +251,8 @@ fn ended(c: &mut Conn<'_, '_>, item: ItemId, member: Option<AgentId>) -> Result<
         return Ok(None);
     };
     let (snapshot, comment, answered) = (snapshot.clone(), *comment, answers.is_some());
-    let boards = found.board_scope();
     #[rustfmt::skip]
-    return Ok(snapshot.wait_id.map(|wait_id| Ended { snapshot, wait_id, answered, at: found.at, comment, boards }));
+    return Ok(snapshot.wait_id.map(|wait_id| Ended { snapshot, wait_id, answered, at: found.at, comment, origin: found.board }));
 }
 
 /// The latest wait of an item.
@@ -382,9 +381,9 @@ pub(in crate::store) fn reactivate_wait(
         return Ok(t.card);
     }
     let member = hosted(m);
-    // A wait that ended on another board does not come back on this one.
+    // A hosted caller does not bring back a wait that ended on another board.
     let ended = ended(&mut m.c, id, member)?.ok_or_else(gone)?;
-    let elsewhere = ended.boards.iter().any(|b| *b != t.card.board_id);
+    let elsewhere = member.is_some() && ended.origin != Some(t.card.board_id);
     if ended.answered || elsewhere || expected.is_some_and(|w| w != ended.wait_id) {
         return Err(gone());
     }
@@ -431,12 +430,12 @@ pub(in crate::store) fn answer_wait(
     let no_group = || invalid("this wait does not have a structured question group");
     let (wait, wait_id) = match &t.card.waiting_on {
         None => match ended(&mut m.c, id, member)? {
-            // A wait that ended on another board is not answered on this one.
+            // A hosted caller does not answer a wait that ended on another board.
             Some(e)
                 if e.wait_id == expected
                     && !e.answered
                     && t.card.duplicate_of.is_none()
-                    && e.boards.iter().all(|b| *b == t.card.board_id) =>
+                    && (member.is_none() || e.origin == Some(t.card.board_id)) =>
             {
                 (e.snapshot, e.wait_id)
             }

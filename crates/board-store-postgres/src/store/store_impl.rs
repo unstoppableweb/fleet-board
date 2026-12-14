@@ -527,9 +527,9 @@ impl Store for PgStore {
     #[rustfmt::skip]    async fn item_history_since(&self, item: ItemId, since: Option<ActivitySince>, page: PageRequest) -> Result<Page<Event>> { self.read(move |c, store| items::history(c, store, (item, since, false, None), &page)).await }
     #[rustfmt::skip]    async fn item_history_newest_first(&self, item: ItemId, since: Option<ActivitySince>, page: PageRequest) -> Result<Page<Event>> { self.read(move |c, store| items::history(c, store, (item, since, true, None), &page)).await }
     // Hosted event reads have the page budget, as in the SQLite store.
-    #[rustfmt::skip]    async fn item_history_for_member(&self, item: ItemId, since: Option<ActivitySince>, page: PageRequest, newest_first: bool, member: AgentId) -> Result<Page<Event>> { let (budget, scan) = self.scan(member); self.lease(Some(budget), move |c, store| items::history(c, store, (item, since, newest_first, Some(scan)), &page)).await }
+    #[rustfmt::skip]    async fn item_history_for_member(&self, item: ItemId, since: Option<ActivitySince>, page: PageRequest, newest_first: bool, member: AgentId) -> Result<Page<Event>> { self.scanned(member, move |c, store, scan| items::history(c, store, (item, since, newest_first, Some(scan)), &page)).await }
     #[rustfmt::skip]    async fn activity(&self, query: ActivityQuery, page: PageRequest) -> Result<Page<Event>> { self.read(move |c, store| items::activity(c, store, (query, None), &page)).await }
-    #[rustfmt::skip]    async fn activity_for_member(&self, query: ActivityQuery, page: PageRequest, member: AgentId) -> Result<Page<Event>> { let (budget, scan) = self.scan(member); self.lease(Some(budget), move |c, store| items::activity(c, store, (query, Some(scan)), &page)).await }
+    #[rustfmt::skip]    async fn activity_for_member(&self, query: ActivityQuery, page: PageRequest, member: AgentId) -> Result<Page<Event>> { self.scanned(member, move |c, store, scan| items::activity(c, store, (query, Some(scan)), &page)).await }
     #[rustfmt::skip]    async fn mentions_of(&self, agent: AgentId, page: PageRequest) -> Result<Page<MentionListItem>> { self.read(move |c, store| items::mentions_of(c, store, (agent, None), &page)).await }
     // A hosted mention read groups and orders the agent's mentions before
     // its limit, so it has the page budget too.
@@ -643,21 +643,41 @@ fn touch_once(
 }
 
 impl PgStore {
-    /// The page budget of a hosted event read and its scan: a scan past
-    /// hidden events returns what it has at half of the budget. The lease
-    /// starts its deadline after this time, so a scan that stops has at
-    /// least half of the budget to deliver its page before that deadline.
-    pub(super) fn scan(&self, member: board_core::AgentId) -> (Duration, items::Scan) {
+    /// A hosted event read with the page budget. Its scan returns what it
+    /// has at half of the budget, and publishes its page so far before each
+    /// further statement: when the budget ends during one, the read returns
+    /// that page, and the worker ends the statement on its own.
+    pub(super) async fn scanned(
+        &self,
+        member: board_core::AgentId,
+        read: impl FnOnce(&mut super::Conn<'_, '_>, StoreId, items::Scan) -> Result<Page<Event>>
+        + Send
+        + 'static,
+    ) -> Result<Page<Event>> {
         let budget = Duration::from_millis(board_core::limits::QUERY_PAGE_BUDGET_MS);
-        let stop = std::time::Instant::now() + budget / 2;
-        let scans = Arc::clone(&self.scans);
-        (
-            budget,
-            items::Scan {
-                member,
-                scans,
-                stop,
-            },
-        )
+        let done: Arc<std::sync::Mutex<Option<Page<Event>>>> = Arc::default();
+        let (scans, stop) = (
+            Arc::clone(&self.scans),
+            std::time::Instant::now() + budget / 2,
+        );
+        let scan = items::Scan {
+            member,
+            scans,
+            stop,
+            done: Arc::clone(&done),
+        };
+        match self
+            .lease(Some(budget), move |c, store| read(c, store, scan))
+            .await
+        {
+            Err(StoreError::QueryBudget(text)) => {
+                let page = done
+                    .lock()
+                    .map_err(|e| StoreError::Internal(e.to_string()))?
+                    .take();
+                page.ok_or(StoreError::QueryBudget(text))
+            }
+            result => result,
+        }
     }
 }

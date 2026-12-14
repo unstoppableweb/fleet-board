@@ -129,6 +129,8 @@ pub(in crate::store) struct Scan {
     pub(in crate::store) member: AgentId,
     pub(in crate::store) scans: std::sync::Arc<Scans>,
     pub(in crate::store) stop: Instant,
+    /// The page so far, which the scan publishes before each next batch.
+    pub(in crate::store) done: std::sync::Arc<Mutex<Option<Page<Event>>>>,
 }
 
 /// One member's scan tokens, each with its read and position, and when
@@ -235,6 +237,7 @@ pub(in crate::store) fn visible(
     c: &mut Conn<'_, '_>,
     (scan, limit): (Option<&Scan>, u32),
     mut read: impl FnMut(&mut Conn<'_, '_>, Option<u64>) -> Result<Vec<Event>>,
+    finish: &dyn Fn(Vec<Event>, Option<u64>) -> Result<Page<Event>>,
 ) -> Result<(Vec<Event>, Option<u64>)> {
     let Some(scan) = scan else {
         return Ok((read(c, None)?, None));
@@ -247,8 +250,11 @@ pub(in crate::store) fn visible(
             .stop
             .saturating_duration_since(Instant::now())
             .as_millis();
-        if examined.is_some() && left == 0 {
-            return Ok((kept, examined));
+        if examined.is_some() {
+            if left == 0 {
+                return Ok((kept, examined));
+            }
+            *scan.done.lock().map_err(invalid)? = Some(finish(kept.clone(), examined)?);
         }
         let limit = format!("SET LOCAL statement_timeout = {left}");
         let limited = examined.map_or(Ok(0), |_| c.exec(&limit, &[]));
@@ -334,24 +340,28 @@ pub(in crate::store) fn history(
         query.bind(" LIMIT ?", i64::from(request.limit) + 1);
         events(c, &query)
     };
-    let (found, stopped) = visible(c, (scan.as_ref(), request.limit), read)?;
-    let position = |at: u64| {
-        if newest_first {
-            encode(&newest(at, NewestRead::History, item, mark))
+    let finish = |found: Vec<Event>, stopped: Option<u64>| {
+        let mut found = if newest_first {
+            page(found, request, cursor, |e: &Event| {
+                newest(e.seq.0, NewestRead::History, item, mark)
+            })?
         } else {
-            encode(&at)
-        }
+            page(found, request, cursor, |e: &Event| e.seq.0)?
+        };
+        let position = |at| encode(&newest(at, NewestRead::History, item, mark));
+        let position = |at: u64| {
+            if newest_first {
+                position(at)
+            } else {
+                encode(&at)
+            }
+        };
+        let position = stopped.map(position).transpose()?.map(PageToken);
+        resume(&mut found, scan.as_ref(), (key.clone(), position))?;
+        Ok(found)
     };
-    let mut found = if newest_first {
-        page(found, request, cursor, |e: &Event| {
-            newest(e.seq.0, NewestRead::History, item, mark)
-        })?
-    } else {
-        page(found, request, cursor, |e: &Event| e.seq.0)?
-    };
-    let position = stopped.map(position).transpose()?.map(PageToken);
-    resume(&mut found, scan.as_ref(), (key, position))?;
-    Ok(found)
+    let (found, stopped) = visible(c, (scan.as_ref(), request.limit), read, &finish)?;
+    finish(found, stopped)
 }
 
 /// The event kinds and change filters of an activity query.
@@ -496,11 +506,14 @@ pub(in crate::store) fn activity(
             &activity_query(&query.scope, &filters, member, request.limit)?,
         )
     };
-    let (found, stopped) = visible(c, (scan.as_ref(), request.limit), read)?;
-    let mut found = page(found, request, cursor, |e: &Event| e.seq.0)?;
-    let position = stopped.map(|at| encode(&at)).transpose()?.map(PageToken);
-    resume(&mut found, scan.as_ref(), (key, position))?;
-    Ok(found)
+    let finish = |found: Vec<Event>, stopped: Option<u64>| {
+        let mut found = page(found, request, cursor, |e: &Event| e.seq.0)?;
+        let position = stopped.map(|at| encode(&at)).transpose()?.map(PageToken);
+        resume(&mut found, scan.as_ref(), (key.clone(), position))?;
+        Ok(found)
+    };
+    let (found, stopped) = visible(c, (scan.as_ref(), request.limit), read, &finish)?;
+    finish(found, stopped)
 }
 
 /// The statement of one activity batch.
