@@ -2248,7 +2248,7 @@ pub async fn wait_identity_contract(store: Arc<dyn Store>) -> Result {
     let asker_id = asker.actor.id().ok_or(StoreError::Unauthorized)?;
     let target_ctx = super::context_as(store.as_ref(), "wait-identity-target", 3).await?;
     let target = target_ctx.actor.id().ok_or(StoreError::Unauthorized)?;
-    let other = super::context_as(store.as_ref(), "wait-identity-other", 3)
+    let _other = super::context_as(store.as_ref(), "wait-identity-other", 3)
         .await?
         .actor
         .id()
@@ -2306,8 +2306,8 @@ pub async fn wait_identity_contract(store: Arc<dyn Store>) -> Result {
         wait_change(&first.events),
         Some((None, Some(first_wait), Some(asker_id)))
     );
-    // A replacement gets a new identity and names the old one.
-    let second = set(other, 11).await?;
+    // A same-asker replacement on the same recipient gets a new identity and names the old one.
+    let second = set(target, 11).await?;
     let second_wait = second
         .value
         .wait_id
@@ -2403,7 +2403,7 @@ pub async fn wait_identity_contract(store: Arc<dyn Store>) -> Result {
         };
         let racing_set = {
             let barrier = Arc::clone(&barrier);
-            let set = set(other, now + 2);
+            let set = set(target, now + 2);
             tokio::spawn(async move {
                 barrier.wait().await;
                 set.await

@@ -18,6 +18,7 @@ mod queries;
 mod query;
 mod stats;
 pub mod token_pass;
+mod waits;
 mod wiki;
 
 use board_core::{

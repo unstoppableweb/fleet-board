@@ -4193,6 +4193,7 @@ impl Board {
                                 if_owner: params.if_owner.map(|owner| owner.map(|owner| owner.id)),
                             },
                             mentions_members_only: params.mentions_members_only,
+                            clear_wait: None,
                         },
                     )
                     .await

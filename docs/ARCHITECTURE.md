@@ -399,8 +399,9 @@ history, status changes and notifications are implemented once.
 | `status_category` | both | the current status's category, projected on every card read and emitted card, never stored (§3 "Fields and search") |
 | `owner` | both | optional agent: the one accountable for the item (formerly `assignee`) |
 | `subscribers` | both | set of ≤ 64 agents who follow the item; each chooses `all`, `status` (default) or `none`; the owner is never also a subscriber. `get_item` returns the agent and level for each subscriber |
-| `waiting_on`, `waiting_by`, `waiting_question`, `waiting_since` | both | optional current wait target, asker, readable question rendering (≤ 16 KiB), and timestamp; all are omitted when the wait is clear |
-| `waiting_questions`, `wait_id` | both | optional structured question group of the current wait, and the wait's opaque ID (every new wait has one, see "Wait identity"); both are omitted when the wait is clear |
+| `waiting_on`, `waiting_by`, `waiting_question`, `waiting_since` | both | optional single-wait projection of the oldest active wait (`since ASC, wait_id ASC`): target, asker, readable question rendering (≤ 16 KiB), and timestamp; all are omitted when no wait is active |
+| `waiting_questions`, `wait_id` | both | optional structured question group and opaque ID of the oldest active wait (see "Wait identity" and "Multiple waits"); omitted when no wait is active |
+| `waits`, `active_waits` | both | optional active wait list ordered oldest first (`since ASC, wait_id ASC`, ≤ 32 per item): compact `WaitCardEntry` summaries on `ItemCard.waits` and full `WaitView` records on `ItemDetail.active_waits`; omitted when empty |
 | `priority`, `links` | both | as before |
 | `estimate` | both | optional whole number of points, 0 to 64 (feature `item.estimate`); absent means "not estimated". The number means the same on every board; the board's `estimate_scale` gives its label (Linear's model). `create_item` and `update_item` take it (`null` clears it) and accept a new value only when the board's scale has it (`invalid_request` otherwise, also while the scale is `off`); the store reads the scale in the write transaction, so a concurrent scale change cannot let a refused value through. Clearing is always accepted; `if_version` guards the write like any field. A scale change keeps every stored value, so a value can be off the current scale: readers (CLI, MCP, web) show its points and never fail on it. `move_item` to another board keeps an estimate the target board's scale accepts and clears any other in the move transaction, recording `ItemChange::Estimate { from, to: null }` in the move's changes. The `items.estimate` column (migration `0036`) mirrors the card for the `estimate` filter and order of `query_items` (see "query_items" below). The web UI (feature `item.estimate`) shows the scale as a select in board settings (General, admins), an Estimate row in the item panel's properties (a native select, only while the scale is on; a value off the scale shows as "3 (off the scale)"), the label as plain text on cards, `estimate a → b` in history, and `estimate` in the collapsed feed's field order (shared with the CLI's `--compact`). |
 | `due` | both | optional due date (feature `item.due`): a calendar date `YYYY-MM-DD`, 1970-01-01 to 9999-12-31, with no time and no time zone; absent means "no due date". Every reader sees the same date. "Overdue" (before today) and "due soon" (today to 7 days after it) compare it with the reader's own local date: the web UI uses the browser's zone, the CLI its machine's zone, and the daemon stores no "today" and no board zone (a later overdue notice adds a board zone). A completed item shows no mark (Linear's rule). `create_item` and `update_item` take it (`null` clears it); any valid date is accepted on any board, and anything else is `invalid_request`. `if_version` guards the write like any field, and the change is `ItemChange::Due { from, to }`. A project shows it as its target date (Linear's name). `move_item` to another board keeps it, with no due change in the move. The CLI's `--due` also reads `today`, `tomorrow`, `+3d`, `+2w` and a weekday (the next one) in its machine's zone, and sends only the date. The `items.due` column (migration `0039`) mirrors the card for the later `due` filter and order. The web UI (feature `item.due`) shows a Due date row in the item panel (Target date on a project). Its button opens a lazy picker: a text field for natural input (`fri`, `in 2w`, `dec 3`) and a month grid that works with the keyboard; `Shift D` opens it too. Cards show the short date (`Nov 20`), in the destructive ink when overdue and the warning ink when due soon, with no mark on a completed item. History shows `due a → b` (`target date` on a project), and the collapsed feed names it `due date`, after `estimate` (shared with the CLI's `--compact`). |
@@ -542,6 +543,24 @@ that duplicate's board.
     writer, so a re-activation and an answer in any order give a valid result;
     keyed retries use the existing idempotency. No new event kind and no new
     conflict reason: protocol 4 stays, and `reactivated` is an optional field.
+  - **Multiple waits** (SQLite migration `0045`; wire feature `wait.multi`,
+    not announced in this schema version): an item
+    (task or project) holds at most one active wait per
+    `(item_id, agent_id, COALESCE(asker_id, ''))` up to
+    `MAX_ACTIVE_WAITS_PER_ITEM` (32), for both plain and structured waits.
+    Two askers may hold concurrent active waits on the same recipient and item.
+    The single-wait fields on `items` and `ItemCard` always mirror the
+    oldest active wait ordered by `(since ASC, wait_id ASC)`, so a client
+    that reads only those fields keeps working. `set_waiting_with_replace`
+    replaces only the calling asker's wait on `(item, recipient)`.
+    Untargeted `clear_waiting` with two or more active waits returns
+    `conflict/ambiguous_wait`. Clearing another
+    user's wait (neither recipient nor asker nor local admin) requires
+    `force: true` (otherwise `forbidden/wait_clear_requires_force`) and
+    records `clear_kind: "forced"`, `forced: true`, and optional `reason`.
+    `reactivate_wait` accepts both `cleared` and `withdrawn` waits;
+    `answer_wait` accepts active and `cleared` waits and refuses `withdrawn`,
+    `answered`, `forced`, and `replaced` with `conflict/wait_cleared`.
   - **Expired wait targets** (feature `wait.target_expired`): the expiry sweep
     disables a non-human agent and, in the same write, records its active
     waits. It finds every item with an active wait on the agent through the
@@ -4067,7 +4086,18 @@ One database file `$BOARD_HOME/board.db`.
     The Store binds the fingerprint to the operation and its page arguments.
     It checks the credential and board access in the same transaction before
     replay. The downgrade refuses any wiki data, events or retry results.
-    `CURRENT_SCHEMA_VERSION = 44` (exported as
+  - `0045` (multi-wait items) adds `WITHOUT ROWID` table `item_waits` and
+    four partial indexes (`item_waits_active_key` enforcing one active wait
+    per `(item_id, agent_id, COALESCE(asker_id, ''))`, `item_waits_active_item`,
+    `item_waits_active_agent_since`, and `item_waits_item_ended` ordered by
+    monotonic `ended_seq`). Backfill copies active waits from `items` into
+    `item_waits` and `card.waits`, preserving data, `store_id`, item versions,
+    events, and cursors; its upgrade test starts at version 44
+    (`item_waits_upgrade_preserves_waits_store_id_and_history`). All ten text
+    columns of `item_waits` are registered in `token_pass.rs`. The downgrade
+    refuses when any item holds multiple active waits, any ended wait row,
+    any structured project wait, or any expired-target flag.
+    `CURRENT_SCHEMA_VERSION = 45` (exported as
     `board_store_sqlite::SCHEMA_VERSION`). A committed guard requires the
     migration files to be exactly `0001` through that version, so two
     branches that each add the next number cannot both land unrenumbered.
@@ -4155,6 +4185,43 @@ One database file `$BOARD_HOME/board.db`.
   ALTER TABLE comments DROP COLUMN reply_to;
   PRAGMA user_version=31;
   DROP TABLE downgrade_guard;
+  COMMIT;
+  ```
+
+  **45 → 44 downgrade (multi-wait items).** Stop the daemon and every agent
+  that can start it. Keep the schema 44 backup. Use the file-based
+  procedure above. This step refuses if `user_version` is not 45
+  or if `item_waits` holds data that schema 44 cannot represent (more than
+  one active wait on an item, any ended wait row, any structured wait on a
+  project, or any `target_expired` mark). A refusal changes nothing. Rehearse
+  the procedure on a copy.
+
+  ```sql
+  -- 45 → 44: remove item_waits and card.waits when single-wait compatible.
+  .bail on
+  PRAGMA foreign_keys=ON;
+  PRAGMA ignore_check_constraints=OFF;
+  BEGIN IMMEDIATE;
+  CREATE TEMP TABLE downgrade_version_guard (
+    v INTEGER NOT NULL CONSTRAINT "this step needs user_version 45" CHECK (v=45));
+  INSERT INTO downgrade_version_guard SELECT user_version FROM pragma_user_version;
+  CREATE TEMP TABLE downgrade_waits_guard (
+    single_active INTEGER NOT NULL CONSTRAINT "items must have at most one active wait" CHECK (single_active=1),
+    no_ended INTEGER NOT NULL CONSTRAINT "ended item_waits history must be absent" CHECK (no_ended=1),
+    no_project_structured INTEGER NOT NULL CONSTRAINT "structured project waits must be absent" CHECK (no_project_structured=1),
+    no_target_expired INTEGER NOT NULL CONSTRAINT "target_expired wait marks must be absent" CHECK (no_target_expired=1));
+  INSERT INTO downgrade_waits_guard SELECT
+    NOT EXISTS (SELECT 1 FROM item_waits WHERE state='active' GROUP BY item_id HAVING count(*) > 1),
+    NOT EXISTS (SELECT 1 FROM item_waits WHERE state!='active'),
+    NOT EXISTS (SELECT 1 FROM item_waits w JOIN items i ON i.id=w.item_id
+      WHERE i.kind='project' AND json_extract(w.data,'$.questions') IS NOT NULL),
+    NOT EXISTS (SELECT 1 FROM item_waits WHERE target_expired=1);
+  UPDATE items SET card=json_remove(card,'$.waits'), data=json_remove(data,'$.waits')
+    WHERE json_extract(card,'$.waits') IS NOT NULL OR json_extract(data,'$.waits') IS NOT NULL;
+  DROP TABLE item_waits;
+  PRAGMA user_version=44;
+  DROP TABLE downgrade_waits_guard;
+  DROP TABLE downgrade_version_guard;
   COMMIT;
   ```
 
@@ -4483,7 +4550,7 @@ One database file `$BOARD_HOME/board.db`.
   every older `board.db.pre-<N>.bak` and for `board backup` output.
 
   Stop the daemon and every agent that can start it, in the launchd order
-  above. To return to the schema-37 binary, run 44 → 43, 43 → 42, 42 → 41,
+  above. To return to the schema-37 binary, run 45 → 44, 44 → 43, 43 → 42, 42 → 41,
   41 → 40, 40 → 39 and 39 → 38 (above), then 38 → 37. For an older
   binary, run it first, then the 37 → 36 step below, the 36 → 35 step
   (the `0036` estimate note above) and the older steps, newest first. Use

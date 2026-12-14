@@ -438,6 +438,35 @@ pub struct CommentOptions {
     pub precondition: Precondition,
     /// Allow mention notices and automatic subscriptions only for board members.
     pub mentions_members_only: bool,
+    /// Clear this exact active wait addressed to the commenting agent in the
+    /// same transaction (feature `wait.multi`).
+    pub clear_wait: Option<board_core::WaitId>,
+}
+
+/// Target and options for [`Store::clear_waiting_with_options`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ClearWaiting {
+    /// Specific wait id to clear.
+    pub wait: Option<board_core::WaitId>,
+    /// Target recipient whose active wait is cleared.
+    pub agent: Option<AgentId>,
+    /// Target asker whose active wait is cleared or withdrawn.
+    pub asker: Option<AgentId>,
+    /// Deliberately clear another user's wait.
+    pub force: bool,
+    /// Optional reason recorded on a deliberate clear.
+    pub reason: Option<String>,
+}
+
+/// Optional filter for [`Store::get_wait_filtered`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WaitFilter {
+    /// Specific wait id to read.
+    pub wait: Option<board_core::WaitId>,
+    /// Filter active waits by recipient.
+    pub agent: Option<AgentId>,
+    /// Filter active waits by asker.
+    pub asker: Option<AgentId>,
 }
 
 /// The result of adding a comment and the item's new comment count.
@@ -1425,6 +1454,24 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         waiting: board_core::SetWaiting,
         pre: Precondition,
     ) -> Result<Written<ItemCard>, StoreError>;
+    /// Adds a wait or replaces the actor's own active wait for `(item, agent, actor)`.
+    /// When `replace_wait` is `Some(wid)`, refuses with `Conflict(WaitCleared)`
+    /// unless the actor's current active wait on `(item, agent)` has id `wid`.
+    async fn set_waiting_with_replace(
+        &self,
+        ctx: &WriteCtx,
+        item: ItemId,
+        waiting: board_core::SetWaiting,
+        replace_wait: Option<board_core::WaitId>,
+        pre: Precondition,
+    ) -> Result<Written<ItemCard>, StoreError> {
+        if replace_wait.is_some() {
+            return Err(StoreError::Unavailable(
+                "wait replacement guard is not supported by this store".into(),
+            ));
+        }
+        self.set_waiting(ctx, item, waiting, pre).await
+    }
     /// Clears an item's waiting state; clearing an unset wait is a no-op.
     /// With `expected`, it clears only that wait (its `wait_id`): another
     /// wait, or no wait, is `Conflict(WaitCleared)` and writes nothing.
@@ -1435,6 +1482,22 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         expected: Option<board_core::WaitId>,
         pre: Precondition,
     ) -> Result<Written<ItemCard>, StoreError>;
+    /// Clears a targeted wait with multi-wait disambiguation, withdraw, and
+    /// deliberate-clear (`force`) rules.
+    async fn clear_waiting_with_options(
+        &self,
+        ctx: &WriteCtx,
+        item: ItemId,
+        clear: ClearWaiting,
+        pre: Precondition,
+    ) -> Result<Written<ItemCard>, StoreError> {
+        if clear.agent.is_some() || clear.asker.is_some() || clear.force || clear.reason.is_some() {
+            return Err(StoreError::Unavailable(
+                "targeted multi-wait clear is not supported by this store".into(),
+            ));
+        }
+        self.clear_waiting(ctx, item, clear.wait, pre).await
+    }
     /// Brings the latest cleared wait of an item back as its active wait
     /// (feature `wait.reactivate`): the same `wait_id`, questions and asker,
     /// and `waiting_since` is now. One `item_updated` event records it.
@@ -1453,6 +1516,19 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
     /// cleared wait is read from the newest events of the item
     /// ([`board_core::limits::WAIT_LOOKUP_EVENTS`]).
     async fn get_wait(&self, item: ItemId) -> Result<board_core::WaitRead, StoreError>;
+    /// Reads wait state for an item with optional `wait`, `agent`, or `asker` filters.
+    async fn get_wait_filtered(
+        &self,
+        item: ItemId,
+        filter: WaitFilter,
+    ) -> Result<board_core::WaitRead, StoreError> {
+        if filter.wait.is_some() || filter.agent.is_some() || filter.asker.is_some() {
+            return Err(StoreError::Unavailable(
+                "filtered wait reads are not supported by this store".into(),
+            ));
+        }
+        self.get_wait(item).await
+    }
     /// Reads the wait and checks membership of the item's board in one snapshot.
     async fn get_wait_for_member(
         &self,
@@ -1460,7 +1536,18 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         kind: Option<ItemKind>,
         member: AgentId,
     ) -> Result<board_core::WaitRead, StoreError> {
-        let _ = (item, kind, member);
+        self.get_wait_filtered_for_member(item, kind, WaitFilter::default(), member)
+            .await
+    }
+    /// Reads filtered wait state and checks board membership in one snapshot.
+    async fn get_wait_filtered_for_member(
+        &self,
+        item: &ItemRef,
+        kind: Option<ItemKind>,
+        filter: WaitFilter,
+        member: AgentId,
+    ) -> Result<board_core::WaitRead, StoreError> {
+        let _ = (item, kind, filter, member);
         Err(StoreError::Unavailable(
             "scoped wait reads are not supported by this store".into(),
         ))
@@ -2954,8 +3041,10 @@ impl FindItemsQuery {
                 board_core::limits::MAX_FIELD_FILTERS
             )));
         }
-        if self.sort == ItemSort::Waiting {
-            return Err(StoreError::Invalid("sort waiting is not supported".into()));
+        if self.sort == ItemSort::Waiting && self.search.waiting_on.is_none() {
+            return Err(StoreError::Invalid(
+                "sort waiting requires waiting_on".into(),
+            ));
         }
         if self.search.title.is_some() && self.sort != ItemSort::Rank {
             return Err(StoreError::Invalid(
@@ -3048,6 +3137,17 @@ pub enum ForbiddenReason {
     /// Only the agent currently being waited on may submit structured answers.
     #[error("only the agent being waited on may answer this wait")]
     WaitTargetOnly,
+    /// Clearing another user's wait requires `force: true` (feature `wait.multi`).
+    #[error("clearing the wait on {agent} ({wait_id}) requires force")]
+    WaitClearRequiresForce {
+        /// Wait id that requires a deliberate clear.
+        wait_id: board_core::WaitId,
+        /// Recipient of the wait.
+        agent: Box<AgentRef>,
+        /// Asker of the wait, when known.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        asker: Option<Box<AgentRef>>,
+    },
     /// The actor is not permitted to move a task out of its source board.
     #[error("moving a task needs an admin of {source_slug}, its creator or its owner")]
     MoveBoardSource {

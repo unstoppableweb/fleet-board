@@ -198,33 +198,27 @@ async fn waiting_order_pages_read_the_waiting_index()
                 for after in [None, Some(token.clone())] {
                     let later = after.is_some();
                     let plan = keyed_page_plan(&conn, &query, cap, after)?;
-                    let searches = |index: &str, line: &String| {
-                        [
-                            format!("SEARCH items USING INDEX {index} (waiting_on=?"),
-                            format!("SEARCH items USING COVERING INDEX {index} (waiting_on=?"),
-                        ]
-                        .iter()
-                        .any(|start| line.starts_with(start.as_str()))
+                    let uses_waits_index = |line: &String| {
+                        line.contains(
+                            "USING COVERING INDEX item_waits_active_agent_since (agent_id=?",
+                        ) || line.contains("USING INDEX item_waits_active_agent_since (agent_id=?")
                     };
-                    let seeks = plan
-                        .iter()
-                        .any(|line| searches("items_waiting_since", line));
-                    let small = plan.iter().any(|line| searches("items_waiting_on", line));
+                    let is_small = plan.iter().any(|line| {
+                        line.starts_with("CO-ROUTINE small")
+                            || line.starts_with("MATERIALIZE small")
+                    });
+                    let seeks = !is_small && plan.iter().any(uses_waits_index);
+                    let small = is_small && plan.iter().any(uses_waits_index);
                     let reads_other = |line: &&String| {
                         line.starts_with("SCAN items")
                             || (line.starts_with("SEARCH items USING")
-                                && !line.contains("items_waiting_on")
-                                && !line.contains("items_waiting_since")
+                                && !line.contains("sqlite_autoindex_items_1")
                                 && !line.contains("INTEGER PRIMARY KEY"))
                     };
-                    // Each shape reads exactly its expected driver: the
-                    // small set below the cap when it has one, else a seek.
                     let expect_small = cap > 0 && small_below_cap;
-                    // A later page that seeks starts at its token: the
-                    // index range holds the token, not only the agent.
                     let from_token = plan
                         .iter()
-                        .any(|line| line.contains("(waiting_on=? AND (waiting_since,id)"));
+                        .any(|line| line.contains("(agent_id=? AND (since,item_id)"));
                     if seeks == expect_small
                         || small != expect_small
                         || (seeks && later && !from_token)
