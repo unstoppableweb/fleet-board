@@ -20,6 +20,7 @@ const TOPIC: Record<Topic, string> = {
   instructions_changed: "Instructions",
   deps_cleared: "Unblocked",
   waiting_on: "Waiting",
+  wait_requested: "Waiting",
   overflow: "Overflow",
   mentioned: "Mentioned",
   duplicate: "Duplicate",

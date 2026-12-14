@@ -116,7 +116,8 @@ mod items {
         due_move_board_contract, duplicate_permission_and_races_contract,
         estimate_move_board_contract, move_board_duplicate_cards_contract,
         move_board_member_limit_contract, move_board_permissions_contract,
-        move_board_status_associations_contract, related_items_contract, wait_identity_contract,
+        move_board_status_associations_contract, multi_wait_contract, related_items_contract,
+        wait_identity_contract,
         wait_lookup_ignores_custom_field_contract, wait_reactivate_concurrency_contract,
         wait_reactivate_duplicate_active_contract, wait_reactivate_stored_text_contract,
     }
@@ -2002,7 +2003,7 @@ mod graph {
                 store.mark_duplicate(&owner, dup, of, mark()).await?;
                 if [d1, d3].contains(&dup) {
                     store.set_waiting(&owner, dup, asked.clone(), NONE).await?;
-                    store.clear_waiting(&owner, dup, None, NONE).await?;
+                    store.clear_waiting(&editor, dup, None, NONE).await?;
                 }
             }
             let keyed_task = |board, title: &str| input::<board_core::input::NewItem>(json!({ "board": board, "kind": "task", "title": title, "key": "r1-key", "creator_level": "none" }));

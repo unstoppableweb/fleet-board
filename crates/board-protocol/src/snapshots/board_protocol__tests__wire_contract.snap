@@ -8389,7 +8389,8 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
         "wait.reactivate",
         "delivery.lanes",
         "list.newest_first",
-        "wait.target_expired"
+        "wait.target_expired",
+        "wait.multi"
       ],
       "limits": {
         "attachment_board_quota_bytes": 4294967296,

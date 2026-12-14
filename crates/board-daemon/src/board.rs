@@ -2833,7 +2833,7 @@ impl Board {
                 let agent = self.target_agent(Some(&params.agent), &ctx.actor).await?.id;
                 item_written(
                     self.store
-                        .set_waiting(
+                        .set_waiting_with_replace(
                             ctx,
                             item,
                             SetWaiting {
@@ -2841,6 +2841,7 @@ impl Board {
                                 question: params.question,
                                 questions: params.questions,
                             },
+                            params.replace_wait,
                             Precondition {
                                 if_version: params.if_version,
                                 if_status: None,
@@ -2854,12 +2855,30 @@ impl Board {
             }
             RequestBody::ClearWaiting(params) => {
                 let item = self.item_of_kind(&params.item, params.kind).await?;
+                let agent = match params.agent.as_ref() {
+                    Some(reference) => {
+                        Some(self.target_agent(Some(reference), &ctx.actor).await?.id)
+                    }
+                    None => None,
+                };
+                let asker = match params.asker.as_ref() {
+                    Some(reference) => {
+                        Some(self.target_agent(Some(reference), &ctx.actor).await?.id)
+                    }
+                    None => None,
+                };
                 item_written(
                     self.store
-                        .clear_waiting(
+                        .clear_waiting_with_options(
                             ctx,
                             item,
-                            params.wait,
+                            board_store::ClearWaiting {
+                                wait: params.wait,
+                                agent,
+                                asker,
+                                force: params.force,
+                                reason: params.reason,
+                            },
                             Precondition {
                                 if_version: params.if_version,
                                 if_status: None,
@@ -2892,13 +2911,30 @@ impl Board {
             }
             RequestBody::GetWait(params) => {
                 let member = self.hosted_read_member(&ctx.actor);
+                let agent = match params.agent.as_ref() {
+                    Some(reference) => {
+                        Some(self.target_agent(Some(reference), &ctx.actor).await?.id)
+                    }
+                    None => None,
+                };
+                let asker = match params.asker.as_ref() {
+                    Some(reference) => {
+                        Some(self.target_agent(Some(reference), &ctx.actor).await?.id)
+                    }
+                    None => None,
+                };
+                let filter = board_store::WaitFilter {
+                    wait: params.wait,
+                    agent,
+                    asker,
+                };
                 let read = if let Some(member) = member {
                     self.store
-                        .get_wait_for_member(&params.item, params.kind, member)
+                        .get_wait_filtered_for_member(&params.item, params.kind, filter, member)
                         .await
                 } else {
                     let item = self.item_of_kind(&params.item, params.kind).await?;
-                    self.store.get_wait(item).await
+                    self.store.get_wait_filtered(item, filter).await
                 }
                 .map_err(|error| map_read_error(member, error, "item"))?;
                 value(&read)
@@ -4193,7 +4229,7 @@ impl Board {
                                 if_owner: params.if_owner.map(|owner| owner.map(|owner| owner.id)),
                             },
                             mentions_members_only: params.mentions_members_only,
-                            clear_wait: None,
+                            clear_wait: params.clear_wait,
                         },
                     )
                     .await

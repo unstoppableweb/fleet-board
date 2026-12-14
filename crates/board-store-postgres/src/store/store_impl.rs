@@ -566,21 +566,25 @@ impl Store for PgStore {
     #[rustfmt::skip]    async fn repoint_fleet_channel(&self, _ctx: &WriteCtx, _agent: AgentId, _channel: String, _session: String) -> Result<Written<Agent>> { Err(deferred("repoint_fleet_channel")) }
     #[rustfmt::skip]    async fn accept_fleet_repoint(&self, _agent: AgentId, _channel: String, _pending_session: String, _now: Timestamp) -> Result<bool> { Err(deferred("accept_fleet_repoint")) }
     #[rustfmt::skip]    async fn refuse_fleet_repoint(&self, _agent: AgentId, _channel: String, _pending_session: String, _reason: board_core::RepointRefusedReason, _now: Timestamp) -> Result<bool> { Err(deferred("refuse_fleet_repoint")) }
-    #[rustfmt::skip]    async fn set_waiting(&self, ctx: &WriteCtx, item: ItemId, waiting: board_core::SetWaiting, pre: Precondition) -> Result<Written<ItemCard>> { self.write(ctx, (item, waiting, pre), items::set_waiting).await }
-    #[rustfmt::skip]    async fn clear_waiting(&self, ctx: &WriteCtx, item: ItemId, expected: Option<board_core::WaitId>, pre: Precondition) -> Result<Written<ItemCard>> { self.write(ctx, (item, expected, pre), items::clear_waiting).await }
+    #[rustfmt::skip]    async fn set_waiting(&self, ctx: &WriteCtx, item: ItemId, waiting: board_core::SetWaiting, pre: Precondition) -> Result<Written<ItemCard>> { self.set_waiting_with_replace(ctx, item, waiting, None, pre).await }
+    #[rustfmt::skip]    async fn set_waiting_with_replace(&self, ctx: &WriteCtx, item: ItemId, waiting: board_core::SetWaiting, replace_wait: Option<board_core::WaitId>, pre: Precondition) -> Result<Written<ItemCard>> { self.write(ctx, (item, waiting, replace_wait, pre), items::set_waiting).await }
+    #[rustfmt::skip]    async fn clear_waiting(&self, ctx: &WriteCtx, item: ItemId, expected: Option<board_core::WaitId>, pre: Precondition) -> Result<Written<ItemCard>> { self.clear_waiting_with_options(ctx, item, board_store::ClearWaiting { wait: expected, ..board_store::ClearWaiting::default() }, pre).await }
+    #[rustfmt::skip]    async fn clear_waiting_with_options(&self, ctx: &WriteCtx, item: ItemId, clear: board_store::ClearWaiting, pre: Precondition) -> Result<Written<ItemCard>> { self.write(ctx, (item, clear, pre), items::clear_waiting).await }
     #[rustfmt::skip]    async fn reactivate_wait(&self, ctx: &WriteCtx, item: ItemId, expected: Option<board_core::WaitId>, pre: Precondition) -> Result<Written<ItemCard>> { self.write(ctx, (item, expected, pre), items::reactivate_wait).await }
-    #[rustfmt::skip]    async fn get_wait(&self, item: ItemId) -> Result<board_core::WaitRead> { self.read(move |c, store| items::wait_read(c, store, (item, None))).await }
+    #[rustfmt::skip]    async fn get_wait(&self, item: ItemId) -> Result<board_core::WaitRead> { self.get_wait_filtered(item, board_store::WaitFilter::default()).await }
+    #[rustfmt::skip]    async fn get_wait_filtered(&self, item: ItemId, filter: board_store::WaitFilter) -> Result<board_core::WaitRead> { self.read(move |c, store| items::wait_read(c, store, (item, filter, None))).await }
     // A hosted reader resolves, checks and reads in one snapshot; an item
     // outside its grants is missing.
+    #[rustfmt::skip]    async fn get_wait_for_member(&self, item: &ItemRef, kind: Option<ItemKind>, member: AgentId) -> Result<board_core::WaitRead> { self.get_wait_filtered_for_member(item, kind, board_store::WaitFilter::default(), member).await }
     #[rustfmt::skip]
-    async fn get_wait_for_member(&self, item: &ItemRef, kind: Option<ItemKind>, member: AgentId) -> Result<board_core::WaitRead> {
+    async fn get_wait_filtered_for_member(&self, item: &ItemRef, kind: Option<ItemKind>, filter: board_store::WaitFilter, member: AgentId) -> Result<board_core::WaitRead> {
         let item = item.clone();
         self.read(move |c, store| {
             let id = items::member_item(c, &item, member)?;
             if let Some(kind) = kind.filter(|kind| *kind != id.kind()) {
                 return Err(StoreError::Invalid(format!("expected a {} item", kind.as_str())));
             }
-            items::wait_read(c, store, (id, Some(member)))
+            items::wait_read(c, store, (id, filter, Some(member)))
         }).await
     }
     #[rustfmt::skip]    async fn answer_wait(&self, ctx: &WriteCtx, item: ItemId, answer: AnswerWait, pre: Precondition) -> Result<Written<WaitAnswered>> { self.write(ctx, (item, answer, pre), items::answer_wait).await }

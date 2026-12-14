@@ -156,7 +156,7 @@ pub use child_counters::open_child_count_contract;
 mod races;
 pub use races::{
     comment_edit_races_contract, comment_thread_races_contract, move_board_races_contract,
-    open_child_count_races_contract, precondition_and_retry_races_contract,
+    multi_wait_contract, open_child_count_races_contract, precondition_and_retry_races_contract,
     query_items_paging_race_contract, query_items_scope_snapshot_contract,
     snapshot_read_race_contract, wait_identity_contract,
 };
@@ -3178,6 +3178,7 @@ where
     board_status_contract(factory().await).await?;
     precondition_and_retry_races_contract(factory().await).await?;
     Box::pin(wait_identity_contract(factory().await)).await?;
+    Box::pin(multi_wait_contract(factory().await)).await?;
     snapshot_read_race_contract(factory().await).await?;
     Box::pin(query_items_paging_race_contract(factory().await)).await?;
     Box::pin(query_items_scope_snapshot_contract(factory().await)).await?;
@@ -4258,6 +4259,13 @@ macro_rules! __conformance_tests {
                 let factory = $factory;
                 let $pattern = factory().await;
                 $crate::conformance::wait_identity_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn multi_wait_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::multi_wait_contract($store).await
             }
 
             #[tokio::test(flavor = "multi_thread")]

@@ -1402,13 +1402,22 @@ pub fn notifications(change: NotificationChange<'_>) -> Vec<Notification> {
                         item_recipients(&change, Some(target.agent.id), SubscriptionFloor::Status);
                     let reference =
                         wait_reference(change.board.id, item.id, None, change.seq, target.wait_id);
-                    let waiting_for = format!("Waiting on @{}", target.agent.name);
+                    let waiting_for_you = match target.asker.as_ref() {
+                        Some(asker) => format!("Waiting on you (from @{})", asker.name),
+                        None => "Waiting on you".to_owned(),
+                    };
+                    let waiting_for = match target.asker.as_ref() {
+                        Some(asker) => {
+                            format!("Waiting on @{} (from @{})", target.agent.name, asker.name)
+                        }
+                        None => format!("Waiting on @{}", target.agent.name),
+                    };
                     if !(*reactivated && change.actor == Some(target.agent.id)) {
                         push_notifications(
                             &mut out,
                             targets(
                                 &change,
-                                Topic::WaitingOn,
+                                Topic::WaitRequested,
                                 recipients
                                     .iter()
                                     .copied()
@@ -1416,8 +1425,8 @@ pub fn notifications(change: NotificationChange<'_>) -> Vec<Notification> {
                                     .collect(),
                                 Roles::All(RecipientRole::WaitedOn),
                             ),
-                            Topic::WaitingOn,
-                            &item_subject(&change.board.slug, item, "Waiting on you"),
+                            Topic::WaitRequested,
+                            &item_subject(&change.board.slug, item, &waiting_for_you),
                             &target.question,
                             &reference,
                         );

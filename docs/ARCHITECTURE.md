@@ -543,8 +543,8 @@ that duplicate's board.
     writer, so a re-activation and an answer in any order give a valid result;
     keyed retries use the existing idempotency. No new event kind and no new
     conflict reason: protocol 4 stays, and `reactivated` is an optional field.
-  - **Multiple waits** (SQLite migration `0045`; wire feature `wait.multi`,
-    not announced in this schema version): an item
+  - **Multiple waits** (SQLite migration `0045`, PostgreSQL migration `0006`, and wire
+    feature `wait.multi`): an item
     (task or project) holds at most one active wait per
     `(item_id, agent_id, COALESCE(asker_id, ''))` up to
     `MAX_ACTIVE_WAITS_PER_ITEM` (32), for both plain and structured waits.
@@ -5115,6 +5115,16 @@ full path and reports SQLSTATE `23505` for a duplicate within the board.
 Reads sort the original path under `pg_catalog."C"` for bytewise order.
 Current pages and retained revisions store validated UTF-8 Markdown as
 `bytea`, including any NUL bytes.
+
+Migration `0006` upgrades workspace schema 5 to 6 (matching SQLite schema 45)
+and preserves the store ID, item versions, and existing rows. It takes
+`acquire_workspace_write_lock()`, creates `item_waits` with the same four
+partial indexes as SQLite (`item_waits_active_key`, `item_waits_active_item`,
+`item_waits_active_agent_since`, `item_waits_item_ended`), backfills active
+single-wait rows from `items` into `item_waits` and `card.waits`, and updates
+`meta.sqlite_schema` to `45`. Runtime grants `SELECT, INSERT, UPDATE` on
+`item_waits`. Its upgrade test starts at workspace schema 5
+(`a_version_five_workspace_upgrades_and_backfills_item_waits`).
 
 ## 7. Agent coordination semantics
 

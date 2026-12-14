@@ -2243,7 +2243,7 @@ pub async fn waiting_on_contract(store: Arc<dyn Store>) -> CaseResult {
         1
     );
     assert_eq!(
-        unread_topic_count(store.as_ref(), actor_id(&target)?, Topic::WaitingOn).await?,
+        unread_topic_count(store.as_ref(), actor_id(&target)?, Topic::WaitRequested).await?,
         1
     );
     for agent in [
@@ -2275,7 +2275,7 @@ pub async fn waiting_on_contract(store: Arc<dyn Store>) -> CaseResult {
         .list_inbox(
             actor_id(&target)?,
             InboxFilter {
-                topic: Some(Topic::WaitingOn),
+                topic: Some(Topic::WaitRequested),
                 ..InboxFilter::default()
             },
             PageRequest::first(),
@@ -2286,7 +2286,7 @@ pub async fn waiting_on_contract(store: Arc<dyn Store>) -> CaseResult {
             .subject
             .as_ref()
             .map(MessageSubject::as_str),
-        Some("waiting-on#1 Waiting task: Waiting on you")
+        Some("waiting-on#1 Waiting task: Waiting on you (from @wait-asker)")
     );
     assert_eq!(target_notice.items[0].body.as_str(), question.as_str());
     assert_eq!(
@@ -2326,9 +2326,9 @@ pub async fn waiting_on_contract(store: Arc<dyn Store>) -> CaseResult {
         Some(target_id)
     );
     assert_eq!(
-        unread_topic_count(store.as_ref(), replacement_target_id, Topic::WaitingOn).await?,
+        unread_topic_count(store.as_ref(), replacement_target_id, Topic::WaitRequested).await?,
         1,
-        "the second waited-on agent gets a waiting_on notice"
+        "the second waited-on agent gets a wait_requested notice"
     );
     // Untargeted clear while 2 waits are active is refused with AmbiguousWait.
     assert!(matches!(
@@ -4122,9 +4122,9 @@ pub async fn wait_reactivate_contract(store: Arc<dyn Store>) -> CaseResult {
         Some(WaitState::Active)
     );
     assert_eq!(
-        unread_topic_count(store.as_ref(), target_id, Topic::WaitingOn).await?,
+        unread_topic_count(store.as_ref(), target_id, Topic::WaitRequested).await?,
         1,
-        "the waited-on agent gets a waiting-on notice again"
+        "the waited-on agent gets a wait_requested notice again"
     );
 
     // Re-activating an active wait changes nothing.
@@ -4328,7 +4328,7 @@ pub async fn wait_reactivate_contract(store: Arc<dyn Store>) -> CaseResult {
         .reactivate_wait(&target, self_item.id, self_wait, Precondition::default())
         .await?;
     assert_eq!(
-        unread_topic_count(store.as_ref(), target_id, Topic::WaitingOn).await?,
+        unread_topic_count(store.as_ref(), target_id, Topic::WaitRequested).await?,
         0,
         "target self-reactivation with notify_self true must not send Waiting on you"
     );
@@ -4344,7 +4344,7 @@ pub async fn wait_reactivate_contract(store: Arc<dyn Store>) -> CaseResult {
         .list_inbox(
             target_id,
             InboxFilter {
-                topic: Some(Topic::WaitingOn),
+                topic: Some(Topic::WaitRequested),
                 unread_only: true,
                 ..InboxFilter::default()
             },
@@ -7211,7 +7211,7 @@ async fn claimed_waiting_notices(
             .scope_delivery_items(batch.agent.id, batch.payload.clone(), content)
             .await?;
         for (message, scoped) in batch.payload.messages.iter().zip(&scoped.messages) {
-            if message.topic == Some(Topic::WaitingOn) {
+            if matches!(message.topic, Some(Topic::WaitingOn | Topic::WaitRequested)) {
                 assert_eq!(
                     (&scoped.item_ref, &scoped.item_title),
                     (&message.item_ref, &message.item_title),

@@ -160,6 +160,7 @@ fn stored(t: &ItemDetail) -> Result<(String, String)> {
     stored.mentions.clear();
     stored.dependencies.clear();
     stored.dependents.clear();
+    stored.active_waits.clear();
     stored.relations = board_core::ItemRelations::default();
     Ok((encode(&stored.card)?, encode(&stored)?))
 }

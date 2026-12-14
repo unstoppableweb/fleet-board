@@ -136,7 +136,7 @@ export class WaitingFeed {
   applyInboxEvent(event: InboxEventEnvelope): void {
     if (event.kind !== "message_received" || !isObject(event.data) || !isObject(event.data.message)) return;
     const topic = event.data.message.topic;
-    if (topic === "waiting_on" || topic === "overflow") void this.load();
+    if (topic === "waiting_on" || topic === "wait_requested" || topic === "overflow") void this.load();
   }
 
   /** An open board's event: read again when it changes a wait on this agent or touches a listed item. */

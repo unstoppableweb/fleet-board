@@ -1153,6 +1153,7 @@ export type Topic =
   | "instructions_changed"
   | "deps_cleared"
   | "waiting_on"
+  | "wait_requested"
   | "overflow"
   /** Someone mentioned the recipient (`ref`: the item, and the comment for one). */
   | "mentioned"

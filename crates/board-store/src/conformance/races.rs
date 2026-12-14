@@ -2449,3 +2449,354 @@ pub async fn wait_identity_contract(store: Arc<dyn Store>) -> Result {
     }
     Ok(())
 }
+
+/// Multi-wait key `(item, recipient, asker)`, replace vs add, deliberate
+/// third-party force clear, comment `clear_wait`, project structured waits,
+/// and concurrent ask/clear races across backends.
+pub async fn multi_wait_contract(store: Arc<dyn Store>) -> Result {
+    use crate::{ClearWaiting, CommentOptions, ForbiddenReason, WaitFilter, WriteCtx};
+    use board_core::{
+        AnswerWait, ConflictReason, ItemKind, SetWaiting, Timestamp, WaitAnswer, WaitClearKind,
+        WaitOption, WaitQuestion, WaitState, WaitingQuestion,
+    };
+
+    let board = board(store.as_ref(), "mw-races").await?;
+    let asker_a = super::context_as(store.as_ref(), "mw-asker-a", 10).await?;
+    let asker_b = super::context_as(store.as_ref(), "mw-asker-b", 11).await?;
+    let target = super::context_as(store.as_ref(), "mw-target", 12).await?;
+    let bystander = super::context_as(store.as_ref(), "mw-bystander", 13).await?;
+    let asker_b_id = asker_b.actor.id().ok_or(StoreError::Unauthorized)?;
+    let target_id = target.actor.id().ok_or(StoreError::Unauthorized)?;
+    for ctx in [&asker_a, &asker_b, &target, &bystander] {
+        store.join_board(ctx, board).await?;
+    }
+    let task_id = create_race_item(store.as_ref(), board, "Multi-wait task", 14)
+        .await?
+        .id;
+    let mut project_input = item(board, "Multi-wait project")?;
+    project_input.kind = ItemKind::Project;
+    let project_id = store
+        .create_item(&asker_a, project_input, None)
+        .await?
+        .value
+        .item
+        .id;
+
+    let q =
+        |text: &str| WaitingQuestion::parse(text).map_err(|e| StoreError::Invalid(e.to_string()));
+    let at = |ctx: &WriteCtx, ts: i64| WriteCtx {
+        now: Timestamp(ts),
+        ..ctx.clone()
+    };
+
+    // Two askers concurrently hold waits on the same recipient and task.
+    let barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let ask_a = {
+        let store = Arc::clone(&store);
+        let barrier = Arc::clone(&barrier);
+        let ctx = at(&asker_a, 100);
+        let question = q("Question from A")?;
+        tokio::spawn(async move {
+            barrier.wait().await;
+            store
+                .set_waiting(
+                    &ctx,
+                    task_id,
+                    SetWaiting {
+                        agent: target_id,
+                        question,
+                        questions: None,
+                    },
+                    Precondition::default(),
+                )
+                .await
+        })
+    };
+    let ask_b = {
+        let store = Arc::clone(&store);
+        let barrier = Arc::clone(&barrier);
+        let ctx = at(&asker_b, 200);
+        let question = q("Question from B")?;
+        tokio::spawn(async move {
+            barrier.wait().await;
+            store
+                .set_waiting(
+                    &ctx,
+                    task_id,
+                    SetWaiting {
+                        agent: target_id,
+                        question,
+                        questions: None,
+                    },
+                    Precondition::default(),
+                )
+                .await
+        })
+    };
+    ask_a.await.map_err(join_error)??;
+    ask_b.await.map_err(join_error)??;
+
+    let detail = store.get_item(task_id).await?.value;
+    assert_eq!(detail.card.waits.len(), 2);
+    assert_eq!(detail.active_waits.len(), 2);
+    assert_eq!(detail.card.waits[0].since, Timestamp(100));
+    assert_eq!(detail.card.waits[1].since, Timestamp(200));
+    let wid_a = detail.card.waits[0].wait_id;
+    let wid_b = detail.card.waits[1].wait_id;
+    assert_eq!(
+        detail.card.wait_id,
+        Some(wid_a),
+        "single-wait field shows the oldest active wait"
+    );
+
+    // Filtered get_wait returns only the matching asker's wait.
+    let filtered = store
+        .get_wait_filtered(
+            task_id,
+            WaitFilter {
+                asker: Some(asker_b_id),
+                ..WaitFilter::default()
+            },
+        )
+        .await?;
+    assert_eq!(filtered.waits.len(), 1);
+    assert_eq!(filtered.waits[0].wait_id, wid_b);
+
+    // Replace own wait with matching replace_wait; stale replace_wait fails.
+    let stale = store
+        .set_waiting_with_replace(
+            &at(&asker_a, 210),
+            task_id,
+            SetWaiting {
+                agent: target_id,
+                question: q("Stale replace")?,
+                questions: None,
+            },
+            Some(wid_b),
+            Precondition::default(),
+        )
+        .await;
+    assert!(matches!(
+        stale,
+        Err(StoreError::Conflict(ConflictReason::WaitCleared))
+    ));
+    let replaced = store
+        .set_waiting_with_replace(
+            &at(&asker_a, 220),
+            task_id,
+            SetWaiting {
+                agent: target_id,
+                question: q("Updated from A")?,
+                questions: None,
+            },
+            Some(wid_a),
+            Precondition::default(),
+        )
+        .await?;
+    assert_eq!(replaced.value.waits.len(), 2);
+    assert_eq!(replaced.value.wait_id, Some(wid_b));
+    let wid_a2 = replaced.value.waits[1].wait_id;
+    assert_ne!(wid_a2, wid_a);
+
+    // Ambiguous clear without wait id is refused; plain comment with 2 waits clears none.
+    let ambig = store
+        .clear_waiting(&at(&target, 230), task_id, None, Precondition::default())
+        .await;
+    assert!(matches!(
+        ambig,
+        Err(StoreError::Conflict(ConflictReason::AmbiguousWait {
+            count: 2
+        }))
+    ));
+    store
+        .add_comment_with_options(
+            &at(&target, 235),
+            task_id,
+            CommentBody::parse("general comment")
+                .map_err(|e| StoreError::Invalid(e.to_string()))?,
+            CommentOptions::default(),
+        )
+        .await?;
+    assert_eq!(store.get_item(task_id).await?.value.card.waits.len(), 2);
+
+    // Comment with explicit clear_wait clears only that wait; non-target is forbidden.
+    let bad_comment = store
+        .add_comment_with_options(
+            &at(&bystander, 238),
+            task_id,
+            CommentBody::parse("not mine").map_err(|e| StoreError::Invalid(e.to_string()))?,
+            CommentOptions {
+                clear_wait: Some(wid_b),
+                ..CommentOptions::default()
+            },
+        )
+        .await;
+    assert!(matches!(
+        bad_comment,
+        Err(StoreError::Forbidden(ForbiddenReason::WaitTargetOnly))
+    ));
+    store
+        .add_comment_with_options(
+            &at(&target, 240),
+            task_id,
+            CommentBody::parse("answering B").map_err(|e| StoreError::Invalid(e.to_string()))?,
+            CommentOptions {
+                clear_wait: Some(wid_b),
+                ..CommentOptions::default()
+            },
+        )
+        .await?;
+    assert_eq!(store.get_item(task_id).await?.value.card.waits.len(), 1);
+
+    // Deliberate third-party clear requires force and records reason.
+    let no_force = store
+        .clear_waiting_with_options(
+            &at(&bystander, 250),
+            task_id,
+            ClearWaiting {
+                wait: Some(wid_a2),
+                ..ClearWaiting::default()
+            },
+            Precondition::default(),
+        )
+        .await;
+    assert!(matches!(
+        no_force,
+        Err(StoreError::Forbidden(
+            ForbiddenReason::WaitClearRequiresForce { .. }
+        ))
+    ));
+    store
+        .clear_waiting_with_options(
+            &at(&bystander, 255),
+            task_id,
+            ClearWaiting {
+                wait: Some(wid_a2),
+                force: true,
+                reason: Some("reassigned".into()),
+                ..ClearWaiting::default()
+            },
+            Precondition::default(),
+        )
+        .await?;
+    let forced_view = store
+        .get_wait_filtered(
+            task_id,
+            WaitFilter {
+                wait: Some(wid_a2),
+                ..WaitFilter::default()
+            },
+        )
+        .await?
+        .wait
+        .ok_or_else(|| StoreError::Internal("forced wait missing".into()))?;
+    assert_eq!(forced_view.state, WaitState::Cleared);
+    assert_eq!(forced_view.clear_kind, Some(WaitClearKind::Forced));
+    assert_eq!(forced_view.reason.as_deref(), Some("reassigned"));
+    assert!(matches!(
+        store
+            .reactivate_wait(
+                &at(&asker_a, 260),
+                task_id,
+                Some(wid_a2),
+                Precondition::default()
+            )
+            .await,
+        Err(StoreError::Conflict(ConflictReason::WaitCleared))
+    ));
+
+    // Structured wait on a project: withdraw -> reactivate works, answer after withdraw fails,
+    // and active structured answer succeeds.
+    let questions = vec![WaitQuestion {
+        id: "go".into(),
+        header: "Launch".into(),
+        question: "Proceed with release?".into(),
+        context: None,
+        options: vec![
+            WaitOption {
+                label: "Yes".into(),
+                description: None,
+            },
+            WaitOption {
+                label: "No".into(),
+                description: None,
+            },
+        ],
+        multi_select: false,
+        recommended: None,
+    }];
+    let proj_wait = store
+        .set_waiting(
+            &at(&asker_a, 300),
+            project_id,
+            SetWaiting {
+                agent: target_id,
+                question: q("Release sign-off")?,
+                questions: Some(questions),
+            },
+            Precondition::default(),
+        )
+        .await?
+        .value
+        .wait_id
+        .ok_or_else(|| StoreError::Internal("project wait_id missing".into()))?;
+    store
+        .clear_waiting(
+            &at(&asker_a, 310),
+            project_id,
+            Some(proj_wait),
+            Precondition::default(),
+        )
+        .await?;
+    let ans = |wid| AnswerWait {
+        wait: Some(wid),
+        answers: vec![WaitAnswer {
+            question_id: "go".into(),
+            selected: vec![0],
+            freeform: None,
+        }],
+    };
+    assert!(matches!(
+        store
+            .answer_wait(
+                &at(&target, 315),
+                project_id,
+                ans(proj_wait),
+                Precondition::default()
+            )
+            .await,
+        Err(StoreError::Conflict(ConflictReason::WaitCleared))
+    ));
+    store
+        .reactivate_wait(
+            &at(&asker_a, 320),
+            project_id,
+            Some(proj_wait),
+            Precondition::default(),
+        )
+        .await?;
+    let answered = store
+        .answer_wait(
+            &at(&target, 330),
+            project_id,
+            ans(proj_wait),
+            Precondition::default(),
+        )
+        .await?;
+    assert_eq!(answered.value.item.waits.len(), 0);
+    assert_eq!(answered.value.item.waiting_on, None);
+    let done_view = store
+        .get_wait_filtered(
+            project_id,
+            WaitFilter {
+                wait: Some(proj_wait),
+                ..WaitFilter::default()
+            },
+        )
+        .await?
+        .wait
+        .ok_or_else(|| StoreError::Internal("answered project wait missing".into()))?;
+    assert_eq!(done_view.state, WaitState::Answered);
+    assert_eq!(done_view.clear_kind, Some(WaitClearKind::Answered));
+    Ok(())
+}

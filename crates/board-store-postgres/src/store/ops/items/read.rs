@@ -147,6 +147,7 @@ pub(in crate::store) fn item_snapshot(
     detail.dependents.clear();
     detail.mentions.clear();
     detail.subscribers = subscribers(c, id)?;
+    detail.active_waits = super::waits::active_wait_views(c, id)?;
     relations::relations(c, &mut detail, member)?;
     Ok(Snapshot {
         value: detail,

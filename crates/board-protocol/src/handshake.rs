@@ -478,6 +478,7 @@ impl Manifest {
                 feature::DELIVERY_LANES,
                 feature::LIST_NEWEST_FIRST,
                 feature::WAIT_TARGET_EXPIRED,
+                feature::WAIT_MULTI,
             ]
             .into_iter()
             .map(str::to_owned)

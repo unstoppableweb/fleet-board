@@ -19,8 +19,11 @@ use crate::{
     harness::{TestResult, connect, safe, server_config},
 };
 
+/// The SQLite schema version that [`CURRENT_VERSION`] matches.
+const EXPECTED_SQLITE_SCHEMA: &str = "45";
+
 /// The SQLite tables this workspace ports, plus the hosted blob state.
-const PORTED: [&str; 45] = [
+const PORTED: [&str; 46] = [
     "agents",
     "attachments",
     "blob_erasure_sources",
@@ -53,6 +56,7 @@ const PORTED: [&str; 45] = [
     "item_pull_requests",
     "item_relations",
     "item_subscribers",
+    "item_waits",
     "items",
     "labels",
     "mention_events",
@@ -681,14 +685,15 @@ fn a_fresh_workspace_migrates_once_and_keeps_its_store_id() -> TestResult {
     assert!(non_superuser, "the test migrator must not be a superuser");
     migrate(&workspace.migrator_config(), NoTls, &workspace.schema)?;
     let first = meta(&mut migrator, &workspace.schema)?;
-    assert_eq!(CURRENT_VERSION, 5);
+    assert_eq!(CURRENT_VERSION, 6);
     assert!(
-        first.get("postgres_schema").map(String::as_str) == Some("5"),
-        "meta does not record PostgreSQL schema version 5"
+        first.get("postgres_schema").map(String::as_str)
+            == Some(CURRENT_VERSION.to_string().as_str()),
+        "meta does not record the current PostgreSQL schema version"
     );
     assert!(
-        first.get("sqlite_schema").map(String::as_str) == Some("44"),
-        "meta does not record SQLite schema version 44"
+        first.get("sqlite_schema").map(String::as_str) == Some(EXPECTED_SQLITE_SCHEMA),
+        "meta does not record the expected SQLite schema version"
     );
     first
         .get("store_id")
@@ -763,8 +768,8 @@ fn a_version_one_workspace_upgrades_and_preserves_existing_rows() -> TestResult 
     };
     let before = replica_rows(&mut migrator)?;
     let mut expected_meta = meta(&mut migrator, schema)?;
-    expected_meta.insert("postgres_schema".into(), "5".into());
-    expected_meta.insert("sqlite_schema".into(), "44".into());
+    expected_meta.insert("postgres_schema".into(), CURRENT_VERSION.to_string());
+    expected_meta.insert("sqlite_schema".into(), EXPECTED_SQLITE_SCHEMA.into());
 
     for _ in 0..2 {
         migrate(&workspace.migrator_config(), NoTls, schema)?;
@@ -840,8 +845,8 @@ fn a_version_two_workspace_upgrades_and_preserves_existing_rows() -> TestResult 
     };
     let before = existing_rows(&mut migrator)?;
     let mut expected_meta = meta(&mut migrator, schema)?;
-    expected_meta.insert("postgres_schema".into(), "5".into());
-    expected_meta.insert("sqlite_schema".into(), "44".into());
+    expected_meta.insert("postgres_schema".into(), CURRENT_VERSION.to_string());
+    expected_meta.insert("sqlite_schema".into(), EXPECTED_SQLITE_SCHEMA.into());
 
     for _ in 0..2 {
         migrate(&workspace.migrator_config(), NoTls, schema)?;
@@ -951,6 +956,237 @@ fn version_four_workspace() -> Result<Workspace, Box<dyn Error>> {
     Ok(workspace)
 }
 
+fn version_five_workspace() -> Result<Workspace, Box<dyn Error>> {
+    let workspace = version_four_workspace()?;
+    let schema = &workspace.schema;
+    workspace
+        .migrator()?
+        .batch_execute(&format!(
+            "{}\nUPDATE {schema}.meta SET value = '5' WHERE key = 'postgres_schema';",
+            include_str!("../../migrations/0005_items_comments_attachments_wiki.sql")
+                .replace("\"__workspace__\"", &format!("\"{schema}\""))
+        ))
+        .map_err(safe("apply migration 0005"))?;
+    Ok(workspace)
+}
+
+#[test]
+fn a_version_five_workspace_upgrades_and_backfills_item_waits() -> TestResult {
+    let workspace = version_five_workspace()?;
+    let schema = &workspace.schema;
+    let mut migrator = workspace.migrator()?;
+    let asker_id = AgentId::new();
+    let target_id = AgentId::new();
+    let board_id = board_core::BoardId::new();
+    let status_id = board_core::StatusId::new();
+    let item_with_id = ItemId::Task(board_core::TaskId::new());
+    let item_plain = ItemId::Project(board_core::ProjectId::new());
+    let existing_wait_id = board_core::WaitId::new();
+    let asker_json = serde_json::json!({
+        "id": asker_id, "name": "asker", "kind": "agent", "state": "active", "created_at": 1
+    });
+    let target_json = serde_json::json!({
+        "id": target_id, "name": "target", "kind": "agent", "state": "active", "created_at": 1
+    });
+    let card_with_id = serde_json::json!({
+        "id": item_with_id, "board_id": board_id, "kind": "task", "number": 1,
+        "title": "Waiting task", "status_id": status_id, "priority": "none", "rank": "a0",
+        "version": 4, "comment_count": 0,
+        "created_by": { "id": asker_id, "name": "asker" },
+        "created_at": 1, "updated_at": 10, "status_changed_at": 1,
+        "waiting_on": { "id": target_id, "name": "target" },
+        "waiting_by": { "id": asker_id, "name": "asker" },
+        "waiting_question": "Ship it?", "wait_id": existing_wait_id, "waiting_since": 50
+    });
+    let detail_with_id = serde_json::json!({
+        "id": item_with_id, "board_id": board_id, "kind": "task", "number": 1,
+        "title": "Waiting task", "status_id": status_id, "priority": "none", "rank": "a0",
+        "version": 4, "comment_count": 0,
+        "created_by": { "id": asker_id, "name": "asker" },
+        "created_at": 1, "updated_at": 10, "status_changed_at": 1,
+        "waiting_on": { "id": target_id, "name": "target" },
+        "waiting_by": { "id": asker_id, "name": "asker" },
+        "waiting_question": "Ship it?", "wait_id": existing_wait_id, "waiting_since": 50,
+        "description": "", "description_version": 1
+    });
+    let card_plain = serde_json::json!({
+        "id": item_plain, "board_id": board_id, "kind": "project", "number": 2,
+        "title": "Plain project wait", "status_id": status_id, "priority": "none", "rank": "a1",
+        "version": 2, "comment_count": 0,
+        "created_by": { "id": asker_id, "name": "asker" },
+        "created_at": 1, "updated_at": 20, "status_changed_at": 1,
+        "waiting_on": { "id": target_id, "name": "target" },
+        "waiting_question": "Pre-identity wait", "waiting_since": 60
+    });
+    let detail_plain = serde_json::json!({
+        "id": item_plain, "board_id": board_id, "kind": "project", "number": 2,
+        "title": "Plain project wait", "status_id": status_id, "priority": "none", "rank": "a1",
+        "version": 2, "comment_count": 0,
+        "created_by": { "id": asker_id, "name": "asker" },
+        "created_at": 1, "updated_at": 20, "status_changed_at": 1,
+        "waiting_on": { "id": target_id, "name": "target" },
+        "waiting_question": "Pre-identity wait", "waiting_since": 60,
+        "description": "", "description_version": 1
+    });
+    migrator
+        .execute(
+            &format!(
+                "INSERT INTO {schema}.agents (id, name, token_sha256, kind, state, created_at, data) \
+                 VALUES ($1, 'asker', decode(repeat('01', 32), 'hex'), 'agent', 'active', 1, $2), \
+                        ($3, 'target', decode(repeat('02', 32), 'hex'), 'agent', 'active', 1, $4)"
+            ),
+            &[
+                &asker_id.to_string(),
+                &asker_json.to_string(),
+                &target_id.to_string(),
+                &target_json.to_string(),
+            ],
+        )
+        .map_err(safe("seed v5 agents"))?;
+    migrator
+        .execute(
+            &format!(
+                "INSERT INTO {schema}.boards \
+                 (id, slug, name, description, instructions, instructions_version, version, \
+                  created_by, created_at, updated_at, data) \
+                 VALUES ($1, 'v5', 'V5', '', '', 1, 1, $2, 1, 1, '{{}}')"
+            ),
+            &[&board_id.to_string(), &asker_id.to_string()],
+        )
+        .map_err(safe("seed v5 board"))?;
+    migrator
+        .execute(
+            &format!(
+                "INSERT INTO {schema}.statuses (id, board_id, kind, name, category, position, data) \
+                 VALUES ($1, $2, 'task', 'Open', 'active', 1, '{{}}')"
+            ),
+            &[&status_id.to_string(), &board_id.to_string()],
+        )
+        .map_err(safe("seed v5 status"))?;
+    migrator
+        .execute(
+            &format!(
+                "INSERT INTO {schema}.events (seq, tag, at, actor, actor_name, kind, data) \
+                 VALUES (7, 1, 10, $1, 'asker', 'board_created', '{{}}')"
+            ),
+            &[&asker_id.to_string()],
+        )
+        .map_err(safe("seed v5 event"))?;
+    let insert_item = format!(
+        "INSERT INTO {schema}.items \
+         (id, board_id, kind, status_id, number, title, description, priority, rank, version, \
+          comment_count, created_by, created_by_name, created_at, updated_at, status_changed_at, \
+          waiting_on, waiting_by, waiting_question, waiting_since, card, data) \
+         VALUES ($1, $2, $3, $4, $5, $6, '', 0, $7, $8, 0, $9, 'asker', 1, $10, 1, \
+                 $11, $12, $13, $14, $15, $16)"
+    );
+    migrator
+        .execute(
+            &insert_item,
+            &[
+                &item_with_id.to_string(),
+                &board_id.to_string(),
+                &"task",
+                &status_id.to_string(),
+                &1_i64,
+                &"Waiting task",
+                &"a0",
+                &4_i64,
+                &asker_id.to_string(),
+                &10_i64,
+                &target_id.to_string(),
+                &Some(asker_id.to_string()),
+                &"Ship it?",
+                &50_i64,
+                &card_with_id.to_string(),
+                &detail_with_id.to_string(),
+            ],
+        )
+        .map_err(safe("seed v5 item with wait_id"))?;
+    migrator
+        .execute(
+            &insert_item,
+            &[
+                &item_plain.to_string(),
+                &board_id.to_string(),
+                &"project",
+                &status_id.to_string(),
+                &2_i64,
+                &"Plain project wait",
+                &"a1",
+                &2_i64,
+                &asker_id.to_string(),
+                &20_i64,
+                &target_id.to_string(),
+                &Option::<String>::None,
+                &"Pre-identity wait",
+                &60_i64,
+                &card_plain.to_string(),
+                &detail_plain.to_string(),
+            ],
+        )
+        .map_err(safe("seed v5 plain item"))?;
+
+    let mut expected_meta = meta(&mut migrator, schema)?;
+    expected_meta.insert("postgres_schema".into(), CURRENT_VERSION.to_string());
+    expected_meta.insert("sqlite_schema".into(), EXPECTED_SQLITE_SCHEMA.into());
+
+    for _ in 0..2 {
+        migrate(&workspace.migrator_config(), NoTls, schema)?;
+        assert_eq!(meta(&mut migrator, schema)?, expected_meta);
+        assert_eq!(tables(&mut migrator, schema)?, PORTED);
+    }
+
+    let event_count: i64 = migrator
+        .query_one(&format!("SELECT count(*) FROM {schema}.events"), &[])
+        .map_err(safe("count events"))?
+        .try_get(0)
+        .map_err(safe("read event count"))?;
+    assert_eq!(event_count, 1, "upgrade must not emit synthetic events");
+
+    let rows = migrator
+        .query(
+            &format!(
+                "SELECT wait_id, item_id, agent_id, asker_id, state, question, since \
+                 FROM {schema}.item_waits ORDER BY since"
+            ),
+            &[],
+        )
+        .map_err(safe("read backfilled waits"))?;
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0].get::<_, String>(0), existing_wait_id.to_string());
+    assert_eq!(rows[0].get::<_, String>(1), item_with_id.to_string());
+    assert_eq!(rows[0].get::<_, String>(2), target_id.to_string());
+    assert_eq!(
+        rows[0].get::<_, Option<String>>(3),
+        Some(asker_id.to_string())
+    );
+    assert_eq!(rows[0].get::<_, String>(4), "active");
+    assert_eq!(rows[0].get::<_, String>(5), "Ship it?");
+    assert_eq!(rows[0].get::<_, i64>(6), 50);
+
+    let generated_wait_id = rows[1].get::<_, String>(0);
+    assert!(generated_wait_id.parse::<board_core::WaitId>().is_ok());
+    assert_eq!(rows[1].get::<_, String>(1), item_plain.to_string());
+    assert_eq!(rows[1].get::<_, Option<String>>(3), None);
+
+    let plain_row = migrator
+        .query_one(
+            &format!("SELECT version, card FROM {schema}.items WHERE id = $1"),
+            &[&item_plain.to_string()],
+        )
+        .map_err(safe("read upgraded plain item"))?;
+    assert_eq!(plain_row.get::<_, i64>(0), 2);
+    let plain_card: board_core::ItemCard = serde_json::from_str(&plain_row.get::<_, String>(1))?;
+    assert_eq!(
+        plain_card.wait_id, None,
+        "pre-identity card.wait_id stays absent"
+    );
+    assert_eq!(plain_card.waits.len(), 1);
+    assert_eq!(plain_card.waits[0].wait_id.to_string(), generated_wait_id);
+    Ok(())
+}
+
 #[test]
 fn a_version_four_workspace_upgrades_and_preserves_existing_rows() -> TestResult {
     let workspace = version_four_workspace()?;
@@ -988,8 +1224,8 @@ fn a_version_four_workspace_upgrades_and_preserves_existing_rows() -> TestResult
     };
     let before = snapshot(&mut migrator)?;
     let mut expected_meta = meta(&mut migrator, schema)?;
-    expected_meta.insert("postgres_schema".into(), "5".into());
-    expected_meta.insert("sqlite_schema".into(), "44".into());
+    expected_meta.insert("postgres_schema".into(), CURRENT_VERSION.to_string());
+    expected_meta.insert("sqlite_schema".into(), EXPECTED_SQLITE_SCHEMA.into());
     for _ in 0..2 {
         migrate(&workspace.migrator_config(), NoTls, schema)?;
         assert!(
@@ -1489,8 +1725,8 @@ fn a_version_three_workspace_upgrades_and_preserves_existing_rows() -> TestResul
         .map_err(safe("insert a version 3 same-board alias"))?;
     let before = slug_rows(&mut runtime, schema)?;
     let mut expected_meta = meta(&mut runtime, schema)?;
-    expected_meta.insert("postgres_schema".into(), "5".into());
-    expected_meta.insert("sqlite_schema".into(), "44".into());
+    expected_meta.insert("postgres_schema".into(), CURRENT_VERSION.to_string());
+    expected_meta.insert("sqlite_schema".into(), EXPECTED_SQLITE_SCHEMA.into());
 
     for _ in 0..2 {
         migrate(&workspace.migrator_config(), NoTls, schema)?;
@@ -1905,27 +2141,29 @@ fn a_current_workspace_must_have_all_ported_tables() -> TestResult {
 fn invalid_metadata_is_not_repaired_by_migration() -> TestResult {
     for (change, expected) in [
         (
-            "DELETE FROM {meta} WHERE key = 'store_id'",
+            "DELETE FROM {meta} WHERE key = 'store_id'".to_owned(),
             MigrateError::SchemaCorrupt,
         ),
         (
-            "UPDATE {meta} SET value = 'invalid' WHERE key = 'store_id'",
+            "UPDATE {meta} SET value = 'invalid' WHERE key = 'store_id'".to_owned(),
             MigrateError::SchemaCorrupt,
         ),
         (
-            "UPDATE {meta} SET value = '42' WHERE key = 'sqlite_schema'",
+            "UPDATE {meta} SET value = '42' WHERE key = 'sqlite_schema'".to_owned(),
             MigrateError::SchemaCorrupt,
         ),
         (
-            "UPDATE {meta} SET value = '0' WHERE key = 'postgres_schema'",
+            "UPDATE {meta} SET value = '0' WHERE key = 'postgres_schema'".to_owned(),
             MigrateError::VersionUnreadable,
         ),
         (
-            "DELETE FROM {meta} WHERE key = 'postgres_schema'",
+            "DELETE FROM {meta} WHERE key = 'postgres_schema'".to_owned(),
             MigrateError::VersionUnreadable,
         ),
         (
-            "UPDATE {meta} SET value = '05' WHERE key = 'postgres_schema'",
+            format!(
+                "UPDATE {{meta}} SET value = '0{CURRENT_VERSION}' WHERE key = 'postgres_schema'"
+            ),
             MigrateError::SchemaCorrupt,
         ),
     ] {
@@ -2277,6 +2515,7 @@ fn runtime_open_refuses_older_workspaces_without_changes() -> TestResult {
         (version_two_workspace()?, 2),
         (version_three_workspace()?, 3),
         (version_four_workspace()?, 4),
+        (version_five_workspace()?, 5),
     ] {
         let schema = &workspace.schema;
         let mut migrator = workspace.migrator()?;
@@ -2390,24 +2629,25 @@ fn an_error_at_commit_has_an_unknown_outcome() -> TestResult {
 fn a_newer_schema_version_is_refused_and_left_unchanged() -> TestResult {
     let workspace = migrated()?;
     let mut migrator = workspace.migrator()?;
+    let newer = CURRENT_VERSION + 1;
     migrator
         .execute(
             &format!(
-                "UPDATE {}.meta SET value = '6' WHERE key = 'postgres_schema'",
+                "UPDATE {}.meta SET value = '{newer}' WHERE key = 'postgres_schema'",
                 workspace.schema
             ),
             &[],
         )
-        .map_err(safe("set version 6"))?;
+        .map_err(safe("set newer version"))?;
     let before = meta(&mut migrator, &workspace.schema)?;
     let result = migrate(&workspace.migrator_config(), NoTls, &workspace.schema);
     assert!(
-        result == Err(MigrateError::Newer { found: 6 }),
+        result == Err(MigrateError::Newer { found: newer }),
         "migration did not refuse the newer version"
     );
     assert_eq!(
         open_runtime(&mut workspace.runtime()?, &workspace.schema, None),
-        Err(RuntimeOpenError::Newer { found: 6 })
+        Err(RuntimeOpenError::Newer { found: newer })
     );
     assert!(
         meta(&mut migrator, &workspace.schema)? == before,
@@ -2843,6 +3083,12 @@ const EQUIVALENT: &[(&str, &str)] = &[
         "kind='task'or(project_idisnullandparent_idisnull)",
         "kind='task'orproject_idisnullandparent_idisnull",
     ),
+    (
+        "statein('active','cleared','answered','withdrawn','forced','replaced')",
+        "state=any(array['active','cleared','answered','withdrawn','forced','replaced'])",
+    ),
+    ("target_expiredin(0,1)", "target_expired=any(array[0,1])"),
+    ("state!='active'", "state<>'active'"),
 ];
 
 /// One table as sorted fact lines, by kind (columns keep their order).
