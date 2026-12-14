@@ -188,7 +188,7 @@ const DESTINATION = /https?:\/\/|\]\(/gi;
  * never a letter or digit, so `a/#x` mid-word stays): the candidates checked.
  */
 // eslint-disable-next-line no-control-regex
-const URL_RUN = /(^|[\s(*_~"'`[{<=,;:!?|])((?:[/#?]|\.\.?\/)[^\s<>"\u0000-\u001f\u007f]*)|https?:\/\/[^\s<>"\u0000-\u001f\u007f]+/gi;
+const URL_RUN = /(^|[\s(*_~"'`“”‘’«»‹›[{<=,;:!?|])((?:[/#?]|\.\.?\/)[^\s<>"\u0000-\u001f\u007f]*)|https?:\/\/[^\s<>"\u0000-\u001f\u007f]+/gi;
 
 /** One replacement in the text: at `start`, `removed` characters became `added`. */
 export interface Edit {

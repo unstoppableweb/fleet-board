@@ -674,6 +674,49 @@ test("a label chip, a related item's title and an unlisted owner's handle show n
   expect(await tokenOnPage(page, secrets), "item panel: the related title, the owner picker, the labels").toEqual({ text: false, html: false, values: false, copied: false });
 });
 
+test("quoted access links and long search input", async ({ page }) => {
+  const state = readState();
+  const board = uniqueSlug("quoted-links");
+  const opaque = ["sample", "value", "89"].join("-");
+  const link = `/#token=${opaque}`;
+  const shown = new Shown();
+  const status = shown.seed(`See “${link}”`);
+  const label = shown.seed(`See ‘${link}’`);
+  await rpc(state, "create_board", { slug: board, name: "Quoted links", task_statuses: [
+    { name: status, category: "queued" },
+    { name: "Doing", category: "active" },
+    { name: "Done", category: "done" },
+  ] });
+  await rpc(state, "create_label", { board, name: label });
+  const { item } = await createTask(state, board, "Plain title", { status, owner: state.agent.name, labels: [label] });
+  await shown.install(page);
+  await openBoard(page, state, board);
+
+  const search = page.getByTestId("board-search");
+  const banner = page.getByTestId("no-matches");
+  await search.fill(`See «${link}»`);
+  await expect(banner).toBeVisible();
+  expect.soft((await banner.innerText()).includes("See «/#token=…»"), "search summary redaction").toBe(true);
+
+  await search.fill("");
+  await expect(banner).toHaveCount(0);
+  await page.keyboard.insertText(`${"x".repeat(236)} ${["bat", BOARD_TAIL].join("_")}`);
+  await expect(banner).toBeVisible();
+  expect.soft((await banner.innerText()).includes(" bat_…”"), "long search summary redaction").toBe(true);
+
+  await page.evaluate((id: string) => localStorage.setItem("board.unified.boards", JSON.stringify([id])), item.board_id);
+  await page.goto(`${state.httpUrl}/#/unified`);
+  const card = page.locator(`article.card[data-ref="${board}#${item.number}"]`);
+  const titles = [
+    ["hidden label", card.locator(".label.more"), "See ‘/#token=…’"],
+    ["status note", card.getByTestId("status-note"), "Board status: See “/#token=…”"],
+  ] as const;
+  for (const [name, title, expected] of titles) {
+    await expect(title).toBeVisible();
+    expect.soft(await title.getAttribute("title") === expected, `${name} redaction`).toBe(true);
+  }
+});
+
 // An editor opening on text that holds a token shows
 // a labelled marker in its place, never the token, and the raw value stays
 // in the editor's memory. boardd refuses to store a token

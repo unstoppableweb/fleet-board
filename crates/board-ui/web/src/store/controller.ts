@@ -615,6 +615,7 @@ export class BoardController {
       }
       if (isPermanent(error)) {
         this.snapshotLoading = false;
+        this.store.setOutOfSync(this.store.board() !== null);
         this.store.setReloading(false);
         throw error;
       }

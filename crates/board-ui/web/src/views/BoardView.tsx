@@ -819,6 +819,7 @@ export function BoardView(props: {
     setPrFilterText("");
     setCategoryFilter("");
     setStaleFilter(0);
+    searchField?.focus();
   };
   const noMatches = createMemo(() =>
     loaded() && !deleted() && !unavailable() && !outOfSync() && !reloading() && !settingsOpen() && (filtersActive(filters()) || !!queryFilter()) &&
@@ -1094,7 +1095,7 @@ export function BoardView(props: {
           </Notice>
         </div>
       </Show>
-      <Show when={outOfSync() && !deleted() && !unavailable()}>
+      <Show when={outOfSync() && reloading() && !deleted() && !unavailable()}>
         <div class="board-notice">
           <Notice
             intent={loaded() ? "info" : "danger"}

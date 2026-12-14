@@ -414,7 +414,7 @@ export class BoardStore {
   get lastSeq(): number { return this.currentLastSeq; }
   get boardDeleted(): boolean { return this.currentBoardDeleted; }
   get boardUnavailable(): boolean { return this.currentBoardUnavailable; }
-  /** A re-pull of the board failed and is being retried: what is shown may be stale. */
+  /** A snapshot load failed and the board may be stale. */
   get outOfSync(): boolean { return this.currentOutOfSync; }
   /** A snapshot load is in flight while the held snapshot stays on screen. */
   get reloading(): boolean { return this.currentReloading; }
