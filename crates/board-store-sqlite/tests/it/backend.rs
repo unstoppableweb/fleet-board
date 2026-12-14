@@ -1401,11 +1401,11 @@ async fn claims_at_once_skip_a_damaged_head_and_claim_each_healthy_batch_once() 
     let bad_json = retrying_row(&store, "claim-bad-json", 91).await?;
     let bad_failing = retrying_row(&store, "claim-bad-failing", 95).await?;
     let bad_keyless = retrying_row(&store, "claim-bad-keyless", 96).await?;
-    let bad_fresh = queued_agent(&store, "claim-bad-fresh", 97).await?;
     let mut healthy = Vec::new();
     for (name, digest) in [("claim-ok-a", 92), ("claim-ok-b", 93), ("claim-ok-c", 94)] {
         healthy.push(retrying_row(&store, name, digest).await?.agent);
     }
+    let bad_fresh = queued_agent(&store, "claim-bad-fresh", 97).await?;
     let conn = Connection::open(&path)?;
     for (sql, key) in [
         (
@@ -1428,6 +1428,12 @@ async fn claims_at_once_skip_a_damaged_head_and_claim_each_healthy_batch_once() 
         params![bad_fresh.to_string()],
         |row| row.get(0),
     )?;
+    let fresh_state: (String, Option<String>) = conn.query_row(
+        "SELECT state,batch_key FROM deliveries WHERE channel_id=?",
+        params![bad_fresh_channel],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    assert_eq!(fresh_state, ("pending".to_owned(), None));
     conn.execute(
         "UPDATE deliveries SET failing_ms='x' WHERE channel_id=?",
         params![bad_fresh_channel],
