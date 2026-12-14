@@ -927,7 +927,9 @@ enum LastCheck {
 enum Redacted {
     Read,
     Replay,
-    FirstRun(&'static str),
+    /// A first-run `read_messages`: its read state is set, and the same
+    /// request reads the messages again with a new check.
+    Messages,
 }
 
 impl LastCheck {
@@ -1042,12 +1044,15 @@ async fn last_check(
         } => (*generation, membership.as_ref()),
     };
     let visibility = visibility.map(AsRef::as_ref);
+    // An `/mcp` JSON reply compares the generation at once: a delete that
+    // began after its reads refuses it.
+    let settle = !matches!(check, LastCheck::Mcp { .. });
     let release = verify_before_release(
         store.as_ref(),
         visibility.as_slice(),
         noted,
         None,
-        true,
+        settle,
         || credential_answers(&check, identity),
         deadline,
     )
@@ -1055,7 +1060,7 @@ async fn last_check(
     // One answer order (ARCHITECTURE §5): confirmed revocation or expiry
     // (401), a changed visibility (410), read-first for a keyed replay whose
     // stored result a delete removed, a withheld first-run reply, then a
-    // retryable 503.
+    // retryable 503. A decision past its deadline claims no delete.
     let replay = matches!(
         check,
         LastCheck::Replay(_)
@@ -1066,11 +1071,7 @@ async fn last_check(
             }
     );
     let first_run = match check {
-        LastCheck::Committed { method, .. }
-        | LastCheck::Hosted {
-            redacted: Redacted::FirstRun(method),
-            ..
-        } => Some(method),
+        LastCheck::Committed { method, .. } => Some(method),
         _ => None,
     };
     match release {
@@ -1079,10 +1080,18 @@ async fn last_check(
         ReleaseDecision::VisibilityChanged => Err(ApiError::snapshot_required(
             "board access changed; read a new snapshot",
         )),
-        ReleaseDecision::Redacted | ReleaseDecision::DeadlineExceeded if replay => {
-            Err(board_daemon::board::stored_result_gone())
-        }
-        ReleaseDecision::Redacted | ReleaseDecision::DeadlineExceeded => {
+        ReleaseDecision::DeadlineExceeded => Err(match first_run {
+            Some(_) => ApiError::read_first(
+                "the change committed, but its reply was not released in time; \
+                 read the current state, and do not send this request again as it is",
+            ),
+            None => ApiError::unavailable(
+                "the reply was not released in time; send the request again",
+                true,
+            ),
+        }),
+        ReleaseDecision::Redacted if replay => Err(board_daemon::board::stored_result_gone()),
+        ReleaseDecision::Redacted => {
             let Some(method) = first_run else {
                 return Err(ApiError::unavailable(
                     "a delete committed while the reply was prepared; send the request again",
@@ -1178,19 +1187,20 @@ async fn verify_before_release<'a>(
             }
             None => None,
         };
-        // The final barrier: no await from here to the hand-off.
+        // The final barrier: no await from here to the hand-off. A pending
+        // credential answer comes after a redaction or a visibility change.
         if past() {
             return ReleaseDecision::DeadlineExceeded;
         }
         let (refused, pending) = credential();
-        if let Some(error) = refused.or(pending) {
+        if let Some(error) = refused {
             return ReleaseDecision::Refused(error);
         }
         if redacted(noted) || visibility.iter().any(|watch| !watch.is_open()) {
             drop(decision);
             continue;
         }
-        return ReleaseDecision::Allow(decision);
+        return pending.map_or(ReleaseDecision::Allow(decision), ReleaseDecision::Refused);
     }
 }
 
@@ -1239,7 +1249,7 @@ fn credential_answers(
         // only a confirmed refusal or expiry since withholds its reply.
         LastCheck::Committed { .. } => (None, None),
         LastCheck::Hosted {
-            redacted: Redacted::FirstRun(_),
+            redacted: Redacted::Messages,
             ..
         } => (credential_answers(&LastCheck::Credential, identity).0, None),
         LastCheck::Mcp { pending, .. } => {
@@ -1275,6 +1285,7 @@ const fn is_unscoped_global(body: &RequestBody) -> bool {
         || matches!(
             body,
             RequestBody::Whoami(_)
+                | RequestBody::GetPresence(_)
                 | RequestBody::DaemonStatus(_)
                 | RequestBody::GetSettings(_)
                 | RequestBody::InboxCounts(_)
@@ -1416,9 +1427,7 @@ async fn rpc(
                 let method = request.body.name();
                 let committed = LastCheck::Committed { expected, method };
                 Some(match request.body {
-                    RequestBody::ReadMessages(_) => {
-                        hosted(expected, Redacted::FirstRun(method), committed)
-                    }
+                    RequestBody::ReadMessages(_) => hosted(expected, Redacted::Messages, committed),
                     _ => committed,
                 })
             }
@@ -2539,6 +2548,28 @@ pub mod test_support {
         Step as McpStep, snapshot_step as mcp_snapshot_step,
     };
     pub use super::{needs_credential_recheck, presence_error_chunk};
+
+    /// Runs the release decision of a reply noted at `noted` with no watch,
+    /// and names it: `allow`, `refused`, `visibility`, `redacted` or
+    /// `deadline`.
+    pub async fn release_decision(
+        store: &dyn board_store::Store,
+        noted: u64,
+        credential: impl Fn() -> (Option<super::ApiError>, Option<super::ApiError>),
+    ) -> &'static str {
+        use super::ReleaseDecision as Decision;
+        let deadline = tokio::time::Instant::now() + super::HOSTED_DECISION_BUDGET;
+        let noted = Some(noted);
+        match super::verify_before_release(store, &[], noted, None, true, credential, deadline)
+            .await
+        {
+            Decision::Allow(_) => "allow",
+            Decision::Refused(_) => "refused",
+            Decision::VisibilityChanged => "visibility",
+            Decision::Redacted => "redacted",
+            Decision::DeadlineExceeded => "deadline",
+        }
+    }
 
     /// The task wait's backoff after a stopped read, with `deadline` as the
     /// wait's deadline.
