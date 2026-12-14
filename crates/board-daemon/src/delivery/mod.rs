@@ -672,13 +672,19 @@ async fn deliver_batch(
     let result = loop {
         while store.redaction_generation().started != generation {
             generation = crate::hub::settled_generation(store.as_ref()).await;
-            match store.delivery_batch(&batch.key).await {
-                Ok(Some(stored)) => {
+            match store.delivery_batch(&batch.channel.id, &batch.key).await {
+                Ok(Some(stored))
+                    if stored.channel.id == batch.channel.id
+                        && stored.key == batch.key
+                        && stored.attempt == batch.attempt
+                        && stored.agent.id == batch.agent.id
+                        && stored.payload.agent.id == batch.agent.id =>
+                {
                     let session = std::mem::take(&mut batch.payload.session);
                     batch.payload = stored.payload;
                     batch.payload.session = session;
                 }
-                Ok(None) | Err(_) => return None,
+                Ok(Some(_) | None) | Err(_) => return None,
             }
         }
         // Hosted mode: the watch on the recipient's grants and on the
@@ -1895,7 +1901,11 @@ pub(crate) async fn run(
                 let _ = paused.send(());
                 let _ = go.await;
             }
-            maintenance = Timestamp(now.0.saturating_add(60_000));
+            #[cfg(test)]
+            let maintenance_interval = process::seams().maintenance_interval_ms.unwrap_or(60_000);
+            #[cfg(not(test))]
+            let maintenance_interval = 60_000;
+            maintenance = Timestamp(now.0.saturating_add(maintenance_interval));
         }
         let mut store_failed = false;
         // The time of the last claim that found nothing to claim.
@@ -1956,6 +1966,10 @@ pub(crate) async fn run(
             &shutdown,
         )
         .await;
+        #[cfg(test)]
+        if let Some(seed) = &scheduler {
+            seed.before_second_join().await;
+        }
         let held = reservations.channels.len();
         if second_join(
             &mut reservations,
@@ -2014,8 +2028,14 @@ pub(crate) async fn run(
         let skipped_due = idle_claim_at
             .zip(delivery_due)
             .is_some_and(|(at, due)| due.0 <= at.0);
+        #[cfg(test)]
+        let skipped_wait = process::seams()
+            .skipped_wait
+            .unwrap_or(Duration::from_secs(1));
+        #[cfg(not(test))]
+        let skipped_wait = Duration::from_secs(1);
         let delay = if store_failed || skipped_due {
-            Duration::from_secs(1)
+            skipped_wait
         } else {
             Duration::from_millis(u64::try_from(due.0.saturating_sub(now.0)).unwrap_or(0))
         };
@@ -2071,6 +2091,8 @@ pub(crate) async fn run(
                 let _ = go.await;
             }
         }
+        #[cfg(test)]
+        process::wait_event(process::WaitEvent::Delay(delay));
         tokio::select! {
             biased;
             _ = shutdown.changed() => {},
@@ -2089,9 +2111,16 @@ pub(crate) async fn run(
                 }
                 carried = probe;
             }
-            result = inbox.recv() => { if result.is_err() { inbox = store.inbox_feed(); } },
+            result = inbox.recv() => {
+                #[cfg(test)]
+                process::wait_event(process::WaitEvent::Wake("inbox"));
+                if result.is_err() { inbox = store.inbox_feed(); }
+            },
             result = events.recv() => { if result.is_err() { events = store.feed(); } },
-            () = tokio::time::sleep(delay) => {},
+            () = tokio::time::sleep(delay) => {
+                #[cfg(test)]
+                process::wait_event(process::WaitEvent::Wake("sleep"));
+            },
         }
     }
     // Drop the carried probe, waiting probes and request queue before joining active jobs.
