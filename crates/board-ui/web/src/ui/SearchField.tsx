@@ -58,7 +58,10 @@ export function SearchField(props: SearchFieldProps): JSX.Element {
         value={props.value}
         onInput={(e) => {
           const field = e.currentTarget;
-          field.value = redactText(redactText(field.value).slice(0, props.maxLength ?? 256));
+          const limit = props.maxLength ?? 256;
+          if (field.value.length > limit) {
+            field.value = redactText(redactText(field.value).slice(0, limit));
+          }
           props.onInput(field.value);
         }}
         onKeyDown={(e) => {
