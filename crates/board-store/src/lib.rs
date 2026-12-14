@@ -63,6 +63,9 @@ pub struct WriteCtx {
     /// The client surface the request came through, stamped on the
     /// events and comments it writes; `None` for internal writes.
     pub surface: Option<board_core::Surface>,
+    /// Caller session reported through `Board-Session`, stamped on the
+    /// events and comments it writes; `None` when absent or internal.
+    pub client_session: Option<String>,
 }
 
 impl WriteCtx {

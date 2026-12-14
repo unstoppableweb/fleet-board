@@ -50,6 +50,7 @@ pub async fn mentions_resolution_bounds_contract(store: Arc<dyn Store>) -> CaseR
                 now: Timestamp(3),
                 idempotency: None,
                 surface: None,
+                client_session: None,
             },
             NewAgent {
                 name: AgentName::parse("mention-expiring")?,
@@ -1470,6 +1471,7 @@ pub async fn creator_subscription_contract(store: Arc<dyn Store>) -> CaseResult 
         now: Timestamp(3),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let input = |title: &str, level: Option<CreatorLevel>| -> CaseResult<NewItem> {
         let mut item = item_input(board.board.id, None, title, Position::Bottom, None, None)?;

@@ -21,6 +21,7 @@ fn admin() -> WriteCtx {
         now: Timestamp(2),
         idempotency: None,
         surface: None,
+        client_session: None,
     }
 }
 

@@ -521,6 +521,7 @@ pub async fn wiki_revision_keyed_replay_contract(store: Arc<dyn Store>) -> CaseR
         now: Timestamp(9),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     store
         .rotate_agent_token(&local_admin, agent, TokenDigest::new([91; 32]))
@@ -568,6 +569,7 @@ async fn expiring_context(
                 now,
                 idempotency: None,
                 surface: None,
+                client_session: None,
             },
             NewAgent {
                 name: AgentName::parse(name)?,
@@ -594,6 +596,7 @@ async fn expiring_context(
         now,
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     Ok((ctx, expires))
 }

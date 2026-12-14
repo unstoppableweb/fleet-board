@@ -444,6 +444,7 @@ impl AttachmentService {
             now,
             idempotency: idempotency.clone(),
             surface,
+            client_session: None,
         };
         let quota_permit = Arc::clone(&self.quota_admission)
             .acquire_owned()

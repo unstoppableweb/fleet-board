@@ -99,6 +99,7 @@ fn admin(now: i64) -> WriteCtx {
         now: Timestamp(now),
         idempotency: None,
         surface: None,
+        client_session: None,
     }
 }
 
@@ -124,6 +125,7 @@ async fn agent(store: &dyn Store, name: &str) -> Result<WriteCtx, Box<dyn Error>
         now: Timestamp(2),
         idempotency: None,
         surface: None,
+        client_session: None,
     })
 }
 
@@ -704,6 +706,7 @@ pub fn queued_removal_keeps_expired_sole_admin(new: NewFixture<'_>) -> TestResul
             now: CLOCK_START,
             idempotency: None,
             surface: None,
+            client_session: None,
         };
         let board = store_board(&store, &delegate_ctx, "queued-sole-admin").await?;
         store.join_board(&member, board).await?;

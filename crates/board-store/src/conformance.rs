@@ -247,6 +247,7 @@ async fn context_as(store: &dyn Store, name: &str, now: i64) -> CaseResult<Write
                 now: Timestamp(now),
                 idempotency: None,
                 surface: None,
+                client_session: None,
             };
             match store
                 .register_agent(
@@ -286,6 +287,7 @@ async fn context_as(store: &dyn Store, name: &str, now: i64) -> CaseResult<Write
         now: Timestamp(now),
         idempotency: None,
         surface: None,
+        client_session: None,
     })
 }
 
@@ -2527,6 +2529,7 @@ pub async fn token_rotation_contract(store: Arc<dyn Store>) -> CaseResult {
         now: Timestamp(2),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     store.rotate_agent_token(&admin, agent.id, digest).await?;
     assert!(store.agent_by_token(&token_digest).await?.is_none());
@@ -3143,7 +3146,7 @@ where
     board_roles_admin_operations_contract(factory().await).await?;
     board_move_policy_contract(factory().await).await?;
     estimate_scale_contract(factory().await).await?;
-    estimate_write_contract(factory().await).await?;
+    Box::pin(estimate_write_contract(factory().await)).await?;
     estimate_move_board_contract(factory().await).await?;
     estimate_scale_race_contract(factory().await).await?;
     due_write_contract(factory().await).await?;

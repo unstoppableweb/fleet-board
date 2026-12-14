@@ -4066,6 +4066,7 @@ async fn assert_hosted_mcp_idle_wake(arguments: Value) -> TestResult {
                 now: Timestamp::now(),
                 idempotency: None,
                 surface: None,
+                client_session: None,
             },
             hidden,
             board_core::input::BoardPatch {
@@ -6459,6 +6460,7 @@ async fn hosted_replays_require_current_grants_and_original_admin_role() -> Test
                 .fingerprint(),
         }),
         surface: None,
+        client_session: None,
     };
     let erase = || {
         board_store::write_scope::run(
@@ -7894,6 +7896,7 @@ async fn credential_revocation_closes_streams_and_preserves_attribution() -> Tes
                 now: Timestamp(expires_at.0.saturating_sub(60_000)),
                 idempotency: None,
                 surface: None,
+                client_session: None,
             },
             board_core::NewAgent {
                 name: "expiry-stream".parse()?,

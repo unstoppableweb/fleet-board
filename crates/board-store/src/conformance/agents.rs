@@ -28,6 +28,7 @@ fn admin() -> WriteCtx {
         now: Timestamp(1),
         idempotency: None,
         surface: None,
+        client_session: None,
     }
 }
 
@@ -110,6 +111,7 @@ pub async fn agents_contract(store: Arc<dyn Store>) -> CaseResult {
         now: Timestamp(2),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let updated = store
         .update_agent(
@@ -203,6 +205,7 @@ pub async fn agents_contract(store: Arc<dyn Store>) -> CaseResult {
                     now: at(1),
                     idempotency: None,
                     surface: None,
+                    client_session: None,
                 },
                 input,
                 token_digest,
@@ -216,6 +219,7 @@ pub async fn agents_contract(store: Arc<dyn Store>) -> CaseResult {
             now: at(1),
             idempotency: None,
             surface: None,
+            client_session: None,
         };
         store
             .join_board(&ctx, board.id)
@@ -423,6 +427,7 @@ pub async fn delegate_expiry_contract(store: Arc<dyn Store>) -> CaseResult {
         now: Timestamp(now),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let parent_digest = TokenDigest::new([61; 32]);
     let parent = store
@@ -462,6 +467,7 @@ pub async fn delegate_expiry_contract(store: Arc<dyn Store>) -> CaseResult {
         now: Timestamp(now + 1),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
 
     let mut first_input = new_agent("delegate-one")?;
@@ -533,6 +539,7 @@ pub async fn delegate_expiry_contract(store: Arc<dyn Store>) -> CaseResult {
         now: Timestamp(now + 2),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let attributed = store
         .update_agent(
@@ -630,6 +637,7 @@ pub async fn delegate_expiry_contract(store: Arc<dyn Store>) -> CaseResult {
                 now: expires_at,
                 idempotency: None,
                 surface: None,
+                client_session: None,
             },
             10,
         )
@@ -759,6 +767,7 @@ pub async fn write_time_expiry_contract(fixture: impl Into<WriteTimeExpiryCase>)
         now: start,
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let mut input = new_agent("write-time-delegate")?;
     input.parent = Some(AgentLookup::Id(owner_id));
@@ -1202,6 +1211,7 @@ pub async fn stale_credential_writes_contract(store: Arc<dyn Store>) -> CaseResu
             now: Timestamp(2),
             idempotency: None,
             surface: None,
+            client_session: None,
         };
         let key = IdempotencyKey::parse(name)?;
         let fingerprint = Fingerprint::from_bytes([77; 32]);
@@ -1307,6 +1317,7 @@ pub async fn stale_credential_writes_contract(store: Arc<dyn Store>) -> CaseResu
                 now: Timestamp(4),
                 idempotency: None,
                 surface: None,
+                client_session: None,
             };
             store
                 .create_board(&fresh_ctx, board_input(&format!("{name}-valid"), None)?)
