@@ -12,10 +12,10 @@ use board_core::{
 };
 use board_store::StoreError;
 
-use super::{emit, load, project, relations::related_item, snapshot, write_row};
+use super::{emit, load, relations::related_item, snapshot};
 use crate::store::{
     Conn, Mutation, Result,
-    db::{col, decode, integer, invalid, unsigned},
+    db::{col, decode, invalid, unsigned},
 };
 
 /// The task id of a dependency endpoint.
@@ -45,20 +45,20 @@ pub(in crate::store) fn counts(
     Ok((unsigned(col(&row, 0)?)?, unsigned(col(&row, 1)?)?))
 }
 
-/// The dependency counts of `tasks` on the boards of `member`, in one
-/// statement: a task without one there has no entry.
+/// The dependency counts of `tasks` (with a `member`, those on its
+/// boards), in one statement: a task without one has no entry.
 pub(super) fn member_counts(
     c: &mut Conn<'_, '_>,
     tasks: &[ItemId],
-    member: AgentId,
+    member: Option<AgentId>,
 ) -> Result<BTreeMap<ItemId, (u64, u64)>> {
     let ids: Vec<String> = tasks.iter().map(ToString::to_string).collect();
     let rows = c.rows(
         "SELECT d.task,count(*),count(*) FILTER (WHERE s.category<>'done') FROM @.task_deps d \
          JOIN @.items i ON i.id=d.depends_on JOIN @.statuses s ON s.id=i.status_id \
-         JOIN @.board_members b ON b.board_id=i.board_id AND b.agent_id=$2 \
-         WHERE d.task=ANY($1::text[]) GROUP BY d.task",
-        &[&ids, &member.to_string()],
+         WHERE d.task=ANY($1::text[]) AND ($2::text IS NULL OR EXISTS(SELECT 1 FROM \
+         @.board_members b WHERE b.board_id=i.board_id AND b.agent_id=$2)) GROUP BY d.task",
+        &[&ids, &member.map(|m| m.to_string())],
     )?;
     rows.iter()
         .map(|row| {
@@ -110,14 +110,23 @@ pub(super) fn cycle(c: &mut Conn<'_, '_>, task: ItemId, dependency: ItemId) -> R
     )
 }
 
-/// Refuses `additional` dependents past the bound of a dependency.
-pub(super) fn capacity(c: &mut Conn<'_, '_>, dependency: ItemId, additional: usize) -> Result<()> {
+/// Refuses `additional` dependents past the bound of a dependency. The
+/// bound counts the dependents on every board, so a hosted caller's refusal
+/// names no count.
+pub(super) fn capacity(
+    m: &mut Mutation<'_, '_>,
+    dependency: ItemId,
+    additional: usize,
+) -> Result<()> {
     let sql = "SELECT count(*) FROM @.task_deps WHERE depends_on=$1";
-    let count = unsigned(col(&c.row(sql, &[&dependency.to_string()])?, 0)?)?;
+    let count = unsigned(col(&m.c.row(sql, &[&dependency.to_string()])?, 0)?)?;
     let limit = board_core::limits::MAX_DEPENDENTS;
     if count + u64::try_from(additional).map_err(invalid)?
         > u64::try_from(limit).map_err(invalid)?
     {
+        if m.admin_grants_only && !m.ctx.actor.is_local_admin() {
+            return Err(invalid("dependency cannot take more dependents"));
+        }
         return Err(invalid(format!("dependency already blocks {limit} tasks")));
     }
     Ok(())
@@ -143,21 +152,9 @@ pub(super) fn link(
 /// `version`. No child row of the item is written.
 fn write(m: &mut Mutation<'_, '_>, t: &mut ItemDetail, version: bool) -> Result<()> {
     if version {
-        t.card.version += 1;
-        t.card.updated_at = m.ctx.now;
+        super::bump(m, t);
     }
-    project(&mut m.c, &mut t.card)?;
-    write_row(&mut m.c, t)?;
-    let k = &t.card;
-    #[rustfmt::skip]
-    let params: crate::store::db::Params<'_> = &[
-        &k.id.to_string(), &integer(k.open_deps.unwrap_or(0))?, &integer(k.dep_count.unwrap_or(0))?,
-    ];
-    m.c.exec(
-        "UPDATE @.items SET open_deps=$2,dep_count=$3 WHERE id=$1",
-        params,
-    )
-    .map(drop)
+    super::write_rows(&mut m.c, std::slice::from_ref(t))
 }
 
 type Changes = BTreeMap<ItemId, (Vec<ItemSnapshot>, Vec<ItemSnapshot>)>;
@@ -211,30 +208,26 @@ fn emit_dependents(m: &mut Mutation<'_, '_>, changes: Changes) -> Result<()> {
     Ok(())
 }
 
-/// Saves the new counts and edges of a dependent with its event (`before`:
-/// the counts before the write, else those of its card). A hosted
-/// count-only change keeps the version, and its event names `scope`.
-fn recounted(
-    m: &mut Mutation<'_, '_>,
-    task: ItemId,
-    before: Option<(u64, u64)>,
+/// A dependent with its new counts and edges, and its event: `None` when
+/// they stay and a hosted recount is not `forced`. A hosted count-only
+/// change keeps the version, and its event names `scope`.
+fn recount(
+    m: &Mutation<'_, '_>,
+    mut item: ItemDetail,
+    (before, counts): ((u64, u64), (u64, u64)),
     (added, removed): (Vec<ItemSnapshot>, Vec<ItemSnapshot>),
-    scope: Vec<BoardId>,
-) -> Result<()> {
-    let mut item = load(&mut m.c, task, "item")?;
-    let card = &item.card;
-    let before = before.unwrap_or((card.dep_count.unwrap_or(0), card.open_deps.unwrap_or(0)));
-    let (count, open) = counts(&mut m.c, task, None)?;
+    (scope, forced): (Vec<BoardId>, bool),
+) -> Option<(ItemDetail, EventBody)> {
     let edges = !added.is_empty() || !removed.is_empty();
-    if before == (count, open) && !edges {
-        return Ok(());
+    if before == counts && !edges && !(forced && m.admin_grants_only) {
+        return None;
     }
-    set_counts(&mut item.card, (count, open));
+    set_counts(&mut item.card, counts);
     let mut fields = Vec::new();
-    if before.1 != open {
+    if before.1 != counts.1 || before == counts && !edges {
         fields.push("open_deps".to_owned());
     }
-    if before.0 != count {
+    if before.0 != counts.0 {
         fields.push("dep_count".to_owned());
     }
     let mut changes = Vec::new();
@@ -243,22 +236,45 @@ fn recounted(
         changes.push(ItemChange::Dependencies { added, removed });
     }
     let count_only = m.admin_grants_only && !edges;
-    write(m, &mut item, !count_only)?;
+    if !count_only {
+        super::bump(m, &mut item);
+    }
     #[rustfmt::skip]
     let body = EventBody::ItemUpdated {
         item: item.card.clone(), fields, changes: Some(changes),
         dependency_recount_boards: if count_only { scope } else { Vec::new() },
     };
-    emit(m, item.card.board_id, task, body)
+    Some((item, body))
 }
 
-/// Recounts the dependents of each source, whose open state changed. A
-/// cleared duplicate relation adds the boards of its canonical and its
-/// transfers to the boards of a hosted recount.
+/// Saves the new counts and edges of a dependent with its event (`before`:
+/// the counts before the write).
+fn recounted(
+    m: &mut Mutation<'_, '_>,
+    (task, before): (ItemId, (u64, u64)),
+    edges: (Vec<ItemSnapshot>, Vec<ItemSnapshot>),
+    scope: Vec<BoardId>,
+) -> Result<()> {
+    let item = load(&mut m.c, task, "item")?;
+    let counts = counts(&mut m.c, task, None)?;
+    if let Some((item, body)) = recount(m, item, (before, counts), edges, (scope, false)) {
+        super::write_rows(&mut m.c, std::slice::from_ref(&item))?;
+        emit(m, item.card.board_id, task, body)?;
+    }
+    Ok(())
+}
+
+/// Recounts the dependents of each source, in chunks: one statement reads
+/// a chunk, one counts its dependencies and one writes it, and its events
+/// go in batches. A cleared duplicate relation adds the boards of its
+/// canonical and its transfers to the boards of a hosted recount. A
+/// `forced` hosted recount announces counts that stay too: a cross-board
+/// move changes which of them a reader of the dependent's board sees.
 pub(super) fn refresh(
     m: &mut Mutation<'_, '_>,
     boards: &[BoardId],
     sources: &[(ItemId, Option<&ClearedRelation>)],
+    forced: bool,
 ) -> Result<()> {
     let mut dependents = BTreeMap::<ItemId, Vec<BoardId>>::new();
     let ids: Vec<String> = sources.iter().map(|(id, _)| id.to_string()).collect();
@@ -277,16 +293,31 @@ pub(super) fn refresh(
             scope.extend(transfers.flat_map(|t| [t.dependent.board_id, t.to.board_id]));
         }
     }
-    for (task, mut scope) in dependents {
-        let scope = if scope.is_empty() {
-            boards.to_vec()
-        } else {
-            scope.extend_from_slice(boards);
-            scope.sort_unstable();
-            scope.dedup();
-            scope
-        };
-        recounted(m, task, None, (Vec::new(), Vec::new()), scope)?;
+    let dependents: Vec<_> = dependents.into_iter().collect();
+    for chunk in dependents.chunks(super::CHUNK) {
+        let ids: Vec<ItemId> = chunk.iter().map(|(task, _)| *task).collect();
+        let counts = member_counts(&mut m.c, &ids, None)?;
+        let mut batch = super::Batch::default();
+        for ((task, scope), item) in chunk.iter().zip(super::load_many(&mut m.c, &ids)?) {
+            let mut scope = scope.clone();
+            let scope = if scope.is_empty() {
+                boards.to_vec()
+            } else {
+                scope.extend_from_slice(boards);
+                scope.sort_unstable();
+                scope.dedup();
+                scope
+            };
+            let card = &item.card;
+            let before = (card.dep_count.unwrap_or(0), card.open_deps.unwrap_or(0));
+            let after = counts.get(task).copied().unwrap_or_default();
+            let edges = (Vec::new(), Vec::new());
+            if let Some((item, body)) = recount(m, item, (before, after), edges, (scope, forced)) {
+                batch.events.push((item.card.board_id, *task, body));
+                batch.rows.push(item);
+            }
+        }
+        batch.flush(m)?;
     }
     Ok(())
 }
@@ -478,7 +509,7 @@ pub(super) fn emit_repoint(
 ) -> Result<()> {
     for (task, before) in applied.before {
         let edges = applied.edges.remove(&task).unwrap_or_default();
-        recounted(m, task, Some(before), edges, scope.to_vec())?;
+        recounted(m, (task, before), edges, scope.to_vec())?;
     }
     emit_dependents(m, applied.dependents)
 }

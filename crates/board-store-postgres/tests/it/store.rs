@@ -1731,7 +1731,7 @@ mod graph {
 
     use board_core::{
         ActivityScope, AgentLookup, AnswerWait, BoardId, BoardRef, CommentKind, ConflictReason,
-        Event, EventKind, ItemId, ItemRef, PageRequest, SetWaiting, WaitState,
+        Event, EventBody, EventKind, ItemId, ItemRef, PageRequest, SetWaiting, WaitState,
         input::{MarkDuplicate, Precondition},
     };
     use board_store::{
@@ -2418,6 +2418,106 @@ mod graph {
                     assert_eq!(card.dep_count.zip(card.open_deps), *counts, "{card:?}");
                 }
             }
+            Ok::<_, Box<dyn Error>>(())
+        })
+    }
+
+    /// Bulk item writes go in chunks of 256 items: a label delete, a status
+    /// category change that recounts the dependents of its tasks, and a
+    /// status delete with items each cross two chunks, with exact versions,
+    /// events in order and the other child rows kept. A hosted caller's
+    /// capacity refusal names no count.
+    #[test]
+    #[rustfmt::skip]
+    fn bulk_writes_cross_chunks() -> TestResult {
+        let workspace = workspace()?;
+        let store = conformance_store(&workspace.runtime_config(), &workspace.schema, None)?;
+        let (mut admin, schema, rt) = (workspace.admin()?, workspace.schema.clone(), runtime()?);
+        let (owner, made, (blockers, stage, shelf, backlog, label)) = rt.block_on(async {
+            let (owner, watcher, editor) = (agent(&store, "t5-owner", 221).await?, agent(&store, "t5-watcher", 222).await?, agent(&store, "t5-editor", 223).await?);
+            let a = board(&store, &owner, "t5-a").await?;
+            for who in [&watcher, &editor] {
+                store.join_board(who, a).await?;
+            }
+            let label = store.create_label(&owner, a, input(json!({ "name": "bulk" }))?).await?.value.id;
+            let mut ids = Vec::new();
+            for (name, category) in [("Stage", "active"), ("Shelf", "backlog")] {
+                ids.push(store.create_status(&owner, a, board_core::ItemKind::Task, input(json!({ "name": name, "category": category }))?, None).await?.value.id);
+            }
+            let backlog = status(&store.list_statuses(a, board_core::ItemKind::Task).await?.value, "Backlog")?;
+            let mut blockers = Vec::new();
+            for title in ["x", "y"] {
+                let new = json!({ "board": a, "kind": "task", "title": title, "creator_level": "none", "status": ids[0] });
+                blockers.push(store.create_item(&owner, input(new)?, None).await?.value.item.id);
+            }
+            let mut made = Vec::new();
+            for n in 0..300 {
+                let new = json!({ "board": a, "kind": "task", "title": format!("t{n}"), "creator_level": "none", "labels": ["bulk"],
+                    "subscribers": [id(&watcher)?], "dependencies": [blockers[usize::from(n >= 256)]] });
+                made.push(store.create_item(&owner, input(new)?, None).await?.value.item.id);
+            }
+            store.set_admin_grants_only(true);
+            let new = json!({ "board": a, "kind": "task", "title": "over", "creator_level": "none", "dependencies": [blockers[0]] });
+            let refused = run(id(&editor)?, "create_item", Target::Board(BoardRef::Id(a)), store.create_item(&editor, input(new.clone())?, None)).await;
+            assert!(matches!(&refused, Err(StoreError::Invalid(text)) if !text.contains("256")), "{refused:?}");
+            store.set_admin_grants_only(false);
+            let refused = store.create_item(&owner, input(new)?, None).await;
+            assert!(matches!(&refused, Err(StoreError::Invalid(text)) if text.contains("256")), "{refused:?}");
+            Ok::<_, Box<dyn Error>>((owner, made, (blockers, ids[0], ids[1], backlog, label)))
+        })?;
+        let mut sorted = made.clone();
+        sorted.sort_by_key(ToString::to_string);
+        let ends = [made[0], made[299]];
+        let mut rows = || -> Res<Vec<Vec<String>>> { ends.iter().map(|i| super::rerank::child_rows(&mut admin, &schema, &i.to_string())).collect() };
+        let versions = || async { let mut v = Vec::new(); for i in ends { v.push(store.get_item(i).await?.value.card.version); } Ok::<_, StoreError>(v) };
+        let items = |events: &[Arc<Event>], kind| events.iter().filter(|e| e.body.kind() == kind).filter_map(|e| e.item).collect::<Vec<_>>();
+        let before = (rows()?, rt.block_on(versions())?);
+        let deleted = rt.block_on(store.delete_label(&owner, label))?.events;
+        assert_eq!(items(&deleted, EventKind::ItemUpdated), sorted);
+        let kept: Vec<Vec<String>> = before.0.iter().map(|r| r.iter().filter(|x| x.starts_with("sub:")).cloned().collect()).collect();
+        assert_eq!(rows()?, kept);
+        assert_eq!(rt.block_on(versions())?, before.1.iter().map(|v| v + 1).collect::<Vec<_>>());
+        let closed = rt.block_on(store.update_status(&owner, stage, input(json!({ "category": "done" }))?))?.events;
+        let mut order = blockers.clone();
+        order.sort_by_key(ToString::to_string);
+        assert_eq!(items(&closed, EventKind::ItemUpdated), [order.clone(), order, sorted].concat());
+        assert_eq!(rows()?, kept);
+        assert_eq!(rt.block_on(store.get_item(made[299]))?.value.card.open_deps, Some(0));
+        let moved = rt.block_on(store.delete_status(&owner, backlog, Some(shelf)))?;
+        assert_eq!((moved.value, items(&moved.events, EventKind::ItemMoved)), (300, made.clone()));
+        assert_eq!(rows()?, kept);
+        let (first, last) = (rt.block_on(store.get_item(made[0]))?.value.card, rt.block_on(store.get_item(made[299]))?.value.card);
+        assert!(first.status_id == shelf && last.status_id == shelf && first.rank < last.rank, "{first:?} {last:?}");
+        assert_eq!(rt.block_on(versions())?, before.1.iter().map(|v| v + 3).collect::<Vec<_>>());
+        Ok(())
+    }
+
+    /// A hosted cross-board move that keeps its blocker open announces a
+    /// count-only recount on the dependent's board, scoped to both boards of
+    /// the move; the event names neither the blocker nor its boards.
+    #[test]
+    #[rustfmt::skip]
+    fn open_blocker_moves_recount_dependents() -> TestResult {
+        let workspace = workspace()?;
+        let store = conformance_store(&workspace.runtime_config(), &workspace.schema, None)?;
+        runtime()?.block_on(async {
+            let owner = agent(&store, "t6-owner", 231).await?;
+            let (s, d, t) = (board(&store, &owner, "t6-s").await?, board(&store, &owner, "t6-d").await?, board(&store, &owner, "t6-t").await?);
+            let blocker = task(&store, &owner, s, "blocker").await?;
+            let new = json!({ "board": d, "kind": "task", "title": "dependent", "creator_level": "none", "dependencies": [blocker] });
+            let dependent = store.create_item(&owner, input(new)?, None).await?.value.item;
+            let local = WriteCtx { actor: board_core::ActorRef::LocalAdmin, ..owner.clone() };
+            store.set_admin_grants_only(true);
+            let moved = store.move_item_board(&local, blocker, t, None, None, None, NONE, u64::MAX).await?.events;
+            store.set_admin_grants_only(false);
+            let recount = moved.iter().find(|e| e.item == Some(dependent.id)).ok_or("recount")?;
+            let mut scope = vec![s, d, t];
+            scope.sort_unstable();
+            assert!(recount.board == Some(d) && recount.body.is_dependency_recount() && recount.board_scope() == scope, "{recount:?}");
+            let EventBody::ItemUpdated { item, .. } = &recount.body else { return Err("body".into()) };
+            assert_eq!((item.version, item.open_deps), (dependent.version, Some(1)));
+            let text = serde_json::to_string(item)?;
+            assert!(![blocker.to_string(), s.to_string(), t.to_string()].iter().any(|id| text.contains(id)), "{text}");
             Ok::<_, Box<dyn Error>>(())
         })
     }

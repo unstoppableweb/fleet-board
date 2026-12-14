@@ -203,7 +203,7 @@ pub(super) fn redact<'a>(
     let counts = if linked.is_empty() {
         BTreeMap::new()
     } else {
-        super::deps::member_counts(c, &linked, member)?
+        super::deps::member_counts(c, &linked, Some(member))?
     };
     let mut grants = Grants::new(member);
     for card in &mut cards {
@@ -547,7 +547,7 @@ pub(in crate::store) fn mark_duplicate(
         return Err(too_many());
     }
     if options.repoint_deps {
-        deps::capacity(&mut m.c, of, plan.transfers())?;
+        deps::capacity(m, of, plan.transfers())?;
     }
     let all = statuses(&mut m.c, duplicate.card.board_id, ItemKind::Task)?;
     let role = all.iter().find(|s| s.role == Some(StatusRole::Duplicate));
@@ -699,7 +699,7 @@ pub(in crate::store) fn mark_duplicate(
         && is_open(&mut m.c, old_card.status_id)?
         && !is_open(&mut m.c, duplicate.card.status_id)?
     {
-        deps::refresh(m, &scope, &[(id, None)])?;
+        deps::refresh(m, &scope, &[(id, None)], false)?;
     }
     #[rustfmt::skip]
     return Ok(MarkDuplicateResult {

@@ -346,9 +346,9 @@ pub(in crate::store) fn move_item_board(
         None
     };
     changed(m, &mut detail, true)?;
-    if old_open != new_open {
-        deps::refresh(m, &[source.id, to_board], &[(id, unlinked.as_ref())])?;
-    }
+    // The dependents recount on any cross-board move: their counts change
+    // with the open state, and a hosted reader's view with the board.
+    deps::refresh(m, &[source.id, to_board], &[(id, unlinked.as_ref())], true)?;
     let to = ItemBoardPosition {
         board_id: to_board,
         slug: target.slug.clone(),

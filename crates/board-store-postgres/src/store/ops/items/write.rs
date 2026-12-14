@@ -389,7 +389,7 @@ pub(in crate::store) fn create_item(
     let (mut added, mut open_deps) = (Vec::new(), 0_u64);
     for dependency in &dependencies {
         let item = deps::dependency(&mut m.c, *dependency)?;
-        deps::capacity(&mut m.c, *dependency, 1)?;
+        deps::capacity(m, *dependency, 1)?;
         open_deps += u64::from(item.card.status_category != Some(StatusCategory::Done));
         added.push(snapshot(&mut m.c, *dependency, new.board)?);
     }
@@ -602,7 +602,7 @@ fn update_dependencies(
             };
             return Err(super::relations::conflict(m, *dependency, reason)?);
         }
-        deps::capacity(&mut m.c, *dependency, 1)?;
+        deps::capacity(m, *dependency, 1)?;
         added.push(snapshot(&mut m.c, *dependency, board)?);
         deps::link(&mut m.c, id, *dependency, true)?;
     }
@@ -802,34 +802,29 @@ pub(in crate::store) fn update_item(
     })
 }
 
-/// Takes a deleted label off its items, in id order, with an update event
-/// each: one statement reads the items, one removes the label rows and
-/// one writes the items, and the events go in batches.
+/// Takes a deleted label off its items, in id order and in chunks, with
+/// an update event each; one statement removes the label rows.
 pub(in crate::store) fn remove_label(
     m: &mut Mutation<'_, '_>,
     (label, board): (LabelId, BoardId),
 ) -> Result<()> {
     let removed = vec![label_snapshot(&mut m.c, label)?];
-    let sql = "SELECT i.data,s.category FROM @.item_labels l JOIN @.items i ON i.id=l.item_id \
-        JOIN @.statuses s ON s.id=i.status_id WHERE l.label_id=$1 ORDER BY i.id";
-    let mut items = super::details(&mut m.c, sql, &label.to_string())?;
-    let sql = "DELETE FROM @.item_labels WHERE label_id=$1";
-    m.c.exec(sql, &[&label.to_string()])?;
-    let mut events = Vec::with_capacity(items.len());
-    for t in &mut items {
+    let sql = "SELECT item_id FROM @.item_labels WHERE label_id=$1 ORDER BY item_id";
+    let ids = super::item_ids(&mut m.c, sql, &label.to_string())?;
+    super::chunked(m, &ids, |m, batch, mut t| {
         t.card.labels.retain(|l| *l != label);
-        super::bump(m, t);
-        let changes = vec![ItemChange::Labels {
-            added: Vec::new(),
-            removed: removed.clone(),
-        }];
+        super::bump(m, &mut t);
         #[rustfmt::skip]
-        events.push((board, t.card.id, EventBody::ItemUpdated {
+        let changes = vec![ItemChange::Labels { added: Vec::new(), removed: removed.clone() }];
+        #[rustfmt::skip]
+        batch.events.push((board, t.card.id, EventBody::ItemUpdated {
             item: t.card.clone(), fields: vec!["labels".into()], changes: Some(changes), dependency_recount_boards: Vec::new(),
         }));
-    }
-    super::write_rows(&mut m.c, &items)?;
-    super::emit_all(m, events)
+        batch.rows.push(t);
+        Ok(())
+    })?;
+    let sql = "DELETE FROM @.item_labels WHERE label_id=$1";
+    m.c.exec(sql, &[&label.to_string()]).map(drop)
 }
 
 pub(in crate::store) fn purge_description_revisions(

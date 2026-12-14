@@ -657,6 +657,30 @@ pub async fn cross_board_dependency_contract(store: Arc<dyn Store>) -> CaseResul
             u64::MAX,
         )
         .await?;
+    // A move that keeps the blocker open announces a count-only recount on
+    // the dependent's board, scoped to both boards of the move.
+    for (to, back) in [
+        (destination.board.id, false),
+        (blocker_board.board.id, true),
+    ] {
+        let status = if back { &blocker_board } else { &destination }.task_statuses[0].id;
+        let status = Some(board_core::StatusRef::Id(status));
+        let pre = Precondition::default();
+        let moved = store
+            .move_item_board(&admin, blocker.id, to, status, None, None, pre, u64::MAX)
+            .await?;
+        let recount = moved
+            .events
+            .iter()
+            .find(|event| event.item == Some(dependent.id) && event.body.is_dependency_recount())
+            .ok_or_else(|| StoreError::Internal("missing open-blocker recount".into()))?;
+        assert_eq!(recount.board, Some(dependent_board.board.id));
+        assert_eq!(recount.board_scope(), scope);
+        assert_eq!(
+            store.get_item(dependent.id).await?.value.card.version,
+            before
+        );
+    }
     let author = at(4);
     let author = WriteCtx {
         actor: board_core::ActorRef::LocalAdminOnBehalfOf {

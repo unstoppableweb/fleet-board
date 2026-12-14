@@ -3234,6 +3234,25 @@ fn move_item_board(
         && old_open != new_open
     {
         refresh_dependents(m, &[source.id, target_board], [(task, unlinked.as_ref())])?;
+    } else if let ItemId::Task(task) = id
+        && m.admin_grants_only
+    {
+        // The open count stays, but a hosted reader of a dependent's board
+        // sees the blocker by its board: a count-only recount announces it.
+        for dependent in dependent_tasks_for(m, task)? {
+            let mut item: ItemDetail = db::one(m.conn, "items", dependent, "item")?;
+            db::project_item_detail(m.conn, &mut item)?;
+            m.emit(
+                item.card.board_id,
+                Some(item.card.id),
+                EventBody::ItemUpdated {
+                    item: item.card,
+                    fields: vec!["open_deps".to_owned()],
+                    changes: Some(Vec::new()),
+                    dependency_recount_boards: vec![source.id, target_board],
+                },
+            )?;
+        }
     }
 
     let to_position = ItemBoardPosition {
