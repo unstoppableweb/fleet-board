@@ -1387,8 +1387,10 @@ async fn a_claim_skips_a_damaged_head_channel_and_keeps_the_order_of_the_others(
     Ok(())
 }
 
-/// Claims that run at once while a damaged head is due: each healthy batch is
-/// claimed by exactly one call, and the damaged rows stay as they were.
+/// Claims that run at once while invalid heads are due (unreadable batch
+/// data, negative or text `failing_ms`, and a keyless retrying head): each
+/// healthy batch is claimed by exactly one call, and the invalid rows stay as
+/// they were.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn claims_at_once_skip_a_damaged_head_and_claim_each_healthy_batch_once() -> TestResult {
     use board_store::ChannelExclusion;
@@ -1396,26 +1398,57 @@ async fn claims_at_once_skip_a_damaged_head_and_claim_each_healthy_batch_once() 
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("claim-skip-concurrent.db");
     let store = std::sync::Arc::new(SqliteStore::open(&path)?);
-    let bad = retrying_row(&store, "claim-bad", 91).await?;
+    let bad_json = retrying_row(&store, "claim-bad-json", 91).await?;
+    let bad_failing = retrying_row(&store, "claim-bad-failing", 95).await?;
+    let bad_keyless = retrying_row(&store, "claim-bad-keyless", 96).await?;
+    let bad_fresh = queued_agent(&store, "claim-bad-fresh", 97).await?;
     let mut healthy = Vec::new();
     for (name, digest) in [("claim-ok-a", 92), ("claim-ok-b", 93), ("claim-ok-c", 94)] {
         healthy.push(retrying_row(&store, name, digest).await?.agent);
     }
     let conn = Connection::open(&path)?;
-    conn.execute(
-        "UPDATE deliveries SET batch_data='{not json' WHERE batch_key=?",
-        params![bad.batch],
+    for (sql, key) in [
+        (
+            "UPDATE deliveries SET batch_data='{not json' WHERE batch_key=?",
+            &bad_json.batch,
+        ),
+        (
+            "UPDATE deliveries SET failing_ms=-1 WHERE batch_key=?",
+            &bad_failing.batch,
+        ),
+        (
+            "UPDATE deliveries SET batch_key=NULL,batch_data=NULL WHERE batch_key=?",
+            &bad_keyless.batch,
+        ),
+    ] {
+        conn.execute(sql, params![key])?;
+    }
+    let bad_fresh_channel: String = conn.query_row(
+        "SELECT id FROM delivery_channels WHERE agent=?",
+        params![bad_fresh.to_string()],
+        |row| row.get(0),
     )?;
-    let rows = |conn: &Connection| -> Result<Vec<(String, i64, i64, String)>, rusqlite::Error> {
+    conn.execute(
+        "UPDATE deliveries SET failing_ms='x' WHERE channel_id=?",
+        params![bad_fresh_channel],
+    )?;
+    let rows = |conn: &Connection| -> Result<Vec<String>, rusqlite::Error> {
         conn.prepare(
-            "SELECT state,attempt,next_at,quote(batch_data) FROM deliveries WHERE batch_key=?",
+            "SELECT channel_id||':'||state||':'||quote(attempt)||':'||next_at||':'||quote(batch_data)||':'||quote(failing_ms)||':'||quote(batch_key) FROM deliveries WHERE channel_id IN (?1,?2,?3,?4) ORDER BY seq",
         )?
-        .query_map(params![bad.batch], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
-        })?
+        .query_map(
+            params![
+                bad_json.claimed.channel.id,
+                bad_failing.claimed.channel.id,
+                bad_keyless.claimed.channel.id,
+                bad_fresh_channel
+            ],
+            |row| row.get(0),
+        )?
         .collect()
     };
     let before = rows(&conn)?;
+    assert_eq!(before.len(), 4);
     let calls: Vec<_> = (0..5)
         .map(|_| {
             let store = std::sync::Arc::clone(&store);
