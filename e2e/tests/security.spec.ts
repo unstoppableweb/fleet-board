@@ -694,9 +694,11 @@ test("quoted access links and long search input", async ({ page }) => {
 
   const search = page.getByTestId("board-search");
   const banner = page.getByTestId("no-matches");
-  await search.fill(`See «${link}»`);
-  await expect(banner).toBeVisible();
-  expect.soft((await banner.innerText()).includes("See «/#token=…»"), "search summary redaction").toBe(true);
+  for (const [name, open, close] of [["angle quotes", "«", "»"], ["low quotes", "„", "“"], ["corner brackets", "「", "」"]]) {
+    await search.fill(`See ${open}${link}${close}`);
+    await expect(banner).toBeVisible();
+    expect.soft((await banner.innerText()).includes(`See ${open}/#token=…${close}`), name).toBe(true);
+  }
 
   await search.fill("");
   await expect(banner).toHaveCount(0);

@@ -184,11 +184,11 @@ const DESTINATION = /https?:\/\/|\]\(/gi;
 
 /**
  * Absolute runs anywhere, relative ones (`/…`, `#…`, `?…`, `./…`, `../…`)
- * after a boundary (space, an opening mark, a quote or other punctuation,
- * never a letter or digit, so `a/#x` mid-word stays): the candidates checked.
+ * after a boundary, excluding letters, digits and path or fragment prefixes.
+ * A fragment inside a path such as `a/#x` stays part of that path.
  */
 // eslint-disable-next-line no-control-regex
-const URL_RUN = /(^|[\s(*_~"'`“”‘’«»‹›[{<=,;:!?|])((?:[/#?]|\.\.?\/)[^\s<>"\u0000-\u001f\u007f]*)|https?:\/\/[^\s<>"\u0000-\u001f\u007f]+/gi;
+const URL_RUN = /(^|[^\p{L}\p{N}./\\#])((?:[/#?]|\.\.?\/)[^\s<>"\u0000-\u001f\u007f]*)|https?:\/\/[^\s<>"\u0000-\u001f\u007f]+/giu;
 
 /** One replacement in the text: at `start`, `removed` characters became `added`. */
 export interface Edit {
