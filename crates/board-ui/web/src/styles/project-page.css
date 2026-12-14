@@ -29,6 +29,16 @@
   display: none;
 }
 
+/* Reserve the Jump to newest slot while the list overflows so showing or hiding it never shifts rows below. */
+.activity-jump-slot {
+  display: inline-flex;
+  flex: none;
+}
+
+.activity-jump-slot[inert] {
+  visibility: hidden;
+}
+
 .project-panel .activity-item {
   scroll-margin-bottom: var(--space-inline);
 }
