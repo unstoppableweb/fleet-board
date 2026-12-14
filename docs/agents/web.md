@@ -348,27 +348,29 @@ the board activity panel both use (`Activity`: the history rows and
 `modulePreload: { polyfill: false }`, and per-chunk CSS (`cssCodeSplit:
 true`): the entry stylesheet carries what the first screen draws (the
 `styles.css` index and the entry's kit rules), and each lazy chunk brings
-the stylesheets its modules import. The lazy panels' surface rules
-(`activity.css`, `attachments.css`, `inbox-panel.css`,
-`board-settings-page.css`, and the item panel's pull-request and
-dependency rules, `item-prs.css`) come in through `views/panelStyles.ts`, which
-every lazy panel that draws them imports, so the bundler emits them once,
-as a shared `panelStyles` stylesheet. Vite's preload fetches a chunk's CSS
-with its JS and waits for it, so a panel never renders unstyled; the CSS is
-a same-origin `<link>` under `default-src 'self'`. The Find PR menu's rules load with it (`find-pr-menu.css`, imported by
-`FindPrMenu.tsx`). A lazy panel that draws
-these surfaces must import `./panelStyles` (the "lazy panels" smoke in
-`board.spec.ts` checks that a rule from each arrives). Vite's preload skips a
-stylesheet that is already linked, a failed link included, so every dynamic
-import goes through `withStyles` (`src/lazyStyles.ts`; `lazyPanel` does),
-which first links each failed stylesheet again, once for all callers, and
-waits for it; otherwise a retried chunk would render unstyled. Only lint-clean rules
-move between stylesheets (the ratchet counts per file); `markdown.css`
-stays in the entry stylesheet while the instructions panel renders
-Markdown there, its `.md` rules after `toolbar.css`'s
-`.instructions-text`. `dist/index.html` references only the entry script
-and the entry stylesheet: nothing is preloaded, and the lazy chunks are
-never preloaded.
+the stylesheets its modules import. The lazy panels' surface rules split
+across two shared style modules so each surface loads only its own CSS:
+`views/panelStyles.ts` carries `activity.css`, `attachments.css`,
+`markdown.css`, `mentions.css`, `item-prs.css`, and `item-detail.css` for
+the item panel, board activity, markdown, and mention editors;
+`views/sidePanelStyles.ts` carries `board-settings-page.css`,
+`inbox-panel.css`, and `create-form.css` for `BoardSettings.tsx`,
+`InboxPanel.tsx`, and `CreateItemForm.tsx`, keeping those rules out of the
+task panel load. Vite's preload fetches a chunk's CSS with its JS and waits
+for it, so a panel never renders unstyled; the CSS is a same-origin `<link>`
+under `default-src 'self'`. The Find PR menu's rules load with it
+(`find-pr-menu.css`, imported by `FindPrMenu.tsx`), and the board empty-filter
+summary (`NoMatches.tsx`) loads lazily via `lazyPanel`. A lazy panel that
+draws these surfaces must import `./panelStyles` or `./sidePanelStyles` (the
+"lazy panels" smoke in `board.spec.ts` checks that a rule from each arrives).
+Vite's preload skips a stylesheet that is already linked, a failed link
+included, so every dynamic import goes through `withStyles`
+(`src/lazyStyles.ts`; `lazyPanel` does), which first links each failed
+stylesheet again, once for all callers, and waits for it; otherwise a retried
+chunk would render unstyled. Only lint-clean rules move between stylesheets
+(the ratchet counts per file). `dist/index.html` references only the entry
+script and the entry stylesheet: nothing is preloaded, and the lazy chunks
+are never preloaded.
 
 Figures (`scripts/build-ui.sh`, Node's zlib at level 9, main after the
 board settings gate fixes, plus the primitives kit): first
@@ -3050,8 +3052,8 @@ Its fields are the kit's (docs/design/forms.md): `TextField` and `TextArea`
 for Status (with its glyph), Project and Owner, and `SelectMany` (checkbox
 rows that stay open while picking) for Labels (led by their dot) and
 Subscribers. The optional fields say so in their labels. Cancel shows `Esc`
-and Create shows `Ctrl/⌘ Enter` (the `shortcut` prop). Its own rules are
-in `styles/create-form.css`, loaded with it through `views/panelStyles.ts`.
+and Create shows `Ctrl/⌘ Enter` (the `shortcut` prop). Its own rules are in
+`styles/create-form.css`, loaded through `views/sidePanelStyles.ts`.
 One idempotency key covers a draft: a double submit or a retry after a lost
 answer replays the first item, and a draft edited after a failure gets a new
 key. The answer's card is merged by version and the `item_created` event
