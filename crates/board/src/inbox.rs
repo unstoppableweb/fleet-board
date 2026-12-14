@@ -38,7 +38,8 @@ fn params(app: &App, list: InboxList) -> ListInboxParams {
 }
 
 /// Runs `read` once more after a retryable failure of an `--unread` read,
-/// which can have set its messages read; a second failure names `ids`.
+/// which can have set its messages read; a failed `--unread` read names
+/// `ids`.
 async fn read_once_more<T, F>(
     unread: bool,
     ids: &[impl std::fmt::Display],
@@ -47,15 +48,15 @@ async fn read_once_more<T, F>(
 where
     F: std::future::Future<Output = std::result::Result<T, board_client::ClientError>>,
 {
-    match read().await {
-        Err(board_client::ClientError::Api(error)) if unread && error.retryable => {
-            Ok(read().await.inspect_err(|_| {
-                let ids = ids.iter().map(ToString::to_string).collect::<Vec<_>>();
-                eprintln!("board: inbox: read these ids again: {}", ids.join(" "));
-            })?)
-        }
-        result => Ok(result?),
+    let result = match read().await {
+        Err(board_client::ClientError::Api(error)) if unread && error.retryable => read().await,
+        result => result,
+    };
+    if unread && result.is_err() {
+        let ids = ids.iter().map(ToString::to_string).collect::<Vec<_>>();
+        eprintln!("board: inbox: read these ids again: {}", ids.join(" "));
     }
+    Ok(result?)
 }
 
 pub(super) async fn run(

@@ -7234,6 +7234,13 @@ async fn start_hosted_guard()
     Ok((h, gate, token))
 }
 
+/// A writer hold (`hold_next_revoking_commit`, `hold_next_member_read`)
+/// and the pause after the reply goes on.
+type WriterHold = (
+    (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>),
+    Duration,
+);
+
 /// Runs `reply` while the request guard holds the next authenticated
 /// response, and sends the local administrator's `change` in the hold.
 /// Returns the reply and the status of `change`.
@@ -7243,12 +7250,39 @@ async fn at_guard<T>(
     reply: impl std::future::Future<Output = TestResult<T>>,
     change: Value,
 ) -> TestResult<(T, StatusCode)> {
-    let (held, release) = gate.hold_next_guard();
+    at_hold(h, gate.hold_next_guard(), reply, change, None).await
+}
+
+/// Runs `reply` while `hold` holds it, and sends `change` in the hold.
+/// With `writer`, the change stops at that writer hold: the reply goes on,
+/// and the writer after the pause.
+async fn at_hold<T>(
+    h: &Harness,
+    (held, release): (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ),
+    reply: impl std::future::Future<Output = TestResult<T>>,
+    change: Value,
+    writer: Option<WriterHold>,
+) -> TestResult<(T, StatusCode)> {
     let step = async {
         tokio::time::timeout(Duration::from_secs(10), held).await??;
-        let status = h.rpc(change).await?.0;
-        let _ = release.send(());
-        TestResult::Ok(status)
+        let Some(((at_hold, writer), pause)) = writer else {
+            let status = h.rpc(change).await?.0;
+            let _ = release.send(());
+            return TestResult::Ok(status);
+        };
+        let wake = async {
+            let wait = Duration::from_secs(10);
+            tokio::task::spawn_blocking(move || at_hold.recv_timeout(wait)).await??;
+            let _ = release.send(());
+            tokio::time::sleep(pause).await;
+            TestResult::Ok(writer.send(())?)
+        };
+        let (status, woke) = tokio::join!(h.rpc(change), wake);
+        woke?;
+        TestResult::Ok(status?.0)
     };
     let (reply, status) = tokio::join!(reply, step);
     Ok((reply?, status?))
@@ -7267,7 +7301,8 @@ fn reader_grant(method: &str) -> Value {
 /// retryable answer, and the same request reads the messages again. A
 /// grant end that settles past the decision deadline claims no delete: a
 /// read may send again, a keyed replay reads first, and an expired
-/// credential answers 401.
+/// credential answers 401. A delete that ends the watch while the check
+/// waits for it answers 410.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hosted_replies_check_visibility_at_release() -> TestResult {
     let (h, gate, token) = start_hosted_guard().await?;
@@ -7358,7 +7393,19 @@ async fn hosted_replies_check_visibility_at_release() -> TestResult {
         Some(1)
     );
 
-    let wait = Duration::from_secs(10);
+    let deleted = json!({"kind":"task","board":"granted","title":"Deleted"});
+    let deleted = h.fixture_rpc("create_item", deleted).await?["result"]["item"]["id"].clone();
+    let delete = json!({"method":"delete_item","params":{"item":deleted}});
+    let hold = board_store_sqlite::test_support::hold_next_member_read(&h.sqlite);
+    let writer = Some((hold, Duration::from_millis(200)));
+    let reply = as_reader(get_item.clone());
+    let ((status, reply), _) = at_hold(&h, gate.hold_next_guard(), reply, delete, writer).await?;
+    assert_eq!(
+        status,
+        StatusCode::GONE,
+        "a delete that ends the watch: {reply}"
+    );
+
     for (request, keyed, expire) in [
         (get_item.clone(), false, false),
         (create, true, false),
@@ -7367,24 +7414,12 @@ async fn hosted_replies_check_visibility_at_release() -> TestResult {
         if expire {
             set_agent_expiry(&h, "event-reader", Some(1_500)).await?;
         }
-        let (at_hold, writer) =
-            board_store_sqlite::test_support::hold_next_revoking_commit(&h.sqlite);
-        let (held, release) = gate.hold_next_guard();
-        let wake = async {
-            tokio::task::spawn_blocking(move || at_hold.recv_timeout(wait)).await??;
-            let _ = release.send(());
-            tokio::time::sleep(Duration::from_secs(6)).await;
-            TestResult::Ok(writer.send(())?)
-        };
-        let late_end = async {
-            tokio::time::timeout(wait, held).await??;
-            let (removed, woke) = tokio::join!(h.rpc(reader_grant("remove_member")), wake);
-            woke?;
-            TestResult::Ok(removed?.0)
-        };
-        let (reply, removed) = tokio::join!(as_reader(request), late_end);
-        let (status, reply) = reply?;
-        assert_eq!(removed?, StatusCode::OK);
+        let hold = board_store_sqlite::test_support::hold_next_revoking_commit(&h.sqlite);
+        let writer = Some((hold, Duration::from_secs(6)));
+        let (guard, remove) = (gate.hold_next_guard(), reader_grant("remove_member"));
+        let ((status, reply), removed) =
+            at_hold(&h, guard, as_reader(request), remove, writer).await?;
+        assert_eq!(removed, StatusCode::OK);
         if expire {
             assert_eq!(
                 status,
@@ -7499,7 +7534,8 @@ async fn release_decision_reads_redaction_before_a_pending_credential() -> TestR
 /// A hosted download whose grant ends before its last check answers 410
 /// `snapshot_required`. A chunk whose pending grant end settles only past
 /// its decision deadline never goes out. A local download whose headers
-/// meet a rolled-back delete sends headers and a body that agree.
+/// meet a rolled-back delete sends headers and a body that agree. A grant
+/// check that ends past its deadline answers a credential expiry with 401.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hosted_download_release_checks_visibility_within_its_deadline() -> TestResult {
     let (h, gate, token) = start_hosted_guard().await?;
@@ -7512,19 +7548,11 @@ async fn hosted_download_release_checks_visibility_within_its_deadline() -> Test
         .as_str()
         .ok_or("missing attachment id")?;
     let path = format!("/api/v1/attachments/{id}/content");
-    let (held, release) = gate.hold_next_row();
-    let rolled_back = async {
-        tokio::time::timeout(Duration::from_secs(10), held).await??;
-        board_store_sqlite::test_support::fail_next_revoking_commit(&h.sqlite);
-        let deleted = h
-            .rpc(json!({"method":"delete_item","params":{"item":"granted#1"}}))
-            .await?;
-        let _ = release.send(());
-        TestResult::Ok(deleted.0)
-    };
-    let (local, deleted) = tokio::join!(h.uds_without_auth(get(&path)?), rolled_back);
-    assert_eq!(deleted?, StatusCode::SERVICE_UNAVAILABLE);
-    let local = local?;
+    board_store_sqlite::test_support::fail_next_revoking_commit(&h.sqlite);
+    let local = h.uds_without_auth(get(&path)?);
+    let delete = json!({"method":"delete_item","params":{"item":"granted#1"}});
+    let (local, deleted) = at_hold(&h, gate.hold_next_row(), local, delete, None).await?;
+    assert_eq!(deleted, StatusCode::SERVICE_UNAVAILABLE);
     let headers_ok = local.status() == StatusCode::OK;
     let sent = local.into_body().collect().await?.to_bytes().len();
     assert!(
@@ -7532,17 +7560,12 @@ async fn hosted_download_release_checks_visibility_within_its_deadline() -> Test
         "headers and body disagree: {sent} bytes"
     );
     let bearer = format!("Bearer {token}");
-    let (held, release) = gate.hold_next_credential_read();
-    let revoke = async {
-        tokio::time::timeout(Duration::from_secs(10), held).await??;
-        h.fixture_admin(reader_grant("remove_member")).await?;
-        let _ = release.send(());
-        TestResult::Ok(())
-    };
     let auth = [("Authorization", bearer.as_str())];
-    let (response, revoked) = tokio::join!(h.tcp(&path, &auth), revoke);
-    revoked?;
-    let response = response?;
+    let (read, remove) = (
+        gate.hold_next_credential_read(),
+        reader_grant("remove_member"),
+    );
+    let (response, _) = at_hold(&h, read, h.tcp(&path, &auth), remove, None).await?;
     assert_eq!(response.status(), StatusCode::GONE);
     let reply: Value = serde_json::from_slice(&response.into_body().collect().await?.to_bytes())?;
     assert_eq!(reply["error"]["code"], "snapshot_required");
@@ -7555,6 +7578,16 @@ async fn hosted_download_release_checks_visibility_within_its_deadline() -> Test
     let remove = reader_grant("remove_member");
     let (first, total) = download_across_pending(&h, &gate, &path, &token, remove, late).await?;
     assert_eq!(first, total, "a chunk went out past its decision deadline");
+    set_agent_expiry(&h, "event-reader", Some(1_500)).await?;
+    let hold = board_store_sqlite::test_support::hold_next_revoking_commit(&h.sqlite);
+    let (row, remove) = (gate.hold_next_row(), reader_grant("remove_member"));
+    let late = Some((hold, Duration::from_secs(6)));
+    let (expired, _) = at_hold(&h, row, h.tcp(&path, &auth), remove, late).await?;
+    assert_eq!(
+        expired.status(),
+        StatusCode::UNAUTHORIZED,
+        "an expiry in the grant wait"
+    );
     h.finish().await
 }
 

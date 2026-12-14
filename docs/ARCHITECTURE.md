@@ -2916,16 +2916,16 @@ a relay already received, are delivered copies.
 | RPC method class | Methods | When `started` changed after the noted generation |
 |---|---|---|
 | Read | every method that does not mutate, except the two below | in the handler: waits for the generation to settle and runs the read again (after three runs, a retryable `unavailable`); in the request guard: a retryable `unavailable` (hosted: after a wait for a rollback within 5 s, and past it with no delete claimed) |
-| Keyed mutation, replayed | a mutation with an idempotency key (or a `create_item` key) whose result is a replay | waits for the generation to settle and reads the stored result again, which the delete rewrote, without running the request or a delete's erasure pass; when the stored result is gone or replaced, the read-first `unavailable` (`retryable: false`, `details.read_first`); in the request guard: the same read-first `unavailable`, also past the 5 s budget of a hosted reply |
+| Keyed mutation, replayed | a mutation with an idempotency key (or a `create_item` key) whose result is a replay | waits for the generation to settle and reads the stored result again, which the delete rewrote, without running the request or a delete's erasure pass; when the stored result is gone or replaced, the read-first `unavailable` (`retryable: false`, `details.read_first`); in the request guard: the same read-first `unavailable`, also past the 5 s budget of a hosted reply; a hosted replay waits within that budget for a rollback and goes out when no delete commits |
 | Mutation, first run | a mutation whose result comes from its own commit | never runs again; in the request guard, compared with the generation at the request's own commit: when it changed, the read-first `unavailable` that says the change committed; a hosted `read_messages` gets a retryable `unavailable`, and the same request reads its messages again; the eight methods whose replies hold no removable text are not checked (above) |
-| Upload, keyed replay | `PUT /api/v1/attachments` whose key replays | the read-first `unavailable` |
+| Upload, keyed replay | `PUT /api/v1/attachments` whose key replays | the read-first `unavailable`; a hosted replay waits within the 5 s budget for a rollback and goes out when no delete commits |
 | Upload, first run | `PUT /api/v1/attachments` that commits | as a first-run mutation |
 | Probe | `test_delivery` | not run again or stored for replay: the reply holds no stored text and gets only the last credential check |
 | Shutdown | `shutdown` | not run again: the reply holds no stored text and gets no last check |
 
-In every class a hosted reply whose watch ended gets 410 `snapshot_required`
-after a confirmed refusal or expiry (retryable for a first-run
-`read_messages`).
+A hosted read, keyed replay or first-run `read_messages` whose watch ended
+gets 410 `snapshot_required` after a confirmed refusal or expiry
+(retryable for `read_messages`); other first-run mutations have no watch.
 
 No search index holds comment text: `find_items` and `query_items` search
 titles, fields and other item data, never comments, and there is no FTS

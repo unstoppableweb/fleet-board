@@ -1128,9 +1128,14 @@ async fn hosted_last_check(
             let auth =
                 identity.ok_or_else(|| ApiError::unauthorized("an agent token is required"))?;
             let checked = check_download_grant(state, auth, grant, deadline);
-            tokio::time::timeout_at(deadline, checked)
-                .await
-                .map_err(|_| download_grant_busy())??;
+            let checked = tokio::time::timeout_at(deadline, checked).await;
+            // A busy grant answers a confirmed refusal or expiry first.
+            checked
+                .unwrap_or_else(|_| Err(download_grant_busy()))
+                .map_err(|error| match credential_answers(&check, identity).0 {
+                    Some(refusal) if error == download_grant_busy() => refusal,
+                    _ => error,
+                })?;
             let watch = grant.watch.get().ok_or_else(download_grant_busy)?;
             (None, watch, Redacted::Read)
         }
@@ -1224,6 +1229,7 @@ async fn verify_before_release<'a>(
         |noted: Option<u64>| noted.is_some_and(|b| store.redaction_generation().started != b);
     // A confirmed refusal or expiry comes before every other answer.
     let refused_or = |other| credential().0.map_or(other, ReleaseDecision::Refused);
+    let mut committed = false;
     loop {
         if past() {
             return refused_or(ReleaseDecision::DeadlineExceeded);
@@ -1241,13 +1247,14 @@ async fn verify_before_release<'a>(
             continue;
         }
         if let Some(before) = noted.filter(|_| redacted(noted)) {
-            if !settle_redactions {
+            if committed || !settle_redactions {
                 return refused_or(ReleaseDecision::Redacted);
             }
             match unredacted_since(store, before, deadline).await {
                 Some(after) => noted = Some(after),
                 None if past() => return refused_or(ReleaseDecision::DeadlineExceeded),
-                None => return refused_or(ReleaseDecision::Redacted),
+                // The delete can end a watch too: that end answers first.
+                None => committed = true,
             }
             continue;
         }
@@ -1319,9 +1326,6 @@ fn credential_answers(
         return (None, None);
     };
     match check {
-        // A first-run write checked its credential in its own transaction:
-        // only a confirmed refusal or expiry since withholds its reply.
-        LastCheck::Committed { .. } => (None, None),
         LastCheck::Hosted {
             redacted: Redacted::Messages,
             ..

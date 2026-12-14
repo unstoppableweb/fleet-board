@@ -3679,9 +3679,8 @@ async fn a_revoking_commit_holds_its_read_watches_until_they_settle() -> TestRes
 /// rolled-back end, and returns after a committed end.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_read_watch_ends_only_after_a_committed_end() -> TestResult {
-    let ScopedReadFixture {
-        store, dir: _dir, ..
-    } = ScopedReadFixture::new().await?;
+    let fixture = ScopedReadFixture::new().await?;
+    let ScopedReadFixture { store, .. } = fixture;
     let agent = fixture_actor(&store, "ended-reader", 31, 10).await?;
     let agent = agent.id().ok_or("missing agent")?;
     let scope = board_store::VisibilityScope::grants(agent, &[]);
@@ -3714,11 +3713,8 @@ async fn a_read_watch_ends_only_after_a_committed_end() -> TestResult {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_redacting_commit_publishes_its_generation_before_its_watches_settle() -> TestResult {
     use board_store::{ItemVisibility::Items, VisibilityScope};
-    let ScopedReadFixture {
-        store,
-        admin,
-        dir: _dir,
-    } = ScopedReadFixture::new().await?;
+    let fixture = ScopedReadFixture::new().await?;
+    let ScopedReadFixture { store, admin, .. } = fixture;
     let store = Arc::new(store);
     let reader = fixture_actor(&store, "redaction-reader", 12, 10).await?;
     let reader = reader.id().ok_or("missing reader")?;
@@ -3759,11 +3755,8 @@ async fn a_redacting_commit_publishes_its_generation_before_its_watches_settle()
 #[tokio::test]
 async fn item_watches_read_board_members_once_per_board() -> TestResult {
     use board_store::{ItemVisibility::AllItemMoves, VisibilityScope};
-    let ScopedReadFixture {
-        store,
-        admin,
-        dir: _dir,
-    } = ScopedReadFixture::new().await?;
+    let fixture = ScopedReadFixture::new().await?;
+    let ScopedReadFixture { store, admin, .. } = fixture;
     let reader = fixture_actor(&store, "member-reader", 12, 10).await?;
     let reader = reader.id().ok_or("missing reader")?;
     let hidden = scoped_fixture_board(&store, &admin, "hidden").await?;
@@ -3818,11 +3811,8 @@ async fn item_watches_read_board_members_once_per_board() -> TestResult {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_watch_registered_during_the_member_read_ends_with_the_batch() -> TestResult {
     use board_store::{ItemVisibility::AllItemMoves, VisibilityScope};
-    let ScopedReadFixture {
-        store,
-        admin,
-        dir: _dir,
-    } = ScopedReadFixture::new().await?;
+    let fixture = ScopedReadFixture::new().await?;
+    let ScopedReadFixture { store, admin, .. } = fixture;
     let store = Arc::new(store);
     let actor = fixture_actor(&store, "gap-reader", 12, 10).await?;
     let reader = actor.id().ok_or("missing reader")?;
@@ -3884,11 +3874,8 @@ fn item_changes_on_unknown_boards_or_items_end_the_watch() {
 /// leaves `committed` as it was until a retry commits.
 #[tokio::test]
 async fn a_rolled_back_redaction_is_not_committed() -> TestResult {
-    let ScopedReadFixture {
-        store,
-        admin,
-        dir: _dir,
-    } = ScopedReadFixture::new().await?;
+    let fixture = ScopedReadFixture::new().await?;
+    let ScopedReadFixture { store, admin, .. } = fixture;
     let board = scoped_fixture_board(&store, &admin, "rolled-back").await?;
     let input = task_input(board, "Deleted")?;
     let item = store.create_item(&admin, input, None).await?.value.item.id;
