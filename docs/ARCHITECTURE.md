@@ -5495,9 +5495,16 @@ Decision record: `docs/decisions/0001-web-ui-stack.md`.
   same code as one bundle measured 205,674 B against 230,954 B split), so it
   does not measure what a user loads. The first-load cap is the owner's; the
   total cap is the fleet-board lead's, set by the cap rule in docs/agents/web.md.
-  The current cap is main's CI-measured total after the sub-task breadcrumb
-  change (310,491 B), plus 879 B for the Boards group in Quick open, plus 100
-  B of room. The cap before it (310,591 B) was main's CI-measured total after
+  The current cap is main's CI-measured total after the description editor
+  font change (311,610 B), plus 1,154 B for the board view changes (312,764
+  B), leaving 83 B of room. The cap before it (311,674 B) was main's CI-
+  measured total after the Task Activity focus change (311,450 B), plus 124 B
+  for the Jump to newest slot, plus 100 B of room. The one before that
+  (311,631 B) was main's CI-measured total after Quick open boards (311,370
+  B), plus 161 B for the Unified View page bound, plus 100 B of room. The one
+  before that (311,470 B) was main's CI-measured total after the sub-task
+  breadcrumb change (310,491 B), plus 879 B for the Boards group in Quick
+  open, plus 100 B of room. The one before that (310,591 B) was main's CI-measured total after
   the theme token change
   (310,352 B), plus 139 B for the parent link in the sub-task breadcrumb, plus
   100 B of room. The one before that (310,452 B) was main's CI-measured total

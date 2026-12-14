@@ -163,12 +163,12 @@ user-facing guards. Two growth guards follow:
   code that no session loads at once, and the overhead of splitting (each
   chunk compresses alone and carries import glue: the same code as one
   bundle measured 205,674 B against 230,954 B split on 2026-11-15). The
-  current cap is main's CI-measured total after the description editor
-  font change (311,610 B), plus 1,137 B for the board view changes, plus
-  100 B of room. The cap before it (311,674 B) was main's CI-measured
+  current cap is main's CI-measured total after the description editor font
+  change (311,610 B), plus 1,154 B for the board view changes (312,764 B),
+  leaving 83 B of room. The cap before it (311,674 B) was main's CI-measured
   total after the Task Activity focus change (311,450 B), plus 124 B for the
-  Jump to newest slot, plus 100 B of room. The one before that (311,631 B)
-  was main's
+  Jump to newest slot, plus 100 B of room. The one before that (311,631 B) was
+  main's
   CI-measured total after Quick open boards (311,370 B), plus 161 B for the
   Unified View page bound, plus 100 B of room. The one before that
   (311,470 B) was main's CI-measured total after the sub-task

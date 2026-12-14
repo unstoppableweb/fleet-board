@@ -29,9 +29,16 @@
 #   bundle measured 205,674 B against 230,954 B split, on 2026-11-15). It
 #   does not measure what a user loads.
 #
-# The current total cap is main's CI-measured total after the sub-task
-# breadcrumb change (310,491 B), plus 879 B for the Boards group in Quick
-# open, plus 100 B of room. The cap before it (310,591 B) was main's CI-
+# The current total cap is main's CI-measured total after the description
+# editor font change (311,610 B), plus 1,154 B for the board view changes
+# (312,764 B), leaving 83 B of room. The cap before it (311,674 B) was
+# main's CI-measured total after the Task Activity focus change (311,450 B),
+# plus 124 B for the Jump to newest slot, plus 100 B of room. The one before
+# that (311,631 B) was main's CI-measured total after Quick open boards
+# (311,370 B), plus 161 B for the Unified View page bound, plus 100 B of
+# room. The one before that (311,470 B) was main's CI-measured total after
+# the sub-task breadcrumb change (310,491 B), plus 879 B for the Boards
+# group in Quick open, plus 100 B of room. The one before that (310,591 B) was main's CI-
 # measured total after the theme token change (310,352 B), plus 139 B for the parent link in the sub-task
 # breadcrumb, plus 100 B of room. The one before that (310,452 B) was main's CI-
 # measured total after the hosted board grant recovery (310,317 B), plus 35 B for the theme token contrast change,
@@ -158,7 +165,7 @@ fi
 
 limit=$((budget_kb * 1024))
 # The default uses exact bytes. UI_TOTAL_BUDGET_KB overrides it in whole kilobytes.
-# Main's CI-measured total (311,610 B) plus 1,137 B plus 100 B of room.
+# Main's CI-measured total (311,610 B) plus 1,154 B, with 83 B of room.
 total_limit=$((${total_budget_kb:-0} > 0 ? total_budget_kb * 1024 : 312847))
 echo "UI first load: $first_total B gzipped JS + CSS (budget $limit B = $budget_kb KB)"
 echo "UI lazy chunks: $lazy_total B gzipped"
