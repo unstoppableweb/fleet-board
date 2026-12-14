@@ -1,15 +1,18 @@
 //! Hosted notice cases: a queued delivery, a duplicate notice and a
 //! duplicate rewrite read only the boards that the recipient or the caller
 //! holds a grant on when the store reads them.
-use super::{CaseResult, board_input, context_as, item_input};
+use super::{
+    BoardPatch, CaseResult, CommentBody, CommentKind, MoveTo, SetOwner, StatusCategory,
+    board_input, context_as, item_input, status_input,
+};
 use crate::{
     InboxFilter, MarkDuplicate, SendMessage, Store, StoreError, WriteCtx,
     write_scope::{Target, run},
 };
 use board_core::{
     ActorRef, AgentId, AgentLookup, AgentPatch, BoardId, BoardRef, BoardSlug,
-    DeliveryChannelRegistration, DeliveryContent, ItemId, ItemRef, MessageBody, MessageRef,
-    MessageSubject, PageRequest, Position, Precondition, Timestamp, Topic,
+    DeliveryChannelRegistration, DeliveryContent, Instructions, ItemId, ItemKind, ItemRef, Message,
+    MessageBody, MessageRef, MessageSubject, PageRequest, Position, Precondition, Timestamp, Topic,
 };
 use std::sync::Arc;
 
@@ -121,6 +124,17 @@ async fn claim(s: &dyn Store, now: i64) -> CaseResult<crate::DeliveryBatch> {
         .ok_or_else(|| StoreError::Internal("no queued batch".into()))
 }
 
+/// Claims the due batches at `at` until one of `agent`'s.
+async fn claim_for(s: &dyn Store, agent: AgentId, at: i64) -> CaseResult<crate::DeliveryBatch> {
+    for _ in 0..8 {
+        let batch = claim(s, at).await?;
+        if batch.agent.id == agent {
+            return Ok(batch);
+        }
+    }
+    Err(StoreError::Internal("no batch of the agent".into()))
+}
+
 type Named = Option<(Option<String>, Option<String>)>;
 
 fn named(item_ref: &str, title: &str) -> (Option<String>, Option<String>) {
@@ -161,7 +175,8 @@ pub async fn hosted_notice_scope_contract(store: Arc<dyn Store>) -> CaseResult {
     let owner = context_as(s, "notice-owner", 1).await?;
     let reader = context_as(s, "notice-reader", 1).await?;
     let solo = id_of(&context_as(s, "notice-solo", 1).await?)?;
-    let both = id_of(&context_as(s, "notice-both", 1).await?)?;
+    let both_ctx = context_as(s, "notice-both", 1).await?;
+    let both = id_of(&both_ctx)?;
     let marker = context_as(s, "notice-marker", 1).await?;
     let (reader_id, marker_id) = (id_of(&reader)?, id_of(&marker)?);
     let mut boards = Vec::new();
@@ -231,6 +246,9 @@ pub async fn hosted_notice_scope_contract(store: Arc<dyn Store>) -> CaseResult {
         }
     }
 
+    first_read_after_revocation(s, &owner, &both_ctx, dst).await?;
+    board_notices_after_revocation(s, &owner).await?;
+
     let target = || Target::Relation(ItemRef::Id(parent), ItemRef::Id(other));
     let write = s.mark_duplicate(&marker, parent, other, mark());
     let refused = run(marker_id, "mark_duplicate", target(), write).await;
@@ -248,6 +266,217 @@ pub async fn hosted_notice_scope_contract(store: Arc<dyn Store>) -> CaseResult {
     let write = s.mark_duplicate(&marker, parent, other, mark());
     run(marker_id, "mark_duplicate", target(), write).await?;
     assert_eq!(duplicate_of(child).await?, Some(other));
+    Ok(())
+}
+
+/// After the grant of `reader` on `dst` ends, the first read of its stored
+/// duplicate notice gives the wording that names only its own task, in
+/// the inbox list, the hook, a keyed read and the read's replay; the read
+/// of an instruction notice of `dst` attaches no instruction text.
+async fn first_read_after_revocation(
+    s: &dyn Store,
+    owner: &WriteCtx,
+    reader: &WriteCtx,
+    dst: BoardId,
+) -> CaseResult {
+    let reader_id = id_of(reader)?;
+    let patch = BoardPatch {
+        instructions: Some(Instructions::parse("Secret dst instructions")?),
+        ..BoardPatch::default()
+    };
+    s.set_admin_grants_only(false);
+    s.update_board(owner, dst, patch).await?;
+    s.set_admin_grants_only(true);
+    s.remove_member(&admin(), dst, AgentLookup::Id(reader_id), false)
+        .await?;
+    let topic = |topic| InboxFilter {
+        topic: Some(topic),
+        ..InboxFilter::default()
+    };
+    let listed = s
+        .list_inbox(reader_id, topic(Topic::Duplicate), PageRequest::first())
+        .await?
+        .items;
+    let hook = s.inbox_hook(reader_id, "hn-hook", 20).await?.messages;
+    let ids = listed.iter().map(|message| message.id).collect::<Vec<_>>();
+    let mut keyed = reader.clone();
+    keyed.idempotency = Some(crate::Idempotency {
+        key: board_core::IdempotencyKey::parse("hn-first-read")?,
+        method: "read_messages".to_owned(),
+        fingerprint: board_core::Fingerprint::from_bytes([7; 32]),
+    });
+    let read = || {
+        let write = s.read_messages(&keyed, ids.clone());
+        run(reader_id, "read_messages", Target::Global, write)
+    };
+    let first = read().await?.value;
+    let again = read().await?;
+    assert!(again.replayed);
+    let duplicates = |messages: &[Message]| {
+        messages
+            .iter()
+            .filter(|message| message.topic == Some(Topic::Duplicate))
+            .map(|message| message.body.as_str().to_owned())
+            .collect::<Vec<_>>()
+    };
+    let own = "hn-src#1 Source task was marked as a duplicate.".to_owned();
+    for (surface, bodies) in [
+        ("list", duplicates(&listed)),
+        ("hook", duplicates(&hook)),
+        ("read", duplicates(&first)),
+        ("replay", duplicates(&again.value)),
+    ] {
+        assert_eq!(bodies, std::slice::from_ref(&own), "{surface}");
+    }
+    let changed = s
+        .list_inbox(
+            reader_id,
+            topic(Topic::InstructionsChanged),
+            PageRequest::first(),
+        )
+        .await?
+        .items;
+    let ids = changed.iter().map(|message| message.id).collect::<Vec<_>>();
+    assert!(!ids.is_empty(), "an instruction notice of the board");
+    let write = s.read_messages(reader, ids);
+    let read = run(reader_id, "read_messages", Target::Global, write).await?;
+    assert!(
+        read.value
+            .iter()
+            .all(|message| message.instructions.is_none())
+    );
+    Ok(())
+}
+
+/// After its grant on a board ends, the first read of a recipient's stored
+/// status, comment and removal notices of that board (the list, the hook, a
+/// keyed read and its replay) shows no board, task, comment, status or
+/// claim name and no board, task or comment id, and the recipient reads
+/// and owns them; a direct message reads as sent. After the board is granted
+/// again and the released claim moved to an ungranted board, the removal
+/// notice gives its headline and no claim.
+async fn board_notices_after_revocation(s: &dyn Store, owner: &WriteCtx) -> CaseResult {
+    s.set_admin_grants_only(false);
+    let reader_ctx = context_as(s, "notice-revoked", 1).await?;
+    let reader = id_of(&reader_ctx)?;
+    let secret = board(s, owner, "hn-secret").await?;
+    let away = board(s, owner, "hn-elsewhere").await?;
+    grant(s, secret, reader).await?;
+    let lane = status_input("Secret lane", StatusCategory::Active)?;
+    let lane = s
+        .create_status(owner, secret, ItemKind::Task, lane, None)
+        .await?
+        .value
+        .id;
+    let watched = task(s, owner, secret, "Secret task title", vec![reader]).await?;
+    let to = MoveTo {
+        status: lane,
+        position: Position::default(),
+    };
+    s.move_item(owner, watched, to, None, Precondition::default())
+        .await?;
+    let text = format!("Secret comment text, {}notice-revoked", '@');
+    let body = CommentBody::parse(&text)?;
+    let comment = s
+        .add_comment(
+            owner,
+            watched,
+            body,
+            CommentKind::Comment,
+            None,
+            Precondition::default(),
+        )
+        .await?
+        .value
+        .comment
+        .id;
+    let claimed = task(s, owner, secret, "Secret claim title", vec![]).await?;
+    let assign = SetOwner {
+        owner: Some(reader),
+        ..SetOwner::default()
+    };
+    s.set_owner(owner, claimed, assign, Precondition::default())
+        .await?;
+    let direct = SendMessage {
+        recipients: vec![reader],
+        subject: Some(MessageSubject::parse("Direct subject")?),
+        body: MessageBody::parse("Direct body about hn-secret")?,
+        reference: None,
+        urgent: false,
+    };
+    s.send_message(owner, direct).await?;
+    s.set_admin_grants_only(true);
+    s.remove_member(&admin(), secret, AgentLookup::Id(reader), true)
+        .await?;
+
+    let listed = s
+        .list_inbox(reader, InboxFilter::default(), PageRequest::first())
+        .await?
+        .items;
+    let topics: Vec<_> = listed.iter().filter_map(|message| message.topic).collect();
+    for topic in [Topic::Status, Topic::Mentioned, Topic::MemberRemoved] {
+        assert!(topics.contains(&topic), "{topic:?}: {topics:?}");
+    }
+    let hook = s.inbox_hook(reader, "hn-revoked-hook", 20).await?.messages;
+    let ids = listed.iter().map(|message| message.id).collect::<Vec<_>>();
+    let mut keyed = reader_ctx.clone();
+    keyed.idempotency = Some(crate::Idempotency {
+        key: board_core::IdempotencyKey::parse("hn-revoked-read")?,
+        method: "read_messages".to_owned(),
+        fingerprint: board_core::Fingerprint::from_bytes([9; 32]),
+    });
+    let read = || {
+        let write = s.read_messages(&keyed, ids.clone());
+        run(reader, "read_messages", Target::Global, write)
+    };
+    let first = read().await?.value;
+    let again = read().await?;
+    assert!(again.replayed);
+    assert_eq!(first.len(), ids.len());
+    assert!(first.iter().all(|message| message.read_at.is_some()));
+    assert_eq!(s.unread_count(reader).await?, 0);
+    let hidden = [
+        "hn-secret".to_owned(),
+        "Secret task title".to_owned(),
+        "Secret comment text".to_owned(),
+        "Secret lane".to_owned(),
+        "Secret claim title".to_owned(),
+        secret.to_string(),
+        watched.to_string(),
+        claimed.to_string(),
+        comment.to_string(),
+    ];
+    for message in listed.iter().chain(&hook).chain(&first).chain(&again.value) {
+        let text = serde_json::to_string(message)
+            .map_err(|error| StoreError::Internal(error.to_string()))?;
+        if message.kind == board_core::MessageKind::Direct {
+            assert_eq!(message.body.as_str(), "Direct body about hn-secret");
+            continue;
+        }
+        for name in &hidden {
+            assert!(!text.contains(name.as_str()), "{name}: {text}");
+        }
+    }
+
+    move_to(s, claimed, away).await?;
+    grant(s, secret, reader).await?;
+    let removal = InboxFilter {
+        topic: Some(Topic::MemberRemoved),
+        ..InboxFilter::default()
+    };
+    let notices = s
+        .list_inbox(reader, removal, PageRequest::first())
+        .await?
+        .items;
+    assert_eq!(notices.len(), 1);
+    let body = notices[0].body.as_str();
+    assert!(
+        body.ends_with("removed you from board hn-secret."),
+        "{body}"
+    );
+    for name in ["Secret claim title", "hn-elsewhere", "hn-secret#"] {
+        assert!(!body.contains(name), "{name}: {body}");
+    }
     Ok(())
 }
 
@@ -326,6 +555,52 @@ pub async fn hosted_delivery_retry_scope_contract(store: Arc<dyn Store>) -> Case
     let moved_back = Some(named("hr-away#1", "Moved title"));
     let expected = [None, moved_back, kept_name, arrived_name];
     assert_eq!(names(&returned.payload, &queued), expected);
+    removal_claims_after_regrant(s, &owner).await
+}
+
+/// A member-removed notice whose released claim moves to an ungranted
+/// board has no hosted summary: after the recipient regains the original
+/// board, the frozen retry batch and its outgoing copy name neither the
+/// claim nor its board.
+async fn removal_claims_after_regrant(s: &dyn Store, owner: &WriteCtx) -> CaseResult {
+    s.set_admin_grants_only(false);
+    let removed = id_of(&context_as(s, "retry-removed", 1).await?)?;
+    let team = board(s, owner, "hr-team").await?;
+    let private = board(s, owner, "hr-private").await?;
+    grant(s, team, removed).await?;
+    let claimed = task(s, owner, team, "Released claim title", vec![]).await?;
+    let assign = SetOwner {
+        owner: Some(removed),
+        ..SetOwner::default()
+    };
+    s.set_owner(owner, claimed, assign, Precondition::default())
+        .await?;
+    set_channel(s, removed, DeliveryContent::Summary).await?;
+    s.set_admin_grants_only(true);
+    s.remove_member(&admin(), team, AgentLookup::Id(removed), true)
+        .await?;
+    let first = claim_for(s, removed, 90_200).await?;
+    let newest = first.payload.messages.last().and_then(|m| m.topic);
+    assert_eq!(newest, Some(Topic::MemberRemoved));
+    move_to(s, claimed, private).await?;
+    grant(s, team, removed).await?;
+    let due = crate::DeliveryOutcome::Retry {
+        next_at: Timestamp(90_220),
+    };
+    s.finish_delivery(&first, due, Timestamp(90_210)).await?;
+    let retried = claim_for(s, removed, 90_220).await?;
+    assert_eq!(retried.key, first.key);
+    let content = DeliveryContent::Summary;
+    let scoped = s
+        .scope_delivery_items(removed, retried.payload.clone(), content)
+        .await?;
+    for payload in [&retried.payload, &scoped] {
+        assert!(payload.summary.is_none());
+        let text = rendered(payload)?;
+        for hidden in ["Released claim title", "hr-private", &private.to_string()] {
+            assert!(!text.contains(hidden), "{hidden}: {text}");
+        }
+    }
     Ok(())
 }
 
@@ -412,6 +687,95 @@ pub async fn hosted_delivery_scope_contract(store: Arc<dyn Store>) -> CaseResult
         .await?;
     let deleted = scope().await?;
     assert_eq!(names(&deleted, &queued), [None, None]);
+    outgoing_references(s, &owner, closed).await
+}
+
+/// The outgoing copy of a status notice and a comment notice keeps the
+/// task, comment and custom status names only with a grant on the task's
+/// current board, and the board only with a grant on it: after a move of
+/// the task to an ungranted board, and after the grant on its board ends.
+async fn outgoing_references(s: &dyn Store, owner: &WriteCtx, closed: BoardId) -> CaseResult {
+    let watcher = id_of(&context_as(s, "scope-watcher", 1).await?)?;
+    let private = board(s, owner, "hs-private").await?;
+    grant(s, private, watcher).await?;
+    let lane = status_input("Secret lane", StatusCategory::Active)?;
+    let lane = s
+        .create_status(owner, private, ItemKind::Task, lane, None)
+        .await?
+        .value
+        .id;
+    let watched = task(s, owner, private, "Watched task", vec![watcher]).await?;
+    set_channel(s, watcher, DeliveryContent::Notice).await?;
+    let to = MoveTo {
+        status: lane,
+        position: Position::default(),
+    };
+    s.move_item(owner, watched, to, None, Precondition::default())
+        .await?;
+    let body = CommentBody::parse(&format!("Please look, {}scope-watcher", '@'))?;
+    let comment = s
+        .add_comment(
+            owner,
+            watched,
+            body,
+            CommentKind::Comment,
+            None,
+            Precondition::default(),
+        )
+        .await?
+        .value
+        .comment
+        .id;
+    let mut payload = claim_for(s, watcher, 20).await?.payload;
+    let topics = |payload: &board_core::DeliveryPayload| {
+        payload
+            .messages
+            .iter()
+            .filter_map(|m| m.topic)
+            .collect::<Vec<_>>()
+    };
+    if !topics(&payload).contains(&Topic::Mentioned) {
+        let next = claim_for(s, watcher, 20).await?.payload;
+        payload.messages.extend(next.messages);
+    }
+    let seen = topics(&payload);
+    assert!(
+        seen.contains(&Topic::Status) && seen.contains(&Topic::Mentioned),
+        "{seen:?}"
+    );
+    let content = DeliveryContent::Notice;
+    let scope = || s.scope_delivery_items(watcher, payload.clone(), content);
+    let granted = rendered(&scope().await?)?;
+    for shown in [
+        watched.to_string(),
+        comment.to_string(),
+        "Secret lane".to_owned(),
+    ] {
+        assert!(granted.contains(&shown), "{shown}: {granted}");
+    }
+    move_to(s, watched, closed).await?;
+    s.remove_member(&admin(), closed, AgentLookup::Id(watcher), false)
+        .await?;
+    let moved = rendered(&scope().await?)?;
+    for hidden in [
+        watched.to_string(),
+        comment.to_string(),
+        "Secret lane".to_owned(),
+    ] {
+        assert!(!moved.contains(&hidden), "{hidden}: {moved}");
+    }
+    assert!(moved.contains(&private.to_string()), "{moved}");
+    s.remove_member(&admin(), private, AgentLookup::Id(watcher), false)
+        .await?;
+    let revoked = rendered(&scope().await?)?;
+    for hidden in [
+        private.to_string(),
+        watched.to_string(),
+        comment.to_string(),
+    ] {
+        assert!(!revoked.contains(&hidden), "{hidden}: {revoked}");
+    }
+    assert!(!revoked.contains("Secret lane"), "{revoked}");
     Ok(())
 }
 

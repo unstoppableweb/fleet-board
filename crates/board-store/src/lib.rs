@@ -508,19 +508,29 @@ pub enum DeletedKind {
 
 /// Counts of the redacting writes (comment deletes and purges) that began
 /// and that finished to commit. `started` rises before such a
-/// write commits and `finished` catches up after it.
+/// write commits and `finished` catches up after it. `committed` is the
+/// generation of the newest one that committed: a write that rolled back
+/// leaves it as it was.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RedactionGeneration {
     /// Redacting writes that began to commit.
     pub started: u64,
     /// Redacting writes whose commit finished (or failed).
     pub finished: u64,
+    /// The `started` value of the newest redacting write that committed.
+    pub committed: u64,
 }
 
 impl RedactionGeneration {
     /// Whether no redacting write is between its start and its commit.
     pub const fn settled(self) -> bool {
         self.started == self.finished
+    }
+
+    /// Whether a redacting write that began after the generation `noted`
+    /// (a `finished` value) committed.
+    pub const fn committed_since(self, noted: u64) -> bool {
+        self.committed > noted
     }
 }
 
@@ -1026,7 +1036,9 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
     /// grant on that board, and none otherwise; in `content` summary mode,
     /// the newest message's summary from its inbox row when `agent` holds a
     /// grant on its item's current board and on the board it names, and
-    /// none otherwise.
+    /// none otherwise. The result is the outgoing copy: each message keeps
+    /// its item, comment, sequence and status names only with a grant on the
+    /// item's current board, and its board only with a grant on that board.
     async fn scope_delivery_items(
         &self,
         agent: AgentId,

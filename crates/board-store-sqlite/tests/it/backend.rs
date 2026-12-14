@@ -1298,6 +1298,8 @@ async fn retrying_row(
 /// A claim that finds a damaged head channel skips it for this call and goes
 /// on in `seq` order: the other channels claim in the same call, the damaged
 /// rows stay as they were, and a call with nothing else due is not an error.
+/// A hosted summary retry whose message row cannot be decoded is such a
+/// damaged head.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_claim_skips_a_damaged_head_channel_and_keeps_the_order_of_the_others() -> TestResult {
     use board_store::ChannelExclusion;
@@ -1311,6 +1313,7 @@ async fn a_claim_skips_a_damaged_head_channel_and_keeps_the_order_of_the_others(
         "another channel",
         "another key",
         "a text attempt",
+        "a malformed message",
     ]
     .into_iter()
     .enumerate()
@@ -1334,6 +1337,14 @@ async fn a_claim_skips_a_damaged_head_channel_and_keeps_the_order_of_the_others(
                 first.claimed.channel.id
             ),
             "a text attempt" => "attempt='x'".to_owned(),
+            "a malformed message" => {
+                store.set_admin_grants_only(true);
+                conn.execute(
+                    "UPDATE messages SET data='{not json' WHERE recipient=?",
+                    params![bad.agent.to_string()],
+                )?;
+                "batch_data=json_set(batch_data,'$.channel.content','summary')".to_owned()
+            }
             _ => "batch_data=json_set(batch_data,'$.key','batch_elsewhere')".to_owned(),
         };
         conn.execute(

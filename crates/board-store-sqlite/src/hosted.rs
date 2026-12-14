@@ -399,7 +399,9 @@ impl<'a> HostedGate<'a> {
                 checked::<board_core::Agent>(value)
             }
             "send_message" => checked::<board_store::MessageSent>(value),
-            "read_messages" => checked::<Vec<board_core::Message>>(value),
+            "read_messages" => project(value, |messages: &mut Vec<board_core::Message>| {
+                crate::inbox::project_all(self.conn, self.member, messages)
+            }),
             "mark_read" => checked::<Vec<board_core::MessageId>>(value),
             "set_settings" => checked::<board_core::Settings>(value),
             "wiki.create" | "wiki.update" | "wiki.append" => {

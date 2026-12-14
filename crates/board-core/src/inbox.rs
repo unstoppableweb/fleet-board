@@ -1042,9 +1042,9 @@ pub fn notifications(change: NotificationChange<'_>) -> Vec<Notification> {
                         Topic::Duplicate,
                         &item_subject(&change.board.slug, item, "Marked as duplicate"),
                         &if change.counterpart_hidden {
-                            format!(
-                                "{}#{} {} was marked as a duplicate.",
-                                change.board.slug, item.number, item.title
+                            own_task_duplicate_body(
+                                &format!("{}#{} {}", change.board.slug, item.number, item.title),
+                                false,
                             )
                         } else {
                             format!(
@@ -1985,6 +1985,19 @@ fn owner_roles(
         .collect()
 }
 
+/// The body of a duplicate notice that names only the recipient's own task
+/// `own` (its `board#number title`): to the canonical task's owner, that a
+/// task was marked as its duplicate; otherwise, that `own` was marked as a
+/// duplicate.
+#[must_use]
+pub fn own_task_duplicate_body(own: &str, canonical_owner: bool) -> String {
+    if canonical_owner {
+        format!("A task was marked as a duplicate of your {own}.")
+    } else {
+        format!("{own} was marked as a duplicate.")
+    }
+}
+
 /// The body of a canonical owner's duplicate notice. With a hidden
 /// counterpart it names only the owner's own task.
 fn duplicate_of_yours(
@@ -1993,7 +2006,7 @@ fn duplicate_of_yours(
     (own_board, own_number, own_title): (&BoardSlug, u64, &ItemTitle),
 ) -> String {
     if change.counterpart_hidden {
-        format!("A task was marked as a duplicate of your {own_board}#{own_number} {own_title}.")
+        own_task_duplicate_body(&format!("{own_board}#{own_number} {own_title}"), true)
     } else {
         format!(
             "{board}#{number} {title} is now a duplicate of your {own_board}#{own_number} {own_title}."
