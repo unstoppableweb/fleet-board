@@ -7220,6 +7220,156 @@ async fn download_during<T>(
     Ok((first, total, value))
 }
 
+/// A gated hosted harness, a reader member of `granted` and `other`, and
+/// the reader's token.
+async fn start_hosted_guard()
+-> TestResult<(Harness, Arc<board_http::test_support::EgressGate>, String)> {
+    let (gate, _queued) = board_http::test_support::EgressGate::new();
+    gate.open();
+    let limit = Some(1 << 20);
+    let gated = Some(Arc::clone(&gate));
+    let h = Harness::start_gated(limit, None, "127.0.0.1:0", McpMode::Off, gated, true).await?;
+    let token = event_test_boards(&h, &["granted", "other"]).await?;
+    event_test_write(&h, "granted").await?;
+    Ok((h, gate, token))
+}
+
+/// Runs `reply` while the request guard holds the next authenticated
+/// response, and sends the local administrator's `change` in the hold.
+/// Returns the reply and the status of `change`.
+async fn at_guard<T>(
+    h: &Harness,
+    gate: &board_http::test_support::EgressGate,
+    reply: impl std::future::Future<Output = TestResult<T>>,
+    change: Value,
+) -> TestResult<(T, StatusCode)> {
+    let (held, release) = gate.hold_next_guard();
+    let step = async {
+        tokio::time::timeout(Duration::from_secs(10), held).await??;
+        let status = h.rpc(change).await?.0;
+        let _ = release.send(());
+        TestResult::Ok(status)
+    };
+    let (reply, status) = tokio::join!(reply, step);
+    Ok((reply?, status?))
+}
+
+fn reader_grant(method: &str) -> Value {
+    json!({"method":method,"params":{"board":"granted","agent":"event-reader"}})
+}
+
+/// A hosted read, keyed replay or `read_messages` reply that a grant end or
+/// a move off a read board overtakes in the request guard answers 410
+/// `snapshot_required`, and a keyed replay never runs its mutation again.
+/// A delete that begins in the hold and rolls back lets a read go.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_replies_check_visibility_at_release() -> TestResult {
+    let (h, gate, token) = start_hosted_guard().await?;
+    let as_reader = |request: Value| h.rpc_as(true, Some(&token), request);
+    let meta = json!({"idempotency_key":"guarded-create"});
+    let create = json!({"method":"create_item","params":{"kind":"task","board":"granted","title":"Keyed"},"meta":meta});
+    let created = as_reader(create.clone()).await?.1;
+    let sent = json!({"recipients":["event-reader"],"body":"guarded"});
+    let ids = h.fixture_rpc("send_message", sent).await?["result"]["ids"].clone();
+    let read = json!({"method":"read_messages","params":{"ids":ids}});
+    let mut keyed_read = read.clone();
+    keyed_read["meta"] = json!({"idempotency_key":"guarded-read"});
+    let get_item = json!({"method":"get_item","params":{"item":"granted#1"}});
+    let cases = [
+        (get_item.clone(), false),
+        (json!({"method":"list_inbox","params":{}}), false),
+        (create.clone(), true),
+        (read, false),
+        (keyed_read, true),
+    ];
+    for (request, keyed) in cases {
+        for revoke in [true, false] {
+            if keyed {
+                assert_eq!(as_reader(request.clone()).await?.0, StatusCode::OK);
+            }
+            let change = if revoke {
+                reader_grant("remove_member")
+            } else {
+                let moved = json!({"kind":"task","board":"granted","title":"Moved"});
+                let moved = h.fixture_rpc("create_item", moved).await?;
+                let item = &moved["result"]["item"]["id"];
+                json!({"method":"move_item_board","params":{"item":item,"to_board":"other"}})
+            };
+            let reply = as_reader(request.clone());
+            let ((status, reply), changed) = at_guard(&h, &gate, reply, change).await?;
+            assert_eq!(changed, StatusCode::OK);
+            let case = format!("{} revoke={revoke}: {reply}", request["method"]);
+            assert_eq!(status, StatusCode::GONE, "{case}");
+            assert_eq!(reply["error"]["code"], "snapshot_required", "{case}");
+            if revoke {
+                h.fixture_admin(reader_grant("add_member")).await?;
+            }
+        }
+    }
+    let replay = as_reader(create).await?.1;
+    assert_eq!(replay["result"]["replayed"], true);
+    assert_eq!(
+        replay["result"]["item"]["id"],
+        created["result"]["item"]["id"]
+    );
+
+    let comment = json!({"item":"granted#1","body":"Rolled back"});
+    let comment = h.fixture_rpc("add_comment", comment).await?;
+    let delete =
+        json!({"method":"delete_comment","params":{"comment":comment["result"]["comment"]["id"]}});
+    board_store_sqlite::test_support::fail_next_revoking_commit(&h.sqlite);
+    let ((status, reply), deleted) = at_guard(&h, &gate, as_reader(get_item), delete).await?;
+    assert_eq!(deleted, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "a rolled-back delete stopped the reply: {reply}"
+    );
+    h.finish().await
+}
+
+/// A hosted download whose grant ends before its last check answers 410
+/// `snapshot_required`. A chunk whose pending grant end settles only past
+/// its decision deadline never goes out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_download_release_checks_visibility_within_its_deadline() -> TestResult {
+    let (h, gate, token) = start_hosted_guard().await?;
+    let bytes = Bytes::from(vec![b'x'; 256 * 1024]);
+    let length = Some(u64::try_from(bytes.len())?);
+    let upload = upload_request("granted#1", "d.txt", "text/plain", length, Full::new(bytes))?;
+    let uploaded: Value =
+        serde_json::from_slice(&h.uds(upload).await?.into_body().collect().await?.to_bytes())?;
+    let id = uploaded["result"]["attachment"]["id"]
+        .as_str()
+        .ok_or("missing attachment id")?;
+    let path = format!("/api/v1/attachments/{id}/content");
+    let bearer = format!("Bearer {token}");
+    let (held, release) = gate.hold_next_credential_read();
+    let revoke = async {
+        tokio::time::timeout(Duration::from_secs(10), held).await??;
+        h.fixture_admin(reader_grant("remove_member")).await?;
+        let _ = release.send(());
+        TestResult::Ok(())
+    };
+    let auth = [("Authorization", bearer.as_str())];
+    let (response, revoked) = tokio::join!(h.tcp(&path, &auth), revoke);
+    revoked?;
+    let response = response?;
+    assert_eq!(response.status(), StatusCode::GONE);
+    let reply: Value = serde_json::from_slice(&response.into_body().collect().await?.to_bytes())?;
+    assert_eq!(reply["error"]["code"], "snapshot_required");
+    h.fixture_admin(reader_grant("add_member")).await?;
+
+    let late = async {
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        TestResult::Ok(())
+    };
+    let remove = reader_grant("remove_member");
+    let (first, total) = download_across_pending(&h, &gate, &path, &token, remove, late).await?;
+    assert_eq!(first, total, "a chunk went out past its decision deadline");
+    h.finish().await
+}
+
 async fn assert_hidden_query_references(h: &Harness, token: &str) -> TestResult {
     let bad_query =
         |method, params| h.expect_rpc(Some(token), StatusCode::BAD_REQUEST, method, params);

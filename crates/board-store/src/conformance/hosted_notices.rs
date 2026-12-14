@@ -468,8 +468,10 @@ pub async fn hosted_delivery_watch_contract(store: Arc<dyn Store>) -> CaseResult
 /// An `AllItemMoves` watch with no boards ends with a move off, or a
 /// delete on, a board that its agent reads at the commit (also one joined
 /// after the watch started), and is open through a move or a delete
-/// between boards that it does not read. A `BoardsOnly` watch ignores item
-/// changes; an attachment watch ends with its item, board or grant.
+/// between boards that it does not read. A watch on named boards ends with
+/// a move off one of them or its delete, and is open through a move off
+/// another board. A `BoardsOnly` watch ignores item changes; an attachment
+/// watch ends with its item (any item when unknown), board or grant.
 async fn item_move_watches(s: &dyn Store, owner: &WriteCtx) -> CaseResult {
     let reader = id_of(&context_as(s, "moves-reader", 1).await?)?;
     let mut boards = Vec::new();
@@ -525,6 +527,24 @@ async fn item_move_watches(s: &dyn Store, owner: &WriteCtx) -> CaseResult {
     move_to(s, joined, hidden).await?;
     assert!(watch.revoked().await, "a move off a board joined later");
 
+    let on_gone = || s.watch_visibility(VisibilityScope::hosted(reader, vec![gone], AllItemMoves));
+    let named_moves = on_gone().await?;
+    let any_item = s.watch_visibility(VisibilityScope::Attachment {
+        agent: reader,
+        board: readable,
+        item: None,
+        attachment: AttachmentId::new(),
+    });
+    let any_item = any_item.await?;
+    let away = task(s, owner, gone, "Away", vec![]).await?;
+    let elsewhere = task(s, owner, hidden, "Elsewhere", vec![]).await?;
+    move_to(s, elsewhere, other).await?;
+    assert!(named_moves.is_open(), "a move off another board");
+    assert!(any_item.revoked().await, "an item change, unknown item");
+    move_to(s, away, other).await?;
+    assert!(named_moves.revoked().await, "a move off a named board");
+    let named_moves = on_gone().await?;
+
     let kept = task(s, owner, readable, "Kept", vec![]).await?;
     // The reader holds no grant on `gone`: only the board delete ends
     // the watches on it.
@@ -537,6 +557,7 @@ async fn item_move_watches(s: &dyn Store, owner: &WriteCtx) -> CaseResult {
     s.delete_board(&admin(), gone).await?;
     assert!(on_board.revoked().await, "an attachment's board delete");
     assert!(named.revoked().await, "a named board's delete");
+    assert!(named_moves.revoked().await, "a named board's delete, moves");
     assert!(
         on_grant.is_open() && other_named.is_open(),
         "another board's delete"

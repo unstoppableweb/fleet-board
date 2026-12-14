@@ -751,3 +751,44 @@ async fn create_replace_and_append_use_guarded_keyed_writes() -> TestResult {
     assert!(revoked.get("result").is_none());
     harness.finish().await
 }
+
+/// A hosted wiki read, list or keyed write replay whose board grant ends
+/// in the request guard answers 410 `snapshot_required`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_wiki_replies_check_the_grant_at_release() -> TestResult {
+    let (gate, _queued) = board_http::test_support::EgressGate::new();
+    gate.open();
+    let gated = Some(Arc::clone(&gate));
+    let harness =
+        Harness::start_gated(None, None, "127.0.0.1:0", McpMode::Off, gated, true).await?;
+    let board = fixture_id(&harness.create_fixture_board("wiki-guard").await?, "board")?;
+    let (agent, token) = harness.fixture_agent("wiki-guarded").await?;
+    let bearer = format!("Bearer {token}");
+    let membership = |method| harness.fixture_membership(method, &board, &agent);
+    membership("add_member").await?;
+    let keyed = || create(&board, "page.md").header(KEY, "guarded-create");
+    send_write(&harness, keyed().header("Authorization", &bearer), b"one").await?;
+    let list = format!("/api/v1/wiki/pages?board={board}");
+    for case in ["read", "list", "replay"] {
+        let (request, body) = match case {
+            "read" => (read(&board, "page.md"), ""),
+            "list" => (Request::get(&list).header("Host", "localhost"), ""),
+            _ => (keyed(), "one"),
+        };
+        let request = request.header("Authorization", &bearer);
+        let request = request.body(Full::new(Bytes::from_static(body.as_bytes())))?;
+        let (held, release) = gate.hold_next_guard();
+        let revoke = async {
+            tokio::time::timeout(Duration::from_secs(10), held).await??;
+            membership("remove_member").await?;
+            let _ = release.send(());
+            TestResult::Ok(())
+        };
+        let (response, revoked) = tokio::join!(harness.uds(request), revoke);
+        revoked?;
+        let error = reply(response?, StatusCode::GONE).await?;
+        assert_eq!(error["error"]["code"], "snapshot_required", "{case}");
+        membership("add_member").await?;
+    }
+    harness.finish().await
+}

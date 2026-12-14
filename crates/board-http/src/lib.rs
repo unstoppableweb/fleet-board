@@ -53,7 +53,7 @@ use board_protocol::{
     PATH_MCP, PATH_RPC, PROTOCOL_MAX, PROTOCOL_MIN, PROTOCOL_VERSION, Request, RequestBody,
     Response as RpcResponse, Welcome, sse,
 };
-use board_store::VisibilityScope;
+use board_store::{ItemVisibility, VisibilityScope};
 use futures::{StreamExt, TryStreamExt, stream};
 use tokio::{
     net::{TcpListener, UnixListener},
@@ -896,10 +896,13 @@ enum LastCheck {
         attachment: AttachmentId,
         membership: Option<Arc<DownloadGrant>>,
     },
-    /// A hosted event page, before its membership snapshot and serialization.
-    HostedEvents {
-        generation: u64,
-        membership: Arc<board_store::ReadWatch>,
+    /// A hosted reply, read after `noted` while `visibility` watched its
+    /// access: a read, a keyed replay, a first-run `read_messages` or a
+    /// wiki reply.
+    Hosted {
+        noted: u64,
+        visibility: Arc<board_store::ReadWatch>,
+        redacted: Redacted,
     },
     /// A `/mcp` JSON reply, read after `generation` (a keyed replay when
     /// `replay`; `None` for a reply that holds no stored data). It never
@@ -917,6 +920,33 @@ enum LastCheck {
     /// checked its credential in its own transaction (ARCHITECTURE §9), so
     /// this check compares the generation only.
     Committed { expected: u64, method: &'static str },
+}
+
+/// The answer to a hosted reply that a committed delete overtook.
+#[derive(Debug, Clone, Copy)]
+enum Redacted {
+    Read,
+    Replay,
+    FirstRun(&'static str),
+}
+
+impl LastCheck {
+    /// The check of a reply read after `noted`: [`Self::Hosted`] when a
+    /// visibility watch was registered before the read, else `fallback`.
+    /// [`watch_hosted`] gives a watch to every hosted request that is not
+    /// an unscoped global one, so no such reply gets `fallback`.
+    fn hosted_or(
+        visibility: Option<&Arc<board_store::ReadWatch>>,
+        noted: u64,
+        redacted: Redacted,
+        fallback: Self,
+    ) -> Self {
+        visibility.map_or(fallback, |visibility| Self::Hosted {
+            noted,
+            visibility: Arc::clone(visibility),
+            redacted,
+        })
+    }
 }
 
 /// First-run replies that the request guard did not send because a delete
@@ -941,122 +971,255 @@ const fn first_run_unchecked(body: &RequestBody) -> bool {
     )
 }
 
-/// Runs `check`: an error when a delete or purge began after its generation
-/// was noted, when the downloaded attachment is gone, or when the caller's
-/// credential was revoked. For hosted downloads, the row read follows the
-/// credential lookup. The synchronous checks come last in both modes.
+/// Runs `check` right before the reply goes to hyper: one
+/// [`verify_before_release`] within [`HOSTED_DECISION_BUDGET`]. A download
+/// first reads its attachment row (or, hosted, its grant) in that budget.
 async fn last_check(
     state: &HttpState,
     identity: Option<&Authenticated>,
     check: LastCheck,
 ) -> Result<(), ApiError> {
     let store = state.board.store();
-    let generation = match check {
+    let deadline = tokio::time::Instant::now() + HOSTED_DECISION_BUDGET;
+    match &check {
         LastCheck::Download {
-            generation,
             attachment,
-            ref membership,
+            membership: None,
+            ..
         } => {
-            if membership.is_none() {
-                let actor = identity.map_or(ActorRef::LocalAdmin, Authenticated::actor);
-                state.board.read_attachment(attachment, &actor).await?;
-                if let Some(gate) = &state.egress {
-                    gate.row_held().await;
-                }
-                if let Some(authentication) = identity {
-                    state.board.still_valid(authentication).await?;
-                }
+            let actor = identity.map_or(ActorRef::LocalAdmin, Authenticated::actor);
+            state.board.read_attachment(*attachment, &actor).await?;
+            if let Some(gate) = &state.egress {
+                gate.row_held().await;
             }
-            // A hosted download reads its attachment's own watch, which a
-            // delete of the attachment, its comment, item or board, or an
-            // end of the caller's grant ends; a delete elsewhere does not.
-            membership.is_none().then_some(generation)
+            if let Some(authentication) = identity {
+                state.board.still_valid(authentication).await?;
+            }
         }
-        LastCheck::Reply(generation)
-        | LastCheck::Replay(generation)
-        | LastCheck::HostedEvents { generation, .. } => Some(generation),
-        LastCheck::Credential => None,
-        LastCheck::Mcp { generation, .. } => {
+        LastCheck::Download {
+            membership: Some(grant),
+            ..
+        } => {
+            let auth =
+                identity.ok_or_else(|| ApiError::unauthorized("an agent token is required"))?;
+            tokio::time::timeout_at(deadline, check_download_grant(state, auth, grant, deadline))
+                .await
+                .map_err(|_| download_grant_busy())??;
+        }
+        LastCheck::Mcp { .. } => {
             identity.ok_or_else(|| ApiError::unauthorized("an agent token is required"))?;
-            generation
         }
-        LastCheck::Committed { expected, method } => {
-            if store.redaction_generation().started == expected {
-                return Ok(());
+        _ => {}
+    }
+    if let Some(gate) = &state.egress {
+        gate.at_credential_read().await;
+    }
+    // A hosted download reads its attachment's own watch, which a delete of
+    // the attachment, its comment, item or board, or an end of the
+    // caller's grant ends; a delete elsewhere does not.
+    let (noted, visibility) = match &check {
+        LastCheck::Reply(noted)
+        | LastCheck::Replay(noted)
+        | LastCheck::Committed {
+            expected: noted, ..
+        } => (Some(*noted), None),
+        LastCheck::Download {
+            membership: Some(grant),
+            ..
+        } => (
+            None,
+            Some(grant.watch.get().ok_or_else(download_grant_busy)?),
+        ),
+        LastCheck::Download { generation, .. } => (Some(*generation), None),
+        LastCheck::Hosted {
+            noted, visibility, ..
+        } => (Some(*noted), Some(visibility)),
+        LastCheck::Credential => (None, None),
+        LastCheck::Mcp {
+            generation,
+            membership,
+            ..
+        } => (*generation, membership.as_ref()),
+    };
+    let visibility = visibility.map(AsRef::as_ref);
+    let release = verify_before_release(
+        store.as_ref(),
+        visibility.as_slice(),
+        noted,
+        None,
+        true,
+        || credential_answers(&check, identity),
+        deadline,
+    )
+    .await;
+    // One answer order (ARCHITECTURE §5): confirmed revocation or expiry
+    // (401), a changed visibility (410), read-first for a keyed replay whose
+    // stored result a delete removed, a withheld first-run reply, then a
+    // retryable 503.
+    let replay = matches!(
+        check,
+        LastCheck::Replay(_)
+            | LastCheck::Mcp { replay: true, .. }
+            | LastCheck::Hosted {
+                redacted: Redacted::Replay,
+                ..
             }
+    );
+    let first_run = match check {
+        LastCheck::Committed { method, .. }
+        | LastCheck::Hosted {
+            redacted: Redacted::FirstRun(method),
+            ..
+        } => Some(method),
+        _ => None,
+    };
+    match release {
+        ReleaseDecision::Allow(_) => Ok(()),
+        ReleaseDecision::Refused(error) => Err(error),
+        ReleaseDecision::VisibilityChanged => Err(ApiError::snapshot_required(
+            "board access changed; read a new snapshot",
+        )),
+        ReleaseDecision::Redacted | ReleaseDecision::DeadlineExceeded if replay => {
+            Err(board_daemon::board::stored_result_gone())
+        }
+        ReleaseDecision::Redacted | ReleaseDecision::DeadlineExceeded => {
+            let Some(method) = first_run else {
+                return Err(ApiError::unavailable(
+                    "a delete committed while the reply was prepared; send the request again",
+                    true,
+                ));
+            };
             let count = FIRST_RUN_WITHHELD.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
             // The method name and a count only: no text and no ids.
             tracing::warn!(method, count, "rpc.first_run_reply_withheld");
             if let Some(gate) = &state.egress {
                 gate.first_run_withheld();
             }
-            return Err(board_daemon::board::first_run_reply_withheld());
-        }
-    };
-    // One answer order (ARCHITECTURE §5): confirmed revocation or expiry
-    // (401), read-first for a keyed replay whose stored result a delete
-    // removed, retryable 503 for a pending or unknown credential change,
-    // then a reply that a delete overtook.
-    if let Some(gate) = &state.egress {
-        gate.at_credential_read().await;
-    }
-    // A pending grant end is waited for before the checks below, which read
-    // the credential and the redaction generation after its outcome.
-    if let LastCheck::HostedEvents { membership, .. }
-    | LastCheck::Mcp {
-        membership: Some(membership),
-        ..
-    } = &check
-    {
-        let _ = membership.revoked().await;
-    }
-    if let LastCheck::Download {
-        membership: Some(ref grant),
-        ..
-    } = check
-    {
-        let auth = identity.ok_or_else(|| ApiError::unauthorized("an agent token is required"))?;
-        check_download_grant(state, auth, grant).await?;
-        if !grant.valid().await {
-            return Err(download_grant_busy());
+            Err(board_daemon::board::first_run_reply_withheld())
         }
     }
-    let (refused, pending) = credential_answers(&check, identity);
-    if let Some(refusal) = refused {
-        return Err(refusal);
+}
+
+/// The budget of one hosted release decision: its waits for a pending
+/// visibility end, redaction or credential decision.
+const HOSTED_DECISION_BUDGET: Duration = Duration::from_secs(5);
+
+/// The outcome of [`verify_before_release`].
+enum ReleaseDecision<'a> {
+    /// The reply or chunk may leave, with the credential decision when the
+    /// check took it. No await may come between this and the hand-off.
+    Allow(Option<tokio::sync::RwLockWriteGuard<'a, ()>>),
+    /// The credential answer: a confirmed refusal or expiry first, then a
+    /// pending or unknown change.
+    Refused(ApiError),
+    /// A watched access ended (a grant, the agent, an item move or delete).
+    VisibilityChanged,
+    /// A delete or purge that began after `noted` committed.
+    Redacted,
+    /// The decision did not end before its deadline.
+    DeadlineExceeded,
+}
+
+/// The one release-time check of every hosted reply, replay and download
+/// chunk, bounded by one absolute `deadline`. It waits for a pending end of
+/// a `visibility` watch and (with `settle_redactions`) for a pending delete
+/// after `noted`, takes the credential decision of `lock`, and ends with
+/// synchronous checks: no await between an `Allow` and the hand-off. A
+/// rollback seen at those checks runs the loop again. The deadline is read
+/// again after each wait, so a wait that ends past it never allows.
+async fn verify_before_release<'a>(
+    store: &dyn board_store::Store,
+    visibility: &[&board_store::ReadWatch],
+    mut noted: Option<u64>,
+    lock: Option<&'a board_daemon::CredentialLock>,
+    settle_redactions: bool,
+    credential: impl Fn() -> (Option<ApiError>, Option<ApiError>),
+    deadline: tokio::time::Instant,
+) -> ReleaseDecision<'a> {
+    let past = || tokio::time::Instant::now() >= deadline;
+    let redacted =
+        |noted: Option<u64>| noted.is_some_and(|b| store.redaction_generation().started != b);
+    // A confirmed refusal or expiry comes before every other answer.
+    let refused_or = |other| credential().0.map_or(other, ReleaseDecision::Refused);
+    loop {
+        if past() {
+            return ReleaseDecision::DeadlineExceeded;
+        }
+        if let Some(watch) = visibility.iter().find(|watch| !watch.is_open()) {
+            let ended = tokio::time::timeout_at(deadline, watch.revoked()).await;
+            // A timeout polls its future first: an outcome that came past
+            // the deadline is no outcome.
+            if past() {
+                return ReleaseDecision::DeadlineExceeded;
+            }
+            if ended == Ok(true) {
+                return refused_or(ReleaseDecision::VisibilityChanged);
+            }
+            continue;
+        }
+        if let Some(before) = noted.filter(|_| redacted(noted)) {
+            if !settle_redactions {
+                return refused_or(ReleaseDecision::Redacted);
+            }
+            match unredacted_since(store, before, deadline).await {
+                Some(after) => noted = Some(after),
+                None if past() => return ReleaseDecision::DeadlineExceeded,
+                None => return refused_or(ReleaseDecision::Redacted),
+            }
+            continue;
+        }
+        let decision = match lock {
+            Some(lock) => {
+                let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+                let Some(decision) = lock.decide(left).await else {
+                    return ReleaseDecision::DeadlineExceeded;
+                };
+                Some(decision)
+            }
+            None => None,
+        };
+        // The final barrier: no await from here to the hand-off.
+        if past() {
+            return ReleaseDecision::DeadlineExceeded;
+        }
+        let (refused, pending) = credential();
+        if let Some(error) = refused.or(pending) {
+            return ReleaseDecision::Refused(error);
+        }
+        if redacted(noted) || visibility.iter().any(|watch| !watch.is_open()) {
+            drop(decision);
+            continue;
+        }
+        return ReleaseDecision::Allow(decision);
     }
-    // A reply that holds no stored data needs no redaction compare.
-    let overtaken =
-        generation.is_some_and(|generation| store.redaction_generation().started != generation);
-    let replay = matches!(
-        check,
-        LastCheck::Replay(_) | LastCheck::Mcp { replay: true, .. }
-    );
-    if overtaken && replay {
-        return Err(board_daemon::board::stored_result_gone());
+}
+
+/// The redaction generation to note in place of `noted` when no redacting
+/// write that began after `noted` committed. A write in progress is waited
+/// for, at most until `deadline`; `None` after a commit or past the
+/// deadline.
+async fn unredacted_since(
+    store: &dyn board_store::Store,
+    mut noted: u64,
+    deadline: tokio::time::Instant,
+) -> Option<u64> {
+    loop {
+        if tokio::time::Instant::now() >= deadline {
+            return None;
+        }
+        let generation = store.redaction_generation();
+        if generation.started == noted {
+            return Some(noted);
+        }
+        if generation.committed_since(noted) {
+            return None;
+        }
+        if generation.settled() {
+            noted = generation.finished;
+            continue;
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
     }
-    if let Some(pending) = pending {
-        return Err(pending);
-    }
-    let event_membership = match check {
-        LastCheck::HostedEvents { membership, .. } => Some(membership),
-        LastCheck::Mcp { membership, .. } => membership,
-        _ => None,
-    };
-    // No await from here: a grant end that began after the wait above
-    // counts as an end.
-    if event_membership.is_some_and(|watch| !watch.is_open()) {
-        return Err(ApiError::snapshot_required(
-            "board access changed; read a new snapshot",
-        ));
-    }
-    if overtaken {
-        return Err(ApiError::unavailable(
-            "a delete committed while the reply was prepared; send the request again",
-            true,
-        ));
-    }
-    Ok(())
 }
 
 /// The credential answers of a last check, final first: a confirmed
@@ -1072,6 +1235,13 @@ fn credential_answers(
         return (None, None);
     };
     match check {
+        // A first-run write checked its credential in its own transaction:
+        // only a confirmed refusal or expiry since withholds its reply.
+        LastCheck::Committed { .. } => (None, None),
+        LastCheck::Hosted {
+            redacted: Redacted::FirstRun(_),
+            ..
+        } => (credential_answers(&LastCheck::Credential, identity).0, None),
         LastCheck::Mcp { pending, .. } => {
             let (refused, retryable) = mcp::credential_answers(auth);
             (
@@ -1097,11 +1267,36 @@ fn credential_answers(
 /// can retry.
 const RPC_REDACTION_RUNS: u32 = 3;
 
-const fn reads_board_events(body: &RequestBody) -> bool {
-    matches!(
-        body,
-        RequestBody::EventsAfter(_) | RequestBody::Activity(_) | RequestBody::ItemHistory(_)
-    )
+/// The only hosted requests that hold no board data and so need no
+/// visibility watch: every other hosted read or reply registers one before
+/// it runs (fail closed).
+const fn is_unscoped_global(body: &RequestBody) -> bool {
+    first_run_unchecked(body)
+        || matches!(
+            body,
+            RequestBody::Whoami(_)
+                | RequestBody::DaemonStatus(_)
+                | RequestBody::GetSettings(_)
+                | RequestBody::InboxCounts(_)
+                | RequestBody::Shutdown(_)
+                | RequestBody::TestDelivery(_)
+        )
+}
+
+/// A watch on every grant of a hosted `actor`, on the agent itself and on
+/// every item move or delete on a board it reads, registered before its
+/// read; `None` for a local administrator or an unscoped `global` request.
+async fn watch_hosted(
+    board: &Board,
+    actor: &ActorRef,
+    global: bool,
+) -> Result<Option<Arc<board_store::ReadWatch>>, ApiError> {
+    let Some(agent) = board.hosted_read_member(actor).filter(|_| !global) else {
+        return Ok(None);
+    };
+    let scope = VisibilityScope::hosted(agent, Vec::new(), ItemVisibility::AllItemMoves);
+    let watch = board.store().watch_visibility(scope).await;
+    watch.map(Some).map_err(map_store_error)
 }
 
 async fn rpc(
@@ -1167,20 +1362,10 @@ async fn rpc(
     let (result, last) = loop {
         let generation = store.redaction_generation().finished;
         let actor = identity.actor();
-        let membership = if let Some(agent) = state
-            .board
-            .hosted_read_member(&actor)
-            .filter(|_| reads_board_events(&request.body))
-        {
-            match store
-                .watch_visibility(VisibilityScope::grants(agent, &[]))
-                .await
-            {
-                Ok(watch) => Some(watch),
-                Err(error) => return api_error(map_store_error(error)),
-            }
-        } else {
-            None
+        let global = is_unscoped_global(&request.body);
+        let membership = match watch_hosted(&state.board, &actor, global).await {
+            Ok(membership) => membership,
+            Err(error) => return api_error(error),
         };
         let surface = Some(client_surface(&headers));
         // The scope notes the generation at the request's own commits.
@@ -1205,24 +1390,38 @@ async fn rpc(
             gate.dispatched_held().await;
         }
         let reread = needs_credential_recheck(mutates, &result);
+        let hosted = |noted, redacted, fallback| {
+            LastCheck::hosted_or(membership.as_ref(), noted, redacted, fallback)
+        };
         // A first-run mutation's reply is checked against the generation at
         // its own commit; with none noted, against the one noted before the
         // dispatch (fail closed). ARCHITECTURE §5 "First-run mutation replies".
+        // A first-run `read_messages` reply holds message text: hosted, it is
+        // also checked against its visibility watch.
         let last = match &result {
             Ok(_) if shutdown => None,
             Ok(_) if probe => Some(LastCheck::Credential),
-            Ok(_) if reread && mutates => Some(LastCheck::Replay(generation)),
-            Ok(_) if reread => Some(membership.map_or(
-                LastCheck::Reply(generation),
-                |membership| LastCheck::HostedEvents {
-                    generation,
-                    membership,
-                },
+            Ok(_) if reread && mutates => Some(hosted(
+                generation,
+                Redacted::Replay,
+                LastCheck::Replay(generation),
             )),
-            Ok(_) if mutates && !first_run_unchecked(&request.body) => Some(LastCheck::Committed {
-                expected: note.expected().unwrap_or(generation),
-                method: request.body.name(),
-            }),
+            Ok(_) if reread => Some(hosted(
+                generation,
+                Redacted::Read,
+                LastCheck::Reply(generation),
+            )),
+            Ok(_) if mutates && !first_run_unchecked(&request.body) => {
+                let expected = note.expected().unwrap_or(generation);
+                let method = request.body.name();
+                let committed = LastCheck::Committed { expected, method };
+                Some(match request.body {
+                    RequestBody::ReadMessages(_) => {
+                        hosted(expected, Redacted::FirstRun(method), committed)
+                    }
+                    _ => committed,
+                })
+            }
             _ => None,
         };
         if reread && let Some(auth) = &identity.0 {
@@ -1312,6 +1511,10 @@ async fn upload_attachment(
     let mut reader = StreamReader::new(stream);
     let store = state.board.store();
     let generation = store.redaction_generation().finished;
+    let membership = match watch_hosted(&state.board, &actor, false).await {
+        Ok(membership) => membership,
+        Err(error) => return api_error(error),
+    };
     let (uploaded, note) = Box::pin(board_store::commit_note::scope(attachments.upload(
         request,
         &actor,
@@ -1334,7 +1537,12 @@ async fn upload_attachment(
                 if let Err(error) = state.board.still_valid(&authentication).await {
                     return api_error(error);
                 }
-                Some(LastCheck::Replay(generation))
+                Some(LastCheck::hosted_or(
+                    membership.as_ref(),
+                    generation,
+                    Redacted::Replay,
+                    LastCheck::Replay(generation),
+                ))
             } else {
                 // A first-run upload is a first-run mutation.
                 Some(LastCheck::Committed {
@@ -1422,11 +1630,26 @@ async fn download_attachment(
                     if let Some(gate) = &gate {
                         gate.at_body_read().await;
                     }
-                    // The watch wait comes first: the credential and expiry
-                    // checks read their state after its outcome.
-                    return grant.valid().await
-                        && authentication.refusal().is_none()
-                        && !mcp::expired(authentication.agent.expires_at);
+                    let Some(watch) = grant.watch.get() else {
+                        return false;
+                    };
+                    let deadline = tokio::time::Instant::now() + HOSTED_DECISION_BUDGET;
+                    let watches = [watch.as_ref()];
+                    let release = verify_before_release(
+                        store.as_ref(),
+                        &watches,
+                        None,
+                        Some(authentication.credential.as_ref()),
+                        false,
+                        || mcp::credential_answers(&authentication),
+                        deadline,
+                    );
+                    let ReleaseDecision::Allow(decision) = release.await else {
+                        return false;
+                    };
+                    // The decision ends here: never held across the hand-off.
+                    drop(decision);
+                    return true;
                 }
                 store.redaction_generation().started == generation
             }
@@ -1477,21 +1700,13 @@ struct DownloadGrant {
     watch: OnceLock<Arc<board_store::ReadWatch>>,
 }
 
-impl DownloadGrant {
-    /// Whether the checked access is open. A pending end of it is waited
-    /// for: its commit ends the download, its rollback lets it go on.
-    async fn valid(&self) -> bool {
-        match self.watch.get() {
-            Some(watch) => !watch.revoked().await,
-            None => false,
-        }
-    }
-}
-
+/// Registers the watch of a hosted download's grant, at most
+/// [`RPC_REDACTION_RUNS`] times and within `deadline`.
 async fn check_download_grant(
     state: &HttpState,
     auth: &Authenticated,
     grant: &DownloadGrant,
+    deadline: tokio::time::Instant,
 ) -> Result<(), ApiError> {
     let mut attachment = grant.initial.clone();
     let store = state.board.store();
@@ -1508,7 +1723,11 @@ async fn check_download_grant(
         if let Some(gate) = &state.egress {
             gate.row_held().await;
         }
-        if flag.revoked().await {
+        let revoked = tokio::time::timeout_at(deadline, flag.revoked()).await;
+        if tokio::time::Instant::now() >= deadline {
+            break;
+        }
+        if revoked != Ok(false) {
             continue;
         }
         let live = live?.value;

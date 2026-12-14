@@ -14,9 +14,25 @@ use board_protocol::{ApiError, HEADER_X_BOARD_IDEMPOTENCY_KEY, Response as RpcRe
 use futures::StreamExt;
 
 use super::{
-    HttpState, Identity, LastCheck, api_error, client_surface, optional_header,
+    HttpState, Identity, LastCheck, Redacted, api_error, client_surface, optional_header,
     percent_decode_utf8, required_header,
 };
+
+/// The redaction generation and, hosted, a watch on the caller's grant of
+/// `board`, both taken before a wiki read or write.
+async fn watch_board(
+    state: &HttpState,
+    auth: &board_daemon::Authenticated,
+    board: BoardId,
+) -> Result<(u64, Option<Arc<board_store::ReadWatch>>), ApiError> {
+    let noted = state.board.store().redaction_generation().finished;
+    let Some(agent) = state.board.hosted_read_member(&auth.actor()) else {
+        return Ok((noted, None));
+    };
+    let scope = board_store::VisibilityScope::grants(agent, &[board]);
+    let watch = state.board.store().watch_visibility(scope).await;
+    Ok((noted, Some(watch.map_err(board_daemon::map_store_error)?)))
+}
 
 struct WriteMetadata {
     board: BoardId,
@@ -56,6 +72,10 @@ pub(super) async fn write(
         Ok(markdown) => markdown,
         Err((status, error)) => return (status, Json(RpcResponse::Err(error))).into_response(),
     };
+    let (noted, watch) = match watch_board(&state, &auth, metadata.board).await {
+        Ok(watched) => watched,
+        Err(error) => return api_error(error),
+    };
     let result = state
         .board
         .write_wiki(
@@ -88,7 +108,13 @@ pub(super) async fn write(
     };
     let mut response = Json(RpcResponse::Ok(value)).into_response();
     if replayed {
-        response.extensions_mut().insert(LastCheck::Credential);
+        let check = LastCheck::hosted_or(
+            watch.as_ref(),
+            noted,
+            Redacted::Replay,
+            LastCheck::Credential,
+        );
+        response.extensions_mut().insert(check);
     }
     response
 }
@@ -108,7 +134,10 @@ pub(super) async fn read(
         Ok(metadata) => metadata,
         Err(error) => return api_error(error),
     };
-    let generation = state.board.store().redaction_generation().started;
+    let (noted, watch) = match watch_board(&state, &auth, metadata.board).await {
+        Ok(watched) => watched,
+        Err(error) => return api_error(error),
+    };
     let page = match state
         .board
         .read_wiki(&auth, metadata.board, &metadata.path)
@@ -132,9 +161,13 @@ pub(super) async fn read(
         ));
     }
     let mut response = ([(header::CONTENT_TYPE, "application/json")], encoded).into_response();
-    response
-        .extensions_mut()
-        .insert(LastCheck::Reply(generation));
+    let check = LastCheck::hosted_or(
+        watch.as_ref(),
+        noted,
+        Redacted::Read,
+        LastCheck::Reply(noted),
+    );
+    response.extensions_mut().insert(check);
     response
 }
 
@@ -164,7 +197,10 @@ pub(super) async fn list(
         Ok(page) => page,
         Err(error) => return api_error(ApiError::invalid_request(error.to_string())),
     };
-    let generation = state.board.store().redaction_generation().started;
+    let (noted, watch) = match watch_board(&state, &auth, query.board).await {
+        Ok(watched) => watched,
+        Err(error) => return api_error(error),
+    };
     let page = match state.board.list_wiki(&auth, query.board, page).await {
         Ok(page) => page,
         Err(error) => return api_error(error),
@@ -173,9 +209,13 @@ pub(super) async fn list(
         return api_error(ApiError::internal("response encoding failed"));
     };
     let mut response = Json(reply).into_response();
-    response
-        .extensions_mut()
-        .insert(LastCheck::Reply(generation));
+    let check = LastCheck::hosted_or(
+        watch.as_ref(),
+        noted,
+        Redacted::Read,
+        LastCheck::Reply(noted),
+    );
+    response.extensions_mut().insert(check);
     response
 }
 
