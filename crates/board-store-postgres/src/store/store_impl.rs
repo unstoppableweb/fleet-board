@@ -11,11 +11,10 @@ use async_trait::async_trait;
 use board_core::{
     ActivityQuery, ActivitySince, Agent, AgentId, AgentLookup, AgentPatch, AnswerWait, Attachment,
     AttachmentId, BlobDigest, Board, BoardId, BoardMember, BoardRef, BoardRole, BoardSlug,
-    BoardWatch, BoardWatchLevel, Comment, CommentBody, CommentId, CommentKind, Cursor,
-    DescriptionRevision, Event, Fingerprint, IdempotencyKey, ItemBoardMoved, ItemCard, ItemDetail,
-    ItemId, ItemKind, ItemRef, Label, LabelId, LabelRef, MentionListItem, NewAgent, Page,
-    PageRequest, ProjectId, RelationRecord, Status, StatusId, StatusMessage, StatusRef, StoreId,
-    Timestamp, TokenDigest,
+    BoardWatch, BoardWatchLevel, Comment, CommentBody, CommentId, Cursor, DescriptionRevision,
+    Event, Fingerprint, IdempotencyKey, ItemBoardMoved, ItemCard, ItemDetail, ItemId, ItemKind,
+    ItemRef, Label, LabelId, LabelRef, MentionListItem, NewAgent, Page, PageRequest, ProjectId,
+    RelationRecord, Status, StatusId, StatusMessage, StatusRef, StoreId, Timestamp, TokenDigest,
     input::{
         BoardPatch, ClaimItem, ClaimNext, ItemPatch, ItemQuery, LabelPatch, MarkDuplicate, MoveTo,
         NewBoard, NewItem, NewLabel, NewStatus, Precondition, ReleaseItem, SetOwner, StatusPatch,
@@ -502,6 +501,38 @@ impl Store for PgStore {
     #[rustfmt::skip]    async fn release_item(&self, ctx: &WriteCtx, item: ItemId, release: ReleaseItem, precondition: Precondition) -> Result<Written<ItemTransition>> { self.write(ctx, (item, release, precondition), items::release_item).await }
     #[rustfmt::skip]    async fn heartbeat_item(&self, ctx: &WriteCtx, item: ItemId) -> Result<Written<ItemCard>> { self.write(ctx, item, items::heartbeat_item).await }
 
+    #[rustfmt::skip]    async fn add_subscribers(&self, ctx: &WriteCtx, item: ItemId, agents: Vec<AgentId>, level: Option<board_core::SubscriptionLevel>, pre: Precondition) -> Result<Written<ItemCard>> { self.write(ctx, (item, agents, true, level, pre), items::change_subscribers).await }
+    #[rustfmt::skip]    async fn remove_subscribers(&self, ctx: &WriteCtx, item: ItemId, agents: Vec<AgentId>, pre: Precondition) -> Result<Written<ItemCard>> { self.write(ctx, (item, agents, false, None, pre), items::change_subscribers).await }
+    #[rustfmt::skip]    async fn set_subscription_level(&self, ctx: &WriteCtx, item: ItemId, agent: AgentId, level: board_core::SubscriptionLevel, pre: Precondition) -> Result<Written<ItemCard>> { self.write(ctx, (item, agent, level, pre), items::set_subscription_level).await }
+    #[rustfmt::skip]    async fn add_comment_with_options(&self, ctx: &WriteCtx, item: ItemId, body: CommentBody, options: CommentOptions) -> Result<Written<CommentAdded>> { self.write(ctx, (item, body, options), items::add_comment).await }
+    #[rustfmt::skip]    async fn get_comment(&self, comment: CommentId) -> Result<Comment> { self.read(move |c, _| items::comment(c, comment)).await }
+    #[rustfmt::skip]    async fn get_live_comment_body(&self, comment: CommentId) -> Result<Option<CommentBody>> { self.read(move |c, _| items::comment(c, comment).map(|comment| (!comment.is_deleted() && !comment.redacted).then_some(comment.body))).await }
+    // A hosted reader reads the comment and checks its item's current board
+    // in one snapshot; a comment on an item that it cannot see is missing.
+    async fn get_comment_for_member(&self, comment: CommentId, member: AgentId) -> Result<Comment> {
+        self.read(move |c, _| {
+            let found = items::comment(c, comment)?;
+            match items::member_item(c, &ItemRef::Id(found.item_id), member) {
+                Ok(_) => Ok(found),
+                Err(StoreError::NotFound { .. }) => Err(StoreError::NotFound { what: "comment" }),
+                Err(error) => Err(error),
+            }
+        })
+        .await
+    }
+    #[rustfmt::skip]    async fn list_comments(&self, item: ItemId, page: PageRequest) -> Result<Page<Comment>> { self.read(move |c, store| items::comments(c, store, (item, false, None), &page)).await }
+    #[rustfmt::skip]    async fn list_comments_newest_first(&self, item: ItemId, page: PageRequest) -> Result<Page<Comment>> { self.read(move |c, store| items::comments(c, store, (item, true, None), &page)).await }
+    #[rustfmt::skip]    async fn list_comments_for_member(&self, item: &ItemRef, page: PageRequest, newest_first: bool, member: AgentId) -> Result<Page<Comment>> { let item = item.clone(); self.read(move |c, store| { let id = items::member_item(c, &item, member)?; items::comments(c, store, (id, newest_first, Some(member)), &page) }).await }
+    #[rustfmt::skip]    async fn item_history(&self, item: ItemId, page: PageRequest) -> Result<Page<Event>> { self.read(move |c, store| items::history(c, store, (item, None, false, None), &page)).await }
+    #[rustfmt::skip]    async fn item_history_since(&self, item: ItemId, since: Option<ActivitySince>, page: PageRequest) -> Result<Page<Event>> { self.read(move |c, store| items::history(c, store, (item, since, false, None), &page)).await }
+    #[rustfmt::skip]    async fn item_history_newest_first(&self, item: ItemId, since: Option<ActivitySince>, page: PageRequest) -> Result<Page<Event>> { self.read(move |c, store| items::history(c, store, (item, since, true, None), &page)).await }
+    // Hosted event reads have the page budget, as in the SQLite store.
+    #[rustfmt::skip]    async fn item_history_for_member(&self, item: ItemId, since: Option<ActivitySince>, page: PageRequest, newest_first: bool, member: AgentId) -> Result<Page<Event>> { let budget = Duration::from_millis(board_core::limits::QUERY_PAGE_BUDGET_MS); self.lease(Some(budget), move |c, store| items::history(c, store, (item, since, newest_first, Some(member)), &page)).await }
+    #[rustfmt::skip]    async fn activity(&self, query: ActivityQuery, page: PageRequest) -> Result<Page<Event>> { self.read(move |c, store| items::activity(c, store, (query, None), &page)).await }
+    #[rustfmt::skip]    async fn activity_for_member(&self, query: ActivityQuery, page: PageRequest, member: AgentId) -> Result<Page<Event>> { let budget = Duration::from_millis(board_core::limits::QUERY_PAGE_BUDGET_MS); self.lease(Some(budget), move |c, store| items::activity(c, store, (query, Some(member)), &page)).await }
+    #[rustfmt::skip]    async fn mentions_of(&self, agent: AgentId, page: PageRequest) -> Result<Page<MentionListItem>> { self.read(move |c, store| items::mentions_of(c, store, (agent, None), &page)).await }
+    #[rustfmt::skip]    async fn mentions_of_for_member(&self, agent: AgentId, page: PageRequest, member: AgentId) -> Result<Page<MentionListItem>> { self.read(move |c, store| items::mentions_of(c, store, (agent, Some(member)), &page)).await }
+
     // Cross-board moves are not in this backend.
     #[rustfmt::skip]    async fn move_item_board(&self, _ctx: &WriteCtx, _item: ItemId, _to_board: BoardId, _status: Option<StatusRef>, _project: Option<ProjectId>, _message: Option<StatusMessage>, _precondition: Precondition, _attachment_quota_bytes: u64) -> Result<Written<ItemBoardMoved>> { Err(deferred("move_item_board")) }
     // Item and board deletes redact stored text in place (events, keyed
@@ -534,14 +565,11 @@ impl Store for PgStore {
     #[rustfmt::skip]    async fn repoint_fleet_channel(&self, _ctx: &WriteCtx, _agent: AgentId, _channel: String, _session: String) -> Result<Written<Agent>> { Err(deferred("repoint_fleet_channel")) }
     #[rustfmt::skip]    async fn accept_fleet_repoint(&self, _agent: AgentId, _channel: String, _pending_session: String, _now: Timestamp) -> Result<bool> { Err(deferred("accept_fleet_repoint")) }
     #[rustfmt::skip]    async fn refuse_fleet_repoint(&self, _agent: AgentId, _channel: String, _pending_session: String, _reason: board_core::RepointRefusedReason, _now: Timestamp) -> Result<bool> { Err(deferred("refuse_fleet_repoint")) }
-    #[rustfmt::skip]    async fn add_subscribers(&self, _ctx: &WriteCtx, _item: ItemId, _agents: Vec<AgentId>, _level: Option<board_core::SubscriptionLevel>, _pre: Precondition) -> Result<Written<ItemCard>> { Err(deferred("add_subscribers")) }
-    #[rustfmt::skip]    async fn set_subscription_level(&self, _ctx: &WriteCtx, _item: ItemId, _agent: AgentId, _level: board_core::SubscriptionLevel, _pre: Precondition) -> Result<Written<ItemCard>> { Err(deferred("set_subscription_level")) }
     #[rustfmt::skip]    async fn set_waiting(&self, _ctx: &WriteCtx, _item: ItemId, _waiting: board_core::SetWaiting, _pre: Precondition) -> Result<Written<ItemCard>> { Err(deferred("set_waiting")) }
     #[rustfmt::skip]    async fn clear_waiting(&self, _ctx: &WriteCtx, _item: ItemId, _expected: Option<board_core::WaitId>, _pre: Precondition) -> Result<Written<ItemCard>> { Err(deferred("clear_waiting")) }
     #[rustfmt::skip]    async fn reactivate_wait(&self, _ctx: &WriteCtx, _item: ItemId, _expected: Option<board_core::WaitId>, _pre: Precondition) -> Result<Written<ItemCard>> { Err(deferred("reactivate_wait")) }
     #[rustfmt::skip]    async fn get_wait(&self, _item: ItemId) -> Result<board_core::WaitRead> { Err(deferred("get_wait")) }
     #[rustfmt::skip]    async fn answer_wait(&self, _ctx: &WriteCtx, _item: ItemId, _answer: AnswerWait, _pre: Precondition) -> Result<Written<WaitAnswered>> { Err(deferred("answer_wait")) }
-    #[rustfmt::skip]    async fn remove_subscribers(&self, _ctx: &WriteCtx, _item: ItemId, _agents: Vec<AgentId>, _pre: Precondition) -> Result<Written<ItemCard>> { Err(deferred("remove_subscribers")) }
     #[rustfmt::skip]    async fn mark_duplicate(&self, _ctx: &WriteCtx, _item: ItemId, _of: ItemId, _options: MarkDuplicate) -> Result<Written<MarkDuplicateResult>> { Err(deferred("mark_duplicate")) }
     #[rustfmt::skip]    async fn relate_items(&self, _ctx: &WriteCtx, _a: ItemId, _b: ItemId) -> Result<Written<RelationRecord>> { Err(deferred("relate_items")) }
     #[rustfmt::skip]    async fn unrelate_items(&self, _ctx: &WriteCtx, _a: ItemId, _b: ItemId) -> Result<Written<Option<RelationRecord>>> { Err(deferred("unrelate_items")) }
@@ -554,14 +582,6 @@ impl Store for PgStore {
     #[rustfmt::skip]    async fn query_groups_in_scope(&self, _scope: CatalogQuery, _resolve: GroupResolver, _page: PageRequest) -> Result<board_core::filter::GroupedPage, ScopedQueryError> { Err(deferred("query_groups_in_scope").into()) }
     #[rustfmt::skip]    async fn facet_counts_in_scope(&self, _scope: CatalogQuery, _resolve: FacetResolver) -> Result<board_core::filter::FacetCounts, ScopedQueryError> { Err(deferred("facet_counts_in_scope").into()) }
     #[rustfmt::skip]    async fn filter_catalog(&self, _query: CatalogQuery) -> Result<ScopeCatalog> { Err(deferred("filter_catalog")) }
-    #[rustfmt::skip]    async fn mentions_of(&self, _agent: AgentId, _page: PageRequest) -> Result<Page<MentionListItem>> { Err(deferred("mentions_of")) }
-    #[rustfmt::skip]    async fn item_history(&self, _item: ItemId, _page: PageRequest) -> Result<Page<Event>> { Err(deferred("item_history")) }
-    #[rustfmt::skip]    async fn item_history_since(&self, _item: ItemId, _since: Option<ActivitySince>, _page: PageRequest) -> Result<Page<Event>> { Err(deferred("item_history_since")) }
-    #[rustfmt::skip]    async fn item_history_newest_first(&self, _item: ItemId, _since: Option<ActivitySince>, _page: PageRequest) -> Result<Page<Event>> { Err(deferred("item_history_newest_first")) }
-    #[rustfmt::skip]    async fn activity(&self, _query: ActivityQuery, _page: PageRequest) -> Result<Page<Event>> { Err(deferred("activity")) }
-    #[rustfmt::skip]    async fn add_comment(&self, _ctx: &WriteCtx, _item: ItemId, _body: CommentBody, _kind: CommentKind, _reply_to: Option<CommentId>, _pre: Precondition) -> Result<Written<CommentAdded>> { Err(deferred("add_comment")) }
-    #[rustfmt::skip]    async fn list_comments(&self, _item: ItemId, _page: PageRequest) -> Result<Page<Comment>> { Err(deferred("list_comments")) }
-    #[rustfmt::skip]    async fn list_comments_newest_first(&self, _item: ItemId, _page: PageRequest) -> Result<Page<Comment>> { Err(deferred("list_comments_newest_first")) }
     #[rustfmt::skip]    async fn add_attachment(&self, _ctx: &WriteCtx, _new: NewAttachment) -> Result<Written<Attachment>> { Err(deferred("add_attachment")) }
     #[rustfmt::skip]    async fn delete_attachment(&self, _ctx: &WriteCtx, _attachment: AttachmentId, _if_owner: Option<Option<AgentId>>) -> Result<Written<Attachment>> { Err(deferred("delete_attachment")) }
     #[rustfmt::skip]    async fn list_attachments(&self, _item: ItemId, _comment: Option<CommentId>, _page: PageRequest) -> Result<Page<Attachment>> { Err(deferred("list_attachments")) }
@@ -570,9 +590,6 @@ impl Store for PgStore {
     #[rustfmt::skip]    async fn attachment_keys_referenced(&self, _keys: &[String]) -> Result<BTreeSet<String>> { Err(deferred("attachment_keys_referenced")) }
     #[rustfmt::skip]    async fn attachment_admission(&self, _item: ItemId, _comment: Option<CommentId>, _agent: AgentId) -> Result<AttachmentAdmission> { Err(deferred("attachment_admission")) }
     #[rustfmt::skip]    async fn attachment_bytes_total(&self) -> Result<u64> { Err(deferred("attachment_bytes_total")) }
-    #[rustfmt::skip]    async fn add_comment_with_options(&self, _ctx: &WriteCtx, _item: ItemId, _body: CommentBody, _options: CommentOptions) -> Result<Written<CommentAdded>> { Err(deferred("add_comment_with_options")) }
-    #[rustfmt::skip]    async fn get_comment(&self, _comment: CommentId) -> Result<Comment> { Err(deferred("get_comment")) }
-    #[rustfmt::skip]    async fn get_live_comment_body(&self, _comment: CommentId) -> Result<Option<CommentBody>> { Err(deferred("get_live_comment_body")) }
     #[rustfmt::skip]    async fn backup(&self, _dest: &Path) -> Result<Vec<BlobDigest>> { Err(deferred("backup")) }
 }
 

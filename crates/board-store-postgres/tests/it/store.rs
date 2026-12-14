@@ -104,6 +104,14 @@ mod items {
         label_membership_counter_races_contract, member_item_statuses_contract,
         open_child_count_races_contract, pagination_board_contract, snapshot_read_race_contract,
         stale_credential_writes_contract, unresolved_mentions_contract,
+        // Comments, subscribers, history, activity and mentions.
+        activity_paging_filters_and_scope_contract, bounds_contract, done_claim_reopen_contract,
+        history_keyed_replay_race_contract, identity_attribution_contract,
+        if_owner_handoff_race_contract, item_history_since_cursor_contract,
+        move_rerank_old_rank_contract, newest_first_contract,
+        optional_history_fields_compatibility_contract, owner_and_subscriber_history_contract,
+        owner_transitions_and_release_contract, precondition_and_retry_races_contract,
+        set_owner_to_self_race_contract, write_surface_contract,
     }
 }
 
@@ -1083,5 +1091,568 @@ mod parents {
             assert!(matches!(missing, Err(StoreError::NotFound { what: "parent item" })), "{missing:?}");
             Ok::<_, Box<dyn Error>>(())
         })
+    }
+}
+
+/// Comments, subscribers, history, activity and mentions: a hosted read
+/// checks the item's current board in its snapshot and keeps database
+/// errors, a hosted write checks its item and replays only while the
+/// grant holds, and writes from two pools keep one count, one subscriber
+/// set and the child rows of the item.
+mod comments {
+    use std::{collections::BTreeSet, error::Error, sync::Arc};
+
+    use board_core::{
+        ActivityQuery, ActivityScope, AgentLookup, BoardRole, CommentBody, CommentKind,
+        ConflictReason, EventBody, EventKind, Fingerprint, IdempotencyKey, ItemRef, PageRequest,
+        SubscriptionLevel, UnresolvedMentionReason, input::Precondition,
+    };
+    use board_store::{
+        CommentOptions, ForbiddenReason, Idempotency, StoreError, WriteCtx,
+        write_scope::{Target, run},
+    };
+    use board_store_postgres::conformance_store;
+    use serde_json::json;
+
+    use super::{
+        fixtures::{agent, input},
+        items::{runtime, workspace},
+        rerank::child_rows,
+    };
+    use crate::harness::TestResult;
+
+    fn body(text: &str) -> Result<CommentBody, StoreError> {
+        CommentBody::parse(text).map_err(|e| StoreError::Invalid(e.to_string()))
+    }
+
+    fn missing<T>(result: &Result<T, StoreError>, what: &str) -> bool {
+        matches!(result, Err(StoreError::NotFound { what: found }) if *found == what)
+    }
+
+    fn keyed(ctx: &WriteCtx, key: &str, method: &str, byte: u8) -> Result<WriteCtx, StoreError> {
+        let key = IdempotencyKey::parse(key).map_err(|e| StoreError::Invalid(e.to_string()))?;
+        let fingerprint = Fingerprint::from_bytes([byte; 32]);
+        #[rustfmt::skip]
+        let idempotency = Some(Idempotency { key, method: method.into(), fingerprint });
+        Ok(WriteCtx {
+            idempotency,
+            ..ctx.clone()
+        })
+    }
+
+    fn scope(scope: ActivityScope) -> ActivityQuery {
+        ActivityQuery {
+            scope,
+            kinds: Vec::new(),
+            since: None,
+        }
+    }
+
+    /// A member reads a comment, its item's comments, history, activity and
+    /// mentions; an outsider and a member of the item's former board see
+    /// none of them; a new member sees only the events of its own board;
+    /// and a failed membership read is an error, not a missing item.
+    #[test]
+    fn member_reads_follow_the_current_board() -> TestResult {
+        let workspace = workspace()?;
+        let store = conformance_store(&workspace.runtime_config(), &workspace.schema, None)?;
+        let runtime = runtime()?;
+        let first = PageRequest::first;
+        let (item, comment, one, two, owner, reader) = runtime.block_on(async {
+            let (owner, reader, outsider) = (
+                agent(&store, "reads-owner", 91).await?,
+                agent(&store, "reads-member", 92).await?,
+                agent(&store, "reads-outsider", 93).await?,
+            );
+            let (rid, oid) = (
+                reader.actor.id().ok_or("id")?,
+                outsider.actor.id().ok_or("id")?,
+            );
+            let board = |slug: &str| {
+                input::<board_core::input::NewBoard>(json!({ "slug": slug, "name": slug }))
+            };
+            let one = store
+                .create_board(&owner, board("reads-one")?)
+                .await?
+                .value
+                .board
+                .id;
+            let two = store
+                .create_board(&owner, board("reads-two")?)
+                .await?
+                .value
+                .board
+                .id;
+            store
+                .add_member(&owner, one, AgentLookup::Id(rid), None)
+                .await?;
+            let new =
+                json!({ "board": one, "kind": "task", "title": "reads", "creator_level": "none" });
+            let item = store
+                .create_item(&owner, input(new)?, None)
+                .await?
+                .value
+                .item
+                .id;
+            let none = Precondition::default();
+            let comment = store
+                .add_comment(
+                    &owner,
+                    item,
+                    body("for @reads-member")?,
+                    CommentKind::Comment,
+                    None,
+                    none,
+                )
+                .await?
+                .value
+                .comment
+                .id;
+            assert_eq!(
+                store.get_comment_for_member(comment, rid).await?,
+                store.get_comment(comment).await?
+            );
+            for newest in [false, true] {
+                let comments = store
+                    .list_comments_for_member(&ItemRef::Id(item), first(), newest, rid)
+                    .await?;
+                assert_eq!(comments.items.len(), 1);
+                let history = store
+                    .item_history_for_member(item, None, first(), newest, rid)
+                    .await?;
+                assert_eq!(
+                    history.items.len(),
+                    store.item_history(item, first()).await?.items.len()
+                );
+            }
+            let on_board = scope(ActivityScope::Board(one));
+            assert_ne!(
+                store
+                    .activity_for_member(on_board.clone(), first(), rid)
+                    .await?
+                    .items
+                    .len(),
+                0
+            );
+            assert_eq!(
+                store
+                    .mentions_of_for_member(rid, first(), rid)
+                    .await?
+                    .items
+                    .len(),
+                1
+            );
+            assert!(missing(
+                &store.get_comment_for_member(comment, oid).await,
+                "comment"
+            ));
+            let listed = store
+                .list_comments_for_member(&ItemRef::Id(item), first(), false, oid)
+                .await;
+            let history = store
+                .item_history_for_member(item, None, first(), true, oid)
+                .await;
+            let activity = store
+                .activity_for_member(scope(ActivityScope::Item(item)), first(), oid)
+                .await;
+            assert!(
+                missing(&listed, "item") && missing(&history, "item") && missing(&activity, "item")
+            );
+            assert!(missing(
+                &store.activity_for_member(on_board, first(), oid).await,
+                "board"
+            ));
+            assert_eq!(
+                store
+                    .mentions_of_for_member(rid, first(), oid)
+                    .await?
+                    .items
+                    .len(),
+                0
+            );
+            Ok::<_, Box<dyn Error>>((item, comment, one, two, owner, rid))
+        })?;
+        // The item goes to a board that the reader does not hold.
+        let s = &workspace.schema;
+        let mut admin = workspace.admin()?;
+        let relocate = format!(
+            "UPDATE {s}.items SET board_id=$2,\
+             card=jsonb_set(card::jsonb,'{{board_id}}',to_jsonb($2::text))::text,\
+             data=jsonb_set(data::jsonb,'{{board_id}}',to_jsonb($2::text))::text WHERE id=$1"
+        );
+        admin.execute(&relocate, &[&item.to_string(), &two.to_string()])?;
+        runtime.block_on(async {
+            assert!(missing(
+                &store.get_comment_for_member(comment, reader).await,
+                "comment"
+            ));
+            let listed = store
+                .list_comments_for_member(&ItemRef::Id(item), first(), true, reader)
+                .await;
+            let history = store
+                .item_history_for_member(item, None, first(), false, reader)
+                .await;
+            let activity = store
+                .activity_for_member(scope(ActivityScope::Item(item)), first(), reader)
+                .await;
+            assert!(
+                missing(&listed, "item") && missing(&history, "item") && missing(&activity, "item")
+            );
+            assert_eq!(
+                store
+                    .mentions_of_for_member(reader, first(), reader)
+                    .await?
+                    .items
+                    .len(),
+                0
+            );
+            // A member of the new board only sees the events of that board.
+            let local = WriteCtx {
+                actor: board_core::ActorRef::LocalAdmin,
+                ..owner.clone()
+            };
+            store
+                .add_member(&local, two, AgentLookup::Id(reader), None)
+                .await?;
+            store
+                .remove_member(&local, one, AgentLookup::Id(reader), false)
+                .await?;
+            let none = Precondition::default();
+            let added = store
+                .add_comment(
+                    &owner,
+                    item,
+                    body("on two")?,
+                    CommentKind::Comment,
+                    None,
+                    none,
+                )
+                .await?;
+            let seq = added.events.first().ok_or("event")?.seq;
+            for newest in [false, true] {
+                let page = store
+                    .item_history_for_member(item, None, first(), newest, reader)
+                    .await?;
+                assert_eq!(
+                    page.items.iter().map(|e| e.seq).collect::<Vec<_>>(),
+                    vec![seq]
+                );
+            }
+            let page = store
+                .activity_for_member(scope(ActivityScope::Item(item)), first(), reader)
+                .await?;
+            assert_eq!(
+                page.items.iter().map(|e| e.seq).collect::<Vec<_>>(),
+                vec![seq]
+            );
+            assert_eq!(
+                store
+                    .list_comments_for_member(&ItemRef::Id(item), first(), false, reader)
+                    .await?
+                    .items
+                    .len(),
+                2
+            );
+            Ok::<_, Box<dyn Error>>(())
+        })?;
+        admin.batch_execute(&format!(
+            "CREATE FUNCTION {s}.boom() RETURNS bool LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'boom'; END $$; \
+             ALTER TABLE {s}.board_members ENABLE ROW LEVEL SECURITY; \
+             CREATE POLICY boom ON {s}.board_members USING (board_id <> '{two}' OR {s}.boom())"
+        ))?;
+        runtime.block_on(async {
+            let failed = [
+                store
+                    .get_comment_for_member(comment, reader)
+                    .await
+                    .map(drop),
+                store
+                    .list_comments_for_member(&ItemRef::Id(item), first(), false, reader)
+                    .await
+                    .map(drop),
+                store
+                    .item_history_for_member(item, None, first(), true, reader)
+                    .await
+                    .map(drop),
+                store
+                    .activity_for_member(scope(ActivityScope::Item(item)), first(), reader)
+                    .await
+                    .map(drop),
+                store
+                    .activity_for_member(scope(ActivityScope::Board(two)), first(), reader)
+                    .await
+                    .map(drop),
+                store
+                    .mentions_of_for_member(reader, first(), reader)
+                    .await
+                    .map(drop),
+            ];
+            assert!(
+                failed
+                    .iter()
+                    .all(|r| matches!(r, Err(StoreError::Internal(_)))),
+                "{failed:?}"
+            );
+        });
+        Ok(())
+    }
+
+    /// Hosted comment and subscriber writes: an outsider sees a missing
+    /// item, a member's refusals keep their reason, mentions follow the
+    /// member rule, and a keyed result replays only while the board grant
+    /// (and the admin grant that enrolled a subscriber) holds.
+    #[test]
+    fn hosted_comment_and_subscriber_writes() -> TestResult {
+        let workspace = workspace()?;
+        let store = conformance_store(&workspace.runtime_config(), &workspace.schema, None)?;
+        runtime()?.block_on(async {
+            let (owner, editor, outsider, target) = (agent(&store, "hc-owner", 94).await?, agent(&store, "hc-editor", 95).await?, agent(&store, "hc-outsider", 96).await?, agent(&store, "hc-target", 97).await?);
+            let (eid, oid, tid) = (editor.actor.id().ok_or("id")?, outsider.actor.id().ok_or("id")?, target.actor.id().ok_or("id")?);
+            let board = store.create_board(&owner, input(json!({ "slug": "hc-items", "name": "hc" }))?).await?.value.board.id;
+            store.add_member(&owner, board, AgentLookup::Id(eid), Some(BoardRole::Member)).await?;
+            let task = |board, title: &str| input::<board_core::input::NewItem>(json!({ "board": board, "kind": "task", "title": title, "creator_level": "none" }));
+            let item = store.create_item(&owner, task(board, "a")?, None).await?.value.item.id;
+            let other = store.create_item(&owner, task(board, "b")?, None).await?.value.item.id;
+            let elsewhere = store.create_board(&outsider, input(json!({ "slug": "hc-other", "name": "other" }))?).await?.value.board.id;
+            let theirs = store.create_item(&outsider, task(elsewhere, "c")?, None).await?.value.item.id;
+            let none = Precondition::default();
+            let root = store.add_comment(&owner, other, body("root")?, CommentKind::Comment, None, none).await?.value.comment.id;
+            let local = WriteCtx { actor: board_core::ActorRef::LocalAdmin, ..owner.clone() };
+            store.set_admin_grants_only(true);
+            let at = |id| Target::Item(ItemRef::Id(id), None);
+            for scope in [at(item), at(theirs)] {
+                let s = || scope.clone();
+                let refused = [
+                    run(oid, "add_comment", s(), store.add_comment(&outsider, item, body("x")?, CommentKind::Comment, None, none)).await.map(drop),
+                    run(oid, "add_subscribers", s(), store.add_subscribers(&outsider, item, vec![oid], None, none)).await.map(drop),
+                    run(oid, "remove_subscribers", s(), store.remove_subscribers(&outsider, item, vec![oid], none)).await.map(drop),
+                    run(oid, "set_subscription_level", s(), store.set_subscription_level(&outsider, item, oid, SubscriptionLevel::All, none)).await.map(drop),
+                ];
+                assert!(refused.iter().all(|r| missing(r, "item")), "{refused:?}");
+            }
+            // A subscriber outside the board needs a board admin to join it,
+            // and a reply names a root comment of the same item.
+            let refused = run(eid, "add_subscribers", at(item), store.add_subscribers(&editor, item, vec![tid], None, none)).await;
+            assert!(matches!(refused, Err(StoreError::Forbidden(ForbiddenReason::AdminRequired { board: b })) if b == board), "{refused:?}");
+            let reply = CommentOptions { reply_to: Some(root), ..CommentOptions::default() };
+            let refused = run(eid, "add_comment", at(item), store.add_comment_with_options(&editor, item, body("reply")?, reply)).await;
+            assert!(matches!(&refused, Err(StoreError::Invalid(text)) if text.contains("another item")), "{refused:?}");
+            // An unknown handle is plain text. With mentions for members only,
+            // an agent outside the board is mentioned and not subscribed.
+            let members_only = CommentOptions { mentions_members_only: true, ..CommentOptions::default() };
+            let text = || body("ping @hc-target and @hc-nobody");
+            let ctx = keyed(&editor, "hc-comment", "add_comment", 1)?;
+            let written = run(eid, "add_comment", at(item), store.add_comment_with_options(&ctx, item, text()?, members_only)).await?;
+            let again = run(eid, "add_comment", at(item), store.add_comment_with_options(&ctx, item, text()?, members_only)).await?;
+            assert!(!written.replayed && again.replayed && again.value.comment.id == written.value.comment.id);
+            let mentions = &written.value.mentions;
+            assert_eq!(mentions.mentioned.iter().map(|a| a.id).collect::<Vec<_>>(), vec![tid]);
+            assert!(matches!(&mentions.unresolved_mentions[..], [m] if m.name.as_str() == "hc-nobody" && m.reason == UnresolvedMentionReason::Unknown), "{mentions:?}");
+            assert!(!store.get_item(item).await?.value.card.subscriber_ids.contains(&tid));
+            assert_eq!(store.mentions_of(tid, PageRequest::first()).await?.items.len(), 1);
+            let other_key = keyed(&editor, "hc-comment", "add_comment", 2)?;
+            let reused = run(eid, "add_comment", at(item), store.add_comment_with_options(&other_key, item, body("other")?, members_only)).await;
+            assert!(matches!(reused, Err(StoreError::Conflict(ConflictReason::IdempotencyKeyReused))), "{reused:?}");
+            // A board admin enrolls the subscriber; its keyed replay needs
+            // that admin grant again.
+            store.set_member_role(&local, board, AgentLookup::Id(eid), BoardRole::Admin).await?;
+            let subscribe = keyed(&editor, "hc-subscribe", "add_subscribers", 3)?;
+            let added = run(eid, "add_subscribers", at(item), store.add_subscribers(&subscribe, item, vec![tid], None, none)).await?;
+            let kinds: Vec<EventKind> = added.events.iter().map(|e| e.body.kind()).collect();
+            assert_eq!(kinds, [EventKind::MemberJoined, EventKind::ItemUpdated, EventKind::SubscribersChanged]);
+            assert!(run(eid, "add_subscribers", at(item), store.add_subscribers(&subscribe, item, vec![tid], None, none)).await?.replayed);
+            store.set_member_role(&local, board, AgentLookup::Id(eid), BoardRole::Member).await?;
+            let refused = run(eid, "add_subscribers", at(item), store.add_subscribers(&subscribe, item, vec![tid], None, none)).await;
+            assert!(matches!(refused, Err(StoreError::Forbidden(ForbiddenReason::AdminRequired { .. }))), "{refused:?}");
+            // A member changes a level and removes a subscriber; once the
+            // grant is gone no keyed result replays.
+            let level = keyed(&editor, "hc-level", "set_subscription_level", 4)?;
+            let set = run(eid, "set_subscription_level", at(item), store.set_subscription_level(&level, item, tid, SubscriptionLevel::All, none)).await?;
+            assert!(matches!(&set.events[..], [e] if e.body.kind() == EventKind::ItemUpdated));
+            let unsubscribe = keyed(&editor, "hc-unsubscribe", "remove_subscribers", 5)?;
+            let removed = run(eid, "remove_subscribers", at(item), store.remove_subscribers(&unsubscribe, item, vec![tid], none)).await?;
+            assert!(!removed.value.subscriber_ids.contains(&tid) && removed.value.version == set.value.version + 1);
+            store.remove_member(&local, board, AgentLookup::Id(eid), false).await?;
+            let refused = [
+                run(eid, "add_comment", at(item), store.add_comment_with_options(&ctx, item, text()?, members_only)).await.map(drop),
+                run(eid, "set_subscription_level", at(item), store.set_subscription_level(&level, item, tid, SubscriptionLevel::All, none)).await.map(drop),
+                run(eid, "remove_subscribers", at(item), store.remove_subscribers(&unsubscribe, item, vec![tid], none)).await.map(drop),
+            ];
+            assert!(refused.iter().all(|r| matches!(r, Err(StoreError::NotFound { .. }))), "{refused:?}");
+            store.set_admin_grants_only(false);
+            Ok::<_, Box<dyn Error>>(())
+        })
+    }
+
+    /// Comments from two pools count once each in event order and change no
+    /// item version or child row; subscriber writes from two pools each take
+    /// a version, write only subscriber rows, and one of two writes with one
+    /// `if_version` lands.
+    #[test]
+    fn comment_and_subscriber_writes_across_pools() -> TestResult {
+        let workspace = workspace()?;
+        let config = workspace.runtime_config();
+        let left = conformance_store(&config, &workspace.schema, None)?;
+        let right = conformance_store(&config, &workspace.schema, Some(left.store_id()))?;
+        let runtime = runtime()?;
+        let (item, version, alice, bob) = runtime.block_on(async {
+            let (alice, bob) = (
+                agent(&left, "pool-note-left", 101).await?,
+                agent(&right, "pool-note-right", 102).await?,
+            );
+            let board = left
+                .create_board(
+                    &alice,
+                    input(json!({ "slug": "pool-notes", "name": "notes" }))?,
+                )
+                .await?
+                .value
+                .board
+                .id;
+            right.join_board(&bob, board).await?;
+            let new = json!({
+                "board": board, "kind": "task", "title": "notes", "creator_level": "none",
+                "labels": ["kept"], "create_missing": true, "fields": { "team": "core" },
+                "links": [{ "kind": "url", "target": "https://example.invalid/kept" }],
+                "pull_requests": ["acme/repo#9"], "subscribers": [bob.actor.id()],
+            });
+            let card = left
+                .create_item(&alice, input(new)?, None)
+                .await?
+                .value
+                .item;
+            Ok::<_, Box<dyn Error>>((card.id, card.version, alice, bob))
+        })?;
+        let mut admin = workspace.admin()?;
+        let before = child_rows(&mut admin, &workspace.schema, &item.to_string())?;
+        let all = || PageRequest {
+            limit: 100,
+            after: None,
+        };
+        runtime.block_on(async {
+            let mut jobs = tokio::task::JoinSet::new();
+            for index in 0..12 {
+                let (store, ctx) = if index % 2 == 0 {
+                    (Arc::clone(&left), alice.clone())
+                } else {
+                    (Arc::clone(&right), bob.clone())
+                };
+                jobs.spawn(async move {
+                    let text = body(&format!("note {index}"))?;
+                    let written = store
+                        .add_comment(
+                            &ctx,
+                            item,
+                            text,
+                            CommentKind::Comment,
+                            None,
+                            Precondition::default(),
+                        )
+                        .await?;
+                    Ok::<_, StoreError>(written.value.comment_count)
+                });
+            }
+            let mut counts = Vec::new();
+            while let Some(count) = jobs.join_next().await {
+                counts.push(count??);
+            }
+            counts.sort_unstable();
+            assert_eq!(counts, (1..=12).collect::<Vec<u64>>());
+            let card = left.get_item(item).await?.value.card;
+            assert_eq!((card.comment_count, card.version), (12, version));
+            let logged: Vec<u64> = right
+                .item_history(item, all())
+                .await?
+                .items
+                .iter()
+                .filter_map(|e| match e.body {
+                    EventBody::CommentAdded { comment_count, .. } => Some(comment_count),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(logged, (1..=12).collect::<Vec<u64>>());
+            assert_eq!(
+                left.list_comments_newest_first(item, all())
+                    .await?
+                    .items
+                    .len(),
+                12
+            );
+            Ok::<_, Box<dyn Error>>(())
+        })?;
+        assert_eq!(
+            child_rows(&mut admin, &workspace.schema, &item.to_string())?,
+            before
+        );
+        runtime.block_on(async {
+            let (carol, dave) = (
+                agent(&left, "pool-sub-one", 103).await?,
+                agent(&right, "pool-sub-two", 104).await?,
+            );
+            let (cid, did) = (carol.actor.id().ok_or("id")?, dave.actor.id().ok_or("id")?);
+            let none = Precondition::default();
+            let (one, two) = tokio::join!(
+                left.add_subscribers(&alice, item, vec![cid], None, none),
+                right.add_subscribers(&bob, item, vec![did], None, none)
+            );
+            let mut versions = [one?.value.version, two?.value.version];
+            versions.sort_unstable();
+            assert_eq!(versions, [version + 1, version + 2]);
+            let ids: BTreeSet<_> = left
+                .get_item(item)
+                .await?
+                .value
+                .card
+                .subscriber_ids
+                .into_iter()
+                .collect();
+            assert!(ids.contains(&cid) && ids.contains(&did), "{ids:?}");
+            let (gone, level) = tokio::join!(
+                left.remove_subscribers(&alice, item, vec![cid], none),
+                right.set_subscription_level(&bob, item, did, SubscriptionLevel::All, none)
+            );
+            let (gone, level) = (gone?.value.version, level?.value.version);
+            assert_eq!(gone.max(level), version + 4);
+            let detail = right.get_item(item).await?.value;
+            let found = detail
+                .subscribers
+                .iter()
+                .find(|s| s.agent.id == did)
+                .map(|s| s.level);
+            assert!(
+                !detail.card.subscriber_ids.contains(&cid) && found == Some(SubscriptionLevel::All)
+            );
+            let pre = Precondition {
+                if_version: Some(detail.card.version),
+                ..none
+            };
+            let results = tokio::join!(
+                left.add_subscribers(&alice, item, vec![cid], None, pre),
+                right.remove_subscribers(&bob, item, vec![did], pre)
+            );
+            let current = left.get_item(item).await?.value.card.version;
+            match results {
+                (
+                    Ok(_),
+                    Err(StoreError::Conflict(ConflictReason::VersionMismatch { current_version })),
+                )
+                | (
+                    Err(StoreError::Conflict(ConflictReason::VersionMismatch { current_version })),
+                    Ok(_),
+                ) => {
+                    assert_eq!(current_version, current);
+                }
+                results => return Err(format!("expected one write: {results:?}").into()),
+            }
+            Ok::<_, Box<dyn Error>>(())
+        })?;
+        let others = |rows: Vec<String>| {
+            rows.into_iter()
+                .filter(|row| !row.starts_with("sub:"))
+                .collect::<Vec<_>>()
+        };
+        let after = child_rows(&mut admin, &workspace.schema, &item.to_string())?;
+        assert_eq!(others(after), others(before));
+        Ok(())
     }
 }
