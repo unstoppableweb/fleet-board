@@ -35,11 +35,14 @@
   margin: var(--space-item) var(--space-group) 0;
 }
 
-.board-empty {
+.board-empty,
+.board-notice .lazy-loading {
   display: flex;
   flex-wrap: wrap;
   align-items: baseline;
   gap: var(--space-tight);
+  margin: 0;
+  min-height: var(--text-xs--line-height);
   font-size: var(--text-xs);
   line-height: var(--text-xs--line-height);
   color: var(--fg-tertiary);

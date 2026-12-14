@@ -89,8 +89,8 @@ export function lazyPanel<P extends object>(load: () => Promise<Component<P>>, l
           </p>
         </Match>
         <Match when={!failed()}>
-          <p class="muted lazy-loading" role={shown() ? "status" : undefined} data-testid={shown() ? "lazy-loading" : undefined}>
-            {shown() ? `Loading ${label}…` : "\u00A0"}
+          <p class="muted lazy-loading" role="status" data-testid={shown() ? "lazy-loading" : undefined}>
+            {shown() ? `Loading ${label}…` : ""}
           </p>
         </Match>
       </Switch>
