@@ -3593,6 +3593,47 @@ async fn a_read_watch_ends_only_after_a_committed_end() -> TestResult {
     Ok(())
 }
 
+/// A redacting commit publishes its redaction generation before the read
+/// watches that it ends settle: a reader that `ReadWatch::ended` wakes
+/// sees the committed delete.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_redacting_commit_publishes_its_generation_before_its_watches_settle() -> TestResult {
+    use board_store::{ItemVisibility::Items, VisibilityScope};
+    let ScopedReadFixture { store, admin, .. } = ScopedReadFixture::new().await?;
+    let store = Arc::new(store);
+    let reader = fixture_actor(&store, "redaction-reader", 12, 10).await?;
+    let reader = reader.id().ok_or("missing reader")?;
+    let board = scoped_fixture_board(&store, &admin, "redacted").await?;
+    let input = task_input(board, "Deleted")?;
+    let item = store.create_item(&admin, input, None).await?.value.item.id;
+    let scope = VisibilityScope::hosted(reader, vec![], Items(vec![item]));
+    let watch = store.watch_visibility(scope).await?;
+    let noted = store.redaction_generation();
+    let ended = tokio::spawn({
+        let watch = Arc::clone(&watch);
+        async move { watch.ended().await }
+    });
+    let (at_hold, release) = test_support::hold_next_revoking_commit(&store);
+    let delete = tokio::spawn({
+        let store = Arc::clone(&store);
+        let precondition = Precondition::default();
+        async move {
+            store
+                .delete_item(&admin, item, false, false, precondition)
+                .await
+        }
+    });
+    let wait = std::time::Duration::from_secs(10);
+    tokio::task::spawn_blocking(move || at_hold.recv_timeout(wait)).await??;
+    let generation = store.redaction_generation();
+    let published = generation.committed_since(noted.finished) && generation.settled();
+    release.send(())?;
+    assert!(published, "the generation before the watch settles");
+    tokio::time::timeout(std::time::Duration::from_secs(2), ended).await??;
+    tokio::time::timeout(wait, delete).await???;
+    Ok(())
+}
+
 /// An item change reads the members of its board only while a watch
 /// follows item changes on every board its agent reads, once per board in
 /// a batch, and a failed read ends every such watch.
@@ -3631,11 +3672,10 @@ async fn item_watches_read_board_members_once_per_board() -> TestResult {
     assert_eq!(test_support::reader_queries(&store), 0, "a grant watch");
     let watch = all().await?;
     delete(ids[2], true).await?;
-    assert_eq!(
-        test_support::reader_queries(&store),
-        1,
-        "one read per board"
-    );
+    let reads = test_support::reader_queries(&store);
+    assert_eq!(reads, 1, "one read per board");
+    let checks = test_support::roster_checks(&store);
+    assert_eq!(checks, 1, "one check per board");
     assert!(watch.is_open() && grants.is_open(), "an unread board");
     test_support::fail_next_reader_query(&store);
     delete(ids[1], false).await?;
