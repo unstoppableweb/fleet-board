@@ -336,10 +336,15 @@ test("the token gate G2 to G4: no surface shows a token", async ({ page }) => {
   await expect(page.locator('[role="searchbox"]').first()).toBeVisible({ timeout: 15_000 });
   expect.soft(await readerFindsOnPage(page, parts), "G3 query").toEqual(none);
   // A relative access link typed into search leaves no token part in the no-matches banner.
+  await expect(page.getByTestId("new-item")).toBeVisible({ timeout: 15_000 });
   const relTok = "opaque_no_matches_token_9876543210";
-  await page.getByTestId("board-search").fill(`/?token=${relTok}`);
+  const relInput = `/?token=${relTok}`;
+  const search = page.getByTestId("board-search");
+  await search.fill(relInput);
+  await expect(search).toHaveValue(relInput);
   const noMatches = page.getByTestId("no-matches");
   await expect(noMatches).toBeVisible({ timeout: 15_000 });
+  await expect(noMatches).toContainText("Search “/?token=…” hides every task.");
   const bannerText = (await noMatches.textContent()) ?? "";
   expect.soft(bannerText.includes(relTok.slice(0, 12)) || bannerText.includes(relTok.slice(-12)), "no-matches relative access link").toBe(false);
   const attachment = await upload(state, { item: g1Ref, name: "notes.txt", type: "text/plain" }, Buffer.from("notes\n"));

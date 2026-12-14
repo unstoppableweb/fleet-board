@@ -826,7 +826,7 @@ export function BoardView(props: {
     setStaleFilter(0);
   };
   const noMatches = createMemo(() =>
-    loaded() && !deleted() && !unavailable() && !settingsOpen() && filtering() &&
+    loaded() && !deleted() && !unavailable() && !settingsOpen() && (filtersActive(filters()) || !!queryFilter()) &&
     columnIds().length > 0 && columnIds().every((c) => c.empty())
   );
   const noMatchesText = (): string => {
