@@ -7503,6 +7503,70 @@ async fn hosted_replies_check_visibility_at_release() -> TestResult {
     h.finish().await
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_read_retries_share_the_release_deadline() -> TestResult {
+    let (h, gate, token) = start_hosted_guard().await?;
+    let request = json!({"method":"get_item","params":{"item":"granted#1"}});
+    let read = h.rpc_as(true, Some(&token), request);
+    let held = gate.hold_next_dispatched();
+    let delete = json!({"method":"delete_item","params":{"item":"granted#1"}});
+    let hold = board_store_sqlite::test_support::hold_next_member_read(&h.sqlite);
+    let writer = Some((hold, Duration::from_secs(6)));
+    let ((status, reply), deleted) = at_hold(&h, held, read, delete, writer).await?;
+    assert_eq!(deleted, StatusCode::OK);
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{reply}");
+    assert_eq!(reply["error"]["retryable"], true);
+    h.finish().await
+}
+
+#[tokio::test]
+async fn hosted_named_reads_ignore_unrelated_changes() -> TestResult {
+    let (h, gate, token) = start_hosted_guard().await?;
+    let item = h
+        .fixture_rpc("get_item", json!({"item":"granted#1"}))
+        .await?;
+    let id = &item["result"]["item"]["id"];
+    let comments = json!({"method":"list_comments","params":{"item":id}});
+    let board = json!({"method":"get_board","params":{"board":"granted"}});
+    let remove =
+        json!({"method":"remove_member","params":{"board":"other","agent":"event-reader"}});
+    let task = json!({"kind":"task","board":"granted","title":"Unrelated"});
+    let other = h.fixture_rpc("create_item", task).await?;
+    let moved = json!({"item":other["result"]["item"]["id"],"to_board":"other"});
+    let change = json!({"method":"move_item_board","params":moved});
+    for (request, change) in [(comments, change), (board, remove)] {
+        let read = h.rpc_as(true, Some(&token), request);
+        let ((status, reply), changed) = at_guard(&h, &gate, read, change).await?;
+        assert_eq!(changed, StatusCode::OK);
+        assert_eq!(status, StatusCode::OK, "{reply}");
+    }
+    h.finish().await
+}
+
+#[tokio::test]
+async fn hosted_wiki_reads_repeat_after_a_grant_ends() -> TestResult {
+    let (h, gate, token) = start_hosted_guard().await?;
+    let info = h
+        .fixture_rpc("get_board", json!({"board":"granted"}))
+        .await?;
+    let board = fixture_id(&info, "board")?;
+    let create = wiki_write::create(&board, "page.md").body(Full::new(Bytes::from_static(b"a")))?;
+    assert_eq!(h.uds(create).await?.status(), StatusCode::OK);
+    let read = wiki_write::read(&board, "page.md").body(Full::new(Bytes::new()))?;
+    let list = get(&format!("/api/v1/wiki/pages?board={board}"))?;
+    for mut request in [read, list] {
+        let auth = format!("Bearer {token}").parse()?;
+        request.headers_mut().insert("Authorization", auth);
+        let held = gate.hold_next_dispatched();
+        let remove = reader_grant("remove_member");
+        let (reply, changed) = at_hold(&h, held, h.uds(request), remove, None).await?;
+        assert_eq!(changed, StatusCode::OK);
+        assert_eq!(reply.status(), StatusCode::NOT_FOUND);
+        h.fixture_admin(reader_grant("add_member")).await?;
+    }
+    h.finish().await
+}
+
 async fn at_rotation<T>(
     h: &Harness,
     (held, release): ReplyHold,
@@ -7580,6 +7644,9 @@ async fn hosted_replies_wait_for_a_credential_decision() -> TestResult {
 async fn release_answers_put_a_pending_change_before_a_read_redaction() -> TestResult {
     use board_protocol::ApiError;
     use board_store::Store as _;
+    let lock = board_daemon::CredentialLock::default();
+    assert!(board_http::test_support::reply_holds_decision(&lock));
+    assert!(lock.try_decide().is_some());
     let dir = tempfile::tempdir()?;
     let store = SqliteStore::open(&dir.path().join("board.db"))?;
     let expired = Some(ApiError::unauthorized("the agent credential expired"));
@@ -7612,6 +7679,7 @@ async fn release_answers_put_a_pending_change_before_a_read_redaction() -> TestR
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hosted_download_release_checks_visibility_within_its_deadline() -> TestResult {
+    use tower::ServiceExt as _;
     let (h, gate, token) = start_hosted_guard().await?;
     let bytes = Bytes::from(vec![b'x'; 256 * 1024]);
     let length = Some(u64::try_from(bytes.len())?);
@@ -7653,13 +7721,8 @@ async fn hosted_download_release_checks_visibility_within_its_deadline() -> Test
     };
     assert_eq!(h.uds(upload()?).await?.status(), StatusCode::OK);
     let board = attachment["board_id"].as_str().ok_or("board")?;
-    let wiki = Request::post("/api/v1/wiki/write")
-        .header("Host", "localhost")
+    let wiki = wiki_write::create(board, "page.md")
         .header("Authorization", &bearer)
-        .header("Content-Type", "text/markdown")
-        .header("X-Board-Wiki-Operation", "create")
-        .header("X-Board-Wiki-Board", board)
-        .header("X-Board-Wiki-Path", "page.md")
         .header("X-Board-Idempotency-Key", "wiki")
         .body(Full::new(Bytes::from_static(b"page")))?;
     assert_eq!(h.uds(wiki.clone()).await?.status(), StatusCode::OK);
@@ -7667,6 +7730,26 @@ async fn hosted_download_release_checks_visibility_within_its_deadline() -> Test
     download
         .headers_mut()
         .insert("Authorization", bearer.parse()?);
+    let router = board_http::router(Arc::clone(&h.board), board_http::Transport::Unix);
+    let response = router.oneshot(download.clone()).await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut body = response.into_body();
+    let reader = h.board.authenticate(&token).await.map_err(|_| "auth")?;
+    let lock = reader.credential;
+    let held = lock.try_decide().ok_or("busy before first frame")?;
+    let mut frame = body.frame();
+    let wait = Duration::from_millis(200);
+    assert!(tokio::time::timeout(wait, &mut frame).await.is_err());
+    let next = lock.decide(Duration::from_secs(2));
+    tokio::pin!(next);
+    assert!(futures::poll!(&mut next).is_pending());
+    drop(held);
+    let (first, queued) = tokio::join!(frame, next);
+    drop(queued.ok_or("second decision timed out")?);
+    let first = first.ok_or("missing frame")??;
+    let bytes = first.into_data().map_err(|_| "data")?;
+    let rest = body.collect().await?.to_bytes();
+    assert_eq!(bytes.len() + rest.len(), 256 * 1024);
     for request in [upload()?, download, wiki] {
         let held = gate.hold_next_reply();
         let response = at_rotation(&h, held, h.uds(request), 300, true).await?;
@@ -7715,52 +7798,79 @@ async fn hosted_download_release_checks_visibility_within_its_deadline() -> Test
 /// A hosted `/mcp` call is refused.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn every_hosted_reply_leaves_through_its_release_check() -> TestResult {
+    use board_protocol::wiki::{PATH_WIKI_PAGES, PATH_WIKI_READ, PATH_WIKI_WRITE};
+    use board_protocol::{
+        PATH_ATTACHMENT_CONTENT, PATH_ATTACHMENTS, PATH_HELLO, PATH_MCP, PATH_RPC,
+    };
     let (gate, _queued) = board_http::test_support::EgressGate::new();
     gate.open();
     let gated = Some(Arc::clone(&gate));
-    let h = Harness::start_gated(None, None, "127.0.0.1:0", McpMode::Events, gated, true).await?;
+    let limit = Some(1 << 20);
+    let h = Harness::start_gated(limit, None, "127.0.0.1:0", McpMode::Events, gated, true).await?;
     let token = event_test_boards(&h, &["granted"]).await?;
-    let bearer = format!("Bearer {token}");
-    let send_as = |method: &'static str, path: String| {
-        let request = Request::builder().method(method).uri(path);
-        let request = request.header("Host", h.address.to_string());
-        let request = request.header("Authorization", bearer.as_str());
-        let request = request.header("Content-Type", "application/json");
-        async move {
-            send(
-                TcpStream::connect(h.address).await?,
-                request.body(Full::new(Bytes::from_static(b"{}")))?,
-            )
-            .await
-        }
-    };
+    event_test_write(&h, "granted").await?;
+    let data = Full::new(Bytes::from_static(b"x"));
+    let upload = upload_request("granted#1", "test.txt", "text/plain", Some(1), data.clone())?;
+    let uploaded = h.uds(upload.clone()).await?.into_body().collect().await?;
+    let info: Value = serde_json::from_slice(&uploaded.to_bytes())?;
+    let id = fixture_id(&info, "attachment")?;
+    let board = info["result"]["attachment"]["board_id"]
+        .as_str()
+        .ok_or("board")?;
+    let page = wiki_write::create(board, "a.md").body(data.clone())?;
+    assert_eq!(h.uds(page).await?.status(), StatusCode::OK);
+    let rpc = json!({"method":"get_board","params":{"board":board}});
     let routes = board_http::test_support::route_paths();
     for (path, _) in routes.into_iter().filter(|(_, sse)| !sse) {
-        let method = match path {
-            "/api/v1/hello" | "/api/v1/wiki/pages" => "GET",
-            "/api/v1/attachments" => "PUT",
-            _ if path.ends_with("/content") => "GET",
-            _ => "POST",
-        };
-        let path = path.replace("{id}", &board_core::AttachmentId::new().to_string());
-        let reply = send_as(method, path.clone()).await?;
-        let status = reply.status();
-        let body =
-            String::from_utf8_lossy(&reply.into_body().collect().await?.to_bytes()).into_owned();
-        assert!(
-            !body.contains("no release check"),
-            "{path}: {status} {body}"
-        );
-        if path == "/mcp" {
-            assert_eq!(status, StatusCode::FORBIDDEN, "a hosted /mcp call: {body}");
+        for unchecked in [false, true] {
+            let name = if unchecked { "c.md" } else { "b.md" };
+            let mut request = match path {
+                PATH_HELLO => get(path)?,
+                PATH_MCP | PATH_RPC => Request::post(path)
+                    .header("Content-Type", "application/json")
+                    .body(Full::new(Bytes::from(serde_json::to_vec(&rpc)?)))?,
+                PATH_WIKI_WRITE => wiki_write::create(board, name).body(data.clone())?,
+                PATH_WIKI_READ => wiki_write::read(board, "a.md").body(Full::default())?,
+                PATH_WIKI_PAGES => get(&format!("{path}?board={board}"))?,
+                PATH_ATTACHMENTS => upload.clone(),
+                PATH_ATTACHMENT_CONTENT => download_request(&id)?,
+                _ => return Err(format!("untested route {path}").into()),
+            };
+            let headers = request.headers_mut();
+            headers.insert("Host", h.address.to_string().parse()?);
+            headers.insert("Authorization", format!("Bearer {token}").parse()?);
+            if unchecked {
+                gate.drop_next_check();
+            }
+            let reply = send(TcpStream::connect(h.address).await?, request).await?;
+            let status = reply.status();
+            let body = reply.into_body().collect().await?.to_bytes();
+            if unchecked {
+                assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{path}");
+                let error = board_protocol::ApiError::internal("the reply has no release check");
+                let expected = json!({"ok":false,"error":error});
+                assert_eq!(serde_json::from_slice::<Value>(&body)?, expected, "{path}");
+            } else if path == PATH_MCP {
+                assert_eq!(status, StatusCode::FORBIDDEN);
+            } else {
+                assert_eq!(status, StatusCode::OK, "{path}");
+                if path == PATH_ATTACHMENT_CONTENT {
+                    assert_eq!(body, "x");
+                    continue;
+                }
+                let value: Value = serde_json::from_slice(&body)?;
+                let result = &value["result"];
+                match path {
+                    PATH_HELLO => assert_eq!(value["protocol"], 4),
+                    PATH_RPC => assert_eq!(result["board"]["id"], board),
+                    PATH_WIKI_WRITE => assert_eq!(result["revision"], 1),
+                    PATH_WIKI_READ => assert_eq!(result["markdown"], "x"),
+                    PATH_WIKI_PAGES => assert_eq!(result["items"][0]["path"], "a.md"),
+                    PATH_ATTACHMENTS => assert_eq!(result["attachment"]["board_id"], board),
+                    _ => return Err(format!("unchecked result {path}").into()),
+                }
+            }
         }
-        gate.drop_next_check();
-        let unchecked = send_as(method, path.clone()).await?.status();
-        assert_eq!(
-            unchecked,
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "{path}: an unchecked reply"
-        );
     }
     h.finish().await
 }

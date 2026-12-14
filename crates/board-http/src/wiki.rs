@@ -146,19 +146,13 @@ pub(super) async fn read(
         Ok(metadata) => metadata,
         Err(error) => return api_error(error),
     };
-    let (noted, watch) = match watch_board(&state, &auth, metadata.board).await {
-        Ok(watched) => watched,
-        Err(error) => return api_error(error),
-    };
-    let page = match state
-        .board
-        .read_wiki(&auth, metadata.board, &metadata.path)
-        .await
-    {
-        Ok(page) => page,
-        Err(error) => return api_error(error),
-    };
-    let Ok(response) = RpcResponse::ok(&page) else {
+    let board = metadata.board;
+    let read = || state.board.read_wiki(&auth, board, &metadata.path);
+    watched_read(&state, &auth, board, read, encode_page).await
+}
+
+fn encode_page(page: &board_core::wiki::WikiPage) -> Response {
+    let Ok(response) = RpcResponse::ok(page) else {
         return api_error(ApiError::internal("response encoding failed"));
     };
     let Ok(encoded) = serde_json::to_vec(&response) else {
@@ -172,16 +166,7 @@ pub(super) async fn read(
             "wiki read response exceeds the response limit",
         ));
     }
-    let mut response = ([(header::CONTENT_TYPE, "application/json")], encoded).into_response();
-    let check = LastCheck::hosted_or(
-        watch.is_some(),
-        watch.as_ref(),
-        ReplyKind::Read,
-        Some(noted),
-        LastCheck::Reply(noted),
-    );
-    response.extensions_mut().insert(check);
-    response
+    ([(header::CONTENT_TYPE, "application/json")], encoded).into_response()
 }
 
 /// Lists page metadata through the query route.
@@ -210,27 +195,50 @@ pub(super) async fn list(
         Ok(page) => page,
         Err(error) => return api_error(ApiError::invalid_request(error.to_string())),
     };
-    let (noted, watch) = match watch_board(&state, &auth, query.board).await {
-        Ok(watched) => watched,
-        Err(error) => return api_error(error),
+    let read = || state.board.list_wiki(&auth, query.board, page.clone());
+    let encode = |page: &_| match RpcResponse::ok(page) {
+        Ok(reply) => Json(reply).into_response(),
+        Err(_) => api_error(ApiError::internal("response encoding failed")),
     };
-    let page = match state.board.list_wiki(&auth, query.board, page).await {
-        Ok(page) => page,
-        Err(error) => return api_error(error),
-    };
-    let Ok(reply) = RpcResponse::ok(&page) else {
-        return api_error(ApiError::internal("response encoding failed"));
-    };
-    let mut response = Json(reply).into_response();
-    let check = LastCheck::hosted_or(
-        watch.is_some(),
-        watch.as_ref(),
-        ReplyKind::Read,
-        Some(noted),
-        LastCheck::Reply(noted),
-    );
-    response.extensions_mut().insert(check);
-    response
+    watched_read(&state, &auth, query.board, read, encode).await
+}
+
+async fn watched_read<T, F: Future<Output = Result<T, ApiError>>>(
+    state: &HttpState,
+    auth: &board_daemon::Authenticated,
+    board: BoardId,
+    read: impl Fn() -> F,
+    encode: impl FnOnce(&T) -> Response,
+) -> Response {
+    let hosted = state.board.hosted_read_member(&auth.actor()).is_some();
+    super::bounded_read(hosted, async {
+        for _ in 0..super::RPC_REDACTION_RUNS {
+            let (noted, watch) = match watch_board(state, auth, board).await {
+                Ok(watched) => watched,
+                Err(error) => return api_error(error),
+            };
+            let page = match read().await {
+                Ok(page) => page,
+                Err(error) => return api_error(error),
+            };
+            if let Some(grant) = &watch {
+                if let Some(gate) = &state.egress {
+                    gate.dispatched_held().await;
+                }
+                if grant.revoked().await {
+                    continue;
+                }
+            }
+            let mut response = encode(&page);
+            let local = LastCheck::Reply(noted);
+            let check =
+                LastCheck::hosted_or(hosted, watch.as_ref(), ReplyKind::Read, Some(noted), local);
+            response.extensions_mut().insert(check);
+            return response;
+        }
+        api_error(ApiError::unavailable("wiki access changed", true))
+    })
+    .await
 }
 
 struct ReadMetadata {

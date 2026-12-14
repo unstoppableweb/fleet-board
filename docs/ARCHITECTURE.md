@@ -300,9 +300,10 @@ messages and enforces ownership.
   decides again; it waits for one or more rollbacks within one budget and
   hands off no frame past it. Every hosted RPC request registers a watch
   before it runs (reads, keyed replays, first-run writes, uploads): on the
-  agent, on each of its grants, and on each item move off, or delete on, a
-  board that it reads when the change commits, by any actor (the agent
-  too); the request's own commit alone does not end its own watch. Only
+  agent, its grants and item moves or deletes on readable boards. Board
+  metadata and member lists watch only the named board. Reads confined to
+  one stable item id watch only that item's moves and deletes, plus all
+  grants. The request's own commit alone does not end its watch. Only
   the requests that hold no
   board data register none: `whoami`, `get_presence`, `daemon_status`,
   `get_settings`, `inbox_counts`, `shutdown`, `test_delivery` and the
@@ -2703,8 +2704,9 @@ generation right before they send:
   The table
   below gives what each class of method does when `started` changed.
 - **Hosted release decision.** The request guard holds every hosted reply
-  of an API route (not an SSE stream) to one decision within 5 s
-  (`HOSTED_DECISION_BUDGET`); a reply without a hosted check fails closed
+  of an API route (not an SSE stream) to one decision within 5 s.
+  RPC and wiki reads share that deadline across attempts and release.
+  A reply without a hosted check fails closed
   with `internal`. It waits for a pending end of the reply's watch, a
   delete that began after its noted generation and the caller's
   credential lock, then checks again with no await before the hand-off; a
@@ -2719,10 +2721,9 @@ generation right before they send:
   `snapshot_required` for a changed access and read-first for a delete or
   a passed deadline; a download 410; an error that names protected state
   a data-free 410. A wiki write reply holds no stored text. The hand-off
-  is in process: the decision ends right before the serialized reply
-  moves to hyper, and each download chunk moves to the body under a
-  synchronous credential decision and watch check. Every local reply
-  keeps the immediate last check above.
+  is in process: the credential decision covers the return of the
+  serialized response or the transfer of a chunk into its body frame.
+  Every local reply keeps the immediate last check above.
 - **First-run mutation replies.** The reply of an RPC mutation or an
   upload that commits (not a replay) gets its last check in the request
   guard too, after the guard's awaits. The check compares `started` with

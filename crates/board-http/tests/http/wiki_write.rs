@@ -16,7 +16,7 @@ const PAGE: &str = "X-Board-Wiki-Page";
 const REVISION: &str = "X-Board-Wiki-Expected-Revision";
 const KEY: &str = "X-Board-Idempotency-Key";
 
-fn read(board: &str, path: &str) -> Builder {
+pub(super) fn read(board: &str, path: &str) -> Builder {
     Request::builder()
         .method("POST")
         .uri("/api/v1/wiki/read")
@@ -35,7 +35,7 @@ fn write(board: &str, operation: &str) -> Builder {
         .header(BOARD, board)
 }
 
-fn create(board: &str, path: &str) -> Builder {
+pub(super) fn create(board: &str, path: &str) -> Builder {
     write(board, "create").header(PAGE_PATH, path)
 }
 
