@@ -218,6 +218,117 @@ fn bind_item(
     Ok(())
 }
 
+/// Whether `member` holds `board`.
+fn holds(c: &mut Conn<'_, '_>, member: AgentId, board: &str) -> Result<bool> {
+    match ops::require_member(c, board.parse().map_err(invalid)?, member) {
+        Ok(()) => Ok(true),
+        Err(StoreError::Conflict(ConflictReason::NotAMember { .. })) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// The item references of a result: a key, and the paths of the board
+/// that it records and of the item that it names.
+type Refs<'a> = &'a [(&'a str, (&'a str, &'a str))];
+
+/// Sets each reference of `refs` to null when `member` does not hold the
+/// board that it records or the current board of its item.
+fn keep(
+    c: &mut Conn<'_, '_>,
+    member: AgentId,
+    map: &mut serde_json::Map<String, Value>,
+    refs: Refs<'_>,
+) -> Result<()> {
+    for &(key, (board, id)) in refs {
+        let reference = map.get(key);
+        let Some(item) = reference
+            .and_then(|r| r.pointer(id))
+            .and_then(Value::as_str)
+        else {
+            continue;
+        };
+        let recorded = map[key]
+            .pointer(board)
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let row = c.opt("SELECT board_id FROM @.items WHERE id=$1", &[&item])?;
+        let current = row.map(|row| col::<String>(&row, 0)).transpose()?;
+        let mut shown = current.is_some();
+        for board in recorded.iter().chain(&current) {
+            shown = shown && holds(c, member, board)?;
+        }
+        if !shown {
+            map.insert(key.into(), Value::Null);
+        }
+    }
+    Ok(())
+}
+
+/// A card of a result (an object with `id` and `status_id`) takes the
+/// canonical of the live item, and drops its canonical and parent when the
+/// member does not hold the board that they record or the current board of
+/// their item.
+fn card(
+    c: &mut Conn<'_, '_>,
+    member: AgentId,
+    map: &mut serde_json::Map<String, Value>,
+) -> Result<()> {
+    let id = map
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|_| map.contains_key("status_id"));
+    let Some(id) = id.map(str::to_owned) else {
+        return Ok(());
+    };
+    let sql = "SELECT (card::jsonb->'duplicate_of')::text FROM @.items WHERE id=$1";
+    if let Some(row) = c.opt(sql, &[&id])? {
+        let live = col::<Option<String>>(&row, 0)?
+            .map(|text| decode(&text))
+            .transpose()?;
+        map.insert("duplicate_of".into(), live.unwrap_or(Value::Null));
+    }
+    keep(
+        c,
+        member,
+        map,
+        &[
+            ("duplicate_of", ("/board_id", "/id")),
+            ("parent_id", ("/-", "")),
+        ],
+    )
+}
+
+/// Drops what a hosted result names outside the member's grants, as the
+/// SQLite gate does, at the positions where an item write's result holds
+/// item references: the result as a card, its `item` and `canonical`
+/// cards, its cleared duplicate relation and the cleared project and
+/// parent of a board move. No other part of a result is read.
+pub(crate) fn project(c: &mut Conn<'_, '_>, member: AgentId, value: &mut Value) -> Result<()> {
+    let Value::Object(map) = value else {
+        return Ok(());
+    };
+    card(c, member, map)?;
+    for key in ["item", "canonical"] {
+        if let Some(Value::Object(inner)) = map.get_mut(key) {
+            card(c, member, inner)?;
+        }
+    }
+    keep(
+        c,
+        member,
+        map,
+        &[("cleared_relation", ("/canonical/board_id", "/canonical/id"))],
+    )?;
+    if let Some(Value::Object(cleared)) = map.get_mut("cleared") {
+        let refs = [
+            ("project", ("/board/id", "/id")),
+            ("parent", ("/board/id", "/id")),
+        ];
+        keep(c, member, cleared, &refs)?;
+    }
+    Ok(())
+}
+
 /// The stored form of a keyed hosted result: the payload and its proof.
 pub(crate) fn remember(
     mut proof: Proof,
@@ -315,6 +426,8 @@ pub(crate) fn replay(
     if !matched {
         return Err(StoreError::Conflict(ConflictReason::IdempotencyKeyReused));
     }
+    ops::items::check_replay(method, &saved.payload)?;
+    project(c, member, &mut saved.payload)?;
     Ok(Some(StoredResult {
         erasure: None,
         value: saved.payload,

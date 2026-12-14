@@ -47,7 +47,7 @@ cases! {
     rows_and_workspace_are_checked_in_each_transaction, writes_retry_serialization_failures,
     sessions_close_after_the_store, host_lists_follow_the_driver_rules,
     queued_delegate_write_checks_expiry, queued_demotion_checks_backup_admin_expiry, queued_removal_keeps_expired_sole_admin, queued_add_and_registration_check_expiry, refused_writes_release_the_write_lock, failed_writer_checks_close_the_session,
-    hosted_results_refuse_plain_readers,
+    hosted_results_refuse_plain_readers, hosted_scans_resume_past_hidden_events,
     agents_contract, shared_board_members_contract, write_time_expiry_contract, member_board_reads_contract, released_alias_keyed_retry_contract, board_roles_last_admin_contract,
     board_watch_membership_cleanup_contract, label_catalog_contract, board_alias_release_contract, settings_patch_contract, membership_and_watches_across_pools,
 }
@@ -112,6 +112,13 @@ mod items {
         optional_history_fields_compatibility_contract, owner_and_subscriber_history_contract,
         owner_transitions_and_release_contract, precondition_and_retry_races_contract,
         set_owner_to_self_race_contract, write_surface_contract,
+        // Waits, relations, duplicates and cross-board moves.
+        due_move_board_contract, duplicate_permission_and_races_contract,
+        estimate_move_board_contract, move_board_duplicate_cards_contract,
+        move_board_member_limit_contract, move_board_permissions_contract,
+        move_board_status_associations_contract, related_items_contract, wait_identity_contract,
+        wait_lookup_ignores_custom_field_contract, wait_reactivate_concurrency_contract,
+        wait_reactivate_duplicate_active_contract, wait_reactivate_stored_text_contract,
     }
 }
 
@@ -1121,15 +1128,20 @@ mod comments {
     };
     use crate::harness::TestResult;
 
-    fn body(text: &str) -> Result<CommentBody, StoreError> {
+    pub(super) fn body(text: &str) -> Result<CommentBody, StoreError> {
         CommentBody::parse(text).map_err(|e| StoreError::Invalid(e.to_string()))
     }
 
-    fn missing<T>(result: &Result<T, StoreError>, what: &str) -> bool {
+    pub(super) fn missing<T>(result: &Result<T, StoreError>, what: &str) -> bool {
         matches!(result, Err(StoreError::NotFound { what: found }) if *found == what)
     }
 
-    fn keyed(ctx: &WriteCtx, key: &str, method: &str, byte: u8) -> Result<WriteCtx, StoreError> {
+    pub(super) fn keyed(
+        ctx: &WriteCtx,
+        key: &str,
+        method: &str,
+        byte: u8,
+    ) -> Result<WriteCtx, StoreError> {
         let key = IdempotencyKey::parse(key).map_err(|e| StoreError::Invalid(e.to_string()))?;
         let fingerprint = Fingerprint::from_bytes([byte; 32]);
         #[rustfmt::skip]
@@ -1140,7 +1152,7 @@ mod comments {
         })
     }
 
-    fn scope(scope: ActivityScope) -> ActivityQuery {
+    pub(super) fn scope(scope: ActivityScope) -> ActivityQuery {
         ActivityQuery {
             scope,
             kinds: Vec::new(),
@@ -1701,6 +1713,436 @@ mod comments {
         };
         let after = child_rows(&mut admin, &workspace.schema, &item.to_string())?;
         assert_eq!(others(after), others(before));
+        Ok(())
+    }
+}
+
+/// Waits, relations, duplicates and cross-board moves: hosted checks of
+/// every board that a write changes, keyed replay while those grants hold,
+/// hosted reads and event scope across boards, and writes from two pools.
+mod graph {
+    use std::{error::Error, sync::Arc};
+
+    use board_core::{
+        ActivityScope, AgentLookup, AnswerWait, BoardId, BoardRef, CommentKind, ConflictReason,
+        Event, EventKind, ItemId, ItemRef, PageRequest, SetWaiting, WaitState,
+        input::{MarkDuplicate, Precondition},
+    };
+    use board_store::{
+        Store, StoreError, WriteCtx,
+        write_scope::{Target, run},
+    };
+    use board_store_postgres::conformance_store;
+    use serde_json::json;
+
+    use super::{
+        comments::{body, keyed, missing, scope},
+        fixtures::{agent, input},
+        items::{runtime, workspace},
+    };
+    use crate::harness::TestResult;
+
+    type Res<T> = Result<T, Box<dyn Error>>;
+
+    async fn board(store: &Arc<dyn Store>, ctx: &WriteCtx, slug: &str) -> Res<BoardId> {
+        let new = input(json!({ "slug": slug, "name": slug }))?;
+        Ok(store.create_board(ctx, new).await?.value.board.id)
+    }
+
+    async fn task(
+        store: &Arc<dyn Store>,
+        ctx: &WriteCtx,
+        board: BoardId,
+        title: &str,
+    ) -> Res<ItemId> {
+        let new = input(
+            json!({ "board": board, "kind": "task", "title": title, "creator_level": "none" }),
+        )?;
+        Ok(store.create_item(ctx, new, None).await?.value.item.id)
+    }
+
+    fn id(ctx: &WriteCtx) -> Res<board_core::AgentId> {
+        Ok(ctx.actor.id().ok_or("agent id")?)
+    }
+
+    const NONE: Precondition = Precondition {
+        if_version: None,
+        if_status: None,
+        if_owner: None,
+    };
+
+    fn mark() -> MarkDuplicate {
+        MarkDuplicate {
+            repoint_deps: false,
+            message: None,
+            precondition: NONE,
+        }
+    }
+
+    fn at(item: ItemId) -> Target {
+        Target::Item(ItemRef::Id(item), None)
+    }
+
+    fn pair(a: ItemId, b: ItemId) -> Target {
+        Target::Relation(ItemRef::Id(a), ItemRef::Id(b))
+    }
+
+    fn to(item: ItemId, board: BoardId) -> Target {
+        Target::Move(ItemRef::Id(item), BoardRef::Id(board))
+    }
+
+    fn kinds<E: std::borrow::Borrow<Event>>(events: &[E]) -> Vec<EventKind> {
+        events.iter().map(|e| e.borrow().body.kind()).collect()
+    }
+
+    /// Hosted waits, relations and duplicates: each write checks every board
+    /// that it changes, and a keyed result replays while its grants hold.
+    #[test]
+    #[rustfmt::skip]
+    fn hosted_waits_relations_and_duplicates() -> TestResult {
+        let workspace = workspace()?;
+        let store = conformance_store(&workspace.runtime_config(), &workspace.schema, None)?;
+        runtime()?.block_on(async {
+            let (owner, editor) = (agent(&store, "hg-owner", 111).await?, agent(&store, "hg-editor", 112).await?);
+            let (outsider, target) = (agent(&store, "hg-outsider", 113).await?, agent(&store, "hg-target", 114).await?);
+            let (eid, oid, tid) = (id(&editor)?, id(&outsider)?, id(&target)?);
+            let (a, b, c) = (board(&store, &owner, "hg-a").await?, board(&store, &owner, "hg-b").await?, board(&store, &owner, "hg-c").await?);
+            for (board, agent) in [(a, eid), (b, eid), (a, tid)] {
+                store.add_member(&owner, board, AgentLookup::Id(agent), None).await?;
+            }
+            let (a1, a2, a3) = (task(&store, &owner, a, "a1").await?, task(&store, &owner, a, "a2").await?, task(&store, &owner, a, "a3").await?);
+            let (b1, c1) = (task(&store, &owner, b, "b1").await?, task(&store, &owner, c, "c1").await?);
+            store.relate_items(&owner, a1, c1).await?;
+            store.mark_duplicate(&owner, c1, a2, mark()).await?;
+            let local = WriteCtx { actor: board_core::ActorRef::LocalAdmin, ..owner.clone() };
+            store.set_admin_grants_only(true);
+            let wait = || input::<SetWaiting>(json!({ "agent": tid, "question": "ready?", "questions": [{ "id": "go", "header": "Go", "question": "Ready?" }] }));
+            let refused = run(oid, "set_waiting", at(a1), store.set_waiting(&outsider, a1, wait()?, NONE)).await;
+            assert!(missing(&refused, "item"), "{refused:?}");
+            let ask = keyed(&editor, "hg-wait", "set_waiting", 1)?;
+            let set = run(eid, "set_waiting", at(a1), store.set_waiting(&ask, a1, wait()?, NONE)).await?;
+            let wait_id = set.value.wait_id.ok_or("wait id")?;
+            assert!(run(eid, "set_waiting", at(a1), store.set_waiting(&ask, a1, wait()?, NONE)).await?.replayed);
+            let read = store.get_wait_for_member(&ItemRef::Id(a1), None, eid).await?.wait.ok_or("wait")?;
+            assert!(read.state == WaitState::Active && read.wait_id == wait_id, "{read:?}");
+            assert!(missing(&store.get_wait_for_member(&ItemRef::Id(a1), None, oid).await, "item"));
+            let note = run(tid, "add_comment", at(a1), store.add_comment(&target, a1, body("here")?, CommentKind::Comment, None, NONE)).await?;
+            assert_eq!(kinds(&note.events), [EventKind::CommentAdded, EventKind::ItemUpdated]);
+            let ended = store.get_wait_for_member(&ItemRef::Id(a1), None, eid).await?.wait.ok_or("wait")?;
+            assert!(ended.state == WaitState::Cleared && ended.comment == Some(note.value.comment.id), "{ended:?}");
+            run(eid, "reactivate_wait", at(a1), store.reactivate_wait(&editor, a1, Some(wait_id), NONE)).await?;
+            let answer = || input::<AnswerWait>(json!({ "wait": wait_id, "answers": [{ "question_id": "go", "freeform": "yes" }] }));
+            let refused = run(eid, "answer_wait", at(a1), store.answer_wait(&editor, a1, answer()?, NONE)).await;
+            assert!(matches!(refused, Err(StoreError::Forbidden(_))), "{refused:?}");
+            let reply = keyed(&target, "hg-answer", "answer_wait", 2)?;
+            let answered = run(tid, "answer_wait", at(a1), store.answer_wait(&reply, a1, answer()?, NONE)).await?;
+            assert!(answered.value.item.waiting_on.is_none() && answered.value.comment.structured.is_some());
+            assert!(run(tid, "answer_wait", at(a1), store.answer_wait(&reply, a1, answer()?, NONE)).await?.replayed);
+            // A scope that names one endpoint: the transaction refuses the
+            // other one, on a board outside the grants.
+            let refused = run(eid, "relate_items", at(a3), store.relate_items(&editor, a3, c1)).await;
+            assert!(missing(&refused, "item"), "{refused:?}");
+            let link = keyed(&editor, "hg-relate", "relate_items", 3)?;
+            run(eid, "relate_items", pair(a1, b1), store.relate_items(&link, a1, b1)).await?;
+            assert!(run(eid, "relate_items", pair(a1, b1), store.relate_items(&link, a1, b1)).await?.replayed);
+            let seen = store.get_item_for_member(&ItemRef::Id(a1), eid).await?.value.relations;
+            assert_eq!(seen.related.iter().map(|r| r.id).collect::<Vec<_>>(), [b1]);
+            assert_eq!(store.get_item_for_member(&ItemRef::Id(a1), id(&owner)?).await?.value.relations.related.len(), 2);
+            assert_eq!(store.get_item_for_member(&ItemRef::Id(a2), eid).await?.value.relations.duplicates, Vec::new());
+            let refused = run(eid, "mark_duplicate", pair(a2, b1), store.mark_duplicate(&editor, a2, b1, mark())).await;
+            assert!(missing(&refused, "item"), "{refused:?}");
+            assert!(store.get_item(a2).await?.value.card.duplicate_of.is_none());
+            let dup = keyed(&editor, "hg-mark", "mark_duplicate", 4)?;
+            let marked = run(eid, "mark_duplicate", pair(a3, b1), store.mark_duplicate(&dup, a3, b1, mark())).await?;
+            assert_eq!(marked.value.item.duplicate_of.map(|d| d.id), Some(b1));
+            assert!(run(eid, "mark_duplicate", pair(a3, b1), store.mark_duplicate(&dup, a3, b1, mark())).await?.replayed);
+            let unlink = keyed(&editor, "hg-unrelate", "unrelate_items", 5)?;
+            run(eid, "unrelate_items", pair(a1, b1), store.unrelate_items(&unlink, a1, b1)).await?;
+            assert!(run(eid, "unrelate_items", pair(a1, b1), store.unrelate_items(&unlink, a1, b1)).await?.replayed);
+            // Without the grant on board B, no result that names its task
+            // replays; the wait result names board A only.
+            store.remove_member(&local, b, AgentLookup::Id(eid), false).await?;
+            let refused = [
+                run(eid, "relate_items", pair(a1, b1), store.relate_items(&link, a1, b1)).await.map(drop),
+                run(eid, "mark_duplicate", pair(a3, b1), store.mark_duplicate(&dup, a3, b1, mark())).await.map(drop),
+                run(eid, "unrelate_items", pair(a1, b1), store.unrelate_items(&unlink, a1, b1)).await.map(drop),
+            ];
+            assert!(refused.iter().all(|r| matches!(r, Err(StoreError::NotFound { .. }))), "{refused:?}");
+            assert!(run(eid, "set_waiting", at(a1), store.set_waiting(&ask, a1, wait()?, NONE)).await?.replayed);
+            store.set_admin_grants_only(false);
+            Ok::<_, Box<dyn Error>>(())
+        })
+    }
+
+    /// Cross-board moves keep both board grants in their proof, and hosted
+    /// event reads hide events that name a board outside the grants.
+    #[test]
+    #[rustfmt::skip]
+    fn hosted_board_moves_and_event_scope() -> TestResult {
+        let workspace = workspace()?;
+        let store = conformance_store(&workspace.runtime_config(), &workspace.schema, None)?;
+        runtime()?.block_on(async {
+            let (owner, mover, reader) = (agent(&store, "hm-owner", 121).await?, agent(&store, "hm-mover", 122).await?, agent(&store, "hm-reader", 123).await?);
+            let (mid, rid) = (id(&mover)?, id(&reader)?);
+            let (a, b, c) = (board(&store, &owner, "hm-a").await?, board(&store, &owner, "hm-b").await?, board(&store, &owner, "hm-c").await?);
+            for (board, agent) in [(a, mid), (b, mid), (a, rid)] {
+                store.add_member(&owner, board, AgentLookup::Id(agent), None).await?;
+            }
+            let (first_task, second_task) = (task(&store, &mover, a, "x").await?, task(&store, &mover, a, "y").await?);
+            let (linked, far, arrived) = (task(&store, &owner, a, "r").await?, task(&store, &owner, c, "s").await?, task(&store, &owner, c, "m").await?);
+            store.relate_items(&owner, linked, far).await?;
+            store.move_item_board(&owner, arrived, a, None, None, None, NONE, u64::MAX).await?;
+            let local = WriteCtx { actor: board_core::ActorRef::LocalAdmin, ..owner.clone() };
+            store.set_admin_grants_only(true);
+            let refused = run(mid, "move_item_board", at(first_task), store.move_item_board(&mover, first_task, c, None, None, None, NONE, u64::MAX)).await;
+            assert!(missing(&refused, "item"), "{refused:?}");
+            let first = keyed(&mover, "hm-move", "move_item_board", 1)?;
+            let moved = run(mid, "move_item_board", to(first_task, b), store.move_item_board(&first, first_task, b, None, None, None, NONE, u64::MAX)).await?;
+            assert_eq!(kinds(&moved.events), [EventKind::ItemBoardChanged, EventKind::ItemBoardChanged]);
+            let alias = ItemRef::Number(BoardRef::Id(a), moved.value.from.number);
+            assert_eq!(store.resolve_item_for_member(&alias, mid).await?, first_task);
+            assert!(run(mid, "move_item_board", to(first_task, b), store.move_item_board(&first, first_task, b, None, None, None, NONE, u64::MAX)).await?.replayed);
+            let second = keyed(&mover, "hm-move-2", "move_item_board", 2)?;
+            run(mid, "move_item_board", to(second_task, b), store.move_item_board(&second, second_task, b, None, None, None, NONE, u64::MAX)).await?;
+            store.remove_member(&local, a, AgentLookup::Id(mid), false).await?;
+            let refused = run(mid, "move_item_board", to(first_task, b), store.move_item_board(&first, first_task, b, None, None, None, NONE, u64::MAX)).await;
+            assert!(matches!(refused, Err(StoreError::NotFound { .. })), "{refused:?}");
+            store.add_member(&local, a, AgentLookup::Id(mid), None).await?;
+            store.remove_member(&local, b, AgentLookup::Id(mid), false).await?;
+            let refused = run(mid, "move_item_board", to(second_task, b), store.move_item_board(&second, second_task, b, None, None, None, NONE, u64::MAX)).await;
+            assert!(matches!(refused, Err(StoreError::NotFound { .. })), "{refused:?}");
+            let all = || PageRequest { limit: 100, after: None };
+            let crossing = |events: &[Event]| events.iter().filter(|e| matches!(e.body.kind(), EventKind::RelationsChanged | EventKind::ItemBoardChanged)).count();
+            let history = |item| store.item_history_for_member(item, None, all(), false, rid);
+            assert_eq!((crossing(&history(linked).await?.items), crossing(&history(arrived).await?.items)), (0, 0));
+            let activity = store.activity_for_member(scope(ActivityScope::Board(a)), all(), rid).await?.items;
+            assert_eq!(crossing(&activity), 0);
+            store.add_member(&local, c, AgentLookup::Id(rid), None).await?;
+            assert_eq!((crossing(&history(linked).await?.items), crossing(&history(arrived).await?.items)), (1, 1));
+            store.set_admin_grants_only(false);
+            Ok::<_, Box<dyn Error>>(())
+        })
+    }
+
+    /// Waits, relations, duplicates and cross-board moves from two pools
+    /// each land once.
+    #[test]
+    #[rustfmt::skip]
+    fn graph_writes_across_pools() -> TestResult {
+        let workspace = workspace()?;
+        let config = workspace.runtime_config();
+        let left = conformance_store(&config, &workspace.schema, None)?;
+        let right = conformance_store(&config, &workspace.schema, Some(left.store_id()))?;
+        let mut admin = workspace.admin()?;
+        let schema = workspace.schema.clone();
+        runtime()?.block_on(async {
+            let (alice, bob, carol) = (agent(&left, "gp-left", 131).await?, agent(&right, "gp-right", 132).await?, agent(&left, "gp-target", 133).await?);
+            let (a, b) = (board(&left, &alice, "gp-a").await?, board(&left, &alice, "gp-b").await?);
+            for board in [a, b] {
+                right.join_board(&bob, board).await?;
+                left.join_board(&carol, board).await?;
+            }
+            let mut tasks = Vec::new();
+            for title in ["t1", "t2", "t3", "t4", "t5"] {
+                tasks.push(task(&left, &alice, a, title).await?);
+            }
+            let [t1, t2, t3, t4, t5] = tasks[..] else { return Err("tasks".into()) };
+            let pre = Precondition { if_version: Some(left.get_item(t1).await?.value.card.version), ..NONE };
+            let wait = || input::<SetWaiting>(json!({ "agent": id(&carol).ok(), "question": "ready?" }));
+            let (one, two) = tokio::join!(left.set_waiting(&alice, t1, wait()?, pre), right.set_waiting(&bob, t1, wait()?, pre));
+            let lost = |r: &Result<_, StoreError>| matches!(r, Err(StoreError::Conflict(ConflictReason::VersionMismatch { .. })));
+            assert!((one.is_ok() && lost(&two)) || (lost(&one) && two.is_ok()), "{one:?} {two:?}");
+            let (one, two) = tokio::join!(left.relate_items(&alice, t1, t2), right.relate_items(&bob, t2, t1));
+            let mut counts = [one?.events.len(), two?.events.len()];
+            counts.sort_unstable();
+            assert_eq!(counts, [0, 2]);
+            let (one, two) = tokio::join!(left.mark_duplicate(&alice, t3, t4, mark()), right.mark_duplicate(&bob, t4, t3, mark()));
+            let chained = |r: &Result<_, StoreError>| matches!(r, Err(StoreError::Conflict(ConflictReason::DuplicateChain { .. })));
+            assert!((one.is_ok() && chained(&two)) || (chained(&one) && two.is_ok()), "{one:?} {two:?}");
+            let (one, two) = tokio::join!(
+                left.move_item_board(&alice, t5, b, None, None, None, NONE, u64::MAX),
+                right.move_item_board(&alice, t5, b, None, None, None, NONE, u64::MAX)
+            );
+            let there = |r: &Result<_, StoreError>| matches!(r, Err(StoreError::Invalid(text)) if text.contains("already on the target board"));
+            assert!((one.is_ok() && there(&two)) || (there(&one) && two.is_ok()), "{one:?} {two:?}");
+            assert_eq!(right.get_item(t5).await?.value.card.board_id, b);
+            Ok::<_, Box<dyn Error>>(())
+        })?;
+        let mut count = |table: &str| -> Res<i64> { Ok(admin.query_one(&format!("SELECT count(*) FROM {schema}.{table}"), &[])?.get(0)) };
+        assert_eq!((count("item_relations")?, count("item_aliases")?), (2, 1));
+        Ok(())
+    }
+
+    fn status(statuses: &[board_core::Status], name: &str) -> Res<board_core::StatusId> {
+        Ok(statuses
+            .iter()
+            .find(|s| s.name.as_str() == name)
+            .ok_or("status")?
+            .id)
+    }
+
+    /// Hosted replies, replays, conflicts and reads name no item outside the
+    /// caller's current grants, and recover only waits of the task's board.
+    #[test]
+    #[rustfmt::skip]
+    fn hosted_results_follow_current_grants() -> TestResult {
+        let workspace = workspace()?;
+        let store = conformance_store(&workspace.runtime_config(), &workspace.schema, None)?;
+        runtime()?.block_on(async {
+            let (owner, editor, reader) = (agent(&store, "r1-owner", 141).await?, agent(&store, "r1-editor", 142).await?, agent(&store, "r1-reader", 143).await?);
+            let (oid, eid, rid) = (id(&owner)?, id(&editor)?, id(&reader)?);
+            let (a, b, c, elsewhere) = (board(&store, &owner, "r1-a").await?, board(&store, &owner, "r1-b").await?, board(&store, &owner, "r1-c").await?, board(&store, &owner, "r1-e").await?);
+            for (board, agent) in [(a, eid), (b, eid), (c, eid), (b, rid)] {
+                store.add_member(&owner, board, AgentLookup::Id(agent), None).await?;
+            }
+            let (d1, d2, d3, loose) = (task(&store, &editor, a, "d1").await?, task(&store, &editor, a, "d2").await?, task(&store, &editor, a, "d3").await?, task(&store, &editor, a, "x").await?);
+            let (canon, middle, far) = (task(&store, &owner, c, "k").await?, task(&store, &owner, a, "y").await?, task(&store, &owner, c, "z").await?);
+            let asked = input::<SetWaiting>(json!({ "agent": eid, "question": "q", "questions": [{ "id": "go", "header": "Go", "question": "Go?" }] }))?;
+            for (dup, of) in [(d1, canon), (d2, canon), (d3, canon), (middle, far)] {
+                store.mark_duplicate(&owner, dup, of, mark()).await?;
+                if [d1, d3].contains(&dup) {
+                    store.set_waiting(&owner, dup, asked.clone(), NONE).await?;
+                    store.clear_waiting(&owner, dup, None, NONE).await?;
+                }
+            }
+            let keyed_task = |board, title: &str| input::<board_core::input::NewItem>(json!({ "board": board, "kind": "task", "title": title, "key": "r1-key", "creator_level": "none" }));
+            let held = store.create_item(&owner, keyed_task(b, "held")?, Some(board_core::Fingerprint::from_bytes([7; 32]))).await?.value.item.id;
+            store.move_item_board(&owner, held, c, None, None, None, NONE, u64::MAX).await?;
+            let mover = store.create_item(&editor, keyed_task(a, "mover")?, Some(board_core::Fingerprint::from_bytes([8; 32]))).await?.value.item.id;
+            let (parent, waited) = (task(&store, &owner, a, "parent").await?, task(&store, &owner, a, "waited").await?);
+            let child = store.create_item(&editor, input(json!({ "board": a, "kind": "task", "title": "child", "parent": parent, "creator_level": "none" }))?, None).await?.value.item.id;
+            store.set_waiting(&owner, waited, input(json!({ "agent": eid, "question": "q" }))?, NONE).await?;
+            store.clear_waiting(&owner, waited, None, NONE).await?;
+            store.move_item_board(&owner, waited, b, None, None, None, NONE, u64::MAX).await?;
+            let local = WriteCtx { actor: board_core::ActorRef::LocalAdmin, ..owner.clone() };
+            let backlog = status(&store.list_statuses(a, board_core::ItemKind::Task).await?.value, "Backlog")?;
+            let to_backlog = || input::<board_core::input::MoveTo>(json!({ "status": backlog }));
+            store.set_admin_grants_only(true);
+            let reopen = keyed(&editor, "r1-reopen", "move_item", 1)?;
+            let moved = run(eid, "move_item", at(d1), store.move_item(&reopen, d1, to_backlog()?, None, NONE)).await?;
+            assert_eq!(moved.value.cleared_relation.map(|r| r.canonical.id), Some(canon));
+            // A wait that ended on the task's own board, while it duplicated a
+            // task of another board, comes back and takes a late answer.
+            run(eid, "reactivate_wait", at(d1), store.reactivate_wait(&editor, d1, None, NONE)).await?;
+            run(eid, "move_item", at(d3), store.move_item(&editor, d3, to_backlog()?, None, NONE)).await?;
+            let wait = store.get_wait_for_member(&ItemRef::Id(d3), None, eid).await?.wait.ok_or("wait")?.wait_id;
+            let answer = input::<AnswerWait>(json!({ "wait": wait, "answers": [{ "question_id": "go", "freeform": "yes" }] }))?;
+            run(eid, "answer_wait", at(d3), store.answer_wait(&editor, d3, answer, NONE)).await?;
+            let (ask, wait) = (keyed(&editor, "r1-wait", "set_waiting", 2)?, || input::<SetWaiting>(json!({ "agent": oid, "question": "why?" })));
+            assert!(run(eid, "set_waiting", at(d2), store.set_waiting(&ask, d2, wait()?, NONE)).await?.value.duplicate_of.is_some());
+            let child_wait = keyed(&editor, "r1-child-wait", "set_waiting", 4)?;
+            let card = run(eid, "set_waiting", at(child), store.set_waiting(&child_wait, child, wait()?, NONE)).await?.value;
+            assert_eq!(card.parent_id.map(ItemId::from), Some(parent));
+            let detach = keyed(&editor, "r1-detach", "move_item_board", 3)?;
+            let detached = run(eid, "move_item_board", to(child, b), store.move_item_board(&detach, child, b, None, None, None, NONE, u64::MAX)).await?;
+            assert_eq!(detached.value.cleared.parent.map(|p| p.id), Some(parent));
+            for item in [canon, parent] {
+                run(oid, "move_item_board", to(item, elsewhere), store.move_item_board(&owner, item, elsewhere, None, None, None, NONE, u64::MAX)).await?;
+            }
+            // Custom fields named like card fields keep their values.
+            let fields = json!({ "id": canon.to_string(), "status_id": "open" });
+            let (create, new) = (keyed(&editor, "r1-fields", "create_item", 7)?, || input::<board_core::input::NewItem>(json!({ "board": a, "kind": "task", "title": "f", "fields": fields, "creator_level": "none" })));
+            for _ in 0..2 {
+                let made = run(eid, "create_item", Target::Board(BoardRef::Id(a)), store.create_item(&create, new()?, None)).await?;
+                assert_eq!(serde_json::to_value(&made.value.item.fields)?, fields);
+            }
+            let again = run(eid, "move_item", at(d1), store.move_item(&reopen, d1, to_backlog()?, None, NONE)).await?;
+            assert!(again.replayed && again.value.cleared_relation.is_none(), "{again:?}");
+            assert_eq!(run(eid, "set_waiting", at(d2), store.set_waiting(&ask, d2, wait()?, NONE)).await?.value.duplicate_of, None);
+            let replayed = run(eid, "move_item_board", to(child, b), store.move_item_board(&detach, child, b, None, None, None, NONE, u64::MAX)).await?;
+            assert!(replayed.replayed && replayed.value.cleared.parent.is_none(), "{replayed:?}");
+            let card = run(eid, "set_waiting", at(child), store.set_waiting(&child_wait, child, wait()?, NONE)).await?.value;
+            assert_eq!(card.parent_id, None);
+            // A wait that ended on board A is not read or brought back by a
+            // member of board B only.
+            let waited_ref = ItemRef::Id(waited);
+            let read = |member| store.get_wait_for_member(&waited_ref, None, member);
+            assert!(read(eid).await?.wait.is_some() && read(rid).await?.wait.is_none());
+            let refused = run(rid, "reactivate_wait", at(waited), store.reactivate_wait(&reader, waited, None, NONE)).await;
+            assert!(matches!(refused, Err(StoreError::Conflict(ConflictReason::WaitCleared))), "{refused:?}");
+            // A wait that ended on board A is not answered or brought back on
+            // board B, also by a member of both boards.
+            let wait_id = read(eid).await?.wait.ok_or("wait")?.wait_id;
+            let answer = input::<AnswerWait>(json!({ "wait": wait_id, "answers": [] }))?;
+            let late = run(eid, "answer_wait", at(waited), store.answer_wait(&editor, waited, answer, NONE)).await.map(drop);
+            let back = run(eid, "reactivate_wait", at(waited), store.reactivate_wait(&editor, waited, None, NONE)).await.map(drop);
+            assert!([&late, &back].iter().all(|r| matches!(r, Err(StoreError::Conflict(ConflictReason::WaitCleared)))), "{late:?} {back:?}");
+            // An agent's parent is an agent, not an item.
+            let new = input(json!({ "name": "r1-delegate", "kind": "agent", "parent": oid }))?;
+            let delegate = store.register_agent(&local, new, board_core::TokenDigest::new([144; 32])).await?.value.id;
+            let enroll = keyed(&owner, "r1-enroll", "add_member", 6)?;
+            for _ in 0..2 {
+                let added = run(oid, "add_member", Target::AdminBoard(BoardRef::Id(a)), store.add_member(&enroll, a, AgentLookup::Id(delegate), None)).await?;
+                assert_eq!(added.value.parent.map(|p| p.id), Some(oid));
+            }
+            store.remove_member(&local, c, AgentLookup::Id(eid), false).await?;
+            let crossed = run(eid, "move_item_board", to(d2, b), store.move_item_board(&editor, d2, b, None, None, None, NONE, u64::MAX)).await?;
+            assert_eq!(crossed.value.item.duplicate_of, None);
+            let chained = run(eid, "mark_duplicate", pair(loose, middle), store.mark_duplicate(&editor, loose, middle, mark())).await;
+            assert!(missing(&chained, "item"), "{chained:?}");
+            let taken = run(eid, "move_item_board", to(mover, b), store.move_item_board(&editor, mover, b, None, None, None, NONE, u64::MAX)).await;
+            assert!(missing(&taken, "item"), "{taken:?}");
+            run(oid, "add_comment", at(d2), store.add_comment(&owner, d2, body("see @r1-editor")?, CommentKind::Comment, None, NONE)).await?;
+            let mentions = store.mentions_of_for_member(eid, PageRequest::first(), eid).await?.items;
+            assert!(matches!(&mentions[..], [mention] if mention.item.id == d2 && mention.item.duplicate_of.is_none()), "{mentions:?}");
+            store.set_admin_grants_only(false);
+            assert!(store.get_item(d2).await?.value.card.duplicate_of.is_some());
+            Ok::<_, Box<dyn Error>>(())
+        })
+    }
+
+    /// The expiry sweep commits past a failed marker, and a direct keyed
+    /// lookup refuses a stored answer whose text a new wait refuses.
+    #[test]
+    #[rustfmt::skip]
+    fn local_expiry_and_answer_lookup() -> TestResult {
+        let workspace = workspace()?;
+        let store = conformance_store(&workspace.runtime_config(), &workspace.schema, None)?;
+        let (mut admin, schema, rt) = (workspace.admin()?, workspace.schema.clone(), runtime()?);
+        let (owner, temp, a, tasks) = rt.block_on(async {
+            let owner = agent(&store, "r1-local", 151).await?;
+            let local = WriteCtx { actor: board_core::ActorRef::LocalAdmin, ..owner.clone() };
+            let new = input(json!({ "name": "r1-temp", "kind": "agent", "ttl_secs": 60 }))?;
+            let temp = store.register_agent(&local, new, board_core::TokenDigest::new([152; 32])).await?.value.id;
+            let a = board(&store, &owner, "r1-la").await?;
+            store.add_member(&owner, a, AgentLookup::Id(temp), None).await?;
+            let tasks = [task(&store, &owner, a, "t").await?, task(&store, &owner, a, "fault-marker").await?];
+            for t in tasks {
+                store.set_owner(&owner, t, input(json!({ "owner": temp }))?, NONE).await?;
+                store.set_waiting(&owner, t, input(json!({ "agent": temp, "question": "there?" }))?, NONE).await?;
+            }
+            Ok::<_, Box<dyn Error>>((owner, temp, a, tasks))
+        })?;
+        admin.batch_execute(&format!("CREATE FUNCTION {schema}.fault() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN \
+            IF NEW.data LIKE '%fault-marker%' AND NEW.data LIKE '%\"target_expired\":true%' THEN RAISE EXCEPTION 'fault'; END IF; \
+            RETURN NEW; END $$; CREATE TRIGGER fault BEFORE INSERT ON {schema}.events FOR EACH ROW EXECUTE FUNCTION {schema}.fault()"))?;
+        let (ctx, key) = rt.block_on(async {
+            let past_expiry = WriteCtx { actor: board_core::ActorRef::LocalAdmin, now: board_core::Timestamp(owner.now.0 + 120_000), ..owner.clone() };
+            let swept = store.expire_agents(&past_expiry, 10).await?;
+            assert_eq!(swept.value, [temp]);
+            let marked = swept.events.iter().filter(|e| matches!(&e.body, board_core::EventBody::ItemUpdated { changes: Some(c), .. } if matches!(&c[..], [board_core::ItemChange::WaitingOn { target_expired: true, .. }])));
+            assert_eq!(marked.map(|e| e.item).collect::<Vec<_>>(), [Some(tasks[0])]);
+            for t in tasks {
+                let card = store.get_item(t).await?.value.card;
+                assert!(card.owner.is_none() && card.waiting_on.as_ref().map(|w| w.id) == Some(temp), "{card:?}");
+            }
+            assert_eq!(store.get_agent(&AgentLookup::Id(temp)).await?.state, board_core::AgentState::Disabled);
+            let (asker, replier, of) = (agent(&store, "r1-asker", 153).await?, agent(&store, "r1-replier", 154).await?, task(&store, &owner, a, "of").await?);
+            for who in [&asker, &replier] {
+                store.join_board(who, a).await?;
+            }
+            let wait = input::<SetWaiting>(json!({ "agent": id(&replier)?, "question": "q", "questions": [{ "id": "go", "header": "Go", "question": "Go?" }] }))?;
+            let wait_id = store.set_waiting(&asker, of, wait, NONE).await?.value.wait_id;
+            let answer = input::<AnswerWait>(json!({ "wait": wait_id, "answers": [{ "question_id": "go", "freeform": "r1-answer-text" }] }))?;
+            let ctx = keyed(&replier, "r1-answer", "answer_wait", 5)?;
+            store.answer_wait(&ctx, of, answer, NONE).await?;
+            Ok::<_, Box<dyn Error>>((ctx, "r1-answer"))
+        })?;
+        let token = format!("bat_{}", "a".repeat(52));
+        admin.execute(&format!("UPDATE {schema}.idempotency SET result=replace(result,'r1-answer-text',$1) WHERE key=$2"), &[&token, &key])?;
+        let idem = ctx.idempotency.clone().ok_or("key")?;
+        let found = rt.block_on(store.lookup_idempotency(id(&ctx)?, &idem.key, "answer_wait", &idem.fingerprint, ctx.now));
+        assert!(matches!(&found, Err(StoreError::Invalid(text)) if text.contains("stored wait text")), "{found:?}");
         Ok(())
     }
 }

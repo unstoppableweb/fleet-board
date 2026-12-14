@@ -403,6 +403,9 @@ pub(super) fn write_once<T: Serialize>(
                 params,
             )?;
         }
+        if let Some((member, _)) = hosted {
+            hosted::project(&mut m.c, member, &mut value)?;
+        }
         Outcome {
             value,
             events: m.events,
@@ -475,8 +478,10 @@ fn replay(c: &mut Conn<'_, '_>, ctx: &WriteCtx) -> Result<Option<Outcome>> {
     {
         return Err(StoreError::Conflict(ConflictReason::IdempotencyKeyReused));
     }
+    let value = hosted::plain(col(&row, 2)?)?;
+    super::ops::items::check_replay(&idem.method, &value)?;
     Ok(Some(Outcome {
-        value: hosted::plain(col(&row, 2)?)?,
+        value,
         events: Vec::new(),
         cursor: col::<&str>(&row, 3)?.parse().map_err(invalid)?,
         inbox_cursor: col::<Option<&str>>(&row, 4)?

@@ -479,7 +479,7 @@ impl Store for PgStore {
         }).await
     }
     #[rustfmt::skip]    async fn list_items_for_member(&self, query: ItemQuery, refs: board_store::ItemListRefs, page: PageRequest, member: AgentId) -> Result<Page<ItemCard>> { self.read(move |c, store| items::member_list(c, store, (query, refs, member), &page)).await }
-    #[rustfmt::skip]    async fn get_board_view_for_member(&self, board: BoardId, kind: ItemKind, per_status: u32, member: AgentId) -> Result<BoardView> { self.read(move |c, store| { hosted::board(c, &BoardRef::Id(board), member)?; items::board_view(c, store, board, kind, per_status) }).await }
+    #[rustfmt::skip]    async fn get_board_view_for_member(&self, board: BoardId, kind: ItemKind, per_status: u32, member: AgentId) -> Result<BoardView> { self.read(move |c, store| items::member_board_view(c, store, (board, kind, per_status), member)).await }
     #[rustfmt::skip]    async fn get_description_revision_for_member(&self, item: &ItemRef, revision: u64, member: AgentId) -> Result<Snapshot<DescriptionRevision>> { let item = item.clone(); self.read(move |c, store| { let id = items::member_item(c, &item, member)?; items::description_revision(c, store, id, revision) }).await }
     #[rustfmt::skip]    async fn list_items(&self, query: ItemQuery, page: PageRequest) -> Result<Page<ItemCard>> { self.read(move |c, store| items::list_items(c, store, &query, &page)).await }
     #[rustfmt::skip]    async fn get_board_view(&self, board: BoardId, kind: ItemKind, per_status: u32) -> Result<BoardView> { self.read(move |c, store| items::board_view(c, store, board, kind, per_status)).await }
@@ -527,16 +527,15 @@ impl Store for PgStore {
     #[rustfmt::skip]    async fn item_history_since(&self, item: ItemId, since: Option<ActivitySince>, page: PageRequest) -> Result<Page<Event>> { self.read(move |c, store| items::history(c, store, (item, since, false, None), &page)).await }
     #[rustfmt::skip]    async fn item_history_newest_first(&self, item: ItemId, since: Option<ActivitySince>, page: PageRequest) -> Result<Page<Event>> { self.read(move |c, store| items::history(c, store, (item, since, true, None), &page)).await }
     // Hosted event reads have the page budget, as in the SQLite store.
-    #[rustfmt::skip]    async fn item_history_for_member(&self, item: ItemId, since: Option<ActivitySince>, page: PageRequest, newest_first: bool, member: AgentId) -> Result<Page<Event>> { let budget = Duration::from_millis(board_core::limits::QUERY_PAGE_BUDGET_MS); self.lease(Some(budget), move |c, store| items::history(c, store, (item, since, newest_first, Some(member)), &page)).await }
+    #[rustfmt::skip]    async fn item_history_for_member(&self, item: ItemId, since: Option<ActivitySince>, page: PageRequest, newest_first: bool, member: AgentId) -> Result<Page<Event>> { self.scanned(member, move |c, store, scan| items::history(c, store, (item, since, newest_first, Some(scan)), &page)).await }
     #[rustfmt::skip]    async fn activity(&self, query: ActivityQuery, page: PageRequest) -> Result<Page<Event>> { self.read(move |c, store| items::activity(c, store, (query, None), &page)).await }
-    #[rustfmt::skip]    async fn activity_for_member(&self, query: ActivityQuery, page: PageRequest, member: AgentId) -> Result<Page<Event>> { let budget = Duration::from_millis(board_core::limits::QUERY_PAGE_BUDGET_MS); self.lease(Some(budget), move |c, store| items::activity(c, store, (query, Some(member)), &page)).await }
+    #[rustfmt::skip]    async fn activity_for_member(&self, query: ActivityQuery, page: PageRequest, member: AgentId) -> Result<Page<Event>> { self.scanned(member, move |c, store, scan| items::activity(c, store, (query, Some(scan)), &page)).await }
     #[rustfmt::skip]    async fn mentions_of(&self, agent: AgentId, page: PageRequest) -> Result<Page<MentionListItem>> { self.read(move |c, store| items::mentions_of(c, store, (agent, None), &page)).await }
     // A hosted mention read groups and orders the agent's mentions before
     // its limit, so it has the page budget too.
     #[rustfmt::skip]    async fn mentions_of_for_member(&self, agent: AgentId, page: PageRequest, member: AgentId) -> Result<Page<MentionListItem>> { let budget = Duration::from_millis(board_core::limits::QUERY_PAGE_BUDGET_MS); self.lease(Some(budget), move |c, store| items::mentions_of(c, store, (agent, Some(member)), &page)).await }
 
-    // Cross-board moves are not in this backend.
-    #[rustfmt::skip]    async fn move_item_board(&self, _ctx: &WriteCtx, _item: ItemId, _to_board: BoardId, _status: Option<StatusRef>, _project: Option<ProjectId>, _message: Option<StatusMessage>, _precondition: Precondition, _attachment_quota_bytes: u64) -> Result<Written<ItemBoardMoved>> { Err(deferred("move_item_board")) }
+    #[rustfmt::skip]    async fn move_item_board(&self, ctx: &WriteCtx, item: ItemId, to_board: BoardId, status: Option<StatusRef>, project: Option<ProjectId>, message: Option<StatusMessage>, precondition: Precondition, quota: u64) -> Result<Written<ItemBoardMoved>> { self.write(ctx, (item, to_board, status, project, message, precondition, quota), items::move_item_board).await }
     // Item and board deletes redact stored text in place (events, keyed
     // results, instruction revisions). The runtime role only appends events
     // and cannot delete boards, so these wait for that privilege change.
@@ -567,14 +566,27 @@ impl Store for PgStore {
     #[rustfmt::skip]    async fn repoint_fleet_channel(&self, _ctx: &WriteCtx, _agent: AgentId, _channel: String, _session: String) -> Result<Written<Agent>> { Err(deferred("repoint_fleet_channel")) }
     #[rustfmt::skip]    async fn accept_fleet_repoint(&self, _agent: AgentId, _channel: String, _pending_session: String, _now: Timestamp) -> Result<bool> { Err(deferred("accept_fleet_repoint")) }
     #[rustfmt::skip]    async fn refuse_fleet_repoint(&self, _agent: AgentId, _channel: String, _pending_session: String, _reason: board_core::RepointRefusedReason, _now: Timestamp) -> Result<bool> { Err(deferred("refuse_fleet_repoint")) }
-    #[rustfmt::skip]    async fn set_waiting(&self, _ctx: &WriteCtx, _item: ItemId, _waiting: board_core::SetWaiting, _pre: Precondition) -> Result<Written<ItemCard>> { Err(deferred("set_waiting")) }
-    #[rustfmt::skip]    async fn clear_waiting(&self, _ctx: &WriteCtx, _item: ItemId, _expected: Option<board_core::WaitId>, _pre: Precondition) -> Result<Written<ItemCard>> { Err(deferred("clear_waiting")) }
-    #[rustfmt::skip]    async fn reactivate_wait(&self, _ctx: &WriteCtx, _item: ItemId, _expected: Option<board_core::WaitId>, _pre: Precondition) -> Result<Written<ItemCard>> { Err(deferred("reactivate_wait")) }
-    #[rustfmt::skip]    async fn get_wait(&self, _item: ItemId) -> Result<board_core::WaitRead> { Err(deferred("get_wait")) }
-    #[rustfmt::skip]    async fn answer_wait(&self, _ctx: &WriteCtx, _item: ItemId, _answer: AnswerWait, _pre: Precondition) -> Result<Written<WaitAnswered>> { Err(deferred("answer_wait")) }
-    #[rustfmt::skip]    async fn mark_duplicate(&self, _ctx: &WriteCtx, _item: ItemId, _of: ItemId, _options: MarkDuplicate) -> Result<Written<MarkDuplicateResult>> { Err(deferred("mark_duplicate")) }
-    #[rustfmt::skip]    async fn relate_items(&self, _ctx: &WriteCtx, _a: ItemId, _b: ItemId) -> Result<Written<RelationRecord>> { Err(deferred("relate_items")) }
-    #[rustfmt::skip]    async fn unrelate_items(&self, _ctx: &WriteCtx, _a: ItemId, _b: ItemId) -> Result<Written<Option<RelationRecord>>> { Err(deferred("unrelate_items")) }
+    #[rustfmt::skip]    async fn set_waiting(&self, ctx: &WriteCtx, item: ItemId, waiting: board_core::SetWaiting, pre: Precondition) -> Result<Written<ItemCard>> { self.write(ctx, (item, waiting, pre), items::set_waiting).await }
+    #[rustfmt::skip]    async fn clear_waiting(&self, ctx: &WriteCtx, item: ItemId, expected: Option<board_core::WaitId>, pre: Precondition) -> Result<Written<ItemCard>> { self.write(ctx, (item, expected, pre), items::clear_waiting).await }
+    #[rustfmt::skip]    async fn reactivate_wait(&self, ctx: &WriteCtx, item: ItemId, expected: Option<board_core::WaitId>, pre: Precondition) -> Result<Written<ItemCard>> { self.write(ctx, (item, expected, pre), items::reactivate_wait).await }
+    #[rustfmt::skip]    async fn get_wait(&self, item: ItemId) -> Result<board_core::WaitRead> { self.read(move |c, store| items::wait_read(c, store, (item, None))).await }
+    // A hosted reader resolves, checks and reads in one snapshot; an item
+    // outside its grants is missing.
+    #[rustfmt::skip]
+    async fn get_wait_for_member(&self, item: &ItemRef, kind: Option<ItemKind>, member: AgentId) -> Result<board_core::WaitRead> {
+        let item = item.clone();
+        self.read(move |c, store| {
+            let id = items::member_item(c, &item, member)?;
+            if let Some(kind) = kind.filter(|kind| *kind != id.kind()) {
+                return Err(StoreError::Invalid(format!("expected a {} item", kind.as_str())));
+            }
+            items::wait_read(c, store, (id, Some(member)))
+        }).await
+    }
+    #[rustfmt::skip]    async fn answer_wait(&self, ctx: &WriteCtx, item: ItemId, answer: AnswerWait, pre: Precondition) -> Result<Written<WaitAnswered>> { self.write(ctx, (item, answer, pre), items::answer_wait).await }
+    #[rustfmt::skip]    async fn mark_duplicate(&self, ctx: &WriteCtx, item: ItemId, of: ItemId, options: MarkDuplicate) -> Result<Written<MarkDuplicateResult>> { self.write(ctx, (item, of, options), items::mark_duplicate).await }
+    #[rustfmt::skip]    async fn relate_items(&self, ctx: &WriteCtx, a: ItemId, b: ItemId) -> Result<Written<RelationRecord>> { self.write(ctx, (a, b), items::relate_items).await }
+    #[rustfmt::skip]    async fn unrelate_items(&self, ctx: &WriteCtx, a: ItemId, b: ItemId) -> Result<Written<Option<RelationRecord>>> { self.write(ctx, (a, b), items::unrelate_items).await }
     #[rustfmt::skip]    async fn find_items(&self, _query: FindItemsQuery, _page: PageRequest) -> Result<Page<ItemCard>> { Err(deferred("find_items")) }
     #[rustfmt::skip]    async fn query_items(&self, _query: FilterQuery, _page: PageRequest) -> Result<Page<ItemCard>> { Err(deferred("query_items")) }
     #[rustfmt::skip]    async fn query_groups(&self, _query: GroupQuery, _page: PageRequest) -> Result<board_core::filter::GroupedPage> { Err(deferred("query_groups")) }
@@ -628,4 +640,44 @@ fn touch_once(
         inbox_cursor: None,
         replayed: false,
     })
+}
+
+impl PgStore {
+    /// A hosted event read with the page budget. Its scan returns what it
+    /// has at half of the budget, and publishes its page so far before each
+    /// further statement: when the budget ends during one, the read returns
+    /// that page, and the worker ends the statement on its own.
+    pub(super) async fn scanned(
+        &self,
+        member: board_core::AgentId,
+        read: impl FnOnce(&mut super::Conn<'_, '_>, StoreId, items::Scan) -> Result<Page<Event>>
+        + Send
+        + 'static,
+    ) -> Result<Page<Event>> {
+        let budget = Duration::from_millis(board_core::limits::QUERY_PAGE_BUDGET_MS);
+        let done: Arc<std::sync::Mutex<Option<Page<Event>>>> = Arc::default();
+        let (scans, stop) = (
+            Arc::clone(&self.scans),
+            std::time::Instant::now() + budget / 2,
+        );
+        let scan = items::Scan {
+            member,
+            scans,
+            stop,
+            done: Arc::clone(&done),
+        };
+        match self
+            .lease(Some(budget), move |c, store| read(c, store, scan))
+            .await
+        {
+            Err(StoreError::QueryBudget(text)) => {
+                let page = done
+                    .lock()
+                    .map_err(|e| StoreError::Internal(e.to_string()))?
+                    .take();
+                page.ok_or(StoreError::QueryBudget(text))
+            }
+            result => result,
+        }
+    }
 }

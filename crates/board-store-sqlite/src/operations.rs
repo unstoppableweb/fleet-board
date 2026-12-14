@@ -3198,11 +3198,17 @@ fn move_item_board(
         (_, StatusCategory::Done) => Some(m.ctx.now),
         (_, _) => None,
     };
+    // A task that leaves the done category loses its duplicate relation.
+    let unlinked = if !old_open && new_open {
+        clear_duplicate_relation(m, &mut detail, RelationChangeReason::Reopened)?
+    } else {
+        None
+    };
     changed(m, &mut detail)?;
     if let ItemId::Task(task) = id
         && old_open != new_open
     {
-        refresh_dependents(m, &[source.id, target_board], [(task, None)])?;
+        refresh_dependents(m, &[source.id, target_board], [(task, unlinked.as_ref())])?;
     }
 
     let to_position = ItemBoardPosition {
@@ -3265,6 +3271,8 @@ fn move_item_board(
         departure_changes.push(change.clone());
         arrival_changes.push(change);
     }
+    append_transition_changes(&mut departure_changes, unlinked.as_ref());
+    append_transition_changes(&mut arrival_changes, unlinked.as_ref());
     m.emit_with_project(
         source.id,
         Some(id),

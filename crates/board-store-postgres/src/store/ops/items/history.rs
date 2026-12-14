@@ -1,7 +1,7 @@
 //! Item history, activity and mention reads, as in the SQLite store: one
 //! keyset-paged statement each, on the `events` and `mentions` indexes. A
 //! hosted read checks the item or board for its member and keeps only
-//! the events of the boards that the member holds, before the limit.
+//! the events whose boards the member holds, before the limit.
 
 use board_core::{
     ActivityKind, ActivityQuery, ActivityScope, ActivitySince, AgentId, AgentRef, CommentId,
@@ -10,6 +10,11 @@ use board_core::{
 };
 use board_store::StoreError;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::Mutex,
+    time::Instant,
+};
 
 use super::{Query, member_item};
 use crate::store::{
@@ -84,9 +89,7 @@ pub(super) fn newest_token<P: DeserializeOwned>(
         .map_err(invalid)
 }
 
-/// Keeps the events of the boards that `member` holds. This backend writes
-/// no dependency, duplicate or cross-board event, so an event's own board
-/// is the whole grant check.
+/// Keeps the events of the boards that `member` holds (see [`visible`]).
 fn granted(query: &mut Query, member: Option<AgentId>) {
     if let Some(member) = member {
         query.bind(
@@ -120,15 +123,178 @@ fn events(c: &mut Conn<'_, '_>, query: &Query) -> Result<Vec<Event>> {
     query.rows(c)?.iter().map(event).collect()
 }
 
+/// A hosted event read: its member, the store's scan positions and the
+/// time at which a scan past hidden events returns what it has.
+pub(in crate::store) struct Scan {
+    pub(in crate::store) member: AgentId,
+    pub(in crate::store) scans: std::sync::Arc<Scans>,
+    pub(in crate::store) stop: Instant,
+    /// The page so far, which the scan publishes before each next batch.
+    pub(in crate::store) done: std::sync::Arc<Mutex<Option<Page<Event>>>>,
+}
+
+/// One member's scan tokens, each with its read and position, and when
+/// the member last used one.
+type Member = (u64, VecDeque<(PageToken, String, PageToken)>);
+
+/// The private positions of hosted scans that stop past hidden events:
+/// opaque tokens, each bound to its member and read. Each member keeps
+/// its 32 newest tokens, and the store the 128 members that used one
+/// last.
+#[derive(Default)]
+pub(in crate::store) struct Scans(Mutex<(u64, HashMap<AgentId, Member>)>);
+
+const SCAN_TOKEN: &str = "\"scan:";
+
+impl Scans {
+    /// The request that a scan token of this member and read stands for.
+    pub(in crate::store) fn resolve(
+        &self,
+        member: AgentId,
+        read: &str,
+        request: &PageRequest,
+    ) -> Result<PageRequest> {
+        let Some(token) = request
+            .after
+            .as_ref()
+            .filter(|t| t.0.starts_with(SCAN_TOKEN))
+        else {
+            return Ok(request.clone());
+        };
+        let mut scans = self.0.lock().map_err(invalid)?;
+        let (clock, members) = &mut *scans;
+        let entries = members
+            .get_mut(&member)
+            .ok_or(StoreError::SnapshotRequired)?;
+        let found = entries.1.iter().find(|s| s.0 == *token && s.1 == read);
+        let after = Some(found.ok_or(StoreError::SnapshotRequired)?.2.clone());
+        *clock += 1;
+        entries.0 = *clock;
+        Ok(PageRequest {
+            after,
+            ..request.clone()
+        })
+    }
+
+    /// The token of a member's read at `position`: the one that it holds,
+    /// or a new one.
+    pub(in crate::store) fn issue(
+        &self,
+        member: AgentId,
+        read: String,
+        position: PageToken,
+    ) -> Result<PageToken> {
+        let mut scans = self.0.lock().map_err(invalid)?;
+        let (clock, members) = &mut *scans;
+        let oldest = members.iter().min_by_key(|(_, m)| m.0).map(|(id, _)| *id);
+        if let Some(oldest) =
+            oldest.filter(|_| members.len() >= 128 && !members.contains_key(&member))
+        {
+            members.remove(&oldest);
+        }
+        *clock += 1;
+        let entries = members.entry(member).or_default();
+        entries.0 = *clock;
+        if let Some(found) = entries.1.iter().find(|s| s.1 == read && s.2 == position) {
+            return Ok(found.0.clone());
+        }
+        if entries.1.len() >= 32 {
+            entries.1.pop_front();
+        }
+        let token = PageToken(format!("{SCAN_TOKEN}{:032x}\"", rand::random::<u128>()));
+        entries.1.push_back((token.clone(), read, position));
+        Ok(token)
+    }
+}
+
+/// The scan token of a page that stopped at `position`, when it did.
+fn resume(
+    page: &mut Page<Event>,
+    scan: Option<&Scan>,
+    (read, position): (String, Option<PageToken>),
+) -> Result<()> {
+    if let (Some(scan), Some(position)) = (scan, position) {
+        page.next = Some(scan.scans.issue(scan.member, read, position)?);
+    }
+    Ok(())
+}
+
+/// Whether a statement ended at its time limit.
+fn ended(error: &StoreError) -> bool {
+    matches!(error, StoreError::QueryBudget(_))
+        || matches!(error, StoreError::Unavailable(text) if text == crate::store::CANCELED)
+}
+
+/// The events of `read` (at most `limit` + 1 per batch, past an optional
+/// seq bound) that a hosted member may see: the member holds every board
+/// that an event names, as for a cross-board move, relation or duplicate.
+/// A batch with hidden events reads the next one past it, with the grants
+/// of its boards in one statement. After the first event, the scan ends
+/// each statement by its stop time; at that time, or when a statement
+/// ends at its limit, it returns what it has and the seq of the last
+/// event that it read.
+pub(in crate::store) fn visible(
+    c: &mut Conn<'_, '_>,
+    (scan, limit): (Option<&Scan>, u32),
+    mut read: impl FnMut(&mut Conn<'_, '_>, Option<u64>) -> Result<Vec<Event>>,
+    finish: &dyn Fn(Vec<Event>, Option<u64>) -> Result<Page<Event>>,
+) -> Result<(Vec<Event>, Option<u64>)> {
+    let Some(scan) = scan else {
+        return Ok((read(c, None)?, None));
+    };
+    let want = usize::try_from(limit).map_err(invalid)? + 1;
+    let mut grants = super::relations::Grants::new(scan.member);
+    let (mut kept, mut examined) = (Vec::new(), None);
+    loop {
+        let left = scan
+            .stop
+            .saturating_duration_since(Instant::now())
+            .as_millis();
+        if examined.is_some() {
+            if left == 0 {
+                return Ok((kept, examined));
+            }
+            *scan.done.lock().map_err(invalid)? = Some(finish(kept.clone(), examined)?);
+        }
+        let limit = format!("SET LOCAL statement_timeout = {left}");
+        let limited = examined.map_or(Ok(0), |_| c.exec(&limit, &[]));
+        let batch = limited.and_then(|_| read(c, examined)).and_then(|batch| {
+            let boards: Vec<_> = batch.iter().flat_map(Event::board_scope).collect();
+            grants.load(c, &boards).map(|()| batch)
+        });
+        let batch = match batch {
+            Err(error) if examined.is_some() && ended(&error) => return Ok((kept, examined)),
+            batch => batch?,
+        };
+        let more = batch.len() >= want;
+        for event in batch {
+            if examined.is_some() && Instant::now() >= scan.stop {
+                return Ok((kept, examined));
+            }
+            examined = Some(event.seq.0);
+            if grants.all(c, &event.board_scope())? {
+                kept.push(event);
+                if kept.len() >= want {
+                    return Ok((kept, None));
+                }
+            }
+        }
+        if !more {
+            return Ok((kept, None));
+        }
+    }
+}
+
 /// An item's events in sequence order, or newest first (`since` is then
 /// the lower bound and the token pages to older events). Owner
 /// activity is not history.
 pub(in crate::store) fn history(
     c: &mut Conn<'_, '_>,
     store: StoreId,
-    (item, bound, newest_first, member): (ItemId, Option<ActivitySince>, bool, Option<AgentId>),
+    (item, bound, newest_first, scan): (ItemId, Option<ActivitySince>, bool, Option<Scan>),
     request: &PageRequest,
 ) -> Result<Page<Event>> {
+    let member = scan.as_ref().map(|s| s.member);
     if let Some(member) = member {
         member_item(c, &ItemRef::Id(item), member)?;
     }
@@ -136,6 +302,11 @@ pub(in crate::store) fn history(
         ActivitySince::Cursor(cursor) => NewestSince::Cursor(cursor),
         ActivitySince::Timestamp(at) => NewestSince::At(at.0),
     });
+    let key = format!("history {item} {newest_first} {}", encode(&mark)?);
+    let request = &match &scan {
+        Some(scan) => scan.scans.resolve(scan.member, &key, request)?,
+        None => request.clone(),
+    };
     let token: Option<u64> = if newest_first {
         newest_token(request, NewestRead::History, item, mark)?
     } else {
@@ -143,37 +314,54 @@ pub(in crate::store) fn history(
     };
     let (since_seq, since_at) = since(c, store, bound)?;
     let cursor = head(c, store)?;
-    let after = if newest_first {
-        since_seq
-    } else {
-        token.unwrap_or(0).max(since_seq)
+    let read = |c: &mut Conn<'_, '_>, bound: Option<u64>| {
+        let (after, before) = if newest_first {
+            (since_seq, bound.or(token))
+        } else {
+            (bound.or(token).unwrap_or(0).max(since_seq), None)
+        };
+        let mut query = Query::new(&format!("SELECT {EVENT_COLUMNS} FROM @.events WHERE "));
+        query.bind("item_id=?", item.to_string());
+        query.bind(" AND seq>?", integer(after)?);
+        query.push(" AND kind<>'owner_activity'");
+        query.push(NO_DEPARTURE);
+        if let Some(before) = before {
+            query.bind(" AND seq<?", integer(before)?);
+        }
+        if let Some(at) = since_at {
+            query.bind(" AND at>=?", at);
+        }
+        granted(&mut query, member);
+        query.push(if newest_first {
+            " ORDER BY seq DESC"
+        } else {
+            " ORDER BY seq"
+        });
+        query.bind(" LIMIT ?", i64::from(request.limit) + 1);
+        events(c, &query)
     };
-    let mut query = Query::new(&format!("SELECT {EVENT_COLUMNS} FROM @.events WHERE "));
-    query.bind("item_id=?", item.to_string());
-    query.bind(" AND seq>?", integer(after)?);
-    query.push(" AND kind<>'owner_activity'");
-    query.push(NO_DEPARTURE);
-    if let Some(before) = token.filter(|_| newest_first) {
-        query.bind(" AND seq<?", integer(before)?);
-    }
-    if let Some(at) = since_at {
-        query.bind(" AND at>=?", at);
-    }
-    granted(&mut query, member);
-    query.push(if newest_first {
-        " ORDER BY seq DESC"
-    } else {
-        " ORDER BY seq"
-    });
-    query.bind(" LIMIT ?", i64::from(request.limit) + 1);
-    let found = events(c, &query)?;
-    if newest_first {
-        page(found, request, cursor, |e: &Event| {
-            newest(e.seq.0, NewestRead::History, item, mark)
-        })
-    } else {
-        page(found, request, cursor, |e: &Event| e.seq.0)
-    }
+    let finish = |found: Vec<Event>, stopped: Option<u64>| {
+        let mut found = if newest_first {
+            page(found, request, cursor, |e: &Event| {
+                newest(e.seq.0, NewestRead::History, item, mark)
+            })?
+        } else {
+            page(found, request, cursor, |e: &Event| e.seq.0)?
+        };
+        let position = |at| encode(&newest(at, NewestRead::History, item, mark));
+        let position = |at: u64| {
+            if newest_first {
+                position(at)
+            } else {
+                encode(&at)
+            }
+        };
+        let position = stopped.map(position).transpose()?.map(PageToken);
+        resume(&mut found, scan.as_ref(), (key.clone(), position))?;
+        Ok(found)
+    };
+    let (found, stopped) = visible(c, (scan.as_ref(), request.limit), read, &finish)?;
+    finish(found, stopped)
 }
 
 /// The event kinds and change filters of an activity query.
@@ -215,9 +403,10 @@ impl Filters {
 pub(in crate::store) fn activity(
     c: &mut Conn<'_, '_>,
     store: StoreId,
-    (mut query, member): (ActivityQuery, Option<AgentId>),
+    (mut query, scan): (ActivityQuery, Option<Scan>),
     request: &PageRequest,
 ) -> Result<Page<Event>> {
+    let member = scan.as_ref().map(|s| s.member);
     if let Some(member) = member {
         match query.scope {
             ActivityScope::Board(board) => crate::store::ops::require_member(c, board, member)
@@ -237,6 +426,11 @@ pub(in crate::store) fn activity(
     }
     query.kinds.sort_unstable_by_key(|kind| *kind as u8);
     query.kinds.dedup();
+    let key = format!("activity {query:?}");
+    let request = &match &scan {
+        Some(scan) => scan.scans.resolve(scan.member, &key, request)?,
+        None => request.clone(),
+    };
     let after: Option<u64> = token(request)?;
     let (since_seq, since_at) = since(c, store, query.since)?;
     let mut kinds = Vec::new();
@@ -297,15 +491,39 @@ pub(in crate::store) fn activity(
             cursor,
         });
     }
-    let filters = Filters {
-        after,
-        since_seq,
-        since_at,
-        kinds: kinds.into_iter().map(str::to_owned).collect(),
-        extra,
-    };
+    let kinds: Vec<String> = kinds.into_iter().map(str::to_owned).collect();
     let cursor = head(c, store)?;
-    let limit = i64::from(request.limit) + 1;
+    let read = |c: &mut Conn<'_, '_>, bound: Option<u64>| {
+        let filters = Filters {
+            after: bound.or(after),
+            since_seq,
+            since_at,
+            kinds: kinds.clone(),
+            extra: extra.clone(),
+        };
+        events(
+            c,
+            &activity_query(&query.scope, &filters, member, request.limit)?,
+        )
+    };
+    let finish = |found: Vec<Event>, stopped: Option<u64>| {
+        let mut found = page(found, request, cursor, |e: &Event| e.seq.0)?;
+        let position = stopped.map(|at| encode(&at)).transpose()?.map(PageToken);
+        resume(&mut found, scan.as_ref(), (key.clone(), position))?;
+        Ok(found)
+    };
+    let (found, stopped) = visible(c, (scan.as_ref(), request.limit), read, &finish)?;
+    finish(found, stopped)
+}
+
+/// The statement of one activity batch.
+fn activity_query(
+    scope: &ActivityScope,
+    filters: &Filters,
+    member: Option<AgentId>,
+    limit: u32,
+) -> Result<Query> {
+    let limit = i64::from(limit) + 1;
     let select = format!("SELECT {EVENT_COLUMNS} FROM @.events WHERE ");
     let mut sql = Query::new("");
     let arm = |sql: &mut Query, filter: &str, value: String| -> Result<()> {
@@ -316,7 +534,7 @@ pub(in crate::store) fn activity(
         sql.bind(" ORDER BY seq DESC LIMIT ?", limit);
         Ok(())
     };
-    match query.scope {
+    match *scope {
         ActivityScope::Board(board) => {
             // Item events, and the board events that record who may do
             // what (membership, roles) and the board's own settings.
@@ -337,8 +555,7 @@ pub(in crate::store) fn activity(
             sql.bind(") ORDER BY seq DESC LIMIT ?", limit);
         }
     }
-    let found = events(c, &sql)?;
-    page(found, request, cursor, |e: &Event| e.seq.0)
+    Ok(sql)
 }
 
 /// The mentions of `agent` by save time, one row per source (its first
@@ -422,6 +639,10 @@ pub(in crate::store) fn mentions_of(
             mentioned_by: AgentRef::from(&saver),
             at: Timestamp(at),
         });
+    }
+    if let Some(member) = member {
+        let cards = items.iter_mut().map(|row| &mut row.item);
+        super::relations::redact(c, cards, member)?;
     }
     let next = match last.filter(|_| rows.len() > limit) {
         Some(key) => Some(PageToken(encode(&key)?)),

@@ -167,19 +167,23 @@ pub(in crate::store) fn expire_agents(
         "SELECT id FROM @.agents WHERE state='active' AND expires_at<=$1 ORDER BY expires_at,id LIMIT $2",
         &[&m.ctx.now.0, &i64::from(limit)],
     )?.iter().map(|row| col::<&str>(row, 0)?.parse().map_err(invalid)).collect::<Result<Vec<_>>>()?;
+    let mut skips = [0; 3];
     for &id in &ids {
         let agent = disable(m, id, Some(ReleaseDetail::Expired))?;
-        if agent.kind != AgentKind::Human
-            && m.c.flag(
-                "SELECT EXISTS(SELECT 1 FROM @.items WHERE waiting_on=$1)",
-                &[&id.to_string()],
-            )?
-        {
-            return Err(deferred("mark expired waits"));
-        }
         for board in members::agent_boards(&mut m.c, id, false)? {
             members::remove_membership(m, board, AgentRef::from(&agent), false, false)?;
         }
+        if agent.kind != AgentKind::Human {
+            let marked = items::mark_expired_waits(m, id)?;
+            skips.iter_mut().zip(marked).for_each(|(sum, n)| *sum += n);
+        }
+    }
+    // The counts only: never the text of a wait, an id or an error.
+    if skips.iter().any(|n| *n > 0) {
+        let [refused, unreadable_card, emit_failed] = skips;
+        log::warn!(
+            "expiry.marker.rows_skipped refused={refused} unreadable_card={unreadable_card} emit_failed={emit_failed}"
+        );
     }
     Ok(ids)
 }
