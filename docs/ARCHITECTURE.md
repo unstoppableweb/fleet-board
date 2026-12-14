@@ -300,13 +300,16 @@ messages and enforces ownership.
   the grants at the time of the read or the attempt. The recipient keeps
   every message of its inbox, and a direct message from an agent is
   returned as stored. In `read_messages` (also a keyed replay), `list_inbox`
-  and `inbox_hook`, a board notice keeps its subject, body, instructions and
-  references only while the recipient holds a grant on the board that the
-  notice names and on its task's current board; a move notice also needs a
-  grant on its source board. Otherwise the notice keeps its id, kind,
-  topic, sender and times, has no subject and no instructions, keeps only
-  the references that the recipient holds a grant for, and has a neutral
-  body. A duplicate notice names the other task only with a grant on that
+  and `inbox_hook`, a board notice keeps its subject, body, instructions,
+  structured answers and references only while the recipient holds a grant
+  on the board that the notice names and on its task's current board; a
+  move notice also needs a grant on its source board. Otherwise the notice
+  keeps its id, kind, topic, sender and times, has no subject, no
+  instructions and no structured answers, keeps only the references that
+  the recipient holds a grant for, and has a neutral body. `inbox_after`
+  and the replay of a resumed inbox stream project each `message_received`
+  summary the same way and keep each event's `seq`, so the inbox cursors
+  are as stored. A duplicate notice names the other task only with a grant on that
   task's board, as the notice's source event gives it; otherwise, or when
   that event is gone, it has the wording that names only the recipient's
   own task. A member-removed notice keeps only its removal headline, with
@@ -319,7 +322,8 @@ messages and enforces ownership.
   member-removed notice has no hosted summary.
   A hosted MCP inbox wait with a board or item filter registers a watch on
   the caller's grants before it resolves the filter; a grant end during the
-  wait ends it with `snapshot_required` and gives no message.
+  wait ends it at once with `snapshot_required` and gives no message; a
+  rolled-back end lets it go on.
 - **Wait for settlement.** A write that ends a
   hosted download or event read marks its watch pending before the commit;
   a read that checks the watch meanwhile waits for the outcome, so a
@@ -330,7 +334,13 @@ messages and enforces ownership.
   one that began waits for its outcome: a committed delete ends or filters
   the read, and a rolled-back one lets it go on. A hosted download chunk and
   an SSE frame that meet a pending credential change wait for its decision,
-  then check the access and the expiry again. After the
+  then check the access and the expiry again. A download chunk waits for a
+  pending grant end and a pending credential change within one budget and
+  reads the grant, the credential and its expiry together after its last
+  wait. An SSE chunk waits for a pending redaction and its grant and
+  credential checks within one budget, and runs them again when a delete
+  begins during the checks. An event reply answers a confirmed credential
+  revocation or expiry before an ended grant. After the
   wait the read checks the credential and its expiry again, and an event
   reply also the redaction generation. An SSE frame and an event reply, like
   an MCP frame, wait without the credential decision and decide again: each

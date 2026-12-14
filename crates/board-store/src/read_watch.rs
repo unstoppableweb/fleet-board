@@ -40,6 +40,20 @@ impl ReadWatch {
         }
     }
 
+    /// Returns once the access ended: after the commit of a write that ends
+    /// it. A write that rolls back does not end the wait.
+    pub async fn ended(&self) {
+        loop {
+            let settled = self.settled.notified();
+            tokio::pin!(settled);
+            settled.as_mut().enable();
+            if self.state.load(Ordering::Acquire) == REVOKED {
+                return;
+            }
+            settled.await;
+        }
+    }
+
     /// Marks an open watch pending, before the commit of a write that ends
     /// its access. Returns whether this call marked it.
     pub fn mark_pending(&self) -> bool {

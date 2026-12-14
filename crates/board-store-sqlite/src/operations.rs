@@ -3843,7 +3843,8 @@ impl Store for SqliteStore {
         limit: u32,
     ) -> Result<Vec<Arc<board_core::InboxEvent>>> {
         let cursor = *cursor;
-        self.read(move |c, b| crate::inbox::after(c, b, agent, &cursor, limit))
+        let hosted = self.admin_grants_only();
+        self.read(move |c, b| crate::inbox::after(c, b, agent, &cursor, limit, hosted))
             .await
     }
     async fn get_settings(&self) -> Result<Snapshot<board_core::Settings>> {

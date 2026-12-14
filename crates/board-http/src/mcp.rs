@@ -1362,8 +1362,9 @@ impl HttpBackend {
             }
             _ => None,
         };
+        let watched = grants.as_ref();
         let matched = |message: MessageSummary, cursor: Cursor| async move {
-            match &grants {
+            match watched {
                 Some(watch) if watch.revoked().await => Err(ApiError::snapshot_required(
                     "board access changed; read a new snapshot",
                 )),
@@ -1388,7 +1389,21 @@ impl HttpBackend {
                 // A wait point: the reads before it hold none of the reply's
                 // data (a timeout result holds none).
                 self.calls.restart();
-                match stream.next().await {
+                // A committed end of a grant ends a filtered hosted wait at
+                // once, also with no message to match; a rollback does not.
+                let next = match &grants {
+                    Some(watch) => tokio::select! {
+                        biased;
+                        () = watch.ended() => {
+                            return Err(ApiError::snapshot_required(
+                                "board access changed; read a new snapshot",
+                            ));
+                        }
+                        next = stream.next() => next,
+                    },
+                    None => stream.next().await,
+                };
+                match next {
                     Some((generation, InboxHubItem::Event(event))) => {
                         let envelope = InboxEventEnvelope::from_event(store_id, &event);
                         if let Ok(Some(InboxEventBody::MessageReceived { message })) =

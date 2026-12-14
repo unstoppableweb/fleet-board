@@ -78,12 +78,16 @@ pub(crate) fn check_cursor(
     }
 }
 
+/// The inbox events of `agent` after `cursor`. With `hosted`, each message
+/// summary is projected against `agent`'s current grants
+/// ([`project_summary`]); the event's `seq`, tag and time are as stored.
 pub(crate) fn after(
     conn: &Connection,
     store_id: board_core::StoreId,
     agent: AgentId,
     cursor: &Cursor,
     limit: u32,
+    hosted: bool,
 ) -> Result<Vec<Arc<InboxEvent>>> {
     board_core::PageRequest::new(Some(limit), None)?;
     check_cursor(conn, store_id, agent, cursor)?;
@@ -96,8 +100,47 @@ pub(crate) fn after(
             |r| r.get::<_, String>(0),
         )
         .map_err(db::error)?;
-    rows.map(|row| Ok(Arc::new(db::decode(&row.map_err(db::error)?)?)))
-        .collect()
+    rows.map(|row| {
+        let mut event: InboxEvent = db::decode(&row.map_err(db::error)?)?;
+        if hosted && let InboxEventBody::MessageReceived { message } = &mut event.body {
+            project_summary(conn, agent, message)?;
+        }
+        Ok(Arc::new(event))
+    })
+    .collect()
+}
+
+/// Projects a stored message summary of `member`'s inbox events as
+/// [`project_hosted`] projects its message: subject, references and
+/// structured answers.
+pub(crate) fn project_summary(
+    conn: &Connection,
+    member: AgentId,
+    summary: &mut board_core::MessageSummary,
+) -> Result<()> {
+    let mut message = Message {
+        id: summary.id,
+        recipient: summary.recipient,
+        thread: summary.thread,
+        sender: summary.sender,
+        kind: summary.kind,
+        topic: summary.topic,
+        subject: summary.subject.take(),
+        body: board_core::MessageBody::parse(UNAVAILABLE_NOTICE).map_err(StoreError::from)?,
+        reference: summary.reference.take(),
+        created_at: summary.created_at,
+        read_at: summary.read_at,
+        instructions: None,
+        answers: summary.answers.take(),
+        role: None,
+        urgency: None,
+        urgent: false,
+    };
+    project_hosted(conn, member, &mut message)?;
+    summary.subject = message.subject;
+    summary.reference = message.reference;
+    summary.answers = message.answers;
+    Ok(())
 }
 
 pub(crate) fn emit(m: &mut Mutation<'_>, agent: AgentId, body: InboxEventBody) -> Result<()> {
@@ -460,8 +503,8 @@ const UNAVAILABLE_NOTICE: &str = "Notification from an unavailable board.";
 /// topic, sender and times), and a notice keeps its board-derived text and
 /// references only while `member` holds a grant on the board that it names
 /// and on its task's current board. Without one, the notice has no subject,
-/// no instructions, only the references that `member` holds a grant for,
-/// and a neutral body. A move notice also needs a grant on the source board
+/// no instructions, no structured answers, only the references that
+/// `member` holds a grant for, and a neutral body. A move notice also needs a grant on the source board
 /// of its event. A member-removed notice keeps only its removal headline,
 /// with the board slug only under a grant on that board. An overflow digest
 /// lists tasks of many boards and gets a neutral body. A duplicate notice
@@ -518,6 +561,7 @@ pub(crate) fn project_hosted(
     if !(board_granted && item_granted && source_granted) {
         message.subject = None;
         message.instructions = None;
+        message.answers = None;
         message.body =
             board_core::MessageBody::parse(UNAVAILABLE_NOTICE).map_err(StoreError::from)?;
         message.reference = message.reference.take().and_then(|mut reference| {

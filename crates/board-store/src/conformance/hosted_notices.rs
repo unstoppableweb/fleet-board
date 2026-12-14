@@ -326,7 +326,7 @@ async fn first_read_after_revocation(
         ("read", duplicates(&first)),
         ("replay", duplicates(&again.value)),
     ] {
-        assert_eq!(bodies, std::slice::from_ref(&own), "{surface}");
+        assert!(bodies.len() == 1 && bodies[0] == own, "{surface}");
     }
     let changed = s
         .list_inbox(
@@ -348,17 +348,42 @@ async fn first_read_after_revocation(
     Ok(())
 }
 
+/// The JSON text of each board notice of `items`, and whether one of them
+/// keeps structured answers; `kind` gives an item's kind and whether it
+/// has answers.
+fn notices<T: serde::Serialize>(
+    items: &[T],
+    kind: impl Fn(&T) -> (board_core::MessageKind, bool),
+) -> CaseResult<(Vec<String>, bool)> {
+    let mut texts = Vec::new();
+    let mut answers = false;
+    for item in items {
+        let (kind, answered) = kind(item);
+        if kind == board_core::MessageKind::Notification {
+            answers |= answered;
+            texts.push(
+                serde_json::to_string(item)
+                    .map_err(|error| StoreError::Internal(error.to_string()))?,
+            );
+        }
+    }
+    Ok((texts, answers))
+}
+
 /// After its grant on a board ends, the first read of a recipient's stored
 /// status, comment and removal notices of that board (the list, the hook, a
 /// keyed read and its replay) shows no board, task, comment, status or
-/// claim name and no board, task or comment id, and the recipient reads
-/// and owns them; a direct message reads as sent. After the board is granted
+/// claim name, no structured answer and no board, task or comment id, and
+/// the recipient reads and owns them; the replay of its inbox events
+/// projects the message summaries the same way and keeps their order; a
+/// direct message reads as sent. After the board is granted
 /// again and the released claim moved to an ungranted board, the removal
 /// notice gives its headline and no claim.
 async fn board_notices_after_revocation(s: &dyn Store, owner: &WriteCtx) -> CaseResult {
     s.set_admin_grants_only(false);
     let reader_ctx = context_as(s, "notice-revoked", 1).await?;
     let reader = id_of(&reader_ctx)?;
+    let start = s.inbox_head(reader).await?;
     let secret = board(s, owner, "hn-secret").await?;
     let away = board(s, owner, "hn-elsewhere").await?;
     grant(s, secret, reader).await?;
@@ -405,6 +430,28 @@ async fn board_notices_after_revocation(s: &dyn Store, owner: &WriteCtx) -> Case
         urgent: false,
     };
     s.send_message(owner, direct).await?;
+    let asked = task(s, owner, secret, "Secret question task", vec![]).await?;
+    let wait = board_core::SetWaiting {
+        agent: id_of(owner)?,
+        question: board_core::WaitingQuestion::parse("Choose the API")?,
+        questions: Some(super::inbox::structured_questions()),
+    };
+    let wait = s
+        .set_waiting(&reader_ctx, asked, wait, Precondition::default())
+        .await?
+        .value
+        .wait_id;
+    let answer = board_core::AnswerWait {
+        wait,
+        answers: super::inbox::structured_answers(),
+    };
+    s.answer_wait(owner, asked, answer, Precondition::default())
+        .await?;
+    let before = s
+        .list_inbox(reader, InboxFilter::default(), PageRequest::first())
+        .await?;
+    let answered = before.items.iter().any(|m| m.answers.is_some());
+    assert!(answered, "an answered wait notice");
     s.set_admin_grants_only(true);
     s.remove_member(&admin(), secret, AgentLookup::Id(reader), true)
         .await?;
@@ -441,22 +488,49 @@ async fn board_notices_after_revocation(s: &dyn Store, owner: &WriteCtx) -> Case
         "Secret comment text".to_owned(),
         "Secret lane".to_owned(),
         "Secret claim title".to_owned(),
+        "Secret question task".to_owned(),
+        "REST".to_owned(),
         secret.to_string(),
         watched.to_string(),
         claimed.to_string(),
         comment.to_string(),
     ];
-    for message in listed.iter().chain(&hook).chain(&first).chain(&again.value) {
-        let text = serde_json::to_string(message)
-            .map_err(|error| StoreError::Internal(error.to_string()))?;
-        if message.kind == board_core::MessageKind::Direct {
-            assert_eq!(message.body.as_str(), "Direct body about hn-secret");
-            continue;
-        }
-        for name in &hidden {
-            assert!(!text.contains(name.as_str()), "{name}: {text}");
+    let events = s.inbox_after(reader, &start, 100).await?;
+    let mut summaries = Vec::new();
+    let mut last = start.seq;
+    for event in &events {
+        assert!(event.seq > last, "inbox events keep their order");
+        last = event.seq;
+        if let board_core::InboxEventBody::MessageReceived { message } = &event.body {
+            summaries.push(message.clone());
         }
     }
+    assert!(summaries.len() >= ids.len(), "inbox events: messages");
+    let message = |m: &Message| (m.kind, m.answers.is_some());
+    let summary = |m: &board_core::MessageSummary| (m.kind, m.answers.is_some());
+    let surfaces = [
+        ("list", notices(&listed, message)?),
+        ("hook", notices(&hook, message)?),
+        ("read", notices(&first, message)?),
+        ("replay", notices(&again.value, message)?),
+        ("events", notices(&summaries, summary)?),
+    ];
+    for (surface, (texts, answers)) in surfaces {
+        assert!(!answers, "{surface}: answers");
+        for text in texts {
+            for (index, name) in hidden.iter().enumerate() {
+                assert!(!text.contains(name.as_str()), "{surface}: token {index}");
+            }
+        }
+    }
+    let direct = first
+        .iter()
+        .find(|message| message.kind == board_core::MessageKind::Direct);
+    let direct = direct.map(|message| message.body.as_str());
+    assert!(
+        direct == Some("Direct body about hn-secret"),
+        "direct message"
+    );
 
     move_to(s, claimed, away).await?;
     grant(s, secret, reader).await?;
@@ -472,10 +546,13 @@ async fn board_notices_after_revocation(s: &dyn Store, owner: &WriteCtx) -> Case
     let body = notices[0].body.as_str();
     assert!(
         body.ends_with("removed you from board hn-secret."),
-        "{body}"
+        "removal body: no headline"
     );
-    for name in ["Secret claim title", "hn-elsewhere", "hn-secret#"] {
-        assert!(!body.contains(name), "{name}: {body}");
+    for (index, name) in ["Secret claim title", "hn-elsewhere", "hn-secret#"]
+        .into_iter()
+        .enumerate()
+    {
+        assert!(!body.contains(name), "removal body: token {index}");
     }
     Ok(())
 }
@@ -597,8 +674,9 @@ async fn removal_claims_after_regrant(s: &dyn Store, owner: &WriteCtx) -> CaseRe
     for payload in [&retried.payload, &scoped] {
         assert!(payload.summary.is_none());
         let text = rendered(payload)?;
-        for hidden in ["Released claim title", "hr-private", &private.to_string()] {
-            assert!(!text.contains(hidden), "{hidden}: {text}");
+        let hidden = ["Released claim title", "hr-private", &private.to_string()];
+        for (index, name) in hidden.into_iter().enumerate() {
+            assert!(!text.contains(name), "removal payload: token {index}");
         }
     }
     Ok(())
@@ -751,7 +829,7 @@ async fn outgoing_references(s: &dyn Store, owner: &WriteCtx, closed: BoardId) -
         comment.to_string(),
         "Secret lane".to_owned(),
     ] {
-        assert!(granted.contains(&shown), "{shown}: {granted}");
+        assert!(granted.contains(&shown), "granted copy: a name is missing");
     }
     move_to(s, watched, closed).await?;
     s.remove_member(&admin(), closed, AgentLookup::Id(watcher), false)
@@ -762,9 +840,9 @@ async fn outgoing_references(s: &dyn Store, owner: &WriteCtx, closed: BoardId) -
         comment.to_string(),
         "Secret lane".to_owned(),
     ] {
-        assert!(!moved.contains(&hidden), "{hidden}: {moved}");
+        assert!(!moved.contains(&hidden), "moved copy: a hidden name");
     }
-    assert!(moved.contains(&private.to_string()), "{moved}");
+    assert!(moved.contains(&private.to_string()), "moved copy: no board");
     s.remove_member(&admin(), private, AgentLookup::Id(watcher), false)
         .await?;
     let revoked = rendered(&scope().await?)?;
@@ -773,9 +851,9 @@ async fn outgoing_references(s: &dyn Store, owner: &WriteCtx, closed: BoardId) -
         watched.to_string(),
         comment.to_string(),
     ] {
-        assert!(!revoked.contains(&hidden), "{hidden}: {revoked}");
+        assert!(!revoked.contains(&hidden), "revoked copy: a hidden name");
     }
-    assert!(!revoked.contains("Secret lane"), "{revoked}");
+    assert!(!revoked.contains("Secret lane"), "revoked copy: a status");
     Ok(())
 }
 

@@ -4046,8 +4046,9 @@ async fn hosted_mcp_stream_waits_for_a_comment_delete_outcome() -> TestResult {
 
 /// A hosted SSE event stream goes on through a token rotation that the
 /// store refuses after a pending wait, a comment delete that rolls back,
-/// and two grant removals in a row that roll back while one chunk is at
-/// its credential decision.
+/// two grant removals in a row that roll back while one chunk is at its
+/// credential decision, and a comment delete that rolls back during that
+/// chunk's checks.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hosted_sse_goes_on_after_refused_and_rolled_back_writes() -> TestResult {
     let handoff = Duration::from_secs(10);
@@ -4122,14 +4123,88 @@ async fn hosted_sse_goes_on_after_refused_and_rolled_back_writes() -> TestResult
         let (removed, stepped) = tokio::join!(h.rpc_as(false, None, remove), steps);
         stepped?;
         assert_eq!(removed?.0, StatusCode::SERVICE_UNAVAILABLE, "round {round}");
-        if round == 0 {
-            tokio::time::timeout(handoff, again).await??;
-        }
+        tokio::time::timeout(handoff, again).await??;
         release = next_release;
     }
+    // A comment delete that begins and rolls back while the chunk is at
+    // its decision: the chunk's checks run again, and it goes out.
+    board_store_sqlite::test_support::fail_next_revoking_commit(&h.sqlite);
+    let delete = json!({"method":"delete_comment","params":{"comment":comment}});
+    assert_eq!(h.rpc(delete).await?.0, StatusCode::SERVICE_UNAVAILABLE);
     let _ = release.send(());
     next_event(&cursor).await?;
     drop(live);
+    h.finish().await
+}
+
+/// A hosted event reply whose grant watch closes while its credential is
+/// revoked answers the revocation (401) before the ended grant.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_event_reply_answers_a_revoked_credential_before_an_ended_grant() -> TestResult {
+    let (gate, _queued) = board_http::test_support::EgressGate::new();
+    gate.open();
+    let h = Harness::start_gated(
+        None,
+        None,
+        "127.0.0.1:0",
+        McpMode::Off,
+        Some(Arc::clone(&gate)),
+        true,
+    )
+    .await?;
+    let token = event_test_boards(&h, &["granted", "other"]).await?;
+    let start = h.board.store().head().await?.to_string();
+    event_test_write(&h, "granted").await?;
+    let (held, release) = gate.hold_next_credential_read();
+    let read = json!({"method":"events_after","params":{"after":start}});
+    let steps = async {
+        tokio::time::timeout(Duration::from_secs(10), held).await??;
+        let remove =
+            json!({"method":"remove_member","params":{"board":"other","agent":"event-reader"}});
+        assert_eq!(h.rpc_as(false, None, remove).await?.0, StatusCode::OK);
+        let disable = json!({"method":"disable_agent","params":{"agent":"event-reader"}});
+        assert_eq!(h.rpc_as(false, None, disable).await?.0, StatusCode::OK);
+        let _ = release.send(());
+        TestResult::Ok(())
+    };
+    let (reply, stepped) = tokio::join!(h.rpc_as(true, Some(&token), read), steps);
+    stepped?;
+    assert_eq!(reply?.0, StatusCode::UNAUTHORIZED);
+    h.finish().await
+}
+
+/// An idle hosted MCP inbox wait with an item filter ends at once with
+/// `snapshot_required` when the caller's grant on a board ends, with no
+/// wait for its timeout.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_mcp_item_wait_ends_at_once_when_a_grant_ends() -> TestResult {
+    let h = Harness::start_gated(None, None, "127.0.0.1:0", McpMode::On(None), None, true).await?;
+    let token = event_test_boards(&h, &["granted"]).await?;
+    event_test_write(&h, "granted").await?;
+    let read = json!({"method":"mark_read","params":{"all":true}});
+    assert_eq!(h.rpc_as(true, Some(&token), read).await?.0, StatusCode::OK);
+    let arguments = json!({"about":"granted#1","timeout_secs":20});
+    let call = mcp_call(4, "board_inbox_wait", &arguments);
+    let started = tokio::time::Instant::now();
+    let remove = async {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let remove =
+            json!({"method":"remove_member","params":{"board":"granted","agent":"event-reader"}});
+        TestResult::Ok(h.rpc_as(false, None, remove).await?.0)
+    };
+    let (reply, removed) = tokio::join!(h.mcp(true, Some(&token), &call), remove);
+    assert_eq!(removed?, StatusCode::OK);
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "the wait ran to its timeout"
+    );
+    let reply = reply?;
+    let code = if reply.status == StatusCode::GONE {
+        &reply.body["error"]["code"]
+    } else {
+        &reply.body["result"]["structuredContent"]["error"]["code"]
+    };
+    assert_eq!(code, "snapshot_required");
     h.finish().await
 }
 
@@ -4155,9 +4230,12 @@ async fn hosted_mcp_inbox_wait_ends_when_its_board_grant_ends() -> TestResult {
     assert_eq!(removed?, StatusCode::OK);
     let reply = reply?;
     let text = reply.body.to_string();
-    assert!(!text.contains("Removed from board"), "{text}");
-    assert_eq!(reply.status, StatusCode::GONE, "{text}");
-    assert_eq!(reply.body["error"]["code"], "snapshot_required", "{text}");
+    assert!(
+        !text.contains("Removed from board"),
+        "the wait gave the notice"
+    );
+    assert_eq!(reply.status, StatusCode::GONE);
+    assert_eq!(reply.body["error"]["code"], "snapshot_required");
     h.finish().await
 }
 
@@ -7300,8 +7378,8 @@ async fn hosted_direct_board_reads_and_downloads_require_membership() -> TestRes
     assert_eq!(sent.1, full, "a redaction elsewhere cut the download");
     let refused = download_across_refused_rotation(&h, &gate, &path, token).await?;
     assert_eq!(refused, full, "a refused rotation cut the download");
-    let rotate = read("rotate_agent_token", json!({}));
-    let (first, total, rotated) = download_during(&h, &gate, &path, token, rotate).await?;
+    let (first, total, rotated) =
+        download_across_rotation_after_rollback(&h, &gate, &path, token, remove()).await?;
     assert_eq!(first, total, "a chunk went out after the token rotation");
     let token = rotated["result"]["token"].as_str().ok_or("missing token")?;
     let disable = setup("disable_agent", json!({"agent":"scope-reader"}));
@@ -7423,6 +7501,81 @@ async fn download_during<T>(
     let _ = resume.send(());
     let total = first + body_len(&mut body, handoff).await?;
     Ok((first, total, value))
+}
+
+/// Downloads `path` with `token`. The second hosted body chunk waits for
+/// the decision of a rotation that the store refuses, then for a grant end
+/// `remove` that rolls back; a second rotation of the token is pending
+/// when the grant end rolls back, and it commits. Returns the bytes of the
+/// first chunk and of the whole download, and the second rotation's reply.
+async fn download_across_rotation_after_rollback(
+    h: &Harness,
+    gate: &board_http::test_support::EgressGate,
+    path: &str,
+    token: &str,
+    remove: Value,
+) -> TestResult<(usize, usize, Value)> {
+    let handoff = Duration::from_secs(10);
+    board_daemon::test_support::refuse_next_credential_change(&h.board);
+    let (pending, release) = board_daemon::test_support::hold_next_credential_change(&h.board);
+    let (start, started) = tokio::sync::oneshot::channel();
+    let (start_second, second_started) = tokio::sync::oneshot::channel();
+    let (changing, resumed) = tokio::sync::oneshot::channel();
+    let rotate = || json!({"method":"rotate_agent_token","params":{}});
+    let change = async {
+        let _ = start.send(());
+        tokio::time::timeout(handoff, pending).await??;
+        let _ = changing.send(());
+        TestResult::Ok(())
+    };
+    let refused = async {
+        started.await?;
+        h.rpc_as(true, Some(token), rotate()).await
+    };
+    let committed = async {
+        second_started.await?;
+        h.rpc_as(true, Some(token), rotate()).await
+    };
+    let steps = async {
+        resumed.await?;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        board_store_sqlite::test_support::fail_next_revoking_commit(&h.sqlite);
+        let (at_hold, writer) =
+            board_store_sqlite::test_support::hold_next_revoking_commit(&h.sqlite);
+        let order = async {
+            tokio::task::spawn_blocking(move || at_hold.recv_timeout(handoff)).await??;
+            let _ = release.send(());
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let (pending, release) =
+                board_daemon::test_support::hold_next_credential_change(&h.board);
+            let _ = start_second.send(());
+            tokio::time::timeout(handoff, pending).await??;
+            writer.send(())?;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let _ = release.send(());
+            TestResult::Ok(())
+        };
+        let (removed, ordered) = tokio::join!(h.rpc_as(false, None, remove), order);
+        ordered?;
+        assert_eq!(removed?.0, StatusCode::SERVICE_UNAVAILABLE);
+        TestResult::Ok(())
+    };
+    let (refused, sent, committed, stepped) = tokio::join!(
+        refused,
+        download_during(h, gate, path, token, change),
+        committed,
+        steps
+    );
+    stepped?;
+    assert_ne!(
+        refused?.0,
+        StatusCode::OK,
+        "the first rotation was not refused"
+    );
+    let (status, rotated) = committed?;
+    assert_eq!(status, StatusCode::OK, "the second rotation failed");
+    let (first, total, ()) = sent?;
+    Ok((first, total, rotated))
 }
 
 /// Downloads `path` with `token` while a rotation of the token is pending

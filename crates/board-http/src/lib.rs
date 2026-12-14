@@ -1082,16 +1082,15 @@ async fn last_check(
     // is waited for again, within the same budget.
     let deadline = tokio::time::Instant::now() + HOSTED_DECISION_BUDGET;
     loop {
-        if let Some(membership) = event_membership
-            && !matches!(
+        // The grant watch's outcome is noted here and answered after the
+        // credential checks: a confirmed revocation or expiry comes first.
+        let access_ended = match event_membership {
+            Some(membership) => !matches!(
                 tokio::time::timeout_at(deadline, membership.revoked()).await,
                 Ok(false)
-            )
-        {
-            return Err(ApiError::snapshot_required(
-                "board access changed; read a new snapshot",
-            ));
-        }
+            ),
+            None => false,
+        };
         if hosted_events
             && let Some(noted) = generation
             && store.redaction_generation().started != noted
@@ -1105,6 +1104,11 @@ async fn last_check(
         let (refused, pending) = credential_answers(&check, identity);
         if let Some(refusal) = refused {
             return Err(refusal);
+        }
+        if access_ended {
+            return Err(ApiError::snapshot_required(
+                "board access changed; read a new snapshot",
+            ));
         }
         // A reply that holds no stored data needs no redaction compare.
         let overtaken =
@@ -1494,21 +1498,28 @@ async fn download_attachment(
                     if let Some(gate) = &gate {
                         gate.at_body_read().await;
                     }
-                    // The watch wait comes first: the credential and expiry
-                    // checks read their state after its outcome. A pending
-                    // credential change is waited for, and the access is
-                    // checked again after its decision.
+                    // One budget for the waits of this chunk: a pending
+                    // grant end and a pending credential change are waited
+                    // for, and after each wait every check runs again. The
+                    // grant, the credential and its expiry are read
+                    // together after the last wait, with no await before
+                    // the hand-off.
                     let deadline = tokio::time::Instant::now() + HOSTED_DECISION_BUDGET;
-                    if !grant.valid().await {
-                        return false;
+                    loop {
+                        let valid = tokio::time::timeout_at(deadline, grant.valid()).await;
+                        if !matches!(valid, Ok(true)) {
+                            return false;
+                        }
+                        if authentication.refusal().is_some() {
+                            if !credential_settled(&authentication, deadline).await {
+                                return false;
+                            }
+                            continue;
+                        }
+                        if grant.open() {
+                            return !mcp::expired(authentication.agent.expires_at);
+                        }
                     }
-                    if authentication.refusal().is_some()
-                        && !(credential_settled(&authentication, deadline).await
-                            && grant.valid().await)
-                    {
-                        return false;
-                    }
-                    return !mcp::expired(authentication.agent.expires_at);
                 }
                 store.redaction_generation().started == generation
             }
@@ -1567,6 +1578,11 @@ impl DownloadGrant {
             Some(watch) => !watch.revoked().await,
             None => false,
         }
+    }
+
+    /// Whether the checked access is open with no ending write pending.
+    fn open(&self) -> bool {
+        self.watch.get().is_some_and(|watch| watch.is_open())
     }
 }
 
@@ -2247,6 +2263,7 @@ async fn hosted_egress(
     hosted: &HostedSse,
     chunk: EgressChunk,
     gate: Option<&test_support::Hold>,
+    deadline: tokio::time::Instant,
 ) -> Result<Option<EgressChunk>, ()> {
     let auth = &hosted.auth;
     let boards = chunk
@@ -2258,10 +2275,9 @@ async fn hosted_egress(
         required.extend_from_slice(boards);
         required.extend_from_slice(&hosted.selected);
     }
-    // One budget for every wait of this chunk: its grant watch
+    // `deadline` bounds every wait of this chunk: its grant watch
     // registrations, its waits on a pending grant end and its credential
     // decisions.
-    let deadline = tokio::time::Instant::now() + HOSTED_DECISION_BUDGET;
     loop {
         if tokio::time::Instant::now() >= deadline {
             return Err(());
@@ -2363,19 +2379,22 @@ fn egress(
         let hosted = hosted.clone();
         async move {
             let mut receiver = receiver?;
-            while let Some(chunk) = receiver.recv().await {
+            'chunks: while let Some(chunk) = receiver.recv().await {
                 if let Some(gate) = &gate {
                     gate.wait_open().await;
                 }
                 let mut chunk = chunk;
-                if let Some(hosted) = &hosted {
-                    // A hosted stream waits for the outcome of a delete that
-                    // began after the hub's check: a rollback lets the chunk
-                    // go on to its checks.
+                // A hosted stream has one budget for every wait of a chunk.
+                // It waits for the outcome of a delete that began after the
+                // hub's check (a rollback lets the chunk go on), then for
+                // its grant and credential checks; a delete that begins
+                // during those checks is waited for, and the checks run
+                // again.
+                let deadline = tokio::time::Instant::now() + HOSTED_DECISION_BUDGET;
+                while let Some(hosted) = &hosted {
                     if let Some(generation) = chunk.generation
                         && store.redaction_generation().started != generation
                     {
-                        let deadline = tokio::time::Instant::now() + HOSTED_DECISION_BUDGET;
                         chunk.generation =
                             unredacted_since(store.as_ref(), generation, deadline).await;
                         if chunk.generation.is_none() {
@@ -2383,12 +2402,19 @@ fn egress(
                             return None;
                         }
                     }
-                    chunk = match hosted_egress(store.as_ref(), hosted, chunk, gate.as_ref()).await
-                    {
+                    let checked =
+                        hosted_egress(store.as_ref(), hosted, chunk, gate.as_ref(), deadline);
+                    chunk = match checked.await {
                         Ok(Some(chunk)) => chunk,
-                        Ok(None) => continue,
+                        Ok(None) => continue 'chunks,
                         Err(()) => return None,
                     };
+                    if chunk
+                        .generation
+                        .is_none_or(|generation| store.redaction_generation().started == generation)
+                    {
+                        break;
+                    }
                 }
                 if chunk
                     .generation
