@@ -792,10 +792,8 @@ async fn hosted_wiki_replies_check_the_grant_at_release() -> TestResult {
         let (response, revoked) = tokio::join!(harness.uds(request), revoke);
         revoked?;
         if case == "kept" {
-            assert_eq!(
-                reply(response?, StatusCode::OK).await?["result"]["replayed"],
-                true
-            );
+            let kept = reply(response?, StatusCode::OK).await?;
+            assert_eq!(kept["result"]["replayed"], true);
             continue;
         }
         let error = reply(response?, StatusCode::GONE).await?;

@@ -1156,12 +1156,17 @@ async fn hosted_last_check(
         answers,
         deadline,
     );
-    // One answer order (ARCHITECTURE §5): confirmed revocation or expiry
-    // (401), a changed visibility (410), read-first for a keyed replay whose
-    // stored result a delete removed or whose decision ended past its
-    // deadline, then a retryable 503 that claims no delete past it.
+    hosted_answer(release.await, redacted)
+}
+
+/// The answer to a hosted release decision for a reply of kind `redacted`,
+/// in one order (ARCHITECTURE §5): confirmed revocation or expiry (401), a
+/// changed visibility (410), read-first for a keyed replay that a delete
+/// overtook or whose decision ended past its deadline, a pending credential
+/// change, then a retryable 503 that claims no delete past the deadline.
+fn hosted_answer(release: ReleaseDecision<'_>, redacted: Redacted) -> Result<(), ApiError> {
     let replay = matches!(redacted, Redacted::Replay);
-    match release.await {
+    match release {
         ReleaseDecision::Allow(_) => Ok(()),
         ReleaseDecision::Refused(error) => Err(error),
         ReleaseDecision::VisibilityChanged => {
@@ -1179,8 +1184,9 @@ async fn hosted_last_check(
             "the reply was not released in time; send the request again",
             true,
         )),
-        ReleaseDecision::Redacted if replay => Err(board_daemon::board::stored_result_gone()),
-        ReleaseDecision::Redacted => Err(ApiError::unavailable(
+        ReleaseDecision::Redacted(_) if replay => Err(board_daemon::board::stored_result_gone()),
+        ReleaseDecision::Redacted(Some(pending)) => Err(pending),
+        ReleaseDecision::Redacted(None) => Err(ApiError::unavailable(
             "a delete committed while the reply was prepared; send the request again",
             true,
         )),
@@ -1192,7 +1198,6 @@ async fn hosted_last_check(
 const HOSTED_DECISION_BUDGET: Duration = Duration::from_secs(5);
 
 /// The outcome of [`verify_before_release`].
-#[derive(Debug)]
 enum ReleaseDecision<'a> {
     /// The reply or chunk may leave, with the credential decision when the
     /// check took it. No await may come between this and the hand-off.
@@ -1202,8 +1207,9 @@ enum ReleaseDecision<'a> {
     Refused(ApiError),
     /// A watched access ended (a grant, the agent, an item move or delete).
     VisibilityChanged,
-    /// A delete or purge that began after `noted` committed.
-    Redacted,
+    /// A delete or purge that began after `noted` committed, with the
+    /// pending credential answer at that check.
+    Redacted(Option<ApiError>),
     /// The decision did not end before its deadline.
     DeadlineExceeded,
 }
@@ -1248,7 +1254,9 @@ async fn verify_before_release<'a>(
         }
         if let Some(before) = noted.filter(|_| redacted(noted)) {
             if committed || !settle_redactions {
-                return refused_or(ReleaseDecision::Redacted);
+                let (refused, pending) = credential();
+                return refused
+                    .map_or(ReleaseDecision::Redacted(pending), ReleaseDecision::Refused);
             }
             match unredacted_since(store, before, deadline).await {
                 Some(after) => noted = Some(after),
@@ -2627,18 +2635,24 @@ pub mod test_support {
     };
     pub use super::{needs_credential_recheck, presence_error_chunk};
 
-    /// Runs the release decision of a reply noted at `noted` with no watch,
-    /// and names it (`Redacted`, `Refused(..)`, ...).
-    pub async fn release_decision(
+    /// The answer to the release decision of a read, or a keyed replay with
+    /// `replay`, noted at `noted` with no watch.
+    pub async fn release_answer(
         store: &dyn board_store::Store,
         noted: u64,
+        replay: bool,
         credential: impl Fn() -> (Option<super::ApiError>, Option<super::ApiError>),
-    ) -> String {
+    ) -> Result<(), super::ApiError> {
         let deadline = tokio::time::Instant::now() + super::HOSTED_DECISION_BUDGET;
         let noted = Some(noted);
         let decision =
             super::verify_before_release(store, &[], noted, None, true, credential, deadline);
-        format!("{:?}", decision.await)
+        let kind = if replay {
+            super::Redacted::Replay
+        } else {
+            super::Redacted::Read
+        };
+        super::hosted_answer(decision.await, kind)
     }
 
     /// The task wait's backoff after a stopped read, with `deadline` as the

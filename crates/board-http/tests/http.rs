@@ -7364,21 +7364,15 @@ async fn hosted_replies_check_visibility_at_release() -> TestResult {
 
     let replay = as_reader(create.clone()).await?.1;
     assert_eq!(replay["result"]["replayed"], true);
-    assert_eq!(
-        replay["result"]["item"]["id"],
-        created["result"]["item"]["id"]
-    );
+    let item = &created["result"]["item"]["id"];
+    assert_eq!(&replay["result"]["item"]["id"], item);
 
     let delete = delete_comment("Rolled back").await?;
     board_store_sqlite::test_support::fail_next_revoking_commit(&h.sqlite);
     let reply = as_reader(get_item.clone());
     let ((status, reply), deleted) = at_guard(&h, &gate, reply, delete).await?;
     assert_eq!(deleted, StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(
-        status,
-        StatusCode::OK,
-        "a rolled-back delete stopped the reply: {reply}"
-    );
+    assert_eq!(status, StatusCode::OK, "rolled back: {reply}");
 
     let delete = delete_comment("Committed").await?;
     let withheld = gate.first_run_withheld_count();
@@ -7388,10 +7382,8 @@ async fn hosted_replies_check_visibility_at_release() -> TestResult {
     assert_eq!(reply["error"]["retryable"], true, "{reply}");
     assert_eq!(gate.first_run_withheld_count(), withheld);
     let again = as_reader(read).await?.1;
-    assert_eq!(
-        again["result"]["messages"].as_array().map(Vec::len),
-        Some(1)
-    );
+    let messages = again["result"]["messages"].as_array().map(Vec::len);
+    assert_eq!(messages, Some(1));
 
     let deleted = json!({"kind":"task","board":"granted","title":"Deleted"});
     let deleted = h.fixture_rpc("create_item", deleted).await?["result"]["item"]["id"].clone();
@@ -7400,11 +7392,7 @@ async fn hosted_replies_check_visibility_at_release() -> TestResult {
     let writer = Some((hold, Duration::from_millis(200)));
     let reply = as_reader(get_item.clone());
     let ((status, reply), _) = at_hold(&h, gate.hold_next_guard(), reply, delete, writer).await?;
-    assert_eq!(
-        status,
-        StatusCode::GONE,
-        "a delete that ends the watch: {reply}"
-    );
+    assert_eq!(status, StatusCode::GONE, "watch ended: {reply}");
 
     for (request, keyed, expire) in [
         (get_item.clone(), false, false),
@@ -7421,20 +7409,13 @@ async fn hosted_replies_check_visibility_at_release() -> TestResult {
             at_hold(&h, guard, as_reader(request), remove, writer).await?;
         assert_eq!(removed, StatusCode::OK);
         if expire {
-            assert_eq!(
-                status,
-                StatusCode::UNAUTHORIZED,
-                "an expiry in the wait: {reply}"
-            );
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "expiry: {reply}");
             break;
         }
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{reply}");
         assert_eq!(reply["error"]["retryable"], !keyed, "{reply}");
         let message = reply["error"]["message"].as_str().unwrap_or_default();
-        assert!(
-            message.contains("in time"),
-            "a timeout claims no delete: {reply}"
-        );
+        assert!(message.contains("in time"), "no delete claimed: {reply}");
         h.fixture_admin(reader_grant("add_member")).await?;
     }
     h.finish().await
@@ -7469,11 +7450,7 @@ async fn mcp_reply_keeps_its_own_last_check() -> TestResult {
     };
     let delete = json!({"method":"delete_item","params":{"item":"granted#1"}});
     let (deleted, reply) = tokio::join!(h.rpc(delete), reply);
-    assert_eq!(
-        deleted?.0,
-        StatusCode::SERVICE_UNAVAILABLE,
-        "the delete rolls back"
-    );
+    assert_eq!(deleted?.0, StatusCode::SERVICE_UNAVAILABLE, "rolled back");
     let reply = reply?.map_err(|_| "the reply waited for the delete")??;
     assert_ne!(reply.status, StatusCode::OK, "{:?}", reply.body);
 
@@ -7501,32 +7478,43 @@ async fn mcp_reply_keeps_its_own_last_check() -> TestResult {
     assert_ne!(rotated?, StatusCode::OK, "the store refuses the rotation");
     let reply = reply?;
     let pending = StatusCode::SERVICE_UNAVAILABLE;
-    assert_eq!(
-        reply.status, pending,
-        "a grant end overtook a pending change: {:?}",
-        reply.body
-    );
+    assert_eq!(reply.status, pending, "pending first: {:?}", reply.body);
     h.finish().await
 }
 
-/// A pending credential answer comes after a redaction that the final
-/// check of a release decision sees: the decision is the redaction.
+/// A release decision whose final check sees a delete answers a confirmed
+/// refusal first, then read-first for a keyed replay, then a pending
+/// credential change before the delete of a read.
 #[tokio::test]
-async fn release_decision_reads_redaction_before_a_pending_credential() -> TestResult {
+async fn release_answers_put_a_pending_change_before_a_read_redaction() -> TestResult {
+    use board_protocol::ApiError;
     use board_store::Store as _;
     let dir = tempfile::tempdir()?;
     let store = SqliteStore::open(&dir.path().join("board.db"))?;
-    let noted = store.redaction_generation().finished;
-    let first = std::sync::atomic::AtomicBool::new(true);
-    let pending = board_protocol::ApiError::credential_change_pending;
-    let credential = || {
-        if first.swap(false, std::sync::atomic::Ordering::SeqCst) {
-            board_store_sqlite::test_support::advance_redaction_generation(&store);
-        }
-        (None, Some(pending()))
-    };
-    let decision = board_http::test_support::release_decision(&store, noted, credential).await;
-    assert_eq!(decision, "Redacted");
+    let expired = Some(ApiError::unauthorized("the agent credential expired"));
+    let pending = Some(ApiError::credential_change_pending());
+    let gone = Some(board_daemon::board::stored_result_gone());
+    for (replay, refused, expected) in [
+        (false, None, &pending),
+        (true, None, &gone),
+        (false, expired.clone(), &expired),
+        (true, expired.clone(), &expired),
+    ] {
+        let noted = store.redaction_generation().finished;
+        let calls = std::sync::atomic::AtomicU32::new(0);
+        // The delete commits at the first credential read; a refusal shows
+        // from the second read on.
+        let credential = || {
+            if calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                board_store_sqlite::test_support::advance_redaction_generation(&store);
+                return (None, pending.clone());
+            }
+            (refused.clone(), pending.clone())
+        };
+        let answer = board_http::test_support::release_answer(&store, noted, replay, credential);
+        let answer = answer.await.err();
+        assert_eq!(answer.as_ref(), expected.as_ref(), "replay={replay}");
+    }
     store.close().await?;
     Ok(())
 }
@@ -7555,16 +7543,11 @@ async fn hosted_download_release_checks_visibility_within_its_deadline() -> Test
     assert_eq!(deleted, StatusCode::SERVICE_UNAVAILABLE);
     let headers_ok = local.status() == StatusCode::OK;
     let sent = local.into_body().collect().await?.to_bytes().len();
-    assert!(
-        !headers_ok || sent == 256 * 1024,
-        "headers and body disagree: {sent} bytes"
-    );
+    assert!(!headers_ok || sent == 256 * 1024, "body of {sent} bytes");
     let bearer = format!("Bearer {token}");
     let auth = [("Authorization", bearer.as_str())];
-    let (read, remove) = (
-        gate.hold_next_credential_read(),
-        reader_grant("remove_member"),
-    );
+    let read = gate.hold_next_credential_read();
+    let remove = reader_grant("remove_member");
     let (response, _) = at_hold(&h, read, h.tcp(&path, &auth), remove, None).await?;
     assert_eq!(response.status(), StatusCode::GONE);
     let reply: Value = serde_json::from_slice(&response.into_body().collect().await?.to_bytes())?;
@@ -7583,11 +7566,7 @@ async fn hosted_download_release_checks_visibility_within_its_deadline() -> Test
     let (row, remove) = (gate.hold_next_row(), reader_grant("remove_member"));
     let late = Some((hold, Duration::from_secs(6)));
     let (expired, _) = at_hold(&h, row, h.tcp(&path, &auth), remove, late).await?;
-    assert_eq!(
-        expired.status(),
-        StatusCode::UNAUTHORIZED,
-        "an expiry in the grant wait"
-    );
+    assert_eq!(expired.status(), StatusCode::UNAUTHORIZED, "grant wait");
     h.finish().await
 }
 

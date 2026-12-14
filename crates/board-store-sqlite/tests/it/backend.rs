@@ -3799,10 +3799,7 @@ async fn item_watches_read_board_members_once_per_board() -> TestResult {
     test_support::fail_next_reader_query(&store);
     delete(ids[1], false).await?;
     assert!(watch.revoked().await, "a failed read ends the watch");
-    assert!(
-        other_watch.revoked().await,
-        "and the watch of another agent"
-    );
+    assert!(other_watch.revoked().await, "another agent's watch");
     Ok(())
 }
 
