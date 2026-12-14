@@ -14,21 +14,24 @@ use board_protocol::{ApiError, HEADER_X_BOARD_IDEMPOTENCY_KEY, Response as RpcRe
 use futures::StreamExt;
 
 use super::{
-    HttpState, Identity, LastCheck, Redacted, api_error, client_surface, optional_header,
-    percent_decode_utf8, required_header,
+    HttpState, Identity, LastCheck, ReplyKind, api_error, client_surface, error_reply,
+    optional_header, percent_decode_utf8, required_header,
 };
 
 /// The redaction generation and, hosted, a watch on the caller's grant of
-/// `board`, both taken before a wiki read or write.
+/// `board`, both taken before a wiki read or write. A local caller notes
+/// `started`, which its last check compares; a hosted one `finished`,
+/// which its release decision settles from.
 async fn watch_board(
     state: &HttpState,
     auth: &board_daemon::Authenticated,
     board: BoardId,
 ) -> Result<(u64, Option<Arc<board_store::ReadWatch>>), ApiError> {
-    let noted = state.board.store().redaction_generation().finished;
+    let generation = state.board.store().redaction_generation();
     let Some(agent) = state.board.hosted_read_member(&auth.actor()) else {
-        return Ok((noted, None));
+        return Ok((generation.started, None));
     };
+    let noted = generation.finished;
     let scope = board_store::VisibilityScope::grants(agent, &[board]);
     let watch = state.board.store().watch_visibility(scope).await;
     Ok((noted, Some(watch.map_err(board_daemon::map_store_error)?)))
@@ -54,7 +57,7 @@ pub(super) async fn write(
     };
     let metadata = match metadata(&headers) {
         Ok(metadata) => metadata,
-        Err((status, error)) => return (status, Json(RpcResponse::Err(error))).into_response(),
+        Err((status, error)) => return error_reply(status, error),
     };
     let Ok(page_bytes) = usize::try_from(state.board.wiki_limits().max_page_bytes()) else {
         return api_error(ApiError::internal(
@@ -70,9 +73,9 @@ pub(super) async fn write(
     .await
     {
         Ok(markdown) => markdown,
-        Err((status, error)) => return (status, Json(RpcResponse::Err(error))).into_response(),
+        Err((status, error)) => return error_reply(status, error),
     };
-    let (noted, watch) = match watch_board(&state, &auth, metadata.board).await {
+    let (_, watch) = match watch_board(&state, &auth, metadata.board).await {
         Ok(watched) => watched,
         Err(error) => return api_error(error),
     };
@@ -90,9 +93,17 @@ pub(super) async fn write(
     if let Some(gate) = &state.egress {
         gate.dispatched_held().await;
     }
+    let hosted = watch.is_some();
+    let check = |kind, fallback| LastCheck::hosted_or(hosted, watch.as_ref(), kind, None, fallback);
     let result = match result {
         Ok(result) => result,
-        Err(error) => return api_error(error),
+        // A revision conflict names the stored revision: a scoped error.
+        Err(error) => {
+            let mut response = api_error(error);
+            let scoped = check(ReplyKind::ScopedError, LastCheck::global());
+            response.extensions_mut().insert(scoped);
+            return response;
+        }
     };
     if result.replayed {
         if let Some(gate) = &state.egress {
@@ -107,14 +118,15 @@ pub(super) async fn write(
         return api_error(ApiError::internal("response encoding failed"));
     };
     let mut response = Json(RpcResponse::Ok(value)).into_response();
-    if replayed {
-        let check = LastCheck::hosted_or(
-            watch.as_ref(),
-            noted,
-            Redacted::Metadata,
-            LastCheck::Credential,
-        );
-        response.extensions_mut().insert(check);
+    // The reply holds metadata only: no redaction check. A replay reads
+    // first when it fails; a first run withholds its committed reply.
+    let last = if replayed {
+        Some(check(ReplyKind::KeyedReplay, LastCheck::Credential))
+    } else {
+        hosted.then(|| check(ReplyKind::FirstRunData, LastCheck::Credential))
+    };
+    if let Some(last) = last {
+        response.extensions_mut().insert(last);
     }
     response
 }
@@ -162,9 +174,10 @@ pub(super) async fn read(
     }
     let mut response = ([(header::CONTENT_TYPE, "application/json")], encoded).into_response();
     let check = LastCheck::hosted_or(
+        watch.is_some(),
         watch.as_ref(),
-        noted,
-        Redacted::Read,
+        ReplyKind::Read,
+        Some(noted),
         LastCheck::Reply(noted),
     );
     response.extensions_mut().insert(check);
@@ -210,9 +223,10 @@ pub(super) async fn list(
     };
     let mut response = Json(reply).into_response();
     let check = LastCheck::hosted_or(
+        watch.is_some(),
         watch.as_ref(),
-        noted,
-        Redacted::Read,
+        ReplyKind::Read,
+        Some(noted),
         LastCheck::Reply(noted),
     );
     response.extensions_mut().insert(check);

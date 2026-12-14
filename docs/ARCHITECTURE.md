@@ -299,16 +299,18 @@ messages and enforces ownership.
   reply also the redaction generation; an MCP frame waits without the credential decision and
   decides again; it waits for one or more rollbacks within one budget and
   hands off no frame past it. Every hosted RPC request registers a watch
-  before it runs (RPC reads, keyed replays, upload replays and
-  `read_messages` replies): on the agent, on each of its grants, and on
-  each item move off, or delete on, a board that it reads when the change
-  commits. Only the requests that hold no board data register none:
-  `whoami`, `get_presence`, `daemon_status`, `get_settings`,
-  `inbox_counts`, `shutdown`, `test_delivery` and the eight unchecked
-  first-run writes (§5). Hosted wiki read, list and write replay watch the
-  grant of their board. A reply whose watch ends before it leaves is HTTP
-  410 `snapshot_required`, also for a move of an unrelated item on a board
-  that the agent reads; the client reads a new snapshot.
+  before it runs (reads, keyed replays, first-run writes, uploads): on the
+  agent, on each of its grants, and on each item move off, or delete on, a
+  board that it reads when the change commits, by any actor (the agent
+  too); the request's own commit alone does not end its own watch. Only
+  the requests that hold no
+  board data register none: `whoami`, `get_presence`, `daemon_status`,
+  `get_settings`, `inbox_counts`, `shutdown`, `test_delivery` and the
+  eight unchecked first-run writes without an idempotency key (§5).
+  Hosted wiki requests watch the grant of their board, and a hosted
+  download the grant on its attachment's board from before its content
+  opens. A read whose watch ends while it runs runs again with a new
+  watch. `/mcp` is refused to hosted agents (403).
   A hosted download reads the watch of its own
   attachment, which a delete of the attachment, its comment, item or board,
   or an end of the caller's grant ends; a delete elsewhere does not end it.
@@ -2693,36 +2695,34 @@ generation right before they send:
   would then create it again.
   The last check answers in one order: a confirmed revocation or expiry
   (`unauthorized`, HTTP 401, with no `WWW-Authenticate` challenge on the
-  RPC API; `/mcp` adds the challenge) first; then a hosted reply whose
-  watch ended (`snapshot_required`, HTTP 410); then the read-first
-  `unavailable` of a keyed replay whose stored result a delete removed,
-  also while a credential change is pending; then a pending credential
-  change (the retryable pending-change `unavailable`);
-  then the retryable `unavailable` of a read that a delete overtook. An
-  `/mcp` JSON reply answers an ended grant (410) after a pending change.
+  RPC API; `/mcp` adds the challenge) first; then the read-first `unavailable` of a
+  keyed replay whose stored result a delete removed, also while a
+  credential change is pending; then a credential change that is
+  pending (the retryable pending-change `unavailable`); then the retryable
+  `unavailable` of a read that a delete overtook.
   The table
   below gives what each class of method does when `started` changed.
-- **Hosted release decision.** A hosted RPC read, keyed replay, first-run
-  `read_messages`, wiki reply and download takes one decision within 5 s
-  (`HOSTED_DECISION_BUDGET`, `crates/board-http/src/lib.rs`). It waits for
-  a pending end of its watch and for a delete that began after its noted
-  generation, then checks again with no await before the hand-off; a
-  rollback runs the decision again. A decision that does not end in time
-  answers a confirmed refusal or expiry first and claims no delete: a
-  read gets the retryable `unavailable`, and a keyed replay the
-  read-first `unavailable` that says the change committed. A hosted wiki
-  write replay holds no stored text: only its watch and its credential
-  count. Every other reply (an `/mcp` JSON reply, another first-run
-  mutation, a local download, a local caller's reply) keeps the
-  immediate last check above.
-- **Hosted `read_messages`.** A first-run hosted `read_messages` reply
-  checks its watch and a confirmed credential refusal. When a delete or an
-  access change withholds it, the answer is retryable (`unavailable`, or
-  410 with `retryable: true`) and is not counted as
-  `rpc.first_run_reply_withheld`: the read state is set, and the same
-  `read_messages { ids }` reads the messages again with a new check.
-  `board inbox read --unread` sends the same ids once more after a
-  retryable answer, and prints them to stderr when that read fails too.
+- **Hosted release decision.** The request guard holds every hosted reply
+  of an API route (not an SSE stream) to one decision within 5 s
+  (`HOSTED_DECISION_BUDGET`); a reply without a hosted check fails closed
+  with `internal`. It waits for a pending end of the reply's watch, a
+  delete that began after its noted generation and the caller's
+  credential lock, then checks again with no await before the hand-off; a
+  rollback runs it again, and nothing leaves past the deadline. After a
+  confirmed revocation or expiry (401) the answer follows the reply's
+  kind: a first-run `read_messages` gets the retryable `unavailable` with
+  `details.reread_ids` (`board inbox read --unread` then reads the same
+  ids once more, and prints them to stderr when that fails too); another
+  first-run write with board data the read-first `unavailable`, and one
+  with none (a new token too) is never withheld; a read a pending
+  credential answer, then the retryable `unavailable`; a keyed replay 410
+  `snapshot_required` for a changed access and read-first for a delete or
+  a passed deadline; a download 410; an error that names protected state
+  a data-free 410. A wiki write reply holds no stored text. The hand-off
+  is in process: the decision ends right before the serialized reply
+  moves to hyper, and each download chunk moves to the body under a
+  synchronous credential decision and watch check. Every local reply
+  keeps the immediate last check above.
 - **First-run mutation replies.** The reply of an RPC mutation or an
   upload that commits (not a replay) gets its last check in the request
   guard too, after the guard's awaits. The check compares `started` with
@@ -2923,9 +2923,9 @@ a relay already received, are delivered copies.
 | Probe | `test_delivery` | not run again or stored for replay: the reply holds no stored text and gets only the last credential check |
 | Shutdown | `shutdown` | not run again: the reply holds no stored text and gets no last check |
 
-A hosted read, keyed replay or first-run `read_messages` whose watch ended
-gets 410 `snapshot_required` after a confirmed refusal or expiry
-(retryable for `read_messages`); other first-run mutations have no watch.
+A hosted reply whose watch ended answers by its kind (above): a read
+the retryable `unavailable`, a keyed replay 410 `snapshot_required`, a
+first-run write withheld.
 
 No search index holds comment text: `find_items` and `query_items` search
 titles, fields and other item data, never comments, and there is no FTS
@@ -3639,7 +3639,11 @@ fn feed(&self) -> EventFeed;
      attachment watch with no item ends with every item change. The SQLite
      writer reads the board members in the write's transaction; a failed
      read ends every watch with no named boards and logs the board and an
-     error class at most once a minute.
+     error class at most once a minute. A role change ends the agent's
+     grant watch on that board. A watch counts each committed end with the
+     event seq of its write (`is_open_for`, `revoked_for`): a reply leaves
+     out the end by its own commit alone, and a second end, also by the
+     same agent, or a credential change counts.
 - **Conformance suite.** `board_store::conformance::run_all(factory)` and
   `conformance_tests!` run the common cases on fresh stores, including wiki
   limits, keyed replay and the nonempty vault guard. The macro generates

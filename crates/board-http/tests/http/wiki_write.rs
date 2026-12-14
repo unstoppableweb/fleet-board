@@ -752,8 +752,9 @@ async fn create_replace_and_append_use_guarded_keyed_writes() -> TestResult {
     harness.finish().await
 }
 
-/// A hosted wiki read, list or keyed write replay whose board grant ends
-/// in the request guard answers 410 `snapshot_required`. A delete of other
+/// A hosted wiki read or list whose board grant ends in the request guard
+/// answers a retryable 503, and a keyed write replay 410
+/// `snapshot_required`. A delete of other
 /// text leaves a write replay, which holds no stored text, as it is.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hosted_wiki_replies_check_the_grant_at_release() -> TestResult {
@@ -768,7 +769,11 @@ async fn hosted_wiki_replies_check_the_grant_at_release() -> TestResult {
     let membership = |method| harness.fixture_membership(method, &board, &agent);
     membership("add_member").await?;
     let keyed = || create(&board, "page.md").header(KEY, "guarded-create");
-    send_write(&harness, keyed().header("Authorization", &bearer), b"one").await?;
+    let created = send_write(&harness, keyed().header("Authorization", &bearer), b"one").await?;
+    let page = created["result"]["id"]
+        .as_str()
+        .ok_or("missing page id")?
+        .to_owned();
     let list = format!("/api/v1/wiki/pages?board={board}");
     for case in ["read", "list", "replay", "kept"] {
         let (request, body) = match case {
@@ -796,9 +801,78 @@ async fn hosted_wiki_replies_check_the_grant_at_release() -> TestResult {
             assert_eq!(kept["result"]["replayed"], true);
             continue;
         }
-        let error = reply(response?, StatusCode::GONE).await?;
-        assert_eq!(error["error"]["code"], "snapshot_required", "{case}");
+        // A read answers a changed access with a retryable 503, a replay
+        // with 410.
+        let (status, code) = match case {
+            "replay" => (StatusCode::GONE, "snapshot_required"),
+            _ => (StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
+        };
+        let error = reply(response?, status).await?;
+        assert_eq!(error["error"]["code"], code, "{case}");
         membership("add_member").await?;
     }
+    let remove = json!({"method":"remove_member","params":{"board":&board,"agent":&agent}});
+    // A revision conflict names the stored revision: after a grant end it
+    // is a data-free refusal.
+    let outdated = || {
+        let request = edit(&board, "replace", &page, 9).header("Authorization", &bearer);
+        request.body(Full::new(Bytes::from_static(b"outdated")))
+    };
+    let conflict = reply(harness.uds(outdated()?).await?, StatusCode::CONFLICT).await?;
+    assert!(conflict["error"]["details"]["current_revision"].is_number());
+    let gone = super::at_guard(&harness, &gate, harness.uds(outdated()?), remove.clone());
+    let refused = reply(gone.await?.0, StatusCode::GONE).await?;
+    assert!(
+        refused["error"]["details"].is_null(),
+        "a data-free refusal: {refused}"
+    );
+    membership("add_member").await?;
+    // A keyed replay whose decision passes its deadline reads first.
+    let hold = board_store_sqlite::test_support::hold_next_revoking_commit(&harness.sqlite);
+    let late = Some((hold, Duration::from_secs(6)));
+    let replay = keyed().header("Authorization", &bearer);
+    let replay = harness.uds(replay.body(Full::new(Bytes::from_static(b"one")))?);
+    let late_reply = super::at_hold(&harness, gate.hold_next_guard(), replay, remove, late);
+    let late_reply = reply(late_reply.await?.0, StatusCode::SERVICE_UNAVAILABLE).await?;
+    assert_eq!(
+        late_reply["error"]["details"]["read_first"], true,
+        "{late_reply}"
+    );
+    harness.finish().await
+}
+
+/// A local wiki read notes `started`: a read that starts while a delete is
+/// in progress goes out when that delete rolls back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_local_wiki_read_goes_out_through_a_delete_in_progress() -> TestResult {
+    let harness =
+        Harness::start_gated(None, None, "127.0.0.1:0", McpMode::Off, None, false).await?;
+    let board = create_board(&harness, "wiki-local").await?;
+    send_write(&harness, create(&board, "local.md"), b"local").await?;
+    let task =
+        json!({"method":"create_item","params":{"kind":"task","board":&board,"title":"Gone"}});
+    let item = harness.rpc(task).await?.1["result"]["item"]["id"].clone();
+    let moves = board_store::ItemVisibility::AllItemMoves;
+    let scope = board_store::VisibilityScope::hosted(board_core::AgentId::new(), vec![], moves);
+    let _moves = harness.board.store().watch_visibility(scope).await?;
+    board_store_sqlite::test_support::fail_next_revoking_commit(&harness.sqlite);
+    let (at_read, writer) =
+        board_store_sqlite::test_support::hold_next_member_read(&harness.sqlite);
+    let read_during = async {
+        let wait = Duration::from_secs(10);
+        tokio::task::spawn_blocking(move || at_read.recv_timeout(wait)).await??;
+        let response = harness.uds(read(&board, "local.md").body(Full::new(Bytes::new()))?);
+        let response = tokio::time::timeout(Duration::from_secs(3), response).await;
+        writer.send(())?;
+        TestResult::Ok(response?)
+    };
+    let delete = json!({"method":"delete_item","params":{"item":item}});
+    let (deleted, response) = tokio::join!(harness.rpc(delete), read_during);
+    assert_eq!(
+        deleted?.0,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "the delete rolls back"
+    );
+    reply(response??, StatusCode::OK).await?;
     harness.finish().await
 }
