@@ -3562,6 +3562,87 @@ async fn a_revoking_commit_holds_its_read_watches_until_they_settle() -> TestRes
     Ok(())
 }
 
+/// `ReadWatch::ended` waits while the access is open and through a
+/// rolled-back end, and returns after a committed end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_read_watch_ends_only_after_a_committed_end() -> TestResult {
+    let store = ScopedReadFixture::new().await?.store;
+    let agent = fixture_actor(&store, "ended-reader", 31, 10).await?;
+    let agent = agent.id().ok_or("missing agent")?;
+    let scope = board_store::VisibilityScope::grants(agent, &[]);
+    let watch = store.watch_visibility(scope).await?;
+    let ended = tokio::spawn({
+        let watch = Arc::clone(&watch);
+        async move { watch.ended().await }
+    });
+    let admin = WriteCtx {
+        actor: ActorRef::LocalAdmin,
+        now: Timestamp(11),
+        idempotency: None,
+        surface: None,
+    };
+    let short = std::time::Duration::from_millis(100);
+    tokio::time::sleep(short).await;
+    assert!(!ended.is_finished(), "an open watch");
+    test_support::fail_next_revoking_commit(&store);
+    assert!(store.disable_agent(&admin, agent).await.is_err());
+    tokio::time::sleep(short).await;
+    assert!(watch.is_open() && !ended.is_finished(), "a rolled-back end");
+    store.disable_agent(&admin, agent).await?;
+    tokio::time::timeout(std::time::Duration::from_secs(2), ended).await??;
+    Ok(())
+}
+
+/// An item change reads the members of its board only while a watch
+/// follows item changes on every board its agent reads, once per board in
+/// a batch, and a failed read ends every such watch.
+#[tokio::test]
+async fn item_watches_read_board_members_once_per_board() -> TestResult {
+    use board_store::{ItemVisibility::AllItemMoves, VisibilityScope};
+    let ScopedReadFixture { store, admin, .. } = ScopedReadFixture::new().await?;
+    let reader = fixture_actor(&store, "member-reader", 12, 10).await?;
+    let reader = reader.id().ok_or("missing reader")?;
+    let hidden = scoped_fixture_board(&store, &admin, "hidden").await?;
+    let task = async |title, parent| -> TestResult<board_core::ItemId> {
+        let mut input = task_input(hidden, title)?;
+        input.parent = parent;
+        Ok(store.create_item(&admin, input, None).await?.value.item.id)
+    };
+    let mut ids = Vec::new();
+    for title in ["Grants only", "Failed read", "Parent"] {
+        ids.push(task(title, None).await?);
+    }
+    let board_core::ItemId::Task(parent) = ids[2] else {
+        return Err("the parent is not a task".into());
+    };
+    for title in ["Child one", "Child two"] {
+        task(title, Some(parent)).await?;
+    }
+    let delete = |item, cascade| {
+        let precondition = Precondition::default();
+        store.delete_item(&admin, item, cascade, false, precondition)
+    };
+    let all = || store.watch_visibility(VisibilityScope::hosted(reader, vec![], AllItemMoves));
+
+    let grants = store
+        .watch_visibility(VisibilityScope::grants(reader, &[]))
+        .await?;
+    delete(ids[0], false).await?;
+    assert_eq!(test_support::reader_queries(&store), 0, "a grant watch");
+    let watch = all().await?;
+    delete(ids[2], true).await?;
+    assert_eq!(
+        test_support::reader_queries(&store),
+        1,
+        "one read per board"
+    );
+    assert!(watch.is_open() && grants.is_open(), "an unread board");
+    test_support::fail_next_reader_query(&store);
+    delete(ids[1], false).await?;
+    assert!(watch.revoked().await, "a failed read ends the watch");
+    Ok(())
+}
+
 #[tokio::test]
 async fn scoped_detail_rebuilds_dependencies_from_legacy_saved_data() -> TestResult {
     let fixture = ScopedReadFixture::new().await?;

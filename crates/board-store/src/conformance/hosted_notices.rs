@@ -479,9 +479,7 @@ async fn item_move_watches(s: &dyn Store, owner: &WriteCtx) -> CaseResult {
     let [readable, hidden, other, late, gone] = boards[..] else {
         return Err(StoreError::Internal("five boards expected".into()));
     };
-    for board in [readable, gone] {
-        grant(s, board, reader).await?;
-    }
+    grant(s, readable, reader).await?;
     let all = || s.watch_visibility(VisibilityScope::hosted(reader, vec![], AllItemMoves));
     let delete = |item| s.delete_item(owner, item, false, false, Precondition::default());
     let attachment = |board, item| VisibilityScope::Attachment {
@@ -501,9 +499,16 @@ async fn item_move_watches(s: &dyn Store, owner: &WriteCtx) -> CaseResult {
         .watch_visibility(VisibilityScope::grants(reader, &[]))
         .await?;
     let moved = task(s, owner, readable, "Moved", vec![]).await?;
+    let ended = watch.ended();
+    tokio::pin!(ended);
+    let short = std::time::Duration::from_millis(50);
+    let open = tokio::time::timeout(short, &mut ended).await;
+    assert!(open.is_err(), "an open watch has not ended");
     move_to(s, moved, hidden).await?;
+    let bound = std::time::Duration::from_secs(2);
+    let ended = tokio::time::timeout(bound, ended).await;
+    assert!(ended.is_ok(), "a committed move ends the watch");
     assert!(watch.revoked().await, "a move off a read board");
-    watch.ended().await;
     assert!(boards_only.is_open(), "a grant watch ignores item moves");
 
     let watch = all().await?;
@@ -521,12 +526,21 @@ async fn item_move_watches(s: &dyn Store, owner: &WriteCtx) -> CaseResult {
     assert!(watch.revoked().await, "a move off a board joined later");
 
     let kept = task(s, owner, readable, "Kept", vec![]).await?;
+    // The reader holds no grant on `gone`: only the board delete ends
+    // the watches on it.
     let on_board = s.watch_visibility(attachment(gone, kept)).await?;
+    let named = s.watch_visibility(VisibilityScope::grants(reader, &[gone]));
+    let named = named.await?;
     let on_grant = s.watch_visibility(attachment(readable, kept)).await?;
-    assert!(on_board.is_open() && on_grant.is_open());
+    let other_named = s.watch_visibility(VisibilityScope::grants(reader, &[readable]));
+    let other_named = other_named.await?;
     s.delete_board(&admin(), gone).await?;
     assert!(on_board.revoked().await, "an attachment's board delete");
-    assert!(on_grant.is_open(), "another board's delete");
+    assert!(named.revoked().await, "a named board's delete");
+    assert!(
+        on_grant.is_open() && other_named.is_open(),
+        "another board's delete"
+    );
     s.remove_member(&admin(), readable, AgentLookup::Id(reader), false)
         .await?;
     assert!(on_grant.revoked().await, "an attachment's grant end");
