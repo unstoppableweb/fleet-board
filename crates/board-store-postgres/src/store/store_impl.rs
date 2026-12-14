@@ -495,13 +495,14 @@ impl Store for PgStore {
     #[rustfmt::skip]    async fn update_item(&self, ctx: &WriteCtx, item: ItemId, patch: ItemPatch, precondition: Precondition) -> Result<Written<ItemUpdated>> { self.write(ctx, (item, patch, precondition), items::update_item).await }
     #[rustfmt::skip]    async fn purge_description_revisions(&self, ctx: &WriteCtx, item: ItemId) -> Result<Written<()>> { self.write(ctx, item, items::purge_description_revisions).await }
 
-    // Cross-board moves, moves, claims and owner changes are not in this backend.
-    #[rustfmt::skip]    async fn move_item(&self, _ctx: &WriteCtx, _item: ItemId, _to: MoveTo, _message: Option<StatusMessage>, _precondition: Precondition) -> Result<Written<ItemTransition>> { Err(deferred("move_item")) }
-    #[rustfmt::skip]    async fn set_owner(&self, _ctx: &WriteCtx, _item: ItemId, _set: SetOwner, _pre: Precondition) -> Result<Written<ItemCard>> { Err(deferred("set_owner")) }
-    #[rustfmt::skip]    async fn claim_item(&self, _ctx: &WriteCtx, _item: ItemId, _claim: ClaimItem, _precondition: Precondition) -> Result<Written<ItemTransition>> { Err(deferred("claim_item")) }
-    #[rustfmt::skip]    async fn claim_next_task(&self, _ctx: &WriteCtx, _claim: ClaimNext) -> Result<Written<Option<ItemTransition>>> { Err(deferred("claim_next_task")) }
-    #[rustfmt::skip]    async fn release_item(&self, _ctx: &WriteCtx, _item: ItemId, _release: ReleaseItem, _precondition: Precondition) -> Result<Written<ItemTransition>> { Err(deferred("release_item")) }
-    #[rustfmt::skip]    async fn heartbeat_item(&self, _ctx: &WriteCtx, _item: ItemId) -> Result<Written<ItemCard>> { Err(deferred("heartbeat_item")) }
+    #[rustfmt::skip]    async fn move_item(&self, ctx: &WriteCtx, item: ItemId, to: MoveTo, message: Option<StatusMessage>, precondition: Precondition) -> Result<Written<ItemTransition>> { self.write(ctx, (item, to, message, precondition), items::move_item).await }
+    #[rustfmt::skip]    async fn set_owner(&self, ctx: &WriteCtx, item: ItemId, set: SetOwner, pre: Precondition) -> Result<Written<ItemCard>> { self.write(ctx, (item, set, pre), items::set_owner).await }
+    #[rustfmt::skip]    async fn claim_item(&self, ctx: &WriteCtx, item: ItemId, claim: ClaimItem, precondition: Precondition) -> Result<Written<ItemTransition>> { self.write(ctx, (item, claim, precondition), items::claim_item).await }
+    #[rustfmt::skip]    async fn claim_next_task(&self, ctx: &WriteCtx, claim: ClaimNext) -> Result<Written<Option<ItemTransition>>> { self.write(ctx, claim, items::claim_next_task).await }
+    #[rustfmt::skip]    async fn release_item(&self, ctx: &WriteCtx, item: ItemId, release: ReleaseItem, precondition: Precondition) -> Result<Written<ItemTransition>> { self.write(ctx, (item, release, precondition), items::release_item).await }
+    #[rustfmt::skip]    async fn heartbeat_item(&self, ctx: &WriteCtx, item: ItemId) -> Result<Written<ItemCard>> { self.write(ctx, item, items::heartbeat_item).await }
+
+    // Cross-board moves are not in this backend.
     #[rustfmt::skip]    async fn move_item_board(&self, _ctx: &WriteCtx, _item: ItemId, _to_board: BoardId, _status: Option<StatusRef>, _project: Option<ProjectId>, _message: Option<StatusMessage>, _precondition: Precondition, _attachment_quota_bytes: u64) -> Result<Written<ItemBoardMoved>> { Err(deferred("move_item_board")) }
     // Item and board deletes redact stored text in place (events, keyed
     // results, instruction revisions). The runtime role only appends events
