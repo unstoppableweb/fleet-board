@@ -1231,7 +1231,7 @@ fn record_read(error: rusqlite::Error) -> HeadFailure {
 /// the rows of the skipped channel stay as they were. Every read of a record
 /// of the head comes before the first write, so a skip has nothing to undo.
 /// A failure of the store itself fails the call. Each skipped head logs its
-/// delivery row id (and well-formed channel id) once per row with the manual
+/// delivery row id (and canonical channel id) once per row with the manual
 /// clear path; no message text, payload or token is logged.
 pub(crate) fn claim(m: &mut Mutation<'_>, excluded: &str) -> Result<Option<DeliveryBatch>> {
     let mut skipped: Vec<String> = Vec::new();
@@ -1284,7 +1284,7 @@ pub(crate) fn claim(m: &mut Mutation<'_>, excluded: &str) -> Result<Option<Deliv
     Ok(claimed)
 }
 
-/// Logs the delivery row id and well-formed channel id once per skipped row
+/// Logs the delivery row id and canonical channel id once per skipped row
 /// (bounded set cleared past its cap) with the manual clear path. Never logs
 /// message text, payload or tokens.
 fn log_skipped_head(seq: i64, channel: &str) {
@@ -1303,12 +1303,10 @@ fn log_skipped_head(seq: i64, channel: &str) {
         seen.insert((channel.to_owned(), seq));
     }
     drop(seen);
-    let safe_channel = (channel.starts_with("chn_")
-        && channel.len() <= 64
-        && channel
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_'))
-    .then_some(channel);
+    let safe_channel = channel
+        .strip_prefix("chn_")
+        .is_some_and(|rest| rest.parse::<MessageId>().is_ok())
+        .then_some(channel);
     tracing::warn!(
         delivery_seq = seq,
         channel = safe_channel,
