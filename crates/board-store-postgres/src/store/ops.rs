@@ -899,7 +899,7 @@ fn check_status_name(c: &mut Conn<'_, '_>, s: &Status) -> Result<()> {
     Ok(())
 }
 
-fn save_status(c: &mut Conn<'_, '_>, s: &Status) -> Result<()> {
+pub(crate) fn save_status(c: &mut Conn<'_, '_>, s: &Status) -> Result<()> {
     #[rustfmt::skip]
     let params: Params<'_> = &[
         &s.id.to_string(), &s.board_id.to_string(), &enum_text(&s.kind)?, &s.name.as_str(),

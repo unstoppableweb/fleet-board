@@ -18,7 +18,7 @@ use super::{
 };
 use crate::store::{
     Conn, Mutation, Result,
-    db::{col, decode, deferred, encode, head, integer, invalid},
+    db::{col, decode, encode, head, integer, invalid},
     ops::{join, page, token},
 };
 
@@ -47,7 +47,7 @@ fn agent_refs(c: &mut Conn<'_, '_>, ids: &[AgentId]) -> Result<Vec<AgentRef>> {
 }
 
 /// The subscriber and level changes between two states of an item.
-fn subscriber_changes(
+pub(super) fn subscriber_changes(
     c: &mut Conn<'_, '_>,
     before: &ItemDetail,
     after: &ItemDetail,
@@ -421,17 +421,78 @@ pub(in crate::store) fn add_comment(
         }
         None => None,
     };
-    let author = m.ctx.actor.as_agent().cloned();
-    let author = author.ok_or_else(|| invalid("an agent is required"))?;
-    // A comment by the agent that the item waits on answers it, and no
-    // write of this backend sets a wait.
-    if t.card
+    // A comment by the agent that the item waits on ends the wait.
+    let author = m.ctx.actor.id();
+    let waited = t
+        .card
         .waiting_on
         .as_ref()
-        .is_some_and(|a| a.id == author.id)
-    {
-        return Err(deferred("answers to waits"));
-    }
+        .is_some_and(|a| Some(a.id) == author);
+    let ending = waited.then(|| Ending {
+        from: super::waits::snapshot(&t.card),
+        answers: None,
+    });
+    let reply = Reply {
+        to: reply_to,
+        quoted_root,
+        kind,
+        members_only: mentions_members_only,
+    };
+    post_reply(m, t, body, reply, None, ending).map(|(added, _)| added)
+}
+
+/// How a comment ends the wait of its item.
+pub(super) struct Ending {
+    pub(super) from: Option<board_core::WaitingSnapshot>,
+    pub(super) answers: Option<Box<[board_core::ResolvedWaitAnswer]>>,
+}
+
+/// The thread and mention options of a comment.
+struct Reply {
+    to: Option<CommentId>,
+    quoted_root: Option<CommentBody>,
+    kind: board_core::CommentKind,
+    members_only: bool,
+}
+
+/// Adds a root comment to a checked item (see [`post_reply`]).
+pub(super) fn post(
+    m: &mut Mutation<'_, '_>,
+    t: ItemDetail,
+    body: CommentBody,
+    structured: Option<board_core::StructuredWaitAnswers>,
+    ending: Option<Ending>,
+) -> Result<(CommentAdded, ItemCard)> {
+    #[rustfmt::skip]
+    let reply = Reply { to: None, quoted_root: None, kind: board_core::CommentKind::Comment, members_only: false };
+    post_reply(m, t, body, reply, structured, ending)
+}
+
+/// Adds a comment to a checked item: the comment rows, the comment count,
+/// the subscriptions of newly mentioned agents and, with an `ending`, the
+/// end of the item's wait, with `comment_added`, `subscribers_changed`,
+/// `item_updated` and `owner_activity` in that order.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one transaction, as in the SQLite store"
+)]
+fn post_reply(
+    m: &mut Mutation<'_, '_>,
+    mut t: ItemDetail,
+    body: CommentBody,
+    reply: Reply,
+    structured: Option<board_core::StructuredWaitAnswers>,
+    ending: Option<Ending>,
+) -> Result<(CommentAdded, ItemCard)> {
+    let Reply {
+        to: reply_to,
+        quoted_root,
+        kind,
+        members_only: mentions_members_only,
+    } = reply;
+    let id = t.card.id;
+    let author = m.ctx.actor.as_agent().cloned();
+    let author = author.ok_or_else(|| invalid("an agent is required"))?;
     let before = t.clone();
     let found = resolve_mentions(m, body.as_str())?;
     let mut added = found.mentioned.clone();
@@ -489,17 +550,28 @@ pub(in crate::store) fn add_comment(
     let comment = Comment {
         id: comment_id, item_id: id, author, body, kind, mentions: found.occurrences,
         created_at: m.ctx.now, reply_to, resolved_at: None, resolved_by: None,
-        resolved_by_comment: None, attachments: Vec::new(), structured: None,
+        resolved_by_comment: None, attachments: Vec::new(), structured,
         surface: m.ctx.stored_surface(), revision: 0, edited_at: None, deleted_at: None,
         deleted_by: None, redacted: false, reactions: Vec::new(),
     };
     insert_comment(m, &comment)?;
     t.card.comment_count += 1;
     let owner = refresh_activity(m, &mut t.card);
-    if changes.is_empty() {
+    let waiting = ending.map(|ending| {
+        super::waits::clear(&mut t.card);
+        #[rustfmt::skip]
+        return ItemChange::WaitingOn {
+            from: ending.from, to: None, comment: Some(comment.id), answers: ending.answers,
+            reactivated: false, target_expired: false,
+        };
+    });
+    if changes.is_empty() && waiting.is_none() {
         write_row(&mut m.c, &t)?;
     } else {
         bump(m, &mut t, false)?;
+    }
+    if waiting.is_some() {
+        super::waits::columns(&mut m.c, &t.card)?;
     }
     let count = t.card.comment_count;
     let changes = mention_change.map(|change| vec![change]);
@@ -511,6 +583,13 @@ pub(in crate::store) fn add_comment(
         #[rustfmt::skip]
         events.push((board, id, EventBody::SubscribersChanged {
             item: t.card.clone(), added: added_subscribers, removed: removed_subscribers,
+        }));
+    }
+    if let Some(change) = waiting {
+        #[rustfmt::skip]
+        events.push((board, id, EventBody::ItemUpdated {
+            item: t.card.clone(), fields: vec!["waiting_on".into()], changes: Some(vec![change]),
+            dependency_recount_boards: Vec::new(),
         }));
     }
     if let Some(owner) = owner {
@@ -536,11 +615,12 @@ pub(in crate::store) fn add_comment(
             &[&integer(seq)?, &id.to_string(), &actor, &m.ctx.now.0],
         )?;
     }
-    Ok(CommentAdded {
+    let added = CommentAdded {
         comment,
         comment_count: count,
         mentions: outcome.reported(),
-    })
+    };
+    Ok((added, t.card))
 }
 
 /// The comment row, its mention rows and its thread participants (the

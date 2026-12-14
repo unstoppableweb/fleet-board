@@ -1,7 +1,7 @@
 //! Moves within a board, owner changes, claims, claim-next, release and
 //! heartbeat, as in the SQLite store. A move or claim that changes the open
-//! state of an item with dependencies or relations is refused: this
-//! backend does not write those tables.
+//! state of an item with dependencies is refused, and a task that leaves
+//! the done category loses its duplicate relation.
 
 use board_core::{
     ActorRef, AgentRef, ClaimNextOwner, ConflictReason, EventBody, HandOffReason, ItemCard,
@@ -13,7 +13,8 @@ use board_store::{ItemTransition, StoreError};
 
 use super::{
     Query, active_agent, changed, emit, enter, is_open, load, member, move_policy, precondition,
-    refresh_activity, status_change, subscribers, target, write::project_check,
+    refresh_activity, relations::transition_changes, status_change, subscribers, target,
+    write::project_check,
 };
 use crate::store::{
     Mutation, Result,
@@ -169,7 +170,7 @@ pub(in crate::store) fn claim_item(
         return Err(already_owned(current));
     }
     let old = t.card.clone();
-    enter(m, &mut t, claim.to_status, StatusCategory::Active, None)?;
+    let cleared = enter(m, &mut t, claim.to_status, StatusCategory::Active, None)?;
     // A hosted claim does not enroll the owner: it must be a member.
     if m.admin_grants_only {
         require_member(&mut m.c, t.card.board_id, owner.id)?;
@@ -189,14 +190,18 @@ pub(in crate::store) fn claim_item(
         HandOffReason::Claimed
     };
     let changes = status_change(&mut m.c, old.status_id, t.card.status_id)?;
+    let changes = transition_changes(changes, cleared.as_ref());
     #[rustfmt::skip]
     let body = EventBody::ItemClaimed {
         item: t.card.clone(), from_status: old.status_id, changes, previous_owner: old.owner,
-        message: claim.message, reason: Some(reason), cleared_relation: None,
+        message: claim.message, reason: Some(reason), cleared_relation: cleared.clone(),
     };
     emit(m, t.card.board_id, id, body)?;
     emit_unsubscribed(m, &t.card, removed)?;
-    Ok(done(t.card))
+    Ok(ItemTransition {
+        item: t.card,
+        cleared_relation: cleared,
+    })
 }
 
 pub(in crate::store) fn move_item(
@@ -209,20 +214,24 @@ pub(in crate::store) fn move_item(
     move_policy(m, &t.card, false)?;
     let old = t.card.clone();
     let (status, position) = (Some(to.status), Some(to.position));
-    enter(m, &mut t, status, StatusCategory::Backlog, position)?;
+    let cleared = enter(m, &mut t, status, StatusCategory::Backlog, position)?;
     // A rank that spaced the column moved this item too: compare with the row.
     let persisted: ItemDetail = m.c.data("items", id, "item")?;
     if t.card.status_id != persisted.card.status_id || t.card.rank != persisted.card.rank {
         changed(m, &mut t, true)?;
         let changes = status_change(&mut m.c, old.status_id, t.card.status_id)?;
+        let changes = transition_changes(changes, cleared.as_ref());
         #[rustfmt::skip]
         let body = EventBody::ItemMoved {
             item: t.card.clone(), from_status: old.status_id, changes, reason: MoveReason::Move,
-            message, cleared_relation: None,
+            message, cleared_relation: cleared.clone(),
         };
         emit(m, t.card.board_id, id, body)?;
     }
-    Ok(done(t.card))
+    Ok(ItemTransition {
+        item: t.card,
+        cleared_relation: cleared,
+    })
 }
 
 /// The open status columns that claim-next reads, in column order.
@@ -369,16 +378,19 @@ pub(in crate::store) fn release_item(
     {
         return Err(already_owned(current));
     }
-    if release.to_status.is_some() {
-        enter(m, &mut t, release.to_status, StatusCategory::Backlog, None)?;
-    }
+    let cleared = match release.to_status {
+        Some(_) => enter(m, &mut t, release.to_status, StatusCategory::Backlog, None)?,
+        None => None,
+    };
     t.card.owner = None;
     t.card.claimed_at = None;
     t.card.owner_active_at = None;
     if old.owner.is_some() || t.card.status_id != old.status_id {
         changed(m, &mut t, true)?;
         let changes = status_change(&mut m.c, old.status_id, t.card.status_id)?;
+        let changes = transition_changes(changes, cleared.as_ref());
         let (item, from_status, message) = (t.card.clone(), old.status_id, release.message);
+        let cleared_relation = cleared.clone();
         let reason = if actor_owns {
             HandOffReason::Released
         } else {
@@ -388,15 +400,18 @@ pub(in crate::store) fn release_item(
         let body = match old.owner {
             Some(previous_owner) => EventBody::ItemReleased {
                 item, from_status, changes, previous_owner, message, reason: Some(reason),
-                detail: None, cleared_relation: None,
+                detail: None, cleared_relation,
             },
             None => EventBody::ItemMoved {
-                item, from_status, changes, reason: MoveReason::Move, message, cleared_relation: None,
+                item, from_status, changes, reason: MoveReason::Move, message, cleared_relation,
             },
         };
         emit(m, t.card.board_id, id, body)?;
     }
-    Ok(done(t.card))
+    Ok(ItemTransition {
+        item: t.card,
+        cleared_relation: cleared,
+    })
 }
 
 pub(in crate::store) fn heartbeat_item(m: &mut Mutation<'_, '_>, id: ItemId) -> Result<ItemCard> {

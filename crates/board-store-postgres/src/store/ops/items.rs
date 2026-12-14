@@ -2,11 +2,20 @@
 //! their events and the helpers that reads, writes, moves and ownership
 //! changes share. Inbox notices of item events come with the inbox.
 
+mod board_move;
 mod comments;
 mod history;
 mod owners;
 mod read;
+mod relations;
+mod waits;
 mod write;
+
+pub(in crate::store) use board_move::move_item_board;
+pub(in crate::store) use relations::{mark_duplicate, relate_items, unrelate_items};
+pub(in crate::store) use waits::{
+    answer_wait, check_replay, clear_waiting, reactivate_wait, set_waiting, wait_read,
+};
 
 pub(in crate::store) use comments::{
     add_comment, change_subscribers, comment, comments, set_subscription_level,
@@ -17,8 +26,8 @@ pub(in crate::store) use owners::{
 };
 
 pub(in crate::store) use read::{
-    board_view, description_revision, item_snapshot, list_items, member_item, member_list,
-    resolve_item,
+    board_view, description_revision, item_snapshot, list_items, member_board_view, member_item,
+    member_list, resolve_item,
 };
 pub(in crate::store) use write::{
     create_item, purge_description_revisions, replay_item_key, update_item,
@@ -28,8 +37,8 @@ use std::sync::Arc;
 
 use board_core::{
     AgentId, AgentRef, Board, BoardId, ConflictReason, EventBody, Fingerprint, ItemBoard, ItemCard,
-    ItemChange, ItemDetail, ItemId, ItemSnapshot, MovePolicy, Rank, Status, StatusCategory,
-    StatusId, StatusRole, SubscriptionLevel,
+    ItemChange, ItemDetail, ItemId, ItemSnapshot, MovePolicy, ProjectId, Rank, Status,
+    StatusCategory, StatusId, StatusRole, SubscriptionLevel,
     input::{Position, Precondition},
 };
 use board_store::StoreError;
@@ -447,6 +456,17 @@ fn emit(m: &mut Mutation<'_, '_>, board: BoardId, item: ItemId, body: EventBody)
     emit_all(m, vec![(board, item, body)])
 }
 
+/// Appends one item event whose project column is `project`.
+fn emit_in(
+    m: &mut Mutation<'_, '_>,
+    (board, item): (BoardId, ItemId),
+    body: EventBody,
+    project: Option<ProjectId>,
+) -> Result<()> {
+    let project = project.map(|p| p.to_string());
+    emit_chunk(m, vec![(board, item, body)], (true, project.as_deref()))
+}
+
 /// Appends item events in order, in statements of [`CHUNK`] rows. Each row names its
 /// item and project when it is written: the runtime role only appends
 /// events. The next seq and the actor's parent are read under the
@@ -454,12 +474,17 @@ fn emit(m: &mut Mutation<'_, '_>, board: BoardId, item: ItemId, body: EventBody)
 fn emit_all(m: &mut Mutation<'_, '_>, events: Vec<(BoardId, ItemId, EventBody)>) -> Result<()> {
     let mut events = events.into_iter().peekable();
     while events.peek().is_some() {
-        emit_chunk(m, events.by_ref().take(CHUNK).collect())?;
+        emit_chunk(m, events.by_ref().take(CHUNK).collect(), (false, None))?;
     }
     Ok(())
 }
 
-fn emit_chunk(m: &mut Mutation<'_, '_>, events: Vec<(BoardId, ItemId, EventBody)>) -> Result<()> {
+/// With `(true, project)`, every row names that project.
+fn emit_chunk(
+    m: &mut Mutation<'_, '_>,
+    events: Vec<(BoardId, ItemId, EventBody)>,
+    project: (bool, Option<&str>),
+) -> Result<()> {
     let (actor, surface) = (m.ctx.actor.id(), m.ctx.stored_surface());
     let via = m.ctx.actor.is_on_behalf_of();
     let via = via.then_some(board_core::EventVia::LocalAdmin);
@@ -490,12 +515,12 @@ fn emit_chunk(m: &mut Mutation<'_, '_>, events: Vec<(BoardId, ItemId, EventBody)
     let params: crate::store::db::Params<'_> = &[
         &m.ctx.now.0, &actor.map(|a| a.to_string()), &m.ctx.actor.name(),
         &via.as_ref().map(enum_text).transpose()?, &surface.map(board_core::Surface::as_str),
-        &tags, &boards, &items, &froms, &kinds, &datas,
+        &tags, &boards, &items, &froms, &kinds, &datas, &project.0, &project.1,
     ];
     let inserted = m.c.rows(
         "INSERT INTO @.events(seq,tag,at,board_id,item_id,project_id,from_project_id,actor,actor_name,\
-         actor_parent,via,surface,kind,data) SELECT n.seq+u.o,u.t,$1,u.b,u.i,\
-         (SELECT project_id FROM @.items WHERE id=u.i),u.f,$2,$3,(SELECT parent FROM @.agents WHERE id=$2),\
+         actor_parent,via,surface,kind,data) SELECT n.seq+u.o,u.t,$1,u.b,u.i,CASE WHEN $12 THEN $13::text \
+         ELSE (SELECT project_id FROM @.items WHERE id=u.i) END,u.f,$2,$3,(SELECT parent FROM @.agents WHERE id=$2),\
          $4,$5,u.k,u.d FROM (SELECT COALESCE(MAX(seq),0) AS seq FROM @.events) n, \
          unnest($6::int8[],$7::text[],$8::text[],$9::text[],$10::text[],$11::text[]) \
          WITH ORDINALITY AS u(t,b,i,f,k,d,o) RETURNING seq,actor_parent",
@@ -727,37 +752,43 @@ fn relocate(
 /// Moves the item into a status of its board (`id`, else the first of
 /// `fallback`). With a `position` the item is placed in that column, its
 /// own column too; without one only a new column moves it, to the bottom.
-/// A change of open state refuses an item with dependencies or relations.
+/// A change of open state refuses an item with dependencies, and a task
+/// that leaves the done category loses its duplicate relation.
 fn enter(
     m: &mut Mutation<'_, '_>,
     t: &mut ItemDetail,
     id: Option<StatusId>,
     fallback: StatusCategory,
     position: Option<Position>,
-) -> Result<()> {
+) -> Result<Option<board_core::ClearedRelation>> {
     let card = &t.card;
     let status = target(&mut m.c, card.board_id, card.kind, id, fallback)?;
     guard_duplicate(&mut m.c, card, &status)?;
     if position.is_none() && status.id == card.status_id {
-        return Ok(());
+        return Ok(None);
     }
-    if is_open(&mut m.c, card.status_id)? != (status.category != StatusCategory::Done) {
+    let (was_open, open) = (
+        is_open(&mut m.c, card.status_id)?,
+        status.category != StatusCategory::Done,
+    );
+    if was_open != open {
         require_unlinked(&mut m.c, card.id)?;
     }
-    relocate(m, t, &status, position.unwrap_or(Position::Bottom))
+    relocate(m, t, &status, position.unwrap_or(Position::Bottom))?;
+    if !was_open && open {
+        return relations::clear_duplicate(m, t);
+    }
+    Ok(None)
 }
 
-/// Item writes that need tables of a later change of this backend refuse
-/// the rows that those tables hold.
+/// Item writes that need the dependency rows of this backend refuse an
+/// item that has some.
 fn require_unlinked(c: &mut Conn<'_, '_>, id: ItemId) -> Result<()> {
     if c.flag(
-        "SELECT EXISTS(SELECT 1 FROM @.task_deps WHERE task=$1 OR depends_on=$1) \
-         OR EXISTS(SELECT 1 FROM @.item_relations WHERE a=$1 OR b=$1)",
+        "SELECT EXISTS(SELECT 1 FROM @.task_deps WHERE task=$1 OR depends_on=$1)",
         &[&id.to_string()],
     )? {
-        return Err(crate::store::db::deferred(
-            "item dependencies and relations",
-        ));
+        return Err(crate::store::db::deferred("item dependencies"));
     }
     Ok(())
 }

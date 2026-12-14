@@ -1,7 +1,7 @@
 //! Item history, activity and mention reads, as in the SQLite store: one
 //! keyset-paged statement each, on the `events` and `mentions` indexes. A
 //! hosted read checks the item or board for its member and keeps only
-//! the events of the boards that the member holds, before the limit.
+//! the events whose boards the member holds, before the limit.
 
 use board_core::{
     ActivityKind, ActivityQuery, ActivityScope, ActivitySince, AgentId, AgentRef, CommentId,
@@ -84,9 +84,7 @@ pub(super) fn newest_token<P: DeserializeOwned>(
         .map_err(invalid)
 }
 
-/// Keeps the events of the boards that `member` holds. This backend writes
-/// no dependency, duplicate or cross-board event, so an event's own board
-/// is the whole grant check.
+/// Keeps the events of the boards that `member` holds (see [`visible`]).
 fn granted(query: &mut Query, member: Option<AgentId>) {
     if let Some(member) = member {
         query.bind(
@@ -120,6 +118,48 @@ fn events(c: &mut Conn<'_, '_>, query: &Query) -> Result<Vec<Event>> {
     query.rows(c)?.iter().map(event).collect()
 }
 
+/// The events of `read` (at most `limit` + 1 per batch, past an optional
+/// seq bound) that a hosted member may see: the member holds every board
+/// that an event names, as for a cross-board move, relation or duplicate.
+/// A batch with hidden events reads the next one past it, under the page
+/// budget of the read.
+fn visible(
+    c: &mut Conn<'_, '_>,
+    (member, limit): (Option<AgentId>, u32),
+    mut read: impl FnMut(&mut Conn<'_, '_>, Option<u64>) -> Result<Vec<Event>>,
+) -> Result<Vec<Event>> {
+    let Some(member) = member else {
+        return read(c, None);
+    };
+    let want = usize::try_from(limit).map_err(invalid)? + 1;
+    let mut grants = super::relations::Grants::new(member);
+    let (mut kept, mut bound) = (Vec::new(), None);
+    loop {
+        let batch = read(c, bound)?;
+        let more = batch.len() >= want;
+        bound = batch.last().map(|e| e.seq.0);
+        for event in batch {
+            let scope = event.board_scope();
+            let mut shown = !scope.is_empty();
+            for board in scope {
+                if !grants.holds(c, board)? {
+                    shown = false;
+                    break;
+                }
+            }
+            if shown {
+                kept.push(event);
+                if kept.len() >= want {
+                    return Ok(kept);
+                }
+            }
+        }
+        if !more {
+            return Ok(kept);
+        }
+    }
+}
+
 /// An item's events in sequence order, or newest first (`since` is then
 /// the lower bound and the token pages to older events). Owner
 /// activity is not history.
@@ -143,30 +183,33 @@ pub(in crate::store) fn history(
     };
     let (since_seq, since_at) = since(c, store, bound)?;
     let cursor = head(c, store)?;
-    let after = if newest_first {
-        since_seq
-    } else {
-        token.unwrap_or(0).max(since_seq)
+    let read = |c: &mut Conn<'_, '_>, bound: Option<u64>| {
+        let (after, before) = if newest_first {
+            (since_seq, bound.or(token))
+        } else {
+            (bound.or(token).unwrap_or(0).max(since_seq), None)
+        };
+        let mut query = Query::new(&format!("SELECT {EVENT_COLUMNS} FROM @.events WHERE "));
+        query.bind("item_id=?", item.to_string());
+        query.bind(" AND seq>?", integer(after)?);
+        query.push(" AND kind<>'owner_activity'");
+        query.push(NO_DEPARTURE);
+        if let Some(before) = before {
+            query.bind(" AND seq<?", integer(before)?);
+        }
+        if let Some(at) = since_at {
+            query.bind(" AND at>=?", at);
+        }
+        granted(&mut query, member);
+        query.push(if newest_first {
+            " ORDER BY seq DESC"
+        } else {
+            " ORDER BY seq"
+        });
+        query.bind(" LIMIT ?", i64::from(request.limit) + 1);
+        events(c, &query)
     };
-    let mut query = Query::new(&format!("SELECT {EVENT_COLUMNS} FROM @.events WHERE "));
-    query.bind("item_id=?", item.to_string());
-    query.bind(" AND seq>?", integer(after)?);
-    query.push(" AND kind<>'owner_activity'");
-    query.push(NO_DEPARTURE);
-    if let Some(before) = token.filter(|_| newest_first) {
-        query.bind(" AND seq<?", integer(before)?);
-    }
-    if let Some(at) = since_at {
-        query.bind(" AND at>=?", at);
-    }
-    granted(&mut query, member);
-    query.push(if newest_first {
-        " ORDER BY seq DESC"
-    } else {
-        " ORDER BY seq"
-    });
-    query.bind(" LIMIT ?", i64::from(request.limit) + 1);
-    let found = events(c, &query)?;
+    let found = visible(c, (member, request.limit), read)?;
     if newest_first {
         page(found, request, cursor, |e: &Event| {
             newest(e.seq.0, NewestRead::History, item, mark)
@@ -297,15 +340,33 @@ pub(in crate::store) fn activity(
             cursor,
         });
     }
-    let filters = Filters {
-        after,
-        since_seq,
-        since_at,
-        kinds: kinds.into_iter().map(str::to_owned).collect(),
-        extra,
-    };
+    let kinds: Vec<String> = kinds.into_iter().map(str::to_owned).collect();
     let cursor = head(c, store)?;
-    let limit = i64::from(request.limit) + 1;
+    let read = |c: &mut Conn<'_, '_>, bound: Option<u64>| {
+        let filters = Filters {
+            after: bound.or(after),
+            since_seq,
+            since_at,
+            kinds: kinds.clone(),
+            extra: extra.clone(),
+        };
+        events(
+            c,
+            &activity_query(&query.scope, &filters, member, request.limit)?,
+        )
+    };
+    let found = visible(c, (member, request.limit), read)?;
+    page(found, request, cursor, |e: &Event| e.seq.0)
+}
+
+/// The statement of one activity batch.
+fn activity_query(
+    scope: &ActivityScope,
+    filters: &Filters,
+    member: Option<AgentId>,
+    limit: u32,
+) -> Result<Query> {
+    let limit = i64::from(limit) + 1;
     let select = format!("SELECT {EVENT_COLUMNS} FROM @.events WHERE ");
     let mut sql = Query::new("");
     let arm = |sql: &mut Query, filter: &str, value: String| -> Result<()> {
@@ -316,7 +377,7 @@ pub(in crate::store) fn activity(
         sql.bind(" ORDER BY seq DESC LIMIT ?", limit);
         Ok(())
     };
-    match query.scope {
+    match *scope {
         ActivityScope::Board(board) => {
             // Item events, and the board events that record who may do
             // what (membership, roles) and the board's own settings.
@@ -337,8 +398,7 @@ pub(in crate::store) fn activity(
             sql.bind(") ORDER BY seq DESC LIMIT ?", limit);
         }
     }
-    let found = events(c, &sql)?;
-    page(found, request, cursor, |e: &Event| e.seq.0)
+    Ok(sql)
 }
 
 /// The mentions of `agent` by save time, one row per source (its first

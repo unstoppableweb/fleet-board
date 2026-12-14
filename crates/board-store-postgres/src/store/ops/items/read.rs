@@ -4,7 +4,7 @@ use board_core::{
 };
 use board_store::{BoardColumn, BoardView, Snapshot, StoreError};
 
-use super::{Query, cards, load, require_unlinked, subscribers};
+use super::{Query, cards, load, relations, require_unlinked, subscribers};
 use crate::store::{
     Conn, Result,
     db::{col, deferred, enum_text, head, integer, invalid},
@@ -110,11 +110,28 @@ pub(in crate::store) fn member_list(
         };
         q.project = Some(id);
     }
-    list_items(c, store, &q, request)
+    let mut page = list_items(c, store, &q, request)?;
+    relations::redact(c, &mut page.items, member)?;
+    Ok(page)
 }
 
-/// An item and its subscriptions. A hosted reader must be a member of its
-/// board.
+/// A board view for a member: a card names a canonical on one of the
+/// member's boards only.
+pub(in crate::store) fn member_board_view(
+    c: &mut Conn<'_, '_>,
+    store: StoreId,
+    (board, kind, per_status): (BoardId, ItemKind, u32),
+    member: AgentId,
+) -> Result<BoardView> {
+    crate::store::hosted::board(c, &board_core::BoardRef::Id(board), member)?;
+    let mut view = board_view(c, store, board, kind, per_status)?;
+    let cards = view.columns.iter_mut().flat_map(|column| &mut column.items);
+    relations::redact(c, cards, member)?;
+    Ok(view)
+}
+
+/// An item, its subscriptions and its relations. A hosted reader must be
+/// a member of its board, and sees the related tasks of its boards only.
 pub(in crate::store) fn item_snapshot(
     c: &mut Conn<'_, '_>,
     store: StoreId,
@@ -130,6 +147,7 @@ pub(in crate::store) fn item_snapshot(
     detail.dependents.clear();
     detail.mentions.clear();
     detail.subscribers = subscribers(c, id)?;
+    relations::relations(c, &mut detail, member)?;
     Ok(Snapshot {
         value: detail,
         cursor: head(c, store)?,

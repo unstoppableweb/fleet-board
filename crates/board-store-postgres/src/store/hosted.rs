@@ -315,6 +315,7 @@ pub(crate) fn replay(
     if !matched {
         return Err(StoreError::Conflict(ConflictReason::IdempotencyKeyReused));
     }
+    ops::items::check_replay(method, &saved.payload)?;
     Ok(Some(StoredResult {
         erasure: None,
         value: saved.payload,
