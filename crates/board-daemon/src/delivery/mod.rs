@@ -1968,8 +1968,14 @@ pub(crate) async fn run(
         let skipped_due = idle_claim_at
             .zip(delivery_due)
             .is_some_and(|(at, due)| due.0 <= at.0);
+        #[cfg(test)]
+        let skipped_wait = process::seams()
+            .skipped_wait
+            .unwrap_or(Duration::from_secs(1));
+        #[cfg(not(test))]
+        let skipped_wait = Duration::from_secs(1);
         let delay = if store_failed || skipped_due {
-            Duration::from_secs(1)
+            skipped_wait
         } else {
             Duration::from_millis(u64::try_from(due.0.saturating_sub(now.0)).unwrap_or(0))
         };

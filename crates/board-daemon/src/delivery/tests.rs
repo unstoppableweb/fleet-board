@@ -6853,7 +6853,7 @@ async fn a_probe_taken_by_the_wait_counts_toward_the_next_pass() -> TestResult {
 /// Scheduler wait after a skipped head: waits one second, ends at once
 /// on an inbox wake, resets when a channel is released after an empty claim,
 /// and does not wait for an overdue maintenance deadline.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test]
 async fn scheduler_wait_after_skipped_head_reset_maintenance_and_wake() -> TestResult {
     use process::WaitEvent;
 
@@ -6879,7 +6879,8 @@ async fn scheduler_wait_after_skipped_head_reset_maintenance_and_wake() -> TestR
         (task, probes, nudges, shutdown)
     };
 
-    // Wait after a skipped head, then wake on an inbox message.
+    // Wait after a skipped head (production 1 s default), then wake on an inbox
+    // message during a long wait override so the wake depends on event order.
     {
         let dir = tempfile::tempdir()?;
         let case = HeldCase::new(dir.path()).await?;
@@ -6898,13 +6899,19 @@ async fn scheduler_wait_after_skipped_head_reset_maintenance_and_wake() -> TestR
             next(&mut wait_rx).await?,
             Some(WaitEvent::Delay(Duration::from_secs(1)))
         );
-        let waited_at = tokio::time::Instant::now();
         assert_eq!(next(&mut wait_rx).await?, Some(WaitEvent::Wake("sleep")));
-        assert!(waited_at.elapsed() >= Duration::from_millis(900));
-        assert_eq!(
-            next(&mut wait_rx).await?,
-            Some(WaitEvent::Delay(Duration::from_secs(1)))
-        );
+        shutdown.send_replace(true);
+        tokio::time::timeout(Duration::from_secs(10), task).await??;
+
+        let long_wait = Duration::from_secs(60);
+        let (wait_tx, mut wait_rx) = mpsc::unbounded_channel();
+        let seams = process::Seams {
+            waits: Some(wait_tx),
+            skipped_wait: Some(long_wait),
+            ..Default::default()
+        };
+        let (task, _probes, _nudges, shutdown) = spawn(&case.store, dir.path(), seams);
+        assert_eq!(next(&mut wait_rx).await?, Some(WaitEvent::Delay(long_wait)));
         case.send(&case.other, &case.other_ctx).await?;
         assert_eq!(next(&mut wait_rx).await?, Some(WaitEvent::Wake("inbox")));
         wait_for_file(&dir.path().join("o-delivered")).await?;

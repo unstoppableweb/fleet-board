@@ -208,6 +208,8 @@ pub(super) struct Seams {
     pub(super) waits: Option<tokio::sync::mpsc::UnboundedSender<WaitEvent>>,
     /// Overrides the maintenance period in milliseconds (default `60_000`).
     pub(super) maintenance_interval_ms: Option<i64>,
+    /// Overrides the skipped-head wait duration (default 1 s).
+    pub(super) skipped_wait: Option<Duration>,
 }
 
 /// One scheduler wait observation (tests only).
