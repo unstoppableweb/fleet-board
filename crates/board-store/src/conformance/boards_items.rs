@@ -3255,6 +3255,7 @@ pub async fn claim_next_filters_contract(store: Arc<dyn Store>) -> CaseResult {
         .await?
         .value
         .id;
+    let mut untagged = None;
     for (name, project, labels) in [
         ("outside", None, vec![LabelRef::Id(tag)]),
         ("untagged", Some(p), vec![]),
@@ -3270,8 +3271,58 @@ pub async fn claim_next_filters_contract(store: Arc<dyn Store>) -> CaseResult {
         )?;
         new.project = project;
         new.labels = labels;
-        store.create_item(&ctx, new, None).await?;
+        let created = store.create_item(&ctx, new, None).await?.value.item.id;
+        if name == "untagged" {
+            untagged = Some(created);
+        }
     }
+    let untagged = untagged.ok_or(StoreError::NotFound { what: "item" })?;
+    let mine = SetOwner {
+        owner: Some(id(&ctx)?),
+        ..SetOwner::default()
+    };
+    let untagged = store
+        .set_owner(&ctx, untagged, mine, Precondition::default())
+        .await?
+        .value;
+    // A claim of the caller's own next task needs the agent itself: the
+    // local administrator acting for it is refused, and nothing is written.
+    let agent = ctx
+        .actor
+        .as_agent()
+        .cloned()
+        .ok_or(StoreError::Unauthorized)?;
+    let on_behalf = WriteCtx {
+        actor: board_core::ActorRef::LocalAdminOnBehalfOf { agent },
+        ..ctx.clone()
+    };
+    let before = store.head().await?;
+    let refused = store
+        .claim_next_task(
+            &on_behalf,
+            ClaimNext {
+                board: b.board.id,
+                owner: board_core::ClaimNextOwner::Mine,
+                from: vec![b.task_statuses[1].id],
+                to_status: None,
+                project: None,
+                labels: vec![],
+                min_priority: None,
+                message: None,
+                reopen: false,
+            },
+        )
+        .await;
+    assert!(
+        matches!(refused, Err(StoreError::Unauthorized)),
+        "{refused:?}"
+    );
+    assert_eq!(store.head().await?.seq, before.seq);
+    let after = store.get_item(untagged.id).await?.value.card;
+    assert_eq!(
+        (after.version, after.status_id, after.owner.map(|o| o.id)),
+        (untagged.version, untagged.status_id, Some(id(&ctx)?))
+    );
     let result = store
         .claim_next_task(
             &ctx,

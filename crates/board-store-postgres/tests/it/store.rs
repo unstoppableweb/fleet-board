@@ -257,6 +257,109 @@ mod rerank {
     }
 }
 
+/// A heartbeat writes the owner's activity time in the item row, its
+/// stored card and its detail, and leaves the child rows of the item alone.
+mod heartbeat {
+    use std::error::Error;
+
+    use board_core::{EventBody, ItemKind, PageRequest};
+    use board_store_postgres::conformance_store;
+    use serde_json::json;
+
+    use super::{
+        fixtures::{agent, input},
+        items::{runtime, workspace},
+        rerank::child_rows,
+    };
+    use crate::harness::TestResult;
+
+    #[test]
+    fn heartbeat_writes_only_the_activity_time() -> TestResult {
+        let workspace = workspace()?;
+        let store = conformance_store(&workspace.runtime_config(), &workspace.schema, None)?;
+        let runtime = runtime()?;
+        let (ctx, board, item) = runtime.block_on(async {
+            let (ctx, watcher) = (
+                agent(&store, "beat-owner", 91).await?,
+                agent(&store, "beat-watcher", 92).await?,
+            );
+            let board = store
+                .create_board(&ctx, input(json!({ "slug": "beat", "name": "beat" }))?)
+                .await?
+                .value
+                .board
+                .id;
+            let new = json!({
+                "board": board, "kind": "task", "title": "beat", "creator_level": "none",
+                "owner": ctx.actor.id(), "labels": ["kept"], "create_missing": true,
+                "fields": { "team": "core" }, "pull_requests": ["acme/repo#7"],
+                "links": [{ "kind": "url", "target": "https://example.invalid/kept" }],
+                "subscribers": [watcher.actor.id()],
+            });
+            let item = store.create_item(&ctx, input(new)?, None).await?.value.item;
+            Ok::<_, Box<dyn Error>>((ctx, board, item))
+        })?;
+        let mut admin = workspace.admin()?;
+        let before = child_rows(&mut admin, &workspace.schema, &item.id.to_string())?;
+        assert_eq!(before.len(), 5, "{before:?}");
+        let mut beat_ctx = ctx.clone();
+        beat_ctx.now = board_core::Timestamp(item.owner_active_at.ok_or("activity")?.0 + 1_000);
+        let beat = runtime.block_on(store.heartbeat_item(&beat_ctx, item.id))?;
+        let at = beat.value.owner_active_at.ok_or("activity")?;
+        assert_eq!(at, beat_ctx.now);
+        assert!(
+            matches!(beat.events[..], [ref e] if matches!(e.body, EventBody::OwnerActivity { at: a, .. } if a == at))
+        );
+        assert_eq!(
+            (beat.value.version, beat.value.updated_at),
+            (item.version, item.updated_at)
+        );
+        assert_eq!(
+            child_rows(&mut admin, &workspace.schema, &item.id.to_string())?,
+            before
+        );
+        let sql = format!(
+            "SELECT owner_active_at,(card::jsonb->>'owner_active_at')::int8,\
+             (data::jsonb->>'owner_active_at')::int8 FROM {}.items WHERE id=$1",
+            workspace.schema
+        );
+        let row = admin.query_one(&sql, &[&item.id.to_string()])?;
+        let stored: (Option<i64>, i64, i64) = (row.get(0), row.get(1), row.get(2));
+        assert_eq!(stored, (Some(at.0), at.0, at.0));
+        runtime.block_on(async {
+            let detail = store.get_item(item.id).await?.value;
+            assert_eq!(detail.card.owner_active_at, Some(at));
+            let (card, subscribers) = (&detail.card, detail.subscribers.len());
+            assert_eq!(
+                (
+                    card.labels.len(),
+                    card.fields.len(),
+                    card.pull_requests.len()
+                ),
+                (1, 1, 1)
+            );
+            assert_eq!(
+                (detail.links.len(), subscribers, card.subscriber_count),
+                (1, 1, 1)
+            );
+            let query =
+                input::<board_core::input::ItemQuery>(json!({ "board": board, "kind": "task" }))?;
+            let listed = store.list_items(query, PageRequest::first()).await?;
+            assert_eq!(listed.items[0].owner_active_at, Some(at));
+            let view = store.get_board_view(board, ItemKind::Task, 10).await?;
+            let card = view
+                .columns
+                .iter()
+                .flat_map(|c| &c.items)
+                .find(|c| c.id == item.id)
+                .ok_or("card")?;
+            assert_eq!(card.owner_active_at, Some(at));
+            Ok::<_, Box<dyn Error>>(())
+        })?;
+        Ok(())
+    }
+}
+
 /// Owned items are released in one statement: by member removal (open
 /// items on that board, after the membership event) and by disabling the
 /// owner (every item), in id order, with child rows untouched.
@@ -574,7 +677,18 @@ mod hosted {
             assert!(again.replayed && ids == (Some(next), Some(next)), "{ids:?}");
             let empty = keyed(&editor, "hosted-empty", "claim_next_task", 4)?;
             let nothing = run(eid, "claim_next_task", on(board), store.claim_next_task(&empty, next_for(eid, Some("urgent"))?)).await?;
-            assert!(nothing.value.is_none());
+            assert!(nothing.value.is_none() && !nothing.replayed);
+            // A member's retry replays the empty result, with an urgent task
+            // on the board and no new event; a new key claims that task.
+            let urgent = json!({ "board": board, "kind": "task", "title": "urgent", "status": queued, "priority": "urgent", "creator_level": "none" });
+            let urgent = run(own, "create_item", on(board), store.create_item(&owner, input(urgent)?, None)).await?.value.item.id;
+            let head = store.head().await?.seq;
+            let replayed = run(eid, "claim_next_task", on(board), store.claim_next_task(&empty, next_for(eid, Some("urgent"))?)).await?;
+            assert!(replayed.replayed && replayed.value.is_none() && replayed.events.is_empty());
+            assert_eq!(store.head().await?.seq, head);
+            let fresh = keyed(&editor, "hosted-urgent", "claim_next_task", 6)?;
+            let claimed = run(eid, "claim_next_task", on(board), store.claim_next_task(&fresh, next_for(eid, Some("urgent"))?)).await?;
+            assert_eq!(claimed.value.map(|t| t.item.id), Some(urgent));
             // Under the owner policy an admin moves another's task; the
             // keyed replay needs that admin grant again.
             let policy = input::<board_core::BoardPatch>(json!({ "move_policy": "owner" }))?;
@@ -825,7 +939,8 @@ mod races {
     }
 
     /// One winner when two pools claim one task, three claim-next calls
-    /// share two tasks, and `if_version`, `if_status` and `if_owner` race.
+    /// share two tasks, and concurrent writes check `if_version`, `if_status`
+    /// and `if_owner`.
     #[test]
     fn item_claims_and_preconditions_across_pools() -> TestResult {
         use board_core::{
@@ -905,7 +1020,7 @@ mod races {
             ))?;
             assert!(matches!(lost, ConflictReason::StatusMismatch { current_status } if current_status == won.value.item.status_id), "{lost:?}");
 
-            // `if_owner`: the owner's release races a steal that expects the
+            // `if_owner`: the owner's release runs with a steal that expects the
             // same owner; the loser sees the owner that the winner left.
             let (owner, thief, thief_id) = if winner == ids.0 { (&alice, &bob, ids.1) } else { (&bob, &alice, ids.0) };
             let pre = Precondition { if_owner: Some(Some(winner)), ..none };

@@ -4,8 +4,8 @@
 //! backend does not write those tables.
 
 use board_core::{
-    AgentRef, ClaimNextOwner, ConflictReason, EventBody, HandOffReason, ItemCard, ItemChange,
-    ItemDetail, ItemId, ItemKind, Label, MoveReason, StatusCategory, StatusMessage,
+    ActorRef, AgentRef, ClaimNextOwner, ConflictReason, EventBody, HandOffReason, ItemCard,
+    ItemChange, ItemDetail, ItemId, ItemKind, Label, MoveReason, StatusCategory, StatusMessage,
     SubscriptionRef,
     input::{ClaimItem, ClaimNext, MoveTo, Position, Precondition, ReleaseItem, SetOwner},
 };
@@ -13,7 +13,7 @@ use board_store::{ItemTransition, StoreError};
 
 use super::{
     Query, active_agent, changed, emit, enter, is_open, load, member, move_policy, precondition,
-    refresh_activity, save, status_change, subscribers, target, write::project_check,
+    refresh_activity, status_change, subscribers, target, write::project_check,
 };
 use crate::store::{
     Mutation, Result,
@@ -267,7 +267,12 @@ pub(in crate::store) fn claim_next_task(
     let mine = claim.owner == ClaimNextOwner::Mine;
     let owner = match claim.owner {
         ClaimNextOwner::Unowned(owner) => owner,
-        ClaimNextOwner::Mine => m.ctx.actor.as_agent().ok_or(StoreError::Unauthorized)?.id,
+        // The caller's own tasks: the agent itself, not the local
+        // administrator acting for it.
+        ClaimNextOwner::Mine => match &m.ctx.actor {
+            ActorRef::Agent { agent, .. } => agent.id,
+            _ => return Err(StoreError::Unauthorized),
+        },
     };
     active_agent(&mut m.c, owner)?;
     project_check(&mut m.c, claim.board, claim.project)?;
@@ -412,10 +417,18 @@ pub(in crate::store) fn heartbeat_item(m: &mut Mutation<'_, '_>, id: ItemId) -> 
         member(m, item.card.board_id, "item")?;
     }
     if let Some(owner) = refresh_activity(m, &mut item.card) {
-        save(&mut m.c, &item, None)?;
         let at = item.card.owner_active_at.ok_or_else(|| {
             StoreError::Internal("owner activity event requires an activity timestamp".into())
         })?;
+        // One statement writes the activity time in its column and in the
+        // stored card and detail; the child rows of the item are not read
+        // or written.
+        m.c.exec(
+            "UPDATE @.items SET owner_active_at=$2,\
+             card=jsonb_set(card::jsonb,'{owner_active_at}',to_jsonb($2::int8))::text,\
+             data=jsonb_set(data::jsonb,'{owner_active_at}',to_jsonb($2::int8))::text WHERE id=$1",
+            &[&id.to_string(), &at.0],
+        )?;
         let body = EventBody::OwnerActivity {
             item_id: id,
             owner,
