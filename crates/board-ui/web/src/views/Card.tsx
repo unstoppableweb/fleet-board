@@ -14,7 +14,7 @@ const maxLabels = (c: ItemCard, note: boolean): number => {
   const crowded = note || !!c.waiting_on || (c.open_deps ?? 0) > 0 || !!c.duplicate_of;
   const counts = [c.child_count, c.subscriber_count, c.attachment_count, c.comment_count].filter(Boolean).length;
   if (c.owner && (crowded || (c.owner_active_at && counts >= 2))) return 0;
-  return c.owner || crowded ? 1 : 2;
+  return c.owner || crowded || c.kind === "project" || counts >= 2 ? 1 : 2;
 };
 
 const CommentIcon = (): JSX.Element => (

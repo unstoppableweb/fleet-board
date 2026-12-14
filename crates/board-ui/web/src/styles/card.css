@@ -168,7 +168,7 @@
 
 .owner {
   flex: 0 2 auto;
-  min-width: 24px;
+  min-width: 18px;
   max-width: 84px;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -178,10 +178,7 @@
 
 /* "active 3h ago" next to the owner (cards and the item panel). */
 .owner-active {
-  flex: 0 1 auto;
-  min-width: 52px;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  flex: none;
   font-size: var(--text-2xs);
   color: var(--fg-quaternary);
 }
@@ -189,7 +186,7 @@
 .card-meta .blocked-badge,
 .card-meta .waiting-chip {
   flex: 0 3 auto;
-  min-width: 28px;
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
 }
@@ -203,8 +200,12 @@
   overflow: hidden;
 }
 
+.labels:not(:has(.label-text)) {
+  flex: none;
+}
+
 .labels:has(.label-text):has(.more) {
-  min-width: 56px;
+  min-width: calc(24px + 2.25rem);
 }
 
 .label {

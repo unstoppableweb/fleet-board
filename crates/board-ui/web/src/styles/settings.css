@@ -103,7 +103,7 @@
 
 .status-note {
   flex: 0 4 auto;
-  min-width: 24px;
+  min-width: 0;
   max-width: 80px;
   overflow: hidden;
   text-overflow: ellipsis;

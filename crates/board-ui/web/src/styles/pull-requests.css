@@ -1,14 +1,14 @@
 /* ---- Pull-request references ---------------------------------------------- */
 
-/* Shrinks well before the card ref (flex-shrink 100) down to the chip's minimum
-   plus "+N" (82px = 40 + 4 + "+38"), never below: "+N" is never clipped. */
+/* Shrinks well before the card ref (flex-shrink 100); scales with root font
+   size while letting the first chip shrink so "+N" is never clipped. */
 .card-prs {
   display: flex;
   align-items: center;
   gap: var(--space-tight);
   height: 18px;
   flex: 0 100 auto;
-  min-width: 82px;
+  min-width: calc(2.75rem + 36px);
   overflow: hidden;
 }
 
@@ -51,7 +51,7 @@ a.pr-chip:focus-visible {
   height: 18px;
   direction: rtl;
   text-align: left;
-  min-width: 40px;
+  min-width: 0;
   max-width: 180px;
 }
 
