@@ -1,7 +1,7 @@
 //! Moves within a board, owner changes, claims, claim-next, release and
 //! heartbeat, as in the SQLite store. A move or claim that changes the open
-//! state of an item with dependencies is refused, and a task that leaves
-//! the done category loses its duplicate relation.
+//! state of a task recounts its dependents, and a task that leaves the done
+//! category loses its duplicate relation.
 
 use board_core::{
     ActorRef, AgentRef, ClaimNextOwner, ConflictReason, EventBody, HandOffReason, ItemCard,
@@ -13,7 +13,7 @@ use board_store::{ItemTransition, StoreError};
 
 use super::{
     Query, active_agent, changed, emit, enter, is_open, load, member, move_policy, precondition,
-    refresh_activity, relations::transition_changes, status_change, subscribers, target,
+    refresh_activity, relations::transition_changes, reopened, status_change, subscribers, target,
     write::project_check,
 };
 use crate::store::{
@@ -198,6 +198,7 @@ pub(in crate::store) fn claim_item(
     };
     emit(m, t.card.board_id, id, body)?;
     emit_unsubscribed(m, &t.card, removed)?;
+    reopened(m, (&t.card, !was_done), cleared.as_ref())?;
     Ok(ItemTransition {
         item: t.card,
         cleared_relation: cleared,
@@ -213,6 +214,7 @@ pub(in crate::store) fn move_item(
     precondition(&t.card, pre)?;
     move_policy(m, &t.card, false)?;
     let old = t.card.clone();
+    let was_open = is_open(&mut m.c, old.status_id)?;
     let (status, position) = (Some(to.status), Some(to.position));
     let cleared = enter(m, &mut t, status, StatusCategory::Backlog, position)?;
     // A rank that spaced the column moved this item too: compare with the row.
@@ -227,6 +229,7 @@ pub(in crate::store) fn move_item(
             message, cleared_relation: cleared.clone(),
         };
         emit(m, t.card.board_id, id, body)?;
+        reopened(m, (&t.card, was_open), cleared.as_ref())?;
     }
     Ok(ItemTransition {
         item: t.card,
@@ -372,6 +375,7 @@ pub(in crate::store) fn release_item(
     move_policy(m, &t.card, false)?;
     let old = t.card.clone();
     let actor_owns = actor_owns(m, &old);
+    let was_open = is_open(&mut m.c, old.status_id)?;
     if let Some(current) = &old.owner
         && !actor_owns
         && !release.steal
@@ -407,6 +411,7 @@ pub(in crate::store) fn release_item(
             },
         };
         emit(m, t.card.board_id, id, body)?;
+        reopened(m, (&t.card, was_open), cleared.as_ref())?;
     }
     Ok(ItemTransition {
         item: t.card,
