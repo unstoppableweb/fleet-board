@@ -341,7 +341,7 @@ async fn event_grant_watches(
     let all_watch = store.watch_event_grants(agent, &[]).await?;
     let private = make_board(store, "snapshot-private", 1).await?.board.id;
     store.delete_board(admin, private).await?;
-    assert!(!all_watch.load(Ordering::Acquire));
+    assert!(all_watch.is_open());
 
     let other = id(&context_as(store.as_ref(), "snapshot-other", 28).await?)?;
     let other_lookup = AgentLookup::Id(other);
@@ -351,16 +351,16 @@ async fn event_grant_watches(
     store
         .remove_member(admin, left, other_lookup, false)
         .await?;
-    assert!(!left_watch.load(Ordering::Acquire));
-    assert!(!all_watch.load(Ordering::Acquire));
+    assert!(left_watch.is_open());
+    assert!(all_watch.is_open());
 
     let right_watch = store.watch_event_grants(agent, &[right]).await?;
     store.delete_board(admin, right).await?;
-    assert!(right_watch.load(Ordering::Acquire));
-    assert!(all_watch.load(Ordering::Acquire));
-    assert!(!left_watch.load(Ordering::Acquire));
+    assert!(!right_watch.is_open());
+    assert!(!all_watch.is_open());
+    assert!(left_watch.is_open());
     store.disable_agent(admin, agent).await?;
-    assert!(left_watch.load(Ordering::Acquire));
+    assert!(!left_watch.is_open());
     Ok(())
 }
 
@@ -743,12 +743,12 @@ async fn member_scoped_reads(store: &Arc<dyn Store>) -> CaseResult {
     let other_watch = store
         .watch_attachment_grant(subscriber, &attachment)
         .await?;
-    assert!(!watch.load(Ordering::Acquire));
+    assert!(watch.is_open());
     store
         .remove_member(&admin, source, AgentLookup::Id(member), false)
         .await?;
-    assert!(watch.load(Ordering::Acquire));
-    assert!(!other_watch.load(Ordering::Acquire));
+    assert!(watch.revoked().await);
+    assert!(!other_watch.revoked().await);
     assert_opaque(
         &store.get_comment_for_member(comment, member).await,
         "comment",

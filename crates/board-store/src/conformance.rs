@@ -36,6 +36,12 @@ pub use lanes::{
     delivery_lanes_failure_contract, delivery_lanes_order_contract, delivery_lanes_quiet_contract,
     delivery_lanes_race_contract,
 };
+mod hosted_notices;
+pub use hosted_notices::{
+    hosted_delivery_retry_scope_contract, hosted_delivery_scope_contract,
+    hosted_delivery_watch_contract, hosted_duplicate_summary_contract,
+    hosted_inbox_board_filter_contract, hosted_notice_scope_contract,
+};
 mod delivery;
 pub use delivery::{
     delivery_batch_cap_contract, delivery_degrade_escalation_contract,
@@ -3247,6 +3253,12 @@ where
     concurrent_event_order_contract(factory().await).await?;
     idempotent_board_replay_contract(factory().await).await?;
     hosted_board_scope_contract(factory().await).await?;
+    hosted_notice_scope_contract(factory().await).await?;
+    hosted_delivery_retry_scope_contract(factory().await).await?;
+    hosted_inbox_board_filter_contract(factory().await).await?;
+    hosted_delivery_scope_contract(factory().await).await?;
+    hosted_delivery_watch_contract(factory().await).await?;
+    hosted_duplicate_summary_contract(factory().await).await?;
     token_rotation_contract(factory().await).await?;
     sole_admin_departure_contract(factory().await).await?;
     feed_error_contract(factory().await).await?;
@@ -4148,6 +4160,48 @@ macro_rules! __conformance_tests {
                 let factory = $factory;
                 let $pattern = factory().await;
                 $crate::conformance::hosted_board_scope_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn hosted_notice_scope_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::hosted_notice_scope_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn hosted_delivery_retry_scope_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::hosted_delivery_retry_scope_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn hosted_inbox_board_filter_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::hosted_inbox_board_filter_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn hosted_delivery_scope_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::hosted_delivery_scope_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn hosted_delivery_watch_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::hosted_delivery_watch_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn hosted_duplicate_summary_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::hosted_duplicate_summary_contract($store).await
             }
 
             #[tokio::test(flavor = "multi_thread")]

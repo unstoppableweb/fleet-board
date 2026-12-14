@@ -1036,9 +1036,10 @@ pub(crate) fn notify_event(
         }
     }
     let notify_self = settings(m.conn)?.inbox.notify_self;
-    let mut notifications = board_core::notifications(board_core::NotificationChange {
+    let summary = board.summary();
+    let change = board_core::NotificationChange {
         event: &event.body,
-        board: &board.summary(),
+        board: &summary,
         related_board_slug: related_board_slug.as_ref(),
         duplicate_canonical: duplicate_canonical.as_ref(),
         duplicate_canonical_owner: duplicate_canonical_owner.as_ref(),
@@ -1052,7 +1053,9 @@ pub(crate) fn notify_event(
         actor_name: &event.actor_name,
         notify_self,
         seq: event.seq,
-    });
+        counterpart_hidden: false,
+    };
+    let mut notifications = board_core::notifications(change);
     if let EventBody::MemberLeft {
         agent,
         admin: true,
@@ -1118,13 +1121,36 @@ pub(crate) fn notify_event(
             *recipient == notification.recipient && *notice == board_core::MentionNoticeStatus::Sent
         })
     });
-    for notification in notifications {
-        let quoted_board = match notification.topic {
+    let mut without_counterpart = None;
+    for mut notification in notifications {
+        let mut quoted_board = match notification.topic {
             Topic::Duplicate if notification.reference.board != Some(board_id) => Some(board_id),
             Topic::Duplicate => related_board_id,
             Topic::Board => move_source,
             _ => None,
         };
+        // A duplicate notice names the task on the other board only to a
+        // recipient with a grant on that board.
+        if notification.topic == Topic::Duplicate
+            && let Some(board) = quoted_board
+            && !has_notice_board_access(m, board, notification.recipient)?
+        {
+            let hidden = without_counterpart.get_or_insert_with(|| {
+                board_core::notifications(board_core::NotificationChange {
+                    counterpart_hidden: true,
+                    ..change
+                })
+            });
+            let Some(own) = hidden.iter().find(|own| {
+                own.recipient == notification.recipient
+                    && own.topic == Topic::Duplicate
+                    && own.reference == notification.reference
+            }) else {
+                continue;
+            };
+            notification = own.clone();
+            quoted_board = None;
+        }
         admit_notification(m, notification_message(m, notification), quoted_board)?;
     }
     if let Some(item) = mention_item {
@@ -1317,6 +1343,7 @@ fn notify_expiry_marker(
         actor_name: &event.actor_name,
         notify_self,
         seq: event.seq,
+        counterpart_hidden: false,
     });
     for notification in notifications {
         admit_notification(m, notification_message(m, notification), None)?;

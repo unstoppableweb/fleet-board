@@ -40,6 +40,8 @@ pub use board_core::wiki::{WikiPage, WikiPageHead};
 pub use wiki::WikiRevision;
 
 pub mod commit_note;
+mod read_watch;
+pub use read_watch::ReadWatch;
 #[cfg(feature = "conformance")]
 pub mod conformance;
 pub mod write_scope;
@@ -819,6 +821,19 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         filter: InboxFilter,
         page: PageRequest,
     ) -> Result<InboxPage, StoreError>;
+    /// Lists the agent's inbox with only the messages of `board`, which the
+    /// read resolves against the agent's grant in the same snapshot. A
+    /// missing board and a board without a grant give the same `NotFound`.
+    async fn list_inbox_for_member(
+        &self,
+        agent: AgentId,
+        board: BoardRef,
+        filter: InboxFilter,
+        page: PageRequest,
+    ) -> Result<InboxPage, StoreError> {
+        let _ = (agent, board, filter, page);
+        Err(hosted_read_unavailable())
+    }
     /// Returns full messages and atomically marks previously unread rows read.
     async fn read_messages(
         &self,
@@ -968,26 +983,57 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
     }
 
     /// Watches for changes that can revoke a hosted attachment read.
-    /// Register before checking access. A relevant write sets the flag
-    /// before commit. Dropping the last reference ends the watch.
+    /// Register before checking access. A relevant write marks the watch
+    /// pending before its commit and settles it after the commit or the
+    /// rollback. Dropping the last reference ends the watch.
     async fn watch_attachment_grant(
         &self,
         agent: AgentId,
         attachment: &Attachment,
-    ) -> Result<Arc<std::sync::atomic::AtomicBool>, StoreError> {
+    ) -> Result<Arc<ReadWatch>, StoreError> {
         let _ = (agent, attachment);
         Err(hosted_read_unavailable())
     }
 
     /// Watches board grants for a hosted event read. An empty board list
     /// watches every grant of this agent. Register before reading access or
-    /// payloads and check the flag before handoff.
+    /// payloads and check the watch before handoff.
     async fn watch_event_grants(
         &self,
         agent: AgentId,
         boards: &[BoardId],
-    ) -> Result<Arc<std::sync::atomic::AtomicBool>, StoreError> {
+    ) -> Result<Arc<ReadWatch>, StoreError> {
         let _ = (agent, boards);
+        Err(hosted_read_unavailable())
+    }
+
+    /// Watches the reads behind a hosted delivery to `agent`: every board
+    /// grant of `agent`, `agent` itself, and the board of each of `items`
+    /// (a move or a delete of the item ends the read). Register before the
+    /// payload's item names and comment previews are read.
+    async fn watch_delivery_reads(
+        &self,
+        agent: AgentId,
+        items: &[ItemId],
+    ) -> Result<Arc<ReadWatch>, StoreError> {
+        let _ = (agent, items);
+        Err(hosted_read_unavailable())
+    }
+
+    /// Returns `payload` with its names set from the current state for
+    /// `agent`, read in one snapshot: each message's item reference and
+    /// title from the item's current board and title when `agent` holds a
+    /// grant on that board, and none otherwise; in `content` summary mode,
+    /// the newest message's summary from its inbox row when `agent` holds a
+    /// grant on its item's current board and on the board it names, and
+    /// none otherwise.
+    async fn scope_delivery_items(
+        &self,
+        agent: AgentId,
+        payload: board_core::DeliveryPayload,
+        content: board_core::DeliveryContent,
+    ) -> Result<board_core::DeliveryPayload, StoreError> {
+        let _ = (agent, payload, content);
         Err(hosted_read_unavailable())
     }
 

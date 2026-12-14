@@ -338,6 +338,91 @@ pub(crate) fn hides_item_title(
     .map_err(db::error)
 }
 
+/// The current board of `item` with the item's number and title, when
+/// `member` holds a grant on that board.
+fn granted_item(
+    conn: &Connection,
+    item: board_core::ItemId,
+    member: AgentId,
+) -> Result<Option<(String, i64, String)>> {
+    let current: Option<(String, i64, String, String)> = conn
+        .query_row(
+            "SELECT b.slug,i.number,i.title,b.id FROM items i JOIN boards b ON b.id=i.board_id WHERE i.id=?",
+            [item.to_string()],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .optional()
+        .map_err(db::error)?;
+    let Some((slug, number, title, board)) = current else {
+        return Ok(None);
+    };
+    let granted = db::is_board_member(conn, board.parse().map_err(db::invalid)?, member)?;
+    Ok(granted.then_some((slug, number, title)))
+}
+
+/// Sets the names of a hosted payload from the current state for `member`,
+/// on each pass and with no use of the names that the payload holds. Each
+/// message with an item gets the item's current reference and title when
+/// `member` holds a grant on the item's current board (an expired wait
+/// target's notice gets no title), and no names otherwise. In summary mode,
+/// the summary of the newest message is read again from its inbox row when
+/// `member` holds a grant on its item's current board and on the board that
+/// the message names, and is left out otherwise. A notice whose text names
+/// a second board (`NAMES_TWO_BOARDS`) has no summary.
+/// The notice topics whose text can name a task or board other than the
+/// one in the message reference: a duplicate notice names its counterpart,
+/// a move notice its source and target boards, and an overflow digest the
+/// tasks of many boards.
+const NAMES_TWO_BOARDS: [Topic; 3] = [Topic::Duplicate, Topic::Board, Topic::Overflow];
+
+pub(crate) fn scope_item_names(
+    conn: &Connection,
+    payload: &mut DeliveryPayload,
+    member: AgentId,
+    summary_mode: bool,
+) -> Result<()> {
+    for message in &mut payload.messages {
+        let Some(item) = message.reference.as_ref().and_then(|r| r.item) else {
+            continue;
+        };
+        message.item_ref = None;
+        message.item_title = None;
+        if let Some((slug, number, title)) = granted_item(conn, item, member)? {
+            message.item_ref = Some(format!("{slug}#{number}"));
+            if !hides_item_title(conn, message.topic, seq_of(message))? {
+                message.item_title = Some(title);
+            }
+        }
+    }
+    payload.summary = None;
+    let Some(newest) = payload.messages.last().filter(|_| summary_mode) else {
+        return Ok(());
+    };
+    if newest
+        .topic
+        .is_some_and(|topic| NAMES_TWO_BOARDS.contains(&topic))
+    {
+        return Ok(());
+    }
+    let reference = newest.reference.clone().unwrap_or_default();
+    let item_granted = match reference.item {
+        Some(item) => granted_item(conn, item, member)?.is_some(),
+        None => true,
+    };
+    let board_granted = match reference.board {
+        Some(board) => db::is_board_member(conn, board, member)?,
+        None => true,
+    };
+    if item_granted && board_granted {
+        payload.summary = match db::one::<Message>(conn, "messages", newest.id, "message") {
+            Ok(source) => Some(board_core::DeliverySummary::of(&source)),
+            Err(StoreError::NotFound { .. }) => None,
+            Err(error) => return Err(error),
+        };
+    }
+    Ok(())
+}
+
 fn enrich_payload(conn: &Connection, payload: &mut DeliveryPayload) -> Result<()> {
     for message in &mut payload.messages {
         if message.sender_name.is_none() {
@@ -1209,6 +1294,14 @@ fn claim_head(
                 Err(error) => return Err(error.into()),
             };
         }
+        // A retry or a reclaim sets the frozen item names from the items'
+        // current boards and the recipient's grants at this claim, and
+        // stores the result with the batch under the same key.
+        if m.admin_grants_only {
+            let summary_mode =
+                batch.channel.registration.content() == board_core::DeliveryContent::Summary;
+            scope_item_names(m.conn, &mut batch.payload, batch.agent.id, summary_mode)?;
+        }
         batch
     } else {
         let channel = channel_row(m.conn, id).map_err(record_read)?;
@@ -1282,6 +1375,11 @@ fn claim_head(
             channel.registration.content(),
         );
         enrich_payload(m.conn, &mut payload)?;
+        if m.admin_grants_only {
+            let summary_mode =
+                channel.registration.content() == board_core::DeliveryContent::Summary;
+            scope_item_names(m.conn, &mut payload, agent.id, summary_mode)?;
+        }
         payload.session = agent.harness_ref.clone().unwrap_or_default();
         // Only a digest batch names its lane: an immediate payload stays
         // byte for byte what it was before lanes.
