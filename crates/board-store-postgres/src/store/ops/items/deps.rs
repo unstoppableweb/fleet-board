@@ -389,12 +389,6 @@ impl Plan {
     pub(super) fn is_empty(&self) -> bool {
         self.actions.is_empty()
     }
-    /// The dependents that the actor may change.
-    pub(super) fn held(&self) -> usize {
-        let skipped = self.skipped.iter();
-        let cycles = skipped.filter(|s| s.reason != RepointReason::NotAMember);
-        self.actions.len() + cycles.count()
-    }
     pub(super) fn transfers(&self) -> usize {
         self.actions
             .iter()
@@ -443,12 +437,6 @@ pub(super) fn plan(
         if let Some(reason) = reason {
             let item = related_item(&mut m.c, *dependent)?;
             plan.skipped.push(NotRepointed { item, reason });
-        }
-        if plan.held() > super::relations::LIMIT {
-            let limit = u64::try_from(super::relations::LIMIT).map_err(invalid)?;
-            return Err(StoreError::Conflict(
-                board_core::ConflictReason::TooManyRelations { limit },
-            ));
         }
     }
     plan.skipped.sort_by_key(|n| (n.item.number, n.item.id));

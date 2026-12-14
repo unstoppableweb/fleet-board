@@ -1148,10 +1148,9 @@ pub async fn move_board_dependencies_and_quota_contract(store: Arc<dyn Store>) -
     )
     .await?
     .item;
-    let blob = store
+    store
         .add_attachment(&actor, attachment_input(moving.id, "move-source-blob", 7)?)
-        .await?
-        .value;
+        .await?;
     store
         .add_attachment(
             &actor,
@@ -1159,65 +1158,6 @@ pub async fn move_board_dependencies_and_quota_contract(store: Arc<dyn Store>) -
         )
         .await?;
     assert_eq!(dependent.open_deps, Some(1));
-    // An active structured wait keeps its attachment context on its own
-    // board: the move refuses the task whose attachment a wait on the
-    // source names, and the waiting task whose context is left behind.
-    let asked = context_as(store.as_ref(), "move-deps-asked", 35).await?;
-    let waiting = make_item(&store, source.board.id, None, "asks about the blob", 36)
-        .await?
-        .item;
-    let question = board_core::WaitQuestion {
-        id: "blob".into(),
-        header: "Blob".into(),
-        question: "Is the blob right?".into(),
-        options: Vec::new(),
-        multi_select: false,
-        recommended: None,
-        context: Some(blob.id.to_string()),
-    };
-    let wait = |question| -> CaseResult<SetWaiting> {
-        Ok(SetWaiting {
-            agent: actor_id(&asked)?,
-            question: board_core::WaitingQuestion::parse("Is the blob right?")?,
-            questions: Some(vec![question]),
-        })
-    };
-    let pre = Precondition::default();
-    store
-        .set_waiting(&actor, waiting.id, wait(question.clone())?, pre)
-        .await?;
-    for task in [moving.id, waiting.id] {
-        let target = target.board.id;
-        let refused = move_task(store.as_ref(), &actor, task, target, None, None, pre, 12).await;
-        assert!(
-            matches!(&refused, Err(StoreError::Invalid(text)) if text.contains("question.context")),
-            "{refused:?}"
-        );
-    }
-    store.clear_waiting(&actor, waiting.id, None, pre).await?;
-    // A deleted context attachment is on no board: the waiting task moves.
-    let note = attachment_input(prerequisite.id, "move-deleted-note", 1)?;
-    let note = store.add_attachment(&actor, note).await?.value.id;
-    let named = board_core::WaitQuestion {
-        context: Some(note.to_string()),
-        ..question
-    };
-    let leaver = make_item(&store, source.board.id, None, "asks about a note", 37).await?;
-    store
-        .set_waiting(&actor, leaver.item.id, wait(named)?, pre)
-        .await?;
-    store.delete_attachment(&actor, note, None).await?;
-    move_task(
-        store.as_ref(),
-        &actor,
-        leaver.item.id,
-        target.board.id,
-        None,
-        None,
-        pre,
-        12,
-    )
-    .await?;
 
     let done_status = target
         .task_statuses
@@ -2113,51 +2053,5 @@ pub async fn move_board_duplicate_cards_contract(store: Arc<dyn Store>) -> CaseR
         .relations
         .duplicates;
     assert_eq!(duplicates.iter().map(|d| d.id).collect::<Vec<_>>(), [kept]);
-    // A task that sits in a done column before a mark adopts that column as
-    // the Duplicate status has no duplicate relation: it moves as an
-    // ordinary done task, and the target board gets no Duplicate status.
-    let adopting = make_board(&store, "move-duplicate-adopting", 7).await?;
-    let column = status_input("Duplicate", StatusCategory::Done)?;
-    let column = store
-        .create_status(&actor, adopting.board.id, ItemKind::Task, column, None)
-        .await?
-        .value;
-    let closed = make_item(&store, adopting.board.id, Some(column.id), "closed", 8).await?;
-    let first = make_item(&store, adopting.board.id, None, "first", 9).await?;
-    let second = make_item(&store, adopting.board.id, None, "second", 10).await?;
-    #[rustfmt::skip]
-    let mark = MarkDuplicate { repoint_deps: false, message: None, precondition: Precondition::default() };
-    store
-        .mark_duplicate(&actor, first.item.id, second.item.id, mark)
-        .await?;
-    let adopted = store
-        .list_statuses(adopting.board.id, ItemKind::Task)
-        .await?
-        .value;
-    assert!(
-        adopted
-            .iter()
-            .any(|s| s.id == column.id && s.role == Some(StatusRole::Duplicate))
-    );
-    let plain = make_board(&store, "move-duplicate-plain", 11).await?;
-    let pre = Precondition::default();
-    let to = plain.board.id;
-    let moved = move_task(
-        store.as_ref(),
-        &actor,
-        closed.item.id,
-        to,
-        None,
-        None,
-        pre,
-        0,
-    )
-    .await?;
-    assert_eq!(
-        moved.value.item.status_id,
-        status(to, StatusCategory::Done).await?
-    );
-    let statuses = store.list_statuses(to, ItemKind::Task).await?.value;
-    assert!(statuses.iter().all(|s| s.role.is_none()), "{statuses:?}");
     Ok(())
 }

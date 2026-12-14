@@ -1997,3 +1997,86 @@ pub async fn dependency_cycle_race_contract(store: Arc<dyn Store>) -> CaseResult
     );
     Ok(())
 }
+
+/// A canonical whose dependencies reach more than 4,096 tasks does not
+/// block a repoint: an unrelated dependent of the duplicate moves to it,
+/// and one that the canonical already reaches is skipped as a cycle.
+#[doc(hidden)]
+pub async fn duplicate_repoint_large_closure_contract(store: Arc<dyn Store>) -> CaseResult {
+    const LEAVES: usize = 4_040;
+    const FAN_OUT: usize = 64;
+    let ctx = context(store.as_ref(), 1).await?;
+    let board = make_board(&store, "repoint-closure", 1).await?.board.id;
+    let create = |title: String, dependencies: Vec<TaskId>| {
+        let (store, ctx) = (Arc::clone(&store), ctx.clone());
+        async move {
+            let mut input = item_input(board, None, &title, Position::Bottom, None, None)?;
+            input.dependencies = dependencies;
+            let created = store.create_item(&ctx, input, None).await?;
+            task_id(created.value.item.id)
+        }
+    };
+    // Leaves in batches, so that a store with concurrent writers is not idle.
+    let mut leaves = Vec::with_capacity(LEAVES);
+    for batch in (0..LEAVES).collect::<Vec<_>>().chunks(32) {
+        let mut jobs = tokio::task::JoinSet::new();
+        for n in batch {
+            let (n, job) = (*n, create(format!("leaf {n}"), Vec::new()));
+            jobs.spawn(async move { job.await.map(|id| (n, id)) });
+        }
+        while let Some(done) = jobs.join_next().await {
+            leaves.push(done.map_err(|error| StoreError::Internal(error.to_string()))??);
+        }
+    }
+    leaves.sort_by_key(|(n, _)| *n);
+    let leaves: Vec<TaskId> = leaves.into_iter().map(|(_, id)| id).collect();
+    let mut middles = Vec::new();
+    for (n, group) in leaves.chunks(FAN_OUT).enumerate() {
+        middles.push(create(format!("middle {n}"), group.to_vec()).await?);
+    }
+    // 1 + 64 + 4,040 tasks: more than 4,096.
+    let canonical = create("canonical".into(), middles).await?;
+    let duplicate = create("duplicate".into(), Vec::new()).await?;
+    let unrelated = create("unrelated dependent".into(), vec![duplicate]).await?;
+    // A leaf of the canonical's closure that also depends on the duplicate:
+    // repointing it would close a cycle.
+    let reached = leaves[LEAVES - 1];
+    let patch = ItemPatch {
+        add_dependencies: vec![duplicate],
+        ..ItemPatch::default()
+    };
+    store
+        .update_item(&ctx, reached.into(), patch, Precondition::default())
+        .await?;
+    let mark = MarkDuplicate {
+        repoint_deps: true,
+        message: None,
+        precondition: Precondition::default(),
+    };
+    let marked = store
+        .mark_duplicate(&ctx, duplicate.into(), canonical.into(), mark)
+        .await?
+        .value;
+    assert_eq!(
+        marked.repointed.iter().map(|r| r.id).collect::<Vec<_>>(),
+        [unrelated.into()]
+    );
+    assert_eq!(marked.not_repointed.len(), 1, "{:?}", marked.not_repointed);
+    assert_eq!(marked.not_repointed[0].item.id, reached.into());
+    assert_eq!(
+        marked.not_repointed[0].reason,
+        board_core::RepointReason::Cycle
+    );
+    let edges = |detail: board_core::ItemDetail| {
+        let deps: Vec<TaskId> = detail.dependencies.iter().map(|d| d.id).collect();
+        let dependents: Vec<TaskId> = detail.dependents.iter().map(|d| d.id).collect();
+        (deps, dependents)
+    };
+    let moved = edges(store.get_item(unrelated.into()).await?.value);
+    assert_eq!(moved.0, [canonical]);
+    let kept = edges(store.get_item(reached.into()).await?.value);
+    assert!(kept.0.contains(&duplicate), "{kept:?}");
+    let left = edges(store.get_item(duplicate.into()).await?.value);
+    assert_eq!(left.1, [reached]);
+    Ok(())
+}

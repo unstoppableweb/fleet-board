@@ -1563,18 +1563,7 @@ fn plan_dependency_repoints(
     dependents: &[TaskId],
 ) -> Result<DependencyRepointPlan> {
     let mut plan = DependencyRepointPlan::default();
-    // The bound counts the dependents that the actor may change, during
-    // the plan: a dependent on another board is no part of it.
-    let held = |plan: &DependencyRepointPlan| {
-        let cycles = plan.not_repointed.iter();
-        plan.actions.len() + cycles.filter(|n| n.reason == RepointReason::Cycle).count()
-    };
     for dependent in dependents {
-        if held(&plan) > 64 {
-            return Err(StoreError::Conflict(ConflictReason::TooManyRelations {
-                limit: 64,
-            }));
-        }
         let detail: ItemDetail = db::one(m.conn, "items", *dependent, "dependent task")?;
         match member_or_local_admin(m, detail.card.board_id) {
             Ok(()) => {}
@@ -1607,11 +1596,6 @@ fn plan_dependency_repoints(
             plan.actions
                 .push(DependencyRepointAction::Transfer(*dependent));
         }
-    }
-    if held(&plan) > 64 {
-        return Err(StoreError::Conflict(ConflictReason::TooManyRelations {
-            limit: 64,
-        }));
     }
     plan.not_repointed
         .sort_by_key(|item| (item.item.number, item.item.id));
@@ -1861,6 +1845,11 @@ fn mark_duplicate(
             return Err(StoreError::Invalid("dependencies require tasks".into()));
         };
         dependency_ids = dependent_tasks_for(m, duplicate_task)?;
+        if dependency_ids.len() > 64 {
+            return Err(StoreError::Conflict(ConflictReason::TooManyRelations {
+                limit: 64,
+            }));
+        }
     }
     let dependency_plan = if options.repoint_deps {
         let canonical_task = match canonical_id {
@@ -2821,9 +2810,7 @@ fn board_move_status(
     explicit: Option<StatusRef>,
     item: &ItemCard,
 ) -> Result<Status> {
-    // Only a task with a duplicate relation keeps the Duplicate role: an
-    // ordinary task can sit in a done status that a mark adopted.
-    if source.role == Some(StatusRole::Duplicate) && has_duplicate_relation(m.conn, item.id)? {
+    if source.role == Some(StatusRole::Duplicate) {
         return match explicit {
             Some(_) => Err(StoreError::Invalid(
                 "a duplicate task keeps its Duplicate status when it moves; move it out of Duplicate first"
@@ -3184,35 +3171,6 @@ fn move_item_board(
             params![target_board.to_string(), id.to_string()],
         )
         .map_err(db::error)?;
-    // No active structured wait names an existing attachment of another
-    // board after the move: the waits of the task, and the waits on the
-    // source board that name the attachments of the task. A deleted
-    // attachment is on no board.
-    let questions = detail.card.waiting_questions.iter().flatten();
-    let questions = questions.filter(|_| detail.card.waiting_on.is_some());
-    let named: Vec<&str> = questions.filter_map(|q| q.context.as_deref()).collect();
-    let separated: bool = m
-        .conn
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM attachments WHERE board_id<>?3
-                 AND id IN (SELECT value FROM json_each(?4)))
-             OR EXISTS(SELECT 1 FROM items i, json_each(i.card,'$.waiting_questions') q
-             JOIN attachments a ON a.id=json_extract(q.value,'$.context')
-             WHERE i.board_id=?1 AND i.waiting_on IS NOT NULL AND i.id<>?2 AND a.item_id=?2)",
-            params![
-                source.id.to_string(),
-                id.to_string(),
-                target_board.to_string(),
-                db::encode(&named)?
-            ],
-            |row| row.get(0),
-        )
-        .map_err(db::error)?;
-    if separated {
-        return Err(StoreError::Invalid(
-            "question.context must name an attachment on the item's board".into(),
-        ));
-    }
 
     detail.card.board_id = target_board;
     detail.card.number = new_number;

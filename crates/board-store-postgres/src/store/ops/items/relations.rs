@@ -530,14 +530,16 @@ pub(in crate::store) fn mark_duplicate(
     if resulting.len() > LIMIT {
         return Err(too_many());
     }
-    // With `repoint_deps`, the dependents of the duplicate that the actor
-    // may change depend on the canonical. The bound counts those dependents
-    // only; the canonical's own bound counts all of its dependents.
+    // With `repoint_deps`, the dependents of the duplicate depend on the
+    // canonical. The bound counts all of them, as in the SQLite store.
     let dependents = if options.repoint_deps {
         deps::edges(&mut m.c, id, false)?
     } else {
         Vec::new()
     };
+    if dependents.len() > LIMIT {
+        return Err(too_many());
+    }
     let plan = if options.repoint_deps {
         deps::plan(m, of, &dependents)?
     } else {

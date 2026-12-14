@@ -122,6 +122,7 @@ mod items {
         // Dependencies and claim-next order.
         claim_next_dependencies_contract, claim_next_ordering_contract, dependencies_contract,
         dependency_cycle_race_contract, cross_board_dependency_recount_contract,
+        // `duplicate_repoint_large_closure_contract` is not listed for this backend.
         // Label deletes and status changes and deletes with items.
         duplicate_status_role_contract, item_change_values_contract, labels_contract,
         status_category_completion_contract, status_delete_rank_contract,
@@ -2211,21 +2212,19 @@ mod graph {
 
     /// A board move takes the attachment bytes of the task from the source
     /// counter to the target counter, with its attachments, at the exact
-    /// quota; a refusal before or after that transfer keeps the counters,
-    /// the numbering, the aliases and the event head. An active structured
-    /// wait keeps its attachment context on its own board.
+    /// quota; a refusal at the quota keeps the counters, the numbering, the
+    /// aliases and the event head.
     #[test]
     #[rustfmt::skip]
-    fn board_moves_carry_attachments_and_wait_contexts() -> TestResult {
+    fn board_moves_carry_attachments() -> TestResult {
         let workspace = workspace()?;
         let store = conformance_store(&workspace.runtime_config(), &workspace.schema, None)?;
         let (mut admin, schema, rt) = (workspace.admin()?, workspace.schema.clone(), runtime()?);
-        let (owner, asked, (a, b), [moving, sibling, waiting, held, leaver]) = rt.block_on(async {
-            let (owner, asked) = (agent(&store, "t8-owner", 171).await?, agent(&store, "t8-asked", 172).await?);
+        let (owner, (a, b), [moving, sibling, held]) = rt.block_on(async {
+            let owner = agent(&store, "t8-owner", 171).await?;
             let (a, b) = (board(&store, &owner, "t8-a").await?, board(&store, &owner, "t8-b").await?);
-            let tasks = [task(&store, &owner, a, "moving").await?, task(&store, &owner, a, "sibling").await?, task(&store, &owner, a, "waiting").await?, task(&store, &owner, b, "held").await?,
-                task(&store, &owner, a, "leaver").await?];
-            Ok::<_, Box<dyn Error>>((owner, id(&asked)?, (a, b), tasks))
+            let tasks = [task(&store, &owner, a, "moving").await?, task(&store, &owner, a, "sibling").await?, task(&store, &owner, b, "held").await?];
+            Ok::<_, Box<dyn Error>>((owner, (a, b), tasks))
         })?;
         let mut seed = |item: ItemId, board: BoardId, size: i64| -> Res<String> {
             let (id, sha) = (board_core::AttachmentId::new().to_string(), format!("{size:064x}"));
@@ -2235,7 +2234,7 @@ mod graph {
             admin.execute(&format!("UPDATE {schema}.boards SET attachment_bytes=attachment_bytes+$2 WHERE id=$1"), &[&board.to_string(), &size])?;
             Ok(id)
         };
-        let (blob, context, gone) = (seed(moving, a, 7)?, seed(sibling, a, 3)?, seed(sibling, a, 0)?);
+        let (blob, context) = (seed(moving, a, 7)?, seed(sibling, a, 3)?);
         seed(held, b, 5)?;
         let mut state = || -> Res<(i64, i64, String, String, i64, i64)> {
             let row = admin.query_one(&format!("SELECT (SELECT attachment_bytes FROM {schema}.boards WHERE id=$1),\
@@ -2247,15 +2246,7 @@ mod graph {
         let before = state()?;
         assert_eq!((before.0, before.1, &before.2, &before.3), (10, 5, &a.to_string(), &a.to_string()));
         let head = rt.block_on(async {
-            let question = json!({ "agent": asked, "question": "q", "questions": [{ "id": "go", "header": "Go", "question": "Go?", "context": context }] });
-            store.set_waiting(&owner, waiting, input(question)?, NONE).await?;
-            let question = json!({ "agent": asked, "question": "q", "questions": [{ "id": "go", "header": "Go", "question": "Go?", "context": gone }] });
-            store.set_waiting(&owner, leaver, input(question)?, NONE).await?;
             let head = store.head().await?;
-            for (task, quota) in [(sibling, u64::MAX), (waiting, u64::MAX)] {
-                let refused = store.move_item_board(&owner, task, b, None, None, None, NONE, quota).await;
-                assert!(matches!(&refused, Err(StoreError::Invalid(text)) if text.contains("question.context")), "{refused:?}");
-            }
             let refused = store.move_item_board(&owner, moving, b, None, None, None, NONE, 11).await;
             assert!(matches!(refused, Err(StoreError::Conflict(ConflictReason::QuotaExceeded { used: 5, limit: 11 }))), "{refused:?}");
             assert_eq!(store.head().await?, head);
@@ -2268,9 +2259,6 @@ mod graph {
             Ok::<_, Box<dyn Error>>(())
         })?;
         assert_eq!(state()?, (3, 12, b.to_string(), a.to_string(), before.4 + 1, 1));
-        // A deleted context attachment is on no board: the waiting task moves.
-        admin.execute(&format!("DELETE FROM {schema}.attachments WHERE id=$1"), &[&gone])?;
-        rt.block_on(store.move_item_board(&owner, leaver, b, None, None, None, NONE, u64::MAX))?;
         Ok(())
     }
 

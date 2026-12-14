@@ -179,7 +179,7 @@ pub use dependencies::{
     claim_next_dependencies_contract, cross_board_dependency_contract,
     cross_board_dependency_recount_contract, dependencies_contract,
     dependency_counter_maintenance_contract, dependency_cycle_race_contract,
-    dependency_notifications_contract,
+    dependency_notifications_contract, duplicate_repoint_large_closure_contract,
 };
 mod ownership;
 pub use ownership::{
@@ -3228,6 +3228,7 @@ where
     claim_next_dependencies_contract(factory().await).await?;
     dependency_cycle_race_contract(factory().await).await?;
     cross_board_dependency_recount_contract(factory().await).await?;
+    duplicate_repoint_large_closure_contract(factory().await).await?;
     status_delete_rank_contract(factory().await).await?;
     pagination_board_contract(factory().await).await?;
     comments_counters_contract(factory().await).await?;
@@ -3536,6 +3537,13 @@ macro_rules! __conformance_tests {
                 let factory = $factory;
                 let $pattern = factory().await;
                 $crate::conformance::cross_board_dependency_recount_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn duplicate_repoint_large_closure_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::duplicate_repoint_large_closure_contract($store).await
             }
 
             #[tokio::test(flavor = "multi_thread")]
