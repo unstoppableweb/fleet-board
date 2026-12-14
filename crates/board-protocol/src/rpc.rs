@@ -1542,6 +1542,12 @@ pub struct SetWaitingParams {
     /// Structured question group; absent for a legacy plain wait.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub questions: Option<Vec<WaitQuestion>>,
+    /// Replace only this existing active wait by the same asker for the same
+    /// recipient (feature `wait.multi`). A missing or mismatched wait is
+    /// `conflict/wait_cleared` and writes nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "json-schema", schemars(skip))]
+    pub replace_wait: Option<WaitId>,
     /// Apply only when the item still has this version.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub if_version: Option<u64>,
@@ -1597,6 +1603,22 @@ pub struct ClearWaitingParams {
     /// RPC, and `--if-version` in the CLI).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wait: Option<WaitId>,
+    /// Target recipient whose active wait is cleared (feature `wait.multi`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "json-schema", schemars(skip))]
+    pub agent: Option<AgentLookup>,
+    /// Target asker whose active wait is cleared or withdrawn (feature `wait.multi`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "json-schema", schemars(skip))]
+    pub asker: Option<AgentLookup>,
+    /// Deliberately clear another user's wait (feature `wait.multi`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    #[cfg_attr(feature = "json-schema", schemars(skip))]
+    pub force: bool,
+    /// Optional reason recorded on a deliberate clear (feature `wait.multi`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "json-schema", schemars(skip))]
+    pub reason: Option<String>,
     /// Apply only when the item still has this version.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub if_version: Option<u64>,
@@ -1648,6 +1670,18 @@ pub struct GetWaitParams {
     /// Expected item kind.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<ItemKind>,
+    /// Specific wait id to inspect (feature `wait.multi`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "json-schema", schemars(skip))]
+    pub wait: Option<WaitId>,
+    /// Filter active waits by recipient (feature `wait.multi`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "json-schema", schemars(skip))]
+    pub agent: Option<AgentLookup>,
+    /// Filter active waits by asker (feature `wait.multi`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "json-schema", schemars(skip))]
+    pub asker: Option<AgentLookup>,
 }
 
 /// The result of `get_wait`: `{wait?: {state, wait_id, agent, asker?,
@@ -1981,6 +2015,11 @@ pub struct AddCommentParams {
     // MCP needs a feature check on the connection that sends this field.
     #[cfg_attr(feature = "json-schema", schemars(skip))]
     pub mentions_members_only: bool,
+    /// Clear this exact active wait addressed to the commenting agent in the
+    /// same transaction (feature `wait.multi`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "json-schema", schemars(skip))]
+    pub clear_wait: Option<WaitId>,
 }
 
 /// Parameters for `list_comments`.

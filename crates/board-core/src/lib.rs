@@ -109,9 +109,10 @@ pub use urgency::{
     DeliveryLane, DeliveryPrefs, DeliveryPrefsPatch, RecipientRole, Urgency, classify,
 };
 pub use wait::{
-    ResolvedWaitAnswer, ResolvedWaitOption, StructuredWaitAnswers, WaitAnswer, WaitOption,
-    WaitQuestion, WaitRead, WaitState, WaitView, render_wait_answers, render_wait_questions,
-    resolve_wait_answers,
+    ResolvedWaitAnswer, ResolvedWaitOption, StructuredWaitAnswers, WaitAnswer, WaitCardEntry,
+    WaitClearKind, WaitOption, WaitQuestion, WaitRead, WaitState, WaitView,
+    normalize_wait_clear_reason, render_wait_answers, render_wait_questions, resolve_wait_answers,
+    wait_question_preview,
 };
 pub use wiki::{WikiLimits, WikiPath};
 

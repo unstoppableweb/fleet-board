@@ -273,6 +273,9 @@ impl RequestBody {
                     );
                 }
             }
+            Self::ClearWaiting(params) => {
+                optional(visit, FieldPath::new("reason"), params.reason.as_deref());
+            }
             Self::AddComment(params) => visit(FieldPath::new("body"), params.body.as_str()),
             Self::EditComment(params) => visit(FieldPath::new("body"), params.body.as_str()),
             Self::SendMessage(params) => {
@@ -331,7 +334,6 @@ impl RequestBody {
             | Self::DeleteLabel(_)
             | Self::RelateItems(_)
             | Self::UnrelateItems(_)
-            | Self::ClearWaiting(_)
             | Self::ReactivateWait(_)
             | Self::AddSubscribers(_)
             | Self::SetSubscriptionLevel(_)
@@ -487,6 +489,9 @@ impl RequestBody {
                 }
             }
             Self::AnswerWait(params) => board_core::wait::validate_answer_limits(&params.answers)?,
+            Self::ClearWaiting(params) => {
+                board_core::wait::normalize_wait_clear_reason(params.reason.as_deref())?;
+            }
             // The session's size, with the error the method gives later.
             Self::AckInboxHook(params) => params.validate()?,
             Self::RepointFleetChannel(params) => {
@@ -531,7 +536,6 @@ impl RequestBody {
             | Self::DeleteLabel(_)
             | Self::RelateItems(_)
             | Self::UnrelateItems(_)
-            | Self::ClearWaiting(_)
             | Self::ReactivateWait(_)
             | Self::AddSubscribers(_)
             | Self::SetSubscriptionLevel(_)

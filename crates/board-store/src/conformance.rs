@@ -3143,7 +3143,7 @@ where
     board_roles_admin_operations_contract(factory().await).await?;
     board_move_policy_contract(factory().await).await?;
     estimate_scale_contract(factory().await).await?;
-    estimate_write_contract(factory().await).await?;
+    Box::pin(estimate_write_contract(factory().await)).await?;
     estimate_move_board_contract(factory().await).await?;
     estimate_scale_race_contract(factory().await).await?;
     due_write_contract(factory().await).await?;
@@ -3191,7 +3191,7 @@ where
     delivery_repoint_contract(factory().await).await?;
     owner_activity_queries_contract(factory().await).await?;
     inbox_board_access_local_contract(factory().await).await?;
-    waiting_on_contract(factory().await).await?;
+    Box::pin(waiting_on_contract(factory().await)).await?;
     Box::pin(structured_wait_contract(factory().await)).await?;
     structured_wait_answer_race_contract(factory().await).await?;
     Box::pin(wait_reactivate_contract(factory().await)).await?;

@@ -82,6 +82,7 @@ const fn change(from: Option<WaitingSnapshot>, to: Option<WaitingSnapshot>) -> I
     #[rustfmt::skip]
     return ItemChange::WaitingOn {
         from, to, comment: None, answers: None, reactivated: false, target_expired: false,
+        clear_kind: None, forced: false, reason: None,
     };
 }
 
@@ -272,6 +273,9 @@ pub(in crate::store) fn wait_read(
         since: None,
         ended_at: None,
         comment: None,
+        clear_kind: None,
+        reason: None,
+        target_expired: false,
     };
     let wait = if card.waiting_on.is_some() {
         card.wait_id
@@ -296,6 +300,7 @@ pub(in crate::store) fn wait_read(
     };
     Ok(WaitRead {
         wait,
+        waits: Vec::new(),
         cursor: head(c, store)?,
     })
 }
@@ -408,6 +413,7 @@ pub(in crate::store) fn reactivate_wait(
     #[rustfmt::skip]
     let change = ItemChange::WaitingOn {
         from: None, to: snapshot(&t.card), comment: None, answers: None, reactivated: true, target_expired: false,
+        clear_kind: None, forced: false, reason: None,
     };
     emit(m, t.card.board_id, id, wait_event(&t.card, change))?;
     Ok(t.card)
@@ -506,7 +512,7 @@ pub(in crate::store) fn mark_expired_waits(
         #[rustfmt::skip]
         let change = ItemChange::WaitingOn {
             from: Some(wait.clone()), to: Some(wait), comment: None, answers: None, reactivated: false,
-            target_expired: true,
+            target_expired: true, clear_kind: None, forced: false, reason: None,
         };
         m.c.exec("SAVEPOINT expiry_marker", &[])?;
         if emit(m, card.board_id, card.id, wait_event(&card, change)).is_err() {

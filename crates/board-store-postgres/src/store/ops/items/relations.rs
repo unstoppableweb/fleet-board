@@ -618,6 +618,7 @@ pub(in crate::store) fn mark_duplicate(
         #[rustfmt::skip]
         changes.push(ItemChange::WaitingOn {
             from: Some(from), to: None, comment: None, answers: None, reactivated: false, target_expired: false,
+            clear_kind: None, forced: false, reason: None,
         });
     }
     let (item, from_status) = (duplicate.card.clone(), old_card.status_id);

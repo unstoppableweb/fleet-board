@@ -950,6 +950,9 @@ pub struct ItemCard {
     /// When the current wait was set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waiting_since: Option<Timestamp>,
+    /// Active waits on this item, ordered oldest first (`(since, wait_id)`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub waits: Vec<crate::wait::WaitCardEntry>,
     /// The current status's category, projected when the card is read or
     /// emitted (never stored), so reclassifying a status updates every card.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1073,6 +1076,10 @@ pub struct ItemDetail {
     /// Current task-to-task relations, read live at the same snapshot.
     #[serde(default)]
     pub relations: ItemRelations,
+    /// Full views of all active waits on this item, ordered oldest first
+    /// (`(since, wait_id)`). Omitted when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub active_waits: Vec<crate::wait::WaitView>,
 }
 
 /// Compact canonical reference carried on item cards.

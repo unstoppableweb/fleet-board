@@ -10,7 +10,7 @@ use crate::comment::CommentBody;
 use crate::cursor::{EventTag, Seq};
 use crate::error::CoreError;
 use crate::event::{EventBody, HandOffReason, ItemChange, MoveReason, RelationChangeReason};
-use crate::id::{AgentId, BoardId, CommentId, MessageId};
+use crate::id::{AgentId, BoardId, CommentId, MessageId, WaitId};
 use crate::item::{
     CreatorLevel, ItemCard, ItemId, ItemTitle, RelatedItem, RelationKind, SubscriptionLevel,
 };
@@ -19,7 +19,7 @@ use crate::status::StatusName;
 use crate::text::{multi_line, single_line, validated_string};
 use crate::time::Timestamp;
 use crate::urgency::{RecipientRole, Urgency};
-use crate::wait::ResolvedWaitAnswer;
+use crate::wait::{ResolvedWaitAnswer, WaitClearKind};
 
 mod system_sender {
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -115,6 +115,9 @@ pub enum Topic {
     DepsCleared,
     /// An item began or stopped waiting on an agent.
     WaitingOn,
+    /// A new or reactivated wait expects a response from this recipient.
+    #[cfg_attr(feature = "json-schema", schemars(skip))]
+    WaitRequested,
     /// An agent was added as a subscriber.
     Subscribe,
     /// An agent was automatically added to a board.
@@ -171,6 +174,7 @@ impl Topic {
             Self::Owner => "owner",
             Self::DepsCleared => "deps_cleared",
             Self::WaitingOn => "waiting_on",
+            Self::WaitRequested => "wait_requested",
             Self::Subscribe => "subscribe",
             Self::Mentioned => "mentioned",
             Self::ItemCreated => "item_created",
@@ -218,6 +222,9 @@ pub struct MessageRef {
     /// with no control characters.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub channel: Option<String>,
+    /// Wait id associated with a wait notification, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait: Option<WaitId>,
 }
 
 impl MessageRef {
@@ -362,6 +369,10 @@ pub enum MessageRemovalReason {
     tag = "kind",
     content = "data",
     rename_all = "snake_case"
+)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "MessageReceived is the common inbox event"
 )]
 pub enum InboxEventBody {
     /// A batch exhausted retries or was permanently refused.
@@ -1149,20 +1160,32 @@ pub fn notifications(change: NotificationChange<'_>) -> Vec<Notification> {
                 );
             }
 
-            if let Some(previous_wait) =
-                changes
-                    .as_deref()
-                    .unwrap_or_default()
-                    .iter()
-                    .find_map(|change| match change {
-                        ItemChange::WaitingOn {
-                            from: Some(previous),
-                            to: None,
-                            ..
-                        } => Some(previous),
-                        _ => None,
-                    })
-            {
+            for item_change in changes.as_deref().unwrap_or_default() {
+                let ItemChange::WaitingOn {
+                    from: Some(previous_wait),
+                    to: None,
+                    ..
+                } = item_change
+                else {
+                    continue;
+                };
+                let reference = wait_reference(
+                    change.board.id,
+                    item.id,
+                    None,
+                    change.seq,
+                    previous_wait.wait_id,
+                );
+                let body = match previous_wait.asker.as_ref() {
+                    Some(asker) if Some(asker.id) != change.actor => format!(
+                        "@{} cleared the wait for @{}. Asked by @{}.",
+                        change.actor_name, previous_wait.agent.name, asker.name
+                    ),
+                    _ => format!(
+                        "@{} cleared the wait for @{}.",
+                        change.actor_name, previous_wait.agent.name
+                    ),
+                };
                 let recipients = filter_recipients(&change, [previous_wait.agent.id]);
                 push_notifications(
                     &mut out,
@@ -1174,12 +1197,31 @@ pub fn notifications(change: NotificationChange<'_>) -> Vec<Notification> {
                     ),
                     Topic::WaitingOn,
                     &item_subject(&change.board.slug, item, "No longer waiting on you"),
-                    &format!(
-                        "@{} cleared the wait for @{}.",
-                        change.actor_name, previous_wait.agent.name
-                    ),
-                    &item_reference(change.board.id, item.id, None, change.seq),
+                    &body,
+                    &reference,
                 );
+                if let Some(asker) = previous_wait.asker.as_ref()
+                    && asker.id != previous_wait.agent.id
+                {
+                    let asker_recipients = filter_recipients(&change, [asker.id]);
+                    push_notifications(
+                        &mut out,
+                        targets(
+                            &change,
+                            Topic::WaitingOn,
+                            asker_recipients,
+                            Roles::All(RecipientRole::Asker),
+                        ),
+                        Topic::WaitingOn,
+                        &item_subject(
+                            &change.board.slug,
+                            item,
+                            &format!("No longer waiting on @{}", previous_wait.agent.name),
+                        ),
+                        &body,
+                        &reference,
+                    );
+                }
             }
         }
         EventBody::ItemBoardChanged {
@@ -1302,30 +1344,23 @@ pub fn notifications(change: NotificationChange<'_>) -> Vec<Notification> {
             }
         }
         EventBody::ItemUpdated { item, changes, .. } if item.board_id == change.board.id => {
-            if let Some((from, to, comment, reactivated, target_expired)) = changes
-                .as_deref()
-                .unwrap_or_default()
-                .iter()
-                .find_map(|change| match change {
-                    crate::ItemChange::WaitingOn {
-                        from,
-                        to,
-                        comment,
-                        reactivated,
-                        target_expired,
-                        ..
-                    } => Some((
-                        from.as_ref(),
-                        to.as_ref(),
-                        comment,
-                        *reactivated,
-                        *target_expired,
-                    )),
-                    _ => None,
-                })
-            {
-                if target_expired {
-                    if let Some(snapshot) = to.or(from)
+            for item_change in changes.as_deref().unwrap_or_default() {
+                let crate::ItemChange::WaitingOn {
+                    from,
+                    to,
+                    comment,
+                    answers,
+                    reactivated,
+                    target_expired,
+                    clear_kind,
+                    forced,
+                    reason,
+                } = item_change
+                else {
+                    continue;
+                };
+                if *target_expired {
+                    if let Some(snapshot) = to.as_ref().or(from.as_ref())
                         && let Some(asker) = snapshot.asker.as_ref()
                     {
                         let recipients = filter_recipients(&change, [asker.id]);
@@ -1343,23 +1378,41 @@ pub fn notifications(change: NotificationChange<'_>) -> Vec<Notification> {
                                 "@{} cannot answer the wait on {}#{}: its credential expired. Ask another agent or clear the wait.",
                                 snapshot.agent.name, change.board.slug, item.number
                             ),
-                            &item_reference(change.board.id, item.id, None, change.seq),
+                            &wait_reference(
+                                change.board.id,
+                                item.id,
+                                None,
+                                change.seq,
+                                snapshot.wait_id,
+                            ),
                         );
                     }
-                    return out;
+                    continue;
                 }
-                if let Some(target) = to {
-                    let previous_target =
-                        from.filter(|previous| previous.agent.id != target.agent.id);
+                if let Some(target) = to.as_ref() {
+                    let previous_target = from
+                        .as_ref()
+                        .filter(|previous| previous.agent.id != target.agent.id);
                     let recipients =
                         item_recipients(&change, Some(target.agent.id), SubscriptionFloor::Status);
-                    let waiting_for = format!("Waiting on @{}", target.agent.name);
-                    if !(reactivated && change.actor == Some(target.agent.id)) {
+                    let reference =
+                        wait_reference(change.board.id, item.id, None, change.seq, target.wait_id);
+                    let waiting_for_you = match target.asker.as_ref() {
+                        Some(asker) => format!("Waiting on you (from @{})", asker.name),
+                        None => "Waiting on you".to_owned(),
+                    };
+                    let waiting_for = match target.asker.as_ref() {
+                        Some(asker) => {
+                            format!("Waiting on @{} (from @{})", target.agent.name, asker.name)
+                        }
+                        None => format!("Waiting on @{}", target.agent.name),
+                    };
+                    if !(*reactivated && change.actor == Some(target.agent.id)) {
                         push_notifications(
                             &mut out,
                             targets(
                                 &change,
-                                Topic::WaitingOn,
+                                Topic::WaitRequested,
                                 recipients
                                     .iter()
                                     .copied()
@@ -1367,10 +1420,10 @@ pub fn notifications(change: NotificationChange<'_>) -> Vec<Notification> {
                                     .collect(),
                                 Roles::All(RecipientRole::WaitedOn),
                             ),
-                            Topic::WaitingOn,
-                            &item_subject(&change.board.slug, item, "Waiting on you"),
+                            Topic::WaitRequested,
+                            &item_subject(&change.board.slug, item, &waiting_for_you),
                             &target.question,
-                            &item_reference(change.board.id, item.id, None, change.seq),
+                            &reference,
                         );
                     }
                     push_notifications(
@@ -1391,7 +1444,7 @@ pub fn notifications(change: NotificationChange<'_>) -> Vec<Notification> {
                         Topic::WaitingOn,
                         &item_subject(&change.board.slug, item, &waiting_for),
                         &target.question,
-                        &item_reference(change.board.id, item.id, None, change.seq),
+                        &reference,
                     );
                     if let Some(previous) = previous_target {
                         let recipients = item_recipients(
@@ -1417,10 +1470,16 @@ pub fn notifications(change: NotificationChange<'_>) -> Vec<Notification> {
                             Topic::WaitingOn,
                             &item_subject(&change.board.slug, item, "No longer waiting on you"),
                             &body,
-                            &item_reference(change.board.id, item.id, None, change.seq),
+                            &wait_reference(
+                                change.board.id,
+                                item.id,
+                                None,
+                                change.seq,
+                                previous.wait_id,
+                            ),
                         );
                     }
-                } else if let Some(previous) = from {
+                } else if let Some(previous) = from.as_ref() {
                     let mut recipients = item_recipients(
                         &change,
                         Some(previous.agent.id),
@@ -1435,37 +1494,68 @@ pub fn notifications(change: NotificationChange<'_>) -> Vec<Notification> {
                         recipients.sort_unstable();
                         recipients.dedup();
                     }
-                    let body = if comment.is_some() {
+                    let asker_suffix = previous
+                        .asker
+                        .as_ref()
+                        .map(|agent| format!(" Asked by @{}.", agent.name))
+                        .unwrap_or_default();
+                    let is_forced = *forced || *clear_kind == Some(WaitClearKind::Forced);
+                    let body = if is_forced {
+                        let mut text = format!(
+                            "@{} deliberately cleared the wait for @{}.{asker_suffix}",
+                            change.actor_name, previous.agent.name
+                        );
+                        if let Some(reason_text) = reason.as_deref() {
+                            text.push_str("\n\nReason: ");
+                            text.push_str(reason_text);
+                        }
+                        text
+                    } else if *clear_kind == Some(WaitClearKind::Withdrawn) {
                         format!(
-                            "@{} answered the question for @{} by comment.",
+                            "@{} withdrew the wait for @{}.{asker_suffix}",
+                            change.actor_name, previous.agent.name
+                        )
+                    } else if comment.is_some() {
+                        format!(
+                            "@{} answered the question for @{} by comment.{asker_suffix}",
                             change.actor_name, previous.agent.name
                         )
                     } else {
                         format!(
-                            "@{} cleared the wait for @{} explicitly.",
+                            "@{} cleared the wait for @{} explicitly.{asker_suffix}",
                             change.actor_name, previous.agent.name
                         )
                     };
-                    let subject = item_subject(
-                        &change.board.slug,
-                        item,
-                        &format!("No longer waiting on @{}", previous.agent.name),
-                    );
-                    let reference = item_reference(change.board.id, item.id, None, change.seq);
-                    let answers = match change.event {
-                        EventBody::ItemUpdated { changes, .. } => changes
-                            .as_deref()
-                            .unwrap_or_default()
-                            .iter()
-                            .find_map(|change| match change {
-                                crate::ItemChange::WaitingOn {
-                                    answers: Some(answers),
-                                    ..
-                                } => Some(answers.to_vec()),
-                                _ => None,
-                            }),
-                        _ => None,
+                    let default_subject = if is_forced {
+                        item_subject(
+                            &change.board.slug,
+                            item,
+                            &format!(
+                                "Wait on @{} cleared by @{}",
+                                previous.agent.name, change.actor_name
+                            ),
+                        )
+                    } else {
+                        item_subject(
+                            &change.board.slug,
+                            item,
+                            &format!("No longer waiting on @{}", previous.agent.name),
+                        )
                     };
+                    let waited_on_subject =
+                        if is_forced || *clear_kind == Some(WaitClearKind::Withdrawn) {
+                            item_subject(&change.board.slug, item, "No longer waiting on you")
+                        } else {
+                            default_subject.clone()
+                        };
+                    let reference = wait_reference(
+                        change.board.id,
+                        item.id,
+                        None,
+                        change.seq,
+                        previous.wait_id,
+                    );
+                    let answers_vec = answers.as_ref().map(|items| items.to_vec());
                     let asker_roles = asker.map(|asker| (asker, RecipientRole::Asker));
                     let waited_on = [(previous.agent.id, RecipientRole::WaitedOn)];
                     let explicit: Vec<_> = waited_on.into_iter().chain(asker_roles).collect();
@@ -1475,18 +1565,23 @@ pub fn notifications(change: NotificationChange<'_>) -> Vec<Notification> {
                         recipients,
                         Roles::Item(&explicit),
                     ) {
-                        let mut notification = notification(
+                        let subject = if recipient == previous.agent.id {
+                            &waited_on_subject
+                        } else {
+                            &default_subject
+                        };
+                        let mut notice = notification(
                             recipient,
                             role,
                             Topic::WaitingOn,
-                            &subject,
+                            subject,
                             &body,
                             &reference,
                         );
                         if Some(recipient) == asker {
-                            notification.answers.clone_from(&answers);
+                            notice.answers.clone_from(&answers_vec);
                         }
-                        out.push(notification);
+                        out.push(notice);
                     }
                 }
             }
@@ -2086,11 +2181,22 @@ fn item_reference(
     comment: Option<CommentId>,
     seq: Seq,
 ) -> MessageRef {
+    wait_reference(board, item, comment, seq, None)
+}
+
+fn wait_reference(
+    board: BoardId,
+    item: ItemId,
+    comment: Option<CommentId>,
+    seq: Seq,
+    wait: Option<WaitId>,
+) -> MessageRef {
     MessageRef {
         board: Some(board),
         item: Some(item),
         comment,
         seq: Some(seq),
+        wait,
         ..MessageRef::default()
     }
 }
@@ -2201,6 +2307,7 @@ mod tests {
             waiting_questions: None,
             wait_id: None,
             waiting_since: None,
+            waits: Vec::new(),
             status_category: None,
             rank: Rank::first(),
             owner,
@@ -2659,6 +2766,9 @@ mod tests {
                 answers: None,
                 reactivated: false,
                 target_expired: false,
+                clear_kind: None,
+                forced: false,
+                reason: None,
             }]),
             dependency_recount_boards: Vec::new(),
         };
@@ -2716,6 +2826,9 @@ mod tests {
                 answers: None,
                 reactivated: true,
                 target_expired: false,
+                clear_kind: None,
+                forced: false,
+                reason: None,
             }]),
             dependency_recount_boards: Vec::new(),
         };
@@ -2831,6 +2944,9 @@ mod tests {
                     answers: None,
                     reactivated: false,
                     target_expired: true,
+                    clear_kind: None,
+                    forced: false,
+                    reason: None,
                 }]),
                 dependency_recount_boards: Vec::new(),
             };
@@ -2886,6 +3002,9 @@ mod tests {
                 answers: None,
                 reactivated: false,
                 target_expired: true,
+                clear_kind: None,
+                forced: false,
+                reason: None,
             }]),
             dependency_recount_boards: Vec::new(),
         };
@@ -2959,6 +3078,7 @@ mod tests {
             Topic::Owner,
             Topic::DepsCleared,
             Topic::WaitingOn,
+            Topic::WaitRequested,
             Topic::Subscribe,
             Topic::Duplicate,
             Topic::Board,

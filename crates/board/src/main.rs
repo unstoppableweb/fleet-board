@@ -996,6 +996,9 @@ async fn latest_wait(
         .call::<rpc::GetWaitMethod>(rpc::GetWaitParams {
             item: ItemRef::Id(item_id),
             kind: Some(ItemKind::Task),
+            wait: None,
+            agent: None,
+            asker: None,
         })
         .await?;
     let Some(wait) = latest.wait else {
@@ -1809,6 +1812,7 @@ async fn dispatch(app: &App, client: &Client, command: Command) -> Result<(Value
                     if_version,
                     if_owner: owner_precondition(client, owner_guard).await?,
                     mentions_members_only,
+                    clear_wait: None,
                 };
                 (
                     serde_json::to_value(add_comment(client, params).await?)?,
@@ -2788,6 +2792,10 @@ async fn item_command(
                     item,
                     kind: Some(kind),
                     wait,
+                    agent: None,
+                    asker: None,
+                    force: false,
+                    reason: None,
                     if_version,
                     if_owner: None,
                 };
@@ -2823,6 +2831,7 @@ async fn item_command(
                             agent,
                             question,
                             questions,
+                            replace_wait: None,
                             if_version: None,
                             if_owner: None,
                         },

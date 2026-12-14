@@ -86,6 +86,12 @@ pub const MAX_COMMENT_REVISIONS: usize = 20;
 pub const MAX_REACTION_AGENTS_SHOWN: usize = 100;
 /// Largest rendered legacy wait question or structured wait group, in bytes.
 pub const MAX_WAITING_QUESTION_BYTES: usize = 16 * 1024;
+/// Most active waits allowed on one item.
+pub const MAX_ACTIVE_WAITS_PER_ITEM: usize = 32;
+/// Longest wait question preview carried on an item card, in Unicode characters.
+pub const MAX_WAIT_PREVIEW_CHARS: usize = 500;
+/// Longest optional reason on a deliberate wait clear, in Unicode characters.
+pub const MAX_WAIT_CLEAR_REASON_CHARS: usize = 500;
 /// Number of structured questions in one wait group.
 pub const MAX_WAIT_QUESTIONS: usize = 10;
 /// Longest structured wait question id, in ASCII bytes.

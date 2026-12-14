@@ -216,7 +216,8 @@ const fn notice_urgency(
             | R::Escalation
             | R::Direct => Urgency::Digest,
         },
-        Topic::DepsCleared
+        Topic::WaitRequested
+        | Topic::DepsCleared
         | Topic::Mentioned
         | Topic::MemberRemoved
         | Topic::DeliveryDegraded
@@ -496,12 +497,13 @@ mod tests {
     ];
 
     /// Every topic. `topic_list_is_complete` fails when one is missing.
-    const TOPICS: [Topic; 21] = [
+    const TOPICS: [Topic; 22] = [
         Topic::Comment,
         Topic::Status,
         Topic::Owner,
         Topic::DepsCleared,
         Topic::WaitingOn,
+        Topic::WaitRequested,
         Topic::Subscribe,
         Topic::BoardJoined,
         Topic::InstructionsChanged,
@@ -643,6 +645,22 @@ mod tests {
                 Digest,
             ),
             // Always immediate.
+            (
+                Some(Topic::WaitRequested),
+                Notification,
+                R::WaitedOn,
+                false,
+                false,
+                Immediate,
+            ),
+            (
+                Some(Topic::WaitRequested),
+                Notification,
+                R::Subscriber,
+                false,
+                false,
+                Immediate,
+            ),
             (
                 Some(Topic::DepsCleared),
                 Notification,
