@@ -54,6 +54,7 @@ const CreateItemForm = lazyPanel(() => import("./CreateItemForm").then((m) => m.
 export const ItemPanel = lazyPanel(() => import("./ItemPanel").then((m) => m.ItemPanel), "the item");
 /** The Markdown renderer (parser and DOM builder), loaded when instructions first show: it isn't needed for the first paint. */
 const Markdown = lazyPanel(() => import("./Markdown").then((m) => m.Markdown), "the instructions");
+const NoMatches = lazyPanel(() => import("./NoMatches").then((m) => m.NoMatches), "the filter summary");
 
 const CATEGORY_NAME: Record<string, string> = { backlog: "Backlog", queued: "Queued", active: "Active", review: "Review", blocked: "Blocked", done: "Done" };
 
@@ -822,25 +823,6 @@ export function BoardView(props: {
     loaded() && !deleted() && !unavailable() && !settingsOpen() && (filtersActive(filters()) || !!queryFilter()) &&
     columnIds().length > 0 && columnIds().every((c) => c.empty())
   );
-  const noMatchesText = (): string => {
-    const p: string[] = [];
-    const add = (k: string, v?: string, q = true): void => {
-      if (!v) return;
-      const safe = redactText(v);
-      p.push(q ? `${k} “${safe}”` : `${k} ${safe}`);
-    };
-    if (queryFilter()) add("search", query().trim());
-    if (labelFilter()) {
-      view.labels();
-      add("label", store.label(labelFilter())?.name);
-    }
-    add("project", projectFilter() === "none" ? "No project" : projectOptions().find((x) => x.id === projectFilter())?.title);
-    add("category", CATEGORY_NAME[categoryFilter()], false);
-    add("PR", prFilter() ? prFilterText().trim() : undefined, false);
-    if (ownerActivity && staleFilter() > 0) add("stale", STALE_OPTIONS.find((o) => o.ms === staleFilter())?.label, false);
-    const s = p.join(", ");
-    return redactText(s ? `${s[0]!.toUpperCase()}${s.slice(1)} ${p.length === 1 ? "hides" : "hide"} every ${noun}.` : `Current filters hide every ${noun}.`);
-  };
 
   // The header's panel toggles, shared by the inline buttons and the ⋯ menu's rows.
   const toggleInstructions = (): void => {
@@ -1158,12 +1140,17 @@ export function BoardView(props: {
         )}
       </Show>
       <Show when={noMatches()}>
-        <div class="board-empty" role="status" data-testid="no-matches" inert={pageOpen()}>
-          <span class="board-empty-text"><strong>No matches.</strong> {noMatchesText()}</span>
-          <Button variant="link" size="sm" testid="no-matches-clear" onClick={clearFilters}>
-            Clear filters
-          </Button>
-        </div>
+        <NoMatches
+          noun={noun}
+          inert={pageOpen()}
+          query={queryFilter() ? query().trim() : undefined}
+          label={labelFilter() ? (view.labels(), store.label(labelFilter())?.name) : undefined}
+          project={projectFilter() === "none" ? "No project" : projectOptions().find((x) => x.id === projectFilter())?.title}
+          category={CATEGORY_NAME[categoryFilter()]}
+          pr={prFilter() ? prFilterText().trim() : undefined}
+          stale={ownerActivity && staleFilter() > 0 ? STALE_OPTIONS.find((o) => o.ms === staleFilter())?.label : undefined}
+          onClear={clearFilters}
+        />
       </Show>
       <main
         class="board"
