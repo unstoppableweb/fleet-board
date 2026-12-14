@@ -644,8 +644,10 @@ fn touch_once(
 
 impl PgStore {
     /// The page budget of a hosted event read and its scan: a scan past
-    /// hidden events returns what it has at half of the budget.
-    fn scan(&self, member: board_core::AgentId) -> (Duration, items::Scan) {
+    /// hidden events returns what it has at half of the budget. The lease
+    /// starts its deadline after this time, so a scan that stops has at
+    /// least half of the budget to deliver its page before that deadline.
+    pub(super) fn scan(&self, member: board_core::AgentId) -> (Duration, items::Scan) {
         let budget = Duration::from_millis(board_core::limits::QUERY_PAGE_BUDGET_MS);
         let stop = std::time::Instant::now() + budget / 2;
         let scans = Arc::clone(&self.scans);

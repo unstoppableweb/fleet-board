@@ -218,13 +218,8 @@ pub(in crate::store) fn move_item_board(
     let source: Board = m.c.data("boards", detail.card.board_id, "board")?;
     check_access(m, &detail.card, &source, to_board)?;
     precondition(&detail.card, pre)?;
-    let children: i64 = col(
-        &m.c.row(
-            "SELECT count(*) FROM @.items WHERE parent_id=$1",
-            &[&id.to_string()],
-        )?,
-        0,
-    )?;
+    let sql = "SELECT count(*) FROM @.items WHERE parent_id=$1";
+    let children: i64 = col(&m.c.row(sql, &[&id.to_string()])?, 0)?;
     if children > 0 {
         return Err(StoreError::Conflict(ConflictReason::HasChildren {
             count: unsigned(children)?,
@@ -271,13 +266,8 @@ pub(in crate::store) fn move_item_board(
         join(m, to_board, agent, true)?;
         joined.push(board_core::AgentRef::from(&record));
     }
-    let number = unsigned(col(
-        &m.c.row(
-            "UPDATE @.boards SET next_number=next_number+1 WHERE id=$1 RETURNING next_number-1",
-            &[&to_board.to_string()],
-        )?,
-        0,
-    )?)?;
+    let sql = "UPDATE @.boards SET next_number=next_number+1 WHERE id=$1 RETURNING next_number-1";
+    let number = unsigned(col(&m.c.row(sql, &[&to_board.to_string()])?, 0)?)?;
     let (item_text, source_text) = (id.to_string(), source.id.to_string());
     m.c.exec(
         "INSERT INTO @.item_aliases(board_id,number,item_id) VALUES($1,$2,$3)",

@@ -264,18 +264,10 @@ pub(super) fn clear_duplicate(
         &[&t.card.id.to_string()],
     )?;
     t.card.duplicate_of = None;
-    let removed = vec![relation(own, RelationKind::DuplicatedBy)];
-    changed_relations(
-        m,
-        canonical,
-        (Vec::new(), removed),
-        Why::Reopened,
-        (true, false),
-    )?;
-    Ok(Some(ClearedRelation {
-        canonical: canonical_item,
-        repointed: record.repointed,
-    }))
+    let removed = (Vec::new(), vec![relation(own, RelationKind::DuplicatedBy)]);
+    changed_relations(m, canonical, removed, Why::Reopened, (true, false))?;
+    #[rustfmt::skip]
+    return Ok(Some(ClearedRelation { canonical: canonical_item, repointed: record.repointed }));
 }
 
 /// The changes of a transition, with the relation that it cleared.
@@ -285,18 +277,13 @@ pub(super) fn transition_changes(
 ) -> Option<Vec<ItemChange>> {
     let mut changes = changes.unwrap_or_default();
     if let Some(cleared) = cleared {
-        changes.push(ItemChange::Relations {
-            added: Vec::new(),
-            removed: vec![relation(
-                cleared.canonical.clone(),
-                RelationKind::Duplicates,
-            )],
-            repointed: cleared
-                .repointed
-                .iter()
-                .map(|t| t.dependent.clone())
-                .collect(),
-        });
+        let removed = vec![relation(
+            cleared.canonical.clone(),
+            RelationKind::Duplicates,
+        )];
+        let repointed = cleared.repointed.iter().map(|t| t.dependent.clone());
+        #[rustfmt::skip]
+        changes.push(ItemChange::Relations { added: Vec::new(), removed, repointed: repointed.collect() });
     }
     (!changes.is_empty()).then_some(changes)
 }
@@ -595,25 +582,12 @@ pub(in crate::store) fn mark_duplicate(
         changed(m, &mut t, false)?;
         let child_ref = related_item(&mut m.c, *child)?;
         child_refs.push(child_ref.clone());
-        let (to, from) = (
-            relation(new_ref.clone(), RelationKind::Duplicates),
-            relation(previous, RelationKind::Duplicates),
-        );
-        changed_relations(
-            m,
-            *child,
-            (vec![to], vec![from]),
-            Why::Repointed,
-            (true, true),
-        )?;
+        let to = vec![relation(new_ref.clone(), RelationKind::Duplicates)];
+        let moved = (to, vec![relation(previous, RelationKind::Duplicates)]);
+        changed_relations(m, *child, moved, Why::Repointed, (true, true))?;
         let by = relation(child_ref, RelationKind::DuplicatedBy);
-        changed_relations(
-            m,
-            id,
-            (Vec::new(), vec![by.clone()]),
-            Why::Repointed,
-            (true, false),
-        )?;
+        let left = (Vec::new(), vec![by.clone()]);
+        changed_relations(m, id, left, Why::Repointed, (true, false))?;
         changed_relations(m, of, (vec![by], Vec::new()), Why::Repointed, (true, false))?;
     }
     if old_id != Some(of) {
@@ -636,11 +610,7 @@ pub(in crate::store) fn mark_duplicate(
     let old_owner = card.owner.take();
     (card.claimed_at, card.owner_active_at) = (None, None);
     super::waits::clear(card);
-    card.duplicate_of = Some(DuplicateOf {
-        id: of,
-        board_id: canonical.card.board_id,
-        number: canonical.card.number,
-    });
+    card.duplicate_of = Some(pointer(&new_ref));
     card.subscriber_count = u64::try_from(card.subscriber_ids.len()).map_err(invalid)?;
     if old_card != duplicate.card {
         changed(m, &mut duplicate, false)?;
@@ -654,11 +624,9 @@ pub(in crate::store) fn mark_duplicate(
         copy_subscribers(m, &duplicate, &mut canonical, old_owner.as_ref())?;
     let mut changes =
         status_change(&mut m.c, old_card.status_id, duplicate.card.status_id)?.unwrap_or_default();
-    if old_owner.is_some() {
-        changes.push(ItemChange::Owner {
-            from: old_owner.clone(),
-            to: None,
-        });
+    if let Some(owner) = &old_owner {
+        let from = Some(owner.clone());
+        changes.push(ItemChange::Owner { from, to: None });
     }
     if old_ref.as_ref().is_none_or(|old| old.id != new_ref.id) || !child_refs.is_empty() {
         let mut removed: Vec<_> = old_ref

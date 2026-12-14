@@ -247,13 +247,12 @@ pub(in crate::store) fn visible(
             .stop
             .saturating_duration_since(Instant::now())
             .as_millis();
-        if examined.is_some() {
-            if left == 0 {
-                return Ok((kept, examined));
-            }
-            c.exec(&format!("SET LOCAL statement_timeout = {left}"), &[])?;
+        if examined.is_some() && left == 0 {
+            return Ok((kept, examined));
         }
-        let batch = read(c, examined).and_then(|batch| {
+        let limit = format!("SET LOCAL statement_timeout = {left}");
+        let limited = examined.map_or(Ok(0), |_| c.exec(&limit, &[]));
+        let batch = limited.and_then(|_| read(c, examined)).and_then(|batch| {
             let boards: Vec<_> = batch.iter().flat_map(Event::board_scope).collect();
             grants.load(c, &boards).map(|()| batch)
         });

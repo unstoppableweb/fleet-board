@@ -218,11 +218,8 @@ fn bind_item(
     Ok(())
 }
 
-/// Whether `member` holds `board`, when there is one.
-fn holds(c: &mut Conn<'_, '_>, member: AgentId, board: Option<&str>) -> Result<bool> {
-    let Some(board) = board else {
-        return Ok(true);
-    };
+/// Whether `member` holds `board`.
+fn holds(c: &mut Conn<'_, '_>, member: AgentId, board: &str) -> Result<bool> {
     match ops::require_member(c, board.parse().map_err(invalid)?, member) {
         Ok(()) => Ok(true),
         Err(StoreError::Conflict(ConflictReason::NotAMember { .. })) => Ok(false),
@@ -230,29 +227,48 @@ fn holds(c: &mut Conn<'_, '_>, member: AgentId, board: Option<&str>) -> Result<b
     }
 }
 
-/// Whether `member` holds the board that a reference records and the
-/// current board of the item that it names.
-fn shown(
+/// The item references of a result: a key, and the paths of the board
+/// that it records and of the item that it names.
+type Refs<'a> = &'a [(&'a str, (&'a str, &'a str))];
+
+/// Sets each reference of `refs` to null when `member` does not hold the
+/// board that it records or the current board of its item.
+fn keep(
     c: &mut Conn<'_, '_>,
     member: AgentId,
-    reference: &Value,
-    (board, id): (&str, &str),
-) -> Result<bool> {
-    let Some(item) = reference.pointer(id).and_then(Value::as_str) else {
-        return Ok(true);
-    };
-    let Some(row) = c.opt("SELECT board_id FROM @.items WHERE id=$1", &[&item])? else {
-        return Ok(false);
-    };
-    let recorded = reference.pointer(board).and_then(Value::as_str);
-    Ok(holds(c, member, recorded)? && holds(c, member, Some(col(&row, 0)?))?)
+    map: &mut serde_json::Map<String, Value>,
+    refs: Refs<'_>,
+) -> Result<()> {
+    for &(key, (board, id)) in refs {
+        let Some(item) = map
+            .get(key)
+            .and_then(|r| r.pointer(id))
+            .and_then(Value::as_str)
+        else {
+            continue;
+        };
+        let recorded = map[key]
+            .pointer(board)
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let row = c.opt("SELECT board_id FROM @.items WHERE id=$1", &[&item])?;
+        let current = row.map(|row| col::<String>(&row, 0)).transpose()?;
+        let mut shown = current.is_some();
+        for board in recorded.iter().chain(&current) {
+            shown = shown && holds(c, member, board)?;
+        }
+        if !shown {
+            map.insert(key.into(), Value::Null);
+        }
+    }
+    Ok(())
 }
 
 /// Drops what a hosted result names outside the member's grants, as the
-/// SQLite gate does: a card takes the canonical of the live item, and a
-/// canonical, a cleared duplicate relation or a cleared project or parent
-/// is dropped when the member does not hold its recorded board or the
-/// current board of its item.
+/// SQLite gate does: a card takes the canonical of the live item, and its
+/// canonical and parent, a cleared duplicate relation and the cleared
+/// project and parent of a board move are dropped when the member does
+/// not hold the board that they record or the current board of their item.
 pub(crate) fn project(c: &mut Conn<'_, '_>, member: AgentId, value: &mut Value) -> Result<()> {
     match value {
         Value::Array(values) => values.iter_mut().try_for_each(|v| project(c, member, v)),
@@ -261,28 +277,34 @@ pub(crate) fn project(c: &mut Conn<'_, '_>, member: AgentId, value: &mut Value) 
                 .get("id")
                 .and_then(Value::as_str)
                 .filter(|_| map.contains_key("status_id"));
+            let card = card.map(str::to_owned);
             let sql = "SELECT (card::jsonb->'duplicate_of')::text FROM @.items WHERE id=$1";
             if let Some(row) = card
-                .map(str::to_owned)
-                .map(|id| c.opt(sql, &[&id]))
+                .as_ref()
+                .map(|id| c.opt(sql, &[id]))
                 .transpose()?
                 .flatten()
             {
                 let live: Option<String> = col(&row, 0)?;
                 let live = live.map(|text| decode(&text)).transpose()?;
                 map.insert("duplicate_of".into(), live.unwrap_or(Value::Null));
+                keep(c, member, map, &[("parent_id", ("/-", ""))])?;
             }
-            for (key, paths) in [
+            let refs = [
                 ("duplicate_of", ("/board_id", "/id")),
                 ("cleared_relation", ("/canonical/board_id", "/canonical/id")),
-                ("project", ("/board/id", "/id")),
-                ("parent", ("/board/id", "/id")),
-            ] {
-                if let Some(reference) = map.get(key)
-                    && !shown(c, member, reference, paths)?
-                {
-                    map.insert(key.into(), Value::Null);
-                }
+            ];
+            keep(c, member, map, &refs)?;
+            if let Some(Value::Object(cleared)) = map.get_mut("cleared") {
+                keep(
+                    c,
+                    member,
+                    cleared,
+                    &[
+                        ("project", ("/board/id", "/id")),
+                        ("parent", ("/board/id", "/id")),
+                    ],
+                )?;
             }
             map.values_mut().try_for_each(|v| project(c, member, v))
         }

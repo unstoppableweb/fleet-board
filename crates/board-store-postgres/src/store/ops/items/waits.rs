@@ -195,6 +195,8 @@ pub(super) struct Ended {
     answered: bool,
     at: Timestamp,
     comment: Option<board_core::CommentId>,
+    /// The boards that the ending event names.
+    boards: Vec<board_core::BoardId>,
 }
 
 /// The newest wait change in the newest `WAIT_LOOKUP_EVENTS` events of an
@@ -249,13 +251,9 @@ fn ended(c: &mut Conn<'_, '_>, item: ItemId, member: Option<AgentId>) -> Result<
         return Ok(None);
     };
     let (snapshot, comment, answered) = (snapshot.clone(), *comment, answers.is_some());
-    Ok(snapshot.wait_id.map(|wait_id| Ended {
-        snapshot,
-        wait_id,
-        answered,
-        at: found.at,
-        comment,
-    }))
+    let boards = found.board_scope();
+    #[rustfmt::skip]
+    return Ok(snapshot.wait_id.map(|wait_id| Ended { snapshot, wait_id, answered, at: found.at, comment, boards }));
 }
 
 /// The latest wait of an item.
@@ -384,8 +382,10 @@ pub(in crate::store) fn reactivate_wait(
         return Ok(t.card);
     }
     let member = hosted(m);
+    // A wait that ended on another board does not come back on this one.
     let ended = ended(&mut m.c, id, member)?.ok_or_else(gone)?;
-    if ended.answered || expected.is_some_and(|w| w != ended.wait_id) {
+    let elsewhere = ended.boards.iter().any(|b| *b != t.card.board_id);
+    if ended.answered || elsewhere || expected.is_some_and(|w| w != ended.wait_id) {
         return Err(gone());
     }
     if refused(m, Some(&ended.snapshot), &t.card)? {
@@ -431,7 +431,13 @@ pub(in crate::store) fn answer_wait(
     let no_group = || invalid("this wait does not have a structured question group");
     let (wait, wait_id) = match &t.card.waiting_on {
         None => match ended(&mut m.c, id, member)? {
-            Some(e) if e.wait_id == expected && !e.answered && t.card.duplicate_of.is_none() => {
+            // A wait that ended on another board is not answered on this one.
+            Some(e)
+                if e.wait_id == expected
+                    && !e.answered
+                    && t.card.duplicate_of.is_none()
+                    && e.boards.iter().all(|b| *b == t.card.board_id) =>
+            {
                 (e.snapshot, e.wait_id)
             }
             _ => return Err(gone()),
@@ -469,27 +475,33 @@ pub(in crate::store) fn answer_wait(
 }
 
 /// Writes one `target_expired` event for each active wait on an expired
-/// agent, in the order the waits began, from the stored cards: the cards,
-/// their versions and their waits do not change. A wait whose card does
-/// not read, or whose text a new wait refuses, gets no event.
+/// agent, in the order the waits began: the cards, their versions and
+/// their waits do not change. One statement reads the item ids, and one
+/// the stored card of each wait. A wait whose card does not read, whose
+/// text a new wait refuses or whose marker cannot be written (in its own
+/// savepoint) is skipped. The result counts those three classes.
 pub(in crate::store) fn mark_expired_waits(
     m: &mut Mutation<'_, '_>,
     agent: board_core::AgentId,
-) -> Result<()> {
-    let rows = m.c.rows(
-        "SELECT i.card,b.slug FROM @.items i JOIN @.boards b ON b.id=i.board_id \
-         WHERE i.waiting_on=$1 ORDER BY i.waiting_since,i.id",
-        &[&agent.to_string()],
-    )?;
-    for row in rows {
-        let Ok(card) = crate::store::db::decode::<ItemCard>(col(&row, 0)?) else {
+) -> Result<[u64; 3]> {
+    let (mut skips, sql) = (
+        [0; 3],
+        "SELECT id FROM @.items WHERE waiting_on=$1 ORDER BY waiting_since,id",
+    );
+    for row in m.c.rows(sql, &[&agent.to_string()])? {
+        let row = m.c.row(
+            "SELECT i.card,b.slug FROM @.items i JOIN @.boards b ON b.id=i.board_id WHERE i.id=$1",
+            &[&col::<&str>(&row, 0)?],
+        )?;
+        let card = crate::store::db::decode::<ItemCard>(col(&row, 0)?).ok();
+        let Some((wait, card)) =
+            card.and_then(|c| Some((snapshot(&c).filter(|w| w.agent.id == agent)?, c)))
+        else {
+            skips[1] += 1;
             continue;
         };
-        let Some(wait) = snapshot(&card).filter(|w| w.agent.id == agent) else {
-            continue;
-        };
-        let slug: &str = col(&row, 1)?;
-        if refused_value(&card) || refused_text(slug) || refused_text(m.ctx.actor.name()) {
+        if refused_value(&card) || refused_text(col(&row, 1)?) || refused_text(m.ctx.actor.name()) {
+            skips[0] += 1;
             continue;
         }
         #[rustfmt::skip]
@@ -497,14 +509,12 @@ pub(in crate::store) fn mark_expired_waits(
             from: Some(wait.clone()), to: Some(wait), comment: None, answers: None, reactivated: false,
             target_expired: true,
         };
-        // Each marker has its own savepoint: one that cannot be written is
-        // rolled back alone, and the sweep commits.
         m.c.exec("SAVEPOINT expiry_marker", &[])?;
-        let step = match emit(m, card.board_id, card.id, wait_event(&card, change)) {
-            Ok(()) => "RELEASE SAVEPOINT expiry_marker",
-            Err(_) => "ROLLBACK TO SAVEPOINT expiry_marker",
-        };
-        m.c.exec(step, &[])?;
+        if emit(m, card.board_id, card.id, wait_event(&card, change)).is_err() {
+            skips[2] += 1;
+            m.c.exec("ROLLBACK TO SAVEPOINT expiry_marker", &[])?;
+        }
+        m.c.exec("RELEASE SAVEPOINT expiry_marker", &[])?;
     }
-    Ok(())
+    Ok(skips)
 }

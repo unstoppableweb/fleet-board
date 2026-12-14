@@ -2394,13 +2394,15 @@ pub fn membership_and_watches_across_pools(new: NewFixture<'_>) -> TestResult {
 /// grants stops at its stop time, or when a statement ends at its limit,
 /// with the visible events and a private token. The token resumes past
 /// the hidden run to the older visible event and serves only its member
-/// and read. One member's tokens keep another's, and one position keeps
-/// one token.
+/// and read; under the page budget of a lease, a stopped scan delivers
+/// its page. One member's tokens keep another's, and one position keeps
+/// one token. The expiry markers of three waits count an unreadable card,
+/// a refused text and a failed marker, and the fourth wait is marked.
 #[rustfmt::skip]
 pub fn hosted_scans_resume_past_hidden_events(new: NewFixture<'_>) -> TestResult {
-    use super::ops::items::{Scan, Scans, history, visible};
-    let (_workspace, store) = workspace(new)?;
-    run(async {
+    use super::ops::items::{Scan, Scans, history, mark_expired_waits, visible};
+    let (workspace, store) = workspace(new)?;
+    let (expiring, waits) = run(async {
         let (owner, reader) = (agent(&store, "scan-owner").await?, agent(&store, "scan-reader-x").await?);
         let (oid, rid) = (owner.actor.id().ok_or("id")?, reader.actor.id().ok_or("id")?);
         let a = store.create_board(&owner, board("scan-a")?).await?.value.board.id;
@@ -2435,20 +2437,37 @@ pub fn hosted_scans_resume_past_hidden_events(new: NewFixture<'_>) -> TestResult
         assert_eq!(seen, [board_core::EventKind::ItemCreated]);
         let events = store.item_history_newest_first(item, None, PageRequest { limit: 100, after: None }).await?.items;
         let (batch, last, begun) = (events[..2].to_vec(), events[1].seq.0, Instant::now());
-        let scan = scan(rid, begun + Duration::from_millis(300));
-        let (kept, at) = store.read(move |c, _| visible(c, (Some(&scan), 1), |c, bound| match bound {
+        let (budget, scan) = store.scan(rid);
+        let (kept, at) = store.lease(Some(budget), move |c, _| visible(c, (Some(&scan), 1), |c, bound| match bound {
             None => Ok(batch.clone()),
             Some(_) => c.exec("SELECT pg_sleep(5)", &[]).map(|_| Vec::new()),
         })).await?;
-        assert!(kept.is_empty() && at == Some(last) && begun.elapsed() < Duration::from_secs(2), "{at:?}");
+        assert!(kept.is_empty() && at == Some(last) && begun.elapsed() < budget, "{at:?}");
         let (scans, position) = (Scans::default(), |n: u64| board_core::PageToken(n.to_string()));
         let token = scans.issue(rid, "read".into(), position(0))?;
         assert_eq!(scans.issue(rid, "read".into(), position(0))?, token);
-        for n in 0..200 {
-            scans.issue(oid, "read".into(), position(n))?;
-        }
+        (0..200).try_for_each(|n| scans.issue(oid, "read".into(), position(n)).map(drop))?;
         let resumed = scans.resolve(rid, "read", &PageRequest { limit: 1, after: Some(token) })?;
         assert_eq!(resumed.after, Some(position(0)));
+        let mut waits = Vec::new();
+        for _ in 0..4 {
+            let item = store.create_item(&owner, task(a)?, None).await?.value.item.id;
+            let wait = serde_json::json!({ "agent": rid, "question": "q" });
+            store.set_waiting(&owner, item, serde_json::from_value(wait)?, board_core::input::Precondition::default()).await?;
+            waits.push(item.to_string());
+        }
+        Ok((rid, waits))
+    })?;
+    let (schema, token) = (&workspace.schema, format!("bat_{}", "a".repeat(52)));
+    workspace.admin.connect(NoTls)?.batch_execute(&format!("UPDATE {schema}.items SET card='{{' WHERE id='{}'; \
+        UPDATE {schema}.items SET card=replace(card,'\"title\":\"t\"','\"title\":\"{token}\"') WHERE id='{}'; \
+        CREATE FUNCTION {schema}.fault() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.data LIKE '%{}%' THEN \
+        RAISE EXCEPTION 'fault'; END IF; RETURN NEW; END $$; \
+        CREATE TRIGGER fault BEFORE INSERT ON {schema}.events FOR EACH ROW EXECUTE FUNCTION {schema}.fault()", waits[0], waits[1], waits[2]))?;
+    run(async {
+        let marked = store.write(&admin(3), expiring, mark_expired_waits).await?;
+        assert_eq!(marked.value, [1, 1, 1]);
+        assert_eq!(marked.events.iter().map(|e| e.item.map(|i| i.to_string())).collect::<Vec<_>>(), [Some(waits[3].clone())]);
         Ok(())
     })
 }

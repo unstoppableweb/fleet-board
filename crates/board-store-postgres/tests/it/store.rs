@@ -2038,6 +2038,9 @@ mod graph {
             assert_eq!(moved.value.cleared_relation.map(|r| r.canonical.id), Some(canon));
             let (ask, wait) = (keyed(&editor, "r1-wait", "set_waiting", 2)?, || input::<SetWaiting>(json!({ "agent": oid, "question": "why?" })));
             assert!(run(eid, "set_waiting", at(d2), store.set_waiting(&ask, d2, wait()?, NONE)).await?.value.duplicate_of.is_some());
+            let child_wait = keyed(&editor, "r1-child-wait", "set_waiting", 4)?;
+            let card = run(eid, "set_waiting", at(child), store.set_waiting(&child_wait, child, wait()?, NONE)).await?.value;
+            assert_eq!(card.parent_id.map(ItemId::from), Some(parent));
             let detach = keyed(&editor, "r1-detach", "move_item_board", 3)?;
             let detached = run(eid, "move_item_board", to(child, b), store.move_item_board(&detach, child, b, None, None, None, NONE, u64::MAX)).await?;
             assert_eq!(detached.value.cleared.parent.map(|p| p.id), Some(parent));
@@ -2049,6 +2052,8 @@ mod graph {
             assert_eq!(run(eid, "set_waiting", at(d2), store.set_waiting(&ask, d2, wait()?, NONE)).await?.value.duplicate_of, None);
             let replayed = run(eid, "move_item_board", to(child, b), store.move_item_board(&detach, child, b, None, None, None, NONE, u64::MAX)).await?;
             assert!(replayed.replayed && replayed.value.cleared.parent.is_none(), "{replayed:?}");
+            let card = run(eid, "set_waiting", at(child), store.set_waiting(&child_wait, child, wait()?, NONE)).await?.value;
+            assert_eq!(card.parent_id, None);
             // A wait that ended on board A is not read or brought back by a
             // member of board B only.
             let waited_ref = ItemRef::Id(waited);
@@ -2056,6 +2061,21 @@ mod graph {
             assert!(read(eid).await?.wait.is_some() && read(rid).await?.wait.is_none());
             let refused = run(rid, "reactivate_wait", at(waited), store.reactivate_wait(&reader, waited, None, NONE)).await;
             assert!(matches!(refused, Err(StoreError::Conflict(ConflictReason::WaitCleared))), "{refused:?}");
+            // A wait that ended on board A is not answered or brought back on
+            // board B, also by a member of both boards.
+            let wait_id = read(eid).await?.wait.ok_or("wait")?.wait_id;
+            let answer = input::<AnswerWait>(json!({ "wait": wait_id, "answers": [] }))?;
+            let late = run(eid, "answer_wait", at(waited), store.answer_wait(&editor, waited, answer, NONE)).await.map(drop);
+            let back = run(eid, "reactivate_wait", at(waited), store.reactivate_wait(&editor, waited, None, NONE)).await.map(drop);
+            assert!([&late, &back].iter().all(|r| matches!(r, Err(StoreError::Conflict(ConflictReason::WaitCleared)))), "{late:?} {back:?}");
+            // An agent's parent is an agent, not an item.
+            let new = input(json!({ "name": "r1-delegate", "kind": "agent", "parent": oid }))?;
+            let delegate = store.register_agent(&local, new, board_core::TokenDigest::new([144; 32])).await?.value.id;
+            let enroll = keyed(&owner, "r1-enroll", "add_member", 6)?;
+            for _ in 0..2 {
+                let added = run(oid, "add_member", Target::AdminBoard(BoardRef::Id(a)), store.add_member(&enroll, a, AgentLookup::Id(delegate), None)).await?;
+                assert_eq!(added.value.parent.map(|p| p.id), Some(oid));
+            }
             store.remove_member(&local, c, AgentLookup::Id(eid), false).await?;
             let crossed = run(eid, "move_item_board", to(d2, b), store.move_item_board(&editor, d2, b, None, None, None, NONE, u64::MAX)).await?;
             assert_eq!(crossed.value.item.duplicate_of, None);
