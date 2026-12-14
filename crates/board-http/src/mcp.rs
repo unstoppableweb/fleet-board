@@ -32,7 +32,7 @@ use board_protocol::{
     ApiError, ErrorCode, EventEnvelope, InboxEventEnvelope, Manifest, Request, RequestBody,
     RequestMeta,
 };
-use board_store::EventFilter;
+use board_store::{EventFilter, VisibilityScope};
 use futures::StreamExt as _;
 use rmcp::model::{CancelledNotificationParam, RequestId};
 use rmcp::transport::streamable_http_server::session::never::NeverSessionManager;
@@ -885,7 +885,10 @@ async fn recheck_event_frame(
     }
     boards.sort_unstable();
     boards.dedup();
-    let watch = store.watch_event_grants(agent, &boards).await.ok()?;
+    let watch = store
+        .watch_visibility(VisibilityScope::grants(agent, &boards))
+        .await
+        .ok()?;
     if boards.is_empty()
         || store.board_memberships(agent, &boards).await.ok()?.len() == boards.len()
     {
@@ -2097,7 +2100,7 @@ impl Backend for HttpBackend {
             let watch = self
                 .board
                 .store()
-                .watch_event_grants(agent, &[])
+                .watch_visibility(VisibilityScope::grants(agent, &[]))
                 .await
                 .map_err(crate::map_store_error)?;
             let _ = self.calls.event_grants.set(watch);
@@ -2188,7 +2191,7 @@ impl Backend for HttpBackend {
                     Some(
                         self.board
                             .store()
-                            .watch_event_grants(member, &[])
+                            .watch_visibility(VisibilityScope::grants(member, &[]))
                             .await
                             .map_err(wake_error)?,
                     )

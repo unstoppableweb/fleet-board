@@ -17,8 +17,8 @@ use board_protocol::{
     delivery::{TestDeliveryOutcome, TestDeliveryResult},
 };
 use board_store::{
-    BATCH_FAILING_LIMIT_MS, ChannelProbe, DeliveryBatch, DeliveryOutcome, Store,
-    WAIT_BACKOFF_CAP_MS,
+    BATCH_FAILING_LIMIT_MS, ChannelProbe, DeliveryBatch, DeliveryOutcome, ItemVisibility, Store,
+    VisibilityScope, WAIT_BACKOFF_CAP_MS,
 };
 use std::{
     collections::{HashMap, VecDeque},
@@ -700,7 +700,9 @@ async fn deliver_batch(
                 .collect();
             items.sort_unstable();
             items.dedup();
-            let Ok(watch) = store.watch_delivery_reads(batch.agent.id, &items).await else {
+            let scope =
+                VisibilityScope::hosted(batch.agent.id, Vec::new(), ItemVisibility::Items(items));
+            let Ok(watch) = store.watch_visibility(scope).await else {
                 return None;
             };
             let payload = batch.payload.clone();

@@ -508,19 +508,96 @@ pub enum DeletedKind {
 
 /// Counts of the redacting writes (comment deletes and purges) that began
 /// and that finished to commit. `started` rises before such a
-/// write commits and `finished` catches up after it.
+/// write commits and `finished` catches up after it. `committed` is the
+/// generation of the newest one that committed: a write that rolled back
+/// leaves it as it was.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RedactionGeneration {
     /// Redacting writes that began to commit.
     pub started: u64,
     /// Redacting writes whose commit finished (or failed).
     pub finished: u64,
+    /// The `started` value of the newest redacting write that committed.
+    pub committed: u64,
 }
 
 impl RedactionGeneration {
     /// Whether no redacting write is between its start and its commit.
     pub const fn settled(self) -> bool {
         self.started == self.finished
+    }
+
+    /// Whether a redacting write that began after the generation `noted`
+    /// (a `finished` value) committed.
+    pub const fn committed_since(self, noted: u64) -> bool {
+        self.committed > noted
+    }
+}
+
+/// The item changes that end a hosted read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ItemVisibility {
+    /// No item change: only the agent and its board grants.
+    BoardsOnly,
+    /// A move off its board or a delete of one of these items.
+    Items(Vec<ItemId>),
+    /// A move off, or a delete on, one of the watched boards; with no
+    /// watched boards, on any board that the agent reads when the change
+    /// commits. A move between two boards it does not read never ends it.
+    AllItemMoves,
+}
+
+/// The access that one hosted read depends on ([`Store::watch_visibility`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VisibilityScope {
+    /// A read for `agent`: the agent itself, its grants on `boards` (every
+    /// grant when empty), and the item changes in `items`.
+    Hosted {
+        /// Reading agent.
+        agent: AgentId,
+        /// Watched boards; empty watches every grant of the agent.
+        boards: Vec<BoardId>,
+        /// Item changes that end the read.
+        items: ItemVisibility,
+    },
+    /// A download of one attachment: the agent, its grant on the board, the
+    /// board, the item and the attachment.
+    Attachment {
+        /// Reading agent.
+        agent: AgentId,
+        /// Board of the attachment.
+        board: BoardId,
+        /// Item of the attachment.
+        item: Option<ItemId>,
+        /// The attachment.
+        attachment: AttachmentId,
+    },
+}
+
+impl VisibilityScope {
+    /// A hosted read for `agent` on `boards` with the item changes `items`.
+    pub const fn hosted(agent: AgentId, boards: Vec<BoardId>, items: ItemVisibility) -> Self {
+        Self::Hosted {
+            agent,
+            boards,
+            items,
+        }
+    }
+
+    /// A hosted read for `agent` that only its grants on `boards` (every
+    /// grant when empty) and the agent itself end.
+    pub fn grants(agent: AgentId, boards: &[BoardId]) -> Self {
+        Self::hosted(agent, boards.to_vec(), ItemVisibility::BoardsOnly)
+    }
+
+    /// A download of `attachment` by `agent`.
+    pub const fn attachment(agent: AgentId, attachment: &Attachment) -> Self {
+        Self::Attachment {
+            agent,
+            board: attachment.board_id,
+            item: Some(attachment.item_id),
+            attachment: attachment.id,
+        }
     }
 }
 
@@ -982,41 +1059,12 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         RedactionGeneration::default()
     }
 
-    /// Watches for changes that can revoke a hosted attachment read.
-    /// Register before checking access. A relevant write marks the watch
-    /// pending before its commit and settles it after the commit or the
-    /// rollback. Dropping the last reference ends the watch.
-    async fn watch_attachment_grant(
-        &self,
-        agent: AgentId,
-        attachment: &Attachment,
-    ) -> Result<Arc<ReadWatch>, StoreError> {
-        let _ = (agent, attachment);
-        Err(hosted_read_unavailable())
-    }
-
-    /// Watches board grants for a hosted event read. An empty board list
-    /// watches every grant of this agent. Register before reading access or
-    /// payloads and check the watch before handoff.
-    async fn watch_event_grants(
-        &self,
-        agent: AgentId,
-        boards: &[BoardId],
-    ) -> Result<Arc<ReadWatch>, StoreError> {
-        let _ = (agent, boards);
-        Err(hosted_read_unavailable())
-    }
-
-    /// Watches the reads behind a hosted delivery to `agent`: every board
-    /// grant of `agent`, `agent` itself, and the board of each of `items`
-    /// (a move or a delete of the item ends the read). Register before the
-    /// payload's item names and comment previews are read.
-    async fn watch_delivery_reads(
-        &self,
-        agent: AgentId,
-        items: &[ItemId],
-    ) -> Result<Arc<ReadWatch>, StoreError> {
-        let _ = (agent, items);
+    /// Watches the access behind one hosted read or reply. Register before
+    /// checking access or reading payloads. A write that ends the access
+    /// marks the watch pending before its commit and settles it after the
+    /// commit or the rollback. Dropping the last reference ends the watch.
+    async fn watch_visibility(&self, scope: VisibilityScope) -> Result<Arc<ReadWatch>, StoreError> {
+        let _ = scope;
         Err(hosted_read_unavailable())
     }
 
