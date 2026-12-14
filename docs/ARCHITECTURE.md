@@ -4806,6 +4806,16 @@ under the lock.
   (`.DS_Store`, stray links) instead of failing the pass, and a failed
   delete is logged and the pass goes on. Staging is emptied when the local
   backend opens, not by the collector.
+- **Shutdown drain.** At shutdown, after HTTP serving and the background tasks
+  stop, `AttachmentService::drain` closes request-triggered erase admission,
+  waits for every in-flight erase task, and takes the exclusive blob lock so
+  every detached guarded unlink and erasure update ends. A delete that arrives
+  after admission closes starts no unlink. When erasure rows remain, it returns
+  a pending-erasure `unavailable` error and leaves its erasure record for the
+  collector pass at the next start. When no erasure row remains, it succeeds.
+  The daemon holds the home lock (`RunDir`) until the drain and store close
+  end. Known limit: the CLI stop deadline (`board daemon stop`) is 10 s, and a
+  long drain can outlast it.
 - **Restore guard.** The blob store records the `store_id` it belongs to
   (`attachments/store_id`): written before the first upload publishes to a
   fresh, empty root, otherwise on the collector's first adoption, and copied

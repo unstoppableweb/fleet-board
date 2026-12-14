@@ -3145,20 +3145,54 @@ async fn shutdown_drain_waits_for_spawned_erase_prior_to_lock_acquisition() -> T
 }
 
 /// Concurrency guard: once shutdown drain closes erase admission, a late
-/// delete commits without starting a blob unlink and leaves its erasure
-/// record pending for the next daemon startup pass.
+/// delete with no pending erasure (a plain comment or a completed keyed
+/// replay) succeeds, while a delete with a pending erasure commits without
+/// starting a blob unlink and leaves its erasure record pending for the next
+/// daemon startup pass.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn late_delete_after_shutdown_drain_skips_unlink_and_keeps_erasure_pending() -> TestResult {
     const BYTES: &[u8] = b"late-delete-after-shutdown-drain-blob";
+    const COMPLETED_BYTES: &[u8] = b"completed-before-shutdown-drain-blob";
+    const COMPLETED_KEY: &str = "late-delete-completed-replay";
     let temp = tempfile::tempdir()?;
     let local = Arc::new(LocalBlobStore::open(temp.path().join("attachments")).await?);
     let blobs: Arc<dyn BlobStore> = Arc::clone(&local) as Arc<dyn BlobStore>;
     let (_board_home, board, actor, item) = Box::pin(setup(blobs)).await?;
     let service = Arc::clone(board.attachments().ok_or("attachments were not enabled")?);
+    let plain_comment = erase_case_comment(&board, &actor, item).await?;
+    let completed_comment = erase_case_comment(&board, &actor, item).await?;
+    erase_case_upload(&board, &actor, item, &completed_comment, COMPLETED_BYTES).await?;
+    let completed_request = json!({
+        "method": "delete_comment",
+        "params": {"comment": completed_comment},
+        "meta": {"idempotency_key": COMPLETED_KEY}
+    });
+    dispatch(&board, &actor, completed_request.clone()).await?;
+    assert!(
+        !holds_file(&local, COMPLETED_BYTES).await?,
+        "pre-drain keyed delete did not erase its blob"
+    );
     let comment = erase_case_comment(&board, &actor, item).await?;
     erase_case_upload(&board, &actor, item, &comment, BYTES).await?;
 
     service.drain().await;
+
+    let plain_answer = dispatch(
+        &board,
+        &actor,
+        json!({"method":"delete_comment","params":{"comment":plain_comment}}),
+    )
+    .await;
+    assert!(
+        plain_answer.is_ok(),
+        "late delete without attachments must succeed after drain: {plain_answer:?}"
+    );
+
+    let replay_answer = dispatch(&board, &actor, completed_request).await;
+    assert!(
+        replay_answer.is_ok(),
+        "keyed replay with finished erasure must succeed after drain: {replay_answer:?}"
+    );
 
     let answer = dispatch(
         &board,
