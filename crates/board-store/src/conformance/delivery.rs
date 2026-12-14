@@ -1439,6 +1439,24 @@ pub async fn delivery_batch_cap_contract(store: Arc<dyn Store>) -> CaseResult {
         first.payload.unread, 150,
         "the payload still counts everything"
     );
+    let stored = store
+        .delivery_batch(&first.channel.id, &first.key)
+        .await?
+        .ok_or_else(|| crate::StoreError::Internal("claimed batch missing".into()))?;
+    assert_eq!(stored.channel.id, first.channel.id);
+    assert_eq!(stored.key, first.key);
+    assert!(
+        store
+            .delivery_batch("chn_other", &first.key)
+            .await?
+            .is_none()
+    );
+    assert!(
+        store
+            .delivery_batch(&first.channel.id, "batch_other")
+            .await?
+            .is_none()
+    );
     store
         .finish_delivery(&first, DeliveryOutcome::Delivered, Timestamp(4))
         .await?;

@@ -6998,7 +6998,7 @@ async fn scheduler_wait_after_skipped_head_reset_maintenance_and_wake() -> TestR
         shutdown.send_replace(true);
         tokio::time::timeout(Duration::from_secs(10), task).await??;
 
-        let long_wait = Duration::from_secs(60);
+        let long_wait = Duration::from_hours(8760);
         let (wait_tx, mut wait_rx) = mpsc::unbounded_channel();
         let seams = process::Seams {
             waits: Some(wait_tx),
@@ -7074,7 +7074,13 @@ async fn scheduler_wait_after_skipped_head_reset_maintenance_and_wake() -> TestR
 /// batch key, or recipient disagrees with the claimed batch.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_redaction_refresh_refuses_a_mismatched_envelope() -> TestResult {
-    for kind in ["attempt", "payload_recipient", "batch_agent", "channel"] {
+    for kind in [
+        "attempt",
+        "payload_recipient",
+        "batch_agent",
+        "channel",
+        "key",
+    ] {
         let dir = tempfile::tempdir()?;
         let case = HeldCase::new(dir.path()).await?;
         case.send(&case.held, &case.held_ctx).await?;
@@ -7087,7 +7093,8 @@ async fn a_redaction_refresh_refuses_a_mismatched_envelope() -> TestResult {
             "attempt" => "UPDATE deliveries SET batch_data=json_set(batch_data,'$.attempt',9) WHERE batch_key=?".to_owned(),
             "payload_recipient" => format!("UPDATE deliveries SET batch_data=json_set(batch_data,'$.payload.agent.id','{}') WHERE batch_key=?", case.other.id),
             "batch_agent" => format!("UPDATE deliveries SET batch_data=json_set(batch_data,'$.agent.id','{}') WHERE batch_key=?", case.other.id),
-            _ => format!("UPDATE deliveries SET batch_data=json_set(batch_data,'$.channel.id','{}') WHERE batch_key=?", case.other.delivery_channels[0].id),
+            "channel" => format!("UPDATE deliveries SET batch_data=json_set(batch_data,'$.channel.id','{}') WHERE batch_key=?", case.other.delivery_channels[0].id),
+            _ => "UPDATE deliveries SET batch_data=json_set(batch_data,'$.key','batch_other') WHERE batch_key=?".to_owned(),
         };
         rusqlite::Connection::open(dir.path().join("scheduler.db"))?
             .execute(&sql, rusqlite::params![batch.key])?;
