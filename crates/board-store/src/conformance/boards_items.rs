@@ -3255,11 +3255,12 @@ pub async fn claim_next_filters_contract(store: Arc<dyn Store>) -> CaseResult {
         .await?
         .value
         .id;
-    let mut untagged = None;
+    let mut owned = None;
     for (name, project, labels) in [
         ("outside", None, vec![LabelRef::Id(tag)]),
         ("untagged", Some(p), vec![]),
         ("match", Some(p), vec![LabelRef::Id(tag)]),
+        ("owned", None, vec![]),
     ] {
         let mut new = item_input(
             b.board.id,
@@ -3272,17 +3273,17 @@ pub async fn claim_next_filters_contract(store: Arc<dyn Store>) -> CaseResult {
         new.project = project;
         new.labels = labels;
         let created = store.create_item(&ctx, new, None).await?.value.item.id;
-        if name == "untagged" {
-            untagged = Some(created);
+        if name == "owned" {
+            owned = Some(created);
         }
     }
-    let untagged = untagged.ok_or(StoreError::NotFound { what: "item" })?;
+    let owned = owned.ok_or(StoreError::NotFound { what: "item" })?;
     let mine = SetOwner {
         owner: Some(id(&ctx)?),
         ..SetOwner::default()
     };
-    let untagged = store
-        .set_owner(&ctx, untagged, mine, Precondition::default())
+    let owned = store
+        .set_owner(&ctx, owned, mine, Precondition::default())
         .await?
         .value;
     // A claim of the caller's own next task needs the agent itself: the
@@ -3318,10 +3319,10 @@ pub async fn claim_next_filters_contract(store: Arc<dyn Store>) -> CaseResult {
         "{refused:?}"
     );
     assert_eq!(store.head().await?.seq, before.seq);
-    let after = store.get_item(untagged.id).await?.value.card;
+    let after = store.get_item(owned.id).await?.value.card;
     assert_eq!(
         (after.version, after.status_id, after.owner.map(|o| o.id)),
-        (untagged.version, untagged.status_id, Some(id(&ctx)?))
+        (owned.version, owned.status_id, Some(id(&ctx)?))
     );
     let result = store
         .claim_next_task(
