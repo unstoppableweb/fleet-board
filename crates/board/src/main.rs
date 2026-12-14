@@ -3615,6 +3615,11 @@ async fn agent_command(app: &App, command: Agent) -> Result<u8> {
             require_admin_selection(app, admin)?;
             let deliver = delivery::confirm(deliver, false, yes).await?;
             let client = admin_client(app, admin).await?;
+            let lock = if no_save {
+                None
+            } else {
+                Some(identity::lock(&app.home).await?)
+            };
             let registered = client
                 .call::<RegisterAgentMethod>(RegisterAgentParams {
                     name,
@@ -3641,9 +3646,13 @@ async fn agent_command(app: &App, command: Agent) -> Result<u8> {
                 }
                 eprintln!("board: token not saved; pass BOARD_AGENT_TOKEN to the target session");
             } else {
-                let credential_file =
-                    identity::save(&app.home, &registered.agent.name, registered.token.clone())
-                        .await?;
+                let credential_file = identity::save(
+                    lock.context("missing registration lock")?,
+                    &app.home,
+                    &registered.agent.name,
+                    registered.token.clone(),
+                )
+                .await?;
                 if app.json {
                     let mut result = json!({"agent": registered.agent, "cursor": registered.cursor, "credential_file": credential_file});
                     if print_token {
@@ -4003,6 +4012,11 @@ async fn agent_command(app: &App, command: Agent) -> Result<u8> {
             print_token,
             no_save,
         } => {
+            let lock = if identity::require_token_env() {
+                None
+            } else {
+                Some(identity::lock(&app.home).await?)
+            };
             let (client, agent) = management_client(app, agent, admin).await?;
             let name = match agent.as_ref() {
                 Some(AgentLookup::Name(name)) => Some(name.clone()),
@@ -4044,7 +4058,7 @@ async fn agent_command(app: &App, command: Agent) -> Result<u8> {
                 .into());
             }
             let replaced = if no_save
-                && !identity::require_token_env()
+                && lock.is_some()
                 && let Some(name) = &name
             {
                 match client.credential() {
@@ -4078,12 +4092,12 @@ async fn agent_command(app: &App, command: Agent) -> Result<u8> {
                 eprintln!(
                     "board: the new token is not saved; pass BOARD_AGENT_TOKEN to the target session"
                 );
-                let cleanup = match replaced {
-                    Ok(Some(token)) => {
-                        identity::remove_matching(&app.home, &result.agent.name, token).await
+                let cleanup = match (lock, replaced) {
+                    (Some(lock), Ok(Some(token))) => {
+                        identity::remove_matching(lock, &app.home, &result.agent.name, token).await
                     }
-                    Ok(None) => Ok(()),
-                    Err(error) => Err(error),
+                    (_, Err(error)) => Err(error),
+                    _ => Ok(()),
                 };
                 if let Err(error) = cleanup {
                     let file = identity::path(&app.home, &result.agent.name);
@@ -4095,7 +4109,11 @@ async fn agent_command(app: &App, command: Agent) -> Result<u8> {
             } else {
                 let local = local || identity::exists(&app.home, &result.agent.name).await?;
                 let credential_file = if local {
-                    Some(identity::save(&app.home, &result.agent.name, result.token.clone()).await?)
+                    let lock = lock.context("missing rotation lock")?;
+                    Some(
+                        identity::save(lock, &app.home, &result.agent.name, result.token.clone())
+                            .await?,
+                    )
                 } else {
                     eprintln!(
                         "board: the new token is not saved; store it now before leaving this session"

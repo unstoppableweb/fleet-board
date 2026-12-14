@@ -33,25 +33,15 @@ impl std::error::Error for TokenFileDisabled {}
 
 #[derive(Debug)]
 pub(crate) struct IdentityMismatch {
-    selected: AgentName,
-    actual: AgentName,
     from_token_env: bool,
 }
 
 impl fmt::Display for IdentityMismatch {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if self.from_token_env {
-            write!(
-                f,
-                "selected identity @{} does not match BOARD_AGENT_TOKEN (@{})",
-                self.selected, self.actual
-            )
+            f.write_str("selected identity does not match BOARD_AGENT_TOKEN")
         } else {
-            write!(
-                f,
-                "selected identity @{} does not match credential (@{})",
-                self.selected, self.actual
-            )
+            f.write_str("selected identity does not match credential")
         }
     }
 }
@@ -80,8 +70,6 @@ pub(crate) fn verify_selected_identity(
     };
     if &actual.name != selected {
         return Err(IdentityMismatch {
-            selected: selected.clone(),
-            actual: actual.name.clone(),
             from_token_env: std::env::var_os("BOARD_AGENT_TOKEN").is_some(),
         }
         .into());
@@ -215,14 +203,31 @@ pub(crate) async fn resolve_if_present(home: &Path) -> Result<Option<Credential>
     }
 }
 
-pub(crate) async fn save(home: &Path, name: &AgentName, token: String) -> Result<PathBuf> {
-    let file = path(home, name);
-    tokio::task::spawn_blocking(move || -> Result<PathBuf> {
-        let directory = file.parent().context("credential parent directory")?;
+pub(crate) async fn lock(home: &Path) -> Result<std::fs::File> {
+    let directory = home.join("agents");
+    tokio::task::spawn_blocking(move || {
         std::fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
-            .create(directory)?;
+            .create(&directory)?;
+        let directory = std::fs::File::open(directory)?;
+        directory.lock()?;
+        Ok::<_, std::io::Error>(directory)
+    })
+    .await
+    .context("credential lock task")?
+    .context("lock agent credentials")
+}
+
+pub(crate) async fn save(
+    lock: std::fs::File,
+    home: &Path,
+    name: &AgentName,
+    token: String,
+) -> Result<PathBuf> {
+    let file = path(home, name);
+    tokio::task::spawn_blocking(move || -> Result<PathBuf> {
+        let directory = file.parent().context("credential parent directory")?;
         std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700))?;
         let mut temporary = tempfile::NamedTempFile::new_in(directory)?;
         temporary
@@ -231,10 +236,8 @@ pub(crate) async fn save(home: &Path, name: &AgentName, token: String) -> Result
         temporary.write_all(token.as_bytes())?;
         temporary.write_all(b"\n")?;
         temporary.as_file().sync_all()?;
-        let directory = std::fs::File::open(directory)?;
-        directory.lock()?;
         temporary.persist(&file).map_err(|e| e.error)?;
-        directory.sync_all()?;
+        lock.sync_all()?;
         Ok(file)
     })
     .await
@@ -242,24 +245,18 @@ pub(crate) async fn save(home: &Path, name: &AgentName, token: String) -> Result
     .context("save agent credential")
 }
 
-pub(crate) async fn remove_matching(home: &Path, name: &AgentName, token: String) -> Result<()> {
-    if require_token_env() {
-        return Ok(());
-    }
+pub(crate) async fn remove_matching(
+    lock: std::fs::File,
+    home: &Path,
+    name: &AgentName,
+    token: String,
+) -> Result<()> {
     let file = path(home, name);
     tokio::task::spawn_blocking(move || -> Result<()> {
-        let directory = file.parent().context("credential parent directory")?;
-        let directory = match std::fs::File::open(directory) {
-            Ok(directory) => directory,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(error) => return Err(error.into()),
-        };
-        // Share the lock with the atomic save.
-        directory.lock()?;
         match std::fs::read_to_string(&file) {
             Ok(saved) if saved.trim() == token => {
                 std::fs::remove_file(&file)?;
-                directory.sync_all()?;
+                lock.sync_all()?;
             }
             Ok(_) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}

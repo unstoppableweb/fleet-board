@@ -9791,7 +9791,10 @@ fn no_save_register_and_rotate_omit_token_files() -> Result<()> {
         .to_owned();
     assert!(rot.get("credential_file").is_none());
     assert!(!token_path.exists(), "rotate --no-save kept old token file");
-    assert_ne!(new_token, old_token);
+    assert!(
+        new_token != old_token,
+        "rotation must issue a different token"
+    );
     assert!(
         !String::from_utf8_lossy(&rot_out.stderr).contains(&new_token),
         "rotate stderr holds the token"
@@ -9861,10 +9864,13 @@ fn no_save_register_and_rotate_omit_token_files() -> Result<()> {
             .context("token missing when old file removal fails")?
             .to_owned();
         assert!(rot.get("credential_file").is_none());
-        assert_ne!(new_locked, old_locked);
+        assert!(
+            new_locked != old_locked,
+            "rotation must issue a different token"
+        );
         let stderr = String::from_utf8_lossy(&rot_out.stderr);
-        assert!(stderr.contains("locked-agent.token"), "stderr: {stderr}");
-        assert!(stderr.contains("dead token"), "stderr: {stderr}");
+        assert!(stderr.contains("locked-agent.token"), "missing file name");
+        assert!(stderr.contains("dead token"), "missing cleanup warning");
         assert!(
             !stderr.contains(&new_locked),
             "rotate stderr holds the token"
@@ -9881,6 +9887,37 @@ fn no_save_register_and_rotate_omit_token_files() -> Result<()> {
         assert_eq!(ok["agent"]["name"], "locked-agent");
     }
 
+    Ok(())
+}
+
+#[test]
+fn rotation_waits_for_credential_publication() -> Result<()> {
+    let board = Board::new()?;
+    let cli = board.cli();
+    cli.with_identity(&["agent", "register", "writer"], None, None, 0)?;
+    let directory = board.home.path().join("agents");
+    let file = directory.join("writer.token");
+    let pending = directory.join("pending");
+    let lock = File::open(&directory)?;
+    lock.lock()?;
+    fs::rename(&file, &pending)?;
+    let (send, receive) = mpsc::channel();
+    let rotation = thread::spawn(move || {
+        let result = cli.with_identity(
+            &["agent", "rotate-token", "writer", "--admin", "--no-save"],
+            None,
+            None,
+            0,
+        );
+        let _ = send.send(());
+        result.map(drop)
+    });
+    let early = receive.recv_timeout(Duration::from_secs(1)).is_ok();
+    fs::rename(pending, &file)?;
+    drop(lock);
+    rotation.join().expect("rotation worker")?;
+    assert!(!early, "rotation completed during publication");
+    assert!(!file.exists(), "the replaced credential remains");
     Ok(())
 }
 
@@ -9902,6 +9939,14 @@ fn token_env_mismatch_and_require_token_env_refuse_wrong_identity() -> Result<()
         .cli()
         .with_identity(&["--json", "agent", "register", "beta"], None, None, 0)?;
     assert!(board.home.path().join("agents/beta.token").is_file());
+
+    let selection = format!("{}_{}", "bat", "c".repeat(52));
+    for args in [&["whoami"][..], &["--json", "whoami"]] {
+        let out = board
+            .cli()
+            .with_identity(args, Some(&selection), Some(&alpha_token), 7)?;
+        assert!(!String::from_utf8_lossy(&out.stderr).contains(&selection));
+    }
 
     let _ = board.cli().with_identity(
         &["--json", "board", "create", "sec"],
