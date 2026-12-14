@@ -166,22 +166,28 @@ fn move_bytes(m: &mut Mutation<'_, '_>, (id, from, to): (ItemId, BoardId, BoardI
     Ok(())
 }
 
-/// Each active structured wait names attachments of its own board after the
-/// move: the waits of the task, and the waits on the source board that name
-/// the attachments of the task.
+/// No active structured wait names an existing attachment of another board
+/// after the move: the waits of the task, and the waits on the source board
+/// that name the attachments of the task. A deleted attachment stays on no
+/// board.
 fn check_contexts(c: &mut Conn<'_, '_>, card: &ItemCard, to: BoardId) -> Result<()> {
-    if card.waiting_on.is_some()
-        && let Some(questions) = &card.waiting_questions
-    {
-        super::waits::check_contexts(c, to, questions)?;
-    }
-    if c.flag(
-        "SELECT EXISTS(SELECT 1 FROM @.items i CROSS JOIN LATERAL \
+    let questions = card
+        .waiting_questions
+        .iter()
+        .flatten()
+        .filter(|_| card.waiting_on.is_some());
+    let named: Vec<String> = questions.filter_map(|q| q.context.clone()).collect();
+    let elsewhere =
+        "SELECT EXISTS(SELECT 1 FROM @.attachments WHERE id=ANY($1::text[]) AND board_id<>$2)";
+    if c.flag(elsewhere, &[&named, &to.to_string()])?
+        || c.flag(
+            "SELECT EXISTS(SELECT 1 FROM @.items i CROSS JOIN LATERAL \
          jsonb_path_query(i.card::jsonb,'$.waiting_questions[*].context') q \
          JOIN @.attachments a ON a.id=q#>>'{}' \
          WHERE i.board_id=$1 AND i.waiting_on IS NOT NULL AND i.id<>$2 AND a.item_id=$2)",
-        &[&card.board_id.to_string(), &card.id.to_string()],
-    )? {
+            &[&card.board_id.to_string(), &card.id.to_string()],
+        )?
+    {
         return Err(invalid(
             "question.context must name an attachment on the item's board",
         ));

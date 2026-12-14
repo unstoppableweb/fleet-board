@@ -569,10 +569,22 @@ fn counter(m: &mut Mutation<'_, '_>, id: ItemId, delta: i64, open: i64) -> Resul
     if delta == 0 && open == 0 {
         return Ok(());
     }
-    let task = matches!(id, ItemId::Task(_));
-    let what = if task { "parent item" } else { "project" };
+    let what = if matches!(id, ItemId::Task(_)) {
+        "parent item"
+    } else {
+        "project"
+    };
     let mut item: ItemDetail = m.c.data("items", id, what)?;
-    let card = &mut item.card;
+    let body = adjust(&mut item, delta, open)?;
+    write_rows(&mut m.c, std::slice::from_ref(&item))?;
+    emit(m, item.card.board_id, id, body)
+}
+
+/// Moves the child counters of a parent task or the task counters of a
+/// project, with the event that records them.
+fn adjust(item: &mut ItemDetail, delta: i64, open: i64) -> Result<EventBody> {
+    let (id, card) = (item.card.id, &mut item.card);
+    let task = matches!(id, ItemId::Task(_));
     let (count, opened) = if task {
         (&mut card.child_count, &mut card.open_child_count)
     } else {
@@ -580,28 +592,14 @@ fn counter(m: &mut Mutation<'_, '_>, id: ItemId, delta: i64, open: i64) -> Resul
     };
     for (value, delta) in [(count, delta), (opened, open)] {
         let next = value.unwrap_or(0).checked_add_signed(delta);
-        *value = Some(next.ok_or_else(|| StoreError::Internal(format!("invalid {what} counter")))?);
+        *value = Some(next.ok_or_else(|| StoreError::Internal("invalid item counter".into()))?);
     }
-    write_row(&mut m.c, &item)?;
-    let k = &item.card;
-    let opt = |v: Option<u64>| v.map(integer).transpose();
     #[rustfmt::skip]
-    let params: crate::store::db::Params<'_> = &[
-        &k.id.to_string(), &opt(k.child_count)?, &opt(k.open_child_count)?, &opt(k.task_count)?, &opt(k.open_task_count)?,
-    ];
-    m.c.exec(
-        "UPDATE @.items SET child_count=$2,open_child_count=$3,task_count=$4,open_task_count=$5 \
-         WHERE id=$1",
-        params,
-    )?;
-    let card = &item.card;
-    #[rustfmt::skip]
-    let body = EventBody::ItemCounters {
+    return Ok(EventBody::ItemCounters {
         item_id: id, comment_count: card.comment_count, child_count: card.child_count.filter(|_| task),
         open_child_count: card.open_child_count.filter(|_| task), task_count: card.task_count,
         open_task_count: card.open_task_count,
-    };
-    emit(m, card.board_id, id, body)
+    });
 }
 
 /// The parent and project counters of an item that joins (`1`) or leaves
@@ -819,6 +817,7 @@ pub(in crate::store) fn status_counters(
     status: StatusId,
     open: i64,
 ) -> Result<()> {
+    let mut links = Vec::new();
     for column in ["project_id", "parent_id"] {
         let sql = format!(
             "SELECT {column},count(*) FROM @.items WHERE status_id=$1 AND {column} IS NOT NULL \
@@ -826,10 +825,18 @@ pub(in crate::store) fn status_counters(
         );
         for row in m.c.rows(&sql, &[&status.to_string()])? {
             let link: ItemId = col::<&str>(&row, 0)?.parse().map_err(invalid)?;
-            counter(m, link, 0, col::<i64>(&row, 1)? * open)?;
+            links.push((link, col::<i64>(&row, 1)? * open));
         }
     }
-    Ok(())
+    let deltas: std::collections::HashMap<_, _> = links.iter().copied().collect();
+    let ids: Vec<_> = links.iter().map(|(link, _)| *link).collect();
+    chunked(m, &ids, |_, batch, mut t| {
+        let open = deltas.get(&t.card.id).copied().unwrap_or(0);
+        let body = adjust(&mut t, 0, open)?;
+        batch.events.push((t.card.board_id, t.card.id, body));
+        batch.rows.push(t);
+        Ok(())
+    })
 }
 
 /// The item ids that a statement selects with one bound value.
@@ -865,9 +872,9 @@ pub(super) fn load_many(c: &mut Conn<'_, '_>, ids: &[ItemId]) -> Result<Vec<Item
     .collect()
 }
 
-/// Writes the status, rank, times, version, dependency counts and stored
-/// copies of items in one statement; no child row of an item is read or
-/// written.
+/// Writes the status, rank, times, version, dependency and item counters
+/// and stored copies of items in one statement; no child row of an item is
+/// read or written.
 pub(super) fn write_rows(c: &mut Conn<'_, '_>, items: &[ItemDetail]) -> Result<()> {
     if items.is_empty() {
         return Ok(());
@@ -875,7 +882,7 @@ pub(super) fn write_rows(c: &mut Conn<'_, '_>, items: &[ItemDetail]) -> Result<(
     let (mut ids, mut statuses, mut ranks, mut cards, mut datas) =
         (vec![], vec![], vec![], vec![], vec![]);
     let (mut versions, mut updated, mut changed, mut completed) = (vec![], vec![], vec![], vec![]);
-    let (mut open, mut count) = (vec![], vec![]);
+    let (mut open, mut count, mut counters) = (vec![], vec![], vec![]);
     for t in items {
         let (card, data) = stored(t)?;
         let k = &t.card;
@@ -890,16 +897,30 @@ pub(super) fn write_rows(c: &mut Conn<'_, '_>, items: &[ItemDetail]) -> Result<(
         completed.push(k.completed_at.map(|at| at.0));
         open.push(integer(k.open_deps.unwrap_or(0))?);
         count.push(integer(k.dep_count.unwrap_or(0))?);
+        let opt = |v: Option<u64>| v.map(integer).transpose();
+        let all = [
+            k.child_count,
+            k.open_child_count,
+            k.task_count,
+            k.open_task_count,
+        ];
+        counters.push(all.into_iter().map(opt).collect::<Result<Vec<_>>>()?);
     }
+    // One array per counter column, in item order.
+    let column = |at: usize| counters.iter().map(|c| c[at]).collect::<Vec<Option<i64>>>();
+    let (children, open_children, tasks, open_tasks) = (column(0), column(1), column(2), column(3));
     #[rustfmt::skip]
     let params: crate::store::db::Params<'_> = &[
         &ids, &statuses, &ranks, &cards, &datas, &versions, &updated, &changed, &completed, &open, &count,
+        &children, &open_children, &tasks, &open_tasks,
     ];
     c.exec(
         "UPDATE @.items i SET status_id=u.s,rank=u.r,card=u.c,data=u.d,version=u.v,updated_at=u.u,\
-         status_changed_at=u.t,completed_at=u.f,open_deps=u.o,dep_count=u.n FROM unnest($1::text[],\
-         $2::text[],$3::text[],$4::text[],$5::text[],$6::int8[],$7::int8[],$8::int8[],$9::int8[],\
-         $10::int8[],$11::int8[]) AS u(id,s,r,c,d,v,u,t,f,o,n) WHERE i.id=u.id",
+         status_changed_at=u.t,completed_at=u.f,open_deps=u.o,dep_count=u.n,child_count=u.cc,\
+         open_child_count=u.oc,task_count=u.tc,open_task_count=u.ot FROM unnest($1::text[],$2::text[],\
+         $3::text[],$4::text[],$5::text[],$6::int8[],$7::int8[],$8::int8[],$9::int8[],$10::int8[],\
+         $11::int8[],$12::int8[],$13::int8[],$14::int8[],$15::int8[]) \
+         AS u(id,s,r,c,d,v,u,t,f,o,n,cc,oc,tc,ot) WHERE i.id=u.id",
         params,
     )?;
     Ok(())

@@ -3185,6 +3185,46 @@ pub async fn duplicate_permission_and_races_contract(store: Arc<dyn Store>) -> C
             .await,
         Err(StoreError::Conflict(ConflictReason::IdempotencyKeyReused))
     ));
+    // The repoint bound counts the dependents that the caller may change:
+    // 65 dependents on a board it does not hold do not count, and the held
+    // ones move to the canonical.
+    let held = make_board(&store, "duplicate-repoint-held", 58).await?;
+    let hidden = make_board(&store, "duplicate-repoint-hidden", 58).await?;
+    store.join_board(&member, held.board.id).await?;
+    let dup = make_item(&store, held.board.id, None, "repoint dup", 58)
+        .await?
+        .item
+        .id;
+    let canon = make_item(&store, held.board.id, None, "repoint canon", 58)
+        .await?
+        .item
+        .id;
+    let mut kept = Vec::new();
+    for n in 0..68 {
+        let board = if n < 65 {
+            hidden.board.id
+        } else {
+            held.board.id
+        };
+        let title = format!("dependent {n}");
+        let mut input = item_input(board, None, &title, Position::Bottom, None, None)?;
+        input.dependencies.push(super::task_id(dup)?);
+        let id = store.create_item(&actor, input, None).await?.value.item.id;
+        kept.extend((n >= 65).then_some(id));
+    }
+    #[rustfmt::skip]
+    let repoint = MarkDuplicate { repoint_deps: true, message: None, precondition: Precondition::default() };
+    let marked = store
+        .mark_duplicate(&member, dup, canon, repoint)
+        .await?
+        .value;
+    let hidden = marked.not_repointed.iter();
+    let hidden = hidden.filter(|n| n.reason == board_core::RepointReason::NotAMember);
+    assert_eq!(hidden.count(), 65);
+    assert_eq!(
+        marked.repointed.iter().map(|r| r.id).collect::<Vec<_>>(),
+        kept
+    );
     Ok(())
 }
 

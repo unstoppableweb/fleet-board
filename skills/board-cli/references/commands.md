@@ -169,11 +169,13 @@ onto its own key alias is allowed.
 Projects cannot move, and a task with children is refused (`has_children`).
 The status defaults to the first destination task status in the source
 category; choose `--status` to override it. A missing category is
-`no_status_in_category` (exit 4). A task with a stored duplicate relation
-moves to the destination's seeded Duplicate role and keeps its relation;
-passing `--status` is refused with `a duplicate task keeps its Duplicate
-status when it moves; move it out of Duplicate first`. A task without that
-relation in an adopted Duplicate column moves as an ordinary done task. A
+`no_status_in_category` (exit 4). A task that has a stored duplicate relation
+and sits in a Duplicate-role status on the source board moves to the
+destination's seeded Duplicate role and keeps its relation; passing `--status`
+is refused with `a duplicate task keeps its Duplicate status when it moves;
+move it out of Duplicate first`. Any other task moves by its category: a
+duplicate in an ordinary status, and a task without the relation in an
+adopted Duplicate column. A
 move that would separate an active structured wait from the attachment named
 by its `question.context` is refused as invalid (exit 64): the moving task's
 own wait, or a wait on the source board that names the moving task's

@@ -332,10 +332,11 @@ board task move-board "intake#3" --to web --status Queued --message "The web tea
 comments, attachments and key, assigns the destination's next number, and
 leaves an alias so the old `board#number` still resolves. The default status
 is the first destination task status in the source category; `--status`
-overrides it. A duplicate (a task with a stored duplicate relation) stays in
-the destination's Duplicate role and keeps its relation; `--status` is
-refused until it is moved out of Duplicate first. An ordinary task in an
-adopted Duplicate column moves as a done task. A move that would separate an
+overrides it. A duplicate that sits in its board's Duplicate status (it
+needs both: a stored duplicate relation and a Duplicate-role source status)
+stays in the destination's Duplicate role and keeps its relation; `--status`
+is refused until it is moved out of Duplicate first. Any other task moves by
+its category, also an ordinary task in an adopted Duplicate column. A move that would separate an
 active structured wait from its `question.context` attachment is refused
 (exit 64). Projects cannot move, tasks with children are refused, and a parent
 and source project are cleared unless `--project` selects a destination

@@ -26,7 +26,7 @@ use crate::store::{
 };
 
 /// The bound on relations of one kind per task.
-const LIMIT: usize = 64;
+pub(super) const LIMIT: usize = 64;
 
 /// The dependency transfers that a duplicate relation keeps.
 #[derive(Default, Serialize, Deserialize)]
@@ -543,9 +543,6 @@ pub(in crate::store) fn mark_duplicate(
     } else {
         deps::Plan::default()
     };
-    if plan.held() > LIMIT {
-        return Err(too_many());
-    }
     if options.repoint_deps {
         deps::capacity(m, of, plan.transfers())?;
     }

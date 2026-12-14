@@ -131,7 +131,7 @@ pub(in crate::store) fn check_replay(method: &str, value: &serde_json::Value) ->
 }
 
 /// An attachment that a question names as its context is on the board.
-pub(super) fn check_contexts(
+fn check_contexts(
     c: &mut Conn<'_, '_>,
     board: board_core::BoardId,
     questions: &[WaitQuestion],

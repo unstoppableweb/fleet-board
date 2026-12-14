@@ -267,14 +267,16 @@ fn recounted(
 /// Recounts the dependents of each source, in chunks: one statement reads
 /// a chunk, one counts its dependencies and one writes it, and its events
 /// go in batches. A cleared duplicate relation adds the boards of its
-/// canonical and its transfers to the boards of a hosted recount. A
-/// `forced` hosted recount announces counts that stay too: a cross-board
-/// move changes which of them a reader of the dependent's board sees.
+/// canonical and its transfers to the boards of a hosted recount. After a
+/// cross-board move (`moved`, `boards` its two sides), a hosted recount
+/// also announces counts that stay, since the move changes which of them a
+/// reader of the dependent's board sees, and names each side in its own
+/// event.
 pub(super) fn refresh(
     m: &mut Mutation<'_, '_>,
     boards: &[BoardId],
     sources: &[(ItemId, Option<&ClearedRelation>)],
-    forced: bool,
+    moved: bool,
 ) -> Result<()> {
     let mut dependents = BTreeMap::<ItemId, Vec<BoardId>>::new();
     let ids: Vec<String> = sources.iter().map(|(id, _)| id.to_string()).collect();
@@ -299,11 +301,9 @@ pub(super) fn refresh(
         let counts = member_counts(&mut m.c, &ids, None)?;
         let mut batch = super::Batch::default();
         for ((task, scope), item) in chunk.iter().zip(super::load_many(&mut m.c, &ids)?) {
-            let mut scope = scope.clone();
-            let scope = if scope.is_empty() {
-                boards.to_vec()
-            } else {
-                scope.extend_from_slice(boards);
+            let joined = |sides: &[BoardId]| {
+                let mut scope = scope.clone();
+                scope.extend_from_slice(sides);
                 scope.sort_unstable();
                 scope.dedup();
                 scope
@@ -312,10 +312,36 @@ pub(super) fn refresh(
             let before = (card.dep_count.unwrap_or(0), card.open_deps.unwrap_or(0));
             let after = counts.get(task).copied().unwrap_or_default();
             let edges = (Vec::new(), Vec::new());
-            if let Some((item, body)) = recount(m, item, (before, after), edges, (scope, forced)) {
-                batch.events.push((item.card.board_id, *task, body));
-                batch.rows.push(item);
+            let all = if scope.is_empty() {
+                boards.to_vec()
+            } else {
+                joined(boards)
+            };
+            let Some((item, body)) = recount(m, item, (before, after), edges, (all, moved)) else {
+                continue;
+            };
+            // A hosted recount of a move names one side of it per event: a
+            // reader of the dependent's board and one side sees that event.
+            match &body {
+                EventBody::ItemUpdated {
+                    dependency_recount_boards: scope,
+                    ..
+                } if moved && !scope.is_empty() => {
+                    for side in boards {
+                        let mut one = body.clone();
+                        if let EventBody::ItemUpdated {
+                            dependency_recount_boards,
+                            ..
+                        } = &mut one
+                        {
+                            *dependency_recount_boards = joined(&[*side]);
+                        }
+                        batch.events.push((item.card.board_id, *task, one));
+                    }
+                }
+                _ => batch.events.push((item.card.board_id, *task, body)),
             }
+            batch.rows.push(item);
         }
         batch.flush(m)?;
     }
@@ -412,7 +438,7 @@ pub(super) fn plan(
     canonical: ItemId,
     dependents: &[ItemId],
 ) -> Result<Plan> {
-    let mut plan = Plan::default();
+    let (mut plan, mut reached) = (Plan::default(), None);
     for dependent in dependents {
         let board = load(&mut m.c, *dependent, "dependent task")?.card.board_id;
         let held = match &m.ctx.actor {
@@ -431,7 +457,12 @@ pub(super) fn plan(
         {
             plan.actions.push((*dependent, false));
             None
-        } else if cycle(&mut m.c, *dependent, canonical)? {
+        } else if match &reached {
+            Some(reached) => reached,
+            None => reached.insert(reachable(&mut m.c, canonical)?),
+        }
+        .contains(dependent)
+        {
             Some(RepointReason::Cycle)
         } else {
             plan.actions.push((*dependent, true));
@@ -441,9 +472,38 @@ pub(super) fn plan(
             let item = related_item(&mut m.c, *dependent)?;
             plan.skipped.push(NotRepointed { item, reason });
         }
+        if plan.held() > super::relations::LIMIT {
+            let limit = u64::try_from(super::relations::LIMIT).map_err(invalid)?;
+            return Err(StoreError::Conflict(
+                board_core::ConflictReason::TooManyRelations { limit },
+            ));
+        }
     }
     plan.skipped.sort_by_key(|n| (n.item.number, n.item.id));
     Ok(plan)
+}
+
+/// The bound on the tasks that one repoint plan reads from the canonical's
+/// dependencies.
+const REACH: i64 = 4096;
+
+/// The tasks that `root` depends on, directly or not, with `root`: one
+/// statement, refused past [`REACH`] tasks.
+fn reachable(c: &mut Conn<'_, '_>, root: ItemId) -> Result<std::collections::BTreeSet<ItemId>> {
+    let rows = c.rows(
+        "WITH RECURSIVE reachable(id) AS (SELECT $1::text COLLATE \"C\" UNION \
+         SELECT d.depends_on FROM @.task_deps d JOIN reachable r ON d.task=r.id) \
+         SELECT id FROM reachable LIMIT $2",
+        &[&root.to_string(), &(REACH + 1)],
+    )?;
+    if rows.len() > usize::try_from(REACH).map_err(invalid)? {
+        return Err(invalid(
+            "the canonical task depends on too many tasks to repoint",
+        ));
+    }
+    rows.iter()
+        .map(|row| col::<&str>(row, 0)?.parse().map_err(invalid))
+        .collect()
 }
 
 /// The edges that a repoint changed, before its events.

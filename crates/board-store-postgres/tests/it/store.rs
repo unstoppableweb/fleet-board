@@ -121,7 +121,7 @@ mod items {
         wait_reactivate_duplicate_active_contract, wait_reactivate_stored_text_contract,
         // Dependencies and claim-next order.
         claim_next_dependencies_contract, claim_next_ordering_contract, dependencies_contract,
-        dependency_cycle_race_contract,
+        dependency_cycle_race_contract, cross_board_dependency_recount_contract,
         // Label deletes and status changes and deletes with items.
         duplicate_status_role_contract, item_change_values_contract, labels_contract,
         status_category_completion_contract, status_delete_rank_contract,
@@ -2220,10 +2220,11 @@ mod graph {
         let workspace = workspace()?;
         let store = conformance_store(&workspace.runtime_config(), &workspace.schema, None)?;
         let (mut admin, schema, rt) = (workspace.admin()?, workspace.schema.clone(), runtime()?);
-        let (owner, asked, (a, b), [moving, sibling, waiting, held]) = rt.block_on(async {
+        let (owner, asked, (a, b), [moving, sibling, waiting, held, leaver]) = rt.block_on(async {
             let (owner, asked) = (agent(&store, "t8-owner", 171).await?, agent(&store, "t8-asked", 172).await?);
             let (a, b) = (board(&store, &owner, "t8-a").await?, board(&store, &owner, "t8-b").await?);
-            let tasks = [task(&store, &owner, a, "moving").await?, task(&store, &owner, a, "sibling").await?, task(&store, &owner, a, "waiting").await?, task(&store, &owner, b, "held").await?];
+            let tasks = [task(&store, &owner, a, "moving").await?, task(&store, &owner, a, "sibling").await?, task(&store, &owner, a, "waiting").await?, task(&store, &owner, b, "held").await?,
+                task(&store, &owner, a, "leaver").await?];
             Ok::<_, Box<dyn Error>>((owner, id(&asked)?, (a, b), tasks))
         })?;
         let mut seed = |item: ItemId, board: BoardId, size: i64| -> Res<String> {
@@ -2234,7 +2235,7 @@ mod graph {
             admin.execute(&format!("UPDATE {schema}.boards SET attachment_bytes=attachment_bytes+$2 WHERE id=$1"), &[&board.to_string(), &size])?;
             Ok(id)
         };
-        let (blob, context) = (seed(moving, a, 7)?, seed(sibling, a, 3)?);
+        let (blob, context, gone) = (seed(moving, a, 7)?, seed(sibling, a, 3)?, seed(sibling, a, 0)?);
         seed(held, b, 5)?;
         let mut state = || -> Res<(i64, i64, String, String, i64, i64)> {
             let row = admin.query_one(&format!("SELECT (SELECT attachment_bytes FROM {schema}.boards WHERE id=$1),\
@@ -2248,6 +2249,8 @@ mod graph {
         let head = rt.block_on(async {
             let question = json!({ "agent": asked, "question": "q", "questions": [{ "id": "go", "header": "Go", "question": "Go?", "context": context }] });
             store.set_waiting(&owner, waiting, input(question)?, NONE).await?;
+            let question = json!({ "agent": asked, "question": "q", "questions": [{ "id": "go", "header": "Go", "question": "Go?", "context": gone }] });
+            store.set_waiting(&owner, leaver, input(question)?, NONE).await?;
             let head = store.head().await?;
             for (task, quota) in [(sibling, u64::MAX), (waiting, u64::MAX)] {
                 let refused = store.move_item_board(&owner, task, b, None, None, None, NONE, quota).await;
@@ -2265,6 +2268,9 @@ mod graph {
             Ok::<_, Box<dyn Error>>(())
         })?;
         assert_eq!(state()?, (3, 12, b.to_string(), a.to_string(), before.4 + 1, 1));
+        // A deleted context attachment stays on no board: the waiting task moves.
+        admin.execute(&format!("DELETE FROM {schema}.attachments WHERE id=$1"), &[&gone])?;
+        rt.block_on(store.move_item_board(&owner, leaver, b, None, None, None, NONE, u64::MAX))?;
         Ok(())
     }
 
@@ -2293,30 +2299,6 @@ mod graph {
             assert_eq!(store.head().await?, head);
             assert_eq!(store.list_statuses(a, board_core::ItemKind::Task).await?.value, before);
             assert_eq!((store.get_item(one).await?.value.card.status_id, store.get_item(two).await?.value.card.status_id), (backlog, role));
-            Ok::<_, Box<dyn Error>>(())
-        })
-    }
-
-    /// A duplicate mark bounds the dependents that it repoints by those that
-    /// the caller may change: dependents on boards outside its grants do not
-    /// count.
-    #[test]
-    #[rustfmt::skip]
-    fn repoint_bound_counts_held_dependents() -> TestResult {
-        let workspace = workspace()?;
-        let store = conformance_store(&workspace.runtime_config(), &workspace.schema, None)?;
-        runtime()?.block_on(async {
-            let (owner, editor) = (agent(&store, "t1-owner", 201).await?, agent(&store, "t1-editor", 202).await?);
-            let (a, h) = (board(&store, &owner, "t1-a").await?, board(&store, &owner, "t1-h").await?);
-            store.add_member(&owner, a, AgentLookup::Id(id(&editor)?), None).await?;
-            let (dup, canon) = (task(&store, &owner, a, "dup").await?, task(&store, &owner, a, "canon").await?);
-            for n in 0..65 {
-                let new = json!({ "board": h, "kind": "task", "title": format!("h{n}"), "creator_level": "none", "dependencies": [dup] });
-                store.create_item(&owner, input(new)?, None).await?;
-            }
-            let marked = store.mark_duplicate(&editor, dup, canon, MarkDuplicate { repoint_deps: true, ..mark() }).await?.value;
-            let hidden = marked.not_repointed.iter().filter(|n| n.reason == board_core::RepointReason::NotAMember);
-            assert!(marked.repointed.is_empty() && hidden.count() == 65, "{marked:?}");
             Ok::<_, Box<dyn Error>>(())
         })
     }
@@ -2433,7 +2415,7 @@ mod graph {
         let workspace = workspace()?;
         let store = conformance_store(&workspace.runtime_config(), &workspace.schema, None)?;
         let (mut admin, schema, rt) = (workspace.admin()?, workspace.schema.clone(), runtime()?);
-        let (owner, made, (blockers, stage, shelf, backlog, label)) = rt.block_on(async {
+        let (owner, made, (blockers, stage, shelf, backlog, label), links) = rt.block_on(async {
             let (owner, watcher, editor) = (agent(&store, "t5-owner", 221).await?, agent(&store, "t5-watcher", 222).await?, agent(&store, "t5-editor", 223).await?);
             let a = board(&store, &owner, "t5-a").await?;
             for who in [&watcher, &editor] {
@@ -2445,9 +2427,14 @@ mod graph {
                 ids.push(store.create_status(&owner, a, board_core::ItemKind::Task, input(json!({ "name": name, "category": category }))?, None).await?.value.id);
             }
             let backlog = status(&store.list_statuses(a, board_core::ItemKind::Task).await?.value, "Backlog")?;
+            let mut links = Vec::new();
+            for (kind, status) in [("project", None), ("task", Some(ids[1]))] {
+                let new = json!({ "board": a, "kind": kind, "title": kind, "creator_level": "none", "status": status, "subscribers": [id(&watcher)?] });
+                links.push(store.create_item(&owner, input(new)?, None).await?.value.item.id);
+            }
             let mut blockers = Vec::new();
-            for title in ["x", "y"] {
-                let new = json!({ "board": a, "kind": "task", "title": title, "creator_level": "none", "status": ids[0] });
+            for (title, link) in [("x", "project"), ("y", "parent")] {
+                let new = json!({ "board": a, "kind": "task", "title": title, "creator_level": "none", "status": ids[0], (link): links[usize::from(link == "parent")] });
                 blockers.push(store.create_item(&owner, input(new)?, None).await?.value.item.id);
             }
             let mut made = Vec::new();
@@ -2463,18 +2450,19 @@ mod graph {
             store.set_admin_grants_only(false);
             let refused = store.create_item(&owner, input(new)?, None).await;
             assert!(matches!(&refused, Err(StoreError::Invalid(text)) if text.contains("256")), "{refused:?}");
-            Ok::<_, Box<dyn Error>>((owner, made, (blockers, ids[0], ids[1], backlog, label)))
+            Ok::<_, Box<dyn Error>>((owner, made, (blockers, ids[0], ids[1], backlog, label), links))
         })?;
         let mut sorted = made.clone();
         sorted.sort_by_key(ToString::to_string);
         let ends = [made[0], made[299]];
-        let mut rows = || -> Res<Vec<Vec<String>>> { ends.iter().map(|i| super::rerank::child_rows(&mut admin, &schema, &i.to_string())).collect() };
+        let mut rows = || -> Res<Vec<Vec<String>>> { ends.iter().chain(&links).map(|i| super::rerank::child_rows(&mut admin, &schema, &i.to_string())).collect() };
         let versions = || async { let mut v = Vec::new(); for i in ends { v.push(store.get_item(i).await?.value.card.version); } Ok::<_, StoreError>(v) };
         let items = |events: &[Arc<Event>], kind| events.iter().filter(|e| e.body.kind() == kind).filter_map(|e| e.item).collect::<Vec<_>>();
         let before = (rows()?, rt.block_on(versions())?);
         let deleted = rt.block_on(store.delete_label(&owner, label))?.events;
         assert_eq!(items(&deleted, EventKind::ItemUpdated), sorted);
-        let kept: Vec<Vec<String>> = before.0.iter().map(|r| r.iter().filter(|x| x.starts_with("sub:")).cloned().collect()).collect();
+        let mut kept: Vec<Vec<String>> = before.0[..2].iter().map(|r| r.iter().filter(|x| x.starts_with("sub:")).cloned().collect()).collect();
+        kept.extend(before.0[2..].iter().cloned());
         assert_eq!(rows()?, kept);
         assert_eq!(rt.block_on(versions())?, before.1.iter().map(|v| v + 1).collect::<Vec<_>>());
         let closed = rt.block_on(store.update_status(&owner, stage, input(json!({ "category": "done" }))?))?.events;
@@ -2483,6 +2471,9 @@ mod graph {
         assert_eq!(items(&closed, EventKind::ItemUpdated), [order.clone(), order, sorted].concat());
         assert_eq!(rows()?, kept);
         assert_eq!(rt.block_on(store.get_item(made[299]))?.value.card.open_deps, Some(0));
+        let (project, parent) = (rt.block_on(store.get_item(links[0]))?.value.card, rt.block_on(store.get_item(links[1]))?.value.card);
+        assert_eq!((project.open_task_count, parent.open_child_count), (Some(0), Some(0)));
+        assert_eq!(items(&closed, EventKind::ItemCounters), links);
         let moved = rt.block_on(store.delete_status(&owner, backlog, Some(shelf)))?;
         assert_eq!((moved.value, items(&moved.events, EventKind::ItemMoved)), (300, made.clone()));
         assert_eq!(rows()?, kept);
@@ -2493,8 +2484,10 @@ mod graph {
     }
 
     /// A hosted cross-board move that keeps its blocker open announces a
-    /// count-only recount on the dependent's board, scoped to both boards of
-    /// the move; the event names neither the blocker nor its boards.
+    /// count-only recount on the dependent's board once per side of the
+    /// move: a reader of the dependent's board and one side receives that
+    /// side's event, a reader of the dependent's board alone receives none,
+    /// and no event names the blocker or its boards in its card.
     #[test]
     #[rustfmt::skip]
     fn open_blocker_moves_recount_dependents() -> TestResult {
@@ -2510,14 +2503,15 @@ mod graph {
             store.set_admin_grants_only(true);
             let moved = store.move_item_board(&local, blocker, t, None, None, None, NONE, u64::MAX).await?.events;
             store.set_admin_grants_only(false);
-            let recount = moved.iter().find(|e| e.item == Some(dependent.id)).ok_or("recount")?;
-            let mut scope = vec![s, d, t];
-            scope.sort_unstable();
-            assert!(recount.board == Some(d) && recount.body.is_dependency_recount() && recount.board_scope() == scope, "{recount:?}");
-            let EventBody::ItemUpdated { item, .. } = &recount.body else { return Err("body".into()) };
-            assert_eq!((item.version, item.open_deps), (dependent.version, Some(1)));
-            let text = serde_json::to_string(item)?;
-            assert!(![blocker.to_string(), s.to_string(), t.to_string()].iter().any(|id| text.contains(id)), "{text}");
+            let recounts: Vec<_> = moved.iter().filter(|e| e.item == Some(dependent.id)).collect();
+            let reads = |held: &[BoardId]| recounts.iter().filter(|e| e.board_scope().iter().all(|b| held.contains(b))).count();
+            assert_eq!((reads(&[d, s]), reads(&[d, t]), reads(&[d]), recounts.len()), (1, 1, 0, 2), "{recounts:?}");
+            for recount in &recounts {
+                let EventBody::ItemUpdated { item, .. } = &recount.body else { return Err("body".into()) };
+                assert!(recount.board == Some(d) && recount.body.is_dependency_recount() && item.version == dependent.version, "{recount:?}");
+                let text = serde_json::to_string(item)?;
+                assert!(![blocker.to_string(), s.to_string(), t.to_string()].iter().any(|id| text.contains(id)), "{text}");
+            }
             Ok::<_, Box<dyn Error>>(())
         })
     }

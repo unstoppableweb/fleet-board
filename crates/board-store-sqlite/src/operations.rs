@@ -1562,8 +1562,19 @@ fn plan_dependency_repoints(
     canonical: TaskId,
     dependents: &[TaskId],
 ) -> Result<DependencyRepointPlan> {
-    let mut plan = DependencyRepointPlan::default();
+    let (mut plan, mut reached) = (DependencyRepointPlan::default(), None);
+    // The bound counts the dependents that the actor may change, during
+    // the plan: a dependent on another board is no part of it.
+    let held = |plan: &DependencyRepointPlan| {
+        let cycles = plan.not_repointed.iter();
+        plan.actions.len() + cycles.filter(|n| n.reason == RepointReason::Cycle).count()
+    };
     for dependent in dependents {
+        if held(&plan) > 64 {
+            return Err(StoreError::Conflict(ConflictReason::TooManyRelations {
+                limit: 64,
+            }));
+        }
         let detail: ItemDetail = db::one(m.conn, "items", *dependent, "dependent task")?;
         match member_or_local_admin(m, detail.card.board_id) {
             Ok(()) => {}
@@ -1587,7 +1598,12 @@ fn plan_dependency_repoints(
         if has_canonical {
             plan.actions
                 .push(DependencyRepointAction::Deduplicate(*dependent));
-        } else if dependency_would_cycle(m, *dependent, canonical)? {
+        } else if match &reached {
+            Some(reached) => reached,
+            None => reached.insert(reachable(m.conn, canonical)?),
+        }
+        .contains(&dependent.to_string())
+        {
             plan.not_repointed.push(NotRepointed {
                 item: related_item_ref(m.conn, ItemId::from(*dependent))?,
                 reason: RepointReason::Cycle,
@@ -1597,9 +1613,44 @@ fn plan_dependency_repoints(
                 .push(DependencyRepointAction::Transfer(*dependent));
         }
     }
+    if held(&plan) > 64 {
+        return Err(StoreError::Conflict(ConflictReason::TooManyRelations {
+            limit: 64,
+        }));
+    }
     plan.not_repointed
         .sort_by_key(|item| (item.item.number, item.item.id));
     Ok(plan)
+}
+
+/// The bound on the tasks that one repoint plan reads from the canonical's
+/// dependencies.
+const REACH: i64 = 4096;
+
+/// The tasks that `root` depends on, directly or not, with `root`: one
+/// statement, refused past [`REACH`] tasks.
+fn reachable(conn: &rusqlite::Connection, root: TaskId) -> Result<BTreeSet<String>> {
+    let mut statement = conn
+        .prepare(
+            "WITH RECURSIVE reachable(id) AS (SELECT ?1 UNION
+                 SELECT d.depends_on FROM task_deps d JOIN reachable r ON d.task=r.id)
+             SELECT id FROM reachable LIMIT ?2",
+        )
+        .map_err(db::error)?;
+    let rows = statement
+        .query_map(params![root.to_string(), REACH + 1], |row| {
+            row.get::<_, String>(0)
+        })
+        .map_err(db::error)?;
+    let found = rows
+        .collect::<rusqlite::Result<BTreeSet<_>>>()
+        .map_err(db::error)?;
+    if found.len() > usize::try_from(REACH).map_err(db::invalid)? {
+        return Err(StoreError::Invalid(
+            "the canonical task depends on too many tasks to repoint".into(),
+        ));
+    }
+    Ok(found)
 }
 
 /// Require board membership for item mutations, while preserving local-admin access.
@@ -1845,11 +1896,6 @@ fn mark_duplicate(
             return Err(StoreError::Invalid("dependencies require tasks".into()));
         };
         dependency_ids = dependent_tasks_for(m, duplicate_task)?;
-        if dependency_ids.len() > 64 {
-            return Err(StoreError::Conflict(ConflictReason::TooManyRelations {
-                limit: 64,
-            }));
-        }
     }
     let dependency_plan = if options.repoint_deps {
         let canonical_task = match canonical_id {
@@ -3173,25 +3219,31 @@ fn move_item_board(
             params![target_board.to_string(), id.to_string()],
         )
         .map_err(db::error)?;
-    // Each active structured wait names attachments of its own board after
-    // the move: the waits of the task, and the waits on the source board
-    // that name the attachments of the task.
-    if detail.card.waiting_on.is_some()
-        && let Some(questions) = &detail.card.waiting_questions
-    {
-        check_wait_question_contexts(m.conn, target_board, questions)?;
-    }
-    let sibling: bool = m
+    // No active structured wait names an existing attachment of another
+    // board after the move: the waits of the task, and the waits on the
+    // source board that name the attachments of the task. A deleted
+    // attachment stays on no board.
+    let questions = detail.card.waiting_questions.iter().flatten();
+    let questions = questions.filter(|_| detail.card.waiting_on.is_some());
+    let named: Vec<&str> = questions.filter_map(|q| q.context.as_deref()).collect();
+    let separated: bool = m
         .conn
         .query_row(
-            "SELECT EXISTS(SELECT 1 FROM items i, json_each(i.card,'$.waiting_questions') q
+            "SELECT EXISTS(SELECT 1 FROM attachments WHERE board_id<>?3
+                 AND id IN (SELECT value FROM json_each(?4)))
+             OR EXISTS(SELECT 1 FROM items i, json_each(i.card,'$.waiting_questions') q
              JOIN attachments a ON a.id=json_extract(q.value,'$.context')
              WHERE i.board_id=?1 AND i.waiting_on IS NOT NULL AND i.id<>?2 AND a.item_id=?2)",
-            params![source.id.to_string(), id.to_string()],
+            params![
+                source.id.to_string(),
+                id.to_string(),
+                target_board.to_string(),
+                db::encode(&named)?
+            ],
             |row| row.get(0),
         )
         .map_err(db::error)?;
-    if sibling {
+    if separated {
         return Err(StoreError::Invalid(
             "question.context must name an attachment on the item's board".into(),
         ));
@@ -3230,28 +3282,43 @@ fn move_item_board(
         None
     };
     changed(m, &mut detail)?;
-    if let ItemId::Task(task) = id
-        && old_open != new_open
-    {
-        refresh_dependents(m, &[source.id, target_board], [(task, unlinked.as_ref())])?;
-    } else if let ItemId::Task(task) = id
-        && m.admin_grants_only
-    {
-        // The open count stays, but a hosted reader of a dependent's board
-        // sees the blocker by its board: a count-only recount announces it.
-        for dependent in dependent_tasks_for(m, task)? {
+    if let ItemId::Task(task) = id {
+        // A hosted recount of a cross-board move names one side of it per
+        // event, and also announces counts that stay: a reader of the
+        // dependent's board and one side sees that side's event only.
+        let (hosted, flipped) = (m.admin_grants_only, old_open != new_open);
+        if flipped {
+            let both = [source.id, target_board];
+            let boards = if hosted { &both[..1] } else { &both[..] };
+            refresh_dependents(m, boards, [(task, unlinked.as_ref())])?;
+        }
+        let sides = if flipped {
+            vec![target_board]
+        } else {
+            vec![source.id, target_board]
+        };
+        let mut extras: Vec<BoardId> = unlinked.iter().map(|c| c.canonical.board_id).collect();
+        let transfers = unlinked.iter().flat_map(|c| &c.repointed);
+        extras.extend(transfers.flat_map(|t| [t.dependent.board_id, t.to.board_id]));
+        for dependent in dependent_tasks_for(m, task)?.into_iter().filter(|_| hosted) {
             let mut item: ItemDetail = db::one(m.conn, "items", dependent, "item")?;
             db::project_item_detail(m.conn, &mut item)?;
-            m.emit(
-                item.card.board_id,
-                Some(item.card.id),
-                EventBody::ItemUpdated {
-                    item: item.card,
-                    fields: vec!["open_deps".to_owned()],
-                    changes: Some(Vec::new()),
-                    dependency_recount_boards: vec![source.id, target_board],
-                },
-            )?;
+            for side in &sides {
+                let mut scope = extras.clone();
+                scope.push(*side);
+                scope.sort_unstable();
+                scope.dedup();
+                m.emit(
+                    item.card.board_id,
+                    Some(item.card.id),
+                    EventBody::ItemUpdated {
+                        item: item.card.clone(),
+                        fields: vec!["open_deps".to_owned()],
+                        changes: Some(Vec::new()),
+                        dependency_recount_boards: scope,
+                    },
+                )?;
+            }
         }
     }
 

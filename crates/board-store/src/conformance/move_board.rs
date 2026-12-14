@@ -1175,13 +1175,17 @@ pub async fn move_board_dependencies_and_quota_contract(store: Arc<dyn Store>) -
         recommended: None,
         context: Some(blob.id.to_string()),
     };
-    let wait = SetWaiting {
-        agent: actor_id(&asked)?,
-        question: board_core::WaitingQuestion::parse("Is the blob right?")?,
-        questions: Some(vec![question]),
+    let wait = |question| -> CaseResult<SetWaiting> {
+        Ok(SetWaiting {
+            agent: actor_id(&asked)?,
+            question: board_core::WaitingQuestion::parse("Is the blob right?")?,
+            questions: Some(vec![question]),
+        })
     };
     let pre = Precondition::default();
-    store.set_waiting(&actor, waiting.id, wait, pre).await?;
+    store
+        .set_waiting(&actor, waiting.id, wait(question.clone())?, pre)
+        .await?;
     for task in [moving.id, waiting.id] {
         let target = target.board.id;
         let refused = move_task(store.as_ref(), &actor, task, target, None, None, pre, 12).await;
@@ -1191,6 +1195,29 @@ pub async fn move_board_dependencies_and_quota_contract(store: Arc<dyn Store>) -
         );
     }
     store.clear_waiting(&actor, waiting.id, None, pre).await?;
+    // A deleted context attachment stays on no board: the waiting task moves.
+    let note = attachment_input(prerequisite.id, "move-deleted-note", 1)?;
+    let note = store.add_attachment(&actor, note).await?.value.id;
+    let named = board_core::WaitQuestion {
+        context: Some(note.to_string()),
+        ..question
+    };
+    let leaver = make_item(&store, source.board.id, None, "asks about a note", 37).await?;
+    store
+        .set_waiting(&actor, leaver.item.id, wait(named)?, pre)
+        .await?;
+    store.delete_attachment(&actor, note, None).await?;
+    move_task(
+        store.as_ref(),
+        &actor,
+        leaver.item.id,
+        target.board.id,
+        None,
+        None,
+        pre,
+        12,
+    )
+    .await?;
 
     let done_status = target
         .task_statuses
