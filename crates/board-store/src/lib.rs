@@ -1020,15 +1020,20 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         Err(hosted_read_unavailable())
     }
 
-    /// Returns `payload` with the item reference and title of each message
-    /// set from the item's current board and title when `agent` holds a
-    /// grant on that board, and cleared otherwise, read in one snapshot.
+    /// Returns `payload` with its names set from the current state for
+    /// `agent`, read in one snapshot: each message's item reference and
+    /// title from the item's current board and title when `agent` holds a
+    /// grant on that board, and none otherwise; in `content` summary mode,
+    /// the newest message's summary from its inbox row when `agent` holds a
+    /// grant on its item's current board and on the board it names, and
+    /// none otherwise.
     async fn scope_delivery_items(
         &self,
         agent: AgentId,
         payload: board_core::DeliveryPayload,
+        content: board_core::DeliveryContent,
     ) -> Result<board_core::DeliveryPayload, StoreError> {
-        let _ = (agent, payload);
+        let _ = (agent, payload, content);
         Err(hosted_read_unavailable())
     }
 

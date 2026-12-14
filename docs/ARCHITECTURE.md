@@ -297,9 +297,12 @@ messages and enforces ownership.
   committed end stops it and a rolled-back write ends no read. After the
   wait the read checks the credential, its expiry and the redaction
   generation again; an MCP frame waits without the credential decision and
-  decides again. Each hosted delivery claim and each attempt sets the
-  payload's item names from the items' current boards and titles, or
-  leaves them out without a grant. A watch on the recipient's grants and
+  decides again; it waits for one or more rollbacks within one budget. A
+  hosted download checks the redaction generation before its headers too.
+  Each hosted delivery claim and each attempt sets the payload's item names
+  from the items' current boards and titles, or leaves them out without a
+  grant, and reads a summary from the newest message's inbox row only with
+  a grant on its item's current board and on the board it names. A watch on the recipient's grants and
   on the boards of those items, registered before these reads and the
   fleet mention preview, makes an attempt stale when a grant ends or an
   item moves. A membership removal also removes the board watch. Hosted

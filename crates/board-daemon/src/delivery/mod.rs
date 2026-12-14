@@ -698,7 +698,11 @@ async fn deliver_batch(
                 return None;
             };
             let payload = batch.payload.clone();
-            match store.scope_delivery_items(batch.agent.id, payload).await {
+            let content = batch.channel.registration.content();
+            match store
+                .scope_delivery_items(batch.agent.id, payload, content)
+                .await
+            {
                 Ok(payload) => batch.payload = payload,
                 Err(_) => return None,
             }

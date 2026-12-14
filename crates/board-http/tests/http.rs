@@ -3781,12 +3781,12 @@ async fn hosted_event_reply_checks_credential_and_redaction_after_a_pending_gran
 }
 
 /// A hosted MCP event frame that meets a pending grant end at its last
-/// check waits for the outcome without the credential decision. After a
-/// rollback the frame goes out and the stream is open; after a commit,
-/// or a redaction that began during the wait, the stream ends.
+/// check waits for the outcome without the credential decision. After one
+/// or two rollbacks the frame goes out and the stream is open; after a
+/// commit, or a redaction that began during the wait, the stream ends.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hosted_mcp_frame_waits_for_a_pending_grant_end() -> TestResult {
-    for outcome in ["rollback", "commit", "redaction"] {
+    for outcome in ["rollback", "two rollbacks", "commit", "redaction"] {
         let (gate, _queued) = board_http::test_support::EgressGate::new();
         let h = Harness::start_gated(
             None,
@@ -3817,12 +3817,32 @@ async fn hosted_mcp_frame_waits_for_a_pending_grant_end() -> TestResult {
             json!({"method":"remove_member","params":{"board":"granted","agent":"event-reader"}});
         let steps = async {
             tokio::task::spawn_blocking(move || at_hold.recv_timeout(handoff)).await??;
+            let again = (outcome == "two rollbacks").then(|| gate.pause_next_decision());
             let _ = release.send(());
             tokio::time::sleep(Duration::from_millis(200)).await;
             if outcome == "redaction" {
                 board_store_sqlite::test_support::advance_redaction_generation(&h.sqlite);
             }
             writer.send(())?;
+            if let Some((checked, release)) = again {
+                // The frame decides again after the first rollback; a second
+                // grant end is pending at that decision and rolls back too.
+                tokio::time::timeout(handoff, checked).await??;
+                board_store_sqlite::test_support::fail_next_revoking_commit(&h.sqlite);
+                let (at_hold, writer) =
+                    board_store_sqlite::test_support::hold_next_revoking_commit(&h.sqlite);
+                let remove = json!({"method":"remove_member","params":{"board":"granted","agent":"event-reader"}});
+                let second = async {
+                    tokio::task::spawn_blocking(move || at_hold.recv_timeout(handoff)).await??;
+                    let _ = release.send(());
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    writer.send(())?;
+                    TestResult::Ok(())
+                };
+                let (removed, stepped) = tokio::join!(h.rpc_as(false, None, remove), second);
+                stepped?;
+                assert_eq!(removed?.0, StatusCode::SERVICE_UNAVAILABLE);
+            }
             TestResult::Ok(())
         };
         let (removed, stepped) = tokio::join!(h.rpc_as(false, None, remove), steps);
@@ -3834,7 +3854,7 @@ async fn hosted_mcp_frame_waits_for_a_pending_grant_end() -> TestResult {
             StatusCode::SERVICE_UNAVAILABLE
         };
         assert_eq!(removed?.0, expected);
-        if outcome == "rollback" {
+        if outcome.contains("rollback") {
             let event = stream
                 .next_where(|message| notification(message) == "notifications/events/event")
                 .await?;
@@ -6955,6 +6975,34 @@ async fn hosted_direct_board_reads_and_downloads_require_membership() -> TestRes
     };
     let sent = download_across_pending(&h, &gate, &path, token, remove(), redaction).await?;
     assert_eq!(sent.0, sent.1, "a chunk went out after a redaction began");
+    // A redaction that begins during the grant wait before the headers gives
+    // the retryable answer, with no headers of the file.
+    let (row, row_release) = gate.hold_next_row();
+    let before_headers = async {
+        tokio::time::timeout(handoff, row).await??;
+        board_store_sqlite::test_support::fail_next_revoking_commit(&h.sqlite);
+        let (at_hold, writer) =
+            board_store_sqlite::test_support::hold_next_revoking_commit(&h.sqlite);
+        let steps = async {
+            tokio::task::spawn_blocking(move || at_hold.recv_timeout(handoff)).await??;
+            let _ = row_release.send(());
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            board_store_sqlite::test_support::advance_redaction_generation(&h.sqlite);
+            writer.send(())?;
+            TestResult::Ok(())
+        };
+        let (removed, stepped) = tokio::join!(h.rpc_as(false, None, remove()), steps);
+        stepped?;
+        assert_eq!(removed?.0, StatusCode::SERVICE_UNAVAILABLE);
+        TestResult::Ok(())
+    };
+    let (response, stepped) = tokio::join!(download(), before_headers);
+    stepped?;
+    let response = response?;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let reply: Value = serde_json::from_slice(&response.into_body().collect().await?.to_bytes())?;
+    assert_eq!(reply["error"]["code"], "unavailable");
+    assert_eq!(reply["error"]["retryable"], true);
     let rotate = read("rotate_agent_token", json!({}));
     let (body, rotated) = download_during(&h, &gate, &path, token, rotate).await?;
     assert!(body.is_none(), "a token rotation left the download running");
@@ -7011,11 +7059,35 @@ async fn download_across_pending(
     let (removed, stepped) = tokio::join!(h.rpc_as(false, None, remove), steps);
     stepped?;
     assert_eq!(removed?.0, StatusCode::SERVICE_UNAVAILABLE);
-    let mut total = first;
-    while let Ok(Some(Ok(frame))) = tokio::time::timeout(handoff, body.frame()).await {
-        total += frame.into_data().map_or(0, |bytes| bytes.len());
+    Ok((first, first + body_len(&mut body, handoff).await?))
+}
+
+/// Reads `body` to its end and returns the bytes of its data frames; a
+/// body cut short ends at its error. Fails when no frame or end comes
+/// within `wait`.
+async fn body_len<B>(body: &mut B, wait: Duration) -> TestResult<usize>
+where
+    B: hyper::body::Body<Data = Bytes> + Unpin,
+{
+    let mut total = 0;
+    loop {
+        match tokio::time::timeout(wait, body.frame()).await {
+            Err(_) => return Err("the body stalled".into()),
+            Ok(None | Some(Err(_))) => return Ok(total),
+            Ok(Some(Ok(frame))) => total += frame.into_data().map_or(0, |bytes| bytes.len()),
+        }
     }
-    Ok((first, total))
+}
+
+#[tokio::test]
+async fn body_len_fails_on_a_stalled_body() -> TestResult {
+    let stalled = futures::stream::pending::<Result<Frame<Bytes>, std::convert::Infallible>>();
+    let mut body = http_body_util::StreamBody::new(stalled);
+    let read = body_len(&mut body, Duration::from_millis(100)).await;
+    assert!(read.is_err(), "a stalled body counts as read");
+    let mut full = Full::new(Bytes::from_static(b"four"));
+    assert_eq!(body_len(&mut full, Duration::from_secs(1)).await?, 4);
+    Ok(())
 }
 
 /// Downloads `path` with `token` and runs `change` between two hosted body

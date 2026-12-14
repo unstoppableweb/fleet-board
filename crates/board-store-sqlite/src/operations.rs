@@ -4404,9 +4404,11 @@ impl Store for SqliteStore {
         &self,
         agent: AgentId,
         mut payload: board_core::DeliveryPayload,
+        content: board_core::DeliveryContent,
     ) -> Result<board_core::DeliveryPayload> {
+        let summary_mode = content == board_core::DeliveryContent::Summary;
         self.read(move |conn, _| {
-            crate::delivery::scope_item_names(conn, &mut payload, agent)?;
+            crate::delivery::scope_item_names(conn, &mut payload, agent, summary_mode)?;
             Ok(payload)
         })
         .await

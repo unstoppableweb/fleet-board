@@ -7018,8 +7018,18 @@ async fn claimed_waiting_notices(
     {
         let payload = serde_json::to_string(&batch.payload)
             .map_err(|error| StoreError::Internal(error.to_string()))?;
-        for message in &batch.payload.messages {
+        // The hosted names of the same payload, set from the current state.
+        let content = board_core::DeliveryContent::Notice;
+        let scoped = store
+            .scope_delivery_items(batch.agent.id, batch.payload.clone(), content)
+            .await?;
+        for (message, scoped) in batch.payload.messages.iter().zip(&scoped.messages) {
             if message.topic == Some(Topic::WaitingOn) {
+                assert_eq!(
+                    (&scoped.item_ref, &scoped.item_title),
+                    (&message.item_ref, &message.item_title),
+                    "the hosted names match the frozen names"
+                );
                 found.push((
                     message.item_ref.clone(),
                     message.item_title.clone(),

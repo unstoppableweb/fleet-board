@@ -786,12 +786,14 @@ impl EgressGate {
                     } else {
                         None
                     };
-                    let mut waited = false;
+                    // One budget for every wait of this frame on a pending
+                    // grant end.
+                    let deadline = tokio::time::Instant::now() + wait;
                     let _decision = loop {
                         let Some(decision) = credential.decide(wait).await else {
                             return (frame, Verdict::End);
                         };
-                        if !waited && let Some(hold) = &checkpoint {
+                        if let Some(hold) = &checkpoint {
                             hold.at_decision().await;
                         }
                         if credential.unknowns() != unknowns {
@@ -811,15 +813,15 @@ impl EgressGate {
                             break decision;
                         };
                         // A pending grant end: wait for its outcome without
-                        // the decision, once and within the frame's wait,
-                        // then decide and check again. A committed end ends
-                        // the stream; a rollback lets the frame go on.
+                        // the decision, within the frame's budget, then
+                        // decide and check again. A committed end or the end
+                        // of the budget ends the stream; a rollback lets the
+                        // frame go on to a new decision.
                         drop(decision);
-                        let settled = tokio::time::timeout(wait, watch.revoked()).await;
-                        if waited || !matches!(settled, Ok(false)) {
+                        let settled = tokio::time::timeout_at(deadline, watch.revoked()).await;
+                        if !matches!(settled, Ok(false)) {
                             return (frame, Verdict::End);
                         }
-                        waited = true;
                     };
                     let keep = match &frame {
                         Ok(bytes) => {

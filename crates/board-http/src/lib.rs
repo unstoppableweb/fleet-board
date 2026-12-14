@@ -966,7 +966,10 @@ async fn last_check(
                     state.board.still_valid(authentication).await?;
                 }
             }
-            membership.is_none().then_some(generation)
+            // A hosted download checks the generation too, after its grant
+            // wait and before the headers: a delete that began meanwhile
+            // gives the retryable answer.
+            Some(generation)
         }
         LastCheck::Reply(generation)
         | LastCheck::Replay(generation)
