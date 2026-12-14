@@ -1161,7 +1161,7 @@ pub async fn move_board_dependencies_and_quota_contract(store: Arc<dyn Store>) -
     assert_eq!(dependent.open_deps, Some(1));
     // An active structured wait keeps its attachment context on its own
     // board: the move refuses the task whose attachment a wait on the
-    // source names, and the waiting task whose context stays behind.
+    // source names, and the waiting task whose context is left behind.
     let asked = context_as(store.as_ref(), "move-deps-asked", 35).await?;
     let waiting = make_item(&store, source.board.id, None, "asks about the blob", 36)
         .await?
@@ -1195,7 +1195,7 @@ pub async fn move_board_dependencies_and_quota_contract(store: Arc<dyn Store>) -
         );
     }
     store.clear_waiting(&actor, waiting.id, None, pre).await?;
-    // A deleted context attachment stays on no board: the waiting task moves.
+    // A deleted context attachment is on no board: the waiting task moves.
     let note = attachment_input(prerequisite.id, "move-deleted-note", 1)?;
     let note = store.add_attachment(&actor, note).await?.value.id;
     let named = board_core::WaitQuestion {

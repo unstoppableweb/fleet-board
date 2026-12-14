@@ -805,7 +805,7 @@ fn reopened(
     cleared: Option<&board_core::ClearedRelation>,
 ) -> Result<()> {
     if was_open != is_open(&mut m.c, card.status_id)? {
-        deps::refresh(m, &[card.board_id], &[(card.id, cleared)], false)?;
+        deps::refresh(m, &[card.board_id], &[(card.id, cleared)])?;
     }
     Ok(())
 }
@@ -1023,7 +1023,7 @@ pub(in crate::store) fn recategorized(
         })?;
     }
     let sources: Vec<_> = sources.iter().map(|(id, c)| (*id, c.as_ref())).collect();
-    deps::refresh(m, &[s.board_id], &sources, false)
+    deps::refresh(m, &[s.board_id], &sources)
 }
 
 /// Moves the items of a deleted status `from` to the bottom of `to`, in
@@ -1089,7 +1089,7 @@ pub(in crate::store) fn evacuate(
     })?;
     then(m)?;
     let sources: Vec<_> = sources.iter().map(|(id, c)| (*id, c.as_ref())).collect();
-    deps::refresh(m, &[from.board_id], &sources, false)?;
+    deps::refresh(m, &[from.board_id], &sources)?;
     u64::try_from(ids.len()).map_err(invalid)
 }
 

@@ -636,37 +636,45 @@ async fn cross_board_recounts(
         ..at(4)
     };
     store.set_admin_grants_only(true);
-    // Each hosted cross-board move of the blocker, open or done, announces
-    // a count-only recount on the dependent's board once per side of the
-    // move: a reader of the dependent's board and one side sees that side's
-    // event, and a reader of the dependent's board alone sees none.
-    let (home, away) = (blocker_board.board.id, destination.board.id);
-    let side = |other| {
-        let mut scope = vec![dependent_board.board.id, other];
-        scope.sort_unstable();
-        (Some(dependent_board.board.id), scope)
-    };
-    for (to, board, column) in [
-        (away, &destination, 5),
-        (home, &blocker_board, 0),
-        (away, &destination, 0),
-        (home, &blocker_board, 0),
+    // A hosted cross-board move that changes the blocker's open state
+    // announces one count-only recount on the dependent's board, for a
+    // reader of the dependent's board and both boards of the move; a reader
+    // of fewer of them receives none. A move that keeps the open state
+    // announces none.
+    let (home, away, own) = (
+        blocker_board.board.id,
+        destination.board.id,
+        dependent_board.board.id,
+    );
+    for (to, board, column, flips) in [
+        (away, &destination, 5, true),
+        (home, &blocker_board, 0, true),
+        (away, &destination, 0, false),
+        (home, &blocker_board, 0, false),
     ] {
-        let from = if to == home { away } else { home };
         let status = Some(board_core::StatusRef::Id(board.task_statuses[column].id));
         let pre = Precondition::default();
         let moved = store
             .move_item_board(&admin, blocker.id, to, status, None, None, pre, u64::MAX)
             .await?;
-        let recounts = moved
+        let recounts: Vec<_> = moved
             .events
             .iter()
-            .filter(|event| event.item == Some(dependent.id) && event.body.is_dependency_recount());
-        let mut seen: Vec<_> = recounts.map(|e| (e.board, e.board_scope())).collect();
-        let mut want = vec![side(from), side(to)];
-        seen.sort();
-        want.sort();
-        assert_eq!(seen, want);
+            .filter(|event| event.item == Some(dependent.id) && event.body.is_dependency_recount())
+            .collect();
+        let reads = |held: &[board_core::BoardId]| {
+            let shown =
+                |e: &&&Arc<board_core::Event>| e.board_scope().iter().all(|b| held.contains(b));
+            recounts.iter().filter(shown).count()
+        };
+        let seen = [
+            reads(&[own, home, away]),
+            reads(&[own, home]),
+            reads(&[own, away]),
+            reads(&[own]),
+        ];
+        assert_eq!(seen, if flips { [1, 0, 0, 0] } else { [0; 4] });
+        assert_eq!(recounts.len(), usize::from(flips));
         assert_eq!(
             store.get_item(dependent.id).await?.value.card.version,
             before

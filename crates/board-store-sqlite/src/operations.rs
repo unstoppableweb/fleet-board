@@ -1562,7 +1562,7 @@ fn plan_dependency_repoints(
     canonical: TaskId,
     dependents: &[TaskId],
 ) -> Result<DependencyRepointPlan> {
-    let (mut plan, mut reached) = (DependencyRepointPlan::default(), None);
+    let mut plan = DependencyRepointPlan::default();
     // The bound counts the dependents that the actor may change, during
     // the plan: a dependent on another board is no part of it.
     let held = |plan: &DependencyRepointPlan| {
@@ -1598,12 +1598,7 @@ fn plan_dependency_repoints(
         if has_canonical {
             plan.actions
                 .push(DependencyRepointAction::Deduplicate(*dependent));
-        } else if match &reached {
-            Some(reached) => reached,
-            None => reached.insert(reachable(m.conn, canonical)?),
-        }
-        .contains(&dependent.to_string())
-        {
+        } else if dependency_would_cycle(m, *dependent, canonical)? {
             plan.not_repointed.push(NotRepointed {
                 item: related_item_ref(m.conn, ItemId::from(*dependent))?,
                 reason: RepointReason::Cycle,
@@ -1621,36 +1616,6 @@ fn plan_dependency_repoints(
     plan.not_repointed
         .sort_by_key(|item| (item.item.number, item.item.id));
     Ok(plan)
-}
-
-/// The bound on the tasks that one repoint plan reads from the canonical's
-/// dependencies.
-const REACH: i64 = 4096;
-
-/// The tasks that `root` depends on, directly or not, with `root`: one
-/// statement, refused past [`REACH`] tasks.
-fn reachable(conn: &rusqlite::Connection, root: TaskId) -> Result<BTreeSet<String>> {
-    let mut statement = conn
-        .prepare(
-            "WITH RECURSIVE reachable(id) AS (SELECT ?1 UNION
-                 SELECT d.depends_on FROM task_deps d JOIN reachable r ON d.task=r.id)
-             SELECT id FROM reachable LIMIT ?2",
-        )
-        .map_err(db::error)?;
-    let rows = statement
-        .query_map(params![root.to_string(), REACH + 1], |row| {
-            row.get::<_, String>(0)
-        })
-        .map_err(db::error)?;
-    let found = rows
-        .collect::<rusqlite::Result<BTreeSet<_>>>()
-        .map_err(db::error)?;
-    if found.len() > usize::try_from(REACH).map_err(db::invalid)? {
-        return Err(StoreError::Invalid(
-            "the canonical task depends on too many tasks to repoint".into(),
-        ));
-    }
-    Ok(found)
 }
 
 /// Require board membership for item mutations, while preserving local-admin access.
@@ -3222,7 +3187,7 @@ fn move_item_board(
     // No active structured wait names an existing attachment of another
     // board after the move: the waits of the task, and the waits on the
     // source board that name the attachments of the task. A deleted
-    // attachment stays on no board.
+    // attachment is on no board.
     let questions = detail.card.waiting_questions.iter().flatten();
     let questions = questions.filter(|_| detail.card.waiting_on.is_some());
     let named: Vec<&str> = questions.filter_map(|q| q.context.as_deref()).collect();
@@ -3282,44 +3247,10 @@ fn move_item_board(
         None
     };
     changed(m, &mut detail)?;
-    if let ItemId::Task(task) = id {
-        // A hosted recount of a cross-board move names one side of it per
-        // event, and also announces counts that stay: a reader of the
-        // dependent's board and one side sees that side's event only.
-        let (hosted, flipped) = (m.admin_grants_only, old_open != new_open);
-        if flipped {
-            let both = [source.id, target_board];
-            let boards = if hosted { &both[..1] } else { &both[..] };
-            refresh_dependents(m, boards, [(task, unlinked.as_ref())])?;
-        }
-        let sides = if flipped {
-            vec![target_board]
-        } else {
-            vec![source.id, target_board]
-        };
-        let mut extras: Vec<BoardId> = unlinked.iter().map(|c| c.canonical.board_id).collect();
-        let transfers = unlinked.iter().flat_map(|c| &c.repointed);
-        extras.extend(transfers.flat_map(|t| [t.dependent.board_id, t.to.board_id]));
-        for dependent in dependent_tasks_for(m, task)?.into_iter().filter(|_| hosted) {
-            let mut item: ItemDetail = db::one(m.conn, "items", dependent, "item")?;
-            db::project_item_detail(m.conn, &mut item)?;
-            for side in &sides {
-                let mut scope = extras.clone();
-                scope.push(*side);
-                scope.sort_unstable();
-                scope.dedup();
-                m.emit(
-                    item.card.board_id,
-                    Some(item.card.id),
-                    EventBody::ItemUpdated {
-                        item: item.card.clone(),
-                        fields: vec!["open_deps".to_owned()],
-                        changes: Some(Vec::new()),
-                        dependency_recount_boards: scope,
-                    },
-                )?;
-            }
-        }
+    if let ItemId::Task(task) = id
+        && old_open != new_open
+    {
+        refresh_dependents(m, &[source.id, target_board], [(task, unlinked.as_ref())])?;
     }
 
     let to_position = ItemBoardPosition {

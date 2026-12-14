@@ -696,7 +696,7 @@ pub(in crate::store) fn mark_duplicate(
         && is_open(&mut m.c, old_card.status_id)?
         && !is_open(&mut m.c, duplicate.card.status_id)?
     {
-        deps::refresh(m, &scope, &[(id, None)], false)?;
+        deps::refresh(m, &scope, &[(id, None)])?;
     }
     #[rustfmt::skip]
     return Ok(MarkDuplicateResult {

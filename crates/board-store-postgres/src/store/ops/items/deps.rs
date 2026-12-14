@@ -209,22 +209,22 @@ fn emit_dependents(m: &mut Mutation<'_, '_>, changes: Changes) -> Result<()> {
 }
 
 /// A dependent with its new counts and edges, and its event: `None` when
-/// they stay and a hosted recount is not `forced`. A hosted count-only
-/// change keeps the version, and its event names `scope`.
+/// neither changes. A hosted count-only change keeps the version, and its
+/// event names `scope`.
 fn recount(
     m: &Mutation<'_, '_>,
     mut item: ItemDetail,
     (before, counts): ((u64, u64), (u64, u64)),
     (added, removed): (Vec<ItemSnapshot>, Vec<ItemSnapshot>),
-    (scope, forced): (Vec<BoardId>, bool),
+    scope: Vec<BoardId>,
 ) -> Option<(ItemDetail, EventBody)> {
     let edges = !added.is_empty() || !removed.is_empty();
-    if before == counts && !edges && !(forced && m.admin_grants_only) {
+    if before == counts && !edges {
         return None;
     }
     set_counts(&mut item.card, counts);
     let mut fields = Vec::new();
-    if before.1 != counts.1 || before == counts && !edges {
+    if before.1 != counts.1 {
         fields.push("open_deps".to_owned());
     }
     if before.0 != counts.0 {
@@ -257,7 +257,7 @@ fn recounted(
 ) -> Result<()> {
     let item = load(&mut m.c, task, "item")?;
     let counts = counts(&mut m.c, task, None)?;
-    if let Some((item, body)) = recount(m, item, (before, counts), edges, (scope, false)) {
+    if let Some((item, body)) = recount(m, item, (before, counts), edges, scope) {
         super::write_rows(&mut m.c, std::slice::from_ref(&item))?;
         emit(m, item.card.board_id, task, body)?;
     }
@@ -267,16 +267,11 @@ fn recounted(
 /// Recounts the dependents of each source, in chunks: one statement reads
 /// a chunk, one counts its dependencies and one writes it, and its events
 /// go in batches. A cleared duplicate relation adds the boards of its
-/// canonical and its transfers to the boards of a hosted recount. After a
-/// cross-board move (`moved`, `boards` its two sides), a hosted recount
-/// also announces counts that stay, since the move changes which of them a
-/// reader of the dependent's board sees, and names each side in its own
-/// event.
+/// canonical and its transfers to the boards of a hosted recount.
 pub(super) fn refresh(
     m: &mut Mutation<'_, '_>,
     boards: &[BoardId],
     sources: &[(ItemId, Option<&ClearedRelation>)],
-    moved: bool,
 ) -> Result<()> {
     let mut dependents = BTreeMap::<ItemId, Vec<BoardId>>::new();
     let ids: Vec<String> = sources.iter().map(|(id, _)| id.to_string()).collect();
@@ -301,9 +296,11 @@ pub(super) fn refresh(
         let counts = member_counts(&mut m.c, &ids, None)?;
         let mut batch = super::Batch::default();
         for ((task, scope), item) in chunk.iter().zip(super::load_many(&mut m.c, &ids)?) {
-            let joined = |sides: &[BoardId]| {
-                let mut scope = scope.clone();
-                scope.extend_from_slice(sides);
+            let mut scope = scope.clone();
+            let scope = if scope.is_empty() {
+                boards.to_vec()
+            } else {
+                scope.extend_from_slice(boards);
                 scope.sort_unstable();
                 scope.dedup();
                 scope
@@ -312,35 +309,10 @@ pub(super) fn refresh(
             let before = (card.dep_count.unwrap_or(0), card.open_deps.unwrap_or(0));
             let after = counts.get(task).copied().unwrap_or_default();
             let edges = (Vec::new(), Vec::new());
-            let all = if scope.is_empty() {
-                boards.to_vec()
-            } else {
-                joined(boards)
-            };
-            let Some((item, body)) = recount(m, item, (before, after), edges, (all, moved)) else {
+            let Some((item, body)) = recount(m, item, (before, after), edges, scope) else {
                 continue;
             };
-            // A hosted recount of a move names one side of it per event: a
-            // reader of the dependent's board and one side sees that event.
-            match &body {
-                EventBody::ItemUpdated {
-                    dependency_recount_boards: scope,
-                    ..
-                } if moved && !scope.is_empty() => {
-                    for side in boards {
-                        let mut one = body.clone();
-                        if let EventBody::ItemUpdated {
-                            dependency_recount_boards,
-                            ..
-                        } = &mut one
-                        {
-                            *dependency_recount_boards = joined(&[*side]);
-                        }
-                        batch.events.push((item.card.board_id, *task, one));
-                    }
-                }
-                _ => batch.events.push((item.card.board_id, *task, body)),
-            }
+            batch.events.push((item.card.board_id, *task, body));
             batch.rows.push(item);
         }
         batch.flush(m)?;
@@ -432,7 +404,7 @@ impl Plan {
 }
 
 /// Plans the repoint of `dependents` to `canonical`: a dependent outside
-/// the actor's boards or that would close a cycle stays.
+/// the actor's boards or that would close a cycle is not moved.
 pub(super) fn plan(
     m: &mut Mutation<'_, '_>,
     canonical: ItemId,

@@ -2268,7 +2268,7 @@ mod graph {
             Ok::<_, Box<dyn Error>>(())
         })?;
         assert_eq!(state()?, (3, 12, b.to_string(), a.to_string(), before.4 + 1, 1));
-        // A deleted context attachment stays on no board: the waiting task moves.
+        // A deleted context attachment is on no board: the waiting task moves.
         admin.execute(&format!("DELETE FROM {schema}.attachments WHERE id=$1"), &[&gone])?;
         rt.block_on(store.move_item_board(&owner, leaver, b, None, None, None, NONE, u64::MAX))?;
         Ok(())
@@ -2483,11 +2483,11 @@ mod graph {
         Ok(())
     }
 
-    /// A hosted cross-board move that keeps its blocker open announces a
-    /// count-only recount on the dependent's board once per side of the
-    /// move: a reader of the dependent's board and one side receives that
-    /// side's event, a reader of the dependent's board alone receives none,
-    /// and no event names the blocker or its boards in its card.
+    /// A hosted cross-board move that changes its blocker's open state
+    /// announces one count-only recount on the dependent's board, for a
+    /// reader of the dependent's board and both boards of the move; a reader
+    /// of fewer of them receives none, and the card names neither the blocker
+    /// nor its boards. A move that keeps the open state announces none.
     #[test]
     #[rustfmt::skip]
     fn open_blocker_moves_recount_dependents() -> TestResult {
@@ -2499,19 +2499,20 @@ mod graph {
             let blocker = task(&store, &owner, s, "blocker").await?;
             let new = json!({ "board": d, "kind": "task", "title": "dependent", "creator_level": "none", "dependencies": [blocker] });
             let dependent = store.create_item(&owner, input(new)?, None).await?.value.item;
+            let done = store.list_statuses(s, board_core::ItemKind::Task).await?.value.into_iter().find(|x| x.category == board_core::StatusCategory::Done).ok_or("done")?.id;
             let local = WriteCtx { actor: board_core::ActorRef::LocalAdmin, ..owner.clone() };
             store.set_admin_grants_only(true);
-            let moved = store.move_item_board(&local, blocker, t, None, None, None, NONE, u64::MAX).await?.events;
+            let kept = store.move_item_board(&local, blocker, t, None, None, None, NONE, u64::MAX).await?.events;
+            let closed = store.move_item_board(&local, blocker, s, Some(board_core::StatusRef::Id(done)), None, None, NONE, u64::MAX).await?.events;
             store.set_admin_grants_only(false);
-            let recounts: Vec<_> = moved.iter().filter(|e| e.item == Some(dependent.id)).collect();
+            assert!(!kept.iter().any(|e| e.item == Some(dependent.id)), "{kept:?}");
+            let recounts: Vec<_> = closed.iter().filter(|e| e.item == Some(dependent.id)).collect();
             let reads = |held: &[BoardId]| recounts.iter().filter(|e| e.board_scope().iter().all(|b| held.contains(b))).count();
-            assert_eq!((reads(&[d, s]), reads(&[d, t]), reads(&[d]), recounts.len()), (1, 1, 0, 2), "{recounts:?}");
-            for recount in &recounts {
-                let EventBody::ItemUpdated { item, .. } = &recount.body else { return Err("body".into()) };
-                assert!(recount.board == Some(d) && recount.body.is_dependency_recount() && item.version == dependent.version, "{recount:?}");
-                let text = serde_json::to_string(item)?;
-                assert!(![blocker.to_string(), s.to_string(), t.to_string()].iter().any(|id| text.contains(id)), "{text}");
-            }
+            assert_eq!([reads(&[d, s, t]), reads(&[d, s]), reads(&[d, t]), reads(&[d]), recounts.len()], [1, 0, 0, 0, 1], "{recounts:?}");
+            let EventBody::ItemUpdated { item, .. } = &recounts[0].body else { return Err("body".into()) };
+            assert!(recounts[0].board == Some(d) && recounts[0].body.is_dependency_recount() && item.version == dependent.version, "{recounts:?}");
+            let text = serde_json::to_string(item)?;
+            assert!(![blocker.to_string(), s.to_string(), t.to_string()].iter().any(|id| text.contains(id)), "{text}");
             Ok::<_, Box<dyn Error>>(())
         })
     }

@@ -168,7 +168,7 @@ fn move_bytes(m: &mut Mutation<'_, '_>, (id, from, to): (ItemId, BoardId, BoardI
 
 /// No active structured wait names an existing attachment of another board
 /// after the move: the waits of the task, and the waits on the source board
-/// that name the attachments of the task. A deleted attachment stays on no
+/// that name the attachments of the task. A deleted attachment is on no
 /// board.
 fn check_contexts(c: &mut Conn<'_, '_>, card: &ItemCard, to: BoardId) -> Result<()> {
     let questions = card
@@ -352,9 +352,9 @@ pub(in crate::store) fn move_item_board(
         None
     };
     changed(m, &mut detail, true)?;
-    // The dependents recount on any cross-board move: their counts change
-    // with the open state, and a hosted reader's view with the board.
-    deps::refresh(m, &[source.id, to_board], &[(id, unlinked.as_ref())], true)?;
+    if old_open != new_open {
+        deps::refresh(m, &[source.id, to_board], &[(id, unlinked.as_ref())])?;
+    }
     let to = ItemBoardPosition {
         board_id: to_board,
         slug: target.slug.clone(),
