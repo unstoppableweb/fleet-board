@@ -2954,6 +2954,9 @@ impl FindItemsQuery {
                 board_core::limits::MAX_FIELD_FILTERS
             )));
         }
+        if self.sort == ItemSort::Waiting {
+            return Err(StoreError::Invalid("sort waiting is not supported".into()));
+        }
         if self.search.title.is_some() && self.sort != ItemSort::Rank {
             return Err(StoreError::Invalid(
                 "title orders by board and number; it does not combine with sort activity".into(),

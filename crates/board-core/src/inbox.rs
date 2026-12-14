@@ -1160,7 +1160,9 @@ pub fn notifications(change: NotificationChange<'_>) -> Vec<Notification> {
                 );
             }
 
-            for item_change in changes.as_deref().unwrap_or_default() {
+            let changes = changes.as_deref().unwrap_or_default();
+            let multi_wait = has_multiple_wait_changes(changes);
+            for item_change in changes {
                 let ItemChange::WaitingOn {
                     from: Some(previous_wait),
                     to: None,
@@ -1177,7 +1179,7 @@ pub fn notifications(change: NotificationChange<'_>) -> Vec<Notification> {
                     previous_wait.wait_id,
                 );
                 let body = match previous_wait.asker.as_ref() {
-                    Some(asker) if Some(asker.id) != change.actor => format!(
+                    Some(asker) if multi_wait && Some(asker.id) != change.actor => format!(
                         "@{} cleared the wait for @{}. Asked by @{}.",
                         change.actor_name, previous_wait.agent.name, asker.name
                     ),
@@ -1200,7 +1202,8 @@ pub fn notifications(change: NotificationChange<'_>) -> Vec<Notification> {
                     &body,
                     &reference,
                 );
-                if let Some(asker) = previous_wait.asker.as_ref()
+                if multi_wait
+                    && let Some(asker) = previous_wait.asker.as_ref()
                     && asker.id != previous_wait.agent.id
                 {
                     let asker_recipients = filter_recipients(&change, [asker.id]);
@@ -1344,7 +1347,9 @@ pub fn notifications(change: NotificationChange<'_>) -> Vec<Notification> {
             }
         }
         EventBody::ItemUpdated { item, changes, .. } if item.board_id == change.board.id => {
-            for item_change in changes.as_deref().unwrap_or_default() {
+            let wait_changes = changes.as_deref().unwrap_or_default();
+            let multi_wait = has_multiple_wait_changes(wait_changes);
+            for item_change in wait_changes {
                 let crate::ItemChange::WaitingOn {
                     from,
                     to,
@@ -1488,6 +1493,7 @@ pub fn notifications(change: NotificationChange<'_>) -> Vec<Notification> {
                     let asker_suffix = previous
                         .asker
                         .as_ref()
+                        .filter(|_| multi_wait)
                         .map(|agent| format!(" Asked by @{}.", agent.name))
                         .unwrap_or_default();
                     let is_forced = *forced || *clear_kind == Some(WaitClearKind::Forced);
@@ -2160,6 +2166,14 @@ fn generated_body(raw: &str) -> MessageBody {
         body.push_str("Board notification");
     }
     MessageBody(body)
+}
+
+fn has_multiple_wait_changes(changes: &[ItemChange]) -> bool {
+    changes
+        .iter()
+        .filter(|change| matches!(change, ItemChange::WaitingOn { .. }))
+        .nth(1)
+        .is_some()
 }
 
 fn item_subject(board: &BoardSlug, item: &ItemCard, suffix: &str) -> String {
