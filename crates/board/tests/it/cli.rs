@@ -9834,7 +9834,10 @@ fn no_save_register_and_rotate_omit_token_files() -> Result<()> {
         let stderr = String::from_utf8_lossy(&rot_out.stderr);
         assert!(stderr.contains("locked-agent.token"), "stderr: {stderr}");
         assert!(stderr.contains("dead token"), "stderr: {stderr}");
-        assert!(!stderr.contains(&new_locked), "rotate stderr holds the token");
+        assert!(
+            !stderr.contains(&new_locked),
+            "rotate stderr holds the token"
+        );
 
         drop(restore);
         let _ = board
