@@ -335,6 +335,7 @@ export class BoardStore {
    */
   private generations = 0;
   private currentOutOfSync = false;
+  private currentReloading = false;
   /** Held cards whose rank predates a `column_reranked` of their column. */
   private staleRank = new Set<ItemId>();
   private counters = new Map<ItemId, CounterEntry>();
@@ -415,6 +416,8 @@ export class BoardStore {
   get boardUnavailable(): boolean { return this.currentBoardUnavailable; }
   /** A re-pull of the board failed and is being retried: what is shown may be stale. */
   get outOfSync(): boolean { return this.currentOutOfSync; }
+  /** A snapshot load is in flight while the held snapshot stays on screen. */
+  get reloading(): boolean { return this.currentReloading; }
   /** Whether the signed-in agent is a member of the board; null until known. */
   get member(): boolean | null { return this.currentMember; }
   /**
@@ -563,6 +566,7 @@ export class BoardStore {
       this.currentBoardDeleted = false;
       this.currentBoardUnavailable = false;
       this.currentOutOfSync = false;
+      this.currentReloading = false;
       for (const label of snapshot.labels ?? []) this.labelById.set(label.id, label);
 
       const ordered = [...snapshot.columns].sort((a, b) => a.status.position - b.status.position);
@@ -1106,11 +1110,17 @@ export class BoardStore {
     });
   }
 
+  /** @internal */
+  setReloading(value: boolean): void {
+    if (this.currentReloading !== value) this.batch(() => { this.currentReloading = value; this.changedBoard = true; });
+  }
+
   /** @internal The board no longer exists (event or a not_found re-pull). */
   markBoardDeleted(): void {
     if (this.currentBoardDeleted) return;
     this.batch(() => {
       this.currentBoardDeleted = true;
+      this.currentReloading = false;
       this.changedBoard = true;
     });
   }
@@ -1125,6 +1135,7 @@ export class BoardStore {
       this.currentCursor = null;
       this.instructionsTextVersion = 0;
       this.currentOutOfSync = false;
+      this.currentReloading = false;
       this.currentMember = null;
       this.currentRole = null;
       this.membershipCarried = false;

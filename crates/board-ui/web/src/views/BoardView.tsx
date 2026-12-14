@@ -487,6 +487,7 @@ export function BoardView(props: {
     view.board();
     return store.outOfSync;
   });
+  const reloading = createMemo(() => (view.board(), store.reloading));
   const member = createMemo(() => {
     view.board();
     return store.member;
@@ -820,7 +821,7 @@ export function BoardView(props: {
     setStaleFilter(0);
   };
   const noMatches = createMemo(() =>
-    loaded() && !deleted() && !unavailable() && !outOfSync() && !settingsOpen() && (filtersActive(filters()) || !!queryFilter()) &&
+    loaded() && !deleted() && !unavailable() && !outOfSync() && !reloading() && !settingsOpen() && (filtersActive(filters()) || !!queryFilter()) &&
     columnIds().length > 0 && columnIds().every((c) => c.empty())
   );
 

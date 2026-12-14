@@ -213,7 +213,7 @@ export class BoardController {
     this.snapshotLoading = false;
     this.bufferedEvents = [];
     this.rewound = "unavailable";
-    if (this.store.boardUnavailable) return;
+    if (this.store.boardUnavailable) return this.store.setReloading(false);
     this.store.markBoardUnavailable();
     this.onUnavailable?.();
   }
@@ -571,6 +571,7 @@ export class BoardController {
     if (this.disposed) return Promise.resolve();
     const epoch = ++this.epoch;
     this.snapshotLoading = true;
+    this.store.setReloading(true);
     this.bufferedEvents = [...initialEvents];
     return this.fetchSnapshot(epoch, 0, 0);
   }
@@ -614,6 +615,7 @@ export class BoardController {
       }
       if (isPermanent(error)) {
         this.snapshotLoading = false;
+        this.store.setReloading(false);
         throw error;
       }
       this.store.setOutOfSync(true);
