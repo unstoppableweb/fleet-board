@@ -1,6 +1,7 @@
 //! PostgreSQL operations for agents, boards and their catalog.
 
 pub(super) mod agents;
+pub(super) mod items;
 pub(super) mod labels;
 pub(super) mod members;
 
@@ -516,7 +517,7 @@ pub(crate) fn create_board(m: &mut Mutation<'_, '_>, new: NewBoard) -> Result<Bo
             instructions_version: board.instructions_version,
         },
     )?;
-    join(m, board.id, board.created_by.id)?;
+    join(m, board.id, board.created_by.id, false)?;
     // The creator is admin by definition; its member_joined is the event.
     m.c.exec(
         "UPDATE @.board_members SET role='admin' WHERE board_id=$1 AND agent_id=$2",
@@ -702,8 +703,17 @@ fn require_enrollment_admin(m: &Mutation<'_, '_>) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn join(m: &mut Mutation<'_, '_>, board: BoardId, agent: AgentId) -> Result<()> {
-    require_enrollment_admin(m)?;
+/// Joins `agent`. An `auto` join (an owner or subscriber of an item)
+/// needs a board admin in hosted mode; any other is enrollment.
+pub(crate) fn join(
+    m: &mut Mutation<'_, '_>,
+    board: BoardId,
+    agent: AgentId,
+    auto: bool,
+) -> Result<()> {
+    if !auto {
+        require_enrollment_admin(m)?;
+    }
     let record: Agent = m.c.data("agents", agent, "agent")?;
     if record.state != AgentState::Active {
         return Err(StoreError::Invalid(
@@ -713,6 +723,9 @@ pub(crate) fn join(m: &mut Mutation<'_, '_>, board: BoardId, agent: AgentId) -> 
     let _: Board = m.c.data("boards", board, "board")?;
     if is_member(&mut m.c, board, agent)? {
         return Ok(());
+    }
+    if auto && m.admin_grants_only {
+        require_admin(m, board)?;
     }
     check_member_limit(&mut m.c, board)?;
     m.c.exec(
@@ -724,7 +737,7 @@ pub(crate) fn join(m: &mut Mutation<'_, '_>, board: BoardId, agent: AgentId) -> 
         EventBody::MemberJoined {
             board_id: board,
             agent: AgentRef::from(&record),
-            auto: false,
+            auto,
             admin: false,
             role: None,
         },
@@ -886,7 +899,7 @@ fn check_status_name(c: &mut Conn<'_, '_>, s: &Status) -> Result<()> {
     Ok(())
 }
 
-fn save_status(c: &mut Conn<'_, '_>, s: &Status) -> Result<()> {
+pub(crate) fn save_status(c: &mut Conn<'_, '_>, s: &Status) -> Result<()> {
     #[rustfmt::skip]
     let params: Params<'_> = &[
         &s.id.to_string(), &s.board_id.to_string(), &enum_text(&s.kind)?, &s.name.as_str(),
@@ -988,7 +1001,8 @@ pub(crate) fn create_status(
     Ok(status)
 }
 
-/// No item rows exist yet, so a category change moves no item counter.
+/// A category change of a status that holds items moves their counters and
+/// times, which comes with a later change of this backend: it is refused.
 pub(crate) fn update_status(
     m: &mut Mutation<'_, '_>,
     (id, patch): (StatusId, StatusPatch),
@@ -1014,6 +1028,9 @@ pub(crate) fn update_status(
     }
     if let Some(v) = patch.color {
         s.color = v;
+    }
+    if s.category != old.category && has_items(&mut m.c, id)? {
+        return Err(deferred("status category changes with items"));
     }
     if s != old {
         if s.name != old.name {
@@ -1068,7 +1085,15 @@ pub(crate) fn reorder_statuses(
     Ok(result)
 }
 
-/// No item rows exist yet, so a status has no items to move.
+fn has_items(c: &mut Conn<'_, '_>, status: StatusId) -> Result<bool> {
+    c.flag(
+        "SELECT EXISTS(SELECT 1 FROM @.items WHERE status_id=$1)",
+        &[&status.to_string()],
+    )
+}
+
+/// A status that holds items is refused: moving them comes with a later
+/// change of this backend.
 pub(crate) fn delete_status(
     m: &mut Mutation<'_, '_>,
     (id, move_to): (StatusId, Option<StatusId>),
@@ -1091,6 +1116,9 @@ pub(crate) fn delete_status(
         if to == id {
             return Err(StoreError::Invalid("move_to must be another status".into()));
         }
+    }
+    if has_items(&mut m.c, id)? {
+        return Err(deferred("status deletes with items"));
     }
     m.c.exec("DELETE FROM @.statuses WHERE id=$1", &[&id.to_string()])?;
     let mut remaining = statuses(&mut m.c, s.board_id, s.kind)?;
@@ -1152,9 +1180,11 @@ pub(crate) fn lookup_idempotency(
     if col::<&str>(&row, 0)? != method || col::<&str>(&row, 1)? != fingerprint.to_string() {
         return Err(StoreError::Conflict(ConflictReason::IdempotencyKeyReused));
     }
+    let value = super::hosted::plain(col(&row, 2)?)?;
+    items::check_replay(&method, &value)?;
     Ok(Some(board_store::StoredResult {
         erasure: None,
-        value: super::hosted::plain(col(&row, 2)?)?,
+        value,
         cursor: col::<&str>(&row, 3)?.parse().map_err(invalid)?,
         inbox_cursor: col::<Option<&str>>(&row, 4)?
             .map(|cursor| cursor.parse().map_err(invalid))

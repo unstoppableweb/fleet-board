@@ -1162,8 +1162,20 @@ pub async fn commit_generation_contract(store: Arc<dyn Store>) -> CaseResult {
     let (first, plain) = scope(add("first")).await;
     let first = first?;
     // A delete records the generation that includes its own raise.
+    let noted = store.redaction_generation();
     let (deleted, own) = scope(store.delete_comment(&author, first)).await;
     deleted?;
+    let generation = store.redaction_generation();
+    assert!(generation.started > noted.started, "the delete starts");
+    assert!(generation.settled(), "the delete settles");
+    assert_eq!(
+        generation.committed, generation.started,
+        "the delete commits"
+    );
+    assert!(
+        generation.committed_since(noted.finished),
+        "a commit after the note"
+    );
     let after = store.redaction_generation().started;
     assert_eq!(after, before + 1, "a comment delete raises the generation");
     assert_eq!(plain.expected(), Some(before), "a plain write's generation");

@@ -1822,6 +1822,17 @@ fn mark_duplicate(
     let old_relation = stored_duplicate_record(m.conn, item_id)?;
     let old_canonical_id = old_relation.as_ref().map(|(id, _)| *id);
     let child_duplicates = duplicate_children(m.conn, item_id)?;
+    // The mark rewrites each child duplicate: a hosted caller needs a grant
+    // on the board of every child.
+    if let (true, Some(agent)) = (
+        m.admin_grants_only && !m.ctx.actor.is_local_admin(),
+        m.ctx.actor.id(),
+    ) {
+        let gate = crate::hosted::HostedGate::new(m.conn, agent);
+        for child in &child_duplicates {
+            item_member(m, gate.item_board(*child)?)?;
+        }
+    }
     if resulting_duplicate_count(m.conn, item_id, canonical_id)? > 64 {
         return Err(StoreError::Conflict(ConflictReason::TooManyRelations {
             limit: 64,
@@ -3187,11 +3198,17 @@ fn move_item_board(
         (_, StatusCategory::Done) => Some(m.ctx.now),
         (_, _) => None,
     };
+    // A task that leaves the done category loses its duplicate relation.
+    let unlinked = if !old_open && new_open {
+        clear_duplicate_relation(m, &mut detail, RelationChangeReason::Reopened)?
+    } else {
+        None
+    };
     changed(m, &mut detail)?;
     if let ItemId::Task(task) = id
         && old_open != new_open
     {
-        refresh_dependents(m, &[source.id, target_board], [(task, None)])?;
+        refresh_dependents(m, &[source.id, target_board], [(task, unlinked.as_ref())])?;
     }
 
     let to_position = ItemBoardPosition {
@@ -3254,6 +3271,8 @@ fn move_item_board(
         departure_changes.push(change.clone());
         arrival_changes.push(change);
     }
+    append_transition_changes(&mut departure_changes, unlinked.as_ref());
+    append_transition_changes(&mut arrival_changes, unlinked.as_ref());
     m.emit_with_project(
         source.id,
         Some(id),
@@ -3766,6 +3785,19 @@ impl Store for SqliteStore {
     ) -> Result<board_store::InboxPage> {
         self.read(move |c, b| crate::inbox::list(c, b, agent, &filter, page))
             .await
+    }
+    async fn list_inbox_for_member(
+        &self,
+        agent: board_core::AgentId,
+        board: BoardRef,
+        mut filter: board_store::InboxFilter,
+        page: PageRequest,
+    ) -> Result<board_store::InboxPage> {
+        self.read(move |c, b| {
+            filter.board = Some(queries::hosted_board(c, &board, agent)?);
+            crate::inbox::list(c, b, agent, &filter, page)
+        })
+        .await
     }
     async fn read_messages(
         &self,
@@ -4326,48 +4358,41 @@ impl Store for SqliteStore {
         self.redaction.read()
     }
 
-    async fn watch_attachment_grant(
+    async fn watch_visibility(
         &self,
-        agent: AgentId,
-        attachment: &board_core::Attachment,
-    ) -> Result<Arc<std::sync::atomic::AtomicBool>> {
+        scope: board_store::VisibilityScope,
+    ) -> Result<Arc<board_store::ReadWatch>> {
         let mut watches = self.read_watches.lock().await;
-        watches
-            .attachments
-            .retain(|(_, watch)| watch.strong_count() > 0);
-        let watch = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let scope = crate::AttachmentScope(
-            agent,
-            attachment.board_id,
-            attachment.item_id,
-            attachment.id,
-        );
-        watches.attachments.push((scope, Arc::downgrade(&watch)));
+        watches.0.retain(|(_, watch)| watch.strong_count() > 0);
+        let watch = Arc::new(board_store::ReadWatch::default());
+        watches.0.push((scope, Arc::downgrade(&watch)));
         Ok(watch)
     }
-
-    async fn watch_event_grants(
+    async fn scope_delivery_items(
         &self,
         agent: AgentId,
-        boards: &[BoardId],
-    ) -> Result<Arc<std::sync::atomic::AtomicBool>> {
-        let mut watches = self.read_watches.lock().await;
-        watches
-            .events
-            .retain(|(_, _, watch)| watch.strong_count() > 0);
-        let watch = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        watches
-            .events
-            .push((agent, boards.to_vec(), Arc::downgrade(&watch)));
-        Ok(watch)
+        mut payload: board_core::DeliveryPayload,
+        content: board_core::DeliveryContent,
+    ) -> Result<board_core::DeliveryPayload> {
+        let summary_mode = content == board_core::DeliveryContent::Summary;
+        self.read(move |conn, _| {
+            crate::delivery::scope_item_names(conn, &mut payload, agent, summary_mode)?;
+            Ok(payload)
+        })
+        .await
     }
-    async fn delivery_batch(&self, key: &str) -> Result<Option<board_store::DeliveryBatch>> {
+    async fn delivery_batch(
+        &self,
+        channel: &str,
+        key: &str,
+    ) -> Result<Option<board_store::DeliveryBatch>> {
+        let channel = channel.to_owned();
         let key = key.to_owned();
         self.read(move |conn, _| {
             let data: Option<String> = conn
                 .query_row(
-                    "SELECT batch_data FROM deliveries WHERE batch_key=? AND batch_data IS NOT NULL",
-                    [key],
+                    "SELECT batch_data FROM deliveries WHERE batch_key=? AND channel_id=? AND batch_data IS NOT NULL ORDER BY seq LIMIT 1",
+                    params![key, channel],
                     |row| row.get(0),
                 )
                 .optional()
@@ -4429,8 +4454,9 @@ impl Store for SqliteStore {
         let ctx = ctx.clone();
         let scope = board_store::write_scope::capture()
             .ok_or_else(board_store::write_scope::missing_scope)?;
+        let clock = self.writer_clock.clone();
         self.read(move |conn, _| {
-            db::authorize_write(conn, &ctx, ctx.now)?;
+            db::authorize_write(conn, &ctx, ctx.now.max(clock.now()))?;
             let member = ctx.actor.id().ok_or(StoreError::Unauthorized)?;
             scope.check_agent(member)?;
             crate::hosted::HostedGate::new(conn, member).replay(&ctx, &scope)

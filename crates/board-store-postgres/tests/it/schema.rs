@@ -1967,6 +1967,15 @@ fn concurrent_migrators_override_repeatable_read_and_read_only_defaults() -> Tes
     let mut holder = workspace.migrator()?;
     let mut observer = workspace.admin()?;
     let schema = workspace.schema.as_str();
+    let lock = format!("{schema}.migration_lock");
+    let oid: u32 = observer
+        .query_one(
+            "SELECT $1::pg_catalog.text::pg_catalog.regclass::pg_catalog.oid",
+            &[&lock],
+        )
+        .map_err(safe("resolve the migration lock"))?
+        .try_get(0)
+        .map_err(safe("read the migration lock OID"))?;
     thread::scope(|scope| -> TestResult {
         let mut guard = holder
             .transaction()
@@ -1984,9 +1993,9 @@ fn concurrent_migrators_override_repeatable_read_and_read_only_defaults() -> Tes
             let waiting: bool = observer
                 .query_one(
                     "SELECT pg_catalog.count(*) = 2 FROM pg_catalog.pg_locks \
-                     WHERE relation = $1::pg_catalog.text::pg_catalog.regclass \
+                     WHERE relation = $1 \
                        AND locktype = 'relation' AND mode = 'ExclusiveLock' AND NOT granted",
-                    &[&format!("{schema}.migration_lock")],
+                    &[&oid],
                 )
                 .map_err(safe("check both migrators are waiting"))?
                 .try_get(0)
@@ -2000,7 +2009,15 @@ fn concurrent_migrators_override_repeatable_read_and_read_only_defaults() -> Tes
         assert!(both_waited, "both migrators must wait for the lock");
         for worker in workers {
             let result = worker.join().map_err(|_| "a migrator thread stopped")?;
-            assert!(result.is_ok(), "a concurrent migration failed");
+            // Under contention the peer can hold the lock past a waiter's
+            // budget. A fresh migration gets its own lock wait and snapshot.
+            let result = match result {
+                Err(MigrateError::LockTimeout) => migrate(&config, NoTls, schema),
+                result => result,
+            };
+            if let Err(err) = result {
+                panic!("a concurrent migration failed: {err:?}");
+            }
         }
         Ok(())
     })?;

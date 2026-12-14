@@ -10,7 +10,7 @@ use postgres::Row;
 
 use super::{Conn, Mutation, Result, member, page, require_admin, resolve_agent_id, token};
 use crate::store::{
-    db::{col, decode, deferred, enum_text, head, invalid},
+    db::{col, decode, enum_text, head, invalid},
     hosted,
 };
 
@@ -307,16 +307,11 @@ pub(in crate::store) fn remove_member(
     let id = resolve_agent_id(&mut m.c, &lookup)?;
     if let Some(member) = find_member(&mut m.c, board, &AgentLookup::Id(id))? {
         guard_last_admin(m, board, &member)?;
-        if release
-            && m.c.flag(
-                "SELECT EXISTS(SELECT 1 FROM @.items i JOIN @.statuses s ON s.id=i.status_id \
-             WHERE i.owner=$1 AND i.board_id=$2 AND s.category<>'done')",
-                &[&id.to_string(), &board.to_string()],
-            )?
-        {
-            return Err(deferred("release owned items"));
-        }
         remove_membership(m, board, member.agent, true, release)?;
+        if release {
+            let reason = board_core::HandOffReason::MemberRemoved;
+            super::items::release_owned_items(m, (id, Some(board)), reason, None)?;
+        }
     }
     Ok(())
 }

@@ -996,6 +996,8 @@ async fn an_overdue_repoint_lookup_stops_the_repoint_until_its_reap() -> TestRes
 pub(super) struct SchedulerSeed {
     failed_reap: bool,
     sample: std::sync::Mutex<Option<oneshot::Sender<(bool, bool)>>>,
+    release_channels: std::sync::Mutex<Vec<String>>,
+    release_each_pass: std::sync::Mutex<VecDeque<(oneshot::Sender<()>, tokio::task::AbortHandle)>>,
 }
 
 impl SchedulerSeed {
@@ -1005,9 +1007,20 @@ impl SchedulerSeed {
             Arc::new(Self {
                 failed_reap,
                 sample: std::sync::Mutex::new(Some(sample)),
+                release_channels: std::sync::Mutex::new(Vec::new()),
+                release_each_pass: std::sync::Mutex::new(VecDeque::new()),
             }),
             received,
         )
+    }
+
+    fn release_each_pass(channels: Vec<String>) -> Arc<Self> {
+        Arc::new(Self {
+            failed_reap: false,
+            sample: std::sync::Mutex::new(None),
+            release_channels: std::sync::Mutex::new(channels),
+            release_each_pass: std::sync::Mutex::new(VecDeque::new()),
+        })
     }
 
     pub(super) async fn prepare(
@@ -1016,6 +1029,23 @@ impl SchedulerSeed {
         deliveries: &mut Jobs,
         recoveries: &mut Jobs,
     ) {
+        let channels = std::mem::take(&mut *self.release_channels.lock().unwrap());
+        if !channels.is_empty() {
+            let mut queued = self.release_each_pass.lock().unwrap();
+            for channel in channels {
+                let (go, wait) = oneshot::channel::<()>();
+                let handle = deliveries.spawn(async move {
+                    let _ = wait.await;
+                    None
+                });
+                reservations
+                    .channels
+                    .insert(channel.clone(), Reservation::Running);
+                reservations.tasks.insert(handle.id(), channel);
+                queued.push_back((go, handle));
+            }
+            return;
+        }
         if self.failed_reap {
             let reap = tokio::spawn(std::future::pending::<()>());
             reap.abort();
@@ -1050,6 +1080,16 @@ impl SchedulerSeed {
         }
         while ready.iter().any(|job| !job.is_finished()) {
             tokio::task::yield_now().await;
+        }
+    }
+
+    pub(super) async fn before_second_join(&self) {
+        let next = self.release_each_pass.lock().unwrap().pop_front();
+        if let Some((go, handle)) = next {
+            let _ = go.send(());
+            while !handle.is_finished() {
+                tokio::task::yield_now().await;
+            }
         }
     }
 
@@ -2321,6 +2361,22 @@ async fn process_payload_after_a_revision_purge_after_launch_is_not_written() ->
     delete_across_a_claimed_batch(DeleteAt::MentionPurgeAfterLaunch).await
 }
 
+/// Hosted mode: the worker read the mention's comment through the
+/// receiver's grant, and the grant ends after the fleet channel's check. The
+/// send carries no preview of the comment and no name of the task.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn process_payload_after_a_grant_end_after_launch_has_no_preview() -> TestResult {
+    delete_across_a_claimed_batch(DeleteAt::MentionGrantEndAfterLaunch).await
+}
+
+/// Hosted mode: the task of the mention moves to a board without a grant
+/// for the receiver after the fleet channel's check. The send carries no
+/// preview of the comment and no name of the task.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn process_payload_after_a_task_move_after_launch_has_no_preview() -> TestResult {
+    delete_across_a_claimed_batch(DeleteAt::MentionMoveAfterLaunch).await
+}
+
 /// G4b, with the child alive past its deadline: the run found the payload
 /// stale before its first byte, and the timeout keeps that outcome, so the
 /// worker reloads at once instead of counting a failed attempt.
@@ -2830,6 +2886,12 @@ enum DeleteAt {
     MentionDeleteAfterLaunch,
     MentionRetryAfterDelete,
     MentionPurgeAfterLaunch,
+    /// Hosted mode: the receiver's board grant ends after the fleet
+    /// channel's check, while its `send` process starts.
+    MentionGrantEndAfterLaunch,
+    /// Hosted mode: the task moves to a board without a grant for the
+    /// receiver after the fleet channel's check, while its `send` starts.
+    MentionMoveAfterLaunch,
     /// As `AfterTheFleetStart`, and that `send` child never exits.
     AfterTheFleetStartThenTimeout,
     /// While the fleet `send` writes its payload to a full pipe.
@@ -2916,6 +2978,8 @@ impl DeleteAt {
                 | Self::MentionDeleteAfterLaunch
                 | Self::MentionRetryAfterDelete
                 | Self::MentionPurgeAfterLaunch
+                | Self::MentionGrantEndAfterLaunch
+                | Self::MentionMoveAfterLaunch
         )
     }
 
@@ -3254,6 +3318,32 @@ async fn delete_across_a_claimed_batch(at: DeleteAt) -> TestResult {
         .value
         .comment;
 
+    let away = if matches!(at, DeleteAt::MentionMoveAfterLaunch) {
+        let away = board_core::input::NewBoard {
+            slug: board_core::BoardSlug::parse("claimed-away")?,
+            name: "claimed-away".to_owned(),
+            description: String::new(),
+            task_statuses: None,
+            project_statuses: None,
+            instructions: board_core::Instructions::empty(),
+        };
+        let away = store.create_board(&author, away).await?.value.board.id;
+        // A subscriber joins the target board with the task: the receiver
+        // unsubscribes, so the move grants it nothing.
+        let precondition = board_core::input::Precondition::default();
+        store
+            .remove_subscribers(&receiver, item.id, vec![receiver_id], precondition)
+            .await?;
+        Some(away)
+    } else {
+        None
+    };
+    if matches!(
+        at,
+        DeleteAt::MentionGrantEndAfterLaunch | DeleteAt::MentionMoveAfterLaunch
+    ) {
+        store.set_admin_grants_only(true);
+    }
     // The worker notes the generation, claims the batch (its summary quotes
     // the comment), and the delete commits before the send.
     let mut generation = store.redaction_generation().finished;
@@ -3352,6 +3442,8 @@ async fn delete_across_a_claimed_batch(at: DeleteAt) -> TestResult {
         | DeleteAt::PurgeAfterTheFleetStart
         | DeleteAt::MentionDeleteAfterLaunch
         | DeleteAt::MentionPurgeAfterLaunch
+        | DeleteAt::MentionGrantEndAfterLaunch
+        | DeleteAt::MentionMoveAfterLaunch
         | DeleteAt::AfterTheFleetStartThenTimeout
         | DeleteAt::AfterTheFleetStartThenCancel
         | DeleteAt::AfterTheFleetStartThenMarkRead
@@ -3374,6 +3466,8 @@ async fn delete_across_a_claimed_batch(at: DeleteAt) -> TestResult {
             | DeleteAt::PurgeAfterTheFleetStart
             | DeleteAt::MentionDeleteAfterLaunch
             | DeleteAt::MentionPurgeAfterLaunch
+            | DeleteAt::MentionGrantEndAfterLaunch
+            | DeleteAt::MentionMoveAfterLaunch
             | DeleteAt::AfterTheFleetStartThenTimeout
             | DeleteAt::AfterTheFleetStartThenCancel
             | DeleteAt::AfterTheFleetStartThenMarkRead
@@ -3683,6 +3777,33 @@ async fn delete_across_a_claimed_batch(at: DeleteAt) -> TestResult {
                 let purged = store.purge_comment_revisions(&author, comment.id).await?;
                 assert_eq!(purged.value, 1, "the previous revision was purged");
             }
+            DeleteAt::MentionGrantEndAfterLaunch => {
+                let receiver = board_core::AgentLookup::Id(receiver_id);
+                store
+                    .remove_member(&admin, board.id, receiver, false)
+                    .await?;
+            }
+            DeleteAt::MentionMoveAfterLaunch => {
+                let away = away.ok_or("no away board")?;
+                let precondition = board_core::input::Precondition::default();
+                store
+                    .move_item_board(
+                        &admin,
+                        item.id,
+                        away,
+                        None,
+                        None,
+                        None,
+                        precondition,
+                        1 << 40,
+                    )
+                    .await?;
+                let granted = store.board_memberships(receiver_id, &[away]).await?;
+                assert!(
+                    granted.is_empty(),
+                    "the move granted the receiver its board"
+                );
+            }
             DeleteAt::MentionPurgeAfterLaunch => {
                 store
                     .edit_comment(
@@ -3890,11 +4011,25 @@ async fn delete_across_a_claimed_batch(at: DeleteAt) -> TestResult {
                 | DeleteAt::PurgeAfterTheFleetStart
                 | DeleteAt::MentionDeleteAfterLaunch
                 | DeleteAt::MentionRetryAfterDelete
+                | DeleteAt::MentionGrantEndAfterLaunch
+                | DeleteAt::MentionMoveAfterLaunch
         ) {
             assert!(
                 !sent[0].contains("Preview for message "),
                 "the reloaded prompt must not preview removed text"
             );
+        }
+        if matches!(
+            at,
+            DeleteAt::MentionGrantEndAfterLaunch | DeleteAt::MentionMoveAfterLaunch
+        ) {
+            // The item line of each message: its reference and title.
+            let items = sent[0].lines().filter(|line| line.starts_with("- from "));
+            for line in items {
+                for name in ["claimed#1", "claimed batch", "claimed-away"] {
+                    assert!(!line.contains(name), "the retry names its task: {line}");
+                }
+            }
         }
         return Ok(());
     }
@@ -4791,6 +4926,7 @@ async fn a_reap_past_the_bound_records_nothing_and_leaves_the_batch_in_flight() 
     let dir = tempfile::tempdir()?;
     let (store, agent, batch, pid_file) = backstop_case(dir.path()).await?;
     let key = batch.key.clone();
+    let channel = batch.channel.id.clone();
     let (seams, release, held) = overdue_reap_seams();
     let task = deliver_with_seams(&store, dir.path(), batch, seams);
     let overdue = tokio::time::timeout(Duration::from_secs(30), task).await??;
@@ -4804,7 +4940,7 @@ async fn a_reap_past_the_bound_records_nothing_and_leaves_the_batch_in_flight() 
         "no retry is recorded"
     );
     assert!(
-        store.delivery_batch(&key).await?.is_some(),
+        store.delivery_batch(&channel, &key).await?.is_some(),
         "the batch stays in flight"
     );
     held_until_the_reap(overdue, &release, &pid_file).await
@@ -5372,7 +5508,7 @@ impl HeldCase {
         let held_relay = dir.join("held.sh");
         script(
             &held_relay,
-            "#!/bin/sh\n/bin/cat > /dev/null\nif [ -f \"$1/hang\" ]; then\n echo run >> \"$1/h-runs\"\n echo $$ > \"$1/h.pid.tmp\"\n /bin/mv \"$1/h.pid.tmp\" \"$1/h.pid\"\n exec /bin/sleep 30\nfi\necho ok >> \"$1/h-delivered\"\n",
+            "#!/bin/sh\nif [ -f \"$1/save-payload\" ]; then /bin/cat > \"$1/h-payload\"; else /bin/cat > /dev/null; fi\nif [ -f \"$1/hang\" ]; then\n echo run >> \"$1/h-runs\"\n echo $$ > \"$1/h.pid.tmp\"\n /bin/mv \"$1/h.pid.tmp\" \"$1/h.pid\"\n exec /bin/sleep 30\nfi\necho ok >> \"$1/h-delivered\"\n",
         )
         .await?;
         let other_relay = dir.join("other.sh");
@@ -6807,4 +6943,221 @@ async fn a_probe_taken_by_the_wait_counts_toward_the_next_pass() -> TestResult {
     );
     paused.reap().await?;
     paused.stop().await
+}
+
+/// Scheduler wait after a skipped head: waits one second, ends at once
+/// on an inbox wake, resets when a channel is released after an empty claim,
+/// and does not wait for an overdue maintenance deadline.
+#[tokio::test]
+async fn scheduler_wait_after_skipped_head_reset_maintenance_and_wake() -> TestResult {
+    use process::WaitEvent;
+
+    async fn next(rx: &mut mpsc::UnboundedReceiver<WaitEvent>) -> TestResult<Option<WaitEvent>> {
+        Ok(tokio::time::timeout(Duration::from_secs(10), rx.recv()).await?)
+    }
+    let spawn = |store: &Arc<dyn Store>, dir: &Path, seams: process::Seams| {
+        let (probes, receiver) = mpsc::channel(PROBE_QUEUE);
+        let (nudges, nudge_receiver) = mpsc::channel(16);
+        let (shutdown, stop) = watch::channel(false);
+        let task = tokio::spawn(process::SEAMS.scope(
+            seams,
+            run(
+                Arc::clone(store),
+                Disables::default(),
+                delivery_config(dir),
+                Arc::default(),
+                receiver,
+                nudge_receiver,
+                stop,
+            ),
+        ));
+        (task, probes, nudges, shutdown)
+    };
+
+    // Wait after a skipped head (production 1 s default), then wake on an inbox
+    // message during a long wait override so the wake depends on event order.
+    {
+        let dir = tempfile::tempdir()?;
+        let case = HeldCase::new(dir.path()).await?;
+        case.send(&case.held, &case.held_ctx).await?;
+        rusqlite::Connection::open(dir.path().join("scheduler.db"))?.execute(
+            "UPDATE delivery_channels SET data='{not json' WHERE id=?",
+            rusqlite::params![case.held.delivery_channels[0].id],
+        )?;
+        let (wait_tx, mut wait_rx) = mpsc::unbounded_channel();
+        let seams = process::Seams {
+            waits: Some(wait_tx),
+            ..Default::default()
+        };
+        let (task, _probes, _nudges, shutdown) = spawn(&case.store, dir.path(), seams);
+        assert_eq!(
+            next(&mut wait_rx).await?,
+            Some(WaitEvent::Delay(Duration::from_secs(1)))
+        );
+        assert_eq!(next(&mut wait_rx).await?, Some(WaitEvent::Wake("sleep")));
+        shutdown.send_replace(true);
+        tokio::time::timeout(Duration::from_secs(10), task).await??;
+
+        let long_wait = Duration::from_hours(8760);
+        let (wait_tx, mut wait_rx) = mpsc::unbounded_channel();
+        let seams = process::Seams {
+            waits: Some(wait_tx),
+            skipped_wait: Some(long_wait),
+            ..Default::default()
+        };
+        let (task, _probes, _nudges, shutdown) = spawn(&case.store, dir.path(), seams);
+        assert_eq!(next(&mut wait_rx).await?, Some(WaitEvent::Delay(long_wait)));
+        case.send(&case.other, &case.other_ctx).await?;
+        assert_eq!(next(&mut wait_rx).await?, Some(WaitEvent::Wake("inbox")));
+        wait_for_file(&dir.path().join("o-delivered")).await?;
+        shutdown.send_replace(true);
+        tokio::time::timeout(Duration::from_secs(10), task).await??;
+    }
+
+    // A channel released after an empty claim clears the skipped-head wait.
+    {
+        let dir = tempfile::tempdir()?;
+        let case = HeldCase::new(dir.path()).await?;
+        case.send(&case.held, &case.held_ctx).await?;
+        let mut channels: Vec<String> = (0..MAX_JOIN_RESTARTS)
+            .map(|i| format!("dummy-{i}"))
+            .collect();
+        channels.push(case.held.delivery_channels[0].id.clone());
+        let (wait_tx, mut wait_rx) = mpsc::unbounded_channel();
+        let seams = process::Seams {
+            scheduler: Some(SchedulerSeed::release_each_pass(channels)),
+            waits: Some(wait_tx),
+            ..Default::default()
+        };
+        let (task, _probes, _nudges, shutdown) = spawn(&case.store, dir.path(), seams);
+        assert_eq!(
+            next(&mut wait_rx).await?,
+            Some(WaitEvent::Delay(Duration::ZERO))
+        );
+        wait_for_file(&dir.path().join("h-delivered")).await?;
+        shutdown.send_replace(true);
+        tokio::time::timeout(Duration::from_secs(10), task).await??;
+    }
+
+    // An overdue maintenance pass does not take the one-second wait.
+    {
+        let dir = tempfile::tempdir()?;
+        let store = empty_store(dir.path()).await?;
+        let (wait_tx, mut wait_rx) = mpsc::unbounded_channel();
+        let seams = process::Seams {
+            waits: Some(wait_tx),
+            maintenance_interval_ms: Some(0),
+            ..Default::default()
+        };
+        let (task, _probes, _nudges, shutdown) = spawn(&store, dir.path(), seams);
+        let events = [
+            next(&mut wait_rx).await?,
+            next(&mut wait_rx).await?,
+            next(&mut wait_rx).await?,
+        ];
+        shutdown.send_replace(true);
+        tokio::time::timeout(Duration::from_secs(10), task).await??;
+        assert_eq!(
+            events,
+            [
+                Some(WaitEvent::Delay(Duration::ZERO)),
+                Some(WaitEvent::Wake("sleep")),
+                Some(WaitEvent::Delay(Duration::ZERO)),
+            ]
+        );
+    }
+
+    Ok(())
+}
+
+/// Redaction refresh rejects any stored batch envelope whose attempt, channel,
+/// batch key, or recipient disagrees with the claimed batch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_redaction_refresh_refuses_a_mismatched_envelope() -> TestResult {
+    for kind in [
+        "attempt",
+        "payload_recipient",
+        "batch_agent",
+        "channel",
+        "key",
+    ] {
+        let dir = tempfile::tempdir()?;
+        let case = HeldCase::new(dir.path()).await?;
+        case.send(&case.held, &case.held_ctx).await?;
+        let batch = case
+            .store
+            .claim_delivery(Timestamp::now(), &board_store::ChannelExclusion::new())
+            .await?
+            .ok_or("claimed")?;
+        let sql = match kind {
+            "attempt" => "UPDATE deliveries SET batch_data=json_set(batch_data,'$.attempt',9) WHERE batch_key=?".to_owned(),
+            "payload_recipient" => format!("UPDATE deliveries SET batch_data=json_set(batch_data,'$.payload.agent.id','{}') WHERE batch_key=?", case.other.id),
+            "batch_agent" => format!("UPDATE deliveries SET batch_data=json_set(batch_data,'$.agent.id','{}') WHERE batch_key=?", case.other.id),
+            "channel" => format!("UPDATE deliveries SET batch_data=json_set(batch_data,'$.channel.id','{}') WHERE batch_key=?", case.other.delivery_channels[0].id),
+            _ => "UPDATE deliveries SET batch_data=json_set(batch_data,'$.key','batch_other') WHERE batch_key=?".to_owned(),
+        };
+        rusqlite::Connection::open(dir.path().join("scheduler.db"))?
+            .execute(&sql, rusqlite::params![batch.key])?;
+        let stale_gen = case.store.redaction_generation().finished.wrapping_add(1);
+        let epochs = Disables::default().watch(batch.agent.id, inactive_shutdown());
+        let t = transports(dir.path());
+        let overdue = deliver_batch(
+            Arc::clone(&case.store),
+            ExecChannel::real(),
+            t.webhook,
+            t.fleet,
+            batch,
+            stale_gen,
+            epochs,
+            None,
+        )
+        .await;
+        assert!(overdue.is_none(), "{kind}");
+        assert!(!dir.path().join("h-delivered").exists(), "{kind}");
+    }
+    Ok(())
+}
+
+/// Redaction refresh adopts and sends a stored batch envelope whose channel,
+/// batch key, attempt, and recipient match the claimed batch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_redaction_refresh_adopts_a_matching_envelope() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let case = HeldCase::new(dir.path()).await?;
+    tokio::fs::write(dir.path().join("save-payload"), b"").await?;
+    case.send(&case.held, &case.held_ctx).await?;
+    let mut batch = case
+        .store
+        .claim_delivery(Timestamp::now(), &board_store::ChannelExclusion::new())
+        .await?
+        .ok_or("claimed")?;
+    batch.payload.session = "kept-session".to_owned();
+    rusqlite::Connection::open(dir.path().join("scheduler.db"))?.execute(
+        "UPDATE deliveries SET batch_data=json_set(batch_data,'$.payload.unread',77) WHERE batch_key=?",
+        rusqlite::params![batch.key],
+    )?;
+    let stale_gen = case.store.redaction_generation().finished.wrapping_add(1);
+    let epochs = Disables::default().watch(batch.agent.id, inactive_shutdown());
+    let t = transports(dir.path());
+    let overdue = deliver_batch(
+        Arc::clone(&case.store),
+        ExecChannel::real(),
+        t.webhook,
+        t.fleet,
+        batch,
+        stale_gen,
+        epochs,
+        None,
+    )
+    .await;
+    assert!(overdue.is_none());
+    assert!(
+        dir.path().join("h-delivered").exists(),
+        "matching refreshed envelope must be delivered"
+    );
+    let sent: DeliveryPayload =
+        serde_json::from_slice(&tokio::fs::read(dir.path().join("h-payload")).await?)?;
+    assert_eq!(sent.unread, 77, "refreshed stored payload must be adopted");
+    assert_eq!(sent.session, "kept-session", "repoint session must be kept");
+    Ok(())
 }

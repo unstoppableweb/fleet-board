@@ -285,7 +285,31 @@ messages and enforces ownership.
   Cards and blocked filters use only visible dependencies. Scoped queries
   check grants before paging, grouping and counting.
 - The global agent directory, presence and recipient-private inbox keep their
-  read access rules. A membership removal also removes the board watch. Hosted
+  read access rules. A hosted inbox board filter resolves against the caller's
+  grant in the list snapshot: a missing board and an ungranted board give the
+  same `not_found`. A hosted delivery names an item, and a fleet mention
+  summary quotes a comment, only while the recipient holds a grant on its
+  current board. A duplicate notice names the other task only to a recipient
+  with a grant on that task's board. A hosted `mark_duplicate` needs a grant on
+  the board of every child duplicate that it rewrites. A write that ends a
+  hosted download or event read marks its watch pending before the commit;
+  a read that checks the watch meanwhile waits for the outcome, so a
+  committed end stops it and a rolled-back write ends no read. After the
+  wait the read checks the credential and its expiry again, and an event
+  reply also the redaction generation; an MCP frame waits without the credential decision and
+  decides again; it waits for one or more rollbacks within one budget and
+  hands off no frame past it. A hosted download reads the watch of its own
+  attachment, which a delete of the attachment, its comment, item or board,
+  or an end of the caller's grant ends; a delete elsewhere does not end it.
+  Each hosted delivery claim and each attempt sets the payload's item names
+  from the items' current boards and titles, or leaves them out without a
+  grant, and reads a summary from the newest message's inbox row only with
+  a grant on its item's current board and on the board it names. A
+  duplicate notice, a move notice and an overflow digest, whose text can
+  name a second board, have no hosted summary. A watch on the recipient's grants and
+  on the boards of those items, registered before these reads and the
+  fleet mention preview, makes an attempt stale when a grant ends or an
+  item moves. A membership removal also removes the board watch. Hosted
   history, activity and event feeds include only events covered by current
   membership grants. Statistics and HTTP MCP task waits remain unavailable.
   The wiki Store methods have their own access checks and no RPC methods.
@@ -1813,8 +1837,12 @@ Download: `GET /api/v1/attachments/{id}/content`, 200 with the bytes streamed.
   bounded timeouts and an 8 KiB response cap, with proxies and redirects
   disabled. Both endpoints support the `BlobStore` calls of the attachment
   routes, the collector and `backup`. `open` checks the endpoint and bucket
-  name before it makes a client or a request. It applies Cloud Storage's
-  bucket naming rules and refuses bad input as `Internal`.
+  name before it makes a client or a request. Bucket names use lowercase
+  ASCII letters, digits, hyphens, underscores and dots, with a letter or
+  digit at each end. Names contain 3 to 63 characters, or up to 222 with
+  dots and 1 to 63 characters per component. Validation rejects IPv4
+  forms, the `goog` prefix and the substrings `google` and `g00gle`.
+  Invalid input returns `Internal`.
   - **Workspace keys.** One handle serves one workspace in one bucket. The
     object name is `<workspace>/sha256/<hex>`. A `WorkspaceId` holds only
     ASCII letters, digits, `-` and `_`, and a `BlobKey` is `sha256/` and 64
@@ -1836,15 +1864,20 @@ Download: `GET /api/v1/attachments/{id}/content`, 200 with the bytes streamed.
   - **Create-only publish.** Staging hashes the input as it writes to a
     private temporary file and enforces the byte cap before writing. The
     file uses the configured staging directory or the system temporary
-    directory. On Unix staging sets mode 0600 on the open file and checks
-    its mode and zero links before writing attachment bytes. The file
-    handle closes on cancellation, discard, or completion. Staged bytes are
-    bound to one endpoint, bucket and workspace. `publish_new` verifies
-    the staged size, SHA-256 and bucket settings, then streams the file
-    with `ifGenerationMatch=0`. The service creates the object with a new
-    generation, or refuses with 412 when an object exists.
-    Only 200 is a create, and the reply must name the object and give a
-    generation, the staged `size` and the staged `crc32c`. On 412 the backend
+    directory. Linux uses `O_TMPFILE` on supported filesystems. The store
+    removes a named fallback file that fails to unlink twice at the next
+    `stage` or on drop. Its fault hook exists only under `conformance`. Unix
+    staging sets mode 0600 and checks the mode and zero links before
+    writing attachment bytes. Staging and streaming use chunks of up to
+    256 KiB. The file handle closes on cancellation, discard, or
+    completion. Staged bytes are bound to one endpoint, bucket and
+    workspace. `publish_new` verifies the staged size, SHA-256 and bucket
+    settings, then streams the file with `ifGenerationMatch=0` and
+    sends the verified CRC32C as `x-goog-hash: crc32c=<base64>`. The
+    service creates the object with a new generation, or refuses with
+    412 when an object exists. A create requires HTTP 200, a full byte
+    count from that upload stream, and a reply with the object name,
+    generation, staged `size` and staged `crc32c`. On 412 the backend
     reads the existing object and compares its size and SHA-256 with the
     staged bytes: a match is `Existed` with that object's generation, a
     mismatch is `Corrupt`. It never overwrites existing bytes. A timeout or a
@@ -1920,22 +1953,34 @@ Download: `GET /api/v1/attachments/{id}/content`, 200 with the bytes streamed.
     `169.254.169.254` with `Metadata-Flavor: Google` under the blob I/O
     exception. It disables proxies and redirects, uses a one-second
     connect timeout and a two-second request deadline, and caps the
-    response at 8 KiB. The provider caches the default service account's
-    token and serializes refreshes. It refreshes up to 30 seconds before
-    expiration. A refresh failure pauses metadata requests for one second
-    and preserves an unexpired credential until GCS rejects it. A 401
+    response at 8 KiB. The token reply accepts extra fields and requires
+    one correctly typed `access_token`, `expires_in` and `token_type`
+    field each. The provider caches the default service account's token
+    and owns one in-flight refresh task. Callers use an unexpired cached
+    credential during a proactive refresh. Callers with an empty or
+    expired cache share the in-flight refresh, including during cooldown,
+    and a waiter that finds no valid credential when its refresh ends
+    joins a newer active refresh, for at most three refreshes in total.
+    The refresh updates the cache even if callers cancel. Expiry counts
+    from the reply arrival. The refresh window starts before expiry by the
+    lesser of 30 seconds and half the lifetime. A refresh task that ends
+    without a result, as on a runtime shutdown, is a refresh failure.
+    A refresh failure pauses new metadata requests for one second and
+    preserves an unexpired credential until GCS rejects it. A 401
     invalidates the rejected credential and permits one retry with the
     current credential. A second 401 invalidates that credential and ends
     the request. Installing a different bearer value or filling an empty
     cache advances the generation. A refresh with the same bearer value
     updates its expiry and keeps its generation.
-    Only the first rejection of the current generation invalidates the
-    cached credential. Later rejections for that generation and rejections
-    for earlier generations leave the refresh deadline in place. The
-    provider refuses the current generation's rejected digest until it
-    caches a different credential. The upload retry starts at byte zero
-    and resolves the credential after the bucket check.
-    Fixtures can use a static token or an unsigned emulator endpoint.
+    The provider maps the latest 128 generations to digests and keeps up
+    to 128 rejected digests for its lifetime. A full rejected set refuses
+    every new credential. An active refresh checks the set first.
+    Duplicate rejections and rejections of a different bearer leave the
+    current credential and refresh deadline in place. The upload retry
+    starts at byte zero and resolves the credential after the bucket
+    check.
+    Fixtures can use a static token, which fails after its first
+    rejection, or an unsigned emulator endpoint.
   - **Secrets.** The backend logs nothing. The bearer token goes only in the
     `Authorization` header, and `Debug` does not show it. An error carries
     fixed text or the HTTP status only, never a response body, a token, a URL
@@ -2736,10 +2781,12 @@ generation right before they send:
   generation is a retryable `unavailable`.
   Hosted downloads register a watch for the caller, board, item and
   attachment before the final credential and membership reads. Relevant
-  writes flag the watch before they commit. If the flag changes during
-  those reads, the download checks access again before handing off headers.
-  After handoff, each chunk checks the flag in memory. A flagged watch or
-  revoked credential ends the body before the next chunk. Local downloads
+  writes mark the watch pending before they commit and settle it after the
+  commit or the rollback. If the watch changes during those reads, the
+  download checks access again before handing off headers. After handoff,
+  each chunk waits for a pending watch, then checks it, the credential and
+  its expiry. A committed end or a revoked credential ends the body before
+  the next chunk. Local downloads
   still use the redaction generation for each chunk.
 - **Delivery payloads.** The delivery worker notes `finished` before it
   claims a batch, and while `started` differs it reloads the frozen payload
@@ -3218,6 +3265,14 @@ appends `comment_revisions_purged` when it removed anything.
   watch registered before the snapshot. The wake after a heartbeat resumes
   there only with the same grants and no ended grant of the caller since
   the snapshot. Any other wake starts again at the stream's cursor.
+  A hosted wake scan reads the log head before its first read. A scan
+  that reaches the end of the log with no authorized row keeps that
+  pre-scan head as its position, bound to the same log watch, grant
+  snapshot and grant watch, when the head is not before the durable
+  position that the scan resumed after. The wake after a heartbeat
+  starts at that head under the same conditions. An event that commits
+  after the head read is after the head, and a scan from the head reads
+  it. A local stream reads no head and keeps no end-of-log position.
   The hosted Unified view uses all-board SSE and
   polling above 200 loaded boards. It checks the grant list every 15 s
   while that fallback runs and reloads a board on a new grant for the viewer. An inbox stream reads only the authenticated
@@ -4732,6 +4787,9 @@ async fn backup(&self, dest: &Path) -> Result<Vec<BlobDigest>, StoreError>;
   `conflict/too_many_attachments { limit: 20 }`. The quota is the configured
   value passed in `NewAttachment`, so the writer enforces what the manifest
   advertises.
+  - New writes require the canonical `sha256/<digest>` key with the supplied
+    lowercase SHA-256 digest. A mismatch returns `invalid_request`. A matching
+    keyed retry returns the stored result before the key check.
 - **Counter.** Each board keeps `attachment_bytes`, the sum of its rows'
   sizes. Every removal path subtracts from it in the same transaction:
   `delete_attachment`; item deletion (each deleted item and descendant, its
@@ -4774,6 +4832,16 @@ under the lock.
   (`.DS_Store`, stray links) instead of failing the pass, and a failed
   delete is logged and the pass goes on. Staging is emptied when the local
   backend opens, not by the collector.
+- **Shutdown drain.** At shutdown, after HTTP serving and the background tasks
+  stop, `AttachmentService::drain` closes request-triggered erase admission,
+  waits for every in-flight erase task, and takes the exclusive blob lock so
+  every detached guarded unlink and erasure update ends. A delete that arrives
+  after admission closes starts no unlink. When erasure rows remain, it returns
+  a pending-erasure `unavailable` error and leaves its erasure record for the
+  collector pass at the next start. When no erasure row remains, it succeeds.
+  The daemon holds the home lock (`RunDir`) until the drain and store close
+  end. Known limit: the CLI stop deadline (`board daemon stop`) is 10 s, and a
+  long drain can outlast it.
 - **Restore guard.** The blob store records the `store_id` it belongs to
   (`attachments/store_id`): written before the first upload publishes to a
   fresh, empty root, otherwise on the collector's first adoption, and copied
@@ -4885,47 +4953,44 @@ grant, and a keyed result keeps its proof of access, so its replay is refused
 after the caller lost that access (as in the SQLite store). In both stores a
 matched retry of `release_board_alias` checks the boards of that proof and
 does not resolve the released alias again, which the first write freed or
-another board can hold. That result is
-stored in `idempotency.result` as the text `hosted:` followed by the JSON
-`{"hosted_scope": proof, "payload": result}`. After a rollback, an older
-build decodes the column as JSON, so it refuses the prefixed text with an
-internal error and never returns the proof; a bare JSON ledger that an older
-build wrote stays readable to that older build. This build's non-hosted
-lookup and replay refuse, with an internal error, both the prefixed text and
-a retained bare JSON ledger (one with `hosted_scope` and `payload`). The
-hosted replay refuses a result stored without the prefix. The SQLite store
-keeps its ledger as bare JSON, and its non-hosted lookup and replay refuse it
-in the same way. Expected slug and
-status-name conflicts are refused before the write, so the server never logs
-the refused row. A read with no live reader reconnects an empty slot, until
-the attempt ends or its deadline passes; no read waits past either
-deadline. The deadline allows `connect_timeout` (else 10 s) for each host's
-lookup, for four addresses of each host, and for the session's setup; after
-it, no host is looked up and no address is tried. Sessions run on `tokio-postgres` behind a blocking wrapper: a
-connect, its setup and its checks that a peer never answers end at that
-deadline and close the socket; at most five attempts run at once, and polls
-reconnect at most two slots. The store looks up a host name on a thread of
-its own, at most eight lookups at a time in a process, and stops waiting for
-one after `connect_timeout`, so a DNS outage holds at most eight threads. A
-lookup that finds eight running waits for a free slot within the same
-`connect_timeout`, and takes no slot after that time.
-A host is looked up only when the attempt reaches it, and the lookup has its
-own `connect_timeout`. Each host has a window: its share of the time left,
-in proportion to its lookup and four addresses against the steps that are
-left (its own, those of the later hosts, and the session's setup), so a host
-with many addresses leaves time for the later hosts and the setup. Each
-address of the name then gets its own `connect_timeout` (at most the time
-left in its host's window), in the lookup's order, on its own runtime, and
-the session's setup and checks have one more. A budgeted read's session also ends from
-the client side 250 ms after the read's deadline, its `BEGIN` and `COMMIT`
-too, so a peer that keeps the socket open and never answers cannot keep the
-read's permits. A writer session that fails its health check after a failed
-write closes at once (no graceful close) before that write's reply, and the next write opens a new one,
-so a role connection limit that fits the pool is enough. The server can hold
-a closed session's slot for a moment, so a connect that it refuses for its
-connection limit (SQLSTATE 53300) is tried again every 100 ms until the
-attempt's deadline. The feed carries only
-the events of the same handle until `LISTEN/NOTIFY` is added.
+another board can hold. PostgreSQL writes hosted results in `idempotency.result`
+as `hosted:` followed by `{"hosted_scope": proof, "payload": result}` JSON.
+Scoped replay also accepts bare ledgers with a valid proof and rechecks access
+for either format. The top-level envelope is reserved for hosted results.
+SQLite writes the bare JSON form. In both stores a result written in hosted
+mode requires scoped replay for its retention period. Turning off hosted
+mode still leaves those results subject to that contract. Plain lookup and
+plain keyed retries return an internal error for such rows.
+Both backends check write-time eligibility at the later of the request
+timestamp and the store host clock read under the workspace write lock.
+Scoped replay lookup checks credentials against the later of the request
+timestamp and the store host clock in its read transaction.
+Expected slug and status-name conflicts are refused before the write, so
+the server never logs the refused row.
+
+A read with no live reader reconnects an empty slot. At most five reader
+attempts run at once, and polls reconnect at most two slots. The attempt
+budgets `connect_timeout` (default 10 s) for each host's lookup and four
+addresses, plus one setup share. Each host gets a window in proportion to
+its share of that budget. DNS takes at most eight worker threads per
+process. Waiting for a slot and waiting for a result share the lookup
+deadline. Each address gets a share of the host window after lookup.
+Nonfinal addresses reserve half of their share for setup. Startup and
+setup each use at most `connect_timeout`. The final address can use the
+attempt deadline for setup. Primary and workspace checks run under the
+driver that discards server notices. An unsuccessful primary probe or
+a setup transport failure advances to the next address within the
+deadline. Workspace and logging-policy failures end the attempt.
+A connection-limit refusal (SQLSTATE 53300) permits one retry on the same
+address, with jitter. Queued writes share a recent writer reconnect failure.
+
+A stalled connect or setup closes its socket at its deadline. A budgeted
+read's session ends from the client side 250 ms after the read's deadline,
+including waits for `BEGIN` and `COMMIT`. Dropping an unfinished transaction
+attempts rollback within 250 ms and aborts the driver if rollback fails.
+A writer session that fails its health check closes before the reply.
+The next write opens a new session. The feed carries only the events of the
+same handle until `LISTEN/NOTIFY` is added.
 
 Performance runbook (before `PgStore` is wired): on a disposable PostgreSQL
 17 server with the store grants, open one `PgStore` per simulated process and
@@ -5277,7 +5342,11 @@ Decision record: `docs/decisions/0001-web-ui-stack.md`.
   views filters the cards in place with a client-side fuzzy matcher
   (`src/search/fuzzy.ts`), kept in the address as `?q=`; `⌘K` opens a lazy
   quick-open palette over providers: the loaded cards, then `find_items {
-  title }` for items not loaded yet (`docs/agents/web.md`, "Omni-search").
+  title }` for items not loaded yet, then boards from `list_boards` and
+  the Unified view once the other providers settle (`docs/agents/web.md`,
+  "Omni-search"). An exact board slug pins first if the highlight is still
+  on the first row, and Enter opens the highlighted row now (with no row
+  it does nothing).
 - **Unified view** (`#/unified`): every readable board's tasks grouped by the
   six status categories, in either the Board layout (six columns) or the List
   layout (lazy `GroupedList`, switched from the toolbar or with `v` and saved
@@ -5422,15 +5491,23 @@ Decision record: `docs/decisions/0001-web-ui-stack.md`.
   typical task open (160 KB: the first load, the board view, the task panel,
   its lazy sections and the comment box, measured by a Playwright case in
   CI, never listed). Two more guard growth: each lazy chunk stays ≤ 40 KB,
-  and the total JS and CSS stays at or below 310,417 B (about 303.1 KB)
+  and the total JS and CSS stays at or below 311,674 B (about 304.4 KB)
   (`scripts/check-ui-budget.sh`). The total is only a growth alarm: it
   counts code no session loads at once and the overhead of splitting (the
   same code as one bundle measured 205,674 B against 230,954 B split), so it
   does not measure what a user loads. The first-load cap is the owner's; the
   total cap is the fleet-board lead's, set by the cap rule in docs/agents/web.md.
-  The current cap is main's CI-measured total after the hosted event and
-  history follow-ups (308,880 B), plus 1,437 B for hosted board grant
-  recovery in multi-board views, plus 100 B of room. The cap before it
+  The current cap is main's CI-measured total after the sub-task breadcrumb
+  change (310,491 B), plus 879 B for the Boards group in Quick open, plus 100
+  B of room. The cap before it (310,591 B) was main's CI-measured total after
+  the theme token change
+  (310,352 B), plus 139 B for the parent link in the sub-task breadcrumb, plus
+  100 B of room. The one before that (310,452 B) was main's CI-measured total
+  after the hosted board grant
+  recovery (310,317 B), plus 35 B for the theme token contrast change, plus
+  100 B of room. The one before that (310,417 B) was main's CI-measured total
+  after the hosted event and history follow-ups (308,880 B), plus 1,437 B for hosted board grant
+  recovery in multi-board views, plus 100 B of room. The one before that
   (308,980 B) was main's total after the Jump to newest control (308,122 B),
   plus 758 B for the hosted event and history follow-ups, plus 100 B of room.
   The one before that (308,222 B) was main's total after the hosted

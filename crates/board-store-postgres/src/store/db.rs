@@ -1,7 +1,10 @@
 //! Statement helpers, the write transaction, idempotent replay and the event
 //! log. The SQLite store's `db` module is the behavior this one follows.
 
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicI64, Ordering},
+};
 
 use board_core::{
     ActorRef, AgentId, Board, BoardId, ConflictReason, Cursor, Event, EventBody, EventTag, Seq,
@@ -161,12 +164,23 @@ type ToSqlResult = std::result::Result<IsNull, Box<dyn std::error::Error + Sync 
 pub(crate) struct Conn<'a, 'c> {
     tx: &'a mut Tx<'c>,
     schema: &'a str,
+    test_clock: Option<&'a AtomicI64>,
 }
 
 impl<'a, 'c> Conn<'a, 'c> {
     pub(crate) fn new(tx: &'a mut Tx<'c>, schema: &'a str) -> Self {
-        Self { tx, schema }
+        Self {
+            tx,
+            schema,
+            test_clock: None,
+        }
     }
+
+    pub(super) fn with_test_clock(mut self, clock: &'a AtomicI64) -> Self {
+        self.test_clock = Some(clock);
+        self
+    }
+
     fn sql(&self, sql: &str) -> String {
         // The schema name is a checked plain identifier (`open_runtime`).
         sql.replace("@.", &format!("\"{}\".", self.schema))
@@ -295,6 +309,7 @@ pub(super) fn write_once<T: Serialize>(
     client: &mut PgClient,
     (schema, store_id): (&str, StoreId),
     (ctx, admin_grants_only, scope): (&WriteCtx, bool, Option<&Scope>),
+    test_clock: impl FnOnce() -> Option<Timestamp>,
     f: impl FnOnce(&mut Mutation<'_, '_>) -> Result<T>,
 ) -> Result<Outcome> {
     let mut tx = client
@@ -319,7 +334,8 @@ pub(super) fn write_once<T: Serialize>(
             .ok_or_else(|| StoreError::Internal("write lock row missing".into()))?;
     }
     same_workspace(&mut c, store_id)?;
-    let now_at_write = authorize_write(&mut c, ctx)?;
+    let clock = test_clock().unwrap_or_else(Timestamp::now);
+    let now_at_write = authorize_at(&mut c, ctx, clock)?;
     // Retention uses the caller's time and runs before the replay lookup,
     // so an expired key can be used again.
     c.exec(
@@ -374,7 +390,7 @@ pub(super) fn write_once<T: Serialize>(
             let agent = ctx.actor.id().ok_or(StoreError::Unauthorized)?;
             let stored = match proof {
                 Some(proof) => hosted::remember(proof, m.checked_boards, value.clone())?,
-                None => encode(&value)?,
+                None => hosted::remember_plain(&value)?,
             };
             #[rustfmt::skip]
             let params: Params<'_> = &[
@@ -386,6 +402,9 @@ pub(super) fn write_once<T: Serialize>(
                  VALUES($1,$2,$3,$4,$5,$6,$7)",
                 params,
             )?;
+        }
+        if let Some((member, _)) = hosted {
+            hosted::project(&mut m.c, member, &mut value)?;
         }
         Outcome {
             value,
@@ -399,12 +418,22 @@ pub(super) fn write_once<T: Serialize>(
     Ok(outcome)
 }
 
-/// The same transaction checks the credential and applies the write, so a
-/// request cannot outlive the token it was sent with. Returns the time of
-/// the write's eligibility checks: the later of the request time and the
-/// clock read under the workspace write lock.
+pub(super) fn clock_override(clock: &AtomicI64) -> Option<Timestamp> {
+    let time = clock.load(Ordering::Relaxed);
+    (time != i64::MIN).then_some(Timestamp(time))
+}
+
+/// Checks scoped replay credentials against the request and daemon clocks.
 pub(crate) fn authorize_write(c: &mut Conn<'_, '_>, ctx: &WriteCtx) -> Result<Timestamp> {
-    let authorize_at = ctx.now.max(Timestamp::now());
+    let clock = c
+        .test_clock
+        .and_then(clock_override)
+        .unwrap_or_else(Timestamp::now);
+    authorize_at(c, ctx, clock)
+}
+
+fn authorize_at(c: &mut Conn<'_, '_>, ctx: &WriteCtx, clock: Timestamp) -> Result<Timestamp> {
+    let authorize_at = ctx.now.max(clock);
     let board_core::ActorRef::Agent {
         agent,
         token_digest,
@@ -449,8 +478,10 @@ fn replay(c: &mut Conn<'_, '_>, ctx: &WriteCtx) -> Result<Option<Outcome>> {
     {
         return Err(StoreError::Conflict(ConflictReason::IdempotencyKeyReused));
     }
+    let value = hosted::plain(col(&row, 2)?)?;
+    super::ops::items::check_replay(&idem.method, &value)?;
     Ok(Some(Outcome {
-        value: hosted::plain(col(&row, 2)?)?,
+        value,
         events: Vec::new(),
         cursor: col::<&str>(&row, 3)?.parse().map_err(invalid)?,
         inbox_cursor: col::<Option<&str>>(&row, 4)?
@@ -605,9 +636,10 @@ pub(crate) fn events(
     }
     let boards: Vec<String> = filter.boards.iter().map(ToString::to_string).collect();
     let rows = c.rows(
-        "SELECT seq,tag,at,board_id,item_id,actor,actor_name,actor_parent,via,surface,redacted,\
-         kind,data FROM @.events WHERE seq>$1 AND (cardinality($2::text[])=0 OR board_id=ANY($2)) \
-         AND ($3::text IS NULL OR item_id=$3) ORDER BY seq LIMIT $4",
+        &format!(
+            "SELECT {EVENT_COLUMNS} FROM @.events WHERE seq>$1 AND (cardinality($2::text[])=0 \
+             OR board_id=ANY($2)) AND ($3::text IS NULL OR item_id=$3) ORDER BY seq LIMIT $4"
+        ),
         &[
             &integer(after)?,
             &boards,
@@ -615,28 +647,33 @@ pub(crate) fn events(
             &i64::from(limit),
         ],
     )?;
-    rows.iter()
-        .map(|row| {
-            let kind: &str = col(row, 11)?;
-            Ok(Arc::new(Event {
-                seq: Seq(unsigned(col(row, 0)?)?),
-                tag: EventTag(u32::try_from(col::<i64>(row, 1)?).map_err(invalid)?),
-                at: Timestamp(col(row, 2)?),
-                board: parsed(row, 3)?,
-                item: parsed(row, 4)?,
-                actor: parsed(row, 5)?,
-                actor_name: col(row, 6)?,
-                actor_parent: parsed(row, 7)?,
-                via: col::<Option<&str>>(row, 8)?.map(|via| match via {
-                    "local_admin" => board_core::EventVia::LocalAdmin,
-                    _ => board_core::EventVia::Unknown,
-                }),
-                surface: col::<Option<&str>>(row, 9)?.map(board_core::Surface::parse),
-                redacted: col::<i64>(row, 10)? == 1,
-                body: EventBody::decode(kind, decode(col(row, 12)?)?)
-                    .map_err(json_error)?
-                    .ok_or_else(|| StoreError::Internal("unknown stored event".into()))?,
-            }))
-        })
-        .collect()
+    rows.iter().map(|row| event(row).map(Arc::new)).collect()
+}
+
+/// The columns that [`event`] reads, in its order.
+pub(crate) const EVENT_COLUMNS: &str =
+    "seq,tag,at,board_id,item_id,actor,actor_name,actor_parent,via,surface,redacted,kind,data";
+
+/// One event from a row of [`EVENT_COLUMNS`].
+pub(crate) fn event(row: &Row) -> Result<Event> {
+    let kind: &str = col(row, 11)?;
+    Ok(Event {
+        seq: Seq(unsigned(col(row, 0)?)?),
+        tag: EventTag(u32::try_from(col::<i64>(row, 1)?).map_err(invalid)?),
+        at: Timestamp(col(row, 2)?),
+        board: parsed(row, 3)?,
+        item: parsed(row, 4)?,
+        actor: parsed(row, 5)?,
+        actor_name: col(row, 6)?,
+        actor_parent: parsed(row, 7)?,
+        via: col::<Option<&str>>(row, 8)?.map(|via| match via {
+            "local_admin" => board_core::EventVia::LocalAdmin,
+            _ => board_core::EventVia::Unknown,
+        }),
+        surface: col::<Option<&str>>(row, 9)?.map(board_core::Surface::parse),
+        redacted: col::<i64>(row, 10)? == 1,
+        body: EventBody::decode(kind, decode(col(row, 12)?)?)
+            .map_err(json_error)?
+            .ok_or_else(|| StoreError::Internal("unknown stored event".into()))?,
+    })
 }

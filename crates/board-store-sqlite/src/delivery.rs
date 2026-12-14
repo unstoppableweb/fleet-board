@@ -325,17 +325,142 @@ pub(crate) fn hides_item_title(
     topic: Option<Topic>,
     seq: Option<board_core::Seq>,
 ) -> Result<bool> {
+    hides_item_title_checked(conn, topic, seq).map_err(head_failure_to_store)
+}
+
+fn hides_item_title_checked(
+    conn: &Connection,
+    topic: Option<Topic>,
+    seq: Option<board_core::Seq>,
+) -> std::result::Result<bool, HeadFailure> {
     let (Some(Topic::WaitingOn), Some(seq)) = (topic, seq) else {
         return Ok(false);
     };
-    conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM events e WHERE e.seq=?1 AND e.kind='item_updated' \
-         AND EXISTS (SELECT 1 FROM json_each(e.data,'$.changes') c \
-                     WHERE json_extract(c.value,'$.target_expired')=1))",
-        [i64::try_from(seq.0).map_err(db::invalid)?],
-        |row| row.get(0),
-    )
-    .map_err(db::error)
+    let seq = i64::try_from(seq.0).map_err(|_| HeadFailure::Record)?;
+    let found: Option<Option<bool>> = conn
+        .query_row(
+            "SELECT CASE WHEN json_valid(e.data) THEN EXISTS (SELECT 1 FROM json_each(e.data,'$.changes') c \
+             WHERE json_extract(c.value,'$.target_expired')=1) ELSE NULL END \
+             FROM events e WHERE e.seq=?1 AND e.kind='item_updated'",
+            [seq],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(record_read)?;
+    match found {
+        None => Ok(false),
+        Some(Some(hidden)) => Ok(hidden),
+        Some(None) => Err(HeadFailure::Record),
+    }
+}
+
+/// The current board of `item` with the item's number and title, when
+/// `member` holds a grant on that board.
+fn granted_item(
+    conn: &Connection,
+    item: board_core::ItemId,
+    member: AgentId,
+) -> std::result::Result<Option<(String, i64, String)>, HeadFailure> {
+    let current: Option<(String, i64, String, String)> = conn
+        .query_row(
+            "SELECT b.slug,i.number,i.title,b.id FROM items i JOIN boards b ON b.id=i.board_id WHERE i.id=?",
+            [item.to_string()],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .optional()
+        .map_err(record_read)?;
+    let Some((slug, number, title, board)) = current else {
+        return Ok(None);
+    };
+    let board = board.parse().map_err(|_| HeadFailure::Record)?;
+    let granted = db::is_board_member(conn, board, member)?;
+    Ok(granted.then_some((slug, number, title)))
+}
+
+fn read_message_record(
+    conn: &Connection,
+    id: MessageId,
+) -> std::result::Result<Option<Message>, HeadFailure> {
+    let data: Option<String> = conn
+        .query_row(
+            "SELECT data FROM messages WHERE id=?",
+            [id.to_string()],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(record_read)?;
+    data.as_deref()
+        .map(|raw| db::decode(raw).map_err(|_| HeadFailure::Record))
+        .transpose()
+}
+
+/// Sets the names of a hosted payload from the current state for `member`,
+/// on each pass and with no use of the names that the payload holds. Each
+/// message with an item gets the item's current reference and title when
+/// `member` holds a grant on the item's current board (an expired wait
+/// target's notice gets no title), and no names otherwise. In summary mode,
+/// the summary of the newest message is read again from its inbox row when
+/// `member` holds a grant on its item's current board and on the board that
+/// the message names, and is left out otherwise. A notice whose text names
+/// a second board (`NAMES_TWO_BOARDS`) has no summary.
+/// The notice topics whose text can name a task or board other than the
+/// one in the message reference: a duplicate notice names its counterpart,
+/// a move notice its source and target boards, and an overflow digest the
+/// tasks of many boards.
+const NAMES_TWO_BOARDS: [Topic; 3] = [Topic::Duplicate, Topic::Board, Topic::Overflow];
+
+pub(crate) fn scope_item_names(
+    conn: &Connection,
+    payload: &mut DeliveryPayload,
+    member: AgentId,
+    summary_mode: bool,
+) -> Result<()> {
+    scope_item_names_checked(conn, payload, member, summary_mode).map_err(head_failure_to_store)
+}
+
+fn scope_item_names_checked(
+    conn: &Connection,
+    payload: &mut DeliveryPayload,
+    member: AgentId,
+    summary_mode: bool,
+) -> std::result::Result<(), HeadFailure> {
+    for message in &mut payload.messages {
+        let Some(item) = message.reference.as_ref().and_then(|r| r.item) else {
+            continue;
+        };
+        message.item_ref = None;
+        message.item_title = None;
+        if let Some((slug, number, title)) = granted_item(conn, item, member)? {
+            message.item_ref = Some(format!("{slug}#{number}"));
+            if !hides_item_title_checked(conn, message.topic, seq_of(message))? {
+                message.item_title = Some(title);
+            }
+        }
+    }
+    payload.summary = None;
+    let Some(newest) = payload.messages.last().filter(|_| summary_mode) else {
+        return Ok(());
+    };
+    if newest
+        .topic
+        .is_some_and(|topic| NAMES_TWO_BOARDS.contains(&topic))
+    {
+        return Ok(());
+    }
+    let reference = newest.reference.clone().unwrap_or_default();
+    let item_granted = match reference.item {
+        Some(item) => granted_item(conn, item, member)?.is_some(),
+        None => true,
+    };
+    let board_granted = match reference.board {
+        Some(board) => db::is_board_member(conn, board, member)?,
+        None => true,
+    };
+    if item_granted && board_granted {
+        payload.summary = read_message_record(conn, newest.id)?
+            .map(|source| board_core::DeliverySummary::of(&source));
+    }
+    Ok(())
 }
 
 fn enrich_payload(conn: &Connection, payload: &mut DeliveryPayload) -> Result<()> {
@@ -430,16 +555,22 @@ pub(crate) fn cancel_message(conn: &Connection, message: MessageId, now: Timesta
     conn.execute("UPDATE deliveries SET state='cancelled',finished_at=? WHERE message_id=? AND state='pending' AND batch_key IS NULL",params![now.0,message.to_string()]).map_err(db::error)?;
     Ok(())
 }
+type ChannelRow = (String, Option<i64>, Option<String>, Option<String>);
+
+fn channel_row(conn: &Connection, id: &str) -> rusqlite::Result<Option<ChannelRow>> {
+    conn.query_row(
+        "SELECT data,next_probe_at,pending_session,repoint_refused FROM delivery_channels WHERE id=? AND active=1",
+        [id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+    )
+    .optional()
+}
+
 fn channel(conn: &Connection, id: &str) -> Result<DeliveryChannel> {
-    type ChannelRow = (String, Option<i64>, Option<String>, Option<String>);
-    let row: Option<ChannelRow> = conn
-        .query_row(
-            "SELECT data,next_probe_at,pending_session,repoint_refused FROM delivery_channels WHERE id=? AND active=1",
-            [id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-        )
-        .optional()
-        .map_err(db::error)?;
+    channel_from_row(channel_row(conn, id).map_err(db::error)?)
+}
+
+fn channel_from_row(row: Option<ChannelRow>) -> Result<DeliveryChannel> {
     let (data, next_probe_at, pending_session, repoint_refused) =
         row.ok_or(StoreError::NotFound {
             what: "delivery channel",
@@ -1042,32 +1173,193 @@ pub(crate) fn claim_probes(
     Ok(probes)
 }
 
+/// The oldest due head row of a channel, as its own columns say it is.
+struct Head {
+    channel: String,
+    state: String,
+    key: Option<String>,
+    lane: String,
+    attempt: i64,
+    failing_ms: u64,
+    owner: String,
+}
+
+/// Why one head channel cannot claim.
+enum HeadFailure {
+    /// A record of this channel cannot be read or does not name its row.
+    Record,
+    /// The store failed: no record is to blame.
+    Store(StoreError),
+}
+
+fn head_failure_to_store(failure: HeadFailure) -> StoreError {
+    match failure {
+        HeadFailure::Store(error) => error,
+        HeadFailure::Record => StoreError::Internal("unreadable delivery record".into()),
+    }
+}
+
+impl From<StoreError> for HeadFailure {
+    fn from(error: StoreError) -> Self {
+        Self::Store(error)
+    }
+}
+
+/// Whether a read failed because of the stored value, not the store.
+fn is_record_error(error: &rusqlite::Error) -> bool {
+    matches!(
+        error,
+        rusqlite::Error::QueryReturnedNoRows
+            | rusqlite::Error::InvalidColumnType(..)
+            | rusqlite::Error::FromSqlConversionFailure(..)
+            | rusqlite::Error::IntegralValueOutOfRange(..)
+            | rusqlite::Error::Utf8Error(..)
+    )
+}
+
+fn record_read(error: rusqlite::Error) -> HeadFailure {
+    if is_record_error(&error) {
+        HeadFailure::Record
+    } else {
+        HeadFailure::Store(db::error(error))
+    }
+}
+
+/// Claims the oldest due batch. A head channel with a record that cannot be
+/// read, or that does not name its row, is skipped for this call: nothing of
+/// it is written, the claim goes on with the next due head in `seq` order, and
+/// the rows of the skipped channel stay as they were. Every read of a record
+/// of the head comes before the first write, so a skip has nothing to undo.
+/// A failure of the store itself fails the call. Each skipped head logs its
+/// delivery row id (and canonical channel id) once per row with the manual
+/// clear path; no message text, payload or token is logged.
 pub(crate) fn claim(m: &mut Mutation<'_>, excluded: &str) -> Result<Option<DeliveryBatch>> {
-    // Stale cancellations normally happen at their originating mutation. This
-    // also handles recovery from older binaries and incomplete legacy rows.
-    let sql = format!(
-        "SELECT d.channel_id,d.batch_key,d.lane {DUE_HEADS} AND d.next_at<=?2 ORDER BY d.seq LIMIT 1"
-    );
-    let candidate: Option<(String, Option<String>, String)> = m
-        .conn
-        .query_row(&sql, params![excluded, m.ctx.now.0], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-        })
-        .optional()
-        .map_err(db::error)?;
-    let Some((id, key, lane)) = candidate else {
-        return Ok(None);
+    let mut skipped: Vec<String> = Vec::new();
+    let claimed = loop {
+        let exclusion = exclusion_with(excluded, &skipped)?;
+        // Stale cancellations normally happen at their originating mutation.
+        // This also handles recovery from older binaries and incomplete legacy
+        // rows.
+        let sql = format!(
+            "SELECT d.channel_id,d.state,d.batch_key,d.lane,d.attempt,d.failing_ms,c.agent,d.seq {DUE_HEADS} AND d.next_at<=?2 ORDER BY d.seq LIMIT 1"
+        );
+        // The channel is read first: a column of the head that cannot be
+        // decoded then names the channel to skip.
+        let found: Option<(String, i64, rusqlite::Result<Head>)> = m
+            .conn
+            .query_row(&sql, params![exclusion, m.ctx.now.0], |r| {
+                let channel: String = r.get(0)?;
+                let seq: i64 = r.get(7)?;
+                let head = (|| {
+                    Ok(Head {
+                        channel: channel.clone(),
+                        state: r.get(1)?,
+                        key: r.get(2)?,
+                        lane: r.get(3)?,
+                        attempt: r.get(4)?,
+                        failing_ms: db::unsigned(r, 5)?,
+                        owner: r.get(6)?,
+                    })
+                })();
+                Ok((channel, seq, head))
+            })
+            .optional()
+            .map_err(db::error)?;
+        let Some((channel, seq, head)) = found else {
+            break None;
+        };
+        let outcome = match head {
+            Ok(head) => claim_head(m, &exclusion, &head),
+            Err(error) => Err(record_read(error)),
+        };
+        match outcome {
+            Ok(batch) => break batch,
+            Err(HeadFailure::Record) => {
+                log_skipped_head(seq, &channel);
+                skipped.push(channel);
+            }
+            Err(HeadFailure::Store(error)) => return Err(error),
+        }
     };
-    let mut batch = if let Some(key) = key {
-        let data: String = m
+    Ok(claimed)
+}
+
+/// Logs the delivery row id and canonical channel id once per skipped row
+/// (bounded set cleared past its cap) with the manual clear path. Never logs
+/// message text, payload or tokens.
+fn log_skipped_head(seq: i64, channel: &str) {
+    const MAX_LOGGED_SKIPS: usize = 512;
+    static SEEN: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<(String, i64)>>> =
+        std::sync::LazyLock::new(Default::default);
+    let mut seen = SEEN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let key = (channel.to_owned(), seq);
+    if !seen.insert(key) {
+        return;
+    }
+    if seen.len() > MAX_LOGGED_SKIPS {
+        seen.clear();
+        seen.insert((channel.to_owned(), seq));
+    }
+    drop(seen);
+    let safe_channel = channel
+        .strip_prefix("chn_")
+        .is_some_and(|rest| rest.parse::<MessageId>().is_ok())
+        .then_some(channel);
+    tracing::warn!(
+        delivery_seq = seq,
+        channel = safe_channel,
+        "delivery.claim.head_skipped: clear by replacing the channel or disabling the agent"
+    );
+}
+
+/// The exclusion snapshot of the caller with the channels skipped so far.
+fn exclusion_with(excluded: &str, skipped: &[String]) -> Result<String> {
+    if skipped.is_empty() {
+        return Ok(excluded.to_owned());
+    }
+    let mut channels: Vec<String> = db::decode(excluded)?;
+    channels.extend(skipped.iter().cloned());
+    db::encode(&channels)
+}
+
+fn claim_head(
+    m: &mut Mutation<'_>,
+    excluded: &str,
+    head: &Head,
+) -> std::result::Result<Option<DeliveryBatch>, HeadFailure> {
+    let id = head.channel.as_str();
+    let lane = head.lane.as_str();
+    let mut batch = if let Some(key) = &head.key {
+        if head.state != "retrying" {
+            return Err(HeadFailure::Record);
+        }
+        let data: Option<String> = m
             .conn
             .query_row(
-                "SELECT batch_data FROM deliveries WHERE batch_key=? AND batch_data IS NOT NULL",
-                [key],
+                "SELECT batch_data FROM deliveries WHERE batch_key=? AND channel_id=? AND batch_data IS NOT NULL",
+                params![key, id],
                 |r| r.get(0),
             )
-            .map_err(db::error)?;
-        let mut batch: DeliveryBatch = db::decode(&data)?;
+            .optional()
+            .map_err(record_read)?;
+        let mut batch: DeliveryBatch =
+            db::decode(&data.ok_or(HeadFailure::Record)?).map_err(|_| HeadFailure::Record)?;
+        let attempt = u32::try_from(head.attempt).map_err(|_| HeadFailure::Record)?;
+        if !batch_names_the_row(&batch, id, key, attempt, &head.owner) {
+            return Err(HeadFailure::Record);
+        }
+        batch.failing_ms = m
+            .conn
+            .query_row(
+                "SELECT failing_ms FROM deliveries WHERE batch_key=? AND channel_id=? ORDER BY seq LIMIT 1",
+                params![key, id],
+                |row| db::unsigned(row, 0),
+            )
+            .optional()
+            .map_err(record_read)?
+            .ok_or(HeadFailure::Record)?;
         if matches!(
             batch.channel.registration,
             DeliveryChannelRegistration::Fleet { .. }
@@ -1075,24 +1367,41 @@ pub(crate) fn claim(m: &mut Mutation<'_>, excluded: &str) -> Result<Option<Deliv
             && newest.topic == Some(Topic::Comment)
             && let Some(summary) = &mut batch.payload.summary
         {
-            summary.body_excerpt = match db::one(m.conn, "messages", newest.id, "message") {
-                Ok(source) => board_core::DeliverySummary::of(&source).body_excerpt,
-                Err(StoreError::NotFound { .. }) => String::new(),
-                Err(error) => return Err(error),
+            summary.body_excerpt = match read_message_record(m.conn, newest.id)? {
+                Some(source) => board_core::DeliverySummary::of(&source).body_excerpt,
+                None => String::new(),
             };
+        }
+        // A retry or a reclaim sets the frozen item names from the items'
+        // current boards and the recipient's grants at this claim, and
+        // stores the result with the batch under the same key.
+        if m.admin_grants_only {
+            let summary_mode =
+                batch.channel.registration.content() == board_core::DeliveryContent::Summary;
+            scope_item_names_checked(m.conn, &mut batch.payload, batch.agent.id, summary_mode)?;
         }
         batch
     } else {
-        let channel = channel(m.conn, &id)?;
-        let agent: String = m
+        if head.state != "pending" {
+            return Err(HeadFailure::Record);
+        }
+        let channel = channel_row(m.conn, id).map_err(record_read)?;
+        let channel = channel_from_row(channel).map_err(|_| HeadFailure::Record)?;
+        if channel.id != id {
+            return Err(HeadFailure::Record);
+        }
+        let agent: Option<String> = m
             .conn
-            .query_row(
-                "SELECT agent FROM delivery_channels WHERE id=?",
-                [&id],
-                |r| r.get(0),
-            )
-            .map_err(db::error)?;
-        let agent: Agent = db::one(m.conn, "agents", agent.parse::<AgentId>()?, "agent")?;
+            .query_row("SELECT data FROM agents WHERE id=?", [&head.owner], |r| {
+                r.get(0)
+            })
+            .optional()
+            .map_err(record_read)?;
+        let agent: Agent =
+            db::decode(&agent.ok_or(HeadFailure::Record)?).map_err(|_| HeadFailure::Record)?;
+        if agent.id.to_string() != head.owner {
+            return Err(HeadFailure::Record);
+        }
         // A batch freezes at most MAX_BATCH unread messages of its lane,
         // oldest first, from the lane's bounded prefix, so its payload and
         // every per-batch query stay bounded; the rest wait for the next
@@ -1118,7 +1427,7 @@ pub(crate) fn claim(m: &mut Mutation<'_>, excluded: &str) -> Result<Option<Deliv
                 })
                 .map_err(db::error)?;
             for row in rows {
-                let (seq, state, next_at, data) = row.map_err(db::error)?;
+                let (seq, state, next_at, data) = row.map_err(record_read)?;
                 // A batch of this lane holds the row already: stop there, so
                 // a row that a recovery re-armed in front of a frozen batch
                 // never takes newer rows out before it.
@@ -1132,7 +1441,7 @@ pub(crate) fn claim(m: &mut Mutation<'_>, excluded: &str) -> Result<Option<Deliv
                 if digest && next_at > m.ctx.now.0 {
                     break;
                 }
-                messages.push(db::decode(&data)?);
+                messages.push(db::decode(&data).map_err(|_| HeadFailure::Record)?);
                 last = Some(seq);
             }
         }
@@ -1147,6 +1456,11 @@ pub(crate) fn claim(m: &mut Mutation<'_>, excluded: &str) -> Result<Option<Deliv
             channel.registration.content(),
         );
         enrich_payload(m.conn, &mut payload)?;
+        if m.admin_grants_only {
+            let summary_mode =
+                channel.registration.content() == board_core::DeliveryContent::Summary;
+            scope_item_names_checked(m.conn, &mut payload, agent.id, summary_mode)?;
+        }
         payload.session = agent.harness_ref.clone().unwrap_or_default();
         // Only a digest batch names its lane: an immediate payload stays
         // byte for byte what it was before lanes.
@@ -1162,27 +1476,17 @@ pub(crate) fn claim(m: &mut Mutation<'_>, excluded: &str) -> Result<Option<Deliv
             payload,
             attempt: 0,
             created_at: m.ctx.now,
-            failing_ms: 0,
+            failing_ms: head.failing_ms,
         }
     };
-    batch.failing_ms = m
-        .conn
-        .query_row(
-            "SELECT failing_ms FROM deliveries WHERE batch_key=? ORDER BY seq LIMIT 1",
-            [&batch.key],
-            |row| db::unsigned(row, 0),
-        )
-        .optional()
-        .map_err(db::error)?
-        .ok_or_else(|| StoreError::Internal("claimed delivery batch has no rows".into()))?;
     batch.attempt = batch
         .attempt
         .checked_add(1)
         .ok_or_else(|| StoreError::Internal("delivery attempt counter exhausted".into()))?;
-    m.conn.execute("UPDATE deliveries SET state='in_flight',attempt=?,started_at=?,interval_at=COALESCE(interval_at,?) WHERE batch_key=? AND state IN ('pending','retrying')",params![batch.attempt,m.ctx.now.0,m.ctx.now.0,batch.key]).map_err(db::error)?;
+    m.conn.execute("UPDATE deliveries SET state='in_flight',attempt=?,started_at=?,interval_at=COALESCE(interval_at,?) WHERE batch_key=? AND channel_id=? AND state IN ('pending','retrying')",params![batch.attempt,m.ctx.now.0,m.ctx.now.0,batch.key,id]).map_err(db::error)?;
     // Store the envelope exactly once, on the batch's first row. Duplicating it
     // on every member would turn a 10k-message batch into quadratic disk usage.
-    m.conn.execute("UPDATE deliveries SET batch_data=? WHERE seq=(SELECT MIN(seq) FROM deliveries WHERE batch_key=?)",params![db::encode(&batch)?,batch.key]).map_err(db::error)?;
+    m.conn.execute("UPDATE deliveries SET batch_data=? WHERE seq=(SELECT MIN(seq) FROM deliveries WHERE batch_key=? AND channel_id=?)",params![db::encode(&batch)?,batch.key,id]).map_err(db::error)?;
     Ok(Some(batch))
 }
 /// After a `digest_secs` change, moves each pending digest row of the agent
@@ -1465,19 +1769,23 @@ pub(crate) fn next_due(conn: &Connection, excluded: &str) -> Result<Option<Times
         .map(|v| v.map(Timestamp))
         .map_err(db::error)
 }
+/// The lease of a row has run out: it has no start time, or its start time
+/// plus the timeout of its channel (60 s without one) plus 60 s is past.
+const EXPIRED_LEASE: &str = "(d.started_at IS NULL OR d.started_at + (COALESCE(CASE WHEN json_valid(c.data) THEN json_extract(c.data,'$.timeout_secs') END,60)+60)*1000 < ?1)";
+
 pub(crate) fn maintain(m: &mut Mutation<'_>) -> Result<()> {
     cancel_stale(m.conn, m.ctx.now, "[]")?;
     // Attempt timeout is stored in the frozen registration. Fleet has 60s.
     let expired = {
         let mut statement = m
             .conn
-            .prepare(
+            .prepare(&format!(
                 "SELECT d.batch_data,d.attempt,d.channel_id,d.batch_key,c.agent FROM deliveries d
-                 JOIN delivery_channels c ON c.id=d.channel_id
+                 LEFT JOIN delivery_channels c ON c.id=d.channel_id
                  WHERE d.state='in_flight' AND d.batch_data IS NOT NULL
-                   AND (d.started_at IS NULL OR d.started_at + (COALESCE(CASE WHEN json_valid(c.data) THEN json_extract(c.data,'$.timeout_secs') END,60)+60)*1000 < ?)
-                 ORDER BY d.seq",
-            )
+                   AND {EXPIRED_LEASE}
+                 ORDER BY d.seq"
+            ))
             .map_err(db::error)?;
         let mut rows = statement.query([m.ctx.now.0]).map_err(db::error)?;
         let mut found = Vec::new();
@@ -1486,7 +1794,19 @@ pub(crate) fn maintain(m: &mut Mutation<'_>) -> Result<()> {
         }
         found
     };
-    let (mut unreadable, mut unwritable) = (0_u32, 0_u32);
+    // An in-flight batch with no stored record on any row cannot be read:
+    // count it, once for each batch.
+    let recordless: u32 = m
+        .conn
+        .query_row(
+            &format!(
+                "SELECT COUNT(*) FROM (SELECT 1 FROM deliveries d LEFT JOIN delivery_channels c ON c.id=d.channel_id WHERE d.state='in_flight' AND d.batch_key IS NOT NULL GROUP BY d.channel_id,d.batch_key HAVING SUM(d.batch_data IS NOT NULL)=0 AND SUM({EXPIRED_LEASE})>0)"
+            ),
+            [m.ctx.now.0],
+            |row| row.get(0),
+        )
+        .map_err(db::error)?;
+    let (mut unreadable, mut unwritable) = (recordless, 0_u32);
     for row in expired {
         let failure = match row {
             Some(row) => reclaim_row(m, &row)?,
@@ -1555,12 +1875,29 @@ fn expired_row(row: &rusqlite::Row<'_>) -> Option<Expired> {
 /// that every in-flight member of the batch has this attempt is in
 /// `reclaim_in_savepoint`.
 fn names_the_row(expired: &Expired, batch: &DeliveryBatch, channel: &DeliveryChannel) -> bool {
-    batch.channel.id == expired.channel
-        && batch.key == expired.key
-        && batch.attempt == expired.attempt
-        && batch.agent.id.to_string() == expired.agent
-        && batch.payload.agent.id.to_string() == expired.agent
-        && channel.id == expired.channel
+    batch_names_the_row(
+        batch,
+        &expired.channel,
+        &expired.key,
+        expired.attempt,
+        &expired.agent,
+    ) && channel.id == expired.channel
+}
+
+/// Whether a stored batch names the channel, key, attempt and owner of its
+/// row, and its payload names the owner as its recipient.
+fn batch_names_the_row(
+    batch: &DeliveryBatch,
+    channel: &str,
+    key: &str,
+    attempt: u32,
+    owner: &str,
+) -> bool {
+    batch.channel.id == channel
+        && batch.key == key
+        && batch.attempt == attempt
+        && batch.agent.id.to_string() == owner
+        && batch.payload.agent.id.to_string() == owner
 }
 
 /// Why one expired row was skipped; the row's text is never logged.

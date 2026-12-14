@@ -73,11 +73,23 @@ struct Job {
 #[doc(hidden)]
 pub type CommitProbe = Arc<dyn Fn(&[serde_json::Value], &[Arc<board_core::Event>]) + Send + Sync>;
 
-/// Where the writer finds the test's commit probe, and whether it drops
-/// the feed copies of the next batch (`test-support` only).
+/// Where the writer finds the test's commit probe, whether it drops the
+/// feed copies of the next batch, whether it fails the commit of the next
+/// batch that ends a read grant, and the hold after the commit of the next
+/// such batch (`test-support` only).
 #[cfg(feature = "test-support")]
 #[derive(Clone, Default)]
-struct CommitProbeSlot(Arc<Mutex<Option<CommitProbe>>>, Arc<AtomicBool>);
+struct CommitProbeSlot(
+    Arc<Mutex<Option<CommitProbe>>>,
+    Arc<AtomicBool>,
+    Arc<AtomicBool>,
+    Arc<Mutex<Option<RevokingCommitHold>>>,
+    Arc<(AtomicU64, AtomicBool, AtomicU64)>,
+);
+
+/// Tells the test that the writer reached the hold, and waits for its release.
+#[cfg(feature = "test-support")]
+type RevokingCommitHold = (std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>);
 
 #[cfg(feature = "test-support")]
 impl CommitProbeSlot {
@@ -102,6 +114,34 @@ impl CommitProbeSlot {
     fn drops_feed_batch(&self) -> bool {
         self.1.swap(false, Ordering::SeqCst)
     }
+
+    /// Whether the writer rolls this batch back in place of its commit
+    /// (`test_support::fail_next_revoking_commit`).
+    fn fails_commit(&self) -> bool {
+        self.2.swap(false, Ordering::SeqCst)
+    }
+
+    /// Holds the writer after the commit of a batch that ends a read grant,
+    /// before it settles the watches (`test_support::hold_next_revoking_commit`).
+    fn hold_after_revoking_commit(&self) {
+        let hold = self.3.lock().ok().and_then(|mut slot| slot.take());
+        if let Some((reached, release)) = hold {
+            let _ = reached.send(());
+            let _ = release.recv();
+        }
+    }
+
+    /// Counts one board member read of the writer's read watches; `true`
+    /// fails it (`test_support::fail_next_reader_query`).
+    fn reader_query(&self) -> bool {
+        self.4.0.fetch_add(1, Ordering::SeqCst);
+        self.4.1.swap(false, Ordering::SeqCst)
+    }
+
+    /// Counts one board member check of a watch over every read board.
+    fn roster_check(&self) {
+        self.4.2.fetch_add(1, Ordering::SeqCst);
+    }
 }
 
 /// Without `test-support` the writer has no commit probe: nothing to look
@@ -120,6 +160,24 @@ impl CommitProbeSlot {
     fn drops_feed_batch(&self) -> bool {
         let _ = self;
         false
+    }
+
+    fn fails_commit(&self) -> bool {
+        let _ = self;
+        false
+    }
+
+    fn hold_after_revoking_commit(&self) {
+        let _ = self;
+    }
+
+    fn reader_query(&self) -> bool {
+        let _ = self;
+        false
+    }
+
+    fn roster_check(&self) {
+        let _ = self;
     }
 }
 
@@ -178,19 +236,29 @@ impl WriterClockSlot {
 }
 
 /// The redaction generation: `started` rises before a batch with a
-/// comment delete or purge commits, `finished` after the commit ends.
+/// comment delete or purge commits, `finished` after the commit ends, and
+/// `committed` takes the batch's `started` value before `finished` when
+/// the commit succeeds.
 #[derive(Debug, Default)]
 pub(crate) struct RedactionCounters {
     started: AtomicU64,
     finished: AtomicU64,
+    committed: AtomicU64,
 }
 
 impl RedactionCounters {
     pub(crate) fn read(&self) -> board_store::RedactionGeneration {
-        // `finished` first: a reader never sees `finished` ahead of `started`.
+        // `finished` first: a reader never sees `finished` ahead of
+        // `started`. A rolled-back batch moves `finished` past `committed`,
+        // which keeps the generation of the last committed batch.
         let finished = self.finished.load(std::sync::atomic::Ordering::SeqCst);
+        let committed = self.committed.load(std::sync::atomic::Ordering::SeqCst);
         let started = self.started.load(std::sync::atomic::Ordering::SeqCst);
-        board_store::RedactionGeneration { started, finished }
+        board_store::RedactionGeneration {
+            started,
+            finished,
+            committed,
+        }
     }
 }
 
@@ -220,42 +288,123 @@ struct Outcome {
 type ReadWatches = tokio::sync::Mutex<ReadWatchLists>;
 
 #[derive(Debug, Default)]
-struct ReadWatchLists {
-    attachments: Vec<(AttachmentScope, Weak<AtomicBool>)>,
-    events: Vec<(AgentId, Vec<BoardId>, Weak<AtomicBool>)>,
+struct ReadWatchLists(Vec<(board_store::VisibilityScope, Weak<board_store::ReadWatch>)>);
+
+impl ReadWatchLists {
+    /// Whether a live watch follows item changes on every board its agent
+    /// reads: only such a watch needs the readers of an item change.
+    fn reads_item_moves(&self) -> bool {
+        self.0
+            .iter()
+            .any(|(scope, watch)| watch.strong_count() > 0 && follows_item_moves(scope))
+    }
 }
 
-#[derive(Debug, Clone, Copy)]
-struct AttachmentScope(AgentId, BoardId, ItemId, AttachmentId);
+/// Whether `scope` follows item changes on every board its agent reads.
+fn follows_item_moves(scope: &board_store::VisibilityScope) -> bool {
+    matches!(scope, board_store::VisibilityScope::Hosted {
+        boards,
+        items: board_store::ItemVisibility::AllItemMoves,
+        ..
+    } if boards.is_empty())
+}
 
-#[derive(Clone, Copy)]
 enum ReadRevocation {
     Agent(AgentId),
     Grant(AgentId, BoardId),
     Board(BoardId),
-    Item(ItemId),
+    /// A move of `item` off `board`, or its delete on it.
+    Item {
+        board: Option<BoardId>,
+        item: ItemId,
+    },
+    /// The source board of the item changes of a batch, once per board.
+    /// `readers` are its members in the write's transaction; `None` when
+    /// unread or unknown, which every watch over all read boards matches.
+    ItemBoard {
+        board: Option<BoardId>,
+        readers: Option<std::collections::HashSet<AgentId>>,
+    },
     Attachment(AttachmentId),
 }
 
 impl ReadRevocation {
-    fn matches_attachment(
-        self,
-        AttachmentScope(agent, board, item, attachment): AttachmentScope,
-    ) -> bool {
-        match self {
-            Self::Agent(id) => id == agent,
-            Self::Grant(id, source) => id == agent && source == board,
-            Self::Board(id) => id == board,
-            Self::Item(id) => id == item,
-            Self::Attachment(id) => id == attachment,
+    /// Adds one `ItemBoard` for each source board of the item changes.
+    fn add_item_boards(changes: &mut Vec<Self>) {
+        let mut boards: Vec<_> = changes
+            .iter()
+            .filter_map(|change| match change {
+                Self::Item { board, .. } => Some(*board),
+                _ => None,
+            })
+            .collect();
+        boards.sort_unstable();
+        boards.dedup();
+        let boards = boards.into_iter();
+        changes.extend(boards.map(|board| Self::ItemBoard {
+            board,
+            readers: None,
+        }));
+    }
+
+    /// Reads the members of each `ItemBoard`, in the open write transaction
+    /// of the changes.
+    fn read_readers(changes: &mut [Self], conn: &Connection, probe: &CommitProbeSlot) {
+        let sql = "SELECT agent_id FROM board_members WHERE board_id=?1";
+        for change in changes {
+            if let Self::ItemBoard {
+                board: Some(board),
+                readers,
+            } = change
+            {
+                *readers = (|| {
+                    let mut statement = conn.prepare_cached(sql).ok()?;
+                    if probe.reader_query() {
+                        return None;
+                    }
+                    let rows = statement.query_map([board.to_string()], |row| row.get(0));
+                    rows.ok()?
+                        .map(|row| row.ok().and_then(|id: String| id.parse().ok()))
+                        .collect()
+                })();
+            }
         }
     }
 
-    fn matches_events(self, agent: AgentId, boards: &[BoardId]) -> bool {
-        match self {
-            Self::Agent(id) => id == agent,
-            Self::Grant(id, board) => id == agent && (boards.is_empty() || boards.contains(&board)),
-            Self::Board(_) | Self::Item(_) | Self::Attachment(_) => false,
+    fn matches(&self, scope: &board_store::VisibilityScope) -> bool {
+        use board_store::{ItemVisibility as Items, VisibilityScope as Scope};
+        match (self, scope) {
+            (Self::Agent(id), Scope::Hosted { agent, .. } | Scope::Attachment { agent, .. }) => {
+                id == agent
+            }
+            (Self::Grant(id, board), Scope::Hosted { agent, boards, .. }) => {
+                id == agent && (boards.is_empty() || boards.contains(board))
+            }
+            (Self::Board(id), Scope::Hosted { boards, .. }) => boards.contains(id),
+            (Self::Item { item, .. }, Scope::Hosted { items, .. }) => {
+                matches!(items, Items::Items(ids) if ids.contains(item))
+            }
+            (
+                Self::ItemBoard { board, readers },
+                Scope::Hosted {
+                    agent,
+                    boards,
+                    items: Items::AllItemMoves,
+                },
+            ) => match readers {
+                _ if !boards.is_empty() => board.is_some_and(|board| boards.contains(&board)),
+                Some(readers) => readers.contains(agent),
+                None => true,
+            },
+            (Self::Grant(id, source), Scope::Attachment { agent, board, .. }) => {
+                id == agent && source == board
+            }
+            (Self::Board(id), Scope::Attachment { board, .. }) => id == board,
+            (Self::Item { item, .. }, Scope::Attachment { item: watched, .. }) => {
+                *watched == Some(*item)
+            }
+            (Self::Attachment(id), Scope::Attachment { attachment, .. }) => id == attachment,
+            (Self::ItemBoard { .. }, _) | (Self::Attachment(_), Scope::Hosted { .. }) => false,
         }
     }
 }
@@ -280,9 +429,16 @@ impl Outcome {
                 EventBody::ItemBoardChanged {
                     item,
                     departure: true,
+                    from,
                     ..
-                } => Some(Revoke::Item(item.id)),
-                EventBody::ItemDeleted { item_id, .. } => Some(Revoke::Item(*item_id)),
+                } => Some(Revoke::Item {
+                    board: Some(from.board_id),
+                    item: item.id,
+                }),
+                EventBody::ItemDeleted { item_id, .. } => Some(Revoke::Item {
+                    board: event.board,
+                    item: *item_id,
+                }),
                 EventBody::AttachmentRemoved { attachment, .. } => {
                     Some(Revoke::Attachment(attachment.id))
                 }
@@ -928,41 +1084,77 @@ fn writer_loop(
                 .started
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
-        let revocations: Vec<_> = replies
+        let mut revocations: Vec<_> = replies
             .iter()
             .filter_map(|(_, result)| result.as_ref().ok())
             .flat_map(Outcome::read_revocations)
             .collect();
-        // Registration waits for this commit before its first read.
-        let fence = (!revocations.is_empty()).then(|| read_watches.blocking_lock());
+        ReadRevocation::add_item_boards(&mut revocations);
+        // Registration waits for this commit before its first read. Each
+        // watch that a revocation ends is pending from before the commit
+        // until the outcome: a reader that checks it meanwhile waits, then
+        // sees the end after a commit and the open access after a rollback.
+        // The board members behind an item change are read without the
+        // fence, and only while a watch needs them; a watch that registers
+        // between that check and the fence reads them on a second pass.
+        let mut readers_read = false;
+        let fence = loop {
+            if revocations.is_empty() {
+                break None;
+            }
+            let watches = read_watches.blocking_lock();
+            if readers_read || !watches.reads_item_moves() {
+                break Some(watches);
+            }
+            drop(watches);
+            ReadRevocation::read_readers(&mut revocations, conn, commit_probe);
+            readers_read = true;
+        };
+        let mut pending = Vec::new();
         if let Some(watches) = &fence {
-            for (scope, watch) in &watches.attachments {
-                if revocations
+            pending.extend(
+                watches
+                    .0
                     .iter()
-                    .any(|change| change.matches_attachment(*scope))
-                    && let Some(watch) = watch.upgrade()
-                {
-                    watch.store(true, Ordering::Release);
-                }
-            }
-            for (agent, boards, watch) in &watches.events {
-                if revocations
-                    .iter()
-                    .any(|change| change.matches_events(*agent, boards))
-                    && let Some(watch) = watch.upgrade()
-                {
-                    watch.store(true, Ordering::Release);
-                }
-            }
-        }
-        let committed = conn.execute_batch("COMMIT");
-        drop(fence);
-        if redacting {
-            redaction.finished.store(
-                redaction.started.load(std::sync::atomic::Ordering::SeqCst),
-                std::sync::atomic::Ordering::SeqCst,
+                    .filter(|(scope, _)| {
+                        revocations.iter().any(|change| {
+                            if matches!(change, ReadRevocation::ItemBoard { .. })
+                                && follows_item_moves(scope)
+                            {
+                                commit_probe.roster_check();
+                            }
+                            change.matches(scope)
+                        })
+                    })
+                    .filter_map(|(_, watch)| watch.upgrade())
+                    .filter(|watch| watch.mark_pending()),
             );
         }
+        let committed = if (fence.is_some() || redacting) && commit_probe.fails_commit() {
+            Err(rusqlite::Error::InvalidQuery)
+        } else {
+            conn.execute_batch("COMMIT")
+        };
+        // The counters before the watches settle: a reader that a settled
+        // watch wakes sees the outcome of this batch's redaction.
+        if redacting {
+            let started = redaction.started.load(std::sync::atomic::Ordering::SeqCst);
+            if committed.is_ok() {
+                redaction
+                    .committed
+                    .store(started, std::sync::atomic::Ordering::SeqCst);
+            }
+            redaction
+                .finished
+                .store(started, std::sync::atomic::Ordering::SeqCst);
+        }
+        if !pending.is_empty() {
+            commit_probe.hold_after_revoking_commit();
+        }
+        for watch in pending {
+            watch.settle(committed.is_ok());
+        }
+        drop(fence);
         match committed {
             Ok(()) => {
                 if let Some(now) = prune_at {
@@ -1564,6 +1756,76 @@ pub mod test_support {
         if let Ok(mut slot) = store.commit_probe.0.lock() {
             *slot = probe;
         }
+    }
+
+    /// Rolls back the next writer batch that ends a read grant (a revoked
+    /// credential, a removed membership or a removed attachment) or that
+    /// redacts text (a comment delete or purge) in place of its commit, and
+    /// fails its jobs.
+    pub fn fail_next_revoking_commit(store: &crate::SqliteStore) {
+        store
+            .commit_probe
+            .2
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// How many board member reads the writer made for item watches.
+    pub fn reader_queries(store: &crate::SqliteStore) -> u64 {
+        store
+            .commit_probe
+            .4
+            .0
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// How many board member checks the writer made for watches over every
+    /// read board.
+    pub fn roster_checks(store: &crate::SqliteStore) -> u64 {
+        store
+            .commit_probe
+            .4
+            .2
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Fails the next board member read of the writer for item watches.
+    pub fn fail_next_reader_query(store: &crate::SqliteStore) {
+        let probe = &store.commit_probe.4;
+        probe.1.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Raises the redaction generation as a delete that begins and
+    /// commits at once: readers that noted the generation before see a
+    /// committed change.
+    pub fn advance_redaction_generation(store: &crate::SqliteStore) {
+        let started = store
+            .redaction
+            .started
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            + 1;
+        store
+            .redaction
+            .committed
+            .store(started, std::sync::atomic::Ordering::SeqCst);
+        store
+            .redaction
+            .finished
+            .store(started, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Holds the writer after the commit of the next batch that ends a read
+    /// grant, before it settles that batch's read watches. The first
+    /// receiver gets a message when the writer holds; a message on the
+    /// returned sender (or its drop) releases it.
+    pub fn hold_next_revoking_commit(
+        store: &crate::SqliteStore,
+    ) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+        let (reached, at_hold) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        if let Ok(mut slot) = store.commit_probe.3.lock() {
+            *slot = Some((reached, released));
+        }
+        (at_hold, release)
     }
 
     /// Leaves the feed copies of the next committed batch with events out

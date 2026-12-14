@@ -61,6 +61,7 @@ pub mod test_support {
         fail_credential_check: Mutex<Option<StoreError>>,
         hold_change: Mutex<Option<ChangeHold>>,
         hold_commit: Mutex<Option<ChangeHold>>,
+        hold_erase_start: Mutex<Option<ChangeHold>>,
         sweep_clock_ms: std::sync::atomic::AtomicI64,
     }
 
@@ -120,6 +121,14 @@ pub mod test_support {
                 .and_then(|mut slot| slot.take())
         }
 
+        /// Takes the start hold of the next spawned request-triggered erase.
+        pub(crate) fn take_erase_start_hold(&self) -> Option<ChangeHold> {
+            self.hold_erase_start
+                .lock()
+                .ok()
+                .and_then(|mut slot| slot.take())
+        }
+
         /// Takes the error of the next credential check's store read.
         pub(crate) fn take_credential_check_error(&self) -> Option<StoreError> {
             self.fail_credential_check
@@ -173,6 +182,22 @@ pub mod test_support {
         let (pending, reached) = tokio::sync::oneshot::channel();
         let (release, released) = tokio::sync::oneshot::channel();
         if let Ok(mut slot) = board.hooks().hold_change.lock() {
+            *slot = Some((pending, released));
+        }
+        (reached, release)
+    }
+
+    /// The next spawned request-triggered erase pauses prior to its first
+    /// blob-lock poll until the returned sender sends or drops.
+    pub fn hold_next_erase_start(
+        board: &Board,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (pending, reached) = tokio::sync::oneshot::channel();
+        let (release, released) = tokio::sync::oneshot::channel();
+        if let Ok(mut slot) = board.hooks().hold_erase_start.lock() {
             *slot = Some((pending, released));
         }
         (reached, release)

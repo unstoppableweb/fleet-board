@@ -1,0 +1,659 @@
+//! Hosted notice cases: a queued delivery, a duplicate notice and a
+//! duplicate rewrite read only the boards that the recipient or the caller
+//! holds a grant on when the store reads them.
+use super::{CaseResult, board_input, context_as, item_input};
+use crate::{
+    InboxFilter,
+    ItemVisibility::{AllItemMoves, Items},
+    MarkDuplicate, SendMessage, Store, StoreError, VisibilityScope, WriteCtx,
+    write_scope::{Target, run},
+};
+use board_core::{
+    ActorRef, AgentId, AgentLookup, AgentPatch, AttachmentId, BoardId, BoardRef, BoardSlug,
+    DeliveryChannelRegistration, DeliveryContent, ItemId, ItemRef, MessageBody, MessageRef,
+    MessageSubject, PageRequest, Position, Precondition, Timestamp, Topic,
+};
+use std::sync::Arc;
+
+fn admin() -> WriteCtx {
+    WriteCtx {
+        actor: ActorRef::LocalAdmin,
+        now: Timestamp(2),
+        idempotency: None,
+        surface: None,
+    }
+}
+
+fn id_of(ctx: &WriteCtx) -> CaseResult<AgentId> {
+    ctx.actor.id().ok_or(StoreError::Unauthorized)
+}
+
+async fn board(store: &dyn Store, owner: &WriteCtx, slug: &str) -> CaseResult<BoardId> {
+    let new = board_input(slug, None)?;
+    Ok(store.create_board(owner, new).await?.value.board.id)
+}
+
+async fn grant(store: &dyn Store, board: BoardId, agent: AgentId) -> CaseResult {
+    store
+        .add_member(&admin(), board, AgentLookup::Id(agent), None)
+        .await
+        .map(|_| ())
+}
+
+async fn task(
+    store: &dyn Store,
+    owner: &WriteCtx,
+    board: BoardId,
+    title: &str,
+    subscribers: Vec<AgentId>,
+) -> CaseResult<ItemId> {
+    let mut new = item_input(board, None, title, Position::default(), None, None)?;
+    new.subscribers = subscribers;
+    Ok(store.create_item(owner, new, None).await?.value.item.id)
+}
+
+/// Sets an exec channel with `content` on `reader` and queues one message
+/// to it for each new task of `titles`; the message's subject and body name
+/// the task's title. Returns the tasks in order.
+async fn queue_notices(
+    s: &dyn Store,
+    owner: &WriteCtx,
+    reader: &WriteCtx,
+    titles: &[(BoardId, &str)],
+    content: DeliveryContent,
+) -> CaseResult<Vec<ItemId>> {
+    let reader_id = id_of(reader)?;
+    set_channel(s, reader_id, content).await?;
+    let mut queued = Vec::new();
+    for &(board, title) in titles {
+        let item = task(s, owner, board, title, vec![]).await?;
+        let message = SendMessage {
+            recipients: vec![reader_id],
+            subject: Some(MessageSubject::parse(&format!("Subject of {title}"))?),
+            body: MessageBody::parse(&format!("Excerpt of {title}"))?,
+            reference: Some(MessageRef {
+                board: Some(board),
+                item: Some(item),
+                ..MessageRef::default()
+            }),
+            urgent: false,
+        };
+        s.send_message(reader, message).await?;
+        queued.push(item);
+    }
+    Ok(queued)
+}
+
+/// Sets one exec channel with `content` on `agent`.
+async fn set_channel(s: &dyn Store, agent: AgentId, content: DeliveryContent) -> CaseResult {
+    let channel = DeliveryChannelRegistration::Exec {
+        argv: vec!["/unused/test-relay".to_owned()],
+        cwd: None,
+        timeout_secs: 30,
+        env: vec![],
+        content,
+        escalate_to: None,
+    };
+    let patch = AgentPatch {
+        delivery_channels: Some(vec![channel]),
+        ..AgentPatch::default()
+    };
+    s.update_agent(&admin(), agent, patch).await.map(|_| ())
+}
+
+async fn move_to(s: &dyn Store, item: ItemId, board: BoardId) -> CaseResult {
+    let precondition = Precondition::default();
+    s.move_item_board(
+        &admin(),
+        item,
+        board,
+        None,
+        None,
+        None,
+        precondition,
+        u64::MAX,
+    )
+    .await
+    .map(|_| ())
+}
+
+async fn claim(s: &dyn Store, now: i64) -> CaseResult<crate::DeliveryBatch> {
+    s.claim_delivery(Timestamp(now), &crate::ChannelExclusion::new())
+        .await?
+        .ok_or_else(|| StoreError::Internal("no queued batch".into()))
+}
+
+type Named = Option<(Option<String>, Option<String>)>;
+
+fn named(item_ref: &str, title: &str) -> (Option<String>, Option<String>) {
+    (Some(item_ref.to_owned()), Some(title.to_owned()))
+}
+
+/// The item reference and title that `payload` gives each task of
+/// `queued`; `None` for a task whose names the payload leaves out.
+fn names(payload: &board_core::DeliveryPayload, queued: &[ItemId]) -> Vec<Named> {
+    let messages = &payload.messages;
+    let names = |item: &ItemId| {
+        let message = messages
+            .iter()
+            .find(|message| message.reference.as_ref().and_then(|r| r.item) == Some(*item))?;
+        match (&message.item_ref, &message.item_title) {
+            (None, None) => None,
+            (item_ref, title) => Some((item_ref.clone(), title.clone())),
+        }
+    };
+    queued.iter().map(names).collect()
+}
+
+fn mark() -> MarkDuplicate {
+    MarkDuplicate {
+        repoint_deps: false,
+        message: None,
+        precondition: Precondition::default(),
+    }
+}
+
+/// A queued delivery names an item only while its recipient holds a grant
+/// on the item's current board; a duplicate notice names the other task
+/// only to a recipient with a grant on its board; a hosted duplicate mark
+/// that rewrites a child on an ungranted board fails and changes nothing.
+#[doc(hidden)]
+pub async fn hosted_notice_scope_contract(store: Arc<dyn Store>) -> CaseResult {
+    let s = store.as_ref();
+    let owner = context_as(s, "notice-owner", 1).await?;
+    let reader = context_as(s, "notice-reader", 1).await?;
+    let solo = id_of(&context_as(s, "notice-solo", 1).await?)?;
+    let both = id_of(&context_as(s, "notice-both", 1).await?)?;
+    let marker = context_as(s, "notice-marker", 1).await?;
+    let (reader_id, marker_id) = (id_of(&reader)?, id_of(&marker)?);
+    let mut boards = Vec::new();
+    for slug in [
+        "hn-revoked",
+        "hn-kept",
+        "hn-away",
+        "hn-src",
+        "hn-dst",
+        "hn-third",
+    ] {
+        boards.push(board(s, &owner, slug).await?);
+    }
+    let [revoked, kept, away, src, dst, third] = boards[..] else {
+        return Err(StoreError::Internal("six boards expected".into()));
+    };
+    for (board, agent) in [
+        (revoked, reader_id),
+        (kept, reader_id),
+        (src, solo),
+        (src, both),
+        (dst, both),
+        (src, marker_id),
+        (dst, marker_id),
+    ] {
+        grant(s, board, agent).await?;
+    }
+
+    let titles = [
+        (revoked, "Revoked title"),
+        (kept, "Moved title"),
+        (kept, "Kept title"),
+    ];
+    let queued = queue_notices(s, &owner, &reader, &titles, DeliveryContent::Notice).await?;
+
+    let source = task(s, &owner, src, "Source task", vec![solo, both]).await?;
+    let canonical = task(s, &owner, dst, "Canonical task", vec![]).await?;
+    let parent = task(s, &owner, src, "Parent task", vec![]).await?;
+    let other = task(s, &owner, dst, "Other task", vec![]).await?;
+    let child = task(s, &owner, third, "Third-board child", vec![]).await?;
+    s.mark_duplicate(&owner, child, parent, mark()).await?;
+
+    store.set_admin_grants_only(true);
+    s.remove_member(&admin(), revoked, AgentLookup::Id(reader_id), false)
+        .await?;
+    move_to(s, queued[1], away).await?;
+    let batch = claim(s, 10).await?;
+    let kept_name = Some(named("hn-kept#2", "Kept title"));
+    assert_eq!(names(&batch.payload, &queued), [None, None, kept_name]);
+
+    let target = Target::Relation(ItemRef::Id(source), ItemRef::Id(canonical));
+    let write = s.mark_duplicate(&owner, source, canonical, mark());
+    run(id_of(&owner)?, "mark_duplicate", target, write).await?;
+    for (agent, counterpart) in [(solo, false), (both, true)] {
+        let filter = InboxFilter {
+            topic: Some(Topic::Duplicate),
+            ..InboxFilter::default()
+        };
+        let notices = s.list_inbox(agent, filter, PageRequest::first()).await?;
+        assert_eq!(notices.items.len(), 1);
+        let notice = &notices.items[0];
+        let subject = notice.subject.as_ref().map_or("", |text| text.as_str());
+        let text = format!("{subject}\n{}", notice.body.as_str());
+        assert!(text.contains("hn-src#1 Source task"), "{text}");
+        for hidden in ["hn-dst", "Canonical task", "#1 Canonical"] {
+            assert_eq!(text.contains(hidden), counterpart, "{text}");
+        }
+    }
+
+    let target = || Target::Relation(ItemRef::Id(parent), ItemRef::Id(other));
+    let write = s.mark_duplicate(&marker, parent, other, mark());
+    let refused = run(marker_id, "mark_duplicate", target(), write).await;
+    assert!(
+        matches!(refused, Err(StoreError::NotFound { .. })),
+        "{refused:?}"
+    );
+    let duplicate_of = |item| async move {
+        let card = s.get_item(item).await?.value.card;
+        CaseResult::Ok(card.duplicate_of.map(|related| related.id))
+    };
+    assert_eq!(duplicate_of(child).await?, Some(parent));
+    assert_eq!(duplicate_of(parent).await?, None);
+    grant(s, third, marker_id).await?;
+    let write = s.mark_duplicate(&marker, parent, other, mark());
+    run(marker_id, "mark_duplicate", target(), write).await?;
+    assert_eq!(duplicate_of(child).await?, Some(other));
+    Ok(())
+}
+
+/// A retried or reclaimed delivery batch names each item from its current
+/// board and title while its recipient holds a grant on that board at the
+/// claim, and leaves the names out otherwise; the batch keeps its key.
+#[doc(hidden)]
+pub async fn hosted_delivery_retry_scope_contract(store: Arc<dyn Store>) -> CaseResult {
+    let s = store.as_ref();
+    let owner = context_as(s, "retry-owner", 1).await?;
+    let reader = context_as(s, "retry-reader", 1).await?;
+    let reader_id = id_of(&reader)?;
+    let mut boards = Vec::new();
+    for slug in ["hr-revoked", "hr-kept", "hr-away", "hr-source"] {
+        boards.push(board(s, &owner, slug).await?);
+    }
+    let [revoked, kept, away, source] = boards[..] else {
+        return Err(StoreError::Internal("four boards expected".into()));
+    };
+    for board in [revoked, kept, source] {
+        grant(s, board, reader_id).await?;
+    }
+    let titles = [
+        (revoked, "Revoked title"),
+        (kept, "Moved title"),
+        (kept, "Kept title"),
+        (source, "Source title"),
+    ];
+    let queued = queue_notices(s, &owner, &reader, &titles, DeliveryContent::Notice).await?;
+    store.set_admin_grants_only(true);
+    let first = claim(s, 10).await?;
+    let moved_name = Some(named("hr-kept#1", "Moved title"));
+    let kept_name = Some(named("hr-kept#2", "Kept title"));
+    let arrived_name = Some(named("hr-kept#3", "Source title"));
+    let all = [
+        Some(named("hr-revoked#1", "Revoked title")),
+        moved_name.clone(),
+        kept_name.clone(),
+        Some(named("hr-source#1", "Source title")),
+    ];
+    assert_eq!(names(&first.payload, &queued), all);
+
+    move_to(s, queued[3], kept).await?;
+    for board in [revoked, source] {
+        s.remove_member(&admin(), board, AgentLookup::Id(reader_id), false)
+            .await?;
+    }
+    s.maintain_deliveries(Timestamp(90_100)).await?;
+    let reclaimed = claim(s, 90_100).await?;
+    assert_eq!(reclaimed.key, first.key);
+    let expected = [None, moved_name, kept_name.clone(), arrived_name.clone()];
+    assert_eq!(names(&reclaimed.payload, &queued), expected);
+    let text = serde_json::to_string(&reclaimed.payload)
+        .map_err(|error| StoreError::Internal(error.to_string()))?;
+    assert!(!text.contains("hr-source"), "{text}");
+
+    let due = crate::DeliveryOutcome::Retry {
+        next_at: Timestamp(90_120),
+    };
+    s.finish_delivery(&reclaimed, due, Timestamp(90_110))
+        .await?;
+    move_to(s, queued[1], away).await?;
+    let retried = claim(s, 90_120).await?;
+    assert_eq!(retried.key, first.key);
+    let expected = [None, None, kept_name.clone(), arrived_name.clone()];
+    assert_eq!(names(&retried.payload, &queued), expected);
+
+    // A grant on the item's board that returns gives the names back.
+    grant(s, away, reader_id).await?;
+    let due = crate::DeliveryOutcome::Retry {
+        next_at: Timestamp(90_140),
+    };
+    s.finish_delivery(&retried, due, Timestamp(90_130)).await?;
+    let returned = claim(s, 90_140).await?;
+    assert_eq!(returned.key, first.key);
+    let moved_back = Some(named("hr-away#1", "Moved title"));
+    let expected = [None, moved_back, kept_name, arrived_name];
+    assert_eq!(names(&returned.payload, &queued), expected);
+    Ok(())
+}
+
+/// The Fleet text and the JSON form of `payload`.
+fn rendered(payload: &board_core::DeliveryPayload) -> CaseResult<String> {
+    let json =
+        serde_json::to_string(payload).map_err(|error| StoreError::Internal(error.to_string()))?;
+    Ok(format!(
+        "{}\n{json}",
+        payload.fleet_prompt(DeliveryContent::Summary)
+    ))
+}
+
+/// `scope_delivery_items` sets the names and the summary of a payload from
+/// the current state on each call: names from the item's current board for
+/// a granted board, none for an ungranted board or a deleted item, names
+/// and summary again after a grant returns, and no summary for a message
+/// whose board has no grant. The Fleet text and the JSON form name no
+/// ungranted board, task or text.
+#[doc(hidden)]
+pub async fn hosted_delivery_scope_contract(store: Arc<dyn Store>) -> CaseResult {
+    let s = store.as_ref();
+    let owner = context_as(s, "scope-owner", 1).await?;
+    let reader = context_as(s, "scope-reader", 1).await?;
+    let reader_id = id_of(&reader)?;
+    let mut boards = Vec::new();
+    for slug in ["hs-first", "hs-second", "hs-closed"] {
+        boards.push(board(s, &owner, slug).await?);
+    }
+    let [first, second, closed] = boards[..] else {
+        return Err(StoreError::Internal("three boards expected".into()));
+    };
+    for board in [first, second] {
+        grant(s, board, reader_id).await?;
+    }
+    let titles = [(first, "Older scoped task"), (first, "Newest scoped task")];
+    let summary = DeliveryContent::Summary;
+    let queued = queue_notices(s, &owner, &reader, &titles, summary).await?;
+    let payload = claim(s, 10).await?.payload;
+    let scope = || s.scope_delivery_items(reader_id, payload.clone(), summary);
+    let older = Some(named("hs-first#1", "Older scoped task"));
+    let newest = Some(named("hs-first#2", "Newest scoped task"));
+    let scoped = scope().await?;
+    assert_eq!(names(&scoped, &queued), [older.clone(), newest.clone()]);
+    let subject = scoped
+        .summary
+        .as_ref()
+        .and_then(|summary| summary.subject.clone());
+    assert_eq!(subject.as_deref(), Some("Subject of Newest scoped task"));
+
+    s.remove_member(&admin(), first, AgentLookup::Id(reader_id), false)
+        .await?;
+    let hidden = scope().await?;
+    assert_eq!(names(&hidden, &queued), [None, None]);
+    assert!(hidden.summary.is_none());
+    let text = rendered(&hidden)?;
+    for name in ["hs-first", "scoped task", "Subject of", "Excerpt of"] {
+        assert!(!text.contains(name), "{name}: {text}");
+    }
+
+    grant(s, first, reader_id).await?;
+    let returned = scope().await?;
+    assert_eq!(names(&returned, &queued), [older, newest]);
+    assert_eq!(returned.summary, scoped.summary);
+
+    move_to(s, queued[1], closed).await?;
+    let moved_away = scope().await?;
+    assert_eq!(names(&moved_away, &queued)[1], None);
+    assert!(moved_away.summary.is_none());
+    assert!(!rendered(&moved_away)?.contains("Newest scoped task"));
+
+    move_to(s, queued[0], second).await?;
+    s.remove_member(&admin(), first, AgentLookup::Id(reader_id), false)
+        .await?;
+    let moved = scope().await?;
+    let arrived = Some(named("hs-second#1", "Older scoped task"));
+    assert_eq!(names(&moved, &queued), [arrived, None]);
+    let text = rendered(&moved)?;
+    assert!(text.contains("hs-second#1"), "{text}");
+    assert!(!text.contains("hs-first"), "{text}");
+
+    let precondition = Precondition::default();
+    s.delete_item(&owner, queued[0], false, false, precondition)
+        .await?;
+    let deleted = scope().await?;
+    assert_eq!(names(&deleted, &queued), [None, None]);
+    Ok(())
+}
+
+/// A hosted item watch ends with a grant end of its agent, a disable of
+/// its agent, and a move or delete of a watched item, and is open through
+/// a move of another item and a grant end of another agent.
+#[doc(hidden)]
+pub async fn hosted_delivery_watch_contract(store: Arc<dyn Store>) -> CaseResult {
+    let s = store.as_ref();
+    let owner = context_as(s, "watch-owner", 1).await?;
+    let reader = id_of(&context_as(s, "watch-reader", 1).await?)?;
+    let other = id_of(&context_as(s, "watch-other", 1).await?)?;
+    let first = board(s, &owner, "hw-first").await?;
+    let second = board(s, &owner, "hw-second").await?;
+    for (board, agent) in [(first, reader), (second, reader), (first, other)] {
+        grant(s, board, agent).await?;
+    }
+    let mut items = Vec::new();
+    for title in ["Watched", "Unwatched", "Deleted"] {
+        items.push(task(s, &owner, first, title, vec![]).await?);
+    }
+    let [watched, unwatched, deleted] = items[..] else {
+        return Err(StoreError::Internal("three tasks expected".into()));
+    };
+    let items = |ids| VisibilityScope::hosted(reader, vec![], Items(ids));
+    let watch = s.watch_visibility(items(vec![watched])).await?;
+    assert!(watch.is_open());
+    move_to(s, unwatched, second).await?;
+    s.remove_member(&admin(), first, AgentLookup::Id(other), false)
+        .await?;
+    assert!(watch.is_open());
+    move_to(s, watched, second).await?;
+    assert!(watch.revoked().await);
+
+    let watch = s.watch_visibility(items(vec![deleted])).await?;
+    let precondition = Precondition::default();
+    s.delete_item(&owner, deleted, false, false, precondition)
+        .await?;
+    assert!(watch.revoked().await);
+
+    let watch = s.watch_visibility(items(vec![])).await?;
+    s.remove_member(&admin(), second, AgentLookup::Id(reader), false)
+        .await?;
+    assert!(watch.revoked().await);
+
+    let watch = s.watch_visibility(items(vec![])).await?;
+    s.disable_agent(&admin(), reader).await?;
+    assert!(watch.revoked().await);
+    Box::pin(item_move_watches(s, &owner)).await
+}
+
+/// An `AllItemMoves` watch with no boards ends with a move off, or a
+/// delete on, a board that its agent reads at the commit (also one joined
+/// after the watch started), and is open through a move or a delete
+/// between boards that it does not read. A `BoardsOnly` watch ignores item
+/// changes; an attachment watch ends with its item, board or grant.
+async fn item_move_watches(s: &dyn Store, owner: &WriteCtx) -> CaseResult {
+    let reader = id_of(&context_as(s, "moves-reader", 1).await?)?;
+    let mut boards = Vec::new();
+    for slug in ["mv-read", "mv-hidden", "mv-other", "mv-late", "mv-gone"] {
+        boards.push(board(s, owner, slug).await?);
+    }
+    let [readable, hidden, other, late, gone] = boards[..] else {
+        return Err(StoreError::Internal("five boards expected".into()));
+    };
+    grant(s, readable, reader).await?;
+    let all = || s.watch_visibility(VisibilityScope::hosted(reader, vec![], AllItemMoves));
+    let delete = |item| s.delete_item(owner, item, false, false, Precondition::default());
+    let attachment = |board, item| VisibilityScope::Attachment {
+        agent: reader,
+        board,
+        item: Some(item),
+        attachment: AttachmentId::new(),
+    };
+
+    let watch = all().await?;
+    let unread = task(s, owner, hidden, "Unread", vec![]).await?;
+    move_to(s, unread, other).await?;
+    delete(unread).await?;
+    assert!(watch.is_open(), "a move or delete on unread boards");
+
+    let boards_only = s
+        .watch_visibility(VisibilityScope::grants(reader, &[]))
+        .await?;
+    let moved = task(s, owner, readable, "Moved", vec![]).await?;
+    let ended = watch.ended();
+    tokio::pin!(ended);
+    let short = std::time::Duration::from_millis(50);
+    let open = tokio::time::timeout(short, &mut ended).await;
+    assert!(open.is_err(), "an open watch has not ended");
+    move_to(s, moved, hidden).await?;
+    let bound = std::time::Duration::from_secs(2);
+    let ended = tokio::time::timeout(bound, ended).await;
+    assert!(ended.is_ok(), "a committed move ends the watch");
+    assert!(watch.revoked().await, "a move off a read board");
+    assert!(boards_only.is_open(), "a grant watch ignores item moves");
+
+    let watch = all().await?;
+    let deleted = task(s, owner, readable, "Deleted", vec![]).await?;
+    let on_item = s.watch_visibility(attachment(readable, deleted)).await?;
+    delete(deleted).await?;
+    assert!(watch.revoked().await, "a delete on a read board");
+    assert!(on_item.revoked().await, "an attachment's item delete");
+
+    let watch = all().await?;
+    let joined = task(s, owner, late, "Joined", vec![]).await?;
+    grant(s, late, reader).await?;
+    assert!(watch.is_open(), "a new grant");
+    move_to(s, joined, hidden).await?;
+    assert!(watch.revoked().await, "a move off a board joined later");
+
+    let kept = task(s, owner, readable, "Kept", vec![]).await?;
+    // The reader holds no grant on `gone`: only the board delete ends
+    // the watches on it.
+    let on_board = s.watch_visibility(attachment(gone, kept)).await?;
+    let named = s.watch_visibility(VisibilityScope::grants(reader, &[gone]));
+    let named = named.await?;
+    let on_grant = s.watch_visibility(attachment(readable, kept)).await?;
+    let other_named = s.watch_visibility(VisibilityScope::grants(reader, &[readable]));
+    let other_named = other_named.await?;
+    s.delete_board(&admin(), gone).await?;
+    assert!(on_board.revoked().await, "an attachment's board delete");
+    assert!(named.revoked().await, "a named board's delete");
+    assert!(
+        on_grant.is_open() && other_named.is_open(),
+        "another board's delete"
+    );
+    s.remove_member(&admin(), readable, AgentLookup::Id(reader), false)
+        .await?;
+    assert!(on_grant.revoked().await, "an attachment's grant end");
+    Ok(())
+}
+
+/// The grant-scoped inbox list returns only the messages of a granted
+/// board, and the same `NotFound` for a missing board and an ungranted one.
+#[doc(hidden)]
+pub async fn hosted_inbox_board_filter_contract(store: Arc<dyn Store>) -> CaseResult {
+    let s = store.as_ref();
+    let owner = context_as(s, "filter-owner", 1).await?;
+    let reader = context_as(s, "filter-reader", 1).await?;
+    let reader_id = id_of(&reader)?;
+    let granted = board(s, &owner, "hf-granted").await?;
+    let ungranted = board(s, &owner, "hf-ungranted").await?;
+    for board in [granted, ungranted] {
+        grant(s, board, reader_id).await?;
+        let message = SendMessage {
+            recipients: vec![reader_id],
+            subject: None,
+            body: MessageBody::parse("filtered notice")?,
+            reference: Some(MessageRef {
+                board: Some(board),
+                ..MessageRef::default()
+            }),
+            urgent: false,
+        };
+        s.send_message(&reader, message).await?;
+    }
+    s.remove_member(&admin(), ungranted, AgentLookup::Id(reader_id), false)
+        .await?;
+    let list = |board| {
+        s.list_inbox_for_member(
+            reader_id,
+            board,
+            InboxFilter::default(),
+            PageRequest::first(),
+        )
+    };
+    let page = list(BoardRef::Id(granted)).await?;
+    let boards = page
+        .items
+        .iter()
+        .map(|message| message.reference.as_ref().and_then(|r| r.board))
+        .collect::<Vec<_>>();
+    assert!(
+        boards.iter().all(|board| *board == Some(granted)),
+        "{boards:?}"
+    );
+    assert!(
+        page.items
+            .iter()
+            .any(|message| message.body.as_str() == "filtered notice")
+    );
+    let hidden = list(BoardRef::Id(ungranted)).await.err();
+    let missing = list(BoardRef::Slug(BoardSlug::parse("hf-missing")?))
+        .await
+        .err();
+    assert!(
+        matches!(hidden, Some(StoreError::NotFound { what: "board" })),
+        "{hidden:?}"
+    );
+    assert_eq!(format!("{hidden:?}"), format!("{missing:?}"));
+    Ok(())
+}
+
+/// A cross-board duplicate notice in hosted summary mode keeps the names of
+/// the recipient's own task and has no summary: after the grant on the
+/// counterpart's board ends, the Fleet text and the JSON form of a retried
+/// batch and of a naming pass name neither that board nor that task.
+#[doc(hidden)]
+pub async fn hosted_duplicate_summary_contract(store: Arc<dyn Store>) -> CaseResult {
+    let s = store.as_ref();
+    let owner = context_as(s, "dup-summary-owner", 1).await?;
+    let reader = id_of(&context_as(s, "dup-summary-reader", 1).await?)?;
+    let own = board(s, &owner, "hd-own").await?;
+    let other = board(s, &owner, "hd-other").await?;
+    for board in [own, other] {
+        grant(s, board, reader).await?;
+    }
+    set_channel(s, reader, DeliveryContent::Summary).await?;
+    let duplicate = task(s, &owner, own, "Own duplicate task", vec![reader]).await?;
+    let canonical = task(s, &owner, other, "Counterpart canonical task", vec![]).await?;
+    s.mark_duplicate(&owner, duplicate, canonical, mark())
+        .await?;
+    store.set_admin_grants_only(true);
+    let first = claim(s, 10).await?;
+    let newest = first
+        .payload
+        .messages
+        .last()
+        .and_then(|message| message.topic);
+    assert_eq!(newest, Some(Topic::Duplicate));
+
+    s.remove_member(&admin(), other, AgentLookup::Id(reader), false)
+        .await?;
+    let due = crate::DeliveryOutcome::Retry {
+        next_at: Timestamp(30),
+    };
+    s.finish_delivery(&first, due, Timestamp(20)).await?;
+    let retried = claim(s, 30).await?;
+    assert_eq!(retried.key, first.key);
+    let content = DeliveryContent::Summary;
+    let scoped = s
+        .scope_delivery_items(reader, first.payload.clone(), content)
+        .await?;
+    for payload in [&retried.payload, &scoped] {
+        let text = rendered(payload)?;
+        assert!(text.contains("hd-own#1 Own duplicate task"), "{text}");
+        for hidden in ["hd-other", "Counterpart canonical task"] {
+            assert!(!text.contains(hidden), "{hidden}: {text}");
+        }
+    }
+    Ok(())
+}

@@ -147,10 +147,24 @@ export function ProjectPage(p: ProjectPageProps): JSX.Element {
   const track = (): void => void tick();
   onCleanup(tasksFeed.subscribe(() => setTick(0)));
   onCleanup(() => tasksFeed.dispose());
+  let actSection: HTMLElement | undefined;
+  let actHead: HTMLHeadingElement | undefined;
+  let actRefresh: HTMLButtonElement | undefined;
+  // Move focus off ephemeral rows or controls before a reload removes them.
+  const keepFocusInActivity = (): void => {
+    if (tab() !== "activity" || !actSection?.isConnected) return;
+    const active = document.activeElement;
+    if (active === null || !actSection.contains(active) || active === actHead || active === actRefresh) return;
+    actHead?.focus({ preventScroll: true });
+  };
+  const reloadActivity = (): void => {
+    keepFocusInActivity();
+    void tasksFeed.reload();
+  };
   let activityOpened = false;
   let refreshOnLive = false;
   const refreshActivity = (): void => {
-    if (activityOpened) void tasksFeed.reload();
+    if (activityOpened) reloadActivity();
   };
   createEffect(() => {
     if (tab() !== "activity" || activityOpened) return;
@@ -275,15 +289,24 @@ export function ProjectPage(p: ProjectPageProps): JSX.Element {
     return withoutSubscriberPairs(tasksFeed.items, true);
   });
   const loadingActivity = (): boolean => (track(), tasksFeed.loading);
-  let actSection: HTMLElement | undefined;
-  let actHead: HTMLHeadingElement | undefined;
   let actList: HTMLOListElement | undefined;
   let actMore: HTMLButtonElement | undefined;
   const [actListEl, setActListEl] = createSignal<HTMLOListElement>();
+  const [listOverflows, setListOverflows] = createSignal(false);
   const [newestInView, setNewestInView] = createSignal(true);
   const [jumpBtn, setJumpBtn] = createSignal<HTMLButtonElement>();
   const [jumpFocused, setJumpFocused] = createSignal(false);
-  const showJumpNewest = createMemo(() => tab() === "activity" && activityItems().length > 0 && (!newestInView() || jumpFocused()));
+  const hasActivityRows = createMemo(() => tab() === "activity" && activityItems().length > 0);
+  const showJumpNewest = createMemo(() => hasActivityRows() && listOverflows() && (!newestInView() || jumpFocused()));
+  // Move focus to the section heading before hiding a focused Jump to newest button.
+  const setJumpState = (overflows: boolean, inView: boolean): void => {
+    if (!overflows) {
+      const btn = jumpBtn();
+      if (btn !== undefined && document.activeElement === btn && tab() === "activity" && actSection?.isConnected) actHead?.focus({ preventScroll: true });
+    }
+    setNewestInView(inView);
+    setListOverflows(overflows);
+  };
   // Set while a Load older request runs: measures the saved reading position again, so a jump that moves the
   // panel before the page arrives keeps the reader where the jump put them.
   let rebaseReading: (() => void) | undefined;
@@ -320,23 +343,20 @@ export function ProjectPage(p: ProjectPageProps): JSX.Element {
   });
   // Measures the newest row against the scroll container; the effect below sets it and the rows effect calls it.
   let refreshNewest: (() => void) | undefined;
-  const hasActivityRows = createMemo(() => tab() === "activity" && activityItems().length > 0);
   createEffect(() => {
     const list = actListEl();
-    if (!hasActivityRows() || list === undefined || !list.isConnected) {
-      setNewestInView(true);
-      return;
-    }
+    if (!hasActivityRows() || list === undefined || !list.isConnected) return setJumpState(false, true);
     const scroller = list.closest<HTMLElement>(".panel-body");
     let frame = 0;
     let watched: Element | null = null;
     const measure = (): void => {
       frame = 0;
       const last = list.lastElementChild;
-      if (last === null || !last.isConnected) return void setNewestInView(true);
+      if (last === null || !last.isConnected) return setJumpState(false, true);
       // A list that fits the panel is short: it never needs the control, wherever it sits in the panel.
       const room = scroller ? scroller.clientHeight : window.innerHeight;
-      setNewestInView(list.getBoundingClientRect().height <= room || isEntryInView(last, scroller));
+      const overflows = list.getBoundingClientRect().height > room;
+      setJumpState(overflows, !overflows || isEntryInView(last, scroller));
     };
     const schedule = (): void => {
       if (frame === 0) frame = requestAnimationFrame(measure);
@@ -396,6 +416,7 @@ export function ProjectPage(p: ProjectPageProps): JSX.Element {
     const onFocusIn = (e: FocusEvent): void => {
       if (e.target !== trigger) keepFocus = false;
     };
+    if (tasksFeed.error !== null) keepFocusInActivity();
     if (keepFocus) document.addEventListener("focusin", onFocusIn, true);
     try {
       await (tasksFeed.error !== null ? tasksFeed.retry() : tasksFeed.loadMore());
@@ -424,13 +445,15 @@ export function ProjectPage(p: ProjectPageProps): JSX.Element {
         <h3 id="project-task-activity-head" tabindex="-1" ref={actHead}>
           Task Activity
         </h3>
-        <Button size="sm" busy={loadingActivity()} onClick={() => void tasksFeed.reload()}>
+        <Button size="sm" busy={loadingActivity()} ref={(el) => (actRefresh = el)} onClick={reloadActivity}>
           Refresh
         </Button>
-        <Show when={showJumpNewest()}>
-          <Button size="sm" testid="project-activity-jump-newest" ref={setJumpBtn} onClick={jumpToNewest}>
-            Jump to newest
-          </Button>
+        <Show when={hasActivityRows() && listOverflows()}>
+          <span class="activity-jump-slot" inert={!showJumpNewest()}>
+            <Button size="sm" testid="project-activity-jump-newest" ref={setJumpBtn} onClick={jumpToNewest}>
+              Jump to newest
+            </Button>
+          </span>
         </Show>
       </div>
       <Show

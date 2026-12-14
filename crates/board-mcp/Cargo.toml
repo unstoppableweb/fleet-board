@@ -7,6 +7,12 @@ rust-version.workspace = true
 publish.workspace = true
 license.workspace = true
 
+# `test-support` adds a test's manual control of a stream's heartbeat
+# (`ManualHeartbeat`). Only `board-http`'s `test-support` feature enables
+# it, so no release build of `boardd` has it.
+[features]
+test-support = []
+
 [dependencies]
 board-core = { workspace = true, features = ["json-schema"] }
 board-protocol = { workspace = true, features = ["json-schema"] }

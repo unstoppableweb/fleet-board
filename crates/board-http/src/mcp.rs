@@ -32,13 +32,13 @@ use board_protocol::{
     ApiError, ErrorCode, EventEnvelope, InboxEventEnvelope, Manifest, Request, RequestBody,
     RequestMeta,
 };
-use board_store::EventFilter;
+use board_store::{EventFilter, VisibilityScope};
 use futures::StreamExt as _;
 use rmcp::model::{CancelledNotificationParam, RequestId};
 use rmcp::transport::streamable_http_server::session::never::NeverSessionManager;
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
 use serde_json::{Value, json};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
@@ -769,6 +769,10 @@ impl EgressGate {
                     if let Some(hold) = &checkpoint {
                         hold.waits_at_lock(matches!(&frame, Ok(bytes) if ends_the_stream(bytes)));
                     }
+                    // One budget for every wait of this frame: its grant
+                    // watch registration, its credential decisions and its
+                    // waits on a pending grant end.
+                    let deadline = tokio::time::Instant::now() + wait;
                     let membership = if let Some((calls, agent)) = &calls
                         && let Some(selected) = calls.event_boards.get()
                     {
@@ -778,7 +782,10 @@ impl EgressGate {
                             selected,
                             frame.as_deref().unwrap_or_default(),
                         );
-                        let Some(watch) = tokio::time::timeout(wait, check).await.ok().flatten()
+                        let Some(watch) = tokio::time::timeout_at(deadline, check)
+                            .await
+                            .ok()
+                            .flatten()
                         else {
                             return (frame, Verdict::End);
                         };
@@ -786,27 +793,47 @@ impl EgressGate {
                     } else {
                         None
                     };
-                    let Some(_decision) = credential.decide(wait).await else {
-                        return (frame, Verdict::End);
+                    let _decision = loop {
+                        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+                        if left.is_zero() {
+                            return (frame, Verdict::End);
+                        }
+                        let Some(decision) = credential.decide(left).await else {
+                            return (frame, Verdict::End);
+                        };
+                        if let Some(hold) = &checkpoint {
+                            hold.at_decision().await;
+                        }
+                        if tokio::time::Instant::now() >= deadline {
+                            return (frame, Verdict::End);
+                        }
+                        if credential.unknowns() != unknowns {
+                            return (frame, Verdict::End);
+                        }
+                        // The redaction boundary (ARCHITECTURE "Buffered
+                        // copies"): no await from here (the redaction and the
+                        // credential checks) to the hand-off to hyper, so the
+                        // frame leaves in the poll that checked it.
+                        if store.redaction_generation().started != noted {
+                            #[cfg(feature = "test-support")]
+                            ENDED_BY_REDACTION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            return (frame, Verdict::End);
+                        }
+                        let Some(watch) = membership.as_ref().filter(|watch| !watch.is_open())
+                        else {
+                            break decision;
+                        };
+                        // A pending grant end: wait for its outcome without
+                        // the decision, within the frame's budget, then
+                        // decide and check again. A committed end or the end
+                        // of the budget ends the stream; a rollback lets the
+                        // frame go on to a new decision.
+                        drop(decision);
+                        let settled = tokio::time::timeout_at(deadline, watch.revoked()).await;
+                        if !matches!(settled, Ok(false)) {
+                            return (frame, Verdict::End);
+                        }
                     };
-                    if let Some(hold) = &checkpoint {
-                        hold.at_decision().await;
-                    }
-                    if credential.unknowns() != unknowns {
-                        return (frame, Verdict::End);
-                    }
-                    // The redaction boundary (ARCHITECTURE "Buffered
-                    // copies"): no await from here (the redaction and the
-                    // credential checks) to the hand-off to hyper, so the
-                    // frame leaves in the poll that checked it.
-                    if store.redaction_generation().started != noted {
-                        #[cfg(feature = "test-support")]
-                        ENDED_BY_REDACTION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        return (frame, Verdict::End);
-                    }
-                    if membership.is_some_and(|watch| watch.load(Ordering::Acquire)) {
-                        return (frame, Verdict::End);
-                    }
                     let keep = match &frame {
                         Ok(bytes) => {
                             (!*revoked.borrow() && !expired(expires_at)) || ends_the_stream(bytes)
@@ -835,7 +862,7 @@ async fn recheck_event_frame(
     agent: AgentId,
     selected: &[BoardId],
     frame: &[u8],
-) -> Option<Arc<AtomicBool>> {
+) -> Option<Arc<board_store::ReadWatch>> {
     let mut boards = selected.to_vec();
     for line in std::str::from_utf8(frame).ok()?.lines() {
         let Some(data) = line
@@ -858,7 +885,10 @@ async fn recheck_event_frame(
     }
     boards.sort_unstable();
     boards.dedup();
-    let watch = store.watch_event_grants(agent, &boards).await.ok()?;
+    let watch = store
+        .watch_visibility(VisibilityScope::grants(agent, &boards))
+        .await
+        .ok()?;
     if boards.is_empty()
         || store.board_memberships(agent, &boards).await.ok()?.len() == boards.len()
     {
@@ -1085,16 +1115,53 @@ struct HttpBackend {
     wake_scan: Mutex<Option<WakeScan>>,
 }
 
+/// One read of a wake scan, as a test hears it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WakeRead {
+    /// The log watch's own position.
+    pub after: board_core::Cursor,
+    /// The position that the read starts after.
+    pub from: board_core::Cursor,
+    /// What the read found.
+    pub outcome: WakeOutcome,
+}
+
+/// What one read of a wake scan found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WakeOutcome {
+    /// No row for the caller before the read's deadline: the read gives a
+    /// private position.
+    Stopped,
+    /// A row for the caller.
+    Found,
+    /// No row for the caller up to the end of the log.
+    End,
+    /// An error.
+    Failed,
+}
+
+impl WakeOutcome {
+    fn of(read: &Result<board_store::EventScan, board_store::StoreError>) -> Self {
+        match read {
+            Ok(page) if !page.events.is_empty() => Self::Found,
+            Ok(page) if page.continuation.is_some() => Self::Stopped,
+            Ok(_) => Self::End,
+            Err(_) => Self::Failed,
+        }
+    }
+}
+
 /// A saved wake scan position.
 struct WakeScan {
     /// The log watch of the scan.
     watch: LogWatch,
     /// The caller's grant snapshot at the start of the scan.
     grants: Option<HashSet<BoardId>>,
-    /// Registered before that snapshot: the store sets it before a later
-    /// end of any grant of the caller commits.
-    revoked: Option<Arc<AtomicBool>>,
-    /// The private position.
+    /// Registered before that snapshot: an end of any grant of the caller
+    /// that commits after it marks it pending before that commit.
+    revoked: Option<Arc<board_store::ReadWatch>>,
+    /// The private position of a scan stopped at its deadline, or the head
+    /// read before a scan that reached the end of the log.
     position: board_core::Cursor,
 }
 
@@ -1109,7 +1176,7 @@ impl WakeScan {
         let ended = self
             .revoked
             .as_ref()
-            .is_some_and(|revoked| revoked.load(Ordering::Acquire));
+            .is_some_and(|revoked| !revoked.is_open());
         (self.watch == *watch && self.grants.as_ref() == grants && !ended).then_some(self.position)
     }
 }
@@ -1124,7 +1191,7 @@ pub(crate) struct Calls {
     wrote: std::sync::atomic::AtomicBool,
     /// `u64::MAX` until a read of the reply's data notes its generation.
     floor: AtomicU64,
-    event_grants: OnceLock<Arc<AtomicBool>>,
+    event_grants: OnceLock<Arc<board_store::ReadWatch>>,
     event_boards: OnceLock<Vec<BoardId>>,
     /// A credential check of this request answered the retryable
     /// pending-change error: the reply's last check answers the same, also
@@ -2033,7 +2100,7 @@ impl Backend for HttpBackend {
             let watch = self
                 .board
                 .store()
-                .watch_event_grants(agent, &[])
+                .watch_visibility(VisibilityScope::grants(agent, &[]))
                 .await
                 .map_err(crate::map_store_error)?;
             let _ = self.calls.event_grants.set(watch);
@@ -2115,13 +2182,16 @@ impl Backend for HttpBackend {
                 let mut filter = self.board.event_filter(boards, &self.auth.actor()).await?;
                 filter.item = item;
                 let mut feed = self.board.store().feed();
+                if let Some(hold) = &self.hold {
+                    hold.at_wake_grants().await;
+                }
                 // Registered before the grant snapshot, so a later end of a
                 // grant sets it before the end commits.
                 let revoked = if let Some(member) = filter.member {
                     Some(
                         self.board
                             .store()
-                            .watch_event_grants(member, &[])
+                            .watch_visibility(VisibilityScope::grants(member, &[]))
                             .await
                             .map_err(wake_error)?,
                     )
@@ -2150,6 +2220,21 @@ impl Backend for HttpBackend {
                     .wake_scan()
                     .as_ref()
                     .and_then(|scan| scan.resume(&key, grants.as_ref()));
+                if let Some(hold) = &self.hold {
+                    hold.at_wake_scan().await;
+                }
+                // A hosted scan reads the head before its first read. Every
+                // event that commits after this head read is after the head,
+                // so a later scan that starts at the head reads it. A failed
+                // head read gives no head.
+                let head = if filter.member.is_some() {
+                    self.board.store().head().await.ok()
+                } else {
+                    None
+                };
+                if let Some(hold) = &self.hold {
+                    hold.at_wake_after_head().await;
+                }
                 let mut position = saved.unwrap_or(after);
                 let read = loop {
                     let read = self
@@ -2157,6 +2242,13 @@ impl Backend for HttpBackend {
                         .store()
                         .events_after_page(&position, &filter, 1)
                         .await;
+                    if let Some(hold) = &self.hold {
+                        hold.wake_read(WakeRead {
+                            after,
+                            from: position,
+                            outcome: WakeOutcome::of(&read),
+                        });
+                    }
                     match &read {
                         Ok(board_store::EventScan {
                             events,
@@ -2180,6 +2272,24 @@ impl Backend for HttpBackend {
                         _ => break read,
                     }
                 };
+                // A scan that reads every row up to the end of the log keeps
+                // the head as its position, when the head is not before the
+                // durable position that the scan resumed after. That
+                // position is never before the watch's own.
+                if let Ok(page) = &read
+                    && page.events.is_empty()
+                    && page.continuation.is_none()
+                    && let Some(head) = head
+                    && head.store_id == page.durable_after.store_id
+                    && head.seq >= page.durable_after.seq
+                {
+                    *self.wake_scan() = Some(WakeScan {
+                        watch: key.clone(),
+                        grants: grants.clone(),
+                        revoked: revoked.clone(),
+                        position: head,
+                    });
+                }
                 match read {
                     Ok(page) if page.events.is_empty() && page.continuation.is_none() => loop {
                         match feed.recv().await {

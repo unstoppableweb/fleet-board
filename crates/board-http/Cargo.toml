@@ -19,7 +19,7 @@ doctest = false
 # the dev-dependency below enables it, so no release build of `boardd` has
 # a test hold hook.
 [features]
-test-support = []
+test-support = ["board-mcp/test-support"]
 
 [dependencies]
 board-core.workspace = true

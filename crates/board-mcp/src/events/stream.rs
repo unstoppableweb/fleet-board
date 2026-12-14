@@ -37,6 +37,11 @@ pub struct StreamTiming {
     pub heartbeat: Duration,
     /// The longest one notification may wait for the transport.
     pub send_deadline: Duration,
+    /// A test's control of the idle wait's heartbeat: with it, the idle
+    /// wait's heartbeat fires only on [`ManualHeartbeat::beat`] and never
+    /// on the clock. Built only with `test-support`.
+    #[cfg(feature = "test-support")]
+    pub manual_heartbeat: Option<ManualHeartbeat>,
 }
 
 impl Default for StreamTiming {
@@ -44,7 +49,74 @@ impl Default for StreamTiming {
         Self {
             heartbeat: Duration::from_secs(15),
             send_deadline: Duration::from_secs(30),
+            #[cfg(feature = "test-support")]
+            manual_heartbeat: None,
         }
+    }
+}
+
+/// A test's heartbeat for the idle wait of each stream that uses it
+/// ([`StreamTiming::manual_heartbeat`]). Built only with `test-support`.
+#[cfg(feature = "test-support")]
+#[derive(Debug, Clone, Copy)]
+pub struct ManualHeartbeat(&'static tokio::sync::Notify);
+
+#[cfg(feature = "test-support")]
+impl ManualHeartbeat {
+    /// A new control. It lives until the process ends.
+    #[must_use]
+    pub fn new() -> Self {
+        Self(Box::leak(Box::new(tokio::sync::Notify::new())))
+    }
+
+    /// Fires the heartbeat of each stream that waits idle with this
+    /// control at the time of the call. A stream that does not wait idle
+    /// at that time does not keep the beat.
+    pub fn beat(&self) {
+        self.0.notify_waiters();
+    }
+}
+
+#[cfg(feature = "test-support")]
+impl Default for ManualHeartbeat {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(feature = "test-support")]
+impl PartialEq for ManualHeartbeat {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::eq(self.0, other.0)
+    }
+}
+
+#[cfg(feature = "test-support")]
+impl Eq for ManualHeartbeat {}
+
+/// The idle wait's heartbeat: the clock.
+#[cfg(not(feature = "test-support"))]
+fn heartbeat_due<'a>(
+    beat: std::pin::Pin<&'a mut tokio::time::Sleep>,
+    _: &StreamTiming,
+) -> std::pin::Pin<&'a mut tokio::time::Sleep> {
+    beat
+}
+
+/// The idle wait's heartbeat: the clock, or a test's manual heartbeat. The
+/// manual heartbeat's wait registers when this call makes it, before the
+/// idle wait polls any branch.
+#[cfg(feature = "test-support")]
+fn heartbeat_due<'a>(
+    beat: std::pin::Pin<&'a mut tokio::time::Sleep>,
+    timing: &StreamTiming,
+) -> futures::future::Either<
+    tokio::sync::futures::Notified<'static>,
+    std::pin::Pin<&'a mut tokio::time::Sleep>,
+> {
+    match timing.manual_heartbeat {
+        Some(manual) => futures::future::Either::Left(manual.0.notified()),
+        None => futures::future::Either::Right(beat),
     }
 }
 
@@ -492,7 +564,7 @@ async fn follow<B: Backend>(
                     backoff = true;
                 }
             },
-            () = &mut beat => {
+            () = heartbeat_due(beat.as_mut(), &sender.timing) => {
                 if backoff {
                     backoff = false;
                     read = true;

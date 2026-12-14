@@ -1731,9 +1731,9 @@ pub(crate) fn authorize_actor(
     }
 }
 
-/// Decodes a stored replay result for a reader with no hosted scope. It refuses a hosted ledger
-/// (it holds the proof of access), and an `answer_wait` result whose stored text a new wait would
-/// refuse.
+/// Plain replay accepts local results. A hosted ledger requires scoped
+/// replay for its retention period, including after hosted mode is disabled.
+/// An `answer_wait` replay also checks the stored text.
 pub(crate) fn decode_replayed_result(method: &str, raw: &str) -> Result<serde_json::Value> {
     let value = decode(raw)?;
     if crate::hosted::is_ledger(&value) {

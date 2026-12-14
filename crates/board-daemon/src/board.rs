@@ -1632,22 +1632,6 @@ impl Board {
         let Some(attachments) = self.attachments.as_ref() else {
             return Ok(());
         };
-        let service = Arc::clone(attachments);
-        let store = Arc::clone(&self.store);
-        let finished = tokio::spawn(async move {
-            match service.erase_pending_blobs().await {
-                Ok(report) if report.failed > 0 => {
-                    tracing::warn!(failed = report.failed, "attachment.erase.incomplete");
-                }
-                Ok(_) => {}
-                Err(error) => tracing::warn!(error_class = ?error.code, "attachment.erase.failed"),
-            }
-            match source {
-                Some(source) => store.delete_blob_erasures(source).await,
-                None => Ok(Vec::new()),
-            }
-        })
-        .await;
         let what = match source {
             Some(board_store::ErasureSource::Comment(_)) | None => "comment",
             Some(board_store::ErasureSource::Item(_)) => "item",
@@ -1662,16 +1646,19 @@ impl Board {
                  without an idempotency key, because the reference can now name another {what}"
             )
         };
-        match finished {
-            Ok(Ok(own)) if own.is_empty() => Ok(()),
-            Ok(Ok(_)) | Err(_) => Err(ApiError::unavailable(
+        let pending_error = || {
+            ApiError::unavailable(
                 format!(
                     "the {what} is deleted, but a file that only it used could not be erased \
                      yet; {next}"
                 ),
                 retry,
-            )),
-            Ok(Err(error)) => {
+            )
+        };
+        let finish_check = |result: Result<Vec<String>, StoreError>| match result {
+            Ok(own) if own.is_empty() => Ok(()),
+            Ok(_) => Err(pending_error()),
+            Err(error) => {
                 tracing::warn!(
                     error_class = store_error_class(&error),
                     "attachment.erase.check_failed"
@@ -1683,6 +1670,43 @@ impl Board {
                     retry,
                 ))
             }
+        };
+        let service = Arc::clone(attachments);
+        let Some(tracked) = service.track_erase() else {
+            let result = match source {
+                Some(source) => self.store.delete_blob_erasures(source).await,
+                None => Ok(Vec::new()),
+            };
+            return finish_check(result);
+        };
+        let store = Arc::clone(&self.store);
+        #[cfg(feature = "test-support")]
+        let hold = self.hooks.take_erase_start_hold();
+        let finished = tokio::spawn(async move {
+            #[cfg(feature = "test-support")]
+            if let Some((entered, release)) = hold {
+                let _ = entered.send(());
+                let _ = release.await;
+            }
+            match service.erase_pending_blobs().await {
+                Ok(report) if report.failed > 0 => {
+                    tracing::warn!(failed = report.failed, "attachment.erase.incomplete");
+                }
+                Ok(_) => {}
+                Err(error) => tracing::warn!(error_class = ?error.code, "attachment.erase.failed"),
+            }
+            let result = match source {
+                Some(source) => store.delete_blob_erasures(source).await,
+                None => Ok(Vec::new()),
+            };
+            drop(store);
+            drop(tracked);
+            result
+        })
+        .await;
+        match finished {
+            Ok(result) => finish_check(result),
+            Err(_) => Err(pending_error()),
         }
     }
 
@@ -4431,8 +4455,8 @@ impl Board {
                     .as_ref()
                     .ok_or_else(|| ApiError::unsupported("attachment storage is not configured"))?;
                 let member = self.hosted_read_member(&ctx.actor);
-                let page = page_request(params.limit, params.after)?;
                 let read = if let Some(member) = member {
+                    let page = page_request(params.limit, params.after)?;
                     self.store
                         .list_attachments_for_member(&params.item, params.comment, page, member)
                         .await
@@ -4442,6 +4466,7 @@ impl Board {
                         .resolve_item(&params.item)
                         .await
                         .map_err(map_store_error)?;
+                    let page = page_request(params.limit, params.after)?;
                     self.store
                         .list_attachments(item, params.comment, page)
                         .await

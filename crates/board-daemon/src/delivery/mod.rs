@@ -17,8 +17,8 @@ use board_protocol::{
     delivery::{TestDeliveryOutcome, TestDeliveryResult},
 };
 use board_store::{
-    BATCH_FAILING_LIMIT_MS, ChannelProbe, DeliveryBatch, DeliveryOutcome, Store,
-    WAIT_BACKOFF_CAP_MS,
+    BATCH_FAILING_LIMIT_MS, ChannelProbe, DeliveryBatch, DeliveryOutcome, ItemVisibility, Store,
+    VisibilityScope, WAIT_BACKOFF_CAP_MS,
 };
 use std::{
     collections::{HashMap, VecDeque},
@@ -262,6 +262,10 @@ pub(crate) struct SendCheck<'a> {
     disable: Option<(&'a Hold, u64)>,
     /// When the receiver's credential expires: from then on, nothing is sent.
     expires_at: Option<Timestamp>,
+    /// Hosted mode: the recipient's grants and the boards of the payload's
+    /// items, watched since before the attempt read its item names and its
+    /// comment preview. An end of any of them makes the attempt stale.
+    reads: Option<Arc<board_store::ReadWatch>>,
     pause: Option<&'a SendPause>,
 }
 
@@ -271,6 +275,7 @@ impl SendCheck<'_> {
         generation: 0,
         disable: None,
         expires_at: None,
+        reads: None,
         pause: None,
     };
 
@@ -298,6 +303,7 @@ impl SendCheck<'_> {
             && disable
                 .is_none_or(|(hold, noted)| hold.epochs().epoch.load(Ordering::SeqCst) == noted)
             && self.expires_at.is_none_or(|at| Timestamp::now() < at)
+            && self.reads.as_ref().is_none_or(|watch| watch.is_open())
     }
 
     /// [`Self::is_current`], owned, for a request body that runs it when the
@@ -312,6 +318,7 @@ impl SendCheck<'_> {
             generation: self.generation,
             disable: None,
             expires_at: self.expires_at,
+            reads: self.reads.clone(),
             pause: None,
         };
         move || check.is_current_with_disable(disable.as_ref().map(|(hold, noted)| (hold, *noted)))
@@ -665,15 +672,52 @@ async fn deliver_batch(
     let result = loop {
         while store.redaction_generation().started != generation {
             generation = crate::hub::settled_generation(store.as_ref()).await;
-            match store.delivery_batch(&batch.key).await {
-                Ok(Some(stored)) => {
+            match store.delivery_batch(&batch.channel.id, &batch.key).await {
+                Ok(Some(stored))
+                    if stored.channel.id == batch.channel.id
+                        && stored.key == batch.key
+                        && stored.attempt == batch.attempt
+                        && stored.agent.id == batch.agent.id
+                        && stored.payload.agent.id == batch.agent.id =>
+                {
                     let session = std::mem::take(&mut batch.payload.session);
                     batch.payload = stored.payload;
                     batch.payload.session = session;
                 }
-                Ok(None) | Err(_) => return None,
+                Ok(Some(_) | None) | Err(_) => return None,
             }
         }
+        // Hosted mode: the watch on the recipient's grants and on the
+        // boards of the payload's items is registered before the item names
+        // and the comment preview are read for this attempt. A grant end or
+        // an item move after these reads makes the attempt stale.
+        let reads = if store.admin_grants_only() {
+            let mut items: Vec<_> = batch
+                .payload
+                .messages
+                .iter()
+                .filter_map(|message| message.reference.as_ref()?.item)
+                .collect();
+            items.sort_unstable();
+            items.dedup();
+            let scope =
+                VisibilityScope::hosted(batch.agent.id, Vec::new(), ItemVisibility::Items(items));
+            let Ok(watch) = store.watch_visibility(scope).await else {
+                return None;
+            };
+            let payload = batch.payload.clone();
+            let content = batch.channel.registration.content();
+            match store
+                .scope_delivery_items(batch.agent.id, payload, content)
+                .await
+            {
+                Ok(payload) => batch.payload = payload,
+                Err(_) => return None,
+            }
+            Some(watch)
+        } else {
+            None
+        };
         let mention_source = if matches!(
             batch.channel.registration,
             DeliveryChannelRegistration::Fleet {
@@ -684,7 +728,18 @@ async fn deliver_batch(
         ) && let Some((_, comment)) =
             batch.payload.newest_summary_comment(Topic::Mentioned)
         {
-            store.get_live_comment_body(comment).await.ok().flatten()
+            // Hosted mode reads the body only through the recipient's
+            // current grant on the comment's board.
+            if reads.is_some() {
+                store
+                    .get_comment_for_member(comment, batch.agent.id)
+                    .await
+                    .ok()
+                    .filter(|comment| !comment.is_deleted() && !comment.redacted)
+                    .map(|comment| comment.body)
+            } else {
+                store.get_live_comment_body(comment).await.ok().flatten()
+            }
         } else {
             None
         };
@@ -735,6 +790,7 @@ async fn deliver_batch(
             generation,
             disable: Some((&epochs.hold, epoch)),
             expires_at,
+            reads: reads.clone(),
             pause: pause.as_deref(),
         };
         match attempt_checked(
@@ -752,7 +808,13 @@ async fn deliver_batch(
         .await
         {
             Ok(result) => break result,
-            Err(Halt::Stale) => {}
+            // A grant end or an item move that is still committing is
+            // waited for, with no spin, before the next attempt reads again.
+            Err(Halt::Stale) => {
+                if let Some(watch) = &reads {
+                    let _ = watch.revoked().await;
+                }
+            }
             // A child is not reaped: record nothing (no retry can overlap it).
             Err(Halt::Unreaped(overdue)) => return Some(overdue),
         }
@@ -1103,6 +1165,7 @@ async fn deliver_probe(
             generation: 0,
             disable: Some((&epochs.hold, epoch)),
             expires_at: receiver.expires_at,
+            reads: None,
             pause: None,
         };
         match attempt(
@@ -1222,6 +1285,7 @@ async fn deliver_channel_probe(
         generation: 0,
         disable: Some((&epochs.hold, epoch)),
         expires_at: receiver.expires_at,
+        reads: None,
         pause: None,
     };
     let result = match attempt(
@@ -1835,16 +1899,23 @@ pub(crate) async fn run(
                 let _ = paused.send(());
                 let _ = go.await;
             }
-            maintenance = Timestamp(now.0.saturating_add(60_000));
+            #[cfg(test)]
+            let maintenance_interval = process::seams().maintenance_interval_ms.unwrap_or(60_000);
+            #[cfg(not(test))]
+            let maintenance_interval = 60_000;
+            maintenance = Timestamp(now.0.saturating_add(maintenance_interval));
         }
         let mut store_failed = false;
+        // The time of the last claim that found nothing to claim.
+        let mut idle_claim_at: Option<Timestamp> = None;
         #[cfg(test)]
         step("claims");
         while tasks.len() < DELIVERY_SLOTS && !*shutdown.borrow() && !reservations.full() {
             // Noted before the claim reads the frozen payload.
             let generation = store.redaction_generation().finished;
+            let claim_at = Timestamp::now();
             match store
-                .claim_delivery(Timestamp::now(), &reservations.excluded())
+                .claim_delivery(claim_at, &reservations.excluded())
                 .await
             {
                 Ok(Some(batch)) => {
@@ -1871,7 +1942,10 @@ pub(crate) async fn run(
                         ),
                     );
                 }
-                Ok(None) => break,
+                Ok(None) => {
+                    idle_claim_at = Some(claim_at);
+                    break;
+                }
                 Err(_) => {
                     store_failed = true;
                     break;
@@ -1890,6 +1964,11 @@ pub(crate) async fn run(
             &shutdown,
         )
         .await;
+        #[cfg(test)]
+        if let Some(seed) = &scheduler {
+            seed.before_second_join().await;
+        }
+        let held = reservations.channels.len();
         if second_join(
             &mut reservations,
             &mut recovery_tasks,
@@ -1898,6 +1977,11 @@ pub(crate) async fn run(
             &mut restarts,
         ) {
             continue;
+        }
+        // A channel released after the claim may hold a batch due now that
+        // the claim could not take: that is no skipped head.
+        if reservations.channels.len() < held {
+            idle_claim_at = None;
         }
         start_channel_probes(
             &store,
@@ -1924,18 +2008,32 @@ pub(crate) async fn run(
             seed.observe(&reservations, &recovery_tasks);
         }
         let now = Timestamp::now();
-        let due = if tasks.len() < DELIVERY_SLOTS && !store_failed && !reservations.full() {
+        let delivery_due = if tasks.len() < DELIVERY_SLOTS && !store_failed && !reservations.full()
+        {
             store
                 .next_delivery_due(&reservations.excluded())
                 .await
                 .ok()
                 .flatten()
-                .map_or(maintenance, |due| due.min(maintenance))
         } else {
-            maintenance
+            None
         };
-        let delay = if store_failed {
-            Duration::from_secs(1)
+        let due = delivery_due.map_or(maintenance, |due| due.min(maintenance));
+        // A batch due when a claim found nothing, and not hidden by the
+        // exclusion, is one the claim skipped (a damaged record): wait as
+        // after a store failure, not at zero delay. The maintenance deadline
+        // is no batch.
+        let skipped_due = idle_claim_at
+            .zip(delivery_due)
+            .is_some_and(|(at, due)| due.0 <= at.0);
+        #[cfg(test)]
+        let skipped_wait = process::seams()
+            .skipped_wait
+            .unwrap_or(Duration::from_secs(1));
+        #[cfg(not(test))]
+        let skipped_wait = Duration::from_secs(1);
+        let delay = if store_failed || skipped_due {
+            skipped_wait
         } else {
             Duration::from_millis(u64::try_from(due.0.saturating_sub(now.0)).unwrap_or(0))
         };
@@ -1991,6 +2089,8 @@ pub(crate) async fn run(
                 let _ = go.await;
             }
         }
+        #[cfg(test)]
+        process::wait_event(process::WaitEvent::Delay(delay));
         tokio::select! {
             biased;
             _ = shutdown.changed() => {},
@@ -2009,9 +2109,16 @@ pub(crate) async fn run(
                 }
                 carried = probe;
             }
-            result = inbox.recv() => { if result.is_err() { inbox = store.inbox_feed(); } },
+            result = inbox.recv() => {
+                #[cfg(test)]
+                process::wait_event(process::WaitEvent::Wake("inbox"));
+                if result.is_err() { inbox = store.inbox_feed(); }
+            },
             result = events.recv() => { if result.is_err() { events = store.feed(); } },
-            () = tokio::time::sleep(delay) => {},
+            () = tokio::time::sleep(delay) => {
+                #[cfg(test)]
+                process::wait_event(process::WaitEvent::Wake("sleep"));
+            },
         }
     }
     // Drop the carried probe, waiting probes and request queue before joining active jobs.

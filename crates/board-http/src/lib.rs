@@ -25,10 +25,7 @@ use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     os::unix::fs::PermissionsExt,
     path::Path,
-    sync::{
-        Arc, OnceLock,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, OnceLock},
     time::Duration,
 };
 
@@ -56,6 +53,7 @@ use board_protocol::{
     PATH_MCP, PATH_RPC, PROTOCOL_MAX, PROTOCOL_MIN, PROTOCOL_VERSION, Request, RequestBody,
     Response as RpcResponse, Welcome, sse,
 };
+use board_store::VisibilityScope;
 use futures::{StreamExt, TryStreamExt, stream};
 use tokio::{
     net::{TcpListener, UnixListener},
@@ -901,7 +899,7 @@ enum LastCheck {
     /// A hosted event page, before its membership snapshot and serialization.
     HostedEvents {
         generation: u64,
-        membership: Arc<AtomicBool>,
+        membership: Arc<board_store::ReadWatch>,
     },
     /// A `/mcp` JSON reply, read after `generation` (a keyed replay when
     /// `replay`; `None` for a reply that holds no stored data). It never
@@ -910,7 +908,7 @@ enum LastCheck {
     /// checks met one (`pending`) and the change has ended since.
     Mcp {
         generation: Option<u64>,
-        membership: Option<Arc<AtomicBool>>,
+        membership: Option<Arc<board_store::ReadWatch>>,
         replay: bool,
         pending: bool,
     },
@@ -969,6 +967,9 @@ async fn last_check(
                     state.board.still_valid(authentication).await?;
                 }
             }
+            // A hosted download reads its attachment's own watch, which a
+            // delete of the attachment, its comment, item or board, or an
+            // end of the caller's grant ends; a delete elsewhere does not.
             membership.is_none().then_some(generation)
         }
         LastCheck::Reply(generation)
@@ -999,6 +1000,16 @@ async fn last_check(
     if let Some(gate) = &state.egress {
         gate.at_credential_read().await;
     }
+    // A pending grant end is waited for before the checks below, which read
+    // the credential and the redaction generation after its outcome.
+    if let LastCheck::HostedEvents { membership, .. }
+    | LastCheck::Mcp {
+        membership: Some(membership),
+        ..
+    } = &check
+    {
+        let _ = membership.revoked().await;
+    }
     if let LastCheck::Download {
         membership: Some(ref grant),
         ..
@@ -1006,7 +1017,7 @@ async fn last_check(
     {
         let auth = identity.ok_or_else(|| ApiError::unauthorized("an agent token is required"))?;
         check_download_grant(state, auth, grant).await?;
-        if !grant.valid() {
+        if !grant.valid().await {
             return Err(download_grant_busy());
         }
     }
@@ -1032,7 +1043,9 @@ async fn last_check(
         LastCheck::Mcp { membership, .. } => membership,
         _ => None,
     };
-    if event_membership.is_some_and(|watch| watch.load(Ordering::Acquire)) {
+    // No await from here: a grant end that began after the wait above
+    // counts as an end.
+    if event_membership.is_some_and(|watch| !watch.is_open()) {
         return Err(ApiError::snapshot_required(
             "board access changed; read a new snapshot",
         ));
@@ -1159,7 +1172,10 @@ async fn rpc(
             .hosted_read_member(&actor)
             .filter(|_| reads_board_events(&request.body))
         {
-            match store.watch_event_grants(agent, &[]).await {
+            match store
+                .watch_visibility(VisibilityScope::grants(agent, &[]))
+                .await
+            {
                 Ok(watch) => Some(watch),
                 Err(error) => return api_error(map_store_error(error)),
             }
@@ -1406,9 +1422,11 @@ async fn download_attachment(
                     if let Some(gate) = &gate {
                         gate.at_body_read().await;
                     }
-                    return authentication.refusal().is_none()
-                        && !mcp::expired(authentication.agent.expires_at)
-                        && grant.valid();
+                    // The watch wait comes first: the credential and expiry
+                    // checks read their state after its outcome.
+                    return grant.valid().await
+                        && authentication.refusal().is_none()
+                        && !mcp::expired(authentication.agent.expires_at);
                 }
                 store.redaction_generation().started == generation
             }
@@ -1456,14 +1474,17 @@ async fn download_attachment(
 #[derive(Debug)]
 struct DownloadGrant {
     initial: board_core::Attachment,
-    watch: OnceLock<Arc<AtomicBool>>,
+    watch: OnceLock<Arc<board_store::ReadWatch>>,
 }
 
 impl DownloadGrant {
-    fn valid(&self) -> bool {
-        self.watch
-            .get()
-            .is_some_and(|flag| !flag.load(Ordering::Acquire))
+    /// Whether the checked access is open. A pending end of it is waited
+    /// for: its commit ends the download, its rollback lets it go on.
+    async fn valid(&self) -> bool {
+        match self.watch.get() {
+            Some(watch) => !watch.revoked().await,
+            None => false,
+        }
     }
 }
 
@@ -1476,7 +1497,7 @@ async fn check_download_grant(
     let store = state.board.store();
     for _ in 0..RPC_REDACTION_RUNS {
         let flag = store
-            .watch_attachment_grant(auth.agent.id, &attachment)
+            .watch_visibility(VisibilityScope::attachment(auth.agent.id, &attachment))
             .await
             .map_err(map_store_error)?;
         state.board.still_valid(auth).await?;
@@ -1487,7 +1508,7 @@ async fn check_download_grant(
         if let Some(gate) = &state.egress {
             gate.row_held().await;
         }
-        if flag.load(Ordering::Acquire) {
+        if flag.revoked().await {
             continue;
         }
         let live = live?.value;
@@ -2154,7 +2175,7 @@ async fn hosted_egress(
         } else {
             Some(
                 store
-                    .watch_event_grants(auth.agent.id, &required)
+                    .watch_visibility(VisibilityScope::grants(auth.agent.id, &required))
                     .await
                     .map_err(|_| ())?,
             )
@@ -2187,11 +2208,18 @@ async fn hosted_egress(
                 None
             }
         };
+        // A pending grant end is waited for; one that begins after this
+        // wait counts as an end.
+        if let Some(watch) = &membership
+            && watch.revoked().await
+        {
+            return Err(());
+        }
         if let Some(_decision) = auth.credential.try_decide() {
             let (refused, pending) = mcp::credential_answers(auth);
             return if refused.is_none()
                 && pending.is_none()
-                && !membership.is_some_and(|watch| watch.load(Ordering::Acquire))
+                && membership.as_ref().is_none_or(|watch| watch.is_open())
             {
                 Ok(Some(match reset {
                     Some(cursor) => EgressChunk {
@@ -2346,6 +2374,7 @@ pub mod test_support {
     }
 
     pub use super::mcp::McpTuning;
+    pub use super::mcp::{WakeOutcome as McpWakeOutcome, WakeRead as McpWakeRead};
 
     /// The `/mcp` `events/stream` egress gate, made as a request makes it
     /// (it notes the redaction generation when it is made), so a test can
@@ -2556,6 +2585,17 @@ pub mod test_support {
         /// Hears each `/mcp` stream frame that starts to wait at the
         /// credential lock: `true` for a frame that ends the stream.
         at_lock: std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedSender<bool>>>,
+        /// A pause of the next `/mcp` wake scan before its head read and its
+        /// first read.
+        wake_scan: std::sync::Mutex<Option<ReplyHold>>,
+        /// A pause of the next `/mcp` wake scan before its grant watch and
+        /// its grant snapshot.
+        wake_grants: std::sync::Mutex<Option<ReplyHold>>,
+        /// A pause of the next `/mcp` wake scan after its head read and
+        /// before its first read.
+        wake_after_head: std::sync::Mutex<Option<ReplyHold>>,
+        /// Hears each read of each `/mcp` wake scan.
+        wake_reads: std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedSender<McpWakeRead>>>,
         /// First-run replies that this server's request guard withheld.
         withheld: std::sync::atomic::AtomicU64,
         /// The next unread-count read in the request guard fails, once.
@@ -2595,6 +2635,10 @@ pub mod test_support {
                     queued_log: std::sync::Mutex::new(Vec::new()),
                     store_check: std::sync::Mutex::new(None),
                     at_lock: std::sync::Mutex::new(None),
+                    wake_scan: std::sync::Mutex::new(None),
+                    wake_reads: std::sync::Mutex::new(None),
+                    wake_grants: std::sync::Mutex::new(None),
+                    wake_after_head: std::sync::Mutex::new(None),
                     withheld: std::sync::atomic::AtomicU64::new(0),
                     unread_fault: std::sync::atomic::AtomicBool::new(false),
                 }),
@@ -2671,6 +2715,82 @@ pub mod test_support {
                 .as_ref()
             {
                 let _ = sender.send(ends);
+            }
+        }
+
+        /// Pauses the next `/mcp` wake scan, once, inside the stream's log
+        /// watch: after its grant snapshot and before its head read and its
+        /// first read. The stream's own page reads never reach this pause.
+        /// As [`Self::hold_next_reply`].
+        #[must_use]
+        pub fn pause_next_wake_scan(
+            &self,
+        ) -> (
+            tokio::sync::oneshot::Receiver<()>,
+            tokio::sync::oneshot::Sender<()>,
+        ) {
+            Self::arm(&self.wake_scan)
+        }
+
+        pub(crate) async fn at_wake_scan(&self) {
+            Self::held(&self.wake_scan).await;
+        }
+
+        /// Pauses the next `/mcp` wake scan, once, inside the stream's log
+        /// watch: before its grant watch and its grant snapshot. As
+        /// [`Self::hold_next_reply`].
+        #[must_use]
+        pub fn pause_next_wake_grants(
+            &self,
+        ) -> (
+            tokio::sync::oneshot::Receiver<()>,
+            tokio::sync::oneshot::Sender<()>,
+        ) {
+            Self::arm(&self.wake_grants)
+        }
+
+        pub(crate) async fn at_wake_grants(&self) {
+            Self::held(&self.wake_grants).await;
+        }
+
+        /// Pauses the next `/mcp` wake scan, once, inside the stream's log
+        /// watch: after its head read and before its first read. As
+        /// [`Self::hold_next_reply`].
+        #[must_use]
+        pub fn pause_next_wake_after_head(
+            &self,
+        ) -> (
+            tokio::sync::oneshot::Receiver<()>,
+            tokio::sync::oneshot::Sender<()>,
+        ) {
+            Self::arm(&self.wake_after_head)
+        }
+
+        pub(crate) async fn at_wake_after_head(&self) {
+            Self::held(&self.wake_after_head).await;
+        }
+
+        /// Reports each read of each `/mcp` wake scan after this call, in
+        /// order. Only the stream's log watch reports a read: the stream's
+        /// own page reads are not wake reads.
+        #[must_use]
+        pub fn watch_wake_reads(&self) -> tokio::sync::mpsc::UnboundedReceiver<McpWakeRead> {
+            let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+            *self
+                .wake_reads
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(sender);
+            receiver
+        }
+
+        pub(crate) fn wake_read(&self, read: McpWakeRead) {
+            if let Some(sender) = self
+                .wake_reads
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_ref()
+            {
+                let _ = sender.send(read);
             }
         }
 
@@ -2979,6 +3099,22 @@ mod test_support {
         }
 
         pub(crate) fn waits_at_lock(&self, _: bool) {
+            match *self {}
+        }
+
+        pub(crate) fn at_wake_scan(&self) -> std::future::Ready<()> {
+            match *self {}
+        }
+
+        pub(crate) fn wake_read(&self, _: super::mcp::WakeRead) {
+            match *self {}
+        }
+
+        pub(crate) fn at_wake_grants(&self) -> std::future::Ready<()> {
+            match *self {}
+        }
+
+        pub(crate) fn at_wake_after_head(&self) -> std::future::Ready<()> {
             match *self {}
         }
     }

@@ -5,12 +5,12 @@ use super::{
     ReleaseItem, SetOwner, StatusCategory, Store, StoreError, Timestamp, WriteCtx, context,
     context_as, item_input, make_board, make_item, status_input,
 };
-use crate::{DeliveryReader, InboxFilter, MemberListQuery};
+use crate::{DeliveryReader, InboxFilter, MemberListQuery, VisibilityScope};
 use board_core::input::{ItemQuery, LabelPatch, MarkDuplicate, NewLabel, NewStatus};
 use board_core::{
-    AgentLookup, AttachmentId, BoardId, BoardRole, BoardWatchLevel, Instructions, ItemId, ItemKind,
-    ItemRef, ItemSort, LabelAppliesTo, LabelName, LabelRef, OwnerFilter, StatusMessage, TaskId,
-    Topic,
+    AgentLookup, AttachmentId, BoardId, BoardRef, BoardRole, BoardWatchLevel, Instructions, ItemId,
+    ItemKind, ItemRef, ItemSort, LabelAppliesTo, LabelName, LabelRef, OwnerFilter, StatusMessage,
+    TaskId, Topic,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -337,11 +337,12 @@ async fn event_grant_watches(
     left: BoardId,
     right: BoardId,
 ) -> CaseResult {
-    let left_watch = store.watch_event_grants(agent, &[left]).await?;
-    let all_watch = store.watch_event_grants(agent, &[]).await?;
+    let grants = VisibilityScope::grants;
+    let left_watch = store.watch_visibility(grants(agent, &[left])).await?;
+    let all_watch = store.watch_visibility(grants(agent, &[])).await?;
     let private = make_board(store, "snapshot-private", 1).await?.board.id;
     store.delete_board(admin, private).await?;
-    assert!(!all_watch.load(Ordering::Acquire));
+    assert!(all_watch.is_open());
 
     let other = id(&context_as(store.as_ref(), "snapshot-other", 28).await?)?;
     let other_lookup = AgentLookup::Id(other);
@@ -351,16 +352,16 @@ async fn event_grant_watches(
     store
         .remove_member(admin, left, other_lookup, false)
         .await?;
-    assert!(!left_watch.load(Ordering::Acquire));
-    assert!(!all_watch.load(Ordering::Acquire));
+    assert!(left_watch.is_open());
+    assert!(all_watch.is_open());
 
-    let right_watch = store.watch_event_grants(agent, &[right]).await?;
+    let right_watch = store.watch_visibility(grants(agent, &[right])).await?;
     store.delete_board(admin, right).await?;
-    assert!(right_watch.load(Ordering::Acquire));
-    assert!(all_watch.load(Ordering::Acquire));
-    assert!(!left_watch.load(Ordering::Acquire));
+    assert!(!right_watch.is_open());
+    assert!(!all_watch.is_open());
+    assert!(left_watch.is_open());
     store.disable_agent(admin, agent).await?;
-    assert!(left_watch.load(Ordering::Acquire));
+    assert!(!left_watch.is_open());
     Ok(())
 }
 
@@ -739,16 +740,18 @@ async fn member_scoped_reads(store: &Arc<dyn Store>) -> CaseResult {
     };
     update().await?;
     let admin = context(store.as_ref(), 16).await?;
-    let watch = store.watch_attachment_grant(member, &attachment).await?;
-    let other_watch = store
-        .watch_attachment_grant(subscriber, &attachment)
+    let watch = store
+        .watch_visibility(VisibilityScope::attachment(member, &attachment))
         .await?;
-    assert!(!watch.load(Ordering::Acquire));
+    let other_watch = store
+        .watch_visibility(VisibilityScope::attachment(subscriber, &attachment))
+        .await?;
+    assert!(watch.is_open());
     store
         .remove_member(&admin, source, AgentLookup::Id(member), false)
         .await?;
-    assert!(watch.load(Ordering::Acquire));
-    assert!(!other_watch.load(Ordering::Acquire));
+    assert!(watch.revoked().await);
+    assert!(!other_watch.revoked().await);
     assert_opaque(
         &store.get_comment_for_member(comment, member).await,
         "comment",
@@ -3255,10 +3258,12 @@ pub async fn claim_next_filters_contract(store: Arc<dyn Store>) -> CaseResult {
         .await?
         .value
         .id;
+    let mut owned = None;
     for (name, project, labels) in [
         ("outside", None, vec![LabelRef::Id(tag)]),
         ("untagged", Some(p), vec![]),
         ("match", Some(p), vec![LabelRef::Id(tag)]),
+        ("owned", None, vec![]),
     ] {
         let mut new = item_input(
             b.board.id,
@@ -3270,8 +3275,58 @@ pub async fn claim_next_filters_contract(store: Arc<dyn Store>) -> CaseResult {
         )?;
         new.project = project;
         new.labels = labels;
-        store.create_item(&ctx, new, None).await?;
+        let created = store.create_item(&ctx, new, None).await?.value.item.id;
+        if name == "owned" {
+            owned = Some(created);
+        }
     }
+    let owned = owned.ok_or(StoreError::NotFound { what: "item" })?;
+    let mine = SetOwner {
+        owner: Some(id(&ctx)?),
+        ..SetOwner::default()
+    };
+    let owned = store
+        .set_owner(&ctx, owned, mine, Precondition::default())
+        .await?
+        .value;
+    // A claim of the caller's own next task needs the agent itself: the
+    // local administrator acting for it is refused, and nothing is written.
+    let agent = ctx
+        .actor
+        .as_agent()
+        .cloned()
+        .ok_or(StoreError::Unauthorized)?;
+    let on_behalf = WriteCtx {
+        actor: board_core::ActorRef::LocalAdminOnBehalfOf { agent },
+        ..ctx.clone()
+    };
+    let before = store.head().await?;
+    let refused = store
+        .claim_next_task(
+            &on_behalf,
+            ClaimNext {
+                board: b.board.id,
+                owner: board_core::ClaimNextOwner::Mine,
+                from: vec![b.task_statuses[1].id],
+                to_status: None,
+                project: None,
+                labels: vec![],
+                min_priority: None,
+                message: None,
+                reopen: false,
+            },
+        )
+        .await;
+    assert!(
+        matches!(refused, Err(StoreError::Unauthorized)),
+        "{refused:?}"
+    );
+    assert_eq!(store.head().await?.seq, before.seq);
+    let after = store.get_item(owned.id).await?.value.card;
+    assert_eq!(
+        (after.version, after.status_id, after.owner.map(|o| o.id)),
+        (owned.version, owned.status_id, Some(id(&ctx)?))
+    );
     let result = store
         .claim_next_task(
             &ctx,
@@ -4447,5 +4502,315 @@ async fn board_alias_cap_contract(store: &Arc<dyn Store>, ctx: &WriteCtx) -> Cas
         .await?;
     assert_eq!(renamed.value.board.slug.as_str(), "cap-after-release");
     assert_eq!(renamed.value.aliases.len(), 32);
+    Ok(())
+}
+
+/// The local administrator at `at`.
+fn local_admin(at: i64) -> WriteCtx {
+    WriteCtx {
+        actor: board_core::ActorRef::LocalAdmin,
+        now: Timestamp(at),
+        idempotency: None,
+        surface: None,
+    }
+}
+
+/// Registers an agent at `at` and returns its context.
+async fn register_agent_at(
+    store: &dyn Store,
+    (name, byte): (&str, u8),
+    at: i64,
+    parent: Option<AgentId>,
+    ttl_secs: Option<u64>,
+) -> CaseResult<WriteCtx> {
+    use board_core::{ActorRef, AgentKind, AgentName, AgentRef, NewAgent, TokenDigest};
+    let (name, parent) = (AgentName::parse(name)?, parent.map(AgentLookup::Id));
+    #[rustfmt::skip]
+    let new = NewAgent {
+        name, parent, ttl_secs, kind: AgentKind::Agent, display_name: None, harness: None,
+        harness_ref: None, delivery_channels: Vec::new(),
+    };
+    let (token_digest, admin) = (TokenDigest::new([byte; 32]), local_admin(at));
+    let agent = store.register_agent(&admin, new, token_digest).await?.value;
+    let agent = AgentRef::from(&agent);
+    Ok(WriteCtx {
+        actor: ActorRef::Agent {
+            agent,
+            token_digest,
+        },
+        ..admin
+    })
+}
+
+/// A hosted keyed create that is sent again resolves the key's item for
+/// the member and replays it in the write transaction: the same
+/// fingerprint answers the item, another one conflicts, and a grant lost
+/// after the key resolved hides it.
+pub async fn hosted_keyed_create_retry_contract(store: Arc<dyn Store>) -> CaseResult {
+    use crate::write_scope::{Target, run};
+    use board_core::ItemKey;
+    let member = context_as(store.as_ref(), "hosted-key-member", 1).await?;
+    let member_id = id(&member)?;
+    let board = make_board(&store, "hosted-key-retry", 1).await?.board.id;
+    store.join_board(&member, board).await?;
+    store.set_admin_grants_only(true);
+    let key = ItemKey::parse("hosted/retry")?;
+    let first = Fingerprint::from_bytes([41; 32]);
+    let target = || Target::Board(BoardRef::Id(board));
+    // As the daemon does: resolve the key for the member, then create.
+    let create = |fingerprint: Fingerprint| {
+        let (store, member) = (Arc::clone(&store), member.clone());
+        let key = key.clone();
+        run(member_id, "create_item", target(), async move {
+            let reference = ItemRef::Key(BoardRef::Id(board), key.clone());
+            let existing = store.resolve_item(&reference).await.ok();
+            let mut new = item_input(board, None, "Keyed", Position::Bottom, None, None)?;
+            new.key = Some(key);
+            if let Some(item) = existing {
+                new.position = Position::Before(item);
+            }
+            store.create_item(&member, new, Some(fingerprint)).await
+        })
+    };
+    let created = create(first.clone()).await?;
+    assert!(created.value.created);
+    let item = created.value.item.id;
+    let retried = create(first.clone()).await?;
+    assert!(!retried.value.created && retried.replayed && retried.events.is_empty());
+    assert_eq!(retried.value.item.id, item);
+    let other = create(Fingerprint::from_bytes([42; 32])).await;
+    assert!(
+        matches!(other, Err(StoreError::Conflict(ConflictReason::KeyExists { item: found })) if found == item),
+        "{other:?}"
+    );
+    // The key resolves while the member has its grant; the write runs after
+    // the grant is gone.
+    let admin = local_admin(1);
+    let revoked = run(member_id, "create_item", target(), async {
+        let reference = ItemRef::Key(BoardRef::Id(board), key.clone());
+        assert_eq!(store.resolve_item(&reference).await?, item);
+        let lookup = AgentLookup::Id(member_id);
+        store.remove_member(&admin, board, lookup, false).await?;
+        let mut new = item_input(board, None, "Keyed", Position::Before(item), None, None)?;
+        new.key = Some(key.clone());
+        store.create_item(&member, new, Some(first.clone())).await
+    })
+    .await;
+    assert!(
+        matches!(revoked, Err(StoreError::NotFound { .. })),
+        "{revoked:?}"
+    );
+    store.set_admin_grants_only(false);
+    Ok(())
+}
+
+/// Unknown, disabled and expired `@handles` stay plain text in an item's
+/// title and description, and each write reports them as unresolved.
+pub async fn unresolved_mentions_contract(store: Arc<dyn Store>) -> CaseResult {
+    use board_core::{
+        AgentName, Description, ItemTitle, UnresolvedMention, UnresolvedMentionReason as Reason,
+    };
+    let now = Timestamp::now().0;
+    let creator = context(store.as_ref(), now).await?;
+    let made = make_board(&store, "unresolved-mentions", now).await?;
+    let board = made.board.id;
+    let disabled = register_agent_at(store.as_ref(), ("mention-disabled", 91), now, None, None);
+    store
+        .disable_agent(&local_admin(now), id(&disabled.await?)?)
+        .await?;
+    let expired = ("mention-expired", 92);
+    register_agent_at(store.as_ref(), expired, now - 120_000, None, Some(60)).await?;
+    let unresolved = |names: &[(&str, Reason)]| -> CaseResult<Vec<UnresolvedMention>> {
+        names
+            .iter()
+            .map(|(name, reason)| {
+                Ok(UnresolvedMention {
+                    name: AgentName::parse(name)?,
+                    reason: *reason,
+                })
+            })
+            .collect()
+    };
+    let mut new = item_input(
+        board,
+        None,
+        "Ask @nobody-here",
+        Position::Bottom,
+        None,
+        None,
+    )?;
+    new.description =
+        Description::parse("cc @mention-disabled, @mention-expired and @nobody-here")?;
+    let created = store.create_item(&creator, new, None).await?.value;
+    let expected = unresolved(&[
+        ("nobody-here", Reason::Unknown),
+        ("mention-disabled", Reason::Disabled),
+        ("mention-expired", Reason::Disabled),
+    ])?;
+    assert_eq!(created.mentions.unresolved_mentions, expected);
+    let id = created.item.id;
+    let detail = store.get_item(id).await?.value;
+    assert_eq!(detail.card.title.as_str(), "Ask @nobody-here");
+    assert_eq!(
+        detail.description.as_str(),
+        "cc @mention-disabled, @mention-expired and @nobody-here"
+    );
+    assert_eq!(detail.mentions, Vec::new());
+
+    let title = Some(ItemTitle::parse("Ask @mention-expired again")?);
+    let patch = ItemPatch {
+        title,
+        ..ItemPatch::default()
+    };
+    let none = Precondition::default();
+    let updated = store.update_item(&creator, id, patch, none).await?.value;
+    assert_eq!(
+        updated.mentions.unresolved_mentions,
+        unresolved(&[("mention-expired", Reason::Disabled)])?
+    );
+    assert_eq!(updated.item.title.as_str(), "Ask @mention-expired again");
+    Ok(())
+}
+
+/// A member reads an item and resolves its statuses in one snapshot; an
+/// outsider, a missing item and a missing status are refused.
+pub async fn member_item_statuses_contract(store: Arc<dyn Store>) -> CaseResult {
+    use board_core::{StatusName, StatusRef};
+    let member = id(&context(store.as_ref(), 1).await?)?;
+    let outsider = id(&context_as(store.as_ref(), "statuses-outsider", 1).await?)?;
+    let made = make_board(&store, "member-item-statuses", 1).await?;
+    let item = make_item(&store, made.board.id, None, "Statuses", 2)
+        .await?
+        .item
+        .id;
+    let name = |name: &str| StatusName::parse(name).map(StatusRef::Name);
+    let (backlog, done, unknown) = (name("backlog")?, name("done")?, name("no-such-status")?);
+    let of = |category| {
+        made.task_statuses
+            .iter()
+            .find(|s| s.category == category)
+            .map(|s| s.id)
+    };
+    let by_id = ItemRef::Id(item);
+    let (detail, statuses) = store
+        .get_item_and_statuses_for_member(&by_id, [Some(&backlog), Some(&done)], member)
+        .await?;
+    assert_eq!(detail.value.card.id, item);
+    assert_eq!(
+        statuses,
+        [of(StatusCategory::Backlog), of(StatusCategory::Done)]
+    );
+    let (_, statuses) = store
+        .get_item_and_statuses_for_member(&by_id, [None, Some(&done)], member)
+        .await?;
+    assert_eq!(statuses, [None, of(StatusCategory::Done)]);
+    let outside = store.get_item_and_statuses_for_member(&by_id, [None, None], outsider);
+    let outside = outside.await;
+    assert!(
+        matches!(outside, Err(StoreError::NotFound { .. })),
+        "{outside:?}"
+    );
+    let missing = ItemRef::Number(BoardRef::Id(made.board.id), 999);
+    let absent = store.get_item_and_statuses_for_member(&missing, [None, None], member);
+    let absent = absent.await;
+    assert!(
+        matches!(absent, Err(StoreError::NotFound { .. })),
+        "{absent:?}"
+    );
+    let status = store.get_item_and_statuses_for_member(&by_id, [Some(&unknown), None], member);
+    let status = status.await;
+    assert!(
+        matches!(status, Err(StoreError::NotFound { what: "status" })),
+        "{status:?}"
+    );
+    Ok(())
+}
+
+/// Expiring a delegate that owns a task releases the task in the expiry
+/// transaction, and the next sweep has nothing left to expire.
+pub async fn expired_item_owner_release_contract(store: Arc<dyn Store>) -> CaseResult {
+    use board_core::{
+        ActorRef, AgentKind, AgentName, AgentState, HandOffReason as Reason, NewAgent,
+        ReleaseDetail, TokenDigest,
+    };
+    // Expiry is checked at the request time or the store clock, whichever
+    // is greater.
+    let now = Timestamp::now().0;
+    let creator = context(store.as_ref(), now).await?;
+    let board = make_board(&store, "expired-item-owner", now)
+        .await?
+        .board
+        .id;
+    let admin = |at: i64| WriteCtx {
+        actor: ActorRef::LocalAdmin,
+        now: Timestamp(at),
+        idempotency: None,
+        surface: None,
+    };
+    let delegate = NewAgent {
+        name: AgentName::parse("expired-item-owner-delegate")?,
+        parent: Some(AgentLookup::Id(id(&creator)?)),
+        ttl_secs: Some(60),
+        kind: AgentKind::Agent,
+        display_name: None,
+        harness: None,
+        harness_ref: None,
+        delivery_channels: Vec::new(),
+    };
+    let digest = TokenDigest::new([97; 32]);
+    let delegate = store
+        .register_agent(&admin(now - 120_000), delegate, digest)
+        .await?
+        .value
+        .id;
+    let item = make_item(&store, board, None, "Owned by an expired delegate", now)
+        .await?
+        .item;
+    let assign = SetOwner {
+        owner: Some(delegate),
+        ..SetOwner::default()
+    };
+    let assigned = store
+        .set_owner(&creator, item.id, assign, Precondition::default())
+        .await?
+        .value;
+    assert_eq!(assigned.owner.map(|o| o.id), Some(delegate));
+
+    let expired = store.expire_agents(&admin(now), 10).await?;
+    assert_eq!(expired.value, vec![delegate]);
+    let releases: Vec<_> = expired
+        .events
+        .iter()
+        .filter_map(|event| match &event.body {
+            EventBody::ItemReleased {
+                item,
+                previous_owner,
+                reason,
+                detail,
+                ..
+            } => Some((item.id, previous_owner.id, *reason, *detail)),
+            _ => None,
+        })
+        .collect();
+    let release = (
+        item.id,
+        delegate,
+        Some(Reason::AgentDisabled),
+        Some(ReleaseDetail::Expired),
+    );
+    assert_eq!(releases, vec![release]);
+    let after = store.get_item(item.id).await?.value.card;
+    assert!(after.owner.is_none() && after.claimed_at.is_none() && after.owner_active_at.is_none());
+    assert_eq!(
+        (after.status_id, after.version),
+        (assigned.status_id, assigned.version + 1)
+    );
+    let state = store.get_agent(&AgentLookup::Id(delegate)).await?.state;
+    assert_eq!(state, AgentState::Disabled);
+
+    // Nothing is left to expire: the sweep does not stall on the owner.
+    let again = store.expire_agents(&admin(now + 1), 10).await?;
+    assert!(again.value.is_empty() && again.events.is_empty());
+    assert_eq!(store.next_agent_expiry().await?, None);
     Ok(())
 }
