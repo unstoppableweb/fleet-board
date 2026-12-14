@@ -8872,6 +8872,41 @@ async fn test_delivery_runs_in_worker_for_owner_and_local_administrator() -> Tes
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wait_rpc_rejects_a_mismatched_replacement_without_a_write() -> TestResult {
+    let h = Harness::start().await?;
+    let item = create_item(&h, "replace").await?;
+    h.fixture_agent("responder").await?;
+    let mut params = json!({"item":item,"agent":"responder","question":"Ready?"});
+    let set = h.fixture_rpc("set_waiting", params.clone()).await?;
+    let active = &set["result"]["item"];
+    assert!(active["wait_id"].is_string());
+    params["question"] = json!("Complete?");
+    params["replace_wait"] = json!(board_core::WaitId::new());
+    let reply = h
+        .expect_rpc(Some(&h.token), StatusCode::CONFLICT, "set_waiting", params)
+        .await?;
+    assert_eq!(reply["error"]["code"], "conflict");
+    assert_eq!(reply["error"]["details"]["reason"], "wait_cleared");
+    let read = h.fixture_rpc("get_item", json!({"item":item})).await?;
+    assert_eq!(read["result"]["item"]["wait_id"], active["wait_id"]);
+    assert_eq!(read["result"]["item"]["version"], active["version"]);
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wait_rpc_resolves_the_recipient_for_waiting_sort() -> TestResult {
+    let h = Harness::start().await?;
+    let item = create_item(&h, "waiting").await?;
+    h.fixture_agent("responder").await?;
+    let wait = json!({"item":item,"agent":"responder","question":"Ready?"});
+    h.fixture_rpc("set_waiting", wait).await?;
+    let params = json!({"waiting_on":"responder","sort":"waiting"});
+    let found = h.fixture_rpc("find_items", params).await?;
+    assert_eq!(found["result"]["items"][0]["id"], item);
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pull_requests_and_cross_board_search_on_both_listeners() -> TestResult {
     let h = Harness::start().await?;
     for tcp in [false, true] {
