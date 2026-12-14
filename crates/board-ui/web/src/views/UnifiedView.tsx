@@ -47,6 +47,7 @@ import { applyServerPage, CATEGORY_LABEL, categoryOf, newServerColumn, resetServ
 import { autoRetryDelay, PageQueue } from "../store/unifiedLoad";
 import { allBoards } from "./BoardPicker";
 import { MenuButton, type MenuItem } from "../ui/Menu";
+import { StatusGlyph } from "../ui/StatusGlyph";
 import { DropMessage, type PendingDrop } from "./BoardView";
 import { readSettings } from "../settings";
 import { bridge, type View } from "./bridge";
@@ -1086,7 +1087,7 @@ function UnifiedColumn(props: {
   const title = CATEGORY_LABEL[props.category];
   return (
     <section
-      class={`column cat-${props.category}`}
+      class="column"
       classList={{ "no-drop": refuses() }}
       data-status={props.category}
       data-status-name={title}
@@ -1094,7 +1095,7 @@ function UnifiedColumn(props: {
       aria-label={`${title}, ${total()} tasks`}
     >
       <header class="column-head">
-        <span class="column-dot" aria-hidden="true" />
+        <StatusGlyph category={props.category} />
         <h2 class="column-name">{title}</h2>
         <span class="column-total" data-total={total()} data-shown={props.filtering() ? ids().length : undefined}>
           {props.filtering() ? `${ids().length}/${total()}` : total()}

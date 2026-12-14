@@ -10,7 +10,12 @@ import { PriorityIcon, priorityName } from "../ui/Glyph";
 import { estimateLabel, estimatesOn } from "../estimate";
 import { dueLabel, dueMark, todaySignal } from "../due";
 
-const MAX_LABELS = 3;
+const maxLabels = (c: ItemCard, note: boolean): number => {
+  const crowded = note || !!c.waiting_on || (c.open_deps ?? 0) > 0 || !!c.duplicate_of;
+  const counts = [c.child_count, c.subscriber_count, c.attachment_count, c.comment_count].filter(Boolean).length;
+  if (c.owner && (crowded || (c.owner_active_at && counts >= 2))) return 0;
+  return c.owner || crowded ? 1 : 2;
+};
 
 const CommentIcon = (): JSX.Element => (
   <svg viewBox="0 0 16 16" aria-hidden="true">
@@ -96,7 +101,7 @@ export function LabelChip(props: { label: Label }): JSX.Element {
   };
   return (
     <span class="label" classList={{ colored: !!props.label.color && HEX.test(props.label.color) }} data-label={redactText(props.label.name)} style={color()} title={redactText(props.label.description ?? props.label.name)}>
-      {redactText(props.label.name)}
+      <span class="label-text">{redactText(props.label.name)}</span>
     </span>
   );
 }
@@ -121,6 +126,8 @@ export function Card(props: { id: string; top: number; ctx: BoardCtx }): JSX.Ele
     }
     return found;
   };
+  const labelCap = (c: ItemCard): number => maxLabels(c, props.ctx.statusNote?.(c) !== undefined);
+  const extraLabels = (c: ItemCard): Label[] => labels().slice(labelCap(c));
   const ref = (c: ItemCard): string => `${props.ctx.slug()}#${c.number}`;
   /**
    * A hint, not a guard: under the `owner` move policy a known non-admin
@@ -182,7 +189,7 @@ export function Card(props: { id: string; top: number; ctx: BoardCtx }): JSX.Ele
                   </span>
                 )}
               </Show>
-              #{c().number}
+              <span class="ref-num">#{c().number}</span>
             </span>
             <Show when={parentRef(c())}>
               {(p) => (
@@ -257,12 +264,16 @@ export function Card(props: { id: string; top: number; ctx: BoardCtx }): JSX.Ele
                 </span>
               )}
             </Show>
-            <span class="labels">
-              <For each={labels().slice(0, MAX_LABELS)}>{(label) => <LabelChip label={label} />}</For>
-              <Show when={labels().length > MAX_LABELS}>
-                <span class="label more">+{labels().length - MAX_LABELS}</span>
-              </Show>
-            </span>
+            <Show when={labels().length > 0}>
+              <span class="labels">
+                <For each={labels().slice(0, labelCap(c()))}>{(label) => <LabelChip label={label} />}</For>
+                <Show when={extraLabels(c()).length > 0}>
+                  <span class="label more" title={redactText(extraLabels(c()).map((l) => l.name).join(", "))}>
+                    +{extraLabels(c()).length}
+                  </span>
+                </Show>
+              </span>
+            </Show>
             <span class="spacer" />
             <Show when={c().kind === "project"}>
               <span

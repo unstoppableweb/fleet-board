@@ -102,6 +102,11 @@
 }
 
 .status-note {
+  flex: 0 2 auto;
+  min-width: 36px;
+  max-width: 80px;
+  overflow: hidden;
+  text-overflow: ellipsis;
   font-size: var(--text-2xs);
   color: var(--fg-secondary);
 }

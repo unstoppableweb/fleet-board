@@ -2,6 +2,7 @@ import { createEffect, createMemo, createSignal, For, onCleanup, onMount, Show, 
 import type { Status } from "../api/types";
 import { Card } from "./Card";
 import { redactText } from "../safeLinks";
+import { StatusGlyph } from "../ui/StatusGlyph";
 import { HEX, OVERSCAN, PREFETCH, ROW, type BoardCtx } from "./context";
 
 /** A windowed column: only the visible rows plus overscan are in the DOM. */
@@ -87,21 +88,20 @@ export function Column(props: { status: Status; ctx: BoardCtx }): JSX.Element {
     onCleanup(() => observer.disconnect());
   });
 
-  const accent = (): JSX.CSSProperties => {
+  const glyphColor = (): string | undefined => {
     const color = props.status.color;
-    return color && HEX.test(color) ? { "--accent": color } : {};
+    return color && HEX.test(color) ? color : undefined;
   };
 
   return (
     <section
-      class={`column cat-${props.status.category}`}
+      class="column"
       data-status={id()}
       data-status-name={redactText(props.status.name)}
-      style={accent()}
       aria-label={redactText(`${props.status.name}, ${total()} ${noun()}`)}
     >
       <header class="column-head">
-        <span class="column-dot" aria-hidden="true" />
+        <StatusGlyph category={props.status.role === "duplicate" ? "duplicate" : props.status.category} color={glyphColor()} />
         <h2 class="column-name" title={redactText(props.status.name)}>
           {redactText(props.status.name)}
         </h2>
@@ -152,7 +152,7 @@ export function Column(props: { status: Status; ctx: BoardCtx }): JSX.Element {
               </Show>
             </div>
           </Show>
-          <Show when={length() === 0 && !more()}>
+          <Show when={length() === 0 && !more() && !(ctx.filtering() && ctx.allEmpty?.())}>
             <div class="column-empty">{ctx.filtering() ? "No matches" : `No ${noun()}`}</div>
           </Show>
         </div>

@@ -351,7 +351,7 @@ test("the token gate G2 to G4: no surface shows a token", async ({ page }) => {
     return route.fulfill({ status: 400, contentType: "application/json", body: JSON.stringify({ ok: false, error: { code: "invalid_request", message: gateForm("G4", body), retryable: false } }) });
   });
   await page.goto(boardUrl(state, board));
-  await expect(page.locator('.notice.error[role="alert"]')).toBeVisible({ timeout: 15_000 });
+  await expect(page.locator('[data-testid="board-error"][role="alert"]')).toBeVisible({ timeout: 15_000 });
   expect.soft(await readerFindsOnPage(page, parts), "G4 error").toEqual(none);
 });
 

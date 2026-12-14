@@ -9,6 +9,9 @@ import { boardHash, hashQuery, itemHash, parseRoute, settingsHash, withQuery } f
 import type { KnownCard, PaletteKit, PaletteProvider } from "../search/providers";
 import { SearchField } from "../ui/SearchField";
 import { Button } from "../ui/Button";
+import { Notice } from "../ui/Notice";
+import { Tooltip } from "../ui/Tooltip";
+import { GearIcon } from "../ui/icons";
 import { itemOpener, type Openable } from "./itemOpener";
 import { createViewSearch, modalOpen } from "../search/viewSearch";
 import { readPreference, readSettings, writePreference, writeSettings, type Settings } from "../settings";
@@ -98,10 +101,10 @@ function SettingsMenu(props: { settings: Accessor<Settings>; change: (next: Sett
         aria-controls="settings-menu"
         onClick={() => setOpen(!open())}
       >
-        Settings
+        Preferences
       </button>
       <Show when={open()}>
-        <div class="settings-menu" id="settings-menu" role="group" aria-label="Settings" data-testid="settings-menu">
+        <div class="settings-menu" id="settings-menu" role="group" aria-label="Preferences" data-testid="settings-menu">
           <label class="setting">
             <input
               type="checkbox"
@@ -320,6 +323,7 @@ export function BoardView(props: {
     boardSlug,
     dragging,
     filtering,
+    allEmpty: () => noMatches(),
     sortedByActivity,
     ids: (status) => {
       const all = store.columnIds(status);
@@ -796,7 +800,40 @@ export function BoardView(props: {
     });
   });
 
+  const noun = kind === "project" ? "project" : "task";
   const slug = (): string => board()?.slug ?? props.slug;
+  const clearFilters = (): void => {
+    setQuery("");
+    setLabelFilter("");
+    setProjectFilter("");
+    setPrFilterText("");
+    setCategoryFilter("");
+    setStaleFilter(0);
+  };
+  const noMatches = createMemo(() =>
+    loaded() && !deleted() && !unavailable() && !settingsOpen() && filtering() &&
+    shownStatuses().length > 0 &&
+    shownStatuses().every((s) => {
+      view.column(s.id);
+      const ids = store.columnIds(s.id);
+      for (const id of ids) view.card(id);
+      return !store.hasMore(s.id) && ctx.ids(s.id).length === 0;
+    })
+  );
+  const noMatchesText = (): string => {
+    const p: string[] = [];
+    const add = (k: string, v?: string, q = true): void => {
+      if (v) p.push(q ? `${k} “${v}”` : `${k} ${v}`);
+    };
+    add("search", query().trim());
+    add("label", store.label(labelFilter())?.name);
+    add("project", projectFilter() === "none" ? "No project" : projectOptions().find((x) => x.id === projectFilter())?.title);
+    add("category", CATEGORY_NAME[categoryFilter()], false);
+    add("PR", prFilter() ? prFilterText().trim() : undefined, false);
+    if (ownerActivity && staleFilter() > 0) add("stale", STALE_OPTIONS.find((o) => o.ms === staleFilter())?.label, false);
+    const s = p.join(", ");
+    return redactText(s ? `${s[0]!.toUpperCase()}${s.slice(1)} ${p.length === 1 ? "hides" : "hide"} every ${noun}.` : `Current filters hide every ${noun}.`);
+  };
 
   // The header's panel toggles, shared by the inline buttons and the ⋯ menu's rows.
   const toggleInstructions = (): void => {
@@ -897,16 +934,17 @@ export function BoardView(props: {
                 </button>
               </Show>
               <Show when={board()}>
-                <a
-                  class="tool gear"
-                  href={settingsHash(slug())}
-                  data-testid="board-settings-open"
-                  aria-label="Board settings"
-                  title="Board settings"
-                  aria-current={settingsOpen() ? "page" : undefined}
-                >
-                  ⚙
-                </a>
+                <Tooltip label="Board settings">
+                  <a
+                    class="tool gear"
+                    href={settingsHash(slug())}
+                    data-testid="board-settings-open"
+                    aria-label="Board settings"
+                    aria-current={settingsOpen() ? "page" : undefined}
+                  >
+                    <GearIcon />
+                  </a>
+                </Tooltip>
               </Show>
               <SettingsMenu settings={settings} change={changeSettings} />
             </div>
@@ -922,16 +960,16 @@ export function BoardView(props: {
       />
       <div class="toolbar" hidden={settingsOpen() || unavailable()} inert={pageOpen() || unavailable()}>
         <Show when={board() && !deleted()}>
-          <button
-            type="button"
-            class="primary new-item"
-            data-testid="new-item"
-            title={`New ${kind === "project" ? "project" : "task"} (c)`}
-            aria-keyshortcuts="c"
+          <Button
+            variant="primary"
+            size="sm"
+            class="new-item"
+            testid="new-item"
+            shortcut="item.create"
             onClick={() => openCreate()}
           >
-            {kind === "project" ? "New project" : "New task"}
-          </button>
+            {`New ${noun}`}
+          </Button>
         </Show>
         <nav class="kind-toggle" aria-label="Item kind" data-testid="kind-toggle">
           <a href={boardHash(slug(), "task")} aria-current={kind === "task" ? "page" : undefined} data-kind="task">
@@ -956,8 +994,8 @@ export function BoardView(props: {
         </div>
         <div class="board-search">
           <SearchField
-            label={kind === "project" ? "Search projects" : "Search tasks"}
-            placeholder={kind === "project" ? "Search projects" : "Search tasks"}
+            label={`Search ${noun}s`}
+            placeholder={`Search ${noun}s`}
             shortcut="/"
             value={query()}
             onInput={setQuery}
@@ -1048,40 +1086,33 @@ export function BoardView(props: {
             type="button"
             class="tool"
             data-testid="clear-filters"
-            onClick={() => {
-              setQuery("");
-              setLabelFilter("");
-              setProjectFilter("");
-              setPrFilterText("");
-              setCategoryFilter("");
-              setStaleFilter(0);
-            }}
+            onClick={clearFilters}
           >
             Clear filters
           </button>
         </Show>
       </div>
       <Show when={unavailable() || error()}>
-        <div class="notice error" role="alert" data-testid={unavailable() ? "board-unavailable" : undefined}>
-          <Show when={unavailable()} fallback={redactText(error() ?? "")}>
-            This board is unavailable. {boardMembershipGuidance("", false)}{" "}
-            <Button variant="link" testid="board-retry" busy={retrying()} onClick={retryUnavailable}>Retry</Button>
-          </Show>{" "}
-          <a href="#/">All boards</a>
+        <div class="board-notice">
+          <Notice
+            intent="danger"
+            testid={unavailable() ? "board-unavailable" : "board-error"}
+            actions={unavailable() ? <Button variant="link" size="sm" testid="board-retry" busy={retrying()} onClick={retryUnavailable}>Retry</Button> : undefined}
+          >
+            {unavailable() ? `This board is unavailable. ${boardMembershipGuidance("", false)}` : redactText(error() ?? "")}{" "}
+            <a href="#/">All boards</a>
+          </Notice>
         </div>
       </Show>
       <Show when={outOfSync() && !deleted() && !unavailable()}>
-        <div class="notice error" role="status" data-testid="out-of-sync">
-          {loaded() ? (
-            "Lost contact; retrying. The board may be out of date."
-          ) : (
-            <>
-              Could not load this board; retrying.{" "}
-              <button type="button" class="tool" data-testid="board-retry" onClick={() => void controller.load().catch(fail)}>
-                Retry
-              </button>
-            </>
-          )}
+        <div class="board-notice">
+          <Notice
+            intent="danger"
+            testid="out-of-sync"
+            actions={!loaded() ? <Button variant="link" size="sm" testid="board-retry" onClick={() => void controller.load().catch(fail)}>Retry</Button> : undefined}
+          >
+            {loaded() ? "Lost contact; retrying. The board may be out of date." : "Could not load this board; retrying."}
+          </Notice>
         </div>
       </Show>
       <Show when={deleted()}>
@@ -1118,6 +1149,14 @@ export function BoardView(props: {
             </div>
           </section>
         )}
+      </Show>
+      <Show when={noMatches()}>
+        <div class="board-empty" role="status" data-testid="no-matches" inert={pageOpen()}>
+          <strong>No matches.</strong> {noMatchesText()}{" "}
+          <Button variant="link" size="sm" testid="no-matches-clear" onClick={clearFilters}>
+            Clear filters
+          </Button>
+        </div>
       </Show>
       <main
         class="board"

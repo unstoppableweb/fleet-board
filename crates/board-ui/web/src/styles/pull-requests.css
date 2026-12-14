@@ -8,7 +8,7 @@
   gap: var(--space-tight);
   height: 18px;
   flex: 0 100 auto;
-  min-width: 96px;
+  min-width: 68px;
   overflow: hidden;
 }
 
@@ -51,7 +51,7 @@ a.pr-chip:focus-visible {
   height: 18px;
   direction: rtl;
   text-align: left;
-  min-width: 60px;
+  min-width: 44px;
   max-width: 180px;
 }
 
@@ -63,7 +63,7 @@ a.pr-chip:focus-visible {
 
 /* Without "+N" the single chip needs only its own minimum. */
 .card-prs:not(:has(.pr-more)) {
-  min-width: 60px;
+  min-width: 44px;
 }
 
 .filter input[aria-invalid="true"] {

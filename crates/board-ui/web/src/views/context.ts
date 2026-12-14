@@ -30,6 +30,8 @@ export interface BoardCtx {
   dragging(): string | null;
   /** Whether a label, project, PR or stale filter is active (tracked). */
   filtering(): boolean;
+  /** Whether active filters hide every card across all columns (view-level empty state shown). */
+  allEmpty?(): boolean;
   /** Whether the columns are sorted by owner activity instead of rank (tracked). */
   sortedByActivity(): boolean;
   /**
