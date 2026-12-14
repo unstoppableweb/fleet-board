@@ -551,7 +551,9 @@ fn post_reply(
         id: comment_id, item_id: id, author, body, kind, mentions: found.occurrences,
         created_at: m.ctx.now, reply_to, resolved_at: None, resolved_by: None,
         resolved_by_comment: None, attachments: Vec::new(), structured,
-        surface: m.ctx.stored_surface(), revision: 0, edited_at: None, deleted_at: None,
+        surface: m.ctx.stored_surface(),
+        client_session: m.ctx.stored_client_session().map(str::to_owned),
+        revision: 0, edited_at: None, deleted_at: None,
         deleted_by: None, redacted: false, reactions: Vec::new(),
     };
     insert_comment(m, &comment)?;

@@ -284,6 +284,19 @@ impl AttachmentService {
         surface: Option<board_core::Surface>,
         body: &mut (dyn AsyncRead + Send + Unpin),
     ) -> Result<AttachmentUploaded, ApiError> {
+        self.upload_with_session(request, actor, surface, None, body)
+            .await
+    }
+
+    /// [`Self::upload`] with the request's reported caller session.
+    pub async fn upload_with_session(
+        &self,
+        request: UploadRequest,
+        actor: &board_core::ActorRef,
+        surface: Option<board_core::Surface>,
+        client_session: Option<String>,
+        body: &mut (dyn AsyncRead + Send + Unpin),
+    ) -> Result<AttachmentUploaded, ApiError> {
         if let board_core::ActorRef::Agent { agent, .. } = actor
             && self.store.admin_grants_only()
         {
@@ -293,11 +306,12 @@ impl AttachmentService {
                 agent.id,
                 "attachment.add",
                 target,
-                self.upload_inner(request, actor, surface, body),
+                self.upload_inner(request, actor, surface, client_session, body),
             )
             .await
         } else {
-            self.upload_inner(request, actor, surface, body).await
+            self.upload_inner(request, actor, surface, client_session, body)
+                .await
         }
     }
 
@@ -306,6 +320,7 @@ impl AttachmentService {
         request: UploadRequest,
         actor: &board_core::ActorRef,
         surface: Option<board_core::Surface>,
+        client_session: Option<String>,
         body: &mut (dyn AsyncRead + Send + Unpin),
     ) -> Result<AttachmentUploaded, ApiError> {
         let uploader = actor
@@ -438,13 +453,15 @@ impl AttachmentService {
             method: "attachment.add".to_owned(),
             fingerprint,
         });
+        let sanitized_session =
+            client_session.and_then(|value| board_core::parse_client_session(&value));
         let now = Timestamp::now();
         let ctx = WriteCtx {
             actor: actor.clone(),
             now,
             idempotency: idempotency.clone(),
             surface,
-            client_session: None,
+            client_session: sanitized_session.clone(),
         };
         let quota_permit = Arc::clone(&self.quota_admission)
             .acquire_owned()
@@ -590,6 +607,15 @@ impl AttachmentService {
                 return Err(map_store_error(error));
             }
         };
+        if !written.replayed {
+            crate::board::check_session_mismatch(
+                self.store.as_ref(),
+                actor,
+                "attachment.add",
+                sanitized_session.as_deref(),
+            )
+            .await;
+        }
         Ok(AttachmentUploaded {
             attachment: written.value,
             cursor: written.cursor,

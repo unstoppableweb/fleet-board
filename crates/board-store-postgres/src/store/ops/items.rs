@@ -486,7 +486,11 @@ fn emit_chunk(
     events: Vec<(BoardId, ItemId, EventBody)>,
     project: (bool, Option<&str>),
 ) -> Result<()> {
-    let (actor, surface) = (m.ctx.actor.id(), m.ctx.stored_surface());
+    let (actor, surface, client_session) = (
+        m.ctx.actor.id(),
+        m.ctx.stored_surface(),
+        m.ctx.stored_client_session(),
+    );
     let via = m.ctx.actor.is_on_behalf_of();
     let via = via.then_some(board_core::EventVia::LocalAdmin);
     let (mut tags, mut boards, mut items, mut froms, mut kinds, mut datas, mut rows) =
@@ -516,14 +520,14 @@ fn emit_chunk(
     let params: crate::store::db::Params<'_> = &[
         &m.ctx.now.0, &actor.map(|a| a.to_string()), &m.ctx.actor.name(),
         &via.as_ref().map(enum_text).transpose()?, &surface.map(board_core::Surface::as_str),
-        &tags, &boards, &items, &froms, &kinds, &datas, &project.0, &project.1,
+        &client_session, &tags, &boards, &items, &froms, &kinds, &datas, &project.0, &project.1,
     ];
     let inserted = m.c.rows(
         "INSERT INTO @.events(seq,tag,at,board_id,item_id,project_id,from_project_id,actor,actor_name,\
-         actor_parent,via,surface,kind,data) SELECT n.seq+u.o,u.t,$1,u.b,u.i,CASE WHEN $12 THEN $13::text \
+         actor_parent,via,surface,client_session,kind,data) SELECT n.seq+u.o,u.t,$1,u.b,u.i,CASE WHEN $13 THEN $14::text \
          ELSE (SELECT project_id FROM @.items WHERE id=u.i) END,u.f,$2,$3,(SELECT parent FROM @.agents WHERE id=$2),\
-         $4,$5,u.k,u.d FROM (SELECT COALESCE(MAX(seq),0) AS seq FROM @.events) n, \
-         unnest($6::int8[],$7::text[],$8::text[],$9::text[],$10::text[],$11::text[]) \
+         $4,$5,$6,u.k,u.d FROM (SELECT COALESCE(MAX(seq),0) AS seq FROM @.events) n, \
+         unnest($7::int8[],$8::text[],$9::text[],$10::text[],$11::text[],$12::text[]) \
          WITH ORDINALITY AS u(t,b,i,f,k,d,o) RETURNING seq,actor_parent",
         params,
     )?;
@@ -547,6 +551,7 @@ fn emit_chunk(
             item: Some(item),
             body,
             surface,
+            client_session: client_session.map(str::to_owned),
             redacted: false,
         }));
     }

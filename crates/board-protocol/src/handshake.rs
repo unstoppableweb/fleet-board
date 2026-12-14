@@ -249,6 +249,9 @@ pub mod feature {
     /// (`surface`: `cli`, `web`, `mcp`, `hook` or `api`, from the
     /// `Board-Client` request header).
     pub const EVENT_SURFACE: &str = "event.surface";
+    /// Events and comments record the caller session reported through the
+    /// `Board-Session` request header (`client_session`).
+    pub const EVENT_CLIENT_SESSION: &str = "event.client_session";
     /// Items have an optional `estimate` in points, and boards an
     /// `estimate_scale` (`off`, `exponential`, `fibonacci`, `linear`,
     /// `tshirt`) that `update_board` sets.
@@ -446,6 +449,7 @@ impl Manifest {
                 feature::QUERY,
                 feature::COMMENT_THREADS,
                 feature::EVENT_SURFACE,
+                feature::EVENT_CLIENT_SESSION,
                 feature::ITEM_ESTIMATE,
                 feature::COMMENT_EDIT,
                 feature::COMMENT_DELETE,

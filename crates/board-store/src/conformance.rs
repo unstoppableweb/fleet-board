@@ -3103,6 +3103,7 @@ fn test_event(seq: u64) -> Event {
             board_id: BoardId::new(),
         },
         surface: None,
+        client_session: None,
         redacted: false,
     }
 }

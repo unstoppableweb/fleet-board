@@ -1332,7 +1332,19 @@ impl Board {
         actor: &ActorRef,
         surface: Option<board_core::Surface>,
     ) -> Result<Value, ApiError> {
-        Box::pin(self.dispatch_inner(request, actor, surface, None)).await
+        Box::pin(self.dispatch_inner(request, actor, surface, None, None)).await
+    }
+
+    /// `dispatch`, recording the client surface and caller session reported
+    /// through `Board-Session` on the events and comments it writes.
+    pub async fn dispatch_from_session(
+        &self,
+        request: Request,
+        actor: &ActorRef,
+        surface: Option<board_core::Surface>,
+        client_session: Option<String>,
+    ) -> Result<Value, ApiError> {
+        Box::pin(self.dispatch_inner(request, actor, surface, client_session, None)).await
     }
 
     /// Reads the stored result of a keyed mutation again, after `first`
@@ -1351,10 +1363,22 @@ impl Board {
         surface: Option<board_core::Surface>,
         first: &Value,
     ) -> Result<Value, ApiError> {
+        Box::pin(self.replay_stored_session(request, actor, surface, None, first)).await
+    }
+
+    /// [`Self::replay_stored`] with the request's reported caller session.
+    pub async fn replay_stored_session(
+        &self,
+        request: Request,
+        actor: &ActorRef,
+        surface: Option<board_core::Surface>,
+        client_session: Option<String>,
+        first: &Value,
+    ) -> Result<Value, ApiError> {
         if !request.body.mutates() {
             return Err(ApiError::internal("only a mutation has a stored result"));
         }
-        Box::pin(self.dispatch_inner(request, actor, surface, Some(first))).await
+        Box::pin(self.dispatch_inner(request, actor, surface, client_session, Some(first))).await
     }
 
     async fn dispatch_inner(
@@ -1362,6 +1386,7 @@ impl Board {
         request: Request,
         actor: &ActorRef,
         surface: Option<board_core::Surface>,
+        client_session: Option<String>,
         again: Option<&Value>,
     ) -> Result<Value, ApiError> {
         let member = self
@@ -1369,7 +1394,8 @@ impl Board {
             .filter(|_| request.body.mutates());
         let method = request.body.name();
         let target = member.map(|_| hosted_write_target(&request.body));
-        let dispatch = Box::pin(self.dispatch_checked(request, actor, surface, again));
+        let dispatch =
+            Box::pin(self.dispatch_checked(request, actor, surface, client_session, again));
         if let Some((member, target)) = member.zip(target) {
             board_store::write_scope::run(member, method, target, dispatch).await
         } else {
@@ -1382,6 +1408,7 @@ impl Board {
         request: Request,
         actor: &ActorRef,
         surface: Option<board_core::Surface>,
+        client_session: Option<String>,
         again: Option<&Value>,
     ) -> Result<Value, ApiError> {
         // The write-time token guard on the request's meta:
@@ -1477,7 +1504,8 @@ impl Board {
             now: Timestamp::now(),
             idempotency,
             surface,
-            client_session: None,
+            client_session: client_session
+                .and_then(|value| board_core::parse_client_session(&value)),
         };
 
         if let Some(stored) = self.lookup(&ctx, again.is_some()).await? {
@@ -1569,6 +1597,15 @@ impl Board {
             result => result,
         };
         if is_mutating {
+            if result.is_ok() {
+                check_session_mismatch(
+                    self.store.as_ref(),
+                    &ctx.actor,
+                    &method,
+                    ctx.stored_client_session(),
+                )
+                .await;
+            }
             let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
             tracing::debug!(
                 method,
@@ -6473,6 +6510,44 @@ fn refuse_token_text(method: &str, body: &RequestBody) -> Result<(), ApiError> {
 pub(crate) fn token_refused(method: &str, field: &str) -> ApiError {
     tracing::warn!(method, field, "write.token_refused");
     ApiError::token_in_text(field)
+}
+
+/// Emits a structured warning when a mutating request carries a caller
+/// session that differs from the acting agent's registered `harness_ref`.
+pub(crate) async fn check_session_mismatch(
+    store: &dyn Store,
+    actor: &ActorRef,
+    method: &str,
+    client_session: Option<&str>,
+) {
+    let Some(session) = client_session.filter(|value| board_core::is_valid_client_session(value))
+    else {
+        return;
+    };
+    let ActorRef::Agent { agent, .. } = actor else {
+        return;
+    };
+    let Ok(record) = store.get_agent(&AgentLookup::Id(agent.id)).await else {
+        return;
+    };
+    let Some(expected) = record.harness_ref.as_deref() else {
+        return;
+    };
+    if expected != session {
+        let expected_session = if board_core::holds_token(expected) {
+            "<redacted>"
+        } else {
+            expected
+        };
+        tracing::warn!(
+            actor = %agent.id,
+            actor_name = %agent.name,
+            method,
+            client_session = %session,
+            expected_session = %expected_session,
+            "actor.session_mismatch"
+        );
+    }
 }
 
 /// Refuses exec channels whose `env` names `FLEET_*` or `CLAUDE_*` variables

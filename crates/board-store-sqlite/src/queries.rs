@@ -1197,7 +1197,7 @@ pub(crate) fn events(
         return Err(StoreError::Invalid("event limit must be 1 to 500".into()));
     }
     let mut sql = String::from(
-        "SELECT seq,tag,at,board_id,item_id,actor,actor_name,actor_parent,via,surface,redacted,kind,data FROM events WHERE seq>?",
+        "SELECT seq,tag,at,board_id,item_id,actor,actor_name,actor_parent,via,surface,client_session,redacted,kind,data FROM events WHERE seq>?",
     );
     let mut values = vec![Value::Integer(
         i64::try_from(cursor.seq.0).map_err(db::invalid)?,
@@ -1331,7 +1331,7 @@ pub(crate) const WAIT_BOUND_SQL: &str =
     "SELECT seq FROM events WHERE item_id=?1 ORDER BY seq DESC LIMIT 1 OFFSET ?2";
 
 /// The statement of [`ended_wait`] after the bound (the plan test reads it).
-pub(crate) const ENDED_WAIT_SQL: &str = "SELECT seq,tag,at,board_id,item_id,actor,actor_name,actor_parent,via,surface,redacted,kind,data FROM events WHERE item_id=?1 AND seq>=?2 AND kind IN ('item_updated','item_moved','item_released') AND EXISTS (SELECT 1 FROM json_each(events.data,'$.changes') AS c WHERE json_extract(c.value,'$.field')='waiting_on') ORDER BY seq DESC LIMIT 1";
+pub(crate) const ENDED_WAIT_SQL: &str = "SELECT seq,tag,at,board_id,item_id,actor,actor_name,actor_parent,via,surface,client_session,redacted,kind,data FROM events WHERE item_id=?1 AND seq>=?2 AND kind IN ('item_updated','item_moved','item_released') AND EXISTS (SELECT 1 FROM json_each(events.data,'$.changes') AS c WHERE json_extract(c.value,'$.field')='waiting_on') ORDER BY seq DESC LIMIT 1";
 
 /// `get_wait`: the latest wait of an item.
 pub(crate) fn wait_read(
@@ -1396,6 +1396,7 @@ type EventRow = (
     Option<String>,
     Option<String>,
     Option<String>,
+    Option<String>,
     bool,
     String,
     String,
@@ -1413,6 +1414,7 @@ fn event(
         actor_parent,
         via,
         surface,
+        client_session,
         redacted,
         kind,
         data,
@@ -1437,6 +1439,7 @@ fn event(
             .map_err(db::json_error)?
             .ok_or_else(|| StoreError::Internal("unknown stored event".into()))?,
         surface: surface.as_deref().map(board_core::Surface::parse),
+        client_session,
         redacted,
     })
 }
@@ -1456,6 +1459,7 @@ fn event_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<EventRow> {
         row.get(10)?,
         row.get(11)?,
         row.get(12)?,
+        row.get(13)?,
     ))
 }
 
@@ -1725,7 +1729,7 @@ pub(crate) fn history_newest_first(
 /// `since` also bounds `at`.
 pub(crate) fn history_sql(newest_first: bool, continuation: bool, since_at: bool) -> String {
     let mut sql = String::from(
-        "SELECT seq,tag,at,board_id,item_id,actor,actor_name,actor_parent,via,surface,redacted,kind,data FROM events WHERE item_id=? AND seq>? AND kind<>'owner_activity' AND NOT (kind='item_board_changed' AND json_extract(data,'$.departure')=1)",
+        "SELECT seq,tag,at,board_id,item_id,actor,actor_name,actor_parent,via,surface,client_session,redacted,kind,data FROM events WHERE item_id=? AND seq>? AND kind<>'owner_activity' AND NOT (kind='item_board_changed' AND json_extract(data,'$.departure')=1)",
     );
     if newest_first && continuation {
         sql.push_str(" AND seq<?");
@@ -1996,8 +2000,7 @@ fn activity_sql(
     extra_filters: ActivityExtraFilters,
     fetch_limit: i64,
 ) -> Result<(String, Vec<Value>)> {
-    const PROJECTION: &str =
-        "seq,tag,at,board_id,item_id,actor,actor_name,actor_parent,via,surface,redacted,kind,data";
+    const PROJECTION: &str = "seq,tag,at,board_id,item_id,actor,actor_name,actor_parent,via,surface,client_session,redacted,kind,data";
     let mut sql;
     let mut values;
     let limit = |sql: &mut String, values: &mut Vec<Value>| {

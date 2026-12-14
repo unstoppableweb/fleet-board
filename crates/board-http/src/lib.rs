@@ -750,11 +750,27 @@ fn ui_on_alias(policy: &Policy, request: &http::Request<Body>, api: bool) -> Opt
 /// a second value must not pick the first). The value is never logged.
 const BOARD_CLIENT: &str = "board-client";
 
+/// The `Board-Session` request header: optional caller session recorded on
+/// events and comments. Only a single valid non-token value is accepted;
+/// absent, duplicate, malformed or token-shaped values become `None`.
+const BOARD_SESSION: &str = "board-session";
+
 fn client_surface(headers: &HeaderMap) -> board_core::Surface {
     let mut values = headers.get_all(BOARD_CLIENT).iter();
     match (values.next(), values.next()) {
         (Some(value), None) => board_core::Surface::from_header(value.to_str().ok()),
         _ => board_core::Surface::Api,
+    }
+}
+
+pub(crate) fn client_session(headers: &HeaderMap) -> Option<String> {
+    let mut values = headers.get_all(BOARD_SESSION).iter();
+    match (values.next(), values.next()) {
+        (Some(value), None) => value
+            .to_str()
+            .ok()
+            .and_then(board_core::parse_client_session),
+        _ => None,
     }
 }
 
@@ -1183,19 +1199,20 @@ async fn rpc(
             None
         };
         let surface = Some(client_surface(&headers));
+        let session = client_session(&headers);
         // The scope notes the generation at the request's own commits.
         let (result, note) = board_store::commit_note::scope(async {
             match &replayed {
                 Some(first) => {
                     state
                         .board
-                        .replay_stored(request.clone(), &actor, surface, first)
+                        .replay_stored_session(request.clone(), &actor, surface, session, first)
                         .await
                 }
                 None => {
                     state
                         .board
-                        .dispatch_from(request.clone(), &actor, surface)
+                        .dispatch_from_session(request.clone(), &actor, surface, session)
                         .await
                 }
             }
@@ -1312,12 +1329,15 @@ async fn upload_attachment(
     let mut reader = StreamReader::new(stream);
     let store = state.board.store();
     let generation = store.redaction_generation().finished;
-    let (uploaded, note) = Box::pin(board_store::commit_note::scope(attachments.upload(
-        request,
-        &actor,
-        Some(client_surface(&headers)),
-        &mut reader,
-    )))
+    let (uploaded, note) = Box::pin(board_store::commit_note::scope(
+        attachments.upload_with_session(
+            request,
+            &actor,
+            Some(client_surface(&headers)),
+            client_session(&headers),
+            &mut reader,
+        ),
+    ))
     .await;
     if let Some(gate) = &state.egress {
         gate.dispatched_held().await;

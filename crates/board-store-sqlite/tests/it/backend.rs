@@ -15115,7 +15115,22 @@ fn runbook_40_to_39() -> Result<String, Box<dyn std::error::Error>> {
     runbook_step("  -- 40 → 39: put back the 0037 count index.")
 }
 
+fn fixture_at_v44(path: &std::path::Path) -> TestResult {
+    let connection = Connection::open(path)?;
+    let count: i64 = connection.query_row(
+        "SELECT count(*) FROM events WHERE client_session IS NOT NULL",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(count, 0, "historical fixture contains client_session data");
+    connection.execute_batch(
+        "BEGIN; ALTER TABLE events DROP COLUMN client_session; PRAGMA user_version=44; COMMIT;",
+    )?;
+    Ok(())
+}
+
 fn fixture_at_v43(path: &std::path::Path) -> TestResult {
+    fixture_at_v44(path)?;
     let connection = Connection::open(path)?;
     for table in ["wiki_revisions", "wiki_pages", "wiki_vault_usage"] {
         let count: i64 =
@@ -15160,6 +15175,7 @@ async fn wiki_v43_upgrade_preserves_board_and_cursor() -> TestResult {
         .board;
     let head = store.head().await?;
     store.close().await?;
+    run_in_sqlite3_shell(&path, &runbook_45_to_44()?)?;
     let downgrade = runbook_44_to_43()?;
     run_in_sqlite3_shell(&path, &downgrade)?;
     refused_44_to_43(&path, &downgrade, "this step needs user_version 44", 43)?;
@@ -15185,7 +15201,7 @@ async fn wiki_v43_upgrade_preserves_board_and_cursor() -> TestResult {
     let connection = Connection::open(&path)?;
     assert_eq!(
         connection.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))?,
-        44
+        45
     );
     assert!(
         directory
@@ -15193,6 +15209,179 @@ async fn wiki_v43_upgrade_preserves_board_and_cursor() -> TestResult {
             .join("wiki-upgrade.db.pre-44.bak")
             .is_file()
     );
+    Ok(())
+}
+
+fn runbook_45_to_44() -> Result<String, Box<dyn std::error::Error>> {
+    runbook_step("  -- 45 → 44: remove the events.client_session column.")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn client_session_v44_upgrade_preserves_store_and_records_session() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("client-session-upgrade.db");
+    let store = SqliteStore::open(&path)?;
+    let actor = test_actor(&store).await?;
+    let ctx = WriteCtx {
+        actor: actor.clone(),
+        now: Timestamp(1),
+        idempotency: None,
+        surface: Some(board_core::Surface::Cli),
+        client_session: None,
+    };
+    let board = store
+        .create_board(
+            &ctx,
+            NewBoard {
+                slug: BoardSlug::parse("session-upgrade")?,
+                name: "Session upgrade fixture".into(),
+                description: String::new(),
+                instructions: board_core::Instructions::empty(),
+                task_statuses: None,
+                project_statuses: None,
+            },
+        )
+        .await?
+        .value
+        .board;
+    let task = store
+        .create_item(
+            &ctx,
+            NewItem {
+                estimate: None,
+                due: None,
+                creator_level: None,
+                kind: ItemKind::Task,
+                board: board.id,
+                title: ItemTitle::parse("Before upgrade")?,
+                description: Description::empty(),
+                status: None,
+                position: board_core::input::Position::Bottom,
+                owner: None,
+                subscribers: Vec::new(),
+                priority: Priority::None,
+                labels: Vec::new(),
+                create_missing: false,
+                links: Vec::new(),
+                project: None,
+                parent: None,
+                key: None,
+                pull_requests: Vec::new(),
+                dependencies: Vec::new(),
+                fields: board_core::ItemFields::default(),
+            },
+            None,
+        )
+        .await?
+        .value
+        .item;
+    let head = store.head().await?;
+    store.close().await?;
+
+    let downgrade = runbook_45_to_44()?;
+    run_in_sqlite3_shell(&path, &downgrade)?;
+    refused_44_to_43(&path, &downgrade, "this step needs user_version 45", 44)?;
+    let count = board_store_sqlite::token_pass::count(&path, &std::fs::metadata(&path)?)?;
+    assert_eq!(count.schema_version, 44);
+
+    let upgraded = SqliteStore::open(&path)?;
+    assert_eq!(upgraded.store_id(), head.store_id);
+    assert_eq!(upgraded.head().await?, head);
+    upgraded.check_cursor(&head).await?;
+
+    let before_history = upgraded.item_history(task.id, PageRequest::first()).await?;
+    assert_ne!(before_history.items.len(), 0);
+    assert!(
+        before_history
+            .items
+            .iter()
+            .all(|event| event.client_session.is_none())
+    );
+
+    let session_ctx = WriteCtx {
+        actor: actor.clone(),
+        now: Timestamp(2),
+        idempotency: None,
+        surface: Some(board_core::Surface::Cli),
+        client_session: Some("ses_upgrade_45".into()),
+    };
+    let comment_written = upgraded
+        .add_comment(
+            &session_ctx,
+            task.id,
+            CommentBody::parse("after upgrade")?,
+            CommentKind::Comment,
+            None,
+            Precondition::default(),
+        )
+        .await?;
+    assert_eq!(
+        comment_written.value.comment.client_session.as_deref(),
+        Some("ses_upgrade_45")
+    );
+    assert!(
+        comment_written
+            .events
+            .iter()
+            .all(|event| event.client_session.as_deref() == Some("ses_upgrade_45"))
+    );
+
+    // A token-shaped client_session is rejected by WriteCtx::stored_client_session.
+    let token_ctx = WriteCtx {
+        actor,
+        now: Timestamp(3),
+        idempotency: None,
+        surface: Some(board_core::Surface::Cli),
+        client_session: Some(format!("bat_{}", "a".repeat(52))),
+    };
+    let token_written = upgraded
+        .add_comment(
+            &token_ctx,
+            task.id,
+            CommentBody::parse("token session filtered")?,
+            CommentKind::Comment,
+            None,
+            Precondition::default(),
+        )
+        .await?;
+    assert_eq!(token_written.value.comment.client_session, None);
+    assert!(
+        token_written
+            .events
+            .iter()
+            .all(|event| event.client_session.is_none())
+    );
+
+    let after_comments = upgraded
+        .list_comments(task.id, PageRequest::first())
+        .await?;
+    assert_eq!(
+        after_comments.items[0].client_session.as_deref(),
+        Some("ses_upgrade_45")
+    );
+    assert_eq!(after_comments.items[1].client_session, None);
+
+    let after_history = upgraded.item_history(task.id, PageRequest::first()).await?;
+    assert!(
+        after_history
+            .items
+            .iter()
+            .any(|event| event.client_session.as_deref() == Some("ses_upgrade_45"))
+    );
+    upgraded.close().await?;
+
+    let connection = Connection::open(&path)?;
+    assert_eq!(
+        connection.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))?,
+        45
+    );
+    assert!(
+        directory
+            .path()
+            .join("client-session-upgrade.db.pre-45.bak")
+            .is_file()
+    );
+    refused_44_to_43(&path, &downgrade, "client_session data must be absent", 45)?;
     Ok(())
 }
 
@@ -15271,6 +15460,7 @@ async fn wiki_v44_downgrade_refuses_data_events_and_keys() -> TestResult {
         .update_wiki_page(&ctx, board, page.id, 1, "replacement".into(), limits)
         .await?;
     store.close().await?;
+    run_in_sqlite3_shell(&path, &runbook_45_to_44()?)?;
 
     let step = runbook_44_to_43()?;
     let connection = Connection::open(&path)?;

@@ -15,7 +15,7 @@ pub use board::{
     Authenticated, Board, CredentialLock, DaemonMeta, map_store_error, store_error_class,
 };
 pub use hub::{EventHub, HubItem};
-pub use wiki::WikiWriteTarget;
+pub use wiki::{WikiWriteMeta, WikiWriteTarget};
 
 mod inbox_hub;
 pub use inbox_hub::InboxHubItem;

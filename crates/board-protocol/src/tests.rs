@@ -560,6 +560,7 @@ fn comment() -> Comment {
         attachments: vec![attachment()],
         structured: None,
         surface: Some(board_core::Surface::Web),
+        client_session: Some("ses_fixture1".to_owned()),
         revision: 0,
         edited_at: None,
         deleted_at: None,
@@ -1920,9 +1921,11 @@ fn event_envelopes() -> Vec<EventEnvelope> {
                         | EventBody::MemberLeft { admin: true, .. }
                 )
                 .then_some(board_core::EventVia::LocalAdmin),
-                // The client surface, shown on one kind so the goldens carry it.
+                // The client surface and session, shown on one kind so the goldens carry them.
                 surface: matches!(body, EventBody::CommentAdded { .. })
                     .then_some(board_core::Surface::Web),
+                client_session: matches!(body, EventBody::CommentAdded { .. })
+                    .then(|| "ses_fixture1".to_owned()),
                 board: match &body {
                     EventBody::ItemBoardChanged {
                         departure: true,
@@ -4338,6 +4341,7 @@ fn unknown_event_kinds_and_error_codes_are_forward_compatible() {
         kind: "future_event".to_owned(),
         data: json!({"new_field": true}),
         surface: None,
+        client_session: None,
         redacted: false,
     };
     assert_eq!(envelope.body().unwrap(), None);

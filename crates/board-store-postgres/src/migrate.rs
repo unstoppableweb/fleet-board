@@ -21,9 +21,10 @@ const V3_SQL: &str = include_str!("../migrations/0003_boards_and_catalog.sql");
 const V4_SQL: &str = include_str!("../migrations/0004_board_slug_triggers.sql");
 
 const V5_SQL: &str = include_str!("../migrations/0005_items_comments_attachments_wiki.sql");
+const V6_SQL: &str = include_str!("../migrations/0006_client_session.sql");
 
 /// The schema version this code writes and reads.
-pub const CURRENT_VERSION: i64 = 5;
+pub const CURRENT_VERSION: i64 = 6;
 
 /// The `meta` key of the PostgreSQL schema version.
 const VERSION_KEY: &str = "postgres_schema";
@@ -1409,7 +1410,12 @@ function|guard_wiki_path|plpgsql|true
 function|lock_workspace_write|plpgsql|true
 "#;
 
-pub(crate) const SCHEMA_FACTS: [&str; 5] = [V1_FACTS, V2_FACTS, V3_FACTS, V4_FACTS, V5_FACTS];
+const V6_FACTS: &str = "\
+column|events|16|client_session|text|false||||pg_catalog.C
+";
+
+pub(crate) const SCHEMA_FACTS: [&str; 6] =
+    [V1_FACTS, V2_FACTS, V3_FACTS, V4_FACTS, V5_FACTS, V6_FACTS];
 
 /// An error returned by the migrator. Errors before commit leave the schema
 /// unchanged. A commit error has an unknown outcome. Reconnect and retry the
@@ -1630,7 +1636,10 @@ where
         if version < 4 {
             transaction.batch_execute(&workspace_sql(V4_SQL, schema))?;
         }
-        transaction.batch_execute(&workspace_sql(V5_SQL, schema))?;
+        if version < 5 {
+            transaction.batch_execute(&workspace_sql(V5_SQL, schema))?;
+        }
+        transaction.batch_execute(&workspace_sql(V6_SQL, schema))?;
         transaction.batch_execute("SET LOCAL search_path TO pg_catalog, pg_temp")?;
         if version == 0 {
             transaction.execute(
@@ -1747,11 +1756,12 @@ pub(crate) fn verify_schema(
         "2" => (V2_CATALOG_FACTS, &SCHEMA_FACTS[..2]),
         "3" => (V3_CATALOG_FACTS, &SCHEMA_FACTS[..3]),
         "4" => (V4_CATALOG_FACTS, &SCHEMA_FACTS[..4]),
-        "5" => (V4_CATALOG_FACTS, &SCHEMA_FACTS[..]),
+        "5" => (V4_CATALOG_FACTS, &SCHEMA_FACTS[..5]),
+        "6" => (V4_CATALOG_FACTS, &SCHEMA_FACTS[..]),
         _ => return Err(MigrateError::SchemaCorrupt),
     };
     let mut rows = transaction.query(query, &[&schema])?;
-    if matches!(version, "4" | "5") {
+    if matches!(version, "4" | "5" | "6") {
         let body = V4_SQL
             .split("$guard$")
             .nth(1)
@@ -1759,7 +1769,7 @@ pub(crate) fn verify_schema(
         let body = workspace_sql(body, schema);
         rows.extend(transaction.query(V4_GUARD_FACTS, &[&schema, &body])?);
     }
-    if version == "5" {
+    if matches!(version, "5" | "6") {
         rows.extend(transaction.query(V5_CATALOG_FACTS, &[&schema])?);
         let body = |tag| {
             V5_SQL
@@ -1807,7 +1817,11 @@ pub(crate) fn verify_schema(
         ),
         &[&VERSION_KEY, &meta_oid],
     )?;
-    let sqlite_schema = if version == "5" { "44" } else { "43" };
+    let sqlite_schema = match version {
+        "6" => "45",
+        "5" => "44",
+        _ => "43",
+    };
     let (mut store_id, mut sqlite_schema_valid, mut postgres_schema_valid) = (None, false, false);
     for row in &rows {
         match (row.try_get::<_, &str>(0), row.try_get::<_, &str>(1)) {
