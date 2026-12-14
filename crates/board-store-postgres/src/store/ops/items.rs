@@ -2,10 +2,16 @@
 //! their events and the helpers that reads, writes, moves and ownership
 //! changes share. Inbox notices of item events come with the inbox.
 
+mod comments;
+mod history;
 mod owners;
 mod read;
 mod write;
 
+pub(in crate::store) use comments::{
+    add_comment, change_subscribers, comment, comments, set_subscription_level,
+};
+pub(in crate::store) use history::{activity, history, mentions_of};
 pub(in crate::store) use owners::{
     claim_item, claim_next_task, heartbeat_item, move_item, release_item, set_owner,
 };
@@ -136,17 +142,72 @@ fn replace(c: &mut Conn<'_, '_>, spec: &str, params: crate::store::db::Params<'_
     Ok(())
 }
 
-/// Writes an item row and its label, pull request, subscriber, link and
-/// field rows. Mentions, dependencies and relations stay in their tables.
-fn save(c: &mut Conn<'_, '_>, t: &ItemDetail, fingerprint: Option<&Fingerprint>) -> Result<()> {
-    let k = &t.card;
-    board_core::field::validate_fields(&k.fields).map_err(invalid)?;
+/// The stored card and detail of an item: without its status category,
+/// mentions, dependencies and relations, which other rows hold.
+fn stored(t: &ItemDetail) -> Result<(String, String)> {
     let mut stored = t.clone();
     stored.card.status_category = None;
     stored.mentions.clear();
     stored.dependencies.clear();
     stored.dependents.clear();
     stored.relations = board_core::ItemRelations::default();
+    Ok((encode(&stored.card)?, encode(&stored)?))
+}
+
+/// The subscriber ids of an item and the level of each, in id order.
+fn subscriber_rows(t: &ItemDetail) -> Result<(Vec<String>, Vec<String>)> {
+    let level = |agent: &AgentId| {
+        let found = t.subscribers.iter().find(|s| s.agent.id == *agent);
+        enum_text(&found.map_or_else(SubscriptionLevel::default, |s| s.level))
+    };
+    let ids = &t.card.subscriber_ids;
+    let levels = ids.iter().map(level).collect::<Result<Vec<_>>>()?;
+    Ok((ids.iter().map(ToString::to_string).collect(), levels))
+}
+
+/// Writes the version, comment count, times and stored copies of an item
+/// in one statement, for a write that changes no other column. No child
+/// row of the item is read or written.
+fn write_row(c: &mut Conn<'_, '_>, t: &ItemDetail) -> Result<()> {
+    let (card, data) = stored(t)?;
+    let k = &t.card;
+    #[rustfmt::skip]
+    let params: crate::store::db::Params<'_> = &[
+        &k.id.to_string(), &integer(k.version)?, &integer(k.comment_count)?, &k.updated_at.0,
+        &k.owner_active_at.map(|at| at.0), &card, &data,
+    ];
+    c.exec(
+        "UPDATE @.items SET version=$2,comment_count=$3,updated_at=$4,owner_active_at=$5,\
+         card=$6,data=$7 WHERE id=$1",
+        params,
+    )?;
+    Ok(())
+}
+
+/// Writes the subscriber rows of an item: a removed row goes, a new row
+/// comes and a changed level is set. The other rows are not written.
+fn write_subscribers(c: &mut Conn<'_, '_>, t: &ItemDetail) -> Result<()> {
+    let id = t.card.id.to_string();
+    let (agents, levels) = subscriber_rows(t)?;
+    c.exec(
+        "DELETE FROM @.item_subscribers WHERE item=$1 AND agent<>ALL($2::text[])",
+        &[&id, &agents],
+    )?;
+    c.exec(
+        "INSERT INTO @.item_subscribers AS s(item,agent,level) SELECT $1,* \
+         FROM unnest($2::text[],$3::text[]) ON CONFLICT(item,agent) \
+         DO UPDATE SET level=excluded.level WHERE s.level<>excluded.level",
+        &[&id, &agents, &levels],
+    )?;
+    Ok(())
+}
+
+/// Writes an item row and its label, pull request, subscriber, link and
+/// field rows. Mentions, dependencies and relations stay in their tables.
+fn save(c: &mut Conn<'_, '_>, t: &ItemDetail, fingerprint: Option<&Fingerprint>) -> Result<()> {
+    let k = &t.card;
+    board_core::field::validate_fields(&k.fields).map_err(invalid)?;
+    let (card, data) = stored(t)?;
     let id = k.id.to_string();
     let opt = |v: Option<u64>| v.map(integer).transpose();
     #[rustfmt::skip]
@@ -161,7 +222,7 @@ fn save(c: &mut Conn<'_, '_>, t: &ItemDetail, fingerprint: Option<&Fingerprint>)
         &integer(k.open_deps.unwrap_or(0))?, &integer(k.dep_count.unwrap_or(0))?, &opt(k.task_count)?,
         &opt(k.open_task_count)?, &k.created_by.id.to_string(), &k.created_by.name.as_str(), &k.created_at.0,
         &k.updated_at.0, &k.status_changed_at.0, &k.claimed_at.map(|v| v.0), &k.owner_active_at.map(|v| v.0),
-        &k.completed_at.map(|v| v.0), &encode(&stored.card)?, &encode(&stored)?,
+        &k.completed_at.map(|v| v.0), &card, &data,
     ];
     c.exec(
         "INSERT INTO @.items(id,board_id,kind,status_id,number,key,key_fingerprint,title,description,owner,\
@@ -192,16 +253,7 @@ fn save(c: &mut Conn<'_, '_>, t: &ItemDetail, fingerprint: Option<&Fingerprint>)
     let repos = texts(&mut prs.iter().map(|r| r.repo().to_owned()));
     let numbers: Vec<i64> = prs.iter().map(|r| i64::from(r.number())).collect();
     replace(c, PULL_REQUESTS, &[&id, &owners, &repos, &numbers])?;
-    let level = |agent: &AgentId| {
-        let found = t.subscribers.iter().find(|s| s.agent.id == *agent);
-        enum_text(&found.map_or_else(SubscriptionLevel::default, |s| s.level))
-    };
-    let levels = k
-        .subscriber_ids
-        .iter()
-        .map(level)
-        .collect::<Result<Vec<_>>>()?;
-    let agents = texts(&mut k.subscriber_ids.iter().map(ToString::to_string));
+    let (agents, levels) = subscriber_rows(t)?;
     replace(c, SUBSCRIBERS, &[&id, &agents, &levels])?;
     let links = t.links.iter().map(encode).collect::<Result<Vec<_>>>()?;
     let kinds = texts(&mut t.links.iter().map(|l| l.kind.as_str().to_owned()));

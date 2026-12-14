@@ -631,9 +631,10 @@ pub(crate) fn events(
     }
     let boards: Vec<String> = filter.boards.iter().map(ToString::to_string).collect();
     let rows = c.rows(
-        "SELECT seq,tag,at,board_id,item_id,actor,actor_name,actor_parent,via,surface,redacted,\
-         kind,data FROM @.events WHERE seq>$1 AND (cardinality($2::text[])=0 OR board_id=ANY($2)) \
-         AND ($3::text IS NULL OR item_id=$3) ORDER BY seq LIMIT $4",
+        &format!(
+            "SELECT {EVENT_COLUMNS} FROM @.events WHERE seq>$1 AND (cardinality($2::text[])=0 \
+             OR board_id=ANY($2)) AND ($3::text IS NULL OR item_id=$3) ORDER BY seq LIMIT $4"
+        ),
         &[
             &integer(after)?,
             &boards,
@@ -641,28 +642,33 @@ pub(crate) fn events(
             &i64::from(limit),
         ],
     )?;
-    rows.iter()
-        .map(|row| {
-            let kind: &str = col(row, 11)?;
-            Ok(Arc::new(Event {
-                seq: Seq(unsigned(col(row, 0)?)?),
-                tag: EventTag(u32::try_from(col::<i64>(row, 1)?).map_err(invalid)?),
-                at: Timestamp(col(row, 2)?),
-                board: parsed(row, 3)?,
-                item: parsed(row, 4)?,
-                actor: parsed(row, 5)?,
-                actor_name: col(row, 6)?,
-                actor_parent: parsed(row, 7)?,
-                via: col::<Option<&str>>(row, 8)?.map(|via| match via {
-                    "local_admin" => board_core::EventVia::LocalAdmin,
-                    _ => board_core::EventVia::Unknown,
-                }),
-                surface: col::<Option<&str>>(row, 9)?.map(board_core::Surface::parse),
-                redacted: col::<i64>(row, 10)? == 1,
-                body: EventBody::decode(kind, decode(col(row, 12)?)?)
-                    .map_err(json_error)?
-                    .ok_or_else(|| StoreError::Internal("unknown stored event".into()))?,
-            }))
-        })
-        .collect()
+    rows.iter().map(|row| event(row).map(Arc::new)).collect()
+}
+
+/// The columns that [`event`] reads, in its order.
+pub(crate) const EVENT_COLUMNS: &str =
+    "seq,tag,at,board_id,item_id,actor,actor_name,actor_parent,via,surface,redacted,kind,data";
+
+/// One event from a row of [`EVENT_COLUMNS`].
+pub(crate) fn event(row: &Row) -> Result<Event> {
+    let kind: &str = col(row, 11)?;
+    Ok(Event {
+        seq: Seq(unsigned(col(row, 0)?)?),
+        tag: EventTag(u32::try_from(col::<i64>(row, 1)?).map_err(invalid)?),
+        at: Timestamp(col(row, 2)?),
+        board: parsed(row, 3)?,
+        item: parsed(row, 4)?,
+        actor: parsed(row, 5)?,
+        actor_name: col(row, 6)?,
+        actor_parent: parsed(row, 7)?,
+        via: col::<Option<&str>>(row, 8)?.map(|via| match via {
+            "local_admin" => board_core::EventVia::LocalAdmin,
+            _ => board_core::EventVia::Unknown,
+        }),
+        surface: col::<Option<&str>>(row, 9)?.map(board_core::Surface::parse),
+        redacted: col::<i64>(row, 10)? == 1,
+        body: EventBody::decode(kind, decode(col(row, 12)?)?)
+            .map_err(json_error)?
+            .ok_or_else(|| StoreError::Internal("unknown stored event".into()))?,
+    })
 }
