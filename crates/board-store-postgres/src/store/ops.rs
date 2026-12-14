@@ -1180,9 +1180,11 @@ pub(crate) fn lookup_idempotency(
     if col::<&str>(&row, 0)? != method || col::<&str>(&row, 1)? != fingerprint.to_string() {
         return Err(StoreError::Conflict(ConflictReason::IdempotencyKeyReused));
     }
+    let value = super::hosted::plain(col(&row, 2)?)?;
+    items::check_replay(&method, &value)?;
     Ok(Some(board_store::StoredResult {
         erasure: None,
-        value: super::hosted::plain(col(&row, 2)?)?,
+        value,
         cursor: col::<&str>(&row, 3)?.parse().map_err(invalid)?,
         inbox_cursor: col::<Option<&str>>(&row, 4)?
             .map(|cursor| cursor.parse().map_err(invalid))

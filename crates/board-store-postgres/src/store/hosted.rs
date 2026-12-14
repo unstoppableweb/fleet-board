@@ -218,6 +218,42 @@ fn bind_item(
     Ok(())
 }
 
+/// Drops what a hosted result names on a board outside the member's
+/// grants, as the SQLite gate does: the canonical of a card and a cleared
+/// duplicate relation.
+pub(crate) fn project(c: &mut Conn<'_, '_>, member: AgentId, value: &mut Value) -> Result<()> {
+    match value {
+        Value::Array(values) => values.iter_mut().try_for_each(|v| project(c, member, v)),
+        Value::Object(map) => {
+            for (key, path) in [
+                ("duplicate_of", "/board_id"),
+                ("cleared_relation", "/canonical/board_id"),
+            ] {
+                let board = map
+                    .get(key)
+                    .and_then(|v| v.pointer(path))
+                    .and_then(Value::as_str);
+                let Some(board) = board
+                    .map(str::parse::<BoardId>)
+                    .transpose()
+                    .map_err(invalid)?
+                else {
+                    continue;
+                };
+                match ops::require_member(c, board, member) {
+                    Ok(()) => {}
+                    Err(StoreError::Conflict(ConflictReason::NotAMember { .. })) => {
+                        map.insert(key.into(), Value::Null);
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            map.values_mut().try_for_each(|v| project(c, member, v))
+        }
+        _ => Ok(()),
+    }
+}
+
 /// The stored form of a keyed hosted result: the payload and its proof.
 pub(crate) fn remember(
     mut proof: Proof,
@@ -316,6 +352,7 @@ pub(crate) fn replay(
         return Err(StoreError::Conflict(ConflictReason::IdempotencyKeyReused));
     }
     ops::items::check_replay(method, &saved.payload)?;
+    project(c, member, &mut saved.payload)?;
     Ok(Some(StoredResult {
         erasure: None,
         value: saved.payload,

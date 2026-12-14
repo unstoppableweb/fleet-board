@@ -95,6 +95,8 @@ pub(crate) struct PgStore {
     /// Hosted mode (`Store::set_admin_grants_only`), read by each write job.
     admin_grants_only: Arc<AtomicBool>,
     test_clock: Arc<AtomicI64>,
+    /// The private positions of hosted event scans.
+    scans: Arc<ops::items::Scans>,
 }
 
 impl std::fmt::Debug for PgStore {
@@ -323,6 +325,7 @@ impl PgStore {
             query_permits: Arc::new(Semaphore::new(QUERY_READERS)),
             admin_grants_only: Arc::new(AtomicBool::new(false)),
             test_clock: Arc::new(AtomicI64::new(i64::MIN)),
+            scans: Arc::default(),
         })
     }
 

@@ -10,6 +10,7 @@ use board_core::{
 };
 use board_store::StoreError;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use std::{collections::VecDeque, sync::Mutex, time::Instant};
 
 use super::{Query, member_item};
 use crate::store::{
@@ -118,21 +119,81 @@ fn events(c: &mut Conn<'_, '_>, query: &Query) -> Result<Vec<Event>> {
     query.rows(c)?.iter().map(event).collect()
 }
 
+/// A hosted event read: its member, the store's scan positions and the
+/// time at which a scan past hidden events returns what it has.
+pub(in crate::store) struct Scan {
+    pub(in crate::store) member: AgentId,
+    pub(in crate::store) scans: std::sync::Arc<Scans>,
+    pub(in crate::store) stop: Instant,
+}
+
+/// The private positions of hosted scans that stop past hidden events: a
+/// bounded list of opaque tokens, each bound to its member and its read.
+#[derive(Default)]
+pub(in crate::store) struct Scans(Mutex<VecDeque<(PageToken, AgentId, String, PageToken)>>);
+
+const SCAN_TOKEN: &str = "\"scan:";
+
+impl Scans {
+    /// The request that a scan token of this member and read stands for.
+    fn resolve(&self, member: AgentId, read: &str, request: &PageRequest) -> Result<PageRequest> {
+        let Some(token) = request
+            .after
+            .as_ref()
+            .filter(|t| t.0.starts_with(SCAN_TOKEN))
+        else {
+            return Ok(request.clone());
+        };
+        let scans = self.0.lock().map_err(invalid)?;
+        let found = scans
+            .iter()
+            .find(|s| s.0 == *token && s.1 == member && s.2 == read);
+        let after = Some(found.ok_or(StoreError::SnapshotRequired)?.3.clone());
+        Ok(PageRequest {
+            after,
+            ..request.clone()
+        })
+    }
+
+    fn issue(&self, member: AgentId, read: String, position: PageToken) -> Result<PageToken> {
+        let token = PageToken(format!("{SCAN_TOKEN}{:032x}\"", rand::random::<u128>()));
+        let mut scans = self.0.lock().map_err(invalid)?;
+        if scans.len() >= 1024 {
+            scans.pop_front();
+        }
+        scans.push_back((token.clone(), member, read, position));
+        Ok(token)
+    }
+}
+
+/// The scan token of a page that stopped at `position`, when it did.
+fn resume(
+    page: &mut Page<Event>,
+    scan: Option<&Scan>,
+    (read, position): (String, Option<PageToken>),
+) -> Result<()> {
+    if let (Some(scan), Some(position)) = (scan, position) {
+        page.next = Some(scan.scans.issue(scan.member, read, position)?);
+    }
+    Ok(())
+}
+
 /// The events of `read` (at most `limit` + 1 per batch, past an optional
 /// seq bound) that a hosted member may see: the member holds every board
 /// that an event names, as for a cross-board move, relation or duplicate.
-/// A batch with hidden events reads the next one past it, under the page
-/// budget of the read.
+/// A batch with hidden events reads the next one past it. At the scan's
+/// stop time, it returns what it has and the seq of the last event that
+/// it read.
 fn visible(
     c: &mut Conn<'_, '_>,
-    (member, limit): (Option<AgentId>, u32),
+    (scan, limit): (Option<&Scan>, u32),
     mut read: impl FnMut(&mut Conn<'_, '_>, Option<u64>) -> Result<Vec<Event>>,
-) -> Result<Vec<Event>> {
-    let Some(member) = member else {
-        return read(c, None);
+) -> Result<(Vec<Event>, Option<u64>)> {
+    let Some(scan) = scan else {
+        return Ok((read(c, None)?, None));
     };
     let want = usize::try_from(limit).map_err(invalid)? + 1;
-    let mut grants = super::relations::Grants::new(member);
+    let mut grants = super::relations::Grants::new(scan.member);
     let (mut kept, mut bound) = (Vec::new(), None);
     loop {
         let batch = read(c, bound)?;
@@ -150,12 +211,15 @@ fn visible(
             if shown {
                 kept.push(event);
                 if kept.len() >= want {
-                    return Ok(kept);
+                    return Ok((kept, None));
                 }
             }
         }
         if !more {
-            return Ok(kept);
+            return Ok((kept, None));
+        }
+        if Instant::now() >= scan.stop {
+            return Ok((kept, bound));
         }
     }
 }
@@ -166,9 +230,10 @@ fn visible(
 pub(in crate::store) fn history(
     c: &mut Conn<'_, '_>,
     store: StoreId,
-    (item, bound, newest_first, member): (ItemId, Option<ActivitySince>, bool, Option<AgentId>),
+    (item, bound, newest_first, scan): (ItemId, Option<ActivitySince>, bool, Option<Scan>),
     request: &PageRequest,
 ) -> Result<Page<Event>> {
+    let member = scan.as_ref().map(|s| s.member);
     if let Some(member) = member {
         member_item(c, &ItemRef::Id(item), member)?;
     }
@@ -176,6 +241,11 @@ pub(in crate::store) fn history(
         ActivitySince::Cursor(cursor) => NewestSince::Cursor(cursor),
         ActivitySince::Timestamp(at) => NewestSince::At(at.0),
     });
+    let key = format!("history {item} {newest_first} {}", encode(&mark)?);
+    let request = &match &scan {
+        Some(scan) => scan.scans.resolve(scan.member, &key, request)?,
+        None => request.clone(),
+    };
     let token: Option<u64> = if newest_first {
         newest_token(request, NewestRead::History, item, mark)?
     } else {
@@ -209,14 +279,24 @@ pub(in crate::store) fn history(
         query.bind(" LIMIT ?", i64::from(request.limit) + 1);
         events(c, &query)
     };
-    let found = visible(c, (member, request.limit), read)?;
-    if newest_first {
+    let (found, stopped) = visible(c, (scan.as_ref(), request.limit), read)?;
+    let position = |at: u64| {
+        if newest_first {
+            encode(&newest(at, NewestRead::History, item, mark))
+        } else {
+            encode(&at)
+        }
+    };
+    let mut found = if newest_first {
         page(found, request, cursor, |e: &Event| {
             newest(e.seq.0, NewestRead::History, item, mark)
-        })
+        })?
     } else {
-        page(found, request, cursor, |e: &Event| e.seq.0)
-    }
+        page(found, request, cursor, |e: &Event| e.seq.0)?
+    };
+    let position = stopped.map(position).transpose()?.map(PageToken);
+    resume(&mut found, scan.as_ref(), (key, position))?;
+    Ok(found)
 }
 
 /// The event kinds and change filters of an activity query.
@@ -258,9 +338,10 @@ impl Filters {
 pub(in crate::store) fn activity(
     c: &mut Conn<'_, '_>,
     store: StoreId,
-    (mut query, member): (ActivityQuery, Option<AgentId>),
+    (mut query, scan): (ActivityQuery, Option<Scan>),
     request: &PageRequest,
 ) -> Result<Page<Event>> {
+    let member = scan.as_ref().map(|s| s.member);
     if let Some(member) = member {
         match query.scope {
             ActivityScope::Board(board) => crate::store::ops::require_member(c, board, member)
@@ -280,6 +361,11 @@ pub(in crate::store) fn activity(
     }
     query.kinds.sort_unstable_by_key(|kind| *kind as u8);
     query.kinds.dedup();
+    let key = format!("activity {query:?}");
+    let request = &match &scan {
+        Some(scan) => scan.scans.resolve(scan.member, &key, request)?,
+        None => request.clone(),
+    };
     let after: Option<u64> = token(request)?;
     let (since_seq, since_at) = since(c, store, query.since)?;
     let mut kinds = Vec::new();
@@ -355,8 +441,11 @@ pub(in crate::store) fn activity(
             &activity_query(&query.scope, &filters, member, request.limit)?,
         )
     };
-    let found = visible(c, (member, request.limit), read)?;
-    page(found, request, cursor, |e: &Event| e.seq.0)
+    let (found, stopped) = visible(c, (scan.as_ref(), request.limit), read)?;
+    let mut found = page(found, request, cursor, |e: &Event| e.seq.0)?;
+    let position = stopped.map(|at| encode(&at)).transpose()?.map(PageToken);
+    resume(&mut found, scan.as_ref(), (key, position))?;
+    Ok(found)
 }
 
 /// The statement of one activity batch.
@@ -482,6 +571,10 @@ pub(in crate::store) fn mentions_of(
             mentioned_by: AgentRef::from(&saver),
             at: Timestamp(at),
         });
+    }
+    if let Some(member) = member {
+        let cards = items.iter_mut().map(|row| &mut row.item);
+        super::relations::redact(c, cards, member)?;
     }
     let next = match last.filter(|_| rows.len() > limit) {
         Some(key) => Some(PageToken(encode(&key)?)),

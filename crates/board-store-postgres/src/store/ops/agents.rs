@@ -169,16 +169,11 @@ pub(in crate::store) fn expire_agents(
     )?.iter().map(|row| col::<&str>(row, 0)?.parse().map_err(invalid)).collect::<Result<Vec<_>>>()?;
     for &id in &ids {
         let agent = disable(m, id, Some(ReleaseDetail::Expired))?;
-        if agent.kind != AgentKind::Human
-            && m.c.flag(
-                "SELECT EXISTS(SELECT 1 FROM @.items WHERE waiting_on=$1)",
-                &[&id.to_string()],
-            )?
-        {
-            return Err(deferred("mark expired waits"));
-        }
         for board in members::agent_boards(&mut m.c, id, false)? {
             members::remove_membership(m, board, AgentRef::from(&agent), false, false)?;
+        }
+        if agent.kind != AgentKind::Human {
+            items::mark_expired_waits(m, id)?;
         }
     }
     Ok(ids)

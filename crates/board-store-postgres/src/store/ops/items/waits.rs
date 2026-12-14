@@ -482,3 +482,52 @@ pub(in crate::store) fn answer_wait(
         comment_count: added.comment_count,
     })
 }
+
+fn json_refused(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::String(text) => refused_text(text),
+        serde_json::Value::Array(values) => values.iter().any(json_refused),
+        serde_json::Value::Object(map) => {
+            map.iter().any(|(k, v)| refused_text(k) || json_refused(v))
+        }
+        _ => false,
+    }
+}
+
+/// Writes one `target_expired` event for each active wait on an expired
+/// agent, in the order the waits began, from the stored cards: the cards,
+/// their versions and their waits do not change. A wait whose card does
+/// not read, or whose text a new wait refuses, gets no event.
+pub(in crate::store) fn mark_expired_waits(
+    m: &mut Mutation<'_, '_>,
+    agent: board_core::AgentId,
+) -> Result<()> {
+    let rows = m.c.rows(
+        "SELECT i.card,b.slug FROM @.items i JOIN @.boards b ON b.id=i.board_id \
+         WHERE i.waiting_on=$1 ORDER BY i.waiting_since,i.id",
+        &[&agent.to_string()],
+    )?;
+    for row in rows {
+        let Ok(card) = crate::store::db::decode::<ItemCard>(col(&row, 0)?) else {
+            continue;
+        };
+        let Some(wait) = snapshot(&card).filter(|w| w.agent.id == agent) else {
+            continue;
+        };
+        let json = serde_json::to_value(&card).map_err(crate::store::db::json_error)?;
+        if wait_refused(&wait)
+            || json_refused(&json)
+            || refused_text(col(&row, 1)?)
+            || refused_text(m.ctx.actor.name())
+        {
+            continue;
+        }
+        #[rustfmt::skip]
+        let change = ItemChange::WaitingOn {
+            from: Some(wait.clone()), to: Some(wait), comment: None, answers: None, reactivated: false,
+            target_expired: true,
+        };
+        emit(m, card.board_id, card.id, wait_event(&card, change))?;
+    }
+    Ok(())
+}

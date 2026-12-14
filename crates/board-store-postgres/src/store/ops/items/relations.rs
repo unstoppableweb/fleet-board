@@ -155,6 +155,24 @@ impl Grants {
     }
 }
 
+/// A conflict that names `item`. A hosted caller outside the item's board
+/// sees a missing item.
+pub(super) fn conflict(
+    m: &mut Mutation<'_, '_>,
+    item: ItemId,
+    reason: ConflictReason,
+) -> Result<StoreError> {
+    if let Some(agent) = m.ctx.actor.id().filter(|_| m.admin_grants_only)
+        && !m.ctx.actor.is_local_admin()
+    {
+        let board = load(&mut m.c, item, "item")?.card.board_id;
+        if !Grants::new(agent).holds(&mut m.c, board)? {
+            return Ok(StoreError::NotFound { what: "item" });
+        }
+    }
+    Ok(StoreError::Conflict(reason))
+}
+
 /// A hosted card names a canonical on a board of the member only.
 pub(super) fn redact<'a>(
     c: &mut Conn<'_, '_>,
@@ -514,9 +532,8 @@ pub(in crate::store) fn mark_duplicate(
     precondition(&duplicate.card, options.precondition)?;
     move_policy(m, &duplicate.card, false)?;
     if let Some((chained, _)) = canonical_of(&mut m.c, of)? {
-        return Err(StoreError::Conflict(ConflictReason::DuplicateChain {
-            canonical: chained,
-        }));
+        let reason = ConflictReason::DuplicateChain { canonical: chained };
+        return Err(conflict(m, chained, reason)?);
     }
     let old = canonical_of(&mut m.c, id)?;
     let old_id = old.as_ref().map(|(old, _)| *old);

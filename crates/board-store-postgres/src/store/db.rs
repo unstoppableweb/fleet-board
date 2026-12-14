@@ -403,6 +403,9 @@ pub(super) fn write_once<T: Serialize>(
                 params,
             )?;
         }
+        if let Some((member, _)) = hosted {
+            hosted::project(&mut m.c, member, &mut value)?;
+        }
         Outcome {
             value,
             events: m.events,

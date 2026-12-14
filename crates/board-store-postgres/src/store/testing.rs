@@ -2389,3 +2389,114 @@ pub fn membership_and_watches_across_pools(new: NewFixture<'_>) -> TestResult {
         Ok(())
     })
 }
+
+/// A hosted history scan that stops past hidden events returns what it
+/// has and a private token. The token resumes past the hidden run to the
+/// older visible event, and serves only its member and read.
+pub fn hosted_scans_resume_past_hidden_events(new: NewFixture<'_>) -> TestResult {
+    let (_workspace, store) = workspace(new)?;
+    run(async {
+        let (owner, reader) = (
+            agent(&store, "scan-owner").await?,
+            agent(&store, "scan-reader-x").await?,
+        );
+        let (oid, rid) = (
+            owner.actor.id().ok_or("id")?,
+            reader.actor.id().ok_or("id")?,
+        );
+        let a = store
+            .create_board(&owner, board("scan-a")?)
+            .await?
+            .value
+            .board
+            .id;
+        let c = store
+            .create_board(&owner, board("scan-c")?)
+            .await?
+            .value
+            .board
+            .id;
+        store
+            .add_member(&owner, a, board_core::AgentLookup::Id(rid), None)
+            .await?;
+        let task = |board| -> Result<board_core::input::NewItem, Box<dyn Error>> {
+            let new = serde_json::json!({ "board": board, "kind": "task", "title": "t", "creator_level": "none" });
+            Ok(serde_json::from_value(new)?)
+        };
+        let item = store
+            .create_item(&owner, task(a)?, None)
+            .await?
+            .value
+            .item
+            .id;
+        for _ in 0..5 {
+            let other = store
+                .create_item(&owner, task(c)?, None)
+                .await?
+                .value
+                .item
+                .id;
+            store.relate_items(&owner, item, other).await?;
+        }
+        let read = |member, page: PageRequest| {
+            let scans = Arc::clone(&store.scans);
+            let scan = super::ops::items::Scan {
+                member,
+                scans,
+                stop: Instant::now(),
+            };
+            store.read(move |c, s| {
+                super::ops::items::history(c, s, (item, None, true, Some(scan)), &page)
+            })
+        };
+        let (mut page, mut seen, mut stops) = (
+            PageRequest {
+                limit: 1,
+                after: None,
+            },
+            Vec::new(),
+            0,
+        );
+        loop {
+            let found = read(rid, page.clone()).await?;
+            seen.extend(found.items.iter().map(|e| e.body.kind()));
+            let Some(next) = found.next else { break };
+            if next.0.starts_with("\"scan:") {
+                stops += 1;
+                let other = read(
+                    oid,
+                    PageRequest {
+                        after: Some(next.clone()),
+                        ..page.clone()
+                    },
+                )
+                .await;
+                expect!(other, Err(StoreError::SnapshotRequired));
+            }
+            page.after = Some(next);
+        }
+        assert!(stops >= 2, "{stops}");
+        assert_eq!(seen, [board_core::EventKind::ItemCreated]);
+        let whole = store
+            .item_history_for_member(
+                item,
+                None,
+                PageRequest {
+                    limit: 1,
+                    after: None,
+                },
+                true,
+                rid,
+            )
+            .await?;
+        assert_eq!(
+            whole
+                .items
+                .iter()
+                .map(|e| e.body.kind())
+                .collect::<Vec<_>>(),
+            seen
+        );
+        Ok(())
+    })
+}

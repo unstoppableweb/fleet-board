@@ -14,13 +14,14 @@ mod write;
 pub(in crate::store) use board_move::move_item_board;
 pub(in crate::store) use relations::{mark_duplicate, relate_items, unrelate_items};
 pub(in crate::store) use waits::{
-    answer_wait, check_replay, clear_waiting, reactivate_wait, set_waiting, wait_read,
+    answer_wait, check_replay, clear_waiting, mark_expired_waits, reactivate_wait, set_waiting,
+    wait_read,
 };
 
 pub(in crate::store) use comments::{
     add_comment, change_subscribers, comment, comments, set_subscription_level,
 };
-pub(in crate::store) use history::{activity, history, mentions_of};
+pub(in crate::store) use history::{Scan, Scans, activity, history, mentions_of};
 pub(in crate::store) use owners::{
     claim_item, claim_next_task, heartbeat_item, move_item, release_item, set_owner,
 };

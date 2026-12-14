@@ -15,7 +15,8 @@ use board_store::{ForbiddenReason, StoreError};
 
 use super::{
     changed, counter, emit, emit_in, guard_duplicate, is_open, label_snapshot, load, member,
-    precondition, rank, snapshot, status, status_change, uses_board_admin, write::project_check,
+    precondition, rank, relations::transition_changes, snapshot, status, status_change,
+    uses_board_admin, write::project_check,
 };
 use crate::store::{
     Conn, Mutation, Result,
@@ -248,7 +249,8 @@ pub(in crate::store) fn move_item_board(
             None => key_holder(&mut m.c, (source.id, key, id), false)?,
         };
         if let Some(item) = holder {
-            return Err(StoreError::Conflict(ConflictReason::KeyExists { item }));
+            let reason = ConflictReason::KeyExists { item };
+            return Err(super::relations::conflict(m, item, reason)?);
         }
     }
     move_bytes(m, (id, source.id, to_board), quota)?;
@@ -349,6 +351,13 @@ pub(in crate::store) fn move_item_board(
         (_, StatusCategory::Done) => Some(m.ctx.now),
         _ => None,
     };
+    // A task that leaves the done category loses its duplicate relation.
+    let reopened = is_open(&mut m.c, to_status.id)? && !is_open(&mut m.c, before.card.status_id)?;
+    let unlinked = if reopened {
+        super::relations::clear_duplicate(m, &mut detail)?
+    } else {
+        None
+    };
     changed(m, &mut detail, true)?;
     let to = ItemBoardPosition {
         board_id: to_board,
@@ -383,7 +392,7 @@ pub(in crate::store) fn move_item_board(
             to: None,
         });
     }
-    let mut shared = Vec::new();
+    let mut shared = transition_changes(None, unlinked.as_ref()).unwrap_or_default();
     if before.card.estimate != detail.card.estimate {
         shared.push(ItemChange::Estimate {
             from: before.card.estimate,

@@ -527,9 +527,9 @@ impl Store for PgStore {
     #[rustfmt::skip]    async fn item_history_since(&self, item: ItemId, since: Option<ActivitySince>, page: PageRequest) -> Result<Page<Event>> { self.read(move |c, store| items::history(c, store, (item, since, false, None), &page)).await }
     #[rustfmt::skip]    async fn item_history_newest_first(&self, item: ItemId, since: Option<ActivitySince>, page: PageRequest) -> Result<Page<Event>> { self.read(move |c, store| items::history(c, store, (item, since, true, None), &page)).await }
     // Hosted event reads have the page budget, as in the SQLite store.
-    #[rustfmt::skip]    async fn item_history_for_member(&self, item: ItemId, since: Option<ActivitySince>, page: PageRequest, newest_first: bool, member: AgentId) -> Result<Page<Event>> { let budget = Duration::from_millis(board_core::limits::QUERY_PAGE_BUDGET_MS); self.lease(Some(budget), move |c, store| items::history(c, store, (item, since, newest_first, Some(member)), &page)).await }
+    #[rustfmt::skip]    async fn item_history_for_member(&self, item: ItemId, since: Option<ActivitySince>, page: PageRequest, newest_first: bool, member: AgentId) -> Result<Page<Event>> { let (budget, scan) = self.scan(member); self.lease(Some(budget), move |c, store| items::history(c, store, (item, since, newest_first, Some(scan)), &page)).await }
     #[rustfmt::skip]    async fn activity(&self, query: ActivityQuery, page: PageRequest) -> Result<Page<Event>> { self.read(move |c, store| items::activity(c, store, (query, None), &page)).await }
-    #[rustfmt::skip]    async fn activity_for_member(&self, query: ActivityQuery, page: PageRequest, member: AgentId) -> Result<Page<Event>> { let budget = Duration::from_millis(board_core::limits::QUERY_PAGE_BUDGET_MS); self.lease(Some(budget), move |c, store| items::activity(c, store, (query, Some(member)), &page)).await }
+    #[rustfmt::skip]    async fn activity_for_member(&self, query: ActivityQuery, page: PageRequest, member: AgentId) -> Result<Page<Event>> { let (budget, scan) = self.scan(member); self.lease(Some(budget), move |c, store| items::activity(c, store, (query, Some(scan)), &page)).await }
     #[rustfmt::skip]    async fn mentions_of(&self, agent: AgentId, page: PageRequest) -> Result<Page<MentionListItem>> { self.read(move |c, store| items::mentions_of(c, store, (agent, None), &page)).await }
     // A hosted mention read groups and orders the agent's mentions before
     // its limit, so it has the page budget too.
@@ -640,4 +640,22 @@ fn touch_once(
         inbox_cursor: None,
         replayed: false,
     })
+}
+
+impl PgStore {
+    /// The page budget of a hosted event read and its scan: a scan past
+    /// hidden events returns what it has at half of the budget.
+    fn scan(&self, member: board_core::AgentId) -> (Duration, items::Scan) {
+        let budget = Duration::from_millis(board_core::limits::QUERY_PAGE_BUDGET_MS);
+        let stop = std::time::Instant::now() + budget / 2;
+        let scans = Arc::clone(&self.scans);
+        (
+            budget,
+            items::Scan {
+                member,
+                scans,
+                stop,
+            },
+        )
+    }
 }
