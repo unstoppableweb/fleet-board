@@ -19735,14 +19735,14 @@ async fn wait_marker_notice_is_frozen_without_the_item_title() -> TestResult {
     };
     store.expire_agents(&sweep, 10).await?;
 
-    let waiting_on = |agent, topic| {
+    let waiting_on = |agent| {
         let store = &store;
         async move {
             store
                 .list_inbox(
                     agent,
                     board_store::InboxFilter {
-                        topic: Some(topic),
+                        topic: Some(board_core::Topic::WaitingOn),
                         ..board_store::InboxFilter::default()
                     },
                     PageRequest::first(),
@@ -19751,7 +19751,7 @@ async fn wait_marker_notice_is_frozen_without_the_item_title() -> TestResult {
                 .map(|page| page.items)
         }
     };
-    let marker_notice = waiting_on(asker.id, board_core::Topic::WaitingOn).await?;
+    let marker_notice = waiting_on(asker.id).await?;
     assert_eq!(marker_notice.len(), 1);
     let marker_seq = marker_notice[0]
         .reference
@@ -19761,7 +19761,7 @@ async fn wait_marker_notice_is_frozen_without_the_item_title() -> TestResult {
         marker_notice[0].reference.as_ref().and_then(|r| r.item),
         Some(item.id)
     );
-    let ordinary_notice = waiting_on(target.id, board_core::Topic::WaitRequested).await?;
+    let ordinary_notice = waiting_on(target.id).await?;
     assert_eq!(ordinary_notice.len(), 1);
     let ordinary_seq = ordinary_notice[0]
         .reference
@@ -19777,7 +19777,7 @@ async fn wait_marker_notice_is_frozen_without_the_item_title() -> TestResult {
     )?);
     assert!(!test_support::hides_item_title(
         &conn,
-        Some(board_core::Topic::WaitRequested),
+        waiting_on_topic,
         ordinary_seq
     )?);
     assert!(!test_support::hides_item_title(
