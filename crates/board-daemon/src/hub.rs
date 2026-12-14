@@ -1846,4 +1846,45 @@ mod tests {
         drop(subscription);
         assert_eq!(hub.subscribers(), 0);
     }
+
+    #[tokio::test]
+    async fn a_store_without_resolve_items_omits_the_feature() {
+        use board_core::{ActorRef, AgentId, AgentName, AgentRef, TokenDigest};
+        use board_protocol::{
+            ErrorCode, feature,
+            rpc::{Request, RequestBody, RequestMeta, ResolveItemsParams},
+        };
+        let meta = || crate::DaemonMeta {
+            version: "0.1.0".into(),
+            build: "test".into(),
+            pid: 1,
+            started_at: Timestamp(1),
+            http_url: None,
+            fleet_bin: None,
+        };
+        let stub = crate::Board::new(Arc::new(TestStore::new()), meta());
+        assert!(!stub.manifest().has_feature(feature::ITEM_RESOLVE_REFS));
+        assert!(!stub.manifest().has_method("resolve_items"));
+        let req = Request {
+            body: RequestBody::ResolveItems(ResolveItemsParams {
+                refs: vec!["ops#1".into()],
+            }),
+            meta: RequestMeta::default(),
+        };
+        let caller = ActorRef::Agent {
+            agent: AgentRef {
+                id: AgentId::new(),
+                name: AgentName::parse("caller").expect("name"),
+                presence: None,
+            },
+            token_digest: TokenDigest::new([1; 32]),
+        };
+        let err = stub.dispatch(req, &caller).await.expect_err("unsupported");
+        assert_eq!(err.code, ErrorCode::Unsupported);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = board_store_sqlite::SqliteStore::open(&dir.path().join("board.db")).expect("db");
+        let full = crate::Board::new(Arc::new(db), meta());
+        assert!(full.manifest().has_feature(feature::ITEM_RESOLVE_REFS));
+        assert!(full.manifest().has_method("resolve_items"));
+    }
 }

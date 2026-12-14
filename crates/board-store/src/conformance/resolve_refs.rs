@@ -100,8 +100,21 @@ pub async fn resolve_items_contract(store: Arc<dyn Store>) -> CaseResult {
     let deleted = make_item(&store, home.board.id, None, "Deleted task", 5)
         .await?
         .item;
-    let moving = make_item(&store, home.board.id, None, "Moved task", 6)
+    let moving = store
+        .create_item(
+            &actor,
+            item_input(
+                home.board.id,
+                None,
+                "Moved task",
+                Position::Bottom,
+                None,
+                Some("moved-key"),
+            )?,
+            Some(Fingerprint::from_bytes([122; 32])),
+        )
         .await?
+        .value
         .item;
     let on_renamed = make_item(&store, renamed.board.id, None, "Renamed board task", 7)
         .await?
@@ -140,6 +153,7 @@ pub async fn resolve_items_contract(store: Arc<dyn Store>) -> CaseResult {
     let task_id_ref = task.id.to_string();
     let project_id = project.id.to_string();
     let moved_former = format!("{home_slug}#{}", moving.number);
+    let moved_former_key = format!("{home_slug}/moved-key");
     let moved_current = format!("{}#{}", target.board.slug, moved.number);
     let moved_id_ref = moved.id.to_string();
     let task_key = format!("{home_slug}/live-key");
@@ -151,6 +165,7 @@ pub async fn resolve_items_contract(store: Arc<dyn Store>) -> CaseResult {
         format!("{home_slug}#{}", deleted.number),
         deleted.id.to_string(),
         moved_former.clone(),
+        moved_former_key.clone(),
         format!("{home_slug}#999"),
         "resolve-nowhere#1".to_owned(),
         "not a ref".to_owned(),
@@ -185,6 +200,12 @@ pub async fn resolve_items_contract(store: Arc<dyn Store>) -> CaseResult {
         &target.board.slug,
         category(&target, ItemKind::Task, moved.status_id)?,
     );
+    let moved_former_key_expected = expected(
+        &moved_former_key,
+        &moved,
+        &target.board.slug,
+        category(&target, ItemKind::Task, moved.status_id)?,
+    );
     let task_key_expected = expected(
         &task_key,
         &task,
@@ -205,6 +226,7 @@ pub async fn resolve_items_contract(store: Arc<dyn Store>) -> CaseResult {
             // The former number names the moved task, with its current
             // board and number.
             moved_former_expected.clone(),
+            moved_former_key_expected.clone(),
             task_key_expected.clone(),
             renamed_former_expected,
         ]
@@ -224,6 +246,7 @@ pub async fn resolve_items_contract(store: Arc<dyn Store>) -> CaseResult {
         project_id.clone(),
         task_key,
         moved_former,
+        moved_former_key,
         moved_current.clone(),
         moved_id_ref.clone(),
         renamed_former,
@@ -290,6 +313,7 @@ pub async fn resolve_items_contract(store: Arc<dyn Store>) -> CaseResult {
             project_expected,
             task_key_expected,
             moved_former_expected,
+            moved_former_key_expected,
             moved_current_expected.clone(),
             moved_id_expected.clone(),
         ]
@@ -306,6 +330,10 @@ pub async fn resolve_items_contract(store: Arc<dyn Store>) -> CaseResult {
         vec![moved_current_expected, moved_id_expected]
     );
 
+    assert!(matches!(
+        store.resolve_items(&[], None).await,
+        Err(StoreError::Invalid(_))
+    ));
     let too_many = vec![task_number; limits::MAX_RESOLVE_REFS + 1];
     assert!(
         matches!(

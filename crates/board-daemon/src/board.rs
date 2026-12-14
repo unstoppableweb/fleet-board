@@ -883,6 +883,12 @@ impl Board {
                 .features
                 .push(feature::BOARD_JOIN_REQUIRES_GRANT.to_owned());
         }
+        if !self.store.supports_resolve_items() {
+            manifest
+                .features
+                .retain(|name| *name != feature::ITEM_RESOLVE_REFS);
+            manifest.methods.retain(|name| name != "resolve_items");
+        }
         manifest
     }
 
@@ -3367,20 +3373,15 @@ impl Board {
             // enforces hosted board membership when scoped, and the transport
             // re-checks the credential before it answers.
             RequestBody::ResolveItems(params) => {
+                if !self.store.supports_resolve_items() {
+                    return Err(ApiError::unsupported(
+                        "resolve_items is not supported by this store",
+                    ));
+                }
                 if params.refs.is_empty() || params.refs.len() > limits::MAX_RESOLVE_REFS {
                     return Err(ApiError::invalid_request(format!(
                         "resolve_items takes 1 to {} references",
                         limits::MAX_RESOLVE_REFS
-                    )));
-                }
-                if params
-                    .refs
-                    .iter()
-                    .any(|reference| reference.len() > limits::MAX_ITEM_REF_BYTES)
-                {
-                    return Err(ApiError::invalid_request(format!(
-                        "an item reference is longer than {} bytes",
-                        limits::MAX_ITEM_REF_BYTES
                     )));
                 }
                 let member = self.hosted_read_member(&ctx.actor);

@@ -130,11 +130,32 @@ fn item_reference_board(
     reference: &BoardRef,
     member: Option<AgentId>,
 ) -> Result<BoardId> {
-    let board = resolve_board(conn, reference)?;
-    if let Some(member) = member {
-        db::require_board_member(conn, board, member)?;
-    }
-    Ok(board)
+    let Some(member) = member else {
+        return resolve_board(conn, reference);
+    };
+    let (sql, key) = match reference {
+        BoardRef::Id(id) => (
+            "SELECT b.id FROM boards b JOIN board_members m ON m.board_id=b.id AND m.agent_id=?2 WHERE b.id=?1",
+            id.to_string(),
+        ),
+        BoardRef::Slug(slug) => (
+            "SELECT COALESCE(\
+             (SELECT b.id FROM boards b JOIN board_members m ON m.board_id=b.id AND m.agent_id=?2 WHERE b.slug=?1),\
+             (SELECT a.board_id FROM board_aliases a JOIN board_members m ON m.board_id=a.board_id AND m.agent_id=?2 WHERE a.slug=?1))",
+            slug.to_string(),
+        ),
+    };
+    let value: Option<String> = conn
+        .query_row(sql, rusqlite::params![key, member.to_string()], |r| {
+            r.get(0)
+        })
+        .optional()
+        .map_err(db::error)?
+        .flatten();
+    value
+        .ok_or(StoreError::NotFound { what: "board" })?
+        .parse()
+        .map_err(db::invalid)
 }
 
 fn item_lookup(conn: &Connection, reference: &ItemRef, member: Option<AgentId>) -> Result<ItemId> {
@@ -196,16 +217,23 @@ pub(crate) fn resolve_items(
     store: StoreId,
     refs: &[String],
     member: Option<AgentId>,
+    #[cfg(feature = "test-support")] mut probe: Option<Arc<dyn Fn() + Send + Sync>>,
 ) -> Result<Snapshot<Vec<ResolvedRef>>> {
-    if refs.len() > board_core::limits::MAX_RESOLVE_REFS {
+    if refs.is_empty() || refs.len() > board_core::limits::MAX_RESOLVE_REFS {
         return Err(StoreError::Invalid(format!(
-            "resolve_items takes at most {} references",
+            "resolve_items takes 1 to {} references",
             board_core::limits::MAX_RESOLVE_REFS
         )));
     }
     let mut seen = HashSet::with_capacity(refs.len());
     let mut items = Vec::with_capacity(refs.len());
     for raw in refs {
+        #[cfg(feature = "test-support")]
+        if !seen.is_empty()
+            && let Some(fire) = probe.take()
+        {
+            fire();
+        }
         if !seen.insert(raw.as_str()) {
             continue;
         }
@@ -246,32 +274,39 @@ pub(crate) fn resolve_items(
 /// The display data of a live item, or `None` when no item has `id` or
 /// `member` does not belong to the item's current board.
 fn ref_item(conn: &Connection, id: ItemId, member: Option<AgentId>) -> Result<Option<RefItem>> {
-    let row: Option<(String, String, String)> = conn
+    let row = conn
         .query_row(
-            "SELECT i.card,s.category,b.slug FROM items i \
+            "SELECT i.board_id,b.slug,i.number,i.kind,i.title,s.category \
+             FROM items i \
              JOIN statuses s ON s.id=i.status_id \
-             JOIN boards b ON b.id=i.board_id WHERE i.id=?1",
-            [id.to_string()],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+             JOIN boards b ON b.id=i.board_id \
+             WHERE i.id=?1 \
+               AND (?2 IS NULL OR EXISTS(\
+                 SELECT 1 FROM board_members m WHERE m.board_id=i.board_id AND m.agent_id=?2))",
+            rusqlite::params![id.to_string(), member.as_ref().map(ToString::to_string)],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                ))
+            },
         )
         .optional()
         .map_err(db::error)?;
-    let Some((card, category, slug)) = row else {
+    let Some((board_id, slug, number, kind, title, category)) = row else {
         return Ok(None);
     };
-    let card: ItemCard = db::decode(&card)?;
-    if let Some(member) = member
-        && !db::is_board_member(conn, card.board_id, member)?
-    {
-        return Ok(None);
-    }
     Ok(Some(RefItem {
-        id: card.id,
-        board_id: card.board_id,
+        id,
+        board_id: board_id.parse().map_err(db::invalid)?,
         board_slug: slug.parse::<BoardSlug>().map_err(db::invalid)?,
-        number: card.number,
-        kind: card.kind,
-        title: card.title,
+        number: u64::try_from(number).map_err(db::invalid)?,
+        kind: serde_json::from_value(serde_json::Value::String(kind)).map_err(db::json_error)?,
+        title: board_core::ItemTitle::parse(&title).map_err(db::invalid)?,
         status_category: serde_json::from_value(serde_json::Value::String(category))
             .map_err(db::json_error)?,
     }))

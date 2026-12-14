@@ -165,9 +165,6 @@ pub const MAX_PRESENCE_FILTER_STATES: usize = 16;
 pub const MAX_GET_PRESENCE_AGENTS: usize = 200;
 /// Most item references in one `resolve_items` request.
 pub const MAX_RESOLVE_REFS: usize = 100;
-/// Longest item reference that `resolve_items` accepts, in bytes. The longest
-/// valid form, `<board slug>/<key>`, is 169 bytes.
-pub const MAX_ITEM_REF_BYTES: usize = 256;
 /// Maximum attachments associated with one comment.
 pub const ATTACHMENTS_PER_COMMENT: u64 = 20;
 /// Default maximum size of one attachment, in bytes.

@@ -1670,11 +1670,11 @@ cards, the `heartbeat_item` method, the `owner_activity` event, and the
 optional `stale_for_secs`, `owner_state` and `sort` (`rank` or `activity`)
 parameters of `list_items` and `find_items` (§7 "Owner liveness").
 
-The manifest feature `item.resolve_refs` announces `resolve_items`, which the
-web UI uses for inline task-reference chips. Params `{ refs }`: 1 to 100
-strings, each at most 256 bytes, in the forms that `get_item` takes (an item
-id, `<board>#<number>`, `<board>/<key>`, with former board slugs and a moved
-item's former number or key). Zero refs, more than 100, or a longer ref is
+The manifest feature `item.resolve_refs` announces `resolve_items` when the
+store implements it. The method is meant for inline task-reference chips in
+the web UI. No client calls it. Params `{ refs }`: 1 to 100 strings in the
+forms `get_item` takes (item id, `<board>#<number>`, `<board>/<key>`, former
+board slugs, a moved item's former number or key). Zero refs or over 100 is
 `invalid_request`. The result `{ items: [{ ref, item }], cursor }` comes from
 one read snapshot, in request order: `ref` is the string as sent, and `item`
 is `{ id, board_id, board_slug, number, kind, title, status_category }`, the

@@ -754,6 +754,11 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         false
     }
 
+    /// Reports whether this store implements [`Store::resolve_items`].
+    fn supports_resolve_items(&self) -> bool {
+        false
+    }
+
     /// Configures the policy for this store before serving requests.
     /// The store must check the caller's role in the write transaction.
     ///
@@ -1205,8 +1210,8 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
     /// `member`, matching [`Store::get_item_for_member`]. Unreadable items
     /// and aliases are left out exactly like unknown ones.
     ///
-    /// More than [`board_core::limits::MAX_RESOLVE_REFS`] references is
-    /// `Invalid`.
+    /// An empty slice or more than [`board_core::limits::MAX_RESOLVE_REFS`]
+    /// references is `Invalid`.
     async fn resolve_items(
         &self,
         refs: &[String],

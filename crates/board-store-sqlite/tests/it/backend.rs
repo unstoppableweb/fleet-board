@@ -20573,3 +20573,115 @@ async fn hosted_keyed_retry_checks_expiry_at_the_store_clock() -> TestResult {
     board_store::conformance::write_time_expiry_contract((store, clock)).await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn an_unreadable_item_is_omitted_like_a_missing_one() -> TestResult {
+    let ScopedReadFixture { dir, store, admin } = ScopedReadFixture::new().await?;
+    let vis_b = scoped_fixture_board(&store, &admin, "visible").await?;
+    let hid_b = scoped_fixture_board(&store, &admin, "hidden").await?;
+    let viewer = fixture_actor(&store, "scoped-viewer", 20, 10)
+        .await?
+        .id()
+        .ok_or("viewer")?;
+    store
+        .add_member(&admin, vis_b, board_core::AgentLookup::Id(viewer), None)
+        .await?;
+    let vis = store
+        .create_item(&admin, task_input(vis_b, "V")?, None)
+        .await?
+        .value
+        .item;
+    let hid = store
+        .create_item(&admin, task_input(hid_b, "H")?, None)
+        .await?
+        .value
+        .item;
+    // Stored JSON on the ungranted board and item does not decode; the batch
+    // omits the item.
+    Connection::open(dir.path().join("board.db"))?.execute_batch(&format!(
+        "UPDATE items SET card='{{bad' WHERE id='{}';\
+         UPDATE boards SET data='{{bad' WHERE id='{hid_b}';",
+        hid.id
+    ))?;
+    let vis_ref = format!("visible#{}", vis.number);
+    let refs = [
+        hid.id.to_string(),
+        format!("hidden#{}", hid.number),
+        format!("{hid_b}#{}", hid.number),
+        vis_ref.clone(),
+    ];
+    let out = store.resolve_items(&refs, Some(viewer)).await?.value;
+    assert_eq!(out.len(), 1);
+    assert_eq!(
+        (out[0].reference.as_str(), out[0].item.id),
+        (vis_ref.as_str(), vis.id)
+    );
+    store.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_empty_or_oversized_batch_is_refused() -> TestResult {
+    let ScopedReadFixture {
+        dir: _dir, store, ..
+    } = ScopedReadFixture::new().await?;
+    let over = vec!["ops#1".to_owned(); board_core::limits::MAX_RESOLVE_REFS + 1];
+    for batch in [&[][..], &over[..]] {
+        let res = store.resolve_items(batch, None).await;
+        assert!(matches!(res, Err(StoreError::Invalid(_))));
+    }
+    store.close().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_move_between_two_lookups_keeps_one_snapshot() -> TestResult {
+    use std::time::Duration;
+    let ScopedReadFixture {
+        dir: _dir,
+        store,
+        admin,
+    } = ScopedReadFixture::new().await?;
+    let src = scoped_fixture_board(&store, &admin, "snap-source").await?;
+    let dst = scoped_fixture_board(&store, &admin, "snap-target").await?;
+    let item = store
+        .create_item(&admin, task_input(src, "Snap")?, None)
+        .await?
+        .value
+        .item;
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+    let (go_tx, go_rx) = std::sync::mpsc::channel();
+    let hold = std::sync::Mutex::new(Some((ready_tx, go_rx)));
+    let probe: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        if let Ok(mut slot) = hold.lock()
+            && let Some((ready, go)) = slot.take()
+        {
+            let _ = ready.send(());
+            let _ = go.recv_timeout(Duration::from_secs(10));
+        }
+    });
+    let refs = [format!("snap-source#{}", item.number), item.id.to_string()];
+    let batch = test_support::interleave_member_read(probe, store.resolve_items(&refs, None));
+    let writer = async {
+        tokio::time::timeout(Duration::from_secs(2), ready_rx)
+            .await
+            .map_err(|_| "snapshot probe did not run")??;
+        let pre = Precondition::default();
+        let moved = store
+            .move_item_board(&admin, item.id, dst, None, None, None, pre, u64::MAX)
+            .await?;
+        go_tx.send(())?;
+        Ok::<_, Box<dyn std::error::Error>>(moved.cursor)
+    };
+    let (resolved, move_cursor) = tokio::join!(batch, writer);
+    let (resolved, move_cursor) = (resolved?, move_cursor?);
+    assert_eq!(resolved.value.len(), 2);
+    for e in &resolved.value {
+        assert_eq!(e.item.board_id, src);
+        assert_eq!(e.item.board_slug.as_str(), "snap-source");
+        assert_eq!(e.item.number, item.number);
+    }
+    assert!(resolved.cursor.seq < move_cursor.seq);
+    store.close().await?;
+    Ok(())
+}

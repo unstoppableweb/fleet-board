@@ -5420,12 +5420,8 @@ async fn remaining_dispatch_methods_preserve_wire_shapes() -> TestResult {
             assert_eq!(items[0]["item"]["title"], "updated");
         }
     }
-    // `resolve_items` takes 1 to 100 refs, each at most 256 bytes.
-    for refs in [
-        Vec::new(),
-        vec!["ops#1".to_owned(); 101],
-        vec![format!("ops/{}", "k".repeat(253))],
-    ] {
+    // `resolve_items` takes 1 to 100 refs.
+    for refs in [Vec::new(), vec!["ops#1".to_owned(); 101]] {
         let (status, value) = h
             .rpc(json!({"method":"resolve_items","params":{"refs":refs}}))
             .await?;
@@ -6475,9 +6471,43 @@ async fn hosted_resolve_items_omits_ungranted_boards_and_aliases() -> TestResult
     assert!(!swapped.to_string().contains("visible"), "{swapped}");
 
     // Hosted TCP rejects unauthenticated calls.
-    let (status, unauth) = h.rpc_as(true, None, batch).await?;
+    let (status, unauth) = h.rpc_as(true, None, batch.clone()).await?;
     assert_eq!(status, StatusCode::UNAUTHORIZED, "{unauth}");
     assert_eq!(unauth["error"]["code"], "unauthorized", "{unauth}");
+
+    // Hosted local administrator resolves items across all boards.
+    let admin_reply = h.fixture_ok(None, batch).await?;
+    let admin_items = admin_reply["result"]["items"].as_array().ok_or("items")?;
+    let admin_refs: Vec<_> = admin_items
+        .iter()
+        .filter_map(|e| e["ref"].as_str())
+        .collect();
+    assert_eq!(
+        admin_refs,
+        vec![
+            "visible#1",
+            "visible#2",
+            "hidden#1",
+            moved_current.as_str(),
+            hidden_id.as_str(),
+            moved_id.as_str()
+        ]
+    );
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_malformed_reference_is_omitted_from_the_batch() -> TestResult {
+    let h = Harness::start().await?;
+    let _ = create_item(&h, "ops").await?;
+    let overlong = format!("ops/{}", "k".repeat(253));
+    let (status, reply) = h
+        .rpc(json!({"method":"resolve_items","params":{"refs":["ops#1","  ops#1  ","not a ref",overlong]}}))
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let items = reply["result"]["items"].as_array().ok_or("items")?;
+    let got: Vec<_> = items.iter().filter_map(|e| e["ref"].as_str()).collect();
+    assert_eq!(got, vec!["ops#1", "  ops#1  "], "{reply}");
     h.finish().await
 }
 

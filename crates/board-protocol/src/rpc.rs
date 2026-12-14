@@ -817,9 +817,9 @@ pub struct GetItemParams {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResolveItemsParams {
     /// 1 to 100 item references, each in a form that `get_item` takes (an
-    /// item id, `<board>#<number>` or `<board>/<key>`), each at most 256
-    /// bytes. A reference stays text here: one that does not parse is left
-    /// out of the result, not refused.
+    /// item id, `<board>#<number>` or `<board>/<key>`). A reference stays
+    /// text here: one that does not parse or is too long is left out of the
+    /// result, not refused.
     pub refs: Vec<String>,
 }
 
