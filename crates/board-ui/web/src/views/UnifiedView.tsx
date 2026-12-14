@@ -54,7 +54,7 @@ import { bridge, type View } from "./bridge";
 import { Entries } from "./entries";
 import { Card } from "./Card";
 import { minuteNow } from "./clock";
-import { OVERSCAN, PREFETCH, ROW, type BoardCtx } from "./context";
+import { OVERSCAN, PREFETCH, rowHeight, type BoardCtx } from "./context";
 import type { InboxUi } from "./Inbox";
 import { lazyPanel } from "./lazy";
 import { createMultiBoardPanelState, MultiBoardItemPanel, MultiBoardStream, readScopedBoard } from "./multiBoard";
@@ -629,7 +629,7 @@ function Unified(props: UnifiedViewProps & { boards: readonly BoardSummary[] }):
     if (!root) return;
     const detach = attachDnd({
       root,
-      row: ROW,
+      row: rowHeight,
       ids: (category) => columnOf.get(category as StatusCategory)?.() ?? [],
       statuses: () => UNIFIED_CATEGORIES,
       canDrag: (task) => {
@@ -1029,10 +1029,12 @@ function UnifiedColumn(props: {
     }
     return out;
   };
+  const [row, setRow] = createSignal(rowHeight());
   const range = createMemo(() => {
     const n = ids().length;
-    const start = Math.max(0, Math.floor(top() / ROW) - OVERSCAN);
-    const end = Math.min(n, Math.ceil((top() + height()) / ROW) + OVERSCAN);
+    const r = row();
+    const start = Math.max(0, Math.floor(top() / r) - OVERSCAN);
+    const end = Math.min(n, Math.ceil((top() + height()) / r) + OVERSCAN);
     return { start, end: Math.max(start, end) };
   });
   const pinned = createMemo(() => {
@@ -1072,8 +1074,12 @@ function UnifiedColumn(props: {
   onMount(() => {
     if (!scroll) return;
     const el = scroll;
-    setHeight(el.clientHeight || 800);
-    const observer = new ResizeObserver(() => setHeight(el.clientHeight));
+    const measure = (): void => {
+      setHeight(el.clientHeight || 800);
+      setRow(rowHeight());
+    };
+    measure();
+    const observer = new ResizeObserver(measure);
     observer.observe(el);
     onCleanup(() => observer.disconnect());
   });
@@ -1108,14 +1114,14 @@ function UnifiedColumn(props: {
         </Show>
       </header>
       <div class="column-scroll" data-scroll ref={scroll} onScroll={(e) => setTop(e.currentTarget.scrollTop)}>
-        <div class="column-space" data-space style={{ height: `${(ids().length + (hasMore() ? 1 : 0)) * ROW}px` }}>
+        <div class="column-space" data-space style={{ height: `${(ids().length + (hasMore() ? 1 : 0)) * row()}px` }}>
           <For each={visible()}>
             {(task, i) => (
-              <Show when={entryById().get(task)}>{(entry) => <Card id={task} top={rowOf(i()) * ROW} ctx={entry().ctx} />}</Show>
+              <Show when={entryById().get(task)}>{(entry) => <Card id={task} top={rowOf(i()) * row()} ctx={entry().ctx} />}</Show>
             )}
           </For>
           <Show when={hasMore()}>
-            <div class="column-more" style={{ transform: `translateY(${ids().length * ROW}px)` }}>
+            <div class="column-more" style={{ transform: `translateY(${ids().length * row()}px)` }}>
               <Show when={pageFailed()} fallback="Loading…">
                 <span class="column-error" role="alert" data-testid="page-error">
                   Could not load more tasks.{" "}

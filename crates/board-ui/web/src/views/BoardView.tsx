@@ -33,7 +33,7 @@ import { lazyPanel } from "./lazy";
 import { propertyPicker, propertyShortcuts } from "./properties";
 import { keyLabel, QUICK_OPEN, registerShortcut, shortcutKey } from "../ui/shortcuts";
 import { PresenceDot, type PresenceUi } from "./Presence";
-import { ROW, type BoardCtx } from "./context";
+import { rowHeight, type BoardCtx } from "./context";
 import { dismissOutside } from "../ui/dismiss";
 import { redactText, tokenTableSettled } from "../safeLinks";
 import { replaceAddress, setHash } from "../egress";
@@ -761,7 +761,7 @@ export function BoardView(props: {
     if (unavailable() || !root) return;
     const detach = attachDnd({
       root,
-      row: ROW,
+      row: rowHeight,
       ids: (status) => ctx.ids(status),
       statuses: () => shownStatuses().map((s) => s.id),
       // Moves need membership: a known non-member joins first.

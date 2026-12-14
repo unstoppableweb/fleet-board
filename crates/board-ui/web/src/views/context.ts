@@ -5,8 +5,12 @@ import type { View } from "./bridge";
 import type { PresenceUi } from "./Presence";
 import type { BoardSlugs } from "./boardSlugs";
 
-/** Height of one card row: the card (`--card-h` in styles/card.css) plus the 8 px gap between cards. */
+/** Height of one card row: `--card-h` (6.25rem) plus the 8 px gap (108 px at a 16 px root). */
 export const ROW = 108;
+export const rowHeight = (): number =>
+  typeof getComputedStyle === "undefined"
+    ? ROW
+    : Math.round((parseFloat(getComputedStyle(document.documentElement).fontSize) || 16) * 6.25) + 8;
 export const OVERSCAN = 6;
 /** Fetch the next page when the window is this many rows from the loaded end. */
 export const PREFETCH = 20;

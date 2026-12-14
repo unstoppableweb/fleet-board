@@ -3,7 +3,7 @@ import type { Status } from "../api/types";
 import { Card } from "./Card";
 import { redactText } from "../safeLinks";
 import { StatusGlyph } from "../ui/StatusGlyph";
-import { HEX, OVERSCAN, PREFETCH, ROW, type BoardCtx } from "./context";
+import { HEX, OVERSCAN, PREFETCH, rowHeight, type BoardCtx } from "./context";
 
 /** A windowed column: only the visible rows plus overscan are in the DOM. */
 export function Column(props: { status: Status; ctx: BoardCtx }): JSX.Element {
@@ -12,6 +12,7 @@ export function Column(props: { status: Status; ctx: BoardCtx }): JSX.Element {
   let scroll: HTMLDivElement | undefined;
   const [top, setTop] = createSignal(0);
   const [height, setHeight] = createSignal(800);
+  const [row, setRow] = createSignal(rowHeight());
 
   const ids = (): readonly string[] => ctx.ids(id());
   const length = (): number => ids().length;
@@ -34,8 +35,9 @@ export function Column(props: { status: Status; ctx: BoardCtx }): JSX.Element {
   };
   const range = createMemo(() => {
     const n = length();
-    const start = Math.max(0, Math.floor(top() / ROW) - OVERSCAN);
-    const end = Math.min(n, Math.ceil((top() + height()) / ROW) + OVERSCAN);
+    const r = row();
+    const start = Math.max(0, Math.floor(top() / r) - OVERSCAN);
+    const end = Math.min(n, Math.ceil((top() + height()) / r) + OVERSCAN);
     return { start, end: Math.max(start, end) };
   });
   // A dragged card stays rendered (and focused) even when the column scrolls
@@ -73,8 +75,12 @@ export function Column(props: { status: Status; ctx: BoardCtx }): JSX.Element {
   onMount(() => {
     if (!scroll) return;
     const el = scroll;
-    setHeight(el.clientHeight || 800);
-    const observer = new ResizeObserver(() => setHeight(el.clientHeight));
+    const measure = (): void => {
+      setHeight(el.clientHeight || 800);
+      setRow(rowHeight());
+    };
+    measure();
+    const observer = new ResizeObserver(measure);
     observer.observe(el);
     onCleanup(() => observer.disconnect());
   });
@@ -129,10 +135,10 @@ export function Column(props: { status: Status; ctx: BoardCtx }): JSX.Element {
         data-scroll
         data-stale={stale() ? "true" : "false"}
         ref={scroll} onScroll={(e) => setTop(e.currentTarget.scrollTop)}>
-        <div class="column-space" data-space style={{ height: `${(length() + (more() ? 1 : 0)) * ROW}px` }}>
-          <For each={visible()}>{(task, i) => <Card id={task} top={rowOf(i()) * ROW} ctx={ctx} />}</For>
+        <div class="column-space" data-space style={{ height: `${(length() + (more() ? 1 : 0)) * row()}px` }}>
+          <For each={visible()}>{(task, i) => <Card id={task} top={rowOf(i()) * row()} ctx={ctx} />}</For>
           <Show when={more()}>
-            <div class="column-more" style={{ transform: `translateY(${length() * ROW}px)` }}>
+            <div class="column-more" style={{ transform: `translateY(${length() * row()}px)` }}>
               <Show when={failed()} fallback="Loading…">
                 <span class="column-error" role="alert" data-testid="page-error">
                   Could not load more {noun()}.{" "}
