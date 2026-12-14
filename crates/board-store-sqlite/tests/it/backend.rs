@@ -1295,6 +1295,35 @@ async fn retrying_row(
     Ok(row)
 }
 
+/// Rewrites a retrying batch into a Fleet summary comment batch so retry-path
+/// message reads run on its claim.
+fn fleet_comment_batch(
+    conn: &Connection,
+    row: &DeliveryRow,
+) -> TestResult<board_store::DeliveryBatch> {
+    let mut batch = row.claimed.clone();
+    batch.channel.registration = board_core::DeliveryChannelRegistration::Fleet {
+        session: "ses_test".into(),
+        fleet_home: None,
+        wake: vec![board_core::FleetSessionState::Idle],
+        content: board_core::DeliveryContent::Summary,
+        format_json: false,
+        quiet_secs: 0,
+        escalate_to: None,
+    };
+    batch.payload.messages[0].topic = Some(board_core::Topic::Comment);
+    batch.payload.summary = Some(board_core::DeliverySummary {
+        preamble: "frame".into(),
+        subject: None,
+        body_excerpt: "old".into(),
+    });
+    conn.execute(
+        "UPDATE deliveries SET batch_data=? WHERE batch_key=? AND batch_data IS NOT NULL",
+        params![serde_json::to_string(&batch)?, row.batch],
+    )?;
+    Ok(batch)
+}
+
 /// A claim that finds a damaged head channel skips it for this call and goes
 /// on in `seq` order: the other channels claim in the same call, the damaged
 /// rows stay as they were, and a call with nothing else due is not an error.
@@ -1315,6 +1344,11 @@ async fn a_claim_skips_a_damaged_head_channel_and_keeps_the_order_of_the_others(
         "negative failing_ms",
         "a text failing_ms",
         "retrying without batch key",
+        "pending with batch key",
+        "fleet comment excerpt message decode",
+        "hosted scope summary message decode",
+        "hosted scope item decode",
+        "hosted scope wait event json",
     ]
     .into_iter()
     .enumerate()
@@ -1325,28 +1359,89 @@ async fn a_claim_skips_a_damaged_head_channel_and_keeps_the_order_of_the_others(
         let first = retrying_row(&store, "claim-good-a", 82).await?;
         let second = retrying_row(&store, "claim-good-b", 83).await?;
         let conn = Connection::open(&path)?;
-        let damage = match name {
-            "undecodable" => "batch_data='{not json'".to_owned(),
-            "missing" => "batch_data=NULL".to_owned(),
-            "another attempt" => "batch_data=json_set(batch_data,'$.attempt',9)".to_owned(),
-            "another recipient" => format!(
-                "batch_data=json_set(batch_data,'$.payload.agent.id','{}')",
-                first.agent
-            ),
-            "another channel" => format!(
-                "batch_data=json_set(batch_data,'$.channel.id','{}')",
-                first.claimed.channel.id
-            ),
-            "a text attempt" => "attempt='x'".to_owned(),
-            "negative failing_ms" => "failing_ms=-1".to_owned(),
-            "a text failing_ms" => "failing_ms='x'".to_owned(),
-            "retrying without batch key" => "batch_key=NULL,batch_data=NULL".to_owned(),
-            _ => "batch_data=json_set(batch_data,'$.key','batch_elsewhere')".to_owned(),
-        };
-        conn.execute(
-            &format!("UPDATE deliveries SET {damage} WHERE batch_key=?"),
-            params![bad.batch],
-        )?;
+        if name == "fleet comment excerpt message decode" {
+            let batch = fleet_comment_batch(&conn, &bad)?;
+            conn.execute(
+                "UPDATE messages SET data='{not json' WHERE id=?",
+                params![batch.payload.messages[0].id.to_string()],
+            )?;
+        } else if name == "hosted scope summary message decode" {
+            store.set_admin_grants_only(true);
+            conn.execute(
+                "UPDATE deliveries SET batch_data=json_set(batch_data,'$.channel.content','summary') WHERE batch_key=? AND batch_data IS NOT NULL",
+                params![bad.batch],
+            )?;
+            conn.execute(
+                "UPDATE messages SET data=CAST(x'ff' AS BLOB) WHERE id=?",
+                params![bad.claimed.payload.messages[0].id.to_string()],
+            )?;
+        } else if matches!(
+            name,
+            "hosted scope item decode" | "hosted scope wait event json"
+        ) {
+            let admin = WriteCtx {
+                actor: test_actor(&store).await?,
+                now: Timestamp(11),
+                idempotency: None,
+                surface: None,
+            };
+            let board = scoped_fixture_board(&store, &admin, "scope").await?;
+            let item = store
+                .create_item(&admin, marker_new_item(board, "Scope target")?, None)
+                .await?;
+            store.set_admin_grants_only(true);
+            let mut batch = bad.claimed.clone();
+            batch.payload.messages[0].reference = Some(board_core::MessageRef {
+                board: Some(board),
+                item: Some(item.value.item.id),
+                seq: Some(item.cursor.seq),
+                ..board_core::MessageRef::default()
+            });
+            if name == "hosted scope item decode" {
+                conn.execute(
+                    "UPDATE items SET number='x' WHERE id=?",
+                    params![item.value.item.id.to_string()],
+                )?;
+            } else {
+                batch.payload.messages[0].topic = Some(board_core::Topic::WaitingOn);
+                conn.execute(
+                    "INSERT INTO board_members(board_id,agent_id,joined_at) VALUES(?,?,12)",
+                    params![board.to_string(), bad.agent.to_string()],
+                )?;
+                conn.execute(
+                    "UPDATE events SET kind='item_updated',data='{not json' WHERE seq=?",
+                    params![i64::try_from(item.cursor.seq.0)?],
+                )?;
+            }
+            conn.execute(
+                "UPDATE deliveries SET batch_data=? WHERE batch_key=? AND batch_data IS NOT NULL",
+                params![serde_json::to_string(&batch)?, bad.batch],
+            )?;
+        } else {
+            let damage = match name {
+                "undecodable" => "batch_data='{not json'".to_owned(),
+                "missing" => "batch_data=NULL".to_owned(),
+                "another attempt" => "batch_data=json_set(batch_data,'$.attempt',9)".to_owned(),
+                "another recipient" => format!(
+                    "batch_data=json_set(batch_data,'$.payload.agent.id','{}')",
+                    first.agent
+                ),
+                "another channel" => format!(
+                    "batch_data=json_set(batch_data,'$.channel.id','{}')",
+                    first.claimed.channel.id
+                ),
+                "a text attempt" => "attempt='x'".to_owned(),
+                "negative failing_ms" => "failing_ms=-1".to_owned(),
+                "a text failing_ms" => "failing_ms='x'".to_owned(),
+                "retrying without batch key" => "batch_key=NULL,batch_data=NULL".to_owned(),
+                "pending with batch key" => "state='pending'".to_owned(),
+                _ => "batch_data=json_set(batch_data,'$.key','batch_elsewhere')".to_owned(),
+            };
+            conn.execute(
+                &format!("UPDATE deliveries SET {damage} WHERE batch_key=?"),
+                params![bad.batch],
+            )?;
+        }
         let rows_of_bad = |conn: &Connection| -> Result<Vec<BadRow>, rusqlite::Error> {
             conn.prepare(
                     "SELECT state,quote(attempt),next_at,quote(batch_data),quote(failing_ms),quote(batch_key) FROM deliveries WHERE channel_id=?",
@@ -1623,6 +1718,24 @@ async fn a_claim_fails_when_a_write_of_the_store_fails() -> TestResult {
             .await
             .is_err(),
         "a failing write fails the claim"
+    );
+    store.close().await?;
+
+    // A real SQLite failure on a retry-path read is also a store failure, not
+    // a per-channel record skip.
+    let read_path = dir.path().join("claim-store-read-failure.db");
+    let store = SqliteStore::open(&read_path)?;
+    let bad = retrying_row(&store, "claim-bad-read", 83).await?;
+    let _good = retrying_row(&store, "claim-good-read", 84).await?;
+    let conn = Connection::open(&read_path)?;
+    fleet_comment_batch(&conn, &bad)?;
+    conn.execute_batch("PRAGMA foreign_keys=OFF; ALTER TABLE messages RENAME TO messages_gone;")?;
+    assert!(
+        store
+            .claim_delivery(Timestamp(20), &ChannelExclusion::new())
+            .await
+            .is_err(),
+        "a failing retry-path read fails the claim"
     );
     store.close().await?;
     Ok(())
