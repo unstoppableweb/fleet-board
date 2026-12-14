@@ -175,8 +175,15 @@ fn item_lookup(conn: &Connection, reference: &ItemRef, member: Option<AgentId>) 
             .query_row(
                 "SELECT COALESCE(\
                  (SELECT id FROM items WHERE board_id=?1 AND number=?2),\
-                 (SELECT item_id FROM item_aliases WHERE board_id=?1 AND number=?2))",
-                rusqlite::params![board.to_string(), number],
+                 (SELECT a.item_id FROM item_aliases a WHERE a.board_id=?1 AND a.number=?2 \
+                  AND (?3 IS NULL OR EXISTS(\
+                    SELECT 1 FROM items i JOIN board_members m ON m.board_id=i.board_id \
+                    WHERE i.id=a.item_id AND m.agent_id=?3))))",
+                rusqlite::params![
+                    board.to_string(),
+                    number,
+                    member.as_ref().map(ToString::to_string)
+                ],
                 |row| row.get(0),
             )
             .map_err(db::error)?;
@@ -191,8 +198,15 @@ fn item_lookup(conn: &Connection, reference: &ItemRef, member: Option<AgentId>) 
             .query_row(
                 "SELECT COALESCE(\
                  (SELECT id FROM items WHERE board_id=?1 AND key=?2),\
-                 (SELECT item_id FROM item_key_aliases WHERE board_id=?1 AND key=?2))",
-                rusqlite::params![board.to_string(), key.as_str()],
+                 (SELECT a.item_id FROM item_key_aliases a WHERE a.board_id=?1 AND a.key=?2 \
+                  AND (?3 IS NULL OR EXISTS(\
+                    SELECT 1 FROM items i JOIN board_members m ON m.board_id=i.board_id \
+                    WHERE i.id=a.item_id AND m.agent_id=?3))))",
+                rusqlite::params![
+                    board.to_string(),
+                    key.as_str(),
+                    member.as_ref().map(ToString::to_string)
+                ],
                 |row| row.get(0),
             )
             .map_err(db::error)?;

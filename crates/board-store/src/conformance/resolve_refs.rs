@@ -228,7 +228,7 @@ pub async fn resolve_items_contract(store: Arc<dyn Store>) -> CaseResult {
             moved_former_expected.clone(),
             moved_former_key_expected.clone(),
             task_key_expected.clone(),
-            renamed_former_expected,
+            renamed_former_expected.clone(),
         ]
     );
     assert_ne!(moved.board_id, moving.board_id);
@@ -249,7 +249,7 @@ pub async fn resolve_items_contract(store: Arc<dyn Store>) -> CaseResult {
         moved_former_key,
         moved_current.clone(),
         moved_id_ref.clone(),
-        renamed_former,
+        renamed_former.clone(),
         renamed_id_ref,
     ];
     assert!(
@@ -329,6 +329,15 @@ pub async fn resolve_items_contract(store: Arc<dyn Store>) -> CaseResult {
         target_only.value,
         vec![moved_current_expected, moved_id_expected]
     );
+
+    let former_slug_ref = std::slice::from_ref(&renamed_former);
+    let ungranted = store.resolve_items(former_slug_ref, Some(reader)).await?;
+    assert_eq!(ungranted.value, [] as [ResolvedRef; 0]);
+    store
+        .add_member(&actor, renamed.board.id, AgentLookup::Id(reader), None)
+        .await?;
+    let granted = store.resolve_items(former_slug_ref, Some(reader)).await?;
+    assert_eq!(granted.value, vec![renamed_former_expected]);
 
     assert!(matches!(
         store.resolve_items(&[], None).await,

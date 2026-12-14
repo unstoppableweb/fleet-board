@@ -6476,7 +6476,7 @@ async fn hosted_resolve_items_omits_ungranted_boards_and_aliases() -> TestResult
     assert_eq!(unauth["error"]["code"], "unauthorized", "{unauth}");
 
     // Hosted local administrator resolves items across all boards.
-    let admin_reply = h.fixture_ok(None, batch).await?;
+    let admin_reply = h.fixture_admin(batch).await?;
     let admin_items = admin_reply["result"]["items"].as_array().ok_or("items")?;
     let admin_refs: Vec<_> = admin_items
         .iter()
@@ -6499,15 +6499,18 @@ async fn hosted_resolve_items_omits_ungranted_boards_and_aliases() -> TestResult
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_malformed_reference_is_omitted_from_the_batch() -> TestResult {
     let h = Harness::start().await?;
-    let _ = create_item(&h, "ops").await?;
+    let item_id = create_item(&h, "ops").await?;
     let overlong = format!("ops/{}", "k".repeat(253));
+    let padded = format!("{}ops#1", " ".repeat(256));
+    let refs = json!(["ops#1", "  ops#1  ", "not a ref", overlong, padded]);
     let (status, reply) = h
-        .rpc(json!({"method":"resolve_items","params":{"refs":["ops#1","  ops#1  ","not a ref",overlong]}}))
+        .rpc(json!({"method":"resolve_items","params":{"refs":refs}}))
         .await?;
     assert_eq!(status, StatusCode::OK, "{reply}");
     let items = reply["result"]["items"].as_array().ok_or("items")?;
     let got: Vec<_> = items.iter().filter_map(|e| e["ref"].as_str()).collect();
-    assert_eq!(got, vec!["ops#1", "  ops#1  "], "{reply}");
+    assert_eq!(got, vec!["ops#1", "  ops#1  ", padded.as_str()]);
+    assert!(items.iter().all(|entry| entry["item"]["id"] == item_id));
     h.finish().await
 }
 

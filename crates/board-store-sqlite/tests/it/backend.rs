@@ -20621,15 +20621,97 @@ async fn an_unreadable_item_is_omitted_like_a_missing_one() -> TestResult {
 }
 
 #[tokio::test]
+async fn a_moved_item_alias_is_unreadable_without_destination_membership() -> TestResult {
+    use rusqlite::trace::{TraceEvent, TraceEventCodes};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let ScopedReadFixture {
+        dir: _dir,
+        store,
+        admin,
+    } = ScopedReadFixture::new().await?;
+    let source = scoped_fixture_board(&store, &admin, "alias-source").await?;
+    let target = scoped_fixture_board(&store, &admin, "alias-target").await?;
+    let viewer = fixture_actor(&store, "alias-viewer", 20, 10)
+        .await?
+        .id()
+        .ok_or("viewer")?;
+    store
+        .add_member(&admin, source, board_core::AgentLookup::Id(viewer), None)
+        .await?;
+    let mut input = task_input(source, "Moved task")?;
+    input.key = Some(ItemKey::parse("moved-key")?);
+    let item = store
+        .create_item(
+            &admin,
+            input,
+            Some(board_core::Fingerprint::from_bytes([1; 32])),
+        )
+        .await?
+        .value
+        .item;
+    store
+        .move_item_board(
+            &admin,
+            item.id,
+            target,
+            None,
+            None,
+            None,
+            Precondition::default(),
+            u64::MAX,
+        )
+        .await?;
+
+    let statements = Arc::new(AtomicUsize::new(0));
+    let trace_count = Arc::clone(&statements);
+    test_support::on_every_reader(&store, move |connection| {
+        let count = Arc::clone(&trace_count);
+        connection
+            .trace_v2(
+                TraceEventCodes::SQLITE_TRACE_STMT,
+                Some(move |_: TraceEvent<'_>| {
+                    count.fetch_add(1, Ordering::Relaxed);
+                }),
+            )
+            .map_err(|error| StoreError::Internal(error.to_string()))
+    })
+    .await?;
+    for (alias, missing) in [
+        (format!("alias-source#{}", item.number), "alias-source#999"),
+        ("alias-source/moved-key".to_owned(), "alias-source/absent"),
+    ] {
+        let mut counts = [0; 2];
+        for (reference, count) in [alias, missing.to_owned()].into_iter().zip(&mut counts) {
+            let batch = store.resolve_items(&[reference], Some(viewer)).await?;
+            assert_eq!(batch.value, [] as [board_core::ResolvedRef; 0]);
+            *count = statements.swap(0, Ordering::Relaxed);
+        }
+        assert!(counts[0] > 0);
+        assert_eq!(counts[0], counts[1]);
+    }
+    store.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn an_empty_or_oversized_batch_is_refused() -> TestResult {
+    use std::task::{Context, Poll, Waker};
+
     let ScopedReadFixture {
         dir: _dir, store, ..
     } = ScopedReadFixture::new().await?;
+    let permits = test_support::hold_read_permits(&store).await?;
+    let mut context = Context::from_waker(Waker::noop());
     let over = vec!["ops#1".to_owned(); board_core::limits::MAX_RESOLVE_REFS + 1];
     for batch in [&[][..], &over[..]] {
-        let res = store.resolve_items(batch, None).await;
-        assert!(matches!(res, Err(StoreError::Invalid(_))));
+        let mut read = store.resolve_items(batch, None);
+        assert!(matches!(
+            read.as_mut().poll(&mut context),
+            Poll::Ready(Err(StoreError::Invalid(_)))
+        ));
     }
+    drop(permits);
     store.close().await?;
     Ok(())
 }
