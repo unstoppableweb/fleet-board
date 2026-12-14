@@ -531,7 +531,9 @@ impl Store for PgStore {
     #[rustfmt::skip]    async fn activity(&self, query: ActivityQuery, page: PageRequest) -> Result<Page<Event>> { self.read(move |c, store| items::activity(c, store, (query, None), &page)).await }
     #[rustfmt::skip]    async fn activity_for_member(&self, query: ActivityQuery, page: PageRequest, member: AgentId) -> Result<Page<Event>> { let budget = Duration::from_millis(board_core::limits::QUERY_PAGE_BUDGET_MS); self.lease(Some(budget), move |c, store| items::activity(c, store, (query, Some(member)), &page)).await }
     #[rustfmt::skip]    async fn mentions_of(&self, agent: AgentId, page: PageRequest) -> Result<Page<MentionListItem>> { self.read(move |c, store| items::mentions_of(c, store, (agent, None), &page)).await }
-    #[rustfmt::skip]    async fn mentions_of_for_member(&self, agent: AgentId, page: PageRequest, member: AgentId) -> Result<Page<MentionListItem>> { self.read(move |c, store| items::mentions_of(c, store, (agent, Some(member)), &page)).await }
+    // A hosted mention read groups and orders the agent's mentions before
+    // its limit, so it has the page budget too.
+    #[rustfmt::skip]    async fn mentions_of_for_member(&self, agent: AgentId, page: PageRequest, member: AgentId) -> Result<Page<MentionListItem>> { let budget = Duration::from_millis(board_core::limits::QUERY_PAGE_BUDGET_MS); self.lease(Some(budget), move |c, store| items::mentions_of(c, store, (agent, Some(member)), &page)).await }
 
     // Cross-board moves are not in this backend.
     #[rustfmt::skip]    async fn move_item_board(&self, _ctx: &WriteCtx, _item: ItemId, _to_board: BoardId, _status: Option<StatusRef>, _project: Option<ProjectId>, _message: Option<StatusMessage>, _precondition: Precondition, _attachment_quota_bytes: u64) -> Result<Written<ItemBoardMoved>> { Err(deferred("move_item_board")) }

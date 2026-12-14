@@ -1434,7 +1434,12 @@ mod comments {
             // and a reply names a root comment of the same item.
             let refused = run(eid, "add_subscribers", at(item), store.add_subscribers(&editor, item, vec![tid], None, none)).await;
             assert!(matches!(refused, Err(StoreError::Forbidden(ForbiddenReason::AdminRequired { board: b })) if b == board), "{refused:?}");
+            // A hosted reply whose root is on another item is a missing item;
+            // the write itself refuses it as invalid.
             let reply = CommentOptions { reply_to: Some(root), ..CommentOptions::default() };
+            let replying = Target::Item(ItemRef::Id(item), Some(root));
+            let refused = run(eid, "add_comment", replying, store.add_comment_with_options(&editor, item, body("reply")?, reply)).await;
+            assert!(missing(&refused, "item"), "{refused:?}");
             let refused = run(eid, "add_comment", at(item), store.add_comment_with_options(&editor, item, body("reply")?, reply)).await;
             assert!(matches!(&refused, Err(StoreError::Invalid(text)) if text.contains("another item")), "{refused:?}");
             // An unknown handle is plain text. With mentions for members only,
@@ -1480,8 +1485,51 @@ mod comments {
             ];
             assert!(refused.iter().all(|r| matches!(r, Err(StoreError::NotFound { .. }))), "{refused:?}");
             store.set_admin_grants_only(false);
+            let plain = store.add_comment_with_options(&owner, item, body("reply")?, reply).await;
+            assert!(matches!(&plain, Err(StoreError::Invalid(text)) if text.contains("another item")), "{plain:?}");
             Ok::<_, Box<dyn Error>>(())
         })
+    }
+
+    /// A hosted mention read has the page budget: while another session
+    /// holds a lock on the mention rows, it ends with `QueryBudget` near
+    /// the budget.
+    #[test]
+    fn member_mention_reads_have_the_page_budget() -> TestResult {
+        use std::time::{Duration, Instant};
+        let workspace = workspace()?;
+        let store = conformance_store(&workspace.runtime_config(), &workspace.schema, None)?;
+        let runtime = runtime()?;
+        let reader = runtime.block_on(async {
+            let (owner, reader) = (agent(&store, "budget-owner", 105).await?, agent(&store, "budget-reader", 106).await?);
+            let rid = reader.actor.id().ok_or("id")?;
+            let board = store.create_board(&owner, input(json!({ "slug": "budget-mentions", "name": "budget" }))?).await?.value.board.id;
+            store.add_member(&owner, board, AgentLookup::Id(rid), None).await?;
+            let new = json!({ "board": board, "kind": "task", "title": "budget", "creator_level": "none" });
+            let item = store.create_item(&owner, input(new)?, None).await?.value.item.id;
+            store.add_comment(&owner, item, body("for @budget-reader")?, CommentKind::Comment, None, Precondition::default()).await?;
+            assert_eq!(store.mentions_of_for_member(rid, PageRequest::first(), rid).await?.items.len(), 1);
+            Ok::<_, Box<dyn Error>>(rid)
+        })?;
+        let mut admin = workspace.admin()?;
+        let lock = format!(
+            "BEGIN; LOCK TABLE ONLY {}.mentions IN ACCESS EXCLUSIVE MODE",
+            workspace.schema
+        );
+        admin.batch_execute(&lock)?;
+        let (read, waited) = runtime.block_on(async {
+            let begun = Instant::now();
+            let read = store.mentions_of_for_member(reader, PageRequest::first(), reader);
+            let read = tokio::time::timeout(Duration::from_secs(5), read).await;
+            (read, begun.elapsed())
+        });
+        admin.batch_execute("ROLLBACK")?;
+        assert!(
+            matches!(read, Ok(Err(StoreError::QueryBudget(_)))),
+            "{read:?} after {waited:?}"
+        );
+        assert!(waited < Duration::from_secs(2), "waited {waited:?}");
+        Ok(())
     }
 
     /// Comments from two pools count once each in event order and change no
