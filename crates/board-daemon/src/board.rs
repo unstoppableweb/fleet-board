@@ -2829,6 +2829,9 @@ impl Board {
                 )
             }
             RequestBody::SetWaiting(params) => {
+                if params.replace_wait.is_some() {
+                    return Err(ApiError::invalid_request("replace_wait is not supported"));
+                }
                 let item = self.item_of_kind(&params.item, params.kind).await?;
                 let agent = self.target_agent(Some(&params.agent), &ctx.actor).await?.id;
                 item_written(
@@ -3454,6 +3457,9 @@ impl Board {
                 value(&page)
             }
             RequestBody::FindItems(params) => {
+                if params.sort == board_core::ItemSort::Waiting {
+                    return Err(ApiError::invalid_request("sort waiting is not supported"));
+                }
                 let member = self.hosted_read_member(&ctx.actor);
                 let active_before = stale_cutoff(ctx.now, params.stale_for_secs)?;
                 let selector = match (params.pull_request.as_deref(), params.repo.as_deref()) {
