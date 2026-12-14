@@ -1136,9 +1136,11 @@ pub(crate) fn claim_probes(
 /// The oldest due head row of a channel, as its own columns say it is.
 struct Head {
     channel: String,
+    state: String,
     key: Option<String>,
     lane: String,
     attempt: i64,
+    failing_ms: u64,
     owner: String,
 }
 
@@ -1191,7 +1193,7 @@ pub(crate) fn claim(m: &mut Mutation<'_>, excluded: &str) -> Result<Option<Deliv
         // This also handles recovery from older binaries and incomplete legacy
         // rows.
         let sql = format!(
-            "SELECT d.channel_id,d.batch_key,d.lane,d.attempt,c.agent {DUE_HEADS} AND d.next_at<=?2 ORDER BY d.seq LIMIT 1"
+            "SELECT d.channel_id,d.state,d.batch_key,d.lane,d.attempt,d.failing_ms,c.agent {DUE_HEADS} AND d.next_at<=?2 ORDER BY d.seq LIMIT 1"
         );
         // The channel is read first: a column of the head that cannot be
         // decoded then names the channel to skip.
@@ -1202,10 +1204,12 @@ pub(crate) fn claim(m: &mut Mutation<'_>, excluded: &str) -> Result<Option<Deliv
                 let head = (|| {
                     Ok(Head {
                         channel: channel.clone(),
-                        key: r.get(1)?,
-                        lane: r.get(2)?,
-                        attempt: r.get(3)?,
-                        owner: r.get(4)?,
+                        state: r.get(1)?,
+                        key: r.get(2)?,
+                        lane: r.get(3)?,
+                        attempt: r.get(4)?,
+                        failing_ms: db::unsigned(r, 5)?,
+                        owner: r.get(6)?,
                     })
                 })();
                 Ok((channel, head))
@@ -1281,6 +1285,16 @@ fn claim_head(
         if !batch_names_the_row(&batch, id, key, attempt, &head.owner) {
             return Err(HeadFailure::Record);
         }
+        batch.failing_ms = m
+            .conn
+            .query_row(
+                "SELECT failing_ms FROM deliveries WHERE batch_key=? AND channel_id=? ORDER BY seq LIMIT 1",
+                params![key, id],
+                |row| db::unsigned(row, 0),
+            )
+            .optional()
+            .map_err(record_read)?
+            .ok_or(HeadFailure::Record)?;
         if matches!(
             batch.channel.registration,
             DeliveryChannelRegistration::Fleet { .. }
@@ -1304,6 +1318,9 @@ fn claim_head(
         }
         batch
     } else {
+        if head.state != "pending" {
+            return Err(HeadFailure::Record);
+        }
         let channel = channel_row(m.conn, id).map_err(record_read)?;
         let channel = channel_from_row(channel).map_err(|_| HeadFailure::Record)?;
         if channel.id != id {
@@ -1395,19 +1412,9 @@ fn claim_head(
             payload,
             attempt: 0,
             created_at: m.ctx.now,
-            failing_ms: 0,
+            failing_ms: head.failing_ms,
         }
     };
-    batch.failing_ms = m
-        .conn
-        .query_row(
-            "SELECT failing_ms FROM deliveries WHERE batch_key=? AND channel_id=? ORDER BY seq LIMIT 1",
-            params![batch.key, id],
-            |row| db::unsigned(row, 0),
-        )
-        .optional()
-        .map_err(db::error)?
-        .ok_or_else(|| StoreError::Internal("claimed delivery batch has no rows".into()))?;
     batch.attempt = batch
         .attempt
         .checked_add(1)
