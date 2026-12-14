@@ -2296,4 +2296,129 @@ mod graph {
             Ok::<_, Box<dyn Error>>(())
         })
     }
+
+    /// A duplicate mark bounds the dependents that it repoints by those that
+    /// the caller may change: dependents on boards outside its grants do not
+    /// count.
+    #[test]
+    #[rustfmt::skip]
+    fn repoint_bound_counts_held_dependents() -> TestResult {
+        let workspace = workspace()?;
+        let store = conformance_store(&workspace.runtime_config(), &workspace.schema, None)?;
+        runtime()?.block_on(async {
+            let (owner, editor) = (agent(&store, "t1-owner", 201).await?, agent(&store, "t1-editor", 202).await?);
+            let (a, h) = (board(&store, &owner, "t1-a").await?, board(&store, &owner, "t1-h").await?);
+            store.add_member(&owner, a, AgentLookup::Id(id(&editor)?), None).await?;
+            let (dup, canon) = (task(&store, &owner, a, "dup").await?, task(&store, &owner, a, "canon").await?);
+            for n in 0..65 {
+                let new = json!({ "board": h, "kind": "task", "title": format!("h{n}"), "creator_level": "none", "dependencies": [dup] });
+                store.create_item(&owner, input(new)?, None).await?;
+            }
+            let marked = store.mark_duplicate(&editor, dup, canon, MarkDuplicate { repoint_deps: true, ..mark() }).await?.value;
+            let hidden = marked.not_repointed.iter().filter(|n| n.reason == board_core::RepointReason::NotAMember);
+            assert!(marked.repointed.is_empty() && hidden.count() == 65, "{marked:?}");
+            Ok::<_, Box<dyn Error>>(())
+        })
+    }
+
+    /// A label delete and a status category change write the changed items
+    /// in set-based statements: the other child rows of the items keep their
+    /// row versions, and the versions and events are exact and in order.
+    #[test]
+    #[rustfmt::skip]
+    fn label_and_status_writes_keep_child_rows() -> TestResult {
+        let workspace = workspace()?;
+        let store = conformance_store(&workspace.runtime_config(), &workspace.schema, None)?;
+        let (mut admin, schema, rt) = (workspace.admin()?, workspace.schema.clone(), runtime()?);
+        let (owner, (ids, dup), (labels, shipped, canon, dependent)) = rt.block_on(async {
+            let (owner, watcher) = (agent(&store, "t3-owner", 191).await?, agent(&store, "t3-watcher", 192).await?);
+            let a = board(&store, &owner, "t3-a").await?;
+            store.join_board(&watcher, a).await?;
+            let mut labels = Vec::new();
+            for name in ["gone", "kept"] {
+                labels.push(store.create_label(&owner, a, input(json!({ "name": name }))?).await?.value.id);
+            }
+            let shipped = input(json!({ "name": "Shipped", "category": "done" }))?;
+            let shipped = store.create_status(&owner, a, board_core::ItemKind::Task, shipped, None).await?.value.id;
+            let mut ids = Vec::new();
+            for title in ["x", "y", "z"] {
+                let new = json!({ "board": a, "kind": "task", "title": title, "creator_level": "none", "status": shipped, "labels": ["gone", "kept"], "subscribers": [id(&watcher)?] });
+                ids.push(store.create_item(&owner, input(new)?, None).await?.value.item.id);
+            }
+            let (dup, canon, dependent) = (ids[0], task(&store, &owner, a, "canon").await?, task(&store, &owner, a, "dependent").await?);
+            store.mark_duplicate(&owner, dup, canon, mark()).await?;
+            store.move_item(&owner, dup, input(json!({ "status": shipped }))?, None, NONE).await?;
+            store.update_item(&owner, dependent, input(json!({ "add_dependencies": [ids[1]] }))?, NONE).await?;
+            ids.sort_by_key(ToString::to_string);
+            Ok::<_, Box<dyn Error>>((owner, (ids, dup), (labels, shipped, canon, dependent)))
+        })?;
+        let mut rows = || -> Res<Vec<Vec<String>>> { ids.iter().map(|i| super::rerank::child_rows(&mut admin, &schema, &i.to_string())).collect() };
+        let versions = || async { let mut v = Vec::new(); for i in &ids { v.push(store.get_item(*i).await?.value.card.version); } Ok::<_, StoreError>(v) };
+        let (before, first) = (rows()?, rt.block_on(versions())?);
+        let deleted = rt.block_on(store.delete_label(&owner, labels[0]))?.events;
+        let items: Vec<_> = deleted.iter().filter_map(|e| Some((e.body.kind(), e.item?))).collect();
+        assert_eq!(items, ids.iter().map(|i| (EventKind::ItemUpdated, *i)).collect::<Vec<_>>());
+        let after = rows()?;
+        for (old, new) in before.iter().zip(&after) {
+            assert!(new.len() + 1 == old.len() && new.iter().all(|r| old.contains(r)), "{old:?} {new:?}");
+        }
+        let second = rt.block_on(versions())?;
+        assert_eq!(second, first.iter().map(|v| v + 1).collect::<Vec<_>>());
+        for i in &ids {
+            assert_eq!(rt.block_on(store.get_item(*i))?.value.card.labels, [labels[1]]);
+        }
+        let events = rt.block_on(store.update_status(&owner, shipped, input(json!({ "category": "active" }))?))?.events;
+        let mut expected = Vec::new();
+        for i in &ids {
+            if *i == dup {
+                expected.push((EventKind::RelationsChanged, canon));
+            }
+            expected.push((EventKind::ItemUpdated, *i));
+        }
+        expected.extend(ids.iter().filter(|i| **i != dup).map(|i| (EventKind::ItemUpdated, *i)));
+        expected.push((EventKind::ItemUpdated, dependent));
+        let seen: Vec<_> = events.iter().filter_map(|e| Some((e.body.kind(), e.item?))).collect();
+        assert_eq!(seen, expected);
+        assert_eq!(rows()?, after);
+        assert_eq!(rt.block_on(versions())?, second.iter().map(|v| v + 1).collect::<Vec<_>>());
+        let (dup_card, dependent) = (rt.block_on(store.get_item(dup))?.value.card, rt.block_on(store.get_item(dependent))?.value.card);
+        assert!(dup_card.duplicate_of.is_none() && dup_card.completed_at.is_none() && dependent.open_deps == Some(1), "{dup_card:?} {dependent:?}");
+        Ok(())
+    }
+
+    /// A member's list and board view count, for every card, the
+    /// dependencies on the member's boards only.
+    #[test]
+    #[rustfmt::skip]
+    fn member_cards_count_visible_dependencies() -> TestResult {
+        let workspace = workspace()?;
+        let store = conformance_store(&workspace.runtime_config(), &workspace.schema, None)?;
+        runtime()?.block_on(async {
+            let (owner, reader) = (agent(&store, "t4-owner", 211).await?, agent(&store, "t4-reader", 212).await?);
+            let rid = id(&reader)?;
+            let (a, h) = (board(&store, &owner, "t4-a").await?, board(&store, &owner, "t4-h").await?);
+            store.add_member(&owner, a, AgentLookup::Id(rid), None).await?;
+            let statuses = store.list_statuses(a, board_core::ItemKind::Task).await?.value;
+            let done = statuses.iter().find(|s| s.category == board_core::StatusCategory::Done).ok_or("done")?.id;
+            let (open, closed) = (task(&store, &owner, a, "open").await?, task(&store, &owner, a, "closed").await?);
+            store.move_item(&owner, closed, input(json!({ "status": done }))?, None, NONE).await?;
+            let (h1, h2) = (task(&store, &owner, h, "h1").await?, task(&store, &owner, h, "h2").await?);
+            let mut expected = Vec::new();
+            for (title, deps, counts) in [("t1", vec![open, h1], Some((1, 1))), ("t2", vec![closed], Some((1, 0))), ("t3", vec![h2], None)] {
+                let new = json!({ "board": a, "kind": "task", "title": title, "creator_level": "none", "dependencies": deps });
+                expected.push((store.create_item(&owner, input(new)?, None).await?.value.item.id, counts));
+            }
+            let query = input::<board_core::input::ItemQuery>(json!({ "board": a, "kind": "task" }))?;
+            let listed = store.list_items_for_member(query, board_store::ItemListRefs::default(), PageRequest { limit: 100, after: None }, rid).await?.items;
+            let view = store.get_board_view_for_member(a, board_core::ItemKind::Task, 50, rid).await?;
+            let viewed: Vec<_> = view.columns.into_iter().flat_map(|c| c.items).collect();
+            for cards in [listed, viewed] {
+                for (item, counts) in &expected {
+                    let card = cards.iter().find(|c| c.id == *item).ok_or("card")?;
+                    assert_eq!(card.dep_count.zip(card.open_deps), *counts, "{card:?}");
+                }
+            }
+            Ok::<_, Box<dyn Error>>(())
+        })
+    }
 }

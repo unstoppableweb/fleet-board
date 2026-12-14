@@ -425,7 +425,8 @@ clears the old parent and project unless a destination project is supplied,
 and keeps dependencies, relations, comments, attachments and history. A task
 with children is refused; projects cannot move. The actor must be an admin of
 the source, the task's creator or owner, and a member of the destination.
-A task in the Duplicate role keeps the destination's Duplicate status; an explicit destination status is refused until it is moved out of Duplicate first.
+A task in the Duplicate role that has a stored duplicate relation keeps the destination's Duplicate status; an explicit destination status is refused until it is moved out of Duplicate first. A task in a Duplicate-role status without that relation (one that sat in a done column before a mark adopted it) moves as an ordinary done task.
+A move that would separate an active structured wait from an attachment named by a `question.context` is refused (`invalid`): the moving task's own wait when the attachment stays on the source, and a wait on the source board that names one of the moving task's attachments.
 Project activity indexes the departure under the source project and the arrival under the destination project.
 Each move row builds association snapshots relative to its event board: an
 item reference on another board carries `board: {id, slug}`. The source row

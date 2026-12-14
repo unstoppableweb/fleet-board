@@ -582,7 +582,18 @@ fn counter(m: &mut Mutation<'_, '_>, id: ItemId, delta: i64, open: i64) -> Resul
         let next = value.unwrap_or(0).checked_add_signed(delta);
         *value = Some(next.ok_or_else(|| StoreError::Internal(format!("invalid {what} counter")))?);
     }
-    save(&mut m.c, &item, None)?;
+    write_row(&mut m.c, &item)?;
+    let k = &item.card;
+    let opt = |v: Option<u64>| v.map(integer).transpose();
+    #[rustfmt::skip]
+    let params: crate::store::db::Params<'_> = &[
+        &k.id.to_string(), &opt(k.child_count)?, &opt(k.open_child_count)?, &opt(k.task_count)?, &opt(k.open_task_count)?,
+    ];
+    m.c.exec(
+        "UPDATE @.items SET child_count=$2,open_child_count=$3,task_count=$4,open_task_count=$5 \
+         WHERE id=$1",
+        params,
+    )?;
     let card = &item.card;
     #[rustfmt::skip]
     let body = EventBody::ItemCounters {
@@ -830,10 +841,56 @@ fn status_items(c: &mut Conn<'_, '_>, status: StatusId, order: &str) -> Result<V
         .collect()
 }
 
+/// Writes the version, update and completion times and stored copies of
+/// items in one statement; no child row of an item is read or written.
+fn write_rows(c: &mut Conn<'_, '_>, items: &[ItemDetail]) -> Result<()> {
+    let (mut ids, mut versions, mut updated, mut completed) = (vec![], vec![], vec![], vec![]);
+    let (mut cards, mut datas) = (vec![], vec![]);
+    for t in items {
+        let (card, data) = stored(t)?;
+        ids.push(t.card.id.to_string());
+        versions.push(integer(t.card.version)?);
+        updated.push(t.card.updated_at.0);
+        completed.push(t.card.completed_at.map(|at| at.0));
+        cards.push(card);
+        datas.push(data);
+    }
+    #[rustfmt::skip]
+    let params: crate::store::db::Params<'_> = &[&ids, &versions, &updated, &completed, &cards, &datas];
+    c.exec(
+        "UPDATE @.items i SET version=u.v,updated_at=u.u,completed_at=u.f,card=u.c,data=u.d \
+         FROM unnest($1::text[],$2::int8[],$3::int8[],$4::int8[],$5::text[],$6::text[]) \
+         AS u(id,v,u,f,c,d) WHERE i.id=u.id",
+        params,
+    )?;
+    Ok(())
+}
+
+/// The stored items that a statement selects (`data`, then the status
+/// category), with their category.
+pub(super) fn details(c: &mut Conn<'_, '_>, sql: &str, id: &str) -> Result<Vec<ItemDetail>> {
+    c.rows(sql, &[&id])?
+        .iter()
+        .map(|row| {
+            let mut t: ItemDetail = decode(col(row, 0)?)?;
+            let category = serde_json::Value::String(col(row, 1)?);
+            t.card.status_category = Some(serde_json::from_value(category).map_err(json_error)?);
+            Ok(t)
+        })
+        .collect()
+}
+
+/// A new version of an item, at the time of the write.
+fn bump(m: &Mutation<'_, '_>, t: &mut ItemDetail) {
+    t.card.version += 1;
+    t.card.updated_at = m.ctx.now;
+}
+
 /// The items of a status whose category changed from `old`, after the
-/// status: an update event each, the duplicate relations of the tasks that
-/// leave the done category, their completion times and the recounts of
-/// their dependents.
+/// status, in id order: an update event each, the duplicate relations of
+/// the tasks that leave the done category, their completion times and the
+/// recounts of their dependents. One statement reads the items and one
+/// writes the changed ones; the events go in batches.
 pub(in crate::store) fn recategorized(
     m: &mut Mutation<'_, '_>,
     s: &Status,
@@ -842,50 +899,60 @@ pub(in crate::store) fn recategorized(
     let done = |category| category == StatusCategory::Done;
     let (reopened, closed) = (done(old) && !done(s.category), done(s.category));
     let (done_changed, completed_at) = (done(old) != closed, closed.then_some(m.ctx.now));
-    let (mut items, mut sources) = (Vec::new(), Vec::new());
-    for id in status_items(&mut m.c, s.id, "id")? {
-        let mut t = load(&mut m.c, id, "item")?;
-        let cleared = if reopened {
-            relations::clear_duplicate(m, &mut t)?
-        } else {
-            None
-        };
+    let sql = "SELECT i.data,s.category FROM @.items i JOIN @.statuses s ON s.id=i.status_id \
+        WHERE i.status_id=$1 ORDER BY i.id";
+    let items = details(&mut m.c, sql, &s.id.to_string())?;
+    let linked: Vec<String> = if reopened {
+        let sql = "SELECT r.a FROM @.item_relations r JOIN @.items i ON i.id=r.a \
+            WHERE r.kind='duplicates' AND i.status_id=$1";
+        let rows = m.c.rows(sql, &[&s.id.to_string()])?;
+        rows.iter().map(|row| col(row, 0)).collect::<Result<_>>()?
+    } else {
+        Vec::new()
+    };
+    let (mut events, mut sources, mut kept) = (Vec::new(), Vec::new(), Vec::new());
+    for mut t in items {
+        let id = t.card.id;
         let mut fields = vec!["status_category".to_owned()];
-        if cleared.is_some() {
+        let mut cleared = None;
+        if linked.contains(&id.to_string()) {
+            // The relation event of the canonical comes before this item's.
+            emit_all(m, std::mem::take(&mut events))?;
+            cleared = relations::clear_duplicate(m, &mut t)?;
             if t.card.completed_at != completed_at {
                 t.card.completed_at = completed_at;
                 fields.push("completed_at".to_owned());
             }
-            changed(m, &mut t, false)?;
+            bump(m, &mut t);
             fields.push("relations".to_owned());
         }
         let changes = relations::transition_changes(None, cleared.as_ref());
         #[rustfmt::skip]
-        let body = EventBody::ItemUpdated { item: t.card.clone(), fields, changes, dependency_recount_boards: Vec::new() };
-        emit(m, s.board_id, id, body)?;
+        events.push((s.board_id, id, EventBody::ItemUpdated { item: t.card.clone(), fields, changes, dependency_recount_boards: Vec::new() }));
         if done_changed && t.card.kind == board_core::ItemKind::Task {
-            sources.push((id, cleared));
+            sources.push((id, cleared.clone()));
         }
-        items.push(t);
+        kept.push((t, cleared.is_some()));
     }
-    if done_changed {
-        for mut t in items {
-            if t.card.completed_at == completed_at {
-                continue;
-            }
+    let mut written = Vec::new();
+    for (mut t, saved) in kept {
+        if done_changed && t.card.completed_at != completed_at {
             t.card.completed_at = completed_at;
-            changed(m, &mut t, false)?;
+            bump(m, &mut t);
             #[rustfmt::skip]
-            let body = EventBody::ItemUpdated {
+            events.push((s.board_id, t.card.id, EventBody::ItemUpdated {
                 item: t.card.clone(), fields: vec!["completed_at".to_owned()], changes: Some(Vec::new()),
                 dependency_recount_boards: Vec::new(),
-            };
-            emit(m, s.board_id, t.card.id, body)?;
+            }));
+        } else if !saved {
+            continue;
         }
-        let sources: Vec<_> = sources.iter().map(|(id, c)| (*id, c.as_ref())).collect();
-        deps::refresh(m, &[s.board_id], &sources)?;
+        written.push(t);
     }
-    Ok(())
+    write_rows(&mut m.c, &written)?;
+    emit_all(m, events)?;
+    let sources: Vec<_> = sources.iter().map(|(id, c)| (*id, c.as_ref())).collect();
+    deps::refresh(m, &[s.board_id], &sources)
 }
 
 /// Moves the items of a deleted status `from` to `to`, in column order,

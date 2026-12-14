@@ -803,26 +803,33 @@ pub(in crate::store) fn update_item(
 }
 
 /// Takes a deleted label off its items, in id order, with an update event
-/// each.
+/// each: one statement reads the items, one removes the label rows and
+/// one writes the items, and the events go in batches.
 pub(in crate::store) fn remove_label(
     m: &mut Mutation<'_, '_>,
     (label, board): (LabelId, BoardId),
 ) -> Result<()> {
-    let sql = "SELECT item_id FROM @.item_labels WHERE label_id=$1 ORDER BY item_id";
-    for row in m.c.rows(sql, &[&label.to_string()])? {
-        let id: ItemId = col::<&str>(&row, 0)?.parse().map_err(invalid)?;
-        let mut t = load(&mut m.c, id, "item")?;
-        let before = t.clone();
+    let removed = vec![label_snapshot(&mut m.c, label)?];
+    let sql = "SELECT i.data,s.category FROM @.item_labels l JOIN @.items i ON i.id=l.item_id \
+        JOIN @.statuses s ON s.id=i.status_id WHERE l.label_id=$1 ORDER BY i.id";
+    let mut items = super::details(&mut m.c, sql, &label.to_string())?;
+    let sql = "DELETE FROM @.item_labels WHERE label_id=$1";
+    m.c.exec(sql, &[&label.to_string()])?;
+    let mut events = Vec::with_capacity(items.len());
+    for t in &mut items {
         t.card.labels.retain(|l| *l != label);
-        let changes = item_changes(&mut m.c, &before, &t, None)?;
-        changed(m, &mut t, false)?;
+        super::bump(m, t);
+        let changes = vec![ItemChange::Labels {
+            added: Vec::new(),
+            removed: removed.clone(),
+        }];
         #[rustfmt::skip]
-        let body = EventBody::ItemUpdated {
+        events.push((board, t.card.id, EventBody::ItemUpdated {
             item: t.card.clone(), fields: vec!["labels".into()], changes: Some(changes), dependency_recount_boards: Vec::new(),
-        };
-        emit(m, board, id, body)?;
+        }));
     }
-    Ok(())
+    super::write_rows(&mut m.c, &items)?;
+    super::emit_all(m, events)
 }
 
 pub(in crate::store) fn purge_description_revisions(

@@ -45,6 +45,29 @@ pub(in crate::store) fn counts(
     Ok((unsigned(col(&row, 0)?)?, unsigned(col(&row, 1)?)?))
 }
 
+/// The dependency counts of `tasks` on the boards of `member`, in one
+/// statement: a task without one there has no entry.
+pub(super) fn member_counts(
+    c: &mut Conn<'_, '_>,
+    tasks: &[ItemId],
+    member: AgentId,
+) -> Result<BTreeMap<ItemId, (u64, u64)>> {
+    let ids: Vec<String> = tasks.iter().map(ToString::to_string).collect();
+    let rows = c.rows(
+        "SELECT d.task,count(*),count(*) FILTER (WHERE s.category<>'done') FROM @.task_deps d \
+         JOIN @.items i ON i.id=d.depends_on JOIN @.statuses s ON s.id=i.status_id \
+         JOIN @.board_members b ON b.board_id=i.board_id AND b.agent_id=$2 \
+         WHERE d.task=ANY($1::text[]) GROUP BY d.task",
+        &[&ids, &member.to_string()],
+    )?;
+    rows.iter()
+        .map(|row| {
+            let task = col::<&str>(row, 0)?.parse().map_err(invalid)?;
+            Ok((task, (unsigned(col(row, 1)?)?, unsigned(col(row, 2)?)?)))
+        })
+        .collect()
+}
+
 /// The counts of a card: none without dependencies.
 pub(in crate::store) fn set_counts(card: &mut ItemCard, (count, open): (u64, u64)) {
     (card.dep_count, card.open_deps) = if count == 0 {
@@ -238,14 +261,20 @@ pub(super) fn refresh(
     sources: &[(ItemId, Option<&ClearedRelation>)],
 ) -> Result<()> {
     let mut dependents = BTreeMap::<ItemId, Vec<BoardId>>::new();
-    for (source, cleared) in sources {
-        for task in edges(&mut m.c, *source, false)? {
-            let scope = dependents.entry(task).or_default();
-            if let Some(cleared) = cleared {
-                scope.push(cleared.canonical.board_id);
-                let transfers = cleared.repointed.iter();
-                scope.extend(transfers.flat_map(|t| [t.dependent.board_id, t.to.board_id]));
-            }
+    let ids: Vec<String> = sources.iter().map(|(id, _)| id.to_string()).collect();
+    let cleared: BTreeMap<ItemId, Option<&ClearedRelation>> = sources.iter().copied().collect();
+    let rows = m.c.rows(
+        "SELECT task,depends_on FROM @.task_deps WHERE depends_on=ANY($1::text[]) ORDER BY task",
+        &[&ids],
+    )?;
+    for row in rows {
+        let task: ItemId = col::<&str>(&row, 0)?.parse().map_err(invalid)?;
+        let source: ItemId = col::<&str>(&row, 1)?.parse().map_err(invalid)?;
+        let scope = dependents.entry(task).or_default();
+        if let Some(Some(cleared)) = cleared.get(&source) {
+            scope.push(cleared.canonical.board_id);
+            let transfers = cleared.repointed.iter();
+            scope.extend(transfers.flat_map(|t| [t.dependent.board_id, t.to.board_id]));
         }
     }
     for (task, mut scope) in dependents {
@@ -330,6 +359,12 @@ pub(super) struct Plan {
 impl Plan {
     pub(super) fn is_empty(&self) -> bool {
         self.actions.is_empty()
+    }
+    /// The dependents that the actor may change.
+    pub(super) fn held(&self) -> usize {
+        let skipped = self.skipped.iter();
+        let cycles = skipped.filter(|s| s.reason != RepointReason::NotAMember);
+        self.actions.len() + cycles.count()
     }
     pub(super) fn transfers(&self) -> usize {
         self.actions

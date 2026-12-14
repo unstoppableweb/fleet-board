@@ -187,22 +187,34 @@ pub(super) fn conflict(
 }
 
 /// A hosted card names a canonical on a board of the member only, and
-/// counts the dependencies on its boards only.
+/// counts the dependencies on its boards only: one statement reads the
+/// counts of all the cards.
 pub(super) fn redact<'a>(
     c: &mut Conn<'_, '_>,
     cards: impl IntoIterator<Item = &'a mut board_core::ItemCard>,
     member: AgentId,
 ) -> Result<()> {
+    let mut cards: Vec<_> = cards.into_iter().collect();
+    let linked: Vec<_> = cards
+        .iter()
+        .filter(|c| c.dep_count.is_some())
+        .map(|c| c.id)
+        .collect();
+    let counts = if linked.is_empty() {
+        BTreeMap::new()
+    } else {
+        super::deps::member_counts(c, &linked, member)?
+    };
     let mut grants = Grants::new(member);
-    for card in cards {
+    for card in &mut cards {
         if let Some(of) = card.duplicate_of
             && !grants.holds(c, of.board_id)?
         {
             card.duplicate_of = None;
         }
         if card.dep_count.is_some() {
-            let counts = super::deps::counts(c, card.id, Some(member))?;
-            super::deps::set_counts(card, counts);
+            let found = counts.get(&card.id).copied().unwrap_or_default();
+            super::deps::set_counts(card, found);
         }
     }
     Ok(())
@@ -519,20 +531,21 @@ pub(in crate::store) fn mark_duplicate(
         return Err(too_many());
     }
     // With `repoint_deps`, the dependents of the duplicate that the actor
-    // may change depend on the canonical.
+    // may change depend on the canonical. The bound counts those dependents
+    // only; the canonical's own bound counts all of its dependents.
     let dependents = if options.repoint_deps {
         deps::edges(&mut m.c, id, false)?
     } else {
         Vec::new()
     };
-    if dependents.len() > LIMIT {
-        return Err(too_many());
-    }
     let plan = if options.repoint_deps {
         deps::plan(m, of, &dependents)?
     } else {
         deps::Plan::default()
     };
+    if plan.held() > LIMIT {
+        return Err(too_many());
+    }
     if options.repoint_deps {
         deps::capacity(&mut m.c, of, plan.transfers())?;
     }
