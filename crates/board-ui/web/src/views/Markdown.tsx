@@ -5,6 +5,7 @@ import { createMemo, type JSX } from "solid-js";
 import type { AgentRef, MentionOccurrence } from "../api/types";
 import { buildMarkdown, mentionDom } from "../markdownDom";
 import { mentionSpans, titleParts } from "../mentions";
+import "./panelStyles";
 
 /** How a mentioned agent is shown now (`@` and its display name, else its handle). */
 export type MentionNamer = (agent: AgentRef) => string;
