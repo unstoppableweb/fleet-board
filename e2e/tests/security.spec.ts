@@ -2152,6 +2152,7 @@ test("unified list row links redact a token-shaped search query", async ({ brows
 
     const row = page.locator(`a.grouped-row[data-task="${task.item.id}"]`);
     await expect(row).toBeVisible();
+    await expect(row).toHaveAccessibleName(/Queued Unified list row link task/);
     await expect.poll(async () => (await row.getAttribute("href")) ?? "").toContain("?q=");
     const href = (await row.getAttribute("href")) ?? "";
     expect(href.includes(piece), "row href holds no raw token").toBe(false);
@@ -2199,6 +2200,15 @@ test("unified list row links redact a token-shaped search query", async ({ brows
     await expect(noteLabelRow.getByTestId("status-note")).toContainText("Step bat_");
     const noteLabelText = await noteLabelRow.evaluate((el) => el.textContent ?? "");
     expect(noteLabelText.includes(noteLabelBody.slice(12)), "status note and label mask wrapped values").toBe(false);
+
+    const statusTitleBody = seededBody(0x4605, 52);
+    const statusName = `Status ${prefix}${statusTitleBody.slice(0, 12)}`;
+    await rpc(state, "create_status", { board: slug, kind: "task", name: statusName, category: "queued" });
+    const statusTitleTask = await createTask(state, slug, `%0A${statusTitleBody.slice(12)} Row title`, { status: statusName });
+    const statusTitleRow = page.locator(`a.grouped-row[data-task="${statusTitleTask.item.id}"]`);
+    await expect(statusTitleRow).toHaveAccessibleName(/Row title Status bat_/);
+    const wrappedName = page.getByRole("link", { name: /Status bat_[a-z2-7]{12} %0A[a-z2-7]{40}/ });
+    expect(await statusTitleRow.and(wrappedName).count(), "the row link name masks wrapped values").toBe(0);
 
     await flagsArrived(page, hits);
     expect(hits.filter((where) => where !== "value of input"), "no backstop hit outside the search field").toEqual([]);

@@ -32,6 +32,7 @@ interface RowPosition {
 
 export interface RowFields {
   boardSlug?: string | undefined;
+  statusLabel?: string | undefined;
   title: string;
   note?: string | undefined;
   labels: readonly Label[];
@@ -50,6 +51,7 @@ export function composeRowFields(input: RowFields & { number: number }): RowFiel
   };
   const boardIdx = push(input.boardSlug);
   push(`#${input.number}`);
+  const statusIdx = push(input.statusLabel);
   const titleIdx = push(input.title);
   const noteIdx = push(input.note);
   const labelIndices = input.labels.map((label) => push(label.name));
@@ -60,6 +62,7 @@ export function composeRowFields(input: RowFields & { number: number }): RowFiel
   const at = (i: number): string | undefined => (i >= 0 ? shown[i] : undefined);
   return {
     boardSlug: at(boardIdx),
+    statusLabel: at(statusIdx),
     title: at(titleIdx) ?? input.title,
     note: at(noteIdx),
     labels: input.labels.map((label, i) => {
@@ -121,6 +124,7 @@ export function GroupedRows<Row>(props: {
             return composeRowFields({
               boardSlug: b?.slug,
               number: c.number,
+              statusLabel: st?.note ? undefined : st?.name ?? group.name,
               title: c.title,
               note: st?.note,
               labels,
@@ -160,7 +164,7 @@ export function GroupedRows<Row>(props: {
                 <span>#{card().number}</span>
               </span>
               {" "}
-              <StatusGlyph category={group.category} color={status()?.color ?? group.color} label={fields().note ?? redactText(status()?.name ?? group.name)} />
+              <StatusGlyph category={group.category} color={status()?.color ?? group.color} label={fields().statusLabel} />
               {" "}
               <span class="grouped-title">{fields().title}</span>
               {" "}

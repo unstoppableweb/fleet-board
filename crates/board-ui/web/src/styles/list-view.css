@@ -52,9 +52,6 @@
   gap: var(--space-inline);
   margin-bottom: var(--space-inline);
   padding: var(--space-item) var(--space-group);
-  border: 1px solid var(--line-primary);
-  border-radius: var(--radius-row);
-  background: var(--bg-subtle);
   font-size: var(--text-xs);
   color: var(--fg-secondary);
 }
