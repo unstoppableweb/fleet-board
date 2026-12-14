@@ -606,7 +606,11 @@ async fn guard(
                         response.headers_mut().insert("x-board-unread", value);
                     }
                 }
+                let hosted = request_identity
+                    .as_ref()
+                    .is_some_and(|auth| state.board.hosted_read_member(&auth.actor()).is_some());
                 if attachment_download
+                    && !hosted
                     && !matches!(
                         response.extensions().get::<LastCheck>(),
                         Some(LastCheck::Download { .. })
@@ -624,9 +628,6 @@ async fn guard(
                 // release check (an SSE stream has its own): one without a
                 // hosted check fails closed. A local reply drops the global
                 // check of an error reply.
-                let hosted = request_identity
-                    .as_ref()
-                    .is_some_and(|auth| state.board.hosted_read_member(&auth.actor()).is_some());
                 let mut check = response.extensions().get::<LastCheck>().cloned();
                 if let Some(gate) = &state.egress
                     && gate.drops_check()
@@ -910,6 +911,7 @@ async fn hello(
 ) -> Response {
     let head = state.board.store().head().await;
     if let Some(auth) = &identity.0
+        && state.board.hosted_read_member(&auth.actor()).is_none()
         && let Err(error) = state.board.still_valid(auth).await
     {
         return api_error(error);
@@ -1175,10 +1177,6 @@ async fn hosted_last_check(
     check: LastCheck,
 ) -> Result<(), ApiError> {
     let deadline = tokio::time::Instant::now() + HOSTED_DECISION_BUDGET;
-    // A hosted download reads the watch on its grants, taken before its
-    // first read, and its attachment's own watch, which a delete of the
-    // attachment, its comment, item or board, or an end of the caller's
-    // grant ends; a delete elsewhere does not.
     let (kind, noted, watches, own) = match &check {
         LastCheck::Hosted {
             kind,
@@ -1537,13 +1535,16 @@ async fn rpc(
     let keyed_unchecked =
         request.meta.idempotency_key.is_some() && first_run_unchecked(&request.body);
     let global = is_unscoped_global(&request.body) && !keyed_unchecked;
+    let mut membership = None;
     let (result, last) = loop {
         let generation = store.redaction_generation().finished;
         let actor = identity.actor();
-        let membership = match watch_hosted(&state.board, &actor, global).await {
-            Ok(membership) => membership,
-            Err(error) => return api_error(error),
-        };
+        if replayed.is_none() {
+            membership = match watch_hosted(&state.board, &actor, global).await {
+                Ok(watch) => watch,
+                Err(error) => return api_error(error),
+            };
+        }
         let surface = Some(client_surface(&headers));
         // The scope notes the generation at the request's own commits.
         let (result, note) = board_store::commit_note::scope(async {
@@ -1612,19 +1613,18 @@ async fn rpc(
             Ok(_) if mutates => {
                 hosted.then(|| check(ReplyKind::FirstRunNoData, None, LastCheck::Credential))
             }
-            // An error with details can name protected state (a claim's
-            // owner, a duplicate's counterpart): a scoped error.
-            Err(error) if error.details.is_some() => {
-                let kind = ReplyKind::ScopedError;
-                hosted.then(|| check(kind, Some(generation), LastCheck::Credential))
-            }
+            Err(_) if membership.is_some() => Some(check(
+                ReplyKind::ScopedError,
+                Some(generation),
+                LastCheck::Credential,
+            )),
             _ => None,
         };
         if reread && let Some(auth) = &identity.0 {
             if let Some(gate) = &state.egress {
                 gate.reply_held().await;
             }
-            if let Err(error) = state.board.still_valid(auth).await {
+            if !hosted && let Err(error) = state.board.still_valid(auth).await {
                 return api_error(error);
             }
         }
@@ -1729,33 +1729,28 @@ async fn upload_attachment(
         gate.dispatched_held().await;
     }
     match uploaded {
-        // A replay comes from the ledger, not from a credential-checked write:
-        // recheck the token, as the RPC path does, so one revoked during the
-        // request never receives the stored result.
         Ok(uploaded) => {
             let last = if uploaded.replayed {
                 if let Some(gate) = &state.egress {
                     gate.reply_held().await;
                 }
-                if let Err(error) = state.board.still_valid(&authentication).await {
+                if !hosted && let Err(error) = state.board.still_valid(&authentication).await {
                     return api_error(error);
                 }
                 let replay = LastCheck::Replay(generation);
-                Some(check(ReplyKind::KeyedReplay, Some(generation), replay))
+                check(ReplyKind::KeyedReplay, Some(generation), replay)
             } else {
                 // A first-run upload is a first-run mutation.
                 let expected = note.expected().unwrap_or(generation);
                 let method = "upload_attachment";
                 let committed = LastCheck::Committed { expected, method };
-                Some(check(ReplyKind::FirstRunData, Some(expected), committed))
+                check(ReplyKind::FirstRunData, Some(expected), committed)
             };
             let mut response = match serde_json::to_value(uploaded) {
                 Ok(value) => (StatusCode::OK, Json(RpcResponse::Ok(value))).into_response(),
                 Err(_) => return api_error(ApiError::internal("response encoding failed")),
             };
-            if let Some(last) = last {
-                response.extensions_mut().insert(last);
-            }
+            response.extensions_mut().insert(last);
             response
         }
         Err(error) => {
@@ -1788,34 +1783,28 @@ async fn download_attachment(
     };
     let actor = identity.actor();
     let store = state.board.store();
-    // A hosted download watches the caller's grant on the attachment's
-    // board from before its content opens: an end and a new grant while it
-    // opens end it too.
-    // A watch on all its grants covers the row read: an end there answers
-    // busy.
-    let grants = match state.board.hosted_read_member(&actor) {
+    let opening = match state.board.hosted_read_member(&actor) {
         Some(agent) => {
-            let watch = |boards: Vec<BoardId>| {
-                store.watch_visibility(VisibilityScope::grants(agent, &boards))
-            };
-            let all = match watch(Vec::new()).await {
+            let grants = VisibilityScope::grants(agent, &[]);
+            let all = match store.watch_visibility(grants).await {
                 Ok(all) => all,
                 Err(error) => return api_error(map_store_error(error)),
             };
-            let board = match state.board.read_attachment(id, &actor).await {
-                Ok(row) => row.value.board_id,
+            let attachment = match state.board.read_attachment(id, &actor).await {
+                Ok(row) => row.value,
                 Err(error) => return api_error(error),
             };
-            match watch(vec![board]).await {
+            let scope = VisibilityScope::attachment(agent, &attachment);
+            match store.watch_visibility(scope).await {
                 Ok(_) if !all.is_open() => return api_error(download_grant_busy()),
-                Ok(grant) => Some((board, grant)),
+                Ok(grant) => Some((attachment.board_id, grant)),
                 Err(error) => return api_error(map_store_error(error)),
             }
         }
         None => None,
     };
-    let hosted = grants.is_some();
-    let watched = grants.as_ref().map(|(board, _)| *board);
+    let hosted = opening.is_some();
+    let watched = opening.as_ref().map(|(board, _)| *board);
     let mut runs = 0;
     let (attachment, object, generation) = loop {
         let generation = store.redaction_generation().finished;
@@ -1826,7 +1815,8 @@ async fn download_attachment(
         if let Some(gate) = &state.egress {
             gate.reply_held().await;
         }
-        if let Some(authentication) = &identity.0
+        if !hosted
+            && let Some(authentication) = &identity.0
             && let Err(error) = state.board.still_valid(authentication).await
         {
             return api_error(error);
@@ -1853,10 +1843,10 @@ async fn download_attachment(
         "attachment; filename*=UTF-8''{}",
         encode_rfc5987_filename(attachment.name.as_str())
     );
-    let membership = grants.map(|(_, grants)| {
+    let membership = opening.map(|(_, opening)| {
         Arc::new(DownloadGrant {
             initial: attachment.clone(),
-            grants,
+            opening,
             watch: OnceLock::new(),
         })
     });
@@ -1955,16 +1945,14 @@ async fn download_attachment(
 #[derive(Debug)]
 struct DownloadGrant {
     initial: board_core::Attachment,
-    /// The caller's grants, watched from before the first read.
-    grants: Arc<board_store::ReadWatch>,
+    opening: Arc<board_store::ReadWatch>,
     watch: OnceLock<Arc<board_store::ReadWatch>>,
 }
 
 impl DownloadGrant {
-    /// The grant watch and the attachment's own watch, once it is set.
     fn watches(&self) -> Option<[Arc<board_store::ReadWatch>; 2]> {
         let watch = self.watch.get()?;
-        Some([Arc::clone(&self.grants), Arc::clone(watch)])
+        Some([Arc::clone(&self.opening), Arc::clone(watch)])
     }
 }
 
@@ -1983,7 +1971,6 @@ async fn check_download_grant(
             .watch_visibility(VisibilityScope::attachment(auth.agent.id, &attachment))
             .await
             .map_err(map_store_error)?;
-        state.board.still_valid(auth).await?;
         let live = state
             .board
             .read_attachment(attachment.id, &auth.actor())

@@ -109,7 +109,7 @@ pub(super) async fn write(
         if let Some(gate) = &state.egress {
             gate.reply_held().await;
         }
-        if let Err(error) = state.board.still_valid(&auth).await {
+        if !hosted && let Err(error) = state.board.still_valid(&auth).await {
             return api_error(error);
         }
     }
