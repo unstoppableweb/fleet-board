@@ -792,12 +792,15 @@ pub const NEVER_EXPOSED: [&str; 11] = [
 /// a change that places it in `board_admin`; its parameters have no JSON
 /// Schema yet. `facet_counts` and `stats` wait for a later
 /// change that names their toolset; `query_items` and `parse_filter` are the
-/// tools `board_item_query` and `board_filter_parse`.
-pub const NOT_YET_EXPOSED: [&str; 4] = [
+/// tools `board_item_query` and `board_filter_parse`. `resolve_items` serves
+/// the web UI's task-reference chips; a later change can expose it as a read
+/// tool.
+pub const NOT_YET_EXPOSED: [&str; 5] = [
     "release_board_alias",
     "facet_counts",
     "stats",
     "get_comment",
+    "resolve_items",
 ];
 
 /// The tool names a server lists for `toolsets` against `manifest`.

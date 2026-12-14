@@ -8,8 +8,9 @@ use board_core::{
     ActivityKind, ActivityQuery, ActivityScope, ActivitySince, AgentId, AgentRef, Board, BoardId,
     BoardRef, BoardSlug, Comment, CommentId, Cursor, DescriptionRevision, Event, EventBody,
     EventTag, ItemBoard, ItemCard, ItemDetail, ItemId, ItemKind, ItemRef, ItemRelations, Label,
-    LabelId, LabelRef, MentionListItem, MentionSource, Page, PageRequest, PageToken, RelatedItem,
-    Seq, StatusCategory, StatusId, StatusRef, StoreId, Timestamp, input::ItemQuery,
+    LabelId, LabelRef, MentionListItem, MentionSource, Page, PageRequest, PageToken, RefItem,
+    RelatedItem, ResolvedRef, Seq, StatusCategory, StatusId, StatusRef, StoreId, Timestamp,
+    input::ItemQuery,
 };
 use board_core::{
     ItemChange, ItemSort, OwnerFilter, WaitId, WaitRead, WaitState, WaitView, WaitingSnapshot,
@@ -21,7 +22,7 @@ use board_store::{
 use rusqlite::{Connection, OptionalExtension, types::Value};
 use serde::{Serialize, de::DeserializeOwned};
 use std::{
-    collections::{BTreeSet, HashMap, hash_map::Entry},
+    collections::{BTreeSet, HashMap, HashSet, hash_map::Entry},
     sync::Arc,
 };
 
@@ -182,6 +183,98 @@ fn item_lookup(conn: &Connection, reference: &ItemRef, member: Option<AgentId>) 
     Err(StoreError::Internal(
         "item reference resolution was skipped".into(),
     ))
+}
+
+/// `Store::resolve_items`: every reference resolves in the caller's one read
+/// transaction, so the batch reads one snapshot. When `member` is `Some`,
+/// both the referenced board (for `<board>#<number>`, `<board>/<key>`, former
+/// slugs and moved-item aliases) and the item's current board must grant
+/// membership to `member`. Unreadable, missing, deleted and unparsable
+/// references are left out with no error.
+pub(crate) fn resolve_items(
+    conn: &Connection,
+    store: StoreId,
+    refs: &[String],
+    member: Option<AgentId>,
+) -> Result<Snapshot<Vec<ResolvedRef>>> {
+    if refs.len() > board_core::limits::MAX_RESOLVE_REFS {
+        return Err(StoreError::Invalid(format!(
+            "resolve_items takes at most {} references",
+            board_core::limits::MAX_RESOLVE_REFS
+        )));
+    }
+    let mut seen = HashSet::with_capacity(refs.len());
+    let mut items = Vec::with_capacity(refs.len());
+    for raw in refs {
+        if !seen.insert(raw.as_str()) {
+            continue;
+        }
+        // An unparsable reference, or one whose number no row can hold, is
+        // left out like an unknown one.
+        let reference = match raw.parse::<ItemRef>() {
+            Ok(ItemRef::Number(_, number)) if i64::try_from(number).is_err() => continue,
+            Ok(reference) => reference,
+            Err(_) => continue,
+        };
+        let id = match reference {
+            ItemRef::Id(id) => id,
+            other => {
+                let resolved = match member {
+                    Some(member) => item_for_member(conn, &other, member),
+                    None => item(conn, &other),
+                };
+                match resolved {
+                    Ok(id) => id,
+                    Err(StoreError::NotFound { .. }) => continue,
+                    Err(error) => return Err(error),
+                }
+            }
+        };
+        if let Some(found) = ref_item(conn, id, member)? {
+            items.push(ResolvedRef {
+                reference: raw.clone(),
+                item: found,
+            });
+        }
+    }
+    Ok(Snapshot {
+        value: items,
+        cursor: db::head(conn, store)?,
+    })
+}
+
+/// The display data of a live item, or `None` when no item has `id` or
+/// `member` does not belong to the item's current board.
+fn ref_item(conn: &Connection, id: ItemId, member: Option<AgentId>) -> Result<Option<RefItem>> {
+    let row: Option<(String, String, String)> = conn
+        .query_row(
+            "SELECT i.card,s.category,b.slug FROM items i \
+             JOIN statuses s ON s.id=i.status_id \
+             JOIN boards b ON b.id=i.board_id WHERE i.id=?1",
+            [id.to_string()],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()
+        .map_err(db::error)?;
+    let Some((card, category, slug)) = row else {
+        return Ok(None);
+    };
+    let card: ItemCard = db::decode(&card)?;
+    if let Some(member) = member
+        && !db::is_board_member(conn, card.board_id, member)?
+    {
+        return Ok(None);
+    }
+    Ok(Some(RefItem {
+        id: card.id,
+        board_id: card.board_id,
+        board_slug: slug.parse::<BoardSlug>().map_err(db::invalid)?,
+        number: card.number,
+        kind: card.kind,
+        title: card.title,
+        status_category: serde_json::from_value(serde_json::Value::String(category))
+            .map_err(db::json_error)?,
+    }))
 }
 pub(crate) fn board_snapshot(
     conn: &Connection,

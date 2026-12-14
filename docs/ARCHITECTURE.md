@@ -268,7 +268,9 @@ messages and enforces ownership.
   default. With hosted read scoping enabled,
   `list_boards` filters by the authenticated agent's membership before paging.
   `get_board`, `get_item` and `list_comments` check membership of the target
-  board in the same snapshot as the data they return. Board-qualified item
+  board in the same snapshot as the data they return. `resolve_items` omits
+  references whose referenced board or current board is not granted, with no
+  error. Board-qualified item
   references also require membership of the referenced board, including for
   moved-item aliases. Item detail omits relation and dependency endpoints on
   ungranted boards and counts only visible dependencies. Denied reads and
@@ -1588,7 +1590,7 @@ unauthenticated local-administrator Unix socket.
 | Boards | `create_board`, `list_boards` (optional `member` filter, feature `board.list_member_filter`), `get_board` (former `aliases`), `update_board` (incl. `instructions`, `move_policy` and `estimate_scale`), `release_board_alias` (feature `board.alias_release`), `delete_board`, `join_board`, `leave_board`, `add_member`, `remove_member`, `list_members`, `set_member_role`, `watch_board`, `unwatch_board`, `list_board_watches` |
 | Statuses | `list_statuses`, `create_status`, `update_status`, `reorder_statuses`, `delete_status` (each with `kind: task \| project`) |
 | Labels | `create_label`, `list_labels`, `update_label`, `delete_label` |
-| Items | `create_item`, `get_item`, `list_items`, `find_items` (cross-board search by PR/repo, stale owner or owner state, and by field, link, owner, subscriber, category, `waiting_on`, mention or title text; criteria combine; `kind` filters and `prefer_board` lists one board's matches first, feature `item.title_search`), `mentions_of`, `get_board_view` (columns of one kind), `get_unified_column` (one status category's tasks across boards, feature `board.unified_column`; see "Unified column" below), `parse_filter` (the filter language's one parser; see "Filter language" below), `query_items` (the cards that match a filter across boards, in one order, optionally grouped, feature `query`; see "Query items" below), `stats` (day series of item counts and activity, feature `stats`; see "Stats" below), `facet_counts` (the counts for each value of one property under the other filters, feature `query`), `update_item`, `move_item`, `move_item_board` (feature `item.move_board`), `set_owner`, `add_subscribers`, `set_subscription_level`, `remove_subscribers`, `set_waiting`, `clear_waiting`, `reactivate_wait`, `get_wait`, `answer_wait`, `claim_item`, `claim_next_task`, `release_item`, `heartbeat_item`, `delete_item`, `mark_duplicate`, `relate_items`, `unrelate_items` (feature `item.relations`) |
+| Items | `create_item`, `get_item`, `resolve_items` (a batch of item references to their current display data, feature `item.resolve_refs`; see below), `list_items`, `find_items` (cross-board search by PR/repo, stale owner or owner state, and by field, link, owner, subscriber, category, `waiting_on`, mention or title text; criteria combine; `kind` filters and `prefer_board` lists one board's matches first, feature `item.title_search`), `mentions_of`, `get_board_view` (columns of one kind), `get_unified_column` (one status category's tasks across boards, feature `board.unified_column`; see "Unified column" below), `parse_filter` (the filter language's one parser; see "Filter language" below), `query_items` (the cards that match a filter across boards, in one order, optionally grouped, feature `query`; see "Query items" below), `stats` (day series of item counts and activity, feature `stats`; see "Stats" below), `facet_counts` (the counts for each value of one property under the other filters, feature `query`), `update_item`, `move_item`, `move_item_board` (feature `item.move_board`), `set_owner`, `add_subscribers`, `set_subscription_level`, `remove_subscribers`, `set_waiting`, `clear_waiting`, `reactivate_wait`, `get_wait`, `answer_wait`, `claim_item`, `claim_next_task`, `release_item`, `heartbeat_item`, `delete_item`, `mark_duplicate`, `relate_items`, `unrelate_items` (feature `item.relations`) |
 | History | `item_history` (with `since`), `activity`, `get_description_revision`, `purge_description_revisions` |
 | Comments | `add_comment`, `list_comments` (on items of either kind), `get_comment`, `list_thread`, `resolve_thread`, `reopen_thread` (feature `comment.threads`), `edit_comment`, `list_comment_revisions` (feature `comment.edit`), `delete_comment`, `purge_comment_revisions` (feature `comment.delete`), `react`, `unreact`, `list_reactions` (feature `comment.reactions`; §3 "History and comments") |
 | Inbox | `send_message`, `list_inbox`, `read_messages`, `mark_read`, `inbox_counts`, `inbox_after` (poll the private stream), `inbox_hook`, `ack_inbox_hook`, `delivery_report` (local administrator only, feature `delivery.urgency`; §8.5 "Typed urgency") |
@@ -1667,6 +1669,22 @@ The manifest feature `item.owner_activity` announces `owner_active_at` on
 cards, the `heartbeat_item` method, the `owner_activity` event, and the
 optional `stale_for_secs`, `owner_state` and `sort` (`rank` or `activity`)
 parameters of `list_items` and `find_items` (§7 "Owner liveness").
+
+The manifest feature `item.resolve_refs` announces `resolve_items`, which the
+web UI uses for inline task-reference chips. Params `{ refs }`: 1 to 100
+strings, each at most 256 bytes, in the forms that `get_item` takes (an item
+id, `<board>#<number>`, `<board>/<key>`, with former board slugs and a moved
+item's former number or key). Zero refs, more than 100, or a longer ref is
+`invalid_request`. The result `{ items: [{ ref, item }], cursor }` comes from
+one read snapshot, in request order: `ref` is the string as sent, and `item`
+is `{ id, board_id, board_slug, number, kind, title, status_category }`, the
+item's current data. A ref that does not parse, names no item, names a deleted
+item, or names a board the caller cannot read is left out, with no error and
+no reason, and so is a repeated ref. Access follows `get_item`: any registered
+agent reads all boards in local mode, and with hosted read scoping enabled
+both the referenced board (including aliases) and the item's current board
+must grant membership to the caller. The transport re-checks the credential
+before replying (§9). The method is a read and writes no event.
 
 ### Wiki write transport
 

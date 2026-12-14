@@ -198,6 +198,8 @@ pub use relations::{
     duplicate_permission_and_races_contract, duplicate_replacement_and_deletion_contract,
     duplicate_status_role_contract, related_items_contract,
 };
+mod resolve_refs;
+pub use resolve_refs::resolve_items_contract;
 mod wiki;
 pub use wiki::{
     wiki_append_contract, wiki_board_delete_contract, wiki_board_delete_expiry_contract,
@@ -3243,6 +3245,7 @@ where
     Box::pin(duplicate_mark_and_reopen_contract(factory().await)).await?;
     Box::pin(duplicate_status_role_contract(factory().await)).await?;
     related_items_contract(factory().await).await?;
+    resolve_items_contract(factory().await).await?;
     Box::pin(duplicate_dependency_repoint_contract(factory().await)).await?;
     Box::pin(duplicate_permission_and_races_contract(factory().await)).await?;
     Box::pin(duplicate_replacement_and_deletion_contract(factory().await)).await?;
@@ -4623,6 +4626,13 @@ macro_rules! __conformance_tests {
                 let factory = $factory;
                 let $pattern = factory().await;
                 $crate::conformance::related_items_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn resolve_items_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::resolve_items_contract($store).await
             }
 
             #[tokio::test(flavor = "multi_thread")]

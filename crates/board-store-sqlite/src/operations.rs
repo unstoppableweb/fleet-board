@@ -4522,6 +4522,15 @@ impl Store for SqliteStore {
         self.read(move |conn, _| queries::hosted_item(conn, &r, member))
             .await
     }
+    async fn resolve_items(
+        &self,
+        refs: &[String],
+        member: Option<AgentId>,
+    ) -> Result<Snapshot<Vec<board_core::ResolvedRef>>> {
+        let refs = refs.to_vec();
+        self.read(move |conn, store| queries::resolve_items(conn, store, &refs, member))
+            .await
+    }
     async fn get_board(&self, id: BoardId) -> Result<Snapshot<BoardWithStatuses>> {
         self.read(move |conn, store| queries::board_snapshot(conn, store, id, None))
             .await

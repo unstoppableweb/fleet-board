@@ -938,6 +938,14 @@ mod tests {
             unimplemented!("not used by EventHub tests")
         }
 
+        async fn resolve_items(
+            &self,
+            _refs: &[String],
+            _member: Option<AgentId>,
+        ) -> StoreResult<Snapshot<Vec<board_core::ResolvedRef>>> {
+            unimplemented!("not used by EventHub tests")
+        }
+
         async fn get_board(&self, _board: BoardId) -> StoreResult<Snapshot<BoardWithStatuses>> {
             unimplemented!("not used by EventHub tests")
         }
