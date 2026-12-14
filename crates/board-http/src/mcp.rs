@@ -297,7 +297,7 @@ async fn serve_request(
     }
     let read = tokio::select! {
         biased;
-        () = wait_revoked(auth.revoked.clone()) => {
+        () = wait_revoked(auth.revoked.clone(), None) => {
             return refused_before_dispatch(
                 &auth,
                 flag_refusal(&auth, "the agent token was revoked during the request"),
@@ -763,6 +763,10 @@ impl EgressGate {
                 let store = Arc::clone(&store);
                 let calls = calls.clone();
                 async move {
+                    // Only a hosted stream has a post-decision deadline; a
+                    // local frame waits for the lock up to `wait` once.
+                    let hosted = calls.is_some();
+                    let mut noted = noted;
                     // One decision while this frame holds the lock alone; the
                     // guard drops at the end of this block, before the frame
                     // goes on, so it never waits for the client.
@@ -794,7 +798,11 @@ impl EgressGate {
                         None
                     };
                     let _decision = loop {
-                        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+                        let left = if hosted {
+                            deadline.saturating_duration_since(tokio::time::Instant::now())
+                        } else {
+                            wait
+                        };
                         if left.is_zero() {
                             return (frame, Verdict::End);
                         }
@@ -804,7 +812,7 @@ impl EgressGate {
                         if let Some(hold) = &checkpoint {
                             hold.at_decision().await;
                         }
-                        if tokio::time::Instant::now() >= deadline {
+                        if hosted && tokio::time::Instant::now() >= deadline {
                             return (frame, Verdict::End);
                         }
                         if credential.unknowns() != unknowns {
@@ -813,11 +821,25 @@ impl EgressGate {
                         // The redaction boundary (ARCHITECTURE "Buffered
                         // copies"): no await from here (the redaction and the
                         // credential checks) to the hand-off to hyper, so the
-                        // frame leaves in the poll that checked it.
+                        // frame leaves in the poll that checked it. A hosted
+                        // frame waits for the outcome of a delete that began,
+                        // without the decision and within its budget, and
+                        // decides again after a rollback.
                         if store.redaction_generation().started != noted {
-                            #[cfg(feature = "test-support")]
-                            ENDED_BY_REDACTION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            return (frame, Verdict::End);
+                            drop(decision);
+                            let resumed = if hosted {
+                                crate::unredacted_since(store.as_ref(), noted, deadline).await
+                            } else {
+                                None
+                            };
+                            let Some(generation) = resumed else {
+                                #[cfg(feature = "test-support")]
+                                ENDED_BY_REDACTION
+                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                return (frame, Verdict::End);
+                            };
+                            noted = generation;
+                            continue;
                         }
                         let Some(watch) = membership.as_ref().filter(|watch| !watch.is_open())
                         else {
@@ -1323,11 +1345,40 @@ impl HttpBackend {
     }
 
     async fn inbox_match(&self, filter: InboxWaitFilter) -> Result<InboxWaitMatch, ApiError> {
+        // A hosted wait with a board or item filter watches the caller's
+        // grants from before the filter resolves: a grant end during the
+        // wait ends it with no message. A matched message's reply hands the
+        // same watch to its last check; a reply with no message (a timeout)
+        // has no grant wait.
+        let grants = match self.board.hosted_read_member(&self.auth.actor()) {
+            Some(agent) if filter.board.is_some() || filter.about.is_some() => Some(
+                self.board
+                    .store()
+                    .watch_event_grants(agent, &[])
+                    .await
+                    .map_err(crate::map_store_error)?,
+            ),
+            _ => None,
+        };
+        let watched = grants.as_ref();
+        let calls = &self.calls;
+        let matched = |message: MessageSummary, cursor: Cursor| async move {
+            match watched {
+                Some(watch) if watch.revoked().await => Err(ApiError::snapshot_required(
+                    "board access changed; read a new snapshot",
+                )),
+                Some(watch) => {
+                    let _ = calls.event_grants.set(Arc::clone(watch));
+                    Ok(InboxWaitMatch { message, cursor })
+                }
+                None => Ok(InboxWaitMatch { message, cursor }),
+            }
+        };
         let filters = self.resolve(&filter).await?;
         let mut cursor = match filter.after {
             Some(after) => after,
             None => match self.scan_unread(&filters).await? {
-                (Some(message), cursor) => return Ok(InboxWaitMatch { message, cursor }),
+                (Some(message), cursor) => return matched(message, cursor).await,
                 (None, cursor) => cursor,
             },
         };
@@ -1341,7 +1392,21 @@ impl HttpBackend {
                 // A wait point: the reads before it hold none of the reply's
                 // data (a timeout result holds none).
                 self.calls.restart();
-                match stream.next().await {
+                // A committed end of a grant ends a filtered hosted wait at
+                // once, also with no message to match; a rollback does not.
+                let next = match &grants {
+                    Some(watch) => tokio::select! {
+                        biased;
+                        () = watch.ended() => {
+                            return Err(ApiError::snapshot_required(
+                                "board access changed; read a new snapshot",
+                            ));
+                        }
+                        next = stream.next() => next,
+                    },
+                    None => stream.next().await,
+                };
+                match next {
                     Some((generation, InboxHubItem::Event(event))) => {
                         let envelope = InboxEventEnvelope::from_event(store_id, &event);
                         if let Ok(Some(InboxEventBody::MessageReceived { message })) =
@@ -1353,10 +1418,7 @@ impl HttpBackend {
                             // hand-off, so a delete during the wait does not
                             // refuse it.
                             self.calls.note(generation);
-                            return Ok(InboxWaitMatch {
-                                message,
-                                cursor: envelope.cursor,
-                            });
+                            return matched(message, envelope.cursor).await;
                         }
                     }
                     Some((_, InboxHubItem::Reset(_))) => break true,
@@ -1376,12 +1438,7 @@ impl HttpBackend {
             }
             // Without `after`, re-scan with the same filters, then follow on.
             match self.scan_unread(&filters).await? {
-                (Some(message), at) => {
-                    return Ok(InboxWaitMatch {
-                        message,
-                        cursor: at,
-                    });
-                }
+                (Some(message), at) => return matched(message, at).await,
                 (None, at) => cursor = at,
             }
         }

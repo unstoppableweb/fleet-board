@@ -691,6 +691,9 @@ async fn deliver_batch(
         // boards of the payload's items is registered before the item names
         // and the comment preview are read for this attempt. A grant end or
         // an item move after these reads makes the attempt stale.
+        // Each attempt sends a grant-scoped copy, and `batch.payload` keeps
+        // every reference for the next attempt.
+        let mut scoped = None;
         let reads = if store.admin_grants_only() {
             let mut items: Vec<_> = batch
                 .payload
@@ -709,13 +712,14 @@ async fn deliver_batch(
                 .scope_delivery_items(batch.agent.id, payload, content)
                 .await
             {
-                Ok(payload) => batch.payload = payload,
+                Ok(payload) => scoped = Some(payload),
                 Err(_) => return None,
             }
             Some(watch)
         } else {
             None
         };
+        let payload = scoped.as_ref().unwrap_or(&batch.payload);
         let mention_source = if matches!(
             batch.channel.registration,
             DeliveryChannelRegistration::Fleet {
@@ -724,7 +728,7 @@ async fn deliver_batch(
                 ..
             }
         ) && let Some((_, comment)) =
-            batch.payload.newest_summary_comment(Topic::Mentioned)
+            payload.newest_summary_comment(Topic::Mentioned)
         {
             // Hosted mode reads the body only through the recipient's
             // current grant on the comment's board.
@@ -798,7 +802,7 @@ async fn deliver_batch(
             &batch.channel.registration,
             &batch.channel.id,
             &batch.agent,
-            &batch.payload,
+            payload,
             &batch.key,
             mention_source.as_ref().map(board_core::CommentBody::as_str),
             &check,

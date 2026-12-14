@@ -793,11 +793,69 @@ impl Identity {
     }
 }
 
-async fn wait_revoked(mut receiver: watch::Receiver<bool>) {
-    while !*receiver.borrow_and_update() {
-        if receiver.changed().await.is_err() {
-            break;
+/// Returns when the revocation flag of a stream's credential rises. With
+/// `hosted`, a raised flag of a pending change waits for the change's
+/// decision within [`HOSTED_DECISION_BUDGET`]: a change that the store
+/// refuses lets the stream go on.
+async fn wait_revoked(mut receiver: watch::Receiver<bool>, hosted: Option<Arc<Authenticated>>) {
+    loop {
+        if *receiver.borrow_and_update() {
+            let deadline = tokio::time::Instant::now() + HOSTED_DECISION_BUDGET;
+            match &hosted {
+                Some(auth) if credential_settled(auth, deadline).await => continue,
+                _ => return,
+            }
         }
+        if receiver.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+/// The budget of one hosted read decision: its waits for a pending grant
+/// end, credential change or redaction.
+const HOSTED_DECISION_BUDGET: Duration = Duration::from_secs(5);
+
+/// Whether the credential of a hosted read is current. A raised flag of a
+/// pending change is waited for with the credential decision, at most until
+/// `deadline`, and read again after it: a refused change leaves the
+/// credential current, a committed or unknown one does not.
+async fn credential_settled(auth: &Authenticated, deadline: tokio::time::Instant) -> bool {
+    if auth.refusal().is_none() {
+        return true;
+    }
+    let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+    let Some(_decision) = auth.credential.decide(left).await else {
+        return false;
+    };
+    auth.refusal().is_none()
+}
+
+/// The redaction generation to note in place of `noted` when no redacting
+/// write that began after `noted` committed. A write in progress is waited
+/// for, at most until `deadline`; `None` after a commit or past the
+/// deadline. No redacting write is pending at the returned generation.
+pub(crate) async fn unredacted_since(
+    store: &dyn board_store::Store,
+    mut noted: u64,
+    deadline: tokio::time::Instant,
+) -> Option<u64> {
+    loop {
+        let generation = store.redaction_generation();
+        if generation.started == noted {
+            return Some(noted);
+        }
+        if generation.committed_since(noted) {
+            return None;
+        }
+        if generation.settled() {
+            noted = generation.finished;
+            continue;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return None;
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
     }
 }
 
@@ -999,16 +1057,6 @@ async fn last_check(
     if let Some(gate) = &state.egress {
         gate.at_credential_read().await;
     }
-    // A pending grant end is waited for before the checks below, which read
-    // the credential and the redaction generation after its outcome.
-    if let LastCheck::HostedEvents { membership, .. }
-    | LastCheck::Mcp {
-        membership: Some(membership),
-        ..
-    } = &check
-    {
-        let _ = membership.revoked().await;
-    }
     if let LastCheck::Download {
         membership: Some(ref grant),
         ..
@@ -1020,42 +1068,74 @@ async fn last_check(
             return Err(download_grant_busy());
         }
     }
-    let (refused, pending) = credential_answers(&check, identity);
-    if let Some(refusal) = refused {
-        return Err(refusal);
-    }
-    // A reply that holds no stored data needs no redaction compare.
-    let overtaken =
-        generation.is_some_and(|generation| store.redaction_generation().started != generation);
-    let replay = matches!(
-        check,
-        LastCheck::Replay(_) | LastCheck::Mcp { replay: true, .. }
-    );
-    if overtaken && replay {
-        return Err(board_daemon::board::stored_result_gone());
-    }
-    if let Some(pending) = pending {
-        return Err(pending);
-    }
-    let event_membership = match check {
+    let event_membership = match &check {
         LastCheck::HostedEvents { membership, .. } => Some(membership),
-        LastCheck::Mcp { membership, .. } => membership,
+        LastCheck::Mcp { membership, .. } => membership.as_ref(),
         _ => None,
     };
-    // No await from here: a grant end that began after the wait above
-    // counts as an end.
-    if event_membership.is_some_and(|watch| !watch.is_open()) {
-        return Err(ApiError::snapshot_required(
-            "board access changed; read a new snapshot",
-        ));
+    let hosted_events = matches!(check, LastCheck::HostedEvents { .. });
+    let mut generation = generation;
+    // One budget for the waits of a hosted event reply: a pending grant
+    // end, and for a hosted event reply a pending redaction, are waited for
+    // before the checks below, which read the credential and the redaction
+    // generation after the outcome. A grant end that begins after the wait
+    // is waited for again, within the same budget.
+    let deadline = tokio::time::Instant::now() + HOSTED_DECISION_BUDGET;
+    loop {
+        // The grant watch's outcome is noted here and answered after the
+        // credential checks: a confirmed revocation or expiry comes first.
+        let access_ended = match event_membership {
+            Some(membership) => !matches!(
+                tokio::time::timeout_at(deadline, membership.revoked()).await,
+                Ok(false)
+            ),
+            None => false,
+        };
+        if hosted_events
+            && let Some(noted) = generation
+            && store.redaction_generation().started != noted
+        {
+            generation = Some(
+                unredacted_since(store.as_ref(), noted, deadline)
+                    .await
+                    .unwrap_or(noted),
+            );
+        }
+        let (refused, pending) = credential_answers(&check, identity);
+        if let Some(refusal) = refused {
+            return Err(refusal);
+        }
+        if access_ended {
+            return Err(ApiError::snapshot_required(
+                "board access changed; read a new snapshot",
+            ));
+        }
+        // A reply that holds no stored data needs no redaction compare.
+        let overtaken =
+            generation.is_some_and(|generation| store.redaction_generation().started != generation);
+        let replay = matches!(
+            check,
+            LastCheck::Replay(_) | LastCheck::Mcp { replay: true, .. }
+        );
+        if overtaken && replay {
+            return Err(board_daemon::board::stored_result_gone());
+        }
+        if let Some(pending) = pending {
+            return Err(pending);
+        }
+        // No await from here: a grant end that began after the wait above
+        // is waited for again.
+        if event_membership.is_some_and(|watch| !watch.is_open()) {
+            continue;
+        }
+        if overtaken {
+            return Err(ApiError::unavailable(
+                "a delete committed while the reply was prepared; send the request again",
+                true,
+            ));
+        }
+        return Ok(());
     }
-    if overtaken {
-        return Err(ApiError::unavailable(
-            "a delete committed while the reply was prepared; send the request again",
-            true,
-        ));
-    }
-    Ok(())
 }
 
 /// The credential answers of a last check, final first: a confirmed
@@ -1418,11 +1498,28 @@ async fn download_attachment(
                     if let Some(gate) = &gate {
                         gate.at_body_read().await;
                     }
-                    // The watch wait comes first: the credential and expiry
-                    // checks read their state after its outcome.
-                    return grant.valid().await
-                        && authentication.refusal().is_none()
-                        && !mcp::expired(authentication.agent.expires_at);
+                    // One budget for the waits of this chunk: a pending
+                    // grant end and a pending credential change are waited
+                    // for, and after each wait every check runs again. The
+                    // grant, the credential and its expiry are read
+                    // together after the last wait, with no await before
+                    // the hand-off.
+                    let deadline = tokio::time::Instant::now() + HOSTED_DECISION_BUDGET;
+                    loop {
+                        let valid = tokio::time::timeout_at(deadline, grant.valid()).await;
+                        if !matches!(valid, Ok(true)) {
+                            return false;
+                        }
+                        if authentication.refusal().is_some() {
+                            if !credential_settled(&authentication, deadline).await {
+                                return false;
+                            }
+                            continue;
+                        }
+                        if grant.open() {
+                            return !mcp::expired(authentication.agent.expires_at);
+                        }
+                    }
                 }
                 store.redaction_generation().started == generation
             }
@@ -1481,6 +1578,11 @@ impl DownloadGrant {
             Some(watch) => !watch.revoked().await,
             None => false,
         }
+    }
+
+    /// Whether the checked access is open with no ending write pending.
+    fn open(&self) -> bool {
+        self.watch.get().is_some_and(|watch| watch.is_open())
     }
 }
 
@@ -1788,6 +1890,10 @@ async fn events(
         Ok(stream) => stream,
         Err(error) => return api_error(error),
     };
+    let hosted_auth = hosted_stream
+        .as_ref()
+        .map(|stream| Arc::new(stream.auth.clone()));
+    let stream_auth = hosted_auth.clone();
     let presence_opt_in = !hosted
         && params
             .iter()
@@ -1881,7 +1987,7 @@ async fn events(
         heartbeat.tick().await;
         loop {
             let (chunk, generation, access, end) = tokio::select! {
-                () = wait_revoked(revoked.clone()) => break,
+                () = wait_revoked(revoked.clone(), hosted_auth.clone()) => break,
                 () = sender.closed() => break,
                 () = wait_shutdown(shutdown.clone()) => break,
                 _ = heartbeat.tick() => (sse::HEARTBEAT.to_owned(), None, None, false),
@@ -1922,7 +2028,7 @@ async fn events(
             };
             let queued = gate.as_ref().map(|_| chunk.bytes.clone());
             tokio::select! {
-                () = wait_revoked(revoked.clone()) => break,
+                () = wait_revoked(revoked.clone(), hosted_auth.clone()) => break,
                 result = sender.send(chunk) => if result.is_err() { break; },
                 () = wait_shutdown(shutdown.clone()) => break,
             }
@@ -1947,7 +2053,7 @@ async fn events(
                 hosted_stream,
             )
             .take_until(wait_shutdown(state.board.shutdown_receiver()))
-            .take_until(wait_revoked(stream_revoked)),
+            .take_until(wait_revoked(stream_revoked, stream_auth)),
         ),
     )
         .into_response()
@@ -1991,10 +2097,25 @@ async fn inbox_events(
             Err(error) => return api_error(map_store_error(error)),
         },
     };
-    let hosted_stream = match state.hosted_sse(&auth) {
+    let mut hosted_stream = match state.hosted_sse(&auth) {
         Ok(stream) => stream,
         Err(error) => return api_error(error),
     };
+    if let Some(stream) = &mut hosted_stream {
+        match state
+            .board
+            .store()
+            .watch_event_grants(auth.agent.id, &[])
+            .await
+        {
+            Ok(watch) => stream.grants = Some(watch),
+            Err(error) => return api_error(map_store_error(error)),
+        }
+    }
+    let hosted_auth = hosted_stream
+        .as_ref()
+        .map(|stream| Arc::new(stream.auth.clone()));
+    let stream_auth = hosted_auth.clone();
     let subscription = state.board.inbox_stream_tagged(auth.agent.id, resume);
     let (presence_guard, presence_receiver) = state
         .board
@@ -2019,7 +2140,7 @@ async fn inbox_events(
         heartbeat.tick().await;
         loop {
             let (chunk, generation, end) = tokio::select! {
-                ()=wait_revoked(revoked.clone())=>break,
+                ()=wait_revoked(revoked.clone(), hosted_auth.clone())=>break,
                 ()=sender.closed()=>break,
                 ()=wait_shutdown(shutdown.clone())=>break,
                 _=heartbeat.tick()=>(sse::HEARTBEAT.to_owned(),None,false),
@@ -2052,7 +2173,7 @@ async fn inbox_events(
             };
             let queued = gate.as_ref().map(|_| chunk.bytes.clone());
             tokio::select! {
-                ()=wait_revoked(revoked.clone())=>break,
+                ()=wait_revoked(revoked.clone(), hosted_auth.clone())=>break,
                 ()=wait_shutdown(shutdown.clone())=>break,
                 result=sender.send(chunk)=>if result.is_err(){break;},
             }
@@ -2077,7 +2198,7 @@ async fn inbox_events(
                 hosted_stream,
             )
             .take_until(wait_shutdown(state.board.shutdown_receiver()))
-            .take_until(wait_revoked(stream_revoked))
+            .take_until(wait_revoked(stream_revoked, stream_auth))
             .take_until(async move { credential.unknown_past(unknowns).await }),
         ),
     )
@@ -2103,6 +2224,11 @@ struct HostedEvent {
 struct HostedSse {
     auth: Authenticated,
     selected: Vec<BoardId>,
+    /// A hosted inbox stream's watch on every grant of its agent,
+    /// registered before the stream reads or projects an inbox event: a
+    /// committed grant end closes the stream at its next chunk, and the
+    /// client resumes from its last cursor with a new projection.
+    grants: Option<Arc<board_store::ReadWatch>>,
     _permit: HostedStreamPermit,
 }
 
@@ -2143,6 +2269,7 @@ impl HttpState {
         Ok(Some(HostedSse {
             auth: auth.clone(),
             selected: Vec::new(),
+            grants: None,
             _permit: HostedStreamPermit(Arc::clone(&self.hosted_streams), agent),
         }))
     }
@@ -2153,6 +2280,7 @@ async fn hosted_egress(
     hosted: &HostedSse,
     chunk: EgressChunk,
     gate: Option<&test_support::Hold>,
+    deadline: tokio::time::Instant,
 ) -> Result<Option<EgressChunk>, ()> {
     let auth = &hosted.auth;
     let boards = chunk
@@ -2164,30 +2292,34 @@ async fn hosted_egress(
         required.extend_from_slice(boards);
         required.extend_from_slice(&hosted.selected);
     }
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    // `deadline` bounds every wait of this chunk: its grant watch
+    // registrations, its waits on a pending grant end and its credential
+    // decisions.
     loop {
+        if tokio::time::Instant::now() >= deadline {
+            return Err(());
+        }
         let membership = if required.is_empty() {
-            None
+            hosted.grants.clone()
         } else {
-            Some(
-                store
-                    .watch_event_grants(auth.agent.id, &required)
-                    .await
-                    .map_err(|_| ())?,
-            )
+            let watch = store.watch_event_grants(auth.agent.id, &required);
+            match tokio::time::timeout_at(deadline, watch).await {
+                Ok(Ok(watch)) => Some(watch),
+                _ => return Err(()),
+            }
         };
         let reset = if required.is_empty() {
             None
         } else {
-            let granted = store
-                .board_memberships(auth.agent.id, &required)
-                .await
-                .map_err(|_| ())?;
+            let granted = store.board_memberships(auth.agent.id, &required);
+            let Ok(Ok(granted)) = tokio::time::timeout_at(deadline, granted).await else {
+                return Err(());
+            };
             if let Some(gate) = gate {
                 gate.row_held().await;
             }
             if !hosted.selected.iter().all(|board| granted.contains(board)) {
-                Some(store.head().await.map_err(|_| ())?)
+                Some(head_within(store, deadline).await?)
             } else if !boards.iter().all(|board| granted.contains(board)) {
                 if !chunk
                     .access
@@ -2199,41 +2331,64 @@ async fn hosted_egress(
                 }
                 // The reset names a head read after the grant check, never
                 // the cursor of the withheld event.
-                Some(store.head().await.map_err(|_| ())?)
+                Some(head_within(store, deadline).await?)
             } else {
                 None
             }
         };
-        // A pending grant end is waited for; one that begins after this
-        // wait counts as an end.
+        // A pending grant end is waited for within the budget.
         if let Some(watch) = &membership
-            && watch.revoked().await
+            && !matches!(
+                tokio::time::timeout_at(deadline, watch.revoked()).await,
+                Ok(false)
+            )
         {
             return Err(());
         }
-        if let Some(_decision) = auth.credential.try_decide() {
-            let (refused, pending) = mcp::credential_answers(auth);
-            return if refused.is_none()
-                && pending.is_none()
-                && membership.as_ref().is_none_or(|watch| watch.is_open())
-            {
-                Ok(Some(match reset {
-                    Some(cursor) => EgressChunk {
-                        generation: None,
-                        access: None,
-                        end: true,
-                        bytes: Bytes::from(sse::format_reset("snapshot_required", &cursor)),
-                    },
-                    None => chunk,
-                }))
-            } else {
-                Err(())
-            };
-        }
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        if remaining.is_zero() || auth.credential.decide(remaining).await.is_none() {
+        // A chunk past its budget takes no decision, also on a free lock.
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
             return Err(());
         }
+        let Some(decision) = auth.credential.decide(deadline - now).await else {
+            return Err(());
+        };
+        if let Some(gate) = gate {
+            gate.at_decision().await;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(());
+        }
+        let (refused, pending) = mcp::credential_answers(auth);
+        if refused.is_some() || pending.is_some() {
+            return Err(());
+        }
+        // A grant end that began after the wait above: release the
+        // decision, and check the grants again after its outcome.
+        if membership.as_ref().is_some_and(|watch| !watch.is_open()) {
+            drop(decision);
+            continue;
+        }
+        return Ok(Some(match reset {
+            Some(cursor) => EgressChunk {
+                generation: None,
+                access: None,
+                end: true,
+                bytes: Bytes::from(sse::format_reset("snapshot_required", &cursor)),
+            },
+            None => chunk,
+        }));
+    }
+}
+
+/// The store head, read within `deadline`.
+async fn head_within(
+    store: &dyn board_store::Store,
+    deadline: tokio::time::Instant,
+) -> Result<board_core::Cursor, ()> {
+    match tokio::time::timeout_at(deadline, store.head()).await {
+        Ok(Ok(head)) => Ok(head),
+        _ => Err(()),
     }
 }
 
@@ -2259,23 +2414,53 @@ fn egress(
         let hosted = hosted.clone();
         async move {
             let mut receiver = receiver?;
-            while let Some(chunk) = receiver.recv().await {
+            'chunks: while let Some(chunk) = receiver.recv().await {
                 if let Some(gate) = &gate {
                     gate.wait_open().await;
                 }
-                let chunk = match &hosted {
-                    Some(hosted) => {
-                        match hosted_egress(store.as_ref(), hosted, chunk, gate.as_ref()).await {
-                            Ok(Some(chunk)) => chunk,
-                            Ok(None) => continue,
-                            Err(()) => return None,
+                let mut chunk = chunk;
+                // A hosted stream has one budget for every wait of a chunk.
+                // It waits for the outcome of a delete that began after the
+                // hub's check (a rollback lets the chunk go on), then for
+                // its grant and credential checks; a delete that begins
+                // during those checks is waited for, and the checks run
+                // again.
+                let deadline = tokio::time::Instant::now() + HOSTED_DECISION_BUDGET;
+                while let Some(hosted) = &hosted {
+                    if let Some(generation) = chunk.generation
+                        && store.redaction_generation().started != generation
+                    {
+                        chunk.generation =
+                            unredacted_since(store.as_ref(), generation, deadline).await;
+                        if chunk.generation.is_none() {
+                            tracing::debug!("sse.egress.redacted: the stream ends for a reload");
+                            return None;
                         }
                     }
-                    None => chunk,
-                };
-                if chunk
-                    .generation
-                    .is_some_and(|generation| store.redaction_generation().started != generation)
+                    let checked =
+                        hosted_egress(store.as_ref(), hosted, chunk, gate.as_ref(), deadline);
+                    chunk = match checked.await {
+                        Ok(Some(chunk)) => chunk,
+                        Ok(None) => continue 'chunks,
+                        Err(()) => return None,
+                    };
+                    if chunk
+                        .generation
+                        .is_none_or(|generation| store.redaction_generation().started == generation)
+                    {
+                        // The check above is a hosted chunk's last one: the
+                        // chunk goes to the client with no other await.
+                        if let Some(gate) = &gate {
+                            gate.at_handoff().await;
+                        }
+                        break;
+                    }
+                }
+                // A local chunk's redaction check.
+                if hosted.is_none()
+                    && chunk.generation.is_some_and(|generation| {
+                        store.redaction_generation().started != generation
+                    })
                 {
                     tracing::debug!("sse.egress.redacted: the stream ends for a reload");
                     return None;
@@ -2561,6 +2746,8 @@ pub mod test_support {
         dispatched: std::sync::Mutex<Option<ReplyHold>>,
         /// A pause of the next `/mcp` frame at its credential decision.
         decision: std::sync::Mutex<Option<ReplyHold>>,
+        /// A pause of the next hosted SSE chunk after its last check.
+        handoff: std::sync::Mutex<Option<ReplyHold>>,
         /// A pause of the next `/mcp` wait result before its credential check.
         wait_check: std::sync::Mutex<Option<ReplyHold>>,
         /// A pause of the next `/mcp` cancellation before its effect.
@@ -2622,6 +2809,7 @@ pub mod test_support {
                     row: std::sync::Mutex::new(None),
                     dispatched: std::sync::Mutex::new(None),
                     decision: std::sync::Mutex::new(None),
+                    handoff: std::sync::Mutex::new(None),
                     wait_check: std::sync::Mutex::new(None),
                     cancel: std::sync::Mutex::new(None),
                     cancel_effect: std::sync::Mutex::new(None),
@@ -2688,6 +2876,23 @@ pub mod test_support {
 
         pub(crate) async fn at_decision(&self) {
             Self::held(&self.decision).await;
+        }
+
+        /// Pauses the next hosted SSE chunk after its last check, before it
+        /// goes to the client. The first end fires there; the chunk goes on
+        /// when the second end sends or drops.
+        #[must_use]
+        pub fn pause_next_handoff(
+            &self,
+        ) -> (
+            tokio::sync::oneshot::Receiver<()>,
+            tokio::sync::oneshot::Sender<()>,
+        ) {
+            Self::arm(&self.handoff)
+        }
+
+        pub(crate) async fn at_handoff(&self) {
+            Self::held(&self.handoff).await;
         }
 
         /// From now on, reports each `/mcp` stream frame that starts to wait
@@ -3063,6 +3268,10 @@ mod test_support {
         }
 
         pub(crate) fn at_decision(&self) -> std::future::Ready<()> {
+            match *self {}
+        }
+
+        pub(crate) fn at_handoff(&self) -> std::future::Ready<()> {
             match *self {}
         }
 

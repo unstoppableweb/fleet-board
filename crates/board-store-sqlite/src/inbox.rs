@@ -78,12 +78,16 @@ pub(crate) fn check_cursor(
     }
 }
 
+/// The inbox events of `agent` after `cursor`. With `hosted`, each message
+/// summary is projected against `agent`'s current grants
+/// ([`project_summary`]); the event's `seq`, tag and time are as stored.
 pub(crate) fn after(
     conn: &Connection,
     store_id: board_core::StoreId,
     agent: AgentId,
     cursor: &Cursor,
     limit: u32,
+    hosted: bool,
 ) -> Result<Vec<Arc<InboxEvent>>> {
     board_core::PageRequest::new(Some(limit), None)?;
     check_cursor(conn, store_id, agent, cursor)?;
@@ -96,8 +100,47 @@ pub(crate) fn after(
             |r| r.get::<_, String>(0),
         )
         .map_err(db::error)?;
-    rows.map(|row| Ok(Arc::new(db::decode(&row.map_err(db::error)?)?)))
-        .collect()
+    rows.map(|row| {
+        let mut event: InboxEvent = db::decode(&row.map_err(db::error)?)?;
+        if hosted && let InboxEventBody::MessageReceived { message } = &mut event.body {
+            project_summary(conn, agent, message)?;
+        }
+        Ok(Arc::new(event))
+    })
+    .collect()
+}
+
+/// Projects a stored message summary of `member`'s inbox events as
+/// [`project_hosted`] projects its message: subject, references and
+/// structured answers.
+pub(crate) fn project_summary(
+    conn: &Connection,
+    member: AgentId,
+    summary: &mut board_core::MessageSummary,
+) -> Result<()> {
+    let mut message = Message {
+        id: summary.id,
+        recipient: summary.recipient,
+        thread: summary.thread,
+        sender: summary.sender,
+        kind: summary.kind,
+        topic: summary.topic,
+        subject: summary.subject.take(),
+        body: board_core::MessageBody::parse(UNAVAILABLE_NOTICE).map_err(StoreError::from)?,
+        reference: summary.reference.take(),
+        created_at: summary.created_at,
+        read_at: summary.read_at,
+        instructions: None,
+        answers: summary.answers.take(),
+        role: None,
+        urgency: None,
+        urgent: false,
+    };
+    project_hosted(conn, member, &mut message)?;
+    summary.subject = message.subject;
+    summary.reference = message.reference;
+    summary.answers = message.answers;
+    Ok(())
 }
 
 pub(crate) fn emit(m: &mut Mutation<'_>, agent: AgentId, body: InboxEventBody) -> Result<()> {
@@ -449,6 +492,229 @@ fn message_for(conn: &Connection, agent: AgentId, id: MessageId) -> Result<Messa
         .optional()
         .map_err(db::error)?;
     db::decode(&data.ok_or(StoreError::NotFound { what: "message" })?)
+}
+
+/// The body of a board notice whose board or task has no current grant.
+const UNAVAILABLE_NOTICE: &str = "Notification from an unavailable board.";
+
+/// Projects a stored message of `member`'s own inbox for a hosted read,
+/// against the grants in the reading transaction. A direct message is
+/// returned as stored. The recipient keeps every notice (its id, kind,
+/// topic, sender and times), and a notice keeps its board-derived text and
+/// references only while `member` holds a grant on the board that it names
+/// and on its task's current board. Without one, the notice has no subject,
+/// no instructions, no structured answers, only the references that
+/// `member` holds a grant for, and a neutral body. A move notice also needs a grant on the source board
+/// of its event. A member-removed notice keeps only its removal headline,
+/// with the board slug only under a grant on that board. An overflow digest
+/// lists tasks of many boards and gets a neutral body. A duplicate notice
+/// names its counterpart only with a grant on the board that its source
+/// event names; otherwise, or when the event is gone, it gets the wording
+/// that names only `member`'s own task. The text of a board's instruction
+/// revision needs a grant on that board.
+pub(crate) fn project_hosted(
+    conn: &Connection,
+    member: AgentId,
+    message: &mut Message,
+) -> Result<()> {
+    if message.kind != MessageKind::Notification {
+        return Ok(());
+    }
+    let reference = message.reference.clone().unwrap_or_default();
+    let board_granted = match reference.board {
+        Some(board) => db::is_board_member(conn, board, member)?,
+        None => true,
+    };
+    let item_granted = match reference.item {
+        Some(item) => item_board_granted(conn, item, member)?,
+        None => true,
+    };
+    if message.topic == Some(Topic::MemberRemoved) {
+        let first = message.body.as_str().lines().next().unwrap_or_default();
+        let actor = first
+            .split_once(" removed you from board ")
+            .map(|(actor, _)| actor);
+        let text = match (actor, board_granted && reference.board.is_some()) {
+            (Some(_), true) => first.to_owned(),
+            (Some(actor), false) => format!("{actor} removed you from a board."),
+            (None, _) => "You were removed from a board.".to_owned(),
+        };
+        if !board_granted {
+            message.subject = Some(
+                board_core::MessageSubject::parse("Removed from a board")
+                    .map_err(StoreError::from)?,
+            );
+            message.reference = None;
+        }
+        message.body = board_core::MessageBody::parse(&text).map_err(StoreError::from)?;
+        return Ok(());
+    }
+    if message.topic == Some(Topic::Overflow) {
+        message.body = board_core::MessageBody::parse(
+            "Many notices arrived at once. List the inbox for the newest ones.",
+        )
+        .map_err(StoreError::from)?;
+        return Ok(());
+    }
+    let source_granted =
+        message.topic != Some(Topic::Board) || named_board_granted(conn, member, message)?;
+    if !(board_granted && item_granted && source_granted) {
+        message.subject = None;
+        message.instructions = None;
+        message.answers = None;
+        message.body =
+            board_core::MessageBody::parse(UNAVAILABLE_NOTICE).map_err(StoreError::from)?;
+        message.reference = message.reference.take().and_then(|mut reference| {
+            if !board_granted || !source_granted {
+                reference.board = None;
+                reference.instruction_version = None;
+            }
+            if !item_granted || !source_granted {
+                reference.item = None;
+                reference.comment = None;
+            }
+            reference.seq = None;
+            (reference != board_core::MessageRef::default()).then_some(reference)
+        });
+        return Ok(());
+    }
+    if message.instructions.is_some() && reference.board.is_none() {
+        message.instructions = None;
+    }
+    if message.topic == Some(Topic::Duplicate) && !named_board_granted(conn, member, message)? {
+        let text = match own_duplicate_task(conn, &reference)? {
+            Some((own, canonical)) => board_core::inbox::own_task_duplicate_body(&own, canonical),
+            None => "A task was marked as a duplicate.".to_owned(),
+        };
+        message.body = board_core::MessageBody::parse(&text).map_err(StoreError::from)?;
+    }
+    Ok(())
+}
+
+/// The recipient's own task of a duplicate notice, as `board#number title`
+/// read from the task's current board and title, and whether the task is
+/// the canonical one: a relation event is about the canonical task, and a
+/// move or release event about the duplicate, so a notice whose task is not
+/// that event's task is the canonical owner's. `None` when the task or the
+/// source event is gone.
+fn own_duplicate_task(
+    conn: &Connection,
+    reference: &board_core::MessageRef,
+) -> Result<Option<(String, bool)>> {
+    let (Some(item), Some(seq)) = (reference.item, reference.seq) else {
+        return Ok(None);
+    };
+    let event: Option<(Option<String>, String)> = conn
+        .query_row(
+            "SELECT item_id,kind FROM events WHERE seq=?",
+            [db::integer(seq.0)?],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()
+        .map_err(db::error)?;
+    let Some((Some(event_item), kind)) = event else {
+        return Ok(None);
+    };
+    let canonical = kind == "relations_changed" || event_item != item.to_string();
+    let own: Option<(String, i64, String)> = conn
+        .query_row(
+            "SELECT b.slug,i.number,i.title FROM items i JOIN boards b ON b.id=i.board_id WHERE i.id=?",
+            [item.to_string()],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()
+        .map_err(db::error)?;
+    Ok(own.map(|(slug, number, title)| (format!("{slug}#{number} {title}"), canonical)))
+}
+
+/// Whether `member` holds a grant on the current board of `item`; `false`
+/// for an item that is gone.
+fn item_board_granted(
+    conn: &Connection,
+    item: board_core::ItemId,
+    member: AgentId,
+) -> Result<bool> {
+    let board: Option<String> = conn
+        .query_row(
+            "SELECT board_id FROM items WHERE id=?",
+            [item.to_string()],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(db::error)?;
+    match board {
+        Some(board) => db::is_board_member(conn, board.parse().map_err(db::invalid)?, member),
+        None => Ok(false),
+    }
+}
+
+/// Whether `member` holds a grant on the board that a duplicate notice or a
+/// move notice names besides its own task, as the notice's source event
+/// gives it (the same board that the notice's admission checked): a
+/// duplicate's counterpart board, or a move's source board. `false` when the
+/// source event is gone.
+fn named_board_granted(conn: &Connection, member: AgentId, message: &Message) -> Result<bool> {
+    use board_core::{EventBody, HandOffReason, MoveReason};
+
+    let Some((Some(own), Some(seq))) = message
+        .reference
+        .as_ref()
+        .map(|reference| (reference.board, reference.seq))
+    else {
+        return Ok(false);
+    };
+    let row: Option<(Option<String>, String, String)> = conn
+        .query_row(
+            "SELECT board_id,kind,data FROM events WHERE seq=?",
+            [db::integer(seq.0)?],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()
+        .map_err(db::error)?;
+    let Some((Some(event_board), kind, data)) = row else {
+        return Ok(false);
+    };
+    let event_board: BoardId = event_board.parse().map_err(db::invalid)?;
+    let Ok(Some(body)) = EventBody::decode(&kind, db::decode(&data)?) else {
+        return Ok(false);
+    };
+    let named = if message.topic == Some(Topic::Board) {
+        match &body {
+            EventBody::ItemBoardChanged { from, .. } => Some(from.board_id),
+            _ => None,
+        }
+    } else if own == event_board {
+        relation_board_id(&body).or(match &body {
+            EventBody::ItemMoved {
+                item,
+                reason: MoveReason::MarkedDuplicate,
+                ..
+            }
+            | EventBody::ItemReleased {
+                item,
+                reason: Some(HandOffReason::MarkedDuplicate),
+                ..
+            } => item
+                .duplicate_of
+                .as_ref()
+                .map(|canonical| canonical.board_id),
+            _ => None,
+        })
+    } else {
+        Some(event_board)
+    };
+    named.map_or(Ok(false), |board| db::is_board_member(conn, board, member))
+}
+
+/// Projects each message of a hosted inbox read ([`project_hosted`]).
+pub(crate) fn project_all(
+    conn: &Connection,
+    member: AgentId,
+    messages: &mut [Message],
+) -> Result<()> {
+    messages
+        .iter_mut()
+        .try_for_each(|message| project_hosted(conn, member, message))
 }
 
 pub(crate) fn mark(m: &mut Mutation<'_>, ids: Option<Vec<MessageId>>) -> Result<Vec<MessageId>> {

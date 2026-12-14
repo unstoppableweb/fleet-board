@@ -522,9 +522,17 @@ pub async fn comment_delete_contract(store: Arc<dyn Store>) -> CaseResult {
         Err(StoreError::Forbidden(ForbiddenReason::CommentDeleteRequired { board: id })) if id == board.id
     ));
 
+    let noted = store.redaction_generation();
     let deleted = store
         .delete_comment(&at(author.clone(), 120), secret.id)
         .await?;
+    // A backend that counts redacting writes notes this committed delete.
+    let generation = store.redaction_generation();
+    if generation.started != noted.started {
+        assert!(generation.settled());
+        assert_eq!(generation.committed, generation.started);
+        assert!(generation.committed_since(noted.finished));
+    }
     let tombstone = &deleted.value.comment;
     assert_eq!(tombstone.body.as_str(), DELETED_COMMENT_TEXT);
     assert_eq!(tombstone.deleted_at, Some(Timestamp(120)));

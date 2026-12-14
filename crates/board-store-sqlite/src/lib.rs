@@ -214,19 +214,28 @@ impl WriterClockSlot {
 }
 
 /// The redaction generation: `started` rises before a batch with a
-/// comment delete or purge commits, `finished` after the commit ends.
+/// comment delete or purge commits, `finished` after the commit ends, and
+/// `committed` takes the batch's `started` value before `finished` when
+/// the commit succeeds.
 #[derive(Debug, Default)]
 pub(crate) struct RedactionCounters {
     started: AtomicU64,
     finished: AtomicU64,
+    committed: AtomicU64,
 }
 
 impl RedactionCounters {
     pub(crate) fn read(&self) -> board_store::RedactionGeneration {
-        // `finished` first: a reader never sees `finished` ahead of `started`.
+        // `finished` first: a reader never sees `finished` ahead of `started`
+        // or of `committed`.
         let finished = self.finished.load(std::sync::atomic::Ordering::SeqCst);
+        let committed = self.committed.load(std::sync::atomic::Ordering::SeqCst);
         let started = self.started.load(std::sync::atomic::Ordering::SeqCst);
-        board_store::RedactionGeneration { started, finished }
+        board_store::RedactionGeneration {
+            started,
+            finished,
+            committed,
+        }
     }
 }
 
@@ -1013,7 +1022,7 @@ fn writer_loop(
                     .filter(|watch| watch.mark_pending()),
             );
         }
-        let committed = if fence.is_some() && commit_probe.fails_commit() {
+        let committed = if (fence.is_some() || redacting) && commit_probe.fails_commit() {
             Err(rusqlite::Error::InvalidQuery)
         } else {
             conn.execute_batch("COMMIT")
@@ -1026,10 +1035,15 @@ fn writer_loop(
         }
         drop(fence);
         if redacting {
-            redaction.finished.store(
-                redaction.started.load(std::sync::atomic::Ordering::SeqCst),
-                std::sync::atomic::Ordering::SeqCst,
-            );
+            let started = redaction.started.load(std::sync::atomic::Ordering::SeqCst);
+            if committed.is_ok() {
+                redaction
+                    .committed
+                    .store(started, std::sync::atomic::Ordering::SeqCst);
+            }
+            redaction
+                .finished
+                .store(started, std::sync::atomic::Ordering::SeqCst);
         }
         match committed {
             Ok(()) => {
@@ -1635,8 +1649,9 @@ pub mod test_support {
     }
 
     /// Rolls back the next writer batch that ends a read grant (a revoked
-    /// credential, a removed membership or a removed attachment) in place
-    /// of its commit, and fails its jobs.
+    /// credential, a removed membership or a removed attachment) or that
+    /// redacts text (a comment delete or purge) in place of its commit, and
+    /// fails its jobs.
     pub fn fail_next_revoking_commit(store: &crate::SqliteStore) {
         store
             .commit_probe
@@ -1644,14 +1659,19 @@ pub mod test_support {
             .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
-    /// Raises the redaction generation as a delete that begins and ends
-    /// at once: readers that noted the generation before see a change.
+    /// Raises the redaction generation as a delete that begins and
+    /// commits at once: readers that noted the generation before see a
+    /// committed change.
     pub fn advance_redaction_generation(store: &crate::SqliteStore) {
         let started = store
             .redaction
             .started
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
             + 1;
+        store
+            .redaction
+            .committed
+            .store(started, std::sync::atomic::Ordering::SeqCst);
         store
             .redaction
             .finished

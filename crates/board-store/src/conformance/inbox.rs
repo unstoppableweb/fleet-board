@@ -142,13 +142,23 @@ pub async fn inbox_board_access_contract(
                 && message.reference.as_ref().and_then(|r| r.comment) == Some(id)
         })
     };
-    assert!(got_notice(Topic::Comment, first));
+    // The stored notices stay in the inbox; a hosted read keeps none of
+    // their references to the board without a grant.
+    let hosted = store.admin_grants_only();
+    assert_eq!(got_notice(Topic::Comment, first), !hosted);
+    assert!(
+        inbox
+            .items
+            .iter()
+            .any(|message| message.topic == Some(Topic::Comment))
+    );
     assert!(inbox.items.iter().any(|message| {
         message.topic == Some(Topic::MemberRemoved)
-            && removal
-                .events
-                .iter()
-                .any(|event| message.reference.as_ref().and_then(|r| r.seq) == Some(event.seq))
+            && (hosted
+                || removal
+                    .events
+                    .iter()
+                    .any(|event| message.reference.as_ref().and_then(|r| r.seq) == Some(event.seq)))
     }));
     assert_eq!(
         got_notice(Topic::Comment, next),

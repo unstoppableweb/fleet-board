@@ -258,9 +258,10 @@ messages and enforces ownership.
   `remove_member { release: true }` additionally releases the removed member's
   open claims on that board in the same transaction with reason
   `member_removed`. An admin removal sends the removed active agent a
-  `member_removed` notice naming the admin and listing up to ten open claims;
-  membership removal also deletes the member's board watch in the same
-  transaction.
+  `member_removed` notice naming the admin and listing up to ten open claims
+  (a hosted read gives its headline only, as the current-grant projection
+  below says); membership removal also deletes the member's board watch in
+  the same transaction.
 - Creating, changing, claiming or commenting on items of a board requires
   membership. Local `conflict/not_a_member` responses direct agents to
   `join_board`. Other hosted membership conflicts direct agents to a board
@@ -291,14 +292,65 @@ messages and enforces ownership.
   summary quotes a comment, only while the recipient holds a grant on its
   current board. A duplicate notice names the other task only to a recipient
   with a grant on that task's board. A hosted `mark_duplicate` needs a grant on
-  the board of every child duplicate that it rewrites. A write that ends a
+  the board of every child duplicate that it rewrites.
+- **Current-grant projection.** Hosted read and delivery surfaces never
+  disclose board-derived text, item references, status names, instructions
+  or claim-list items for a board on which the recipient holds no current
+  grant. A stored unread message and a queued delivery are projected against
+  the grants at the time of the read or the attempt. The recipient keeps
+  every message of its inbox, and a direct message from an agent is
+  returned as stored. In `read_messages` (also a keyed replay), `list_inbox`
+  and `inbox_hook`, a board notice keeps its subject, body, instructions,
+  structured answers and references only while the recipient holds a grant
+  on the board that the notice names and on its task's current board; a
+  move notice also needs a grant on its source board. Otherwise the notice
+  keeps its id, kind, topic, sender and times, has no subject, no
+  instructions and no structured answers, keeps only the references that
+  the recipient holds a grant for, and has a neutral body. `inbox_after`
+  and the replay of a resumed inbox stream project each `message_received`
+  summary the same way and keep each event's `seq`, so the inbox cursors
+  are as stored. A hosted inbox stream registers a watch on the
+  recipient's grants before it reads an inbox event: a committed grant end
+  closes the stream at its next chunk, and the client resumes from its last
+  cursor with a new projection. A duplicate notice names the other task only with a grant on that
+  task's board, as the notice's source event gives it; otherwise, or when
+  that event is gone, it has the wording that names only the recipient's
+  own task, read from the task's current board and title. A member-removed notice keeps only its removal headline, with
+  no claim list, and names its board only under a grant on that board. An
+  overflow digest names tasks of many boards and has a neutral body. A
+  queued delivery keeps its stored references for its retries, and each
+  attempt sends a grant-scoped copy on every transport: a message keeps
+  its item, comment and status names only with a grant on the item's
+  current board, and its board only with a grant on that board. A
+  member-removed notice has no hosted summary.
+  A hosted MCP inbox wait with a board or item filter registers a watch on
+  the caller's grants before it resolves the filter; a grant end during the
+  wait ends it at once with `snapshot_required` and gives no message; a
+  rolled-back end lets it go on. A wait that times out has no grant wait.
+- **Wait for settlement.** A write that ends a
   hosted download or event read marks its watch pending before the commit;
   a read that checks the watch meanwhile waits for the outcome, so a
-  committed end stops it and a rolled-back write ends no read. After the
+  committed end stops it and a rolled-back write ends no read. A pending
+  credential change and a pending comment delete or purge are waited for
+  the same way. The redaction generation counts the redacting writes that
+  committed apart from those that began, and a hosted event read that meets
+  one that began waits for its outcome: a committed delete ends or filters
+  the read, and a rolled-back one lets it go on. A hosted download chunk and
+  an SSE frame that meet a pending credential change wait for its decision,
+  then check the access and the expiry again. A download chunk waits for a
+  pending grant end and a pending credential change within one budget and
+  reads the grant, the credential and its expiry together after its last
+  wait. An SSE chunk waits for a pending redaction and its grant and
+  credential checks within one budget, and runs them again when a delete
+  begins during the checks; a hosted chunk has no other redaction check. A
+  chunk past its budget takes no credential decision. An event reply answers a confirmed credential
+  revocation or expiry before an ended grant. After the
   wait the read checks the credential and its expiry again, and an event
-  reply also the redaction generation; an MCP frame waits without the credential decision and
-  decides again; it waits for one or more rollbacks within one budget and
-  hands off no frame past it. A hosted download reads the watch of its own
+  reply also the redaction generation. An SSE frame and an event reply, like
+  an MCP frame, wait without the credential decision and decide again: each
+  waits for one or more rollbacks within one 5-second budget and hands off
+  no frame past it. Only hosted MCP frames have this post-decision
+  deadline; a local frame waits for the credential lock up to its limit. A hosted download reads the watch of its own
   attachment, which a delete of the attachment, its comment, item or board,
   or an end of the caller's grant ends; a delete elsewhere does not end it.
   Each hosted delivery claim and each attempt sets the payload's item names

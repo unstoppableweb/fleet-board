@@ -3742,8 +3742,15 @@ impl Store for SqliteStore {
         limit: u32,
     ) -> Result<board_store::HookMessages> {
         let session = session.to_owned();
-        self.read(move |c, _| crate::delivery::hook(c, agent, &session, limit))
-            .await
+        let hosted = self.admin_grants_only();
+        self.read(move |c, _| {
+            let mut hook = crate::delivery::hook(c, agent, &session, limit)?;
+            if hosted {
+                crate::inbox::project_all(c, agent, &mut hook.messages)?;
+            }
+            Ok(hook)
+        })
+        .await
     }
     async fn ack_inbox_hook(
         &self,
@@ -3775,8 +3782,15 @@ impl Store for SqliteStore {
         filter: board_store::InboxFilter,
         page: PageRequest,
     ) -> Result<board_store::InboxPage> {
-        self.read(move |c, b| crate::inbox::list(c, b, agent, &filter, page))
-            .await
+        let hosted = self.admin_grants_only();
+        self.read(move |c, b| {
+            let mut list = crate::inbox::list(c, b, agent, &filter, page)?;
+            if hosted {
+                crate::inbox::project_all(c, agent, &mut list.items)?;
+            }
+            Ok(list)
+        })
+        .await
     }
     async fn list_inbox_for_member(
         &self,
@@ -3787,7 +3801,9 @@ impl Store for SqliteStore {
     ) -> Result<board_store::InboxPage> {
         self.read(move |c, b| {
             filter.board = Some(queries::hosted_board(c, &board, agent)?);
-            crate::inbox::list(c, b, agent, &filter, page)
+            let mut list = crate::inbox::list(c, b, agent, &filter, page)?;
+            crate::inbox::project_all(c, agent, &mut list.items)?;
+            Ok(list)
         })
         .await
     }
@@ -3827,7 +3843,8 @@ impl Store for SqliteStore {
         limit: u32,
     ) -> Result<Vec<Arc<board_core::InboxEvent>>> {
         let cursor = *cursor;
-        self.read(move |c, b| crate::inbox::after(c, b, agent, &cursor, limit))
+        let hosted = self.admin_grants_only();
+        self.read(move |c, b| crate::inbox::after(c, b, agent, &cursor, limit, hosted))
             .await
     }
     async fn get_settings(&self) -> Result<Snapshot<board_core::Settings>> {
@@ -4408,7 +4425,9 @@ impl Store for SqliteStore {
     ) -> Result<board_core::DeliveryPayload> {
         let summary_mode = content == board_core::DeliveryContent::Summary;
         self.read(move |conn, _| {
-            crate::delivery::scope_item_names(conn, &mut payload, agent, summary_mode)?;
+            crate::delivery::scope_item_names(conn, &mut payload, agent, summary_mode)
+                .map_err(crate::delivery::HeadFailure::into_store)?;
+            crate::delivery::scope_references(conn, &mut payload, agent)?;
             Ok(payload)
         })
         .await

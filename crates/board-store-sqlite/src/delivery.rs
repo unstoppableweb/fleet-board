@@ -360,6 +360,18 @@ fn granted_item(
     Ok(granted.then_some((slug, number, title)))
 }
 
+/// The notice topics whose text can name a task or board other than the
+/// one in the message reference: a duplicate notice names its counterpart,
+/// a move notice its source and target boards, an overflow digest the
+/// tasks of many boards, and a member-removed notice the claims that it
+/// lists, each of which can move to another board.
+const NAMES_OTHERS: [Topic; 4] = [
+    Topic::Duplicate,
+    Topic::Board,
+    Topic::Overflow,
+    Topic::MemberRemoved,
+];
+
 /// Sets the names of a hosted payload from the current state for `member`,
 /// on each pass and with no use of the names that the payload holds. Each
 /// message with an item gets the item's current reference and title when
@@ -368,19 +380,14 @@ fn granted_item(
 /// the summary of the newest message is read again from its inbox row when
 /// `member` holds a grant on its item's current board and on the board that
 /// the message names, and is left out otherwise. A notice whose text names
-/// a second board (`NAMES_TWO_BOARDS`) has no summary.
-/// The notice topics whose text can name a task or board other than the
-/// one in the message reference: a duplicate notice names its counterpart,
-/// a move notice its source and target boards, and an overflow digest the
-/// tasks of many boards.
-const NAMES_TWO_BOARDS: [Topic; 3] = [Topic::Duplicate, Topic::Board, Topic::Overflow];
-
+/// other tasks or boards (`NAMES_OTHERS`) has no summary. A stored message
+/// that cannot be decoded is a record failure of its channel.
 pub(crate) fn scope_item_names(
     conn: &Connection,
     payload: &mut DeliveryPayload,
     member: AgentId,
     summary_mode: bool,
-) -> Result<()> {
+) -> std::result::Result<(), HeadFailure> {
     for message in &mut payload.messages {
         let Some(item) = message.reference.as_ref().and_then(|r| r.item) else {
             continue;
@@ -400,7 +407,7 @@ pub(crate) fn scope_item_names(
     };
     if newest
         .topic
-        .is_some_and(|topic| NAMES_TWO_BOARDS.contains(&topic))
+        .is_some_and(|topic| NAMES_OTHERS.contains(&topic))
     {
         return Ok(());
     }
@@ -414,11 +421,70 @@ pub(crate) fn scope_item_names(
         None => true,
     };
     if item_granted && board_granted {
-        payload.summary = match db::one::<Message>(conn, "messages", newest.id, "message") {
-            Ok(source) => Some(board_core::DeliverySummary::of(&source)),
-            Err(StoreError::NotFound { .. }) => None,
-            Err(error) => return Err(error),
+        payload.summary =
+            stored_message(conn, newest.id)?.map(|source| board_core::DeliverySummary::of(&source));
+    }
+    Ok(())
+}
+
+/// The stored message `id`, or `None` when it is gone. A row that cannot be
+/// decoded is a record failure, and a failed read a store failure.
+fn stored_message(
+    conn: &Connection,
+    id: MessageId,
+) -> std::result::Result<Option<Message>, HeadFailure> {
+    let data: Option<String> = conn
+        .query_row(
+            "SELECT data FROM messages WHERE id=?",
+            [id.to_string()],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(record_read)?;
+    data.map(|data| db::decode(&data).map_err(|_| HeadFailure::Record))
+        .transpose()
+}
+
+/// Keeps in the outgoing copy of a hosted payload only the references that
+/// `member` holds a grant for when the attempt reads them. A message keeps
+/// its item, comment, event sequence and status names only with a grant on
+/// the item's current board, and its board, instruction version and status
+/// names only with a grant on that board. The stored batch keeps every
+/// reference for its retries.
+pub(crate) fn scope_references(
+    conn: &Connection,
+    payload: &mut DeliveryPayload,
+    member: AgentId,
+) -> Result<()> {
+    for message in &mut payload.messages {
+        let Some(reference) = message.reference.as_mut() else {
+            continue;
         };
+        let board_granted = match reference.board {
+            Some(board) => db::is_board_member(conn, board, member)?,
+            None => true,
+        };
+        let item_granted = match reference.item {
+            Some(item) => granted_item(conn, item, member)?.is_some(),
+            None => reference.comment.is_none(),
+        };
+        if !board_granted {
+            reference.board = None;
+            reference.instruction_version = None;
+        }
+        if !item_granted {
+            reference.item = None;
+            reference.comment = None;
+        }
+        if !(board_granted && item_granted) {
+            reference.seq = None;
+            message.seq = None;
+            message.status_from = None;
+            message.status_to = None;
+        }
+        if *reference == MessageRef::default() {
+            message.reference = None;
+        }
     }
     Ok(())
 }
@@ -1145,11 +1211,21 @@ struct Head {
 }
 
 /// Why one head channel cannot claim.
-enum HeadFailure {
+pub(crate) enum HeadFailure {
     /// A record of this channel cannot be read or does not name its row.
     Record,
     /// The store failed: no record is to blame.
     Store(StoreError),
+}
+
+impl HeadFailure {
+    /// The store error of a failure outside a claim.
+    pub(crate) fn into_store(self) -> StoreError {
+        match self {
+            Self::Record => StoreError::Internal("a delivery record cannot be read".into()),
+            Self::Store(error) => error,
+        }
+    }
 }
 
 impl From<StoreError> for HeadFailure {
@@ -1302,11 +1378,9 @@ fn claim_head(
             && newest.topic == Some(Topic::Comment)
             && let Some(summary) = &mut batch.payload.summary
         {
-            summary.body_excerpt = match db::one(m.conn, "messages", newest.id, "message") {
-                Ok(source) => board_core::DeliverySummary::of(&source).body_excerpt,
-                Err(StoreError::NotFound { .. }) => String::new(),
-                Err(error) => return Err(error.into()),
-            };
+            summary.body_excerpt = stored_message(m.conn, newest.id)?
+                .map(|source| board_core::DeliverySummary::of(&source).body_excerpt)
+                .unwrap_or_default();
         }
         // A retry or a reclaim sets the frozen item names from the items'
         // current boards and the recipient's grants at this claim, and
