@@ -452,10 +452,7 @@ export function BoardView(props: {
       for (const id of store.columnIds(status.id)) view.card(id);
       return rawIds(status.id);
     }, undefined, { equals: false });
-    const empty = createMemo(() => {
-      view.column(status.id);
-      return !store.hasMore(status.id) && ids().length === 0;
-    });
+    const empty = createMemo(() => ids().length === 0 && !store.hasMore(status.id) && !store.isStale(status.id));
     return { id: status.id, ids, empty };
   });
   const board = createMemo(() => {
@@ -616,11 +613,7 @@ export function BoardView(props: {
     // live changes: a task moved, removed, or no longer matching the search.
     order: function* () {
       if (listKey()) return yield* listOrder()?.() ?? [];
-      for (const status of shownStatuses()) {
-        view.column(status.id);
-        if (filtering() || sortedByActivity()) for (const id of store.columnIds(status.id)) view.card(id);
-        yield* ctx.ids(status.id);
-      }
+      for (const c of columnIds()) yield* c.ids();
     },
     close: () => closeItem(),
     busy: openerBusy,
