@@ -43,7 +43,7 @@ import { keyLabel, QUICK_OPEN, registerShortcut, shortcutKey } from "../ui/short
 import { itemOpener, type Openable } from "./itemOpener";
 import { listAgents } from "../store/agents";
 import { BoardController } from "../store/controller";
-import { applyServerPage, CATEGORY_LABEL, categoryOf, newServerColumn, resetServerColumn, serverHasMore, statusesWithMore, statusNote, targetStatus, unifiedColumn, unifiedRowHref, UNIFIED_CATEGORIES, type ServerColumn, type UnifiedBoard, type UnifiedEntry } from "../store/unified";
+import { applyServerPage, CATEGORY_LABEL, categoryOf, categoryVisibleInArea, newServerColumn, resetServerColumn, serverHasMore, statusesWithMore, statusNote, targetStatus, unifiedColumn, unifiedRowHref, UNIFIED_CATEGORIES, type ServerColumn, type UnifiedBoard, type UnifiedEntry } from "../store/unified";
 import { autoRetryDelay, PageQueue } from "../store/unifiedLoad";
 import { allBoards } from "./BoardPicker";
 import { MenuButton, type MenuItem } from "../ui/Menu";
@@ -208,7 +208,7 @@ function Unified(props: UnifiedViewProps & { boards: readonly BoardSummary[] }):
     button.focus({ preventScroll: true });
   };
   const changeLayout = (list: boolean): void => {
-    if (!serverOrder || dragging()) return;
+    if (!serverOrder || dragging() || pageRequested()) return;
     const wasInRoot = root !== undefined && document.activeElement instanceof HTMLElement && root.contains(document.activeElement);
     setListView(list);
     writePreference(UNIFIED_VIEW_KEY, { ...readPreference(UNIFIED_VIEW_KEY), list });
@@ -423,15 +423,18 @@ function Unified(props: UnifiedViewProps & { boards: readonly BoardSummary[] }):
   // The daemon's cross-board order for boards with snapshots.
   const server = new Map<Category, ServerColumn>(UNIFIED_CATEGORIES.map((category) => [category, newServerColumn()]));
   const [serverTick, setServerTick] = createSignal(0, { equals: false });
-  /** Whether a column is on the screen now. Without a layout (a unit test), every column is. */
+  /** Whether a column or list group is on the screen now. Without a layout (a unit test), every category is. */
   const columnVisible = (category: string): boolean => {
     const column = root?.querySelector(`[data-status="${category}"]`);
     if (root === undefined || column === null || column === undefined) return true;
-    const area = root.getBoundingClientRect();
-    const box = column.getBoundingClientRect();
-    const left = Math.max(area.left, 0);
-    const right = Math.min(area.right, window.innerWidth);
-    return box.width === 0 || (box.right > left && box.left < right);
+    const vertical = listView();
+    const container = vertical ? (root.querySelector<HTMLElement>(".board-list") ?? root) : root;
+    return categoryVisibleInArea(
+      container.getBoundingClientRect(),
+      column.getBoundingClientRect(),
+      { width: window.innerWidth, height: window.innerHeight },
+      vertical,
+    );
   };
   // At most two pages in flight (`store/unifiedLoad.ts`): first pages before
   // later pages, the visible columns first, then the workflow order. (The
@@ -455,12 +458,12 @@ function Unified(props: UnifiedViewProps & { boards: readonly BoardSummary[] }):
       // No board to show: nothing more to load (the next page, if any, was another selection's).
       column.through = null;
       column.next = undefined;
+      column.failed = false;
       setServerTick(0);
       return;
     }
     const generation = column.generation;
     column.loading = true;
-    column.failed = false;
     setServerTick(0);
     const shownIds = new Set(shown.map((entry) => entry.id));
     const boards = pageBoardIds(shownIds, entries().length, chosen().length !== 0, selfJoinAllowed);
@@ -680,7 +683,8 @@ function Unified(props: UnifiedViewProps & { boards: readonly BoardSummary[] }):
     if (props.item() !== null) setHash(withQuery(UNIFIED_HASH, egressText(query())));
   };
   const pageOpen = (): boolean => opener.pageOpen();
-  const layoutAvailable = (): boolean => serverOrder && !pageOpen() && pendingDrop() === null && !modalOpen() && dragging() === null;
+  const pageRequested = (): boolean => pageOpen() || (props.item() !== null && opener.layout() === "page");
+  const layoutAvailable = (): boolean => serverOrder && !pageRequested() && pendingDrop() === null && !modalOpen() && dragging() === null;
   if (serverOrder) {
     onCleanup(registerShortcut({ id: "board.layout", key: "v", scope: "board", label: "Switch board layout", when: layoutAvailable, run: () => changeLayout(!listView()) }));
   }
@@ -853,12 +857,23 @@ function Unified(props: UnifiedViewProps & { boards: readonly BoardSummary[] }):
     const r = el.getBoundingClientRect();
     return r.width > 0 && r.height > 0 && r.bottom > box.top && r.top < box.bottom && r.right > box.left && r.left < box.right;
   };
+  const fullyVisibleIn = (el: HTMLElement, box: DOMRect): boolean => {
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0 && r.top >= box.top - 1 && r.bottom <= box.bottom + 1 && r.left >= box.left - 1 && r.right <= box.right + 1;
+  };
   const elementVisible = (el: HTMLElement, container: HTMLElement | null | undefined): boolean => {
     const r = el.getBoundingClientRect();
     if (r.width <= 0 || r.height <= 0) return false;
     if (r.bottom <= 0 || r.top >= window.innerHeight || r.right <= 0 || r.left >= window.innerWidth) return false;
     if (root !== undefined && !visibleIn(el, root.getBoundingClientRect())) return false;
     return container === null || container === undefined || visibleIn(el, container.getBoundingClientRect());
+  };
+  const elementFullyVisible = (el: HTMLElement, container: HTMLElement | null | undefined): boolean => {
+    const r = el.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) return false;
+    if (r.top < -1 || r.bottom > window.innerHeight + 1 || r.left < -1 || r.right > window.innerWidth + 1) return false;
+    if (root !== undefined && !fullyVisibleIn(el, root.getBoundingClientRect())) return false;
+    return container === null || container === undefined || fullyVisibleIn(el, container.getBoundingClientRect());
   };
   // When a peek closes, reveal a clipped matching row/card or restore focus
   // to the matching row/card after a layout switch, else the active layout control.
@@ -883,7 +898,7 @@ function Unified(props: UnifiedViewProps & { boards: readonly BoardSummary[] }):
               root?.contains(active) === true;
             if (matchingActive) {
               const scroller = listView() ? active.closest<HTMLElement>(".board-list") : active.closest<HTMLElement>(".column-scroll");
-              if (!elementVisible(active, scroller)) {
+              if (!elementFullyVisible(active, scroller)) {
                 active.scrollIntoView({ block: "nearest", inline: "nearest" });
                 if (!elementVisible(active, scroller)) focusLayoutControl();
               }
@@ -959,8 +974,8 @@ function Unified(props: UnifiedViewProps & { boards: readonly BoardSummary[] }):
                   class="ui-button"
                   data-size="sm"
                   data-variant={pressed() ? "secondary" : "ghost"}
-                  disabled={!!dragging()}
-                  aria-disabled={!!dragging()}
+                  disabled={!!dragging() || pageRequested()}
+                  aria-disabled={!!dragging() || pageRequested()}
                   aria-pressed={pressed()}
                   aria-keyshortcuts={pressed() ? undefined : layoutKey}
                   onPointerEnter={next ? GroupedList.preload : undefined}
@@ -1267,6 +1282,7 @@ function UnifiedColumn(props: {
     const col = model.server();
     return col === null ? failedPages().length > 0 : col.failed;
   };
+  const pageLoading = (): boolean => model.server()?.loading ?? false;
   const range = createMemo(() => {
     const n = model.ids().length;
     const start = Math.max(0, Math.floor(top() / ROW) - OVERSCAN);
@@ -1359,12 +1375,15 @@ function UnifiedColumn(props: {
                   <button
                     type="button"
                     class="retry"
+                    disabled={pageLoading()}
+                    aria-disabled={pageLoading() ? true : undefined}
                     onClick={() => {
+                      if (pageLoading()) return;
                       if (model.server() !== null) props.loadMore(true);
                       else for (const { entry, status } of failedPages()) void entry.controller.loadMore(status, true);
                     }}
                   >
-                    Retry
+                    {pageLoading() ? "Loading…" : "Retry"}
                   </button>
                 </span>
               </Show>

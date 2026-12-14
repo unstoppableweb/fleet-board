@@ -2143,8 +2143,9 @@ test("unified list row links redact a token-shaped search query", async ({ brows
     await menu.locator(`[role="menuitemcheckbox"][data-board="${slug}"]`).click();
     await page.keyboard.press("Escape");
 
+    const prefix = ["b", "a", "t", "_"].join("");
     const body = seededBody(0x4601, 52);
-    const synthetic = `${["b", "a", "t", "_"].join("")}${body}`;
+    const synthetic = `${prefix}${body}`;
     const piece = body.slice(0, 20);
     await page.getByTestId("board-search").fill(synthetic);
     await page.getByTestId("view-toggle").getByRole("button", { name: /^List/ }).click();
@@ -2155,6 +2156,25 @@ test("unified list row links redact a token-shaped search query", async ({ brows
     const href = (await row.getAttribute("href")) ?? "";
     expect(href.includes(piece), "row href holds no raw token").toBe(false);
     expect(decodeURIComponent(href).includes(piece), "decoded row href holds no token").toBe(false);
+
+    // Create a task whose title and label hold two halves of a token-shaped string
+    // while List is active, so row text stays separated without depending on Board cards.
+    const splitBody = seededBody(0x4602, 52);
+    const splitFirst = `${prefix}${splitBody.slice(0, 12)}`;
+    const splitSecond = splitBody.slice(12);
+    const splitFull = `${splitFirst}${splitSecond}`;
+    await rpc(state, "create_label", { board: slug, name: splitSecond });
+    const splitTask = await createTask(state, slug, `Unified list row ${splitFirst}`, {
+      status: "Queued",
+      labels: [splitSecond],
+    });
+    const splitRow = page.locator(`a.grouped-row[data-task="${splitTask.item.id}"]`);
+    await expect(splitRow).toBeVisible({ timeout: 10_000 });
+    await expect(splitRow.locator(".grouped-labels .label")).toHaveText(splitSecond);
+    const rowText = await splitRow.evaluate((el) => el.textContent ?? "");
+    expect(rowText.includes(splitFull), "adjacent row fields stay separated in textContent").toBe(false);
+    expect(rowText.includes(`${splitFirst} ${splitSecond}`), "row text keeps a space between title and label").toBe(true);
+
     await flagsArrived(page, hits);
     expect(hits.filter((where) => where !== "value of input"), "no backstop hit outside the search field").toEqual([]);
   } finally {

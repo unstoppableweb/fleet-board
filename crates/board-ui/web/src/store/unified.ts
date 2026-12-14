@@ -258,6 +258,32 @@ export function unifiedRowHref(slug: string, number: number, query: string): str
   return egressText(withQuery(unifiedItemHash(slug, number), egressText(query)));
 }
 
+export interface BoxBounds {
+  top: number;
+  bottom: number;
+  left: number;
+  right: number;
+  width: number;
+  height: number;
+}
+
+/** Whether a category's column or group intersects the visible scroll area (vertical in List, horizontal in Board). */
+export function categoryVisibleInArea(
+  area: Pick<BoxBounds, "top" | "bottom" | "left" | "right">,
+  box: BoxBounds,
+  viewport: { width: number; height: number },
+  vertical: boolean,
+): boolean {
+  if (vertical) {
+    const top = Math.max(area.top, 0);
+    const bottom = Math.min(area.bottom, viewport.height);
+    return box.height === 0 || (box.bottom > top && box.top < bottom);
+  }
+  const left = Math.max(area.left, 0);
+  const right = Math.min(area.right, viewport.width);
+  return box.width === 0 || (box.right > left && box.left < right);
+}
+
 function compare(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
 }

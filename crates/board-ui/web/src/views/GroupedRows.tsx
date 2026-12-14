@@ -86,30 +86,55 @@ export function GroupedRows<Row>(props: {
               <span class="grouped-ref" title={board() ? ref() : undefined}>
                 <Show when={board()}>
                   {(b) => (
-                    <span class="board-chip" data-testid="board-chip" title={redactText(b().name)}>
-                      {b().slug}
-                    </span>
+                    <>
+                      <span class="board-chip" data-testid="board-chip" title={redactText(b().name)}>
+                        {b().slug}
+                      </span>
+                      {" "}
+                    </>
                   )}
                 </Show>
-                #{card().number}
+                <span>#{card().number}</span>
               </span>
+              {" "}
               <StatusGlyph category={group.category} color={status()?.color ?? group.color} label={redactText(status()?.name ?? group.name)} />
+              {" "}
               <span class="grouped-title">{redactText(card().title)}</span>
+              {" "}
               <Show when={status()?.note}>
                 {(note) => (
-                  <span class="status-note" data-testid="status-note" title="Its board's status">
-                    {redactText(note())}
-                  </span>
+                  <>
+                    <span class="status-note" data-testid="status-note" title={redactText(note())}>
+                      {redactText(note())}
+                    </span>
+                    {" "}
+                  </>
                 )}
               </Show>
               <span class="grouped-labels">
-                <For each={card().labels ?? []}>{(id) => <Show when={props.label(id, card())}>{(label) => <LabelChip label={label()} />}</Show>}</For>
+                <For each={card().labels ?? []}>
+                  {(id) => (
+                    <Show when={props.label(id, card())}>
+                      {(label) => (
+                        <>
+                          <LabelChip label={label()} />
+                          {" "}
+                        </>
+                      )}
+                    </Show>
+                  )}
+                </For>
               </span>
+              {" "}
               <span class="grouped-owner">
                 <Show when={card().owner}>{(owner) => redactText(`@${owner().name}`)}</Show>
               </span>
+              {" "}
               <Show when={card().kind === "project"}>
-                <span class="grouped-progress">{card().open_task_count ?? 0}/{card().task_count ?? 0} open</span>
+                <>
+                  <span class="grouped-progress">{card().open_task_count ?? 0}/{card().task_count ?? 0} open</span>
+                  {" "}
+                </>
               </Show>
               <span class="grouped-date" title={card().due ? (card().kind === "project" ? "Target date" : "Due date") : card().kind === "task" ? "Updated" : undefined}>
                 <Show when={card().due} fallback={card().kind === "task" ? ago(card().updated_at, props.now()) : ""}>
@@ -170,6 +195,7 @@ export function GroupedRows<Row>(props: {
                       </span>
                       <StatusGlyph category={group.category} color={group.color} />
                       <span class="grouped-name">{redactText(group.name)}</span>
+                      {" "}
                       <span class="grouped-count" data-testid="grouped-count">
                         {group.count ?? group.rows.length}
                       </span>
