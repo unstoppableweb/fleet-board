@@ -4350,54 +4350,14 @@ impl Store for SqliteStore {
         self.redaction.read()
     }
 
-    async fn watch_attachment_grant(
+    async fn watch_visibility(
         &self,
-        agent: AgentId,
-        attachment: &board_core::Attachment,
+        scope: board_store::VisibilityScope,
     ) -> Result<Arc<board_store::ReadWatch>> {
         let mut watches = self.read_watches.lock().await;
-        watches
-            .attachments
-            .retain(|(_, watch)| watch.strong_count() > 0);
+        watches.0.retain(|(_, watch)| watch.strong_count() > 0);
         let watch = Arc::new(board_store::ReadWatch::default());
-        let scope = crate::AttachmentScope(
-            agent,
-            attachment.board_id,
-            attachment.item_id,
-            attachment.id,
-        );
-        watches.attachments.push((scope, Arc::downgrade(&watch)));
-        Ok(watch)
-    }
-
-    async fn watch_event_grants(
-        &self,
-        agent: AgentId,
-        boards: &[BoardId],
-    ) -> Result<Arc<board_store::ReadWatch>> {
-        let mut watches = self.read_watches.lock().await;
-        watches
-            .events
-            .retain(|(_, _, watch)| watch.strong_count() > 0);
-        let watch = Arc::new(board_store::ReadWatch::default());
-        watches
-            .events
-            .push((agent, boards.to_vec(), Arc::downgrade(&watch)));
-        Ok(watch)
-    }
-    async fn watch_delivery_reads(
-        &self,
-        agent: AgentId,
-        items: &[ItemId],
-    ) -> Result<Arc<board_store::ReadWatch>> {
-        let mut watches = self.read_watches.lock().await;
-        watches
-            .items
-            .retain(|(_, _, watch)| watch.strong_count() > 0);
-        let watch = Arc::new(board_store::ReadWatch::default());
-        watches
-            .items
-            .push((agent, items.to_vec(), Arc::downgrade(&watch)));
+        watches.0.push((scope, Arc::downgrade(&watch)));
         Ok(watch)
     }
     async fn scope_delivery_items(

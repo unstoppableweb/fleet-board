@@ -3533,7 +3533,8 @@ async fn a_revoking_commit_holds_its_read_watches_until_they_settle() -> TestRes
         .await?
         .id()
         .ok_or("missing agent")?;
-    let watch = store.watch_event_grants(agent, &[]).await?;
+    let scope = board_store::VisibilityScope::grants(agent, &[]);
+    let watch = store.watch_visibility(scope).await?;
     assert!(watch.is_open());
     let (at_hold, release) = test_support::hold_next_revoking_commit(&store);
     let disable = tokio::spawn({

@@ -53,6 +53,7 @@ use board_protocol::{
     PATH_MCP, PATH_RPC, PROTOCOL_MAX, PROTOCOL_MIN, PROTOCOL_VERSION, Request, RequestBody,
     Response as RpcResponse, Welcome, sse,
 };
+use board_store::VisibilityScope;
 use futures::{StreamExt, TryStreamExt, stream};
 use tokio::{
     net::{TcpListener, UnixListener},
@@ -1171,7 +1172,10 @@ async fn rpc(
             .hosted_read_member(&actor)
             .filter(|_| reads_board_events(&request.body))
         {
-            match store.watch_event_grants(agent, &[]).await {
+            match store
+                .watch_visibility(VisibilityScope::grants(agent, &[]))
+                .await
+            {
                 Ok(watch) => Some(watch),
                 Err(error) => return api_error(map_store_error(error)),
             }
@@ -1493,7 +1497,7 @@ async fn check_download_grant(
     let store = state.board.store();
     for _ in 0..RPC_REDACTION_RUNS {
         let flag = store
-            .watch_attachment_grant(auth.agent.id, &attachment)
+            .watch_visibility(VisibilityScope::attachment(auth.agent.id, &attachment))
             .await
             .map_err(map_store_error)?;
         state.board.still_valid(auth).await?;
@@ -2171,7 +2175,7 @@ async fn hosted_egress(
         } else {
             Some(
                 store
-                    .watch_event_grants(auth.agent.id, &required)
+                    .watch_visibility(VisibilityScope::grants(auth.agent.id, &required))
                     .await
                     .map_err(|_| ())?,
             )

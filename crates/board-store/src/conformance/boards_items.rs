@@ -5,7 +5,7 @@ use super::{
     ReleaseItem, SetOwner, StatusCategory, Store, StoreError, Timestamp, WriteCtx, context,
     context_as, item_input, make_board, make_item, status_input,
 };
-use crate::{DeliveryReader, InboxFilter, MemberListQuery};
+use crate::{DeliveryReader, InboxFilter, MemberListQuery, VisibilityScope};
 use board_core::input::{ItemQuery, LabelPatch, MarkDuplicate, NewLabel, NewStatus};
 use board_core::{
     AgentLookup, AttachmentId, BoardId, BoardRef, BoardRole, BoardWatchLevel, Instructions, ItemId,
@@ -337,8 +337,9 @@ async fn event_grant_watches(
     left: BoardId,
     right: BoardId,
 ) -> CaseResult {
-    let left_watch = store.watch_event_grants(agent, &[left]).await?;
-    let all_watch = store.watch_event_grants(agent, &[]).await?;
+    let grants = VisibilityScope::grants;
+    let left_watch = store.watch_visibility(grants(agent, &[left])).await?;
+    let all_watch = store.watch_visibility(grants(agent, &[])).await?;
     let private = make_board(store, "snapshot-private", 1).await?.board.id;
     store.delete_board(admin, private).await?;
     assert!(all_watch.is_open());
@@ -354,7 +355,7 @@ async fn event_grant_watches(
     assert!(left_watch.is_open());
     assert!(all_watch.is_open());
 
-    let right_watch = store.watch_event_grants(agent, &[right]).await?;
+    let right_watch = store.watch_visibility(grants(agent, &[right])).await?;
     store.delete_board(admin, right).await?;
     assert!(!right_watch.is_open());
     assert!(!all_watch.is_open());
@@ -739,9 +740,11 @@ async fn member_scoped_reads(store: &Arc<dyn Store>) -> CaseResult {
     };
     update().await?;
     let admin = context(store.as_ref(), 16).await?;
-    let watch = store.watch_attachment_grant(member, &attachment).await?;
+    let watch = store
+        .watch_visibility(VisibilityScope::attachment(member, &attachment))
+        .await?;
     let other_watch = store
-        .watch_attachment_grant(subscriber, &attachment)
+        .watch_visibility(VisibilityScope::attachment(subscriber, &attachment))
         .await?;
     assert!(watch.is_open());
     store
