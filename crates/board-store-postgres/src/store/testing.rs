@@ -2390,113 +2390,65 @@ pub fn membership_and_watches_across_pools(new: NewFixture<'_>) -> TestResult {
     })
 }
 
-/// A hosted history scan that stops past hidden events returns what it
-/// has and a private token. The token resumes past the hidden run to the
-/// older visible event, and serves only its member and read.
+/// A hosted history scan past events on five boards outside the reader's
+/// grants stops at its stop time, or when a statement ends at its limit,
+/// with the visible events and a private token. The token resumes past
+/// the hidden run to the older visible event and serves only its member
+/// and read. One member's tokens keep another's, and one position keeps
+/// one token.
+#[rustfmt::skip]
 pub fn hosted_scans_resume_past_hidden_events(new: NewFixture<'_>) -> TestResult {
+    use super::ops::items::{Scan, Scans, history, visible};
     let (_workspace, store) = workspace(new)?;
     run(async {
-        let (owner, reader) = (
-            agent(&store, "scan-owner").await?,
-            agent(&store, "scan-reader-x").await?,
-        );
-        let (oid, rid) = (
-            owner.actor.id().ok_or("id")?,
-            reader.actor.id().ok_or("id")?,
-        );
-        let a = store
-            .create_board(&owner, board("scan-a")?)
-            .await?
-            .value
-            .board
-            .id;
-        let c = store
-            .create_board(&owner, board("scan-c")?)
-            .await?
-            .value
-            .board
-            .id;
-        store
-            .add_member(&owner, a, board_core::AgentLookup::Id(rid), None)
-            .await?;
+        let (owner, reader) = (agent(&store, "scan-owner").await?, agent(&store, "scan-reader-x").await?);
+        let (oid, rid) = (owner.actor.id().ok_or("id")?, reader.actor.id().ok_or("id")?);
+        let a = store.create_board(&owner, board("scan-a")?).await?.value.board.id;
+        store.add_member(&owner, a, board_core::AgentLookup::Id(rid), None).await?;
         let task = |board| -> Result<board_core::input::NewItem, Box<dyn Error>> {
-            let new = serde_json::json!({ "board": board, "kind": "task", "title": "t", "creator_level": "none" });
-            Ok(serde_json::from_value(new)?)
+            Ok(serde_json::from_value(serde_json::json!({ "board": board, "kind": "task", "title": "t", "creator_level": "none" }))?)
         };
-        let item = store
-            .create_item(&owner, task(a)?, None)
-            .await?
-            .value
-            .item
-            .id;
-        for _ in 0..5 {
-            let other = store
-                .create_item(&owner, task(c)?, None)
-                .await?
-                .value
-                .item
-                .id;
+        let item = store.create_item(&owner, task(a)?, None).await?.value.item.id;
+        for slug in ["scan-c0", "scan-c1", "scan-c2", "scan-c3", "scan-c4"] {
+            let hidden = store.create_board(&owner, board(slug)?).await?.value.board.id;
+            let other = store.create_item(&owner, task(hidden)?, None).await?.value.item.id;
             store.relate_items(&owner, item, other).await?;
         }
+        let scan = |member, stop| Scan { member, scans: Arc::clone(&store.scans), stop };
         let read = |member, page: PageRequest| {
-            let scans = Arc::clone(&store.scans);
-            let scan = super::ops::items::Scan {
-                member,
-                scans,
-                stop: Instant::now(),
-            };
-            store.read(move |c, s| {
-                super::ops::items::history(c, s, (item, None, true, Some(scan)), &page)
-            })
+            let scan = scan(member, Instant::now());
+            store.read(move |c, s| history(c, s, (item, None, true, Some(scan)), &page))
         };
-        let (mut page, mut seen, mut stops) = (
-            PageRequest {
-                limit: 1,
-                after: None,
-            },
-            Vec::new(),
-            0,
-        );
+        let (mut page, mut seen, mut stops) = (PageRequest { limit: 1, after: None }, Vec::new(), 0);
         loop {
             let found = read(rid, page.clone()).await?;
             seen.extend(found.items.iter().map(|e| e.body.kind()));
             let Some(next) = found.next else { break };
             if next.0.starts_with("\"scan:") {
                 stops += 1;
-                let other = read(
-                    oid,
-                    PageRequest {
-                        after: Some(next.clone()),
-                        ..page.clone()
-                    },
-                )
-                .await;
+                let other = read(oid, PageRequest { after: Some(next.clone()), ..page.clone() }).await;
                 expect!(other, Err(StoreError::SnapshotRequired));
             }
             page.after = Some(next);
         }
-        assert!(stops >= 2, "{stops}");
+        assert!(stops >= 4, "{stops}");
         assert_eq!(seen, [board_core::EventKind::ItemCreated]);
-        let whole = store
-            .item_history_for_member(
-                item,
-                None,
-                PageRequest {
-                    limit: 1,
-                    after: None,
-                },
-                true,
-                rid,
-            )
-            .await?;
-        assert_eq!(
-            whole
-                .items
-                .iter()
-                .map(|e| e.body.kind())
-                .collect::<Vec<_>>(),
-            seen
-        );
+        let events = store.item_history_newest_first(item, None, PageRequest { limit: 100, after: None }).await?.items;
+        let (batch, last, begun) = (events[..2].to_vec(), events[1].seq.0, Instant::now());
+        let scan = scan(rid, begun + Duration::from_millis(300));
+        let (kept, at) = store.read(move |c, _| visible(c, (Some(&scan), 1), |c, bound| match bound {
+            None => Ok(batch.clone()),
+            Some(_) => c.exec("SELECT pg_sleep(5)", &[]).map(|_| Vec::new()),
+        })).await?;
+        assert!(kept.is_empty() && at == Some(last) && begun.elapsed() < Duration::from_secs(2), "{at:?}");
+        let (scans, position) = (Scans::default(), |n: u64| board_core::PageToken(n.to_string()));
+        let token = scans.issue(rid, "read".into(), position(0))?;
+        assert_eq!(scans.issue(rid, "read".into(), position(0))?, token);
+        for n in 0..200 {
+            scans.issue(oid, "read".into(), position(n))?;
+        }
+        let resumed = scans.resolve(rid, "read", &PageRequest { limit: 1, after: Some(token) })?;
+        assert_eq!(resumed.after, Some(position(0)));
         Ok(())
     })
 }

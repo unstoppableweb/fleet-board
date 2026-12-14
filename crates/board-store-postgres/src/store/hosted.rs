@@ -218,34 +218,70 @@ fn bind_item(
     Ok(())
 }
 
-/// Drops what a hosted result names on a board outside the member's
-/// grants, as the SQLite gate does: the canonical of a card and a cleared
-/// duplicate relation.
+/// Whether `member` holds `board`, when there is one.
+fn holds(c: &mut Conn<'_, '_>, member: AgentId, board: Option<&str>) -> Result<bool> {
+    let Some(board) = board else {
+        return Ok(true);
+    };
+    match ops::require_member(c, board.parse().map_err(invalid)?, member) {
+        Ok(()) => Ok(true),
+        Err(StoreError::Conflict(ConflictReason::NotAMember { .. })) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// Whether `member` holds the board that a reference records and the
+/// current board of the item that it names.
+fn shown(
+    c: &mut Conn<'_, '_>,
+    member: AgentId,
+    reference: &Value,
+    (board, id): (&str, &str),
+) -> Result<bool> {
+    let Some(item) = reference.pointer(id).and_then(Value::as_str) else {
+        return Ok(true);
+    };
+    let Some(row) = c.opt("SELECT board_id FROM @.items WHERE id=$1", &[&item])? else {
+        return Ok(false);
+    };
+    let recorded = reference.pointer(board).and_then(Value::as_str);
+    Ok(holds(c, member, recorded)? && holds(c, member, Some(col(&row, 0)?))?)
+}
+
+/// Drops what a hosted result names outside the member's grants, as the
+/// SQLite gate does: a card takes the canonical of the live item, and a
+/// canonical, a cleared duplicate relation or a cleared project or parent
+/// is dropped when the member does not hold its recorded board or the
+/// current board of its item.
 pub(crate) fn project(c: &mut Conn<'_, '_>, member: AgentId, value: &mut Value) -> Result<()> {
     match value {
         Value::Array(values) => values.iter_mut().try_for_each(|v| project(c, member, v)),
         Value::Object(map) => {
-            for (key, path) in [
-                ("duplicate_of", "/board_id"),
-                ("cleared_relation", "/canonical/board_id"),
+            let card = map
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|_| map.contains_key("status_id"));
+            let sql = "SELECT (card::jsonb->'duplicate_of')::text FROM @.items WHERE id=$1";
+            if let Some(row) = card
+                .map(str::to_owned)
+                .map(|id| c.opt(sql, &[&id]))
+                .transpose()?
+                .flatten()
+            {
+                let live: Option<String> = col(&row, 0)?;
+                let live = live.map(|text| decode(&text)).transpose()?;
+                map.insert("duplicate_of".into(), live.unwrap_or(Value::Null));
+            }
+            for (key, paths) in [
+                ("duplicate_of", ("/board_id", "/id")),
+                ("cleared_relation", ("/canonical/board_id", "/canonical/id")),
+                ("project", ("/board/id", "/id")),
+                ("parent", ("/board/id", "/id")),
             ] {
-                let board = map
-                    .get(key)
-                    .and_then(|v| v.pointer(path))
-                    .and_then(Value::as_str);
-                let Some(board) = board
-                    .map(str::parse::<BoardId>)
-                    .transpose()
-                    .map_err(invalid)?
-                else {
-                    continue;
-                };
-                match ops::require_member(c, board, member) {
-                    Ok(()) => {}
-                    Err(StoreError::Conflict(ConflictReason::NotAMember { .. })) => {
-                        map.insert(key.into(), Value::Null);
-                    }
-                    Err(error) => return Err(error),
+                if let Some(reference) = map.get(key)
+                    && !shown(c, member, reference, paths)?
+                {
+                    map.insert(key.into(), Value::Null);
                 }
             }
             map.values_mut().try_for_each(|v| project(c, member, v))

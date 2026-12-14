@@ -4,9 +4,9 @@
 //! targeted statements.
 
 use board_core::{
-    AgentRef, AnswerWait, CommentBody, ConflictReason, EventBody, ItemCard, ItemChange, ItemDetail,
-    ItemId, ItemKind, SetWaiting, StoreId, StructuredWaitAnswers, Timestamp, WaitId, WaitQuestion,
-    WaitRead, WaitState, WaitView, WaitingSnapshot, input::Precondition,
+    AgentId, AgentRef, AnswerWait, CommentBody, ConflictReason, EventBody, ItemCard, ItemChange,
+    ItemDetail, ItemId, ItemKind, SetWaiting, StoreId, StructuredWaitAnswers, Timestamp, WaitId,
+    WaitQuestion, WaitRead, WaitState, WaitView, WaitingSnapshot, input::Precondition,
 };
 use board_store::{ForbiddenReason, StoreError, WaitAnswered};
 
@@ -89,36 +89,18 @@ fn refused_text(text: &str) -> bool {
     board_core::holds_token(text.trim())
 }
 
-fn wait_refused(w: &WaitingSnapshot) -> bool {
-    let asker = w.asker.as_deref().map(|a| a.name.as_str());
-    let questions =
-        w.questions
-            .as_deref()
-            .unwrap_or_default()
-            .iter()
-            .flat_map(|q| {
-                let options = q.options.iter().flat_map(|o| {
-                    std::iter::once(o.label.as_str()).chain(o.description.as_deref())
-                });
-                [q.id.as_str(), q.header.as_str(), q.question.as_str()]
-                    .into_iter()
-                    .chain(q.context.as_deref())
-                    .chain(options)
-            });
-    [w.question.as_str(), w.agent.name.as_str()]
-        .into_iter()
-        .chain(asker)
-        .chain(questions)
-        .any(refused_text)
-}
-
-fn card_refused(card: &ItemCard) -> bool {
-    let owner = card.owner.as_ref().map(|o| o.name.as_str());
-    let key = card.key.as_ref().map(board_core::ItemKey::as_str);
-    std::iter::once(card.title.as_str())
-        .chain(owner)
-        .chain(key)
-        .any(refused_text)
+/// Whether a key or a string of `value`, at any depth, holds what a new
+/// wait refuses (a value that does not serialize counts as refused).
+fn refused_value(value: &impl serde::Serialize) -> bool {
+    fn walk(value: &serde_json::Value) -> bool {
+        match value {
+            serde_json::Value::String(text) => refused_text(text),
+            serde_json::Value::Array(values) => values.iter().any(walk),
+            serde_json::Value::Object(map) => map.iter().any(|(k, v)| refused_text(k) || walk(v)),
+            _ => false,
+        }
+    }
+    serde_json::to_value(value).map_or(true, |value| walk(&value))
 }
 
 /// Whether text that the write copies again holds what a new wait refuses:
@@ -132,31 +114,17 @@ fn refused(
         "SELECT slug FROM @.boards WHERE id=$1",
         &[&card.board_id.to_string()],
     )?;
-    Ok(wait.is_some_and(wait_refused)
-        || card_refused(card)
-        || refused_text(col(&row, 0)?)
+    let slug: &str = col(&row, 0)?;
+    Ok(wait.is_some_and(refused_value)
+        || refused_value(card)
+        || refused_text(slug)
         || refused_text(m.ctx.actor.name()))
 }
 
 /// A replayed answer is refused when its stored text holds what a new
 /// wait refuses.
 pub(in crate::store) fn check_replay(method: &str, value: &serde_json::Value) -> Result<()> {
-    if method != "answer_wait" {
-        return Ok(());
-    }
-    let answered: WaitAnswered =
-        serde_json::from_value(value.clone()).map_err(crate::store::db::json_error)?;
-    let comment = &answered.comment;
-    let mut answers = comment.structured.iter().flat_map(|group| &group.answers);
-    if answers.any(|a| {
-        refused_text(&a.question_id)
-            || a.selected.iter().any(|o| refused_text(&o.label))
-            || a.freeform.as_deref().is_some_and(refused_text)
-    }) || refused_text(comment.body.as_str())
-        || refused_text(comment.author.name.as_str())
-        || card_refused(&answered.item)
-        || snapshot(&answered.item).is_some_and(|w| wait_refused(&w))
-    {
+    if method == "answer_wait" && refused_value(value) {
         return Err(invalid(REFUSED));
     }
     Ok(())
@@ -201,6 +169,14 @@ fn active(m: &mut Mutation<'_, '_>, id: board_core::AgentId) -> Result<AgentRef>
     Ok(AgentRef::from(&agent))
 }
 
+/// The hosted caller of a write.
+fn hosted(m: &Mutation<'_, '_>) -> Option<AgentId> {
+    m.ctx
+        .actor
+        .id()
+        .filter(|_| m.admin_grants_only && !m.ctx.actor.is_local_admin())
+}
+
 fn item(m: &mut Mutation<'_, '_>, id: ItemId) -> Result<ItemDetail> {
     let mut t = load(&mut m.c, id, "item")?;
     t.subscribers = subscribers(&mut m.c, id)?;
@@ -224,7 +200,9 @@ pub(super) struct Ended {
 /// The newest wait change in the newest `WAIT_LOOKUP_EVENTS` events of an
 /// item, when it ends a wait that has an id: two statements on the
 /// `events` item index.
-fn ended(c: &mut Conn<'_, '_>, item: ItemId) -> Result<Option<Ended>> {
+/// A hosted `member` reads it only when it holds each board that the
+/// event names.
+fn ended(c: &mut Conn<'_, '_>, item: ItemId, member: Option<AgentId>) -> Result<Option<Ended>> {
     let id = item.to_string();
     let bound: Option<i64> = c
         .opt(
@@ -243,6 +221,11 @@ fn ended(c: &mut Conn<'_, '_>, item: ItemId) -> Result<Option<Ended>> {
         return Ok(None);
     };
     let found = event(&row)?;
+    if let Some(member) = member
+        && !super::relations::Grants::new(member).all(c, &found.board_scope())?
+    {
+        return Ok(None);
+    }
     let changes = match &found.body {
         EventBody::ItemUpdated { changes, .. }
         | EventBody::ItemMoved { changes, .. }
@@ -279,7 +262,7 @@ fn ended(c: &mut Conn<'_, '_>, item: ItemId) -> Result<Option<Ended>> {
 pub(in crate::store) fn wait_read(
     c: &mut Conn<'_, '_>,
     store: StoreId,
-    id: ItemId,
+    (id, member): (ItemId, Option<AgentId>),
 ) -> Result<WaitRead> {
     let card = c.data::<ItemDetail>("items", id, "item")?.card;
     let view = |state, wait_id, w: WaitingSnapshot| WaitView {
@@ -301,7 +284,7 @@ pub(in crate::store) fn wait_read(
                 ..view(WaitState::Active, wait_id, w)
             })
     } else {
-        ended(c, id)?.map(|e| {
+        ended(c, id, member)?.map(|e| {
             let state = if e.answered {
                 WaitState::Answered
             } else {
@@ -400,7 +383,8 @@ pub(in crate::store) fn reactivate_wait(
         precondition(&t.card, pre)?;
         return Ok(t.card);
     }
-    let ended = ended(&mut m.c, id)?.ok_or_else(gone)?;
+    let member = hosted(m);
+    let ended = ended(&mut m.c, id, member)?.ok_or_else(gone)?;
     if ended.answered || expected.is_some_and(|w| w != ended.wait_id) {
         return Err(gone());
     }
@@ -443,9 +427,10 @@ pub(in crate::store) fn answer_wait(
     if t.card.kind != ItemKind::Task {
         return Err(invalid("structured questions are only supported on tasks"));
     }
+    let member = hosted(m);
     let no_group = || invalid("this wait does not have a structured question group");
     let (wait, wait_id) = match &t.card.waiting_on {
-        None => match ended(&mut m.c, id)? {
+        None => match ended(&mut m.c, id, member)? {
             Some(e) if e.wait_id == expected && !e.answered && t.card.duplicate_of.is_none() => {
                 (e.snapshot, e.wait_id)
             }
@@ -483,17 +468,6 @@ pub(in crate::store) fn answer_wait(
     })
 }
 
-fn json_refused(value: &serde_json::Value) -> bool {
-    match value {
-        serde_json::Value::String(text) => refused_text(text),
-        serde_json::Value::Array(values) => values.iter().any(json_refused),
-        serde_json::Value::Object(map) => {
-            map.iter().any(|(k, v)| refused_text(k) || json_refused(v))
-        }
-        _ => false,
-    }
-}
-
 /// Writes one `target_expired` event for each active wait on an expired
 /// agent, in the order the waits began, from the stored cards: the cards,
 /// their versions and their waits do not change. A wait whose card does
@@ -514,12 +488,8 @@ pub(in crate::store) fn mark_expired_waits(
         let Some(wait) = snapshot(&card).filter(|w| w.agent.id == agent) else {
             continue;
         };
-        let json = serde_json::to_value(&card).map_err(crate::store::db::json_error)?;
-        if wait_refused(&wait)
-            || json_refused(&json)
-            || refused_text(col(&row, 1)?)
-            || refused_text(m.ctx.actor.name())
-        {
+        let slug: &str = col(&row, 1)?;
+        if refused_value(&card) || refused_text(slug) || refused_text(m.ctx.actor.name()) {
             continue;
         }
         #[rustfmt::skip]
@@ -527,7 +497,14 @@ pub(in crate::store) fn mark_expired_waits(
             from: Some(wait.clone()), to: Some(wait), comment: None, answers: None, reactivated: false,
             target_expired: true,
         };
-        emit(m, card.board_id, card.id, wait_event(&card, change))?;
+        // Each marker has its own savepoint: one that cannot be written is
+        // rolled back alone, and the sweep commits.
+        m.c.exec("SAVEPOINT expiry_marker", &[])?;
+        let step = match emit(m, card.board_id, card.id, wait_event(&card, change)) {
+            Ok(()) => "RELEASE SAVEPOINT expiry_marker",
+            Err(_) => "ROLLBACK TO SAVEPOINT expiry_marker",
+        };
+        m.c.exec(step, &[])?;
     }
     Ok(())
 }

@@ -6,8 +6,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use board_core::{
-    AgentId, AgentRef, ClearedRelation, ConflictReason, DependencyTransfer, DuplicateOf, EventBody,
-    HandOffReason, ItemChange, ItemDetail, ItemId, ItemKind, ItemRelations, MoveReason,
+    AgentId, AgentRef, BoardId, ClearedRelation, ConflictReason, DependencyTransfer, DuplicateOf,
+    EventBody, HandOffReason, ItemChange, ItemDetail, ItemId, ItemKind, ItemRelations, MoveReason,
     NotSubscribedRelation, RelatedItem, Relation, RelationChangeReason as Why, RelationKind,
     RelationRecord, RelationRecordKind, RelationSubscriberReason, Status, StatusCategory,
     StatusRole, SubscriptionRef, input::MarkDuplicate, input::Position,
@@ -50,26 +50,21 @@ fn linked(c: &mut Conn<'_, '_>, ids: &str, item: ItemId) -> Result<Vec<RelatedIt
          JOIN @.statuses s ON s.id=i.status_id ORDER BY i.number,i.id LIMIT 65"
     );
     let found = cards(&c.rows(&sql, &[&item.to_string()])?)?;
+    let internal = |text: &str| StoreError::Internal(text.into());
     if found.len() > LIMIT {
-        return Err(StoreError::Internal(
-            "relation fan-out exceeds its limit".into(),
-        ));
+        return Err(internal("relation fan-out exceeds its limit"));
     }
     found
         .into_iter()
         .map(|card| {
             if card.kind != ItemKind::Task {
-                return Err(StoreError::Internal(
-                    "item relation references a project".into(),
-                ));
+                return Err(internal("item relation references a project"));
             }
-            Ok(RelatedItem {
-                id: card.id,
-                board_id: card.board_id,
-                number: card.number,
-                title: card.title,
+            #[rustfmt::skip]
+            return Ok(RelatedItem {
+                id: card.id, board_id: card.board_id, number: card.number, title: card.title,
                 status_category: card.status_category,
-            })
+            });
         })
         .collect()
 }
@@ -128,7 +123,7 @@ pub(super) fn relations(
 /// The boards that a member holds, read once each.
 pub(super) struct Grants {
     member: AgentId,
-    seen: BTreeMap<board_core::BoardId, bool>,
+    seen: BTreeMap<BoardId, bool>,
 }
 
 impl Grants {
@@ -138,20 +133,38 @@ impl Grants {
             seen: BTreeMap::new(),
         }
     }
-    pub(super) fn holds(
-        &mut self,
-        c: &mut Conn<'_, '_>,
-        board: board_core::BoardId,
-    ) -> Result<bool> {
-        if let Some(held) = self.seen.get(&board) {
-            return Ok(*held);
+    /// Reads the grants of the boards that it has not seen, in one statement.
+    pub(super) fn load(&mut self, c: &mut Conn<'_, '_>, boards: &[BoardId]) -> Result<()> {
+        let unseen: BTreeSet<_> = boards
+            .iter()
+            .filter(|b| !self.seen.contains_key(b))
+            .collect();
+        if unseen.is_empty() {
+            return Ok(());
         }
-        let held = c.flag(
-            "SELECT EXISTS(SELECT 1 FROM @.board_members WHERE board_id=$1 AND agent_id=$2)",
-            &[&board.to_string(), &self.member.to_string()],
-        )?;
-        self.seen.insert(board, held);
-        Ok(held)
+        let ids: Vec<String> = unseen.iter().map(ToString::to_string).collect();
+        let held: BTreeSet<String> = c
+            .rows(
+                "SELECT board_id FROM @.board_members WHERE agent_id=$1 AND board_id=ANY($2::text[])",
+                &[&self.member.to_string(), &ids],
+            )?
+            .iter()
+            .map(|row| col(row, 0))
+            .collect::<Result<_>>()?;
+        for (board, id) in unseen.into_iter().zip(&ids) {
+            self.seen.insert(*board, held.contains(id));
+        }
+        Ok(())
+    }
+
+    /// Whether the member holds each of `boards`, and there is one.
+    pub(super) fn all(&mut self, c: &mut Conn<'_, '_>, boards: &[BoardId]) -> Result<bool> {
+        self.load(c, boards)?;
+        Ok(!boards.is_empty() && boards.iter().all(|b| self.seen.get(b) == Some(&true)))
+    }
+
+    pub(super) fn holds(&mut self, c: &mut Conn<'_, '_>, board: BoardId) -> Result<bool> {
+        self.all(c, &[board])
     }
 }
 
@@ -377,10 +390,7 @@ pub(in crate::store) fn unrelate_items(
 /// The Duplicate role status of a board: the existing one, a done status
 /// named "Duplicate" (when the board keeps another plain status), or a
 /// new one.
-pub(super) fn duplicate_status(
-    m: &mut Mutation<'_, '_>,
-    board: board_core::BoardId,
-) -> Result<Status> {
+pub(super) fn duplicate_status(m: &mut Mutation<'_, '_>, board: BoardId) -> Result<Status> {
     let all = statuses(&mut m.c, board, ItemKind::Task)?;
     if let Some(found) = all.iter().find(|s| s.role == Some(StatusRole::Duplicate)) {
         return Ok(found.clone());
@@ -500,7 +510,7 @@ fn copy_subscribers(
 }
 
 /// The actor's grant on a board; the local administrator needs none.
-fn member_or_admin(m: &mut Mutation<'_, '_>, board: board_core::BoardId) -> Result<()> {
+fn member_or_admin(m: &mut Mutation<'_, '_>, board: BoardId) -> Result<()> {
     if m.ctx.actor.is_local_admin() {
         return m
             .c

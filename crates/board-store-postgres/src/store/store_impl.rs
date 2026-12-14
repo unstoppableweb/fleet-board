@@ -569,7 +569,7 @@ impl Store for PgStore {
     #[rustfmt::skip]    async fn set_waiting(&self, ctx: &WriteCtx, item: ItemId, waiting: board_core::SetWaiting, pre: Precondition) -> Result<Written<ItemCard>> { self.write(ctx, (item, waiting, pre), items::set_waiting).await }
     #[rustfmt::skip]    async fn clear_waiting(&self, ctx: &WriteCtx, item: ItemId, expected: Option<board_core::WaitId>, pre: Precondition) -> Result<Written<ItemCard>> { self.write(ctx, (item, expected, pre), items::clear_waiting).await }
     #[rustfmt::skip]    async fn reactivate_wait(&self, ctx: &WriteCtx, item: ItemId, expected: Option<board_core::WaitId>, pre: Precondition) -> Result<Written<ItemCard>> { self.write(ctx, (item, expected, pre), items::reactivate_wait).await }
-    #[rustfmt::skip]    async fn get_wait(&self, item: ItemId) -> Result<board_core::WaitRead> { self.read(move |c, store| items::wait_read(c, store, item)).await }
+    #[rustfmt::skip]    async fn get_wait(&self, item: ItemId) -> Result<board_core::WaitRead> { self.read(move |c, store| items::wait_read(c, store, (item, None))).await }
     // A hosted reader resolves, checks and reads in one snapshot; an item
     // outside its grants is missing.
     #[rustfmt::skip]
@@ -580,7 +580,7 @@ impl Store for PgStore {
             if let Some(kind) = kind.filter(|kind| *kind != id.kind()) {
                 return Err(StoreError::Invalid(format!("expected a {} item", kind.as_str())));
             }
-            items::wait_read(c, store, id)
+            items::wait_read(c, store, (id, Some(member)))
         }).await
     }
     #[rustfmt::skip]    async fn answer_wait(&self, ctx: &WriteCtx, item: ItemId, answer: AnswerWait, pre: Precondition) -> Result<Written<WaitAnswered>> { self.write(ctx, (item, answer, pre), items::answer_wait).await }

@@ -10,7 +10,11 @@ use board_core::{
 };
 use board_store::StoreError;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use std::{collections::VecDeque, sync::Mutex, time::Instant};
+use std::{
+    collections::{HashMap, VecDeque},
+    sync::Mutex,
+    time::Instant,
+};
 
 use super::{Query, member_item};
 use crate::store::{
@@ -127,16 +131,27 @@ pub(in crate::store) struct Scan {
     pub(in crate::store) stop: Instant,
 }
 
-/// The private positions of hosted scans that stop past hidden events: a
-/// bounded list of opaque tokens, each bound to its member and its read.
+/// One member's scan tokens, each with its read and position, and when
+/// the member last used one.
+type Member = (u64, VecDeque<(PageToken, String, PageToken)>);
+
+/// The private positions of hosted scans that stop past hidden events:
+/// opaque tokens, each bound to its member and read. Each member keeps
+/// its 32 newest tokens, and the store the 128 members that used one
+/// last.
 #[derive(Default)]
-pub(in crate::store) struct Scans(Mutex<VecDeque<(PageToken, AgentId, String, PageToken)>>);
+pub(in crate::store) struct Scans(Mutex<(u64, HashMap<AgentId, Member>)>);
 
 const SCAN_TOKEN: &str = "\"scan:";
 
 impl Scans {
     /// The request that a scan token of this member and read stands for.
-    fn resolve(&self, member: AgentId, read: &str, request: &PageRequest) -> Result<PageRequest> {
+    pub(in crate::store) fn resolve(
+        &self,
+        member: AgentId,
+        read: &str,
+        request: &PageRequest,
+    ) -> Result<PageRequest> {
         let Some(token) = request
             .after
             .as_ref()
@@ -144,24 +159,48 @@ impl Scans {
         else {
             return Ok(request.clone());
         };
-        let scans = self.0.lock().map_err(invalid)?;
-        let found = scans
-            .iter()
-            .find(|s| s.0 == *token && s.1 == member && s.2 == read);
-        let after = Some(found.ok_or(StoreError::SnapshotRequired)?.3.clone());
+        let mut scans = self.0.lock().map_err(invalid)?;
+        let (clock, members) = &mut *scans;
+        let entries = members
+            .get_mut(&member)
+            .ok_or(StoreError::SnapshotRequired)?;
+        let found = entries.1.iter().find(|s| s.0 == *token && s.1 == read);
+        let after = Some(found.ok_or(StoreError::SnapshotRequired)?.2.clone());
+        *clock += 1;
+        entries.0 = *clock;
         Ok(PageRequest {
             after,
             ..request.clone()
         })
     }
 
-    fn issue(&self, member: AgentId, read: String, position: PageToken) -> Result<PageToken> {
-        let token = PageToken(format!("{SCAN_TOKEN}{:032x}\"", rand::random::<u128>()));
+    /// The token of a member's read at `position`: the one that it holds,
+    /// or a new one.
+    pub(in crate::store) fn issue(
+        &self,
+        member: AgentId,
+        read: String,
+        position: PageToken,
+    ) -> Result<PageToken> {
         let mut scans = self.0.lock().map_err(invalid)?;
-        if scans.len() >= 1024 {
-            scans.pop_front();
+        let (clock, members) = &mut *scans;
+        let oldest = members.iter().min_by_key(|(_, m)| m.0).map(|(id, _)| *id);
+        if let Some(oldest) =
+            oldest.filter(|_| members.len() >= 128 && !members.contains_key(&member))
+        {
+            members.remove(&oldest);
         }
-        scans.push_back((token.clone(), member, read, position));
+        *clock += 1;
+        let entries = members.entry(member).or_default();
+        entries.0 = *clock;
+        if let Some(found) = entries.1.iter().find(|s| s.1 == read && s.2 == position) {
+            return Ok(found.0.clone());
+        }
+        if entries.1.len() >= 32 {
+            entries.1.pop_front();
+        }
+        let token = PageToken(format!("{SCAN_TOKEN}{:032x}\"", rand::random::<u128>()));
+        entries.1.push_back((token.clone(), read, position));
         Ok(token)
     }
 }
@@ -178,13 +217,21 @@ fn resume(
     Ok(())
 }
 
+/// Whether a statement ended at its time limit.
+fn ended(error: &StoreError) -> bool {
+    matches!(error, StoreError::QueryBudget(_))
+        || matches!(error, StoreError::Unavailable(text) if text == crate::store::CANCELED)
+}
+
 /// The events of `read` (at most `limit` + 1 per batch, past an optional
 /// seq bound) that a hosted member may see: the member holds every board
 /// that an event names, as for a cross-board move, relation or duplicate.
-/// A batch with hidden events reads the next one past it. At the scan's
-/// stop time, it returns what it has and the seq of the last event that
-/// it read.
-fn visible(
+/// A batch with hidden events reads the next one past it, with the grants
+/// of its boards in one statement. After the first event, the scan ends
+/// each statement by its stop time; at that time, or when a statement
+/// ends at its limit, it returns what it has and the seq of the last
+/// event that it read.
+pub(in crate::store) fn visible(
     c: &mut Conn<'_, '_>,
     (scan, limit): (Option<&Scan>, u32),
     mut read: impl FnMut(&mut Conn<'_, '_>, Option<u64>) -> Result<Vec<Event>>,
@@ -194,21 +241,33 @@ fn visible(
     };
     let want = usize::try_from(limit).map_err(invalid)? + 1;
     let mut grants = super::relations::Grants::new(scan.member);
-    let (mut kept, mut bound) = (Vec::new(), None);
+    let (mut kept, mut examined) = (Vec::new(), None);
     loop {
-        let batch = read(c, bound)?;
-        let more = batch.len() >= want;
-        bound = batch.last().map(|e| e.seq.0);
-        for event in batch {
-            let scope = event.board_scope();
-            let mut shown = !scope.is_empty();
-            for board in scope {
-                if !grants.holds(c, board)? {
-                    shown = false;
-                    break;
-                }
+        let left = scan
+            .stop
+            .saturating_duration_since(Instant::now())
+            .as_millis();
+        if examined.is_some() {
+            if left == 0 {
+                return Ok((kept, examined));
             }
-            if shown {
+            c.exec(&format!("SET LOCAL statement_timeout = {left}"), &[])?;
+        }
+        let batch = read(c, examined).and_then(|batch| {
+            let boards: Vec<_> = batch.iter().flat_map(Event::board_scope).collect();
+            grants.load(c, &boards).map(|()| batch)
+        });
+        let batch = match batch {
+            Err(error) if examined.is_some() && ended(&error) => return Ok((kept, examined)),
+            batch => batch?,
+        };
+        let more = batch.len() >= want;
+        for event in batch {
+            if examined.is_some() && Instant::now() >= scan.stop {
+                return Ok((kept, examined));
+            }
+            examined = Some(event.seq.0);
+            if grants.all(c, &event.board_scope())? {
                 kept.push(event);
                 if kept.len() >= want {
                     return Ok((kept, None));
@@ -217,9 +276,6 @@ fn visible(
         }
         if !more {
             return Ok((kept, None));
-        }
-        if Instant::now() >= scan.stop {
-            return Ok((kept, bound));
         }
     }
 }

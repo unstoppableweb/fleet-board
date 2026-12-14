@@ -352,8 +352,7 @@ pub(in crate::store) fn move_item_board(
         _ => None,
     };
     // A task that leaves the done category loses its duplicate relation.
-    let reopened = is_open(&mut m.c, to_status.id)? && !is_open(&mut m.c, before.card.status_id)?;
-    let unlinked = if reopened {
+    let unlinked = if new_open && !old_open {
         super::relations::clear_duplicate(m, &mut detail)?
     } else {
         None
@@ -364,38 +363,31 @@ pub(in crate::store) fn move_item_board(
         slug: target.slug.clone(),
         number,
     };
-    let mut departure = vec![ItemChange::Board {
-        from: from.clone(),
-        to: to.clone(),
-    }];
+    #[rustfmt::skip]
+    let mut departure = vec![ItemChange::Board { from: from.clone(), to: to.clone() }];
     departure.extend(
         status_change(&mut m.c, before.card.status_id, detail.card.status_id)?.unwrap_or_default(),
     );
     let mut arrival = departure.clone();
-    if before.card.project_id != detail.card.project_id {
-        departure.push(ItemChange::ProjectId {
-            from: cleared.project.clone(),
-            to: new_project_on_source,
-        });
-        arrival.push(ItemChange::ProjectId {
-            from: old_project_on_target,
-            to: new_project_on_target,
-        });
+    #[rustfmt::skip]
+    let links = [
+        (before.card.project_id != detail.card.project_id).then(|| (
+            ItemChange::ProjectId { from: cleared.project.clone(), to: new_project_on_source },
+            ItemChange::ProjectId { from: old_project_on_target, to: new_project_on_target },
+        )),
+        before.card.parent_id.is_some().then(|| (
+            ItemChange::ParentId { from: cleared.parent.clone(), to: None },
+            ItemChange::ParentId { from: old_parent_on_target, to: None },
+        )),
+    ];
+    for (leaving, arriving) in links.into_iter().flatten() {
+        departure.push(leaving);
+        arrival.push(arriving);
     }
-    if before.card.parent_id.is_some() {
-        departure.push(ItemChange::ParentId {
-            from: cleared.parent.clone(),
-            to: None,
-        });
-        arrival.push(ItemChange::ParentId {
-            from: old_parent_on_target,
-            to: None,
-        });
-    }
-    let mut shared = transition_changes(None, unlinked.as_ref()).unwrap_or_default();
-    if before.card.estimate != detail.card.estimate {
+    let (estimate, mut shared) = (before.card.estimate, Vec::new());
+    if estimate != detail.card.estimate {
         shared.push(ItemChange::Estimate {
-            from: before.card.estimate,
+            from: estimate,
             to: detail.card.estimate,
         });
     }
@@ -408,6 +400,7 @@ pub(in crate::store) fn move_item_board(
             removed: labels(&original)?,
         });
     }
+    shared.extend(transition_changes(None, unlinked.as_ref()).unwrap_or_default());
     departure.extend(shared.iter().cloned());
     arrival.extend(shared);
     #[rustfmt::skip]
@@ -426,11 +419,8 @@ pub(in crate::store) fn move_item_board(
     for row in rows {
         let duplicate: ItemId = col::<&str>(&row, 0)?.parse().map_err(invalid)?;
         let mut t = load(&mut m.c, duplicate, "duplicate task")?;
-        let pointer = DuplicateOf {
-            id,
-            board_id: to_board,
-            number,
-        };
+        #[rustfmt::skip]
+        let pointer = DuplicateOf { id, board_id: to_board, number };
         if t.card.duplicate_of == Some(pointer) {
             continue;
         }

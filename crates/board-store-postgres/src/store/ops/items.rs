@@ -21,7 +21,7 @@ pub(in crate::store) use waits::{
 pub(in crate::store) use comments::{
     add_comment, change_subscribers, comment, comments, set_subscription_level,
 };
-pub(in crate::store) use history::{Scan, Scans, activity, history, mentions_of};
+pub(in crate::store) use history::{Scan, Scans, activity, history, mentions_of, visible};
 pub(in crate::store) use owners::{
     claim_item, claim_next_task, heartbeat_item, move_item, release_item, set_owner,
 };
