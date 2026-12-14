@@ -101,6 +101,7 @@ struct IdentityState {
     /// One revocation signal per credential (token digest), so revoking one
     /// token never trips a newer, still-current one of the same agent.
     tokens: HashMap<TokenDigest, TokenSignal>,
+    harness_ref: Option<String>,
     last_touch: Option<Instant>,
     /// Last delivery recovery nudge sent to the worker.
     last_probe_nudge: Option<Instant>,
@@ -902,6 +903,7 @@ impl Board {
                 .lock()
                 .map_err(|_| ApiError::internal("identity lock poisoned"))?;
             let state = identities.entry(agent.id).or_default();
+            state.harness_ref.clone_from(&agent.harness_ref);
             let touch = state
                 .last_touch
                 .is_none_or(|t| t.elapsed() >= Duration::from_secs(60));
@@ -1597,14 +1599,18 @@ impl Board {
             result => result,
         };
         if is_mutating {
-            if result.is_ok() {
-                check_session_mismatch(
-                    self.store.as_ref(),
-                    &ctx.actor,
-                    &method,
-                    ctx.stored_client_session(),
-                )
-                .await;
+            if result.is_ok()
+                && let Some(session) = ctx.stored_client_session()
+                && let ActorRef::Agent { agent, .. } = &ctx.actor
+            {
+                let expected = self
+                    .identities
+                    .lock()
+                    .ok()
+                    .and_then(|identities| identities.get(&agent.id)?.harness_ref.clone());
+                if let Some(expected) = expected {
+                    log_session_mismatch(agent, &method, session, &expected);
+                }
             }
             let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
             tracing::debug!(
@@ -6533,6 +6539,10 @@ pub(crate) async fn check_session_mismatch(
     let Some(expected) = record.harness_ref.as_deref() else {
         return;
     };
+    log_session_mismatch(agent, method, session, expected);
+}
+
+fn log_session_mismatch(agent: &board_core::AgentRef, method: &str, session: &str, expected: &str) {
     if expected != session {
         let expected_session = if board_core::is_valid_client_session(expected) {
             expected
