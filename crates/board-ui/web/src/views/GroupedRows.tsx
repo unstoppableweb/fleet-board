@@ -6,7 +6,7 @@
 import { createMemo, createSignal, For, Show, type JSX } from "solid-js";
 import type { ItemCard, Label, StatusCategory } from "../api/types";
 import { dueLabel, todaySignal } from "../due";
-import { redactText } from "../safeLinks";
+import { redactParts, redactText } from "../safeLinks";
 import { ago } from "../time";
 import { ChevronDownIcon } from "../ui/icons";
 import { StatusGlyph } from "../ui/StatusGlyph";
@@ -28,6 +28,48 @@ interface RowPosition {
   top: number;
   selected: boolean;
   tabIndex: number;
+}
+
+export interface RowFields {
+  boardSlug?: string | undefined;
+  title: string;
+  note?: string | undefined;
+  labels: readonly Label[];
+  owner?: string | undefined;
+  progress?: string | undefined;
+  date: string;
+}
+
+/** Filters composed row fields together with space separators between adjacent fields. */
+export function composeRowFields(input: RowFields & { number: number }): RowFields {
+  const parts: string[] = [];
+  const push = (text?: string): number => {
+    if (text === undefined || text === "") return -1;
+    if (parts.length > 0) parts.push(" ");
+    return parts.push(text) - 1;
+  };
+  const boardIdx = push(input.boardSlug);
+  push(`#${input.number}`);
+  const titleIdx = push(input.title);
+  const noteIdx = push(input.note);
+  const labelIndices = input.labels.map((label) => push(label.name));
+  const ownerIdx = push(input.owner);
+  const progressIdx = push(input.progress);
+  const dateIdx = push(input.date);
+  const shown = redactParts(parts);
+  const at = (i: number): string | undefined => (i >= 0 ? shown[i] : undefined);
+  return {
+    boardSlug: at(boardIdx),
+    title: at(titleIdx) ?? input.title,
+    note: at(noteIdx),
+    labels: input.labels.map((label, i) => {
+      const name = at(labelIndices[i]!) ?? label.name;
+      return name === label.name ? label : { ...label, name };
+    }),
+    owner: at(ownerIdx),
+    progress: at(progressIdx),
+    date: at(dateIdx) ?? "",
+  };
 }
 
 export function GroupedRows<Row>(props: {
@@ -66,6 +108,27 @@ export function GroupedRows<Row>(props: {
             const b = board();
             return b ? `${b.slug}#${card().number}` : `#${card().number}`;
           };
+          const fields = createMemo(() => {
+            const c = card();
+            const b = board();
+            const st = status();
+            const labels: Label[] = [];
+            for (const id of c.labels ?? []) {
+              const found = props.label(id, c);
+              if (found !== undefined) labels.push(found);
+            }
+            const date = c.due ? dueLabel(c.due, today()) : c.kind === "task" ? ago(c.updated_at, props.now()) : "";
+            return composeRowFields({
+              boardSlug: b?.slug,
+              number: c.number,
+              title: c.title,
+              note: st?.note,
+              labels,
+              owner: c.owner ? `@${c.owner.name}` : undefined,
+              progress: c.kind === "project" ? `${c.open_task_count ?? 0}/${c.task_count ?? 0} open` : undefined,
+              date,
+            });
+          });
           const link = (
             <a
               class="grouped-row"
@@ -88,7 +151,7 @@ export function GroupedRows<Row>(props: {
                   {(b) => (
                     <>
                       <span class="board-chip" data-testid="board-chip" title={redactText(b().name)}>
-                        {b().slug}
+                        {fields().boardSlug ?? b().slug}
                       </span>
                       {" "}
                     </>
@@ -97,49 +160,41 @@ export function GroupedRows<Row>(props: {
                 <span>#{card().number}</span>
               </span>
               {" "}
-              <StatusGlyph category={group.category} color={status()?.color ?? group.color} label={redactText(status()?.name ?? group.name)} />
+              <StatusGlyph category={group.category} color={status()?.color ?? group.color} label={fields().note ?? redactText(status()?.name ?? group.name)} />
               {" "}
-              <span class="grouped-title">{redactText(card().title)}</span>
+              <span class="grouped-title">{fields().title}</span>
               {" "}
               <Show when={status()?.note}>
-                {(note) => (
-                  <>
-                    <span class="status-note" data-testid="status-note" title={redactText(note())}>
-                      {redactText(note())}
-                    </span>
-                    {" "}
-                  </>
-                )}
+                <>
+                  <span class="status-note" data-testid="status-note" title={fields().note ?? ""}>
+                    {fields().note ?? ""}
+                  </span>
+                  {" "}
+                </>
               </Show>
               <span class="grouped-labels">
-                <For each={card().labels ?? []}>
-                  {(id) => (
-                    <Show when={props.label(id, card())}>
-                      {(label) => (
-                        <>
-                          <LabelChip label={label()} />
-                          {" "}
-                        </>
-                      )}
-                    </Show>
+                <For each={fields().labels}>
+                  {(label) => (
+                    <>
+                      <LabelChip label={label} />
+                      {" "}
+                    </>
                   )}
                 </For>
               </span>
               {" "}
               <span class="grouped-owner">
-                <Show when={card().owner}>{(owner) => redactText(`@${owner().name}`)}</Show>
+                <Show when={fields().owner}>{(owner) => owner()}</Show>
               </span>
               {" "}
               <Show when={card().kind === "project"}>
                 <>
-                  <span class="grouped-progress">{card().open_task_count ?? 0}/{card().task_count ?? 0} open</span>
+                  <span class="grouped-progress">{fields().progress}</span>
                   {" "}
                 </>
               </Show>
               <span class="grouped-date" title={card().due ? (card().kind === "project" ? "Target date" : "Due date") : card().kind === "task" ? "Updated" : undefined}>
-                <Show when={card().due} fallback={card().kind === "task" ? ago(card().updated_at, props.now()) : ""}>
-                  {(due) => dueLabel(due(), today())}
-                </Show>
+                {fields().date}
               </span>
             </a>
           );

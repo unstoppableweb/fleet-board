@@ -97,15 +97,33 @@ export function watchBoardAlias(
   target: Accessor<string | undefined>,
   lookup: (slug: string) => Promise<BoardInfo> | undefined,
   found: (slug: string, id: string) => void,
+  onPending?: (pending: boolean) => void,
 ): void {
   createEffect(() => {
     boards();
     const slug = target();
-    if (slug !== undefined) onCleanup(readScopedBoard(
-      () => lookup(slug),
-      (info) => { if (info) found(slug, info.board.id); },
+    if (slug === undefined) {
+      onPending?.(false);
+      return;
+    }
+    let started = false;
+    const cancel = readScopedBoard(
+      () => {
+        const req = lookup(slug);
+        started = req !== undefined;
+        onPending?.(started);
+        return req;
+      },
+      (info) => {
+        if (info) found(slug, info.board.id);
+        onPending?.(false);
+      },
       ALIAS_RETRY_MS, ALIAS_RETRIES,
-    ));
+    );
+    onCleanup(() => {
+      cancel();
+      if (started) onPending?.(false);
+    });
   });
 }
 /** Where the Board filter is remembered, per viewer (this browser). */
@@ -231,6 +249,12 @@ function Unified(props: UnifiedViewProps & { boards: readonly BoardSummary[] }):
   const [paletteOpen, setPaletteOpen] = createSignal(false);
   let searchField: HTMLInputElement | undefined;
   const filtering = (): boolean => labelName() !== "" || prFilter() !== null || staleMs() > 0 || query().trim() !== "";
+  const clearFilters = (): void => {
+    setQuery("");
+    setLabelName("");
+    setPrText("");
+    setStaleMs(0);
+  };
 
   const byId = new Entries<Entry>(getOwner());
   const boardSlug = (id: string): string | undefined => byId.get(id)?.slug;
@@ -683,7 +707,7 @@ function Unified(props: UnifiedViewProps & { boards: readonly BoardSummary[] }):
     if (props.item() !== null) setHash(withQuery(UNIFIED_HASH, egressText(query())));
   };
   const pageOpen = (): boolean => opener.pageOpen();
-  const pageRequested = (): boolean => pageOpen() || (props.item() !== null && opener.layout() === "page");
+  const pageRequested = (): boolean => pageOpen() || ((open() !== null || aliasPending()) && opener.layout() === "page");
   const layoutAvailable = (): boolean => serverOrder && !pageRequested() && pendingDrop() === null && !modalOpen() && dragging() === null;
   if (serverOrder) {
     onCleanup(registerShortcut({ id: "board.layout", key: "v", scope: "board", label: "Switch board layout", when: layoutAvailable, run: () => changeLayout(!listView()) }));
@@ -788,12 +812,14 @@ function Unified(props: UnifiedViewProps & { boards: readonly BoardSummary[] }):
   });
 
   const [alias, setAlias] = createSignal<{ slug: string; id: string }>();
+  const [aliasPending, setAliasPending] = createSignal(false);
   watchBoardAlias(
     listed, createMemo(() => props.item()?.slug),
     (slug) => bySlugOrAlias(slug) ? undefined : props.client.rpc("get_board", { board: slug }),
     (slug, id) => {
       if (byId.get(id)) setAlias({ slug, id });
     },
+    setAliasPending,
   );
   // The open item's board, and what its panel needs.
   const open = createMemo<{ entry: Entry; number: number; slug: string } | null>((held) => {
@@ -1031,12 +1057,7 @@ function Unified(props: UnifiedViewProps & { boards: readonly BoardSummary[] }):
           </label>
         </Show>
         <Show when={filtering()}>
-          <Button variant="secondary" size="sm" testid="clear-filters" onClick={() => {
-              setQuery("");
-              setLabelName("");
-              setPrText("");
-              setStaleMs(0);
-            }}>
+          <Button variant="secondary" size="sm" testid="clear-filters" onClick={clearFilters}>
             Clear filters
           </Button>
         </Show>
@@ -1150,6 +1171,27 @@ function Unified(props: UnifiedViewProps & { boards: readonly BoardSummary[] }):
             keyboard={() => layoutAvailable() && open() === null}
             fallbackToLayout
             onApi={(api) => { listApi = api; }}
+            empty={
+              <Show
+                when={
+                  filtering() &&
+                  loading() === 0 &&
+                  categories.every((cat) => {
+                    const col = cat.server();
+                    return col !== null && !serverHasMore(col) && cat.ids().length === 0;
+                  })
+                }
+              >
+                <div class="list-empty" role="status" data-testid="list-empty">
+                  <span>
+                    <strong>No matches</strong>{" "}No tasks match the current search or filters.
+                  </span>
+                  <Button variant="secondary" size="sm" onClick={clearFilters}>
+                    Clear filters
+                  </Button>
+                </div>
+              </Show>
+            }
           />
         </Show>
       </main>

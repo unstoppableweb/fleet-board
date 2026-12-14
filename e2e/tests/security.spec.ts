@@ -2175,6 +2175,31 @@ test("unified list row links redact a token-shaped search query", async ({ brows
     expect(rowText.includes(splitFull), "adjacent row fields stay separated in textContent").toBe(false);
     expect(rowText.includes(`${splitFirst} ${splitSecond}`), "row text keeps a space between title and label").toBe(true);
 
+    // Wrapped credential across title and status note is masked across both fields.
+    const titleNoteBody = seededBody(0x4603, 52);
+    const titleFirst = `${prefix}${titleNoteBody.slice(0, 12)}`;
+    const noteTail = `%0A${titleNoteBody.slice(12)}`;
+    await rpc(state, "create_status", { board: slug, kind: "task", name: noteTail, category: "queued" });
+    const titleNoteTask = await createTask(state, slug, `Wrap ${titleFirst}`, { status: noteTail });
+    const titleNoteRow = page.locator(`a.grouped-row[data-task="${titleNoteTask.item.id}"]`);
+    await expect(titleNoteRow).toBeVisible({ timeout: 10_000 });
+    await expect(titleNoteRow.locator(".grouped-title")).toContainText("Wrap bat_");
+    const titleNoteText = await titleNoteRow.evaluate((el) => el.textContent ?? "");
+    expect(titleNoteText.includes(titleNoteBody.slice(12)), "title and status note mask wrapped values").toBe(false);
+
+    // Wrapped credential across status note and label name is masked across both fields.
+    const noteLabelBody = seededBody(0x4604, 52);
+    const noteFirst = `Step ${prefix}${noteLabelBody.slice(0, 12)}`;
+    const labelTail = `%0A${noteLabelBody.slice(12)}`;
+    await rpc(state, "create_status", { board: slug, kind: "task", name: noteFirst, category: "active" });
+    await rpc(state, "create_label", { board: slug, name: labelTail });
+    const noteLabelTask = await createTask(state, slug, "Status label item", { status: noteFirst, labels: [labelTail] });
+    const noteLabelRow = page.locator(`a.grouped-row[data-task="${noteLabelTask.item.id}"]`);
+    await expect(noteLabelRow).toBeVisible({ timeout: 10_000 });
+    await expect(noteLabelRow.getByTestId("status-note")).toContainText("Step bat_");
+    const noteLabelText = await noteLabelRow.evaluate((el) => el.textContent ?? "");
+    expect(noteLabelText.includes(noteLabelBody.slice(12)), "status note and label mask wrapped values").toBe(false);
+
     await flagsArrived(page, hits);
     expect(hits.filter((where) => where !== "value of input"), "no backstop hit outside the search field").toEqual([]);
   } finally {

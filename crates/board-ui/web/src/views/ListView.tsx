@@ -39,6 +39,7 @@ export function GroupedList(props: {
   keyboard: () => boolean;
   fallbackToLayout?: boolean;
   onApi?: (api: GroupedListHandle | undefined) => void;
+  empty?: JSX.Element;
 }): JSX.Element {
   const { viewKey } = props;
   const saved = readPreference(viewKey).closed;
@@ -191,6 +192,7 @@ export function GroupedList(props: {
 
   return (
     <div class="board-list" role="region" aria-label={props.ariaLabel} tabIndex={-1} ref={scroll} onScroll={refresh} style={{ "--list-row-height": `${ROW_HEIGHT}px` }}>
+      {props.empty}
       <GroupedRows
         testid="list-view"
         groups={props.groups()}
