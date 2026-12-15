@@ -40,7 +40,8 @@ function linearTime(run: (scale: number) => void): { small: number; large: numbe
   }
   return { small: Math.round(small), large: Math.round(large) };
 }
-import { buildMarkdown, MARKDOWN_TAGS, MAX_RENDER_NODES, type MarkdownMentions, type MdDocument, type MdElement } from "./markdownDom";
+import { blocksDom, buildMarkdown, MARKDOWN_TAGS, MAX_RENDER_NODES, type MarkdownMentions, type MdDocument, type MdElement } from "./markdownDom";
+import { CHIP_NODES, taskRefPass } from "./taskRefPass";
 import { byteOffsetsToIndexes, mentionSpans } from "./mentions";
 import { mentionLabel } from "./mentionOutcome";
 import { hiddenNote, projectTokens, tokenMarker } from "./tokenProjection";
@@ -153,6 +154,63 @@ function assertSafe(source: string, mentions?: MarkdownMentions): FakeNode[] {
 const inline = (s: string): Inline[] => parseInline(s);
 
 // ---- URL rule ------------------------------------------------------------------
+
+describe("task reference redaction", () => {
+  function resolved(source: string, title: string, mentions?: MarkdownMentions) {
+    const blocks = parseMarkdown(source, mentions?.spans, mentions?.label);
+    const pass = taskRefPass(blocks);
+    const { doc, created } = fakeDocument();
+    const chips = pass.compose(() => ({
+      id: "tsk_one", board_id: "brd_board", board_slug: "web", number: 4, kind: "task", title, status_category: "done",
+    }), mentions?.label);
+    const nodes = blocksDom(blocks, doc, mentions, {
+      left: MAX_RENDER_NODES,
+      replace(inline, budget) {
+        const chip = chips.get(inline);
+        if (!chip) return;
+        budget.left -= CHIP_NODES;
+        const link = doc.createElement("a");
+        link.append(doc.createTextNode(chip.text));
+        return link;
+      },
+    });
+    return { nodes, created, refs: pass.refs };
+  }
+
+  it("keeps hostile titles as text and leaves source links, escapes and mentions alone", () => {
+    const source = "@bob [web#1](https://example.org) [web#2](javascript:bad) web\\#3 **web#4**";
+    const mentions = { spans: [{ start: 0, end: 4, agent: BOB }], label: () => "@web#5" };
+    const title = '<img src="x"> [web#6](javascript:bad)';
+    expect(find(assertSafe(source, mentions), "a")).toHaveLength(1);
+    const { nodes, created, refs } = resolved(source, title, mentions);
+    expect(refs).toEqual(["web#4"]);
+    expect(created.every((tag) => MARKDOWN_TAGS.has(tag))).toBe(true);
+    const links = find(nodes, "a");
+    expect(links.map((link) => textOf([link]))).toEqual(["web#1", `web#4 ${title}`]);
+    expect(links.some((link) => find(link.children, "a").length)).toBe(false);
+  });
+
+  it("sweeps the joined title, adjacent code and mention label before drawing a link", () => {
+    const tail = "q".repeat(52);
+    const half = tail.slice(26);
+    const source = "web#4\u200b@bob";
+    const mentions = { spans: [{ start: 6, end: 10, agent: BOB }], label: () => half };
+    for (const { nodes } of [
+      resolved("web#4", `bat_${tail}`),
+      resolved(`web#4\`\u200b${half}\``, `bat_${half}`),
+      resolved(source, `bat_${half}`, mentions),
+    ]) {
+      expect(textOf(nodes).includes("bat_\u2026")).toBe(true);
+      expect(textOf(nodes).includes(half)).toBe(false);
+    }
+  });
+
+  it("bounds the DOM even when the same reference repeats", () => {
+    const { created, nodes } = resolved("web#4 ".repeat(12_000), "Title");
+    expect(created.length).toBeLessThan(MAX_RENDER_NODES);
+    expect(textOf(nodes).trimEnd().endsWith("web#4")).toBe(true);
+  });
+});
 
 describe("safeHref", () => {
   it("allows only http, https and mailto", () => {

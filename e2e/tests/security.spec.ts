@@ -630,6 +630,10 @@ const OLDER = { label: "s6".repeat(26), about: "t7".repeat(26), related: "u2".re
 
 test("a label chip, a related item's title and an unlisted owner's handle show no token", async ({ page }) => {
   const state = readState();
+  let violations = 0;
+  page.on("console", (message) => {
+    if (/Content Security Policy/i.test(message.text())) violations++;
+  });
   const tail = Array.from(randomBytes(52), (byte) => "abcdefghijklmnopqrstuvwxyz234567"[byte % 32]).join("");
   // boardd refuses a token in caller text: it stores seeds, and the page gets the tokens.
   const shown = new Shown();
@@ -641,10 +645,13 @@ test("a label chip, a related item's title and an unlisted owner's handle show n
   await joinBoard(state, board, shaped);
   await rpc(state, "create_label", { board, name: labelName, description: `Rotate ${shown.seed(`bat_${OLDER.about}`)}` });
   const project = await rpc(state, "create_item", { board, kind: "project", title: `Roll out ${shown.seed(`bat_${OLDER.related}`)}` });
+  const peer = await createTask(state, board, `Check <img src=x> ${shown.seed(`bat_${tail}`)}`);
+  const target = `${board}#${peer.item.number}`;
   const created = await rpc(state, "create_item", {
     board,
     kind: "task",
     title: "Plain title",
+    description: `See ${target} or \`${target}\``,
     owner: handle,
     labels: [labelName],
     project: `${board}#${project.item.number}`,
@@ -670,8 +677,25 @@ test("a label chip, a related item's title and an unlisted owner's handle show n
   const panel = page.locator('[data-testid="item-panel"]');
   await expect(panel).toHaveAttribute("data-loaded", "true", { timeout: 15_000 });
   await showsText(panel.locator('[data-testid="item-project"]'), `#${project.item.number} Roll out bat_…`, "equals", "the related title redacted");
+  const description = panel.getByTestId("item-description");
+  const chip = description.getByRole("link");
+  await showsText(chip, `${target} Check <img src=x> bat_\u2026`, "equals", "the reference title redacted");
+  expect(await chip.getAttribute("href") === `#/b/${board}/i/${peer.item.number}`).toBe(true);
+  expect(await chip.getAttribute("target") === null).toBe(true);
+  expect(await description.locator("img, code a, a a").count()).toBe(0);
   await expect(panel.locator(`[data-testid="owner-picker"] option[value="${shaped.agent.id}"]`), "the unlisted owner's own option").toHaveCount(1);
   expect(await tokenOnPage(page, secrets), "item panel: the related title, the owner picker, the labels").toEqual({ text: false, html: false, values: false, copied: false });
+  await page.route("**/api/v1/rpc", async (route) => {
+    if (route.request().postDataJSON()?.method !== "resolve_items") return route.fallback();
+    const response = await route.fetch();
+    const json = await response.json();
+    json.result.items = [];
+    await route.fulfill({ response, json });
+  });
+  await rpc(state, "update_item", { item: target, title: "Withdrawn title" });
+  await showsText(description, `See ${target} or ${target}`, "equals", "an omitted reference stays text");
+  expect(await chip.count()).toBe(0);
+  expect(violations).toBe(0);
 });
 
 test("quoted access links and long search input", async ({ page }) => {

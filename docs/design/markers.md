@@ -110,6 +110,11 @@ roles.
 - A **label** chip leads with a dot in the label's own color (a
   data-driven custom property, [colors](colors.md#the-layer-rule)); the
   chip itself stays neutral.
+- A **task reference** in saved Markdown uses a same-tab link around a
+  static `Chip`. It shows a `StatusGlyph`, the current reference and title.
+  The link name includes the category, for example "web#4, Done: Fix the queue".
+  The title can truncate. The tooltip keeps the full redacted text. Tab moves
+  to the link. Enter follows it. A live update keeps focus on that occurrence.
 - `onClick` makes it an action (opens its picker); hover is instant.
 - `onRemove` adds a remove button named `Remove <label>`.
 - **Segments** (Linear's filter chip): `Status | is | In Progress | ×`.

@@ -21,6 +21,6 @@ export function markdownText(raw: string): string {
   };
   walk(parseMarkdown(raw));
   // The text as it is put together, scanned once more: two blocks join with
-  // one line break, which a token can cross (G2-5).
+  // one line break, which a token can cross.
   return redactText(lines.join("\n"));
 }

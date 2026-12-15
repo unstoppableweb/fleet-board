@@ -1,3 +1,21 @@
 .md-ref-chip {
+  display: inline-flex;
+  max-width: 100%;
+  vertical-align: middle;
+  unicode-bidi: isolate;
+  text-decoration: none;
+  border-radius: var(--radius-row);
+}
+
+.md-ref-chip:hover {
+  text-decoration: underline;
+}
+
+.md-ref-chip:focus-visible {
+  box-shadow: var(--effect-ring-focus);
+}
+
+.md-ref-id {
+  color: var(--fg-secondary);
   unicode-bidi: isolate;
 }

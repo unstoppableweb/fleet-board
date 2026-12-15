@@ -416,7 +416,7 @@ function redactRun(run: Inline[], label: ((agent: AgentRef) => string) | undefin
           rendered.push(piece);
           bounded.push(piece);
         } else {
-          const node = { v: label(inline.agent) };
+          const node = { v: inline.label ?? label(inline.agent) };
           labels.push({ mention: inline, node });
           const piece = { node, fixed: false };
           rendered.push(piece);
@@ -875,7 +875,7 @@ export function parseInline(s: string, marks?: readonly MentionSpan[]): Inline[]
         if (depth > MAX_INLINE_DEPTH) {
           // Too deep: this level is plain text (its content's text and its
           // delimiters), one entry, so outer levels never re-walk it.
-          insertAfter(opener, entry({ t: "text", v: literal + inlineText(inside.inlines) + literal }, 0));
+          insertAfter(opener, entry({ t: "text", v: literal + inlineText(inside.inlines) + literal, literal: true }, 0));
         } else {
           const t = ch === "~" ? "del" : use === 2 ? "strong" : "em";
           insertAfter(opener, entry({ t, c: inside.inlines }, depth));

@@ -1,7 +1,8 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Attachment, Comment, Cursor, EventEnvelope, ItemCard, ItemDetail, MethodName, Paged, Rpc, UploadMeta } from "../api/types";
 import { ApiError } from "../api/client";
 import { ItemStore, MAX_EARLY } from "./item";
+import { TaskRefs } from "./taskRefs";
 import { COMMENT_PAGE, HISTORY_PAGE, ItemController, MAX_PENDING, PROJECT_COMMENT_PAGE, PROJECT_HISTORY_PAGE, ReloadPendingError, type AttachmentTransport } from "./itemController";
 import { DraftKey } from "../draftKey";
 import { blankAfterSave, editReplyDraft, saveReplyDraft, sendQuickReply, waitIdentity } from "./quickReply";
@@ -96,6 +97,58 @@ const boardInfo = {
 };
 
 // ---- The store -------------------------------------------------------------
+
+describe("task reference access and ordering", () => {
+  beforeEach(() => {
+    vi.stubGlobal("requestAnimationFrame", vi.fn(() => 1));
+    vi.stubGlobal("cancelAnimationFrame", vi.fn());
+  });
+  afterEach(() => { vi.unstubAllGlobals(); });
+  const current = "web#4";
+  const alias = "old#2";
+  const row = { ref: current, item: { ...card(1), board_slug: "web", status_category: "active" } };
+
+  it.each(["item_updated", "item_board_changed", "item_deleted"])("rejects a first read overtaken by %s", async (kind) => {
+    let release!: (value: unknown) => void;
+    const held = new Promise((resolve) => { release = resolve; });
+    const { rpc, calls } = fakeRpc({ resolve_items: (_, call) => call === 1 ? held : page([row], 12) });
+    const refs = new TaskRefs(rpc, store, vi.fn());
+    const changed = vi.fn();
+    refs.watch([current, alias], changed);
+    const read = refs.flush();
+    refs.applyEvent(event(11, kind, { item: card(2, { title: "Do not display" }) }));
+    release(page([row, { ...row, ref: alias }], 10));
+    await read;
+    expect(changed).not.toHaveBeenCalled();
+    expect(refs.get(current)).toBeUndefined();
+    await refs.flush();
+    expect(calls).toHaveLength(2);
+    expect(refs.get(current)?.title).toBe("Task");
+    expect(refs.get(alias)).toBeUndefined();
+    refs.applyEvent(event(9, "item_deleted", {}));
+    expect(refs.get(current)).toBeDefined();
+    refs.applyEvent(event(13, "item_board_changed", {}));
+    expect(refs.get(current)).toBeUndefined();
+    refs.dispose();
+  });
+
+  it("drops a late result on disposal and hides a revoked alias without consulting the destination", async () => {
+    const { rpc } = fakeRpc({ resolve_items: (_, call) => page(call === 1 ? [row, { ...row, ref: alias }] : [row], 10 + call) });
+    const refs = new TaskRefs(rpc, store, vi.fn());
+    refs.watch([current, alias], vi.fn());
+    await refs.flush();
+    expect(refs.get(alias)).toBeDefined();
+    refs.refresh();
+    await refs.flush();
+    expect(refs.get(alias)).toBeUndefined();
+    expect(refs.get(current)).toBeDefined();
+    refs.refresh();
+    const pending = refs.flush();
+    refs.dispose();
+    await pending;
+    expect(refs.get(current)).toBeUndefined();
+  });
+});
 
 describe("ItemStore: versions and seqs", () => {
   it("applies a card only when its version is newer", () => {
