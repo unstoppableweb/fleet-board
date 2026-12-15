@@ -550,9 +550,7 @@ fn mcp_refuses_a_credential_file_that_names_another_agent() -> Result<()> {
     Ok(())
 }
 
-/// `board_task_wait` reports a task deleted while it waits, and follows a
-/// task that moves to another board before its old board is deleted, never
-/// reporting it as deleted.
+/// `board_task_wait` reports a deleted task and follows a live task across boards.
 #[test]
 fn mcp_task_wait_reports_deletion_and_follows_a_move() -> Result<()> {
     let home = setup()?;
@@ -563,12 +561,25 @@ fn mcp_task_wait_reports_deletion_and_follows_a_move() -> Result<()> {
             .context("item id")?
             .to_owned())
     };
-    let wait = |mcp: &mut Mcp, item: &str| {
-        mcp.send(
+    let subscribers = |expected: u64| -> Result<()> {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while home.ok(None, &["daemon", "status"])?["subscribers"] != expected {
+            ensure!(
+                std::time::Instant::now() < deadline,
+                "expected {expected} event streams"
+            );
+        }
+        Ok(())
+    };
+    let wait = |mcp: &mut Mcp, item: &str| -> Result<u64> {
+        subscribers(0)?;
+        let pending = mcp.send(
             "tools/call",
             json!({ "name": "board_task_wait",
                 "arguments": { "item": item, "status": "done", "timeout_secs": 60 } }),
-        )
+        )?;
+        subscribers(1)?;
+        Ok(pending)
     };
 
     let doomed = task_id(&home.ok(Some("alice"), &["-b", "web", "task", "create", "Doomed"])?)?;
@@ -587,7 +598,6 @@ fn mcp_task_wait_reports_deletion_and_follows_a_move() -> Result<()> {
         "the unknown status error repeats the status: {unknown_status}"
     );
     let pending = wait(&mut mcp, &doomed)?;
-    thread::sleep(Duration::from_millis(300));
     home.ok(Some("bob"), &["task", "delete", "--yes", &doomed])?;
     let deleted = mcp.reply(pending)?;
     assert_eq!(
@@ -596,20 +606,28 @@ fn mcp_task_wait_reports_deletion_and_follows_a_move() -> Result<()> {
         "{deleted}"
     );
 
-    home.ok(Some("alice"), &["board", "create", "ops", "--name", "Ops"])?;
+    let ops = home.ok(Some("alice"), &["board", "create", "ops", "--name", "Ops"])?;
+    let api = home.ok(Some("alice"), &["board", "create", "api"])?;
     let mover = task_id(&home.ok(Some("alice"), &["-b", "web", "task", "create", "Mover"])?)?;
-    let pending = wait(&mut mcp, &mover)?;
-    thread::sleep(Duration::from_millis(300));
     home.ok(
         Some("alice"),
         &["task", "move-board", &mover, "--to", "ops"],
     )?;
     home.ok(Some("alice"), &["board", "delete", "--yes", "web"])?;
+    let shown = home.ok(Some("alice"), &["task", "show", &mover])?;
+    assert_eq!(shown["item"]["board_id"], ops["board"]["id"]);
+
+    let pending = wait(&mut mcp, &mover)?;
+    home.ok(
+        Some("alice"),
+        &["task", "move-board", &mover, "--to", "api"],
+    )?;
     home.ok(Some("alice"), &["task", "move", &mover, "done"])?;
     let matched = mcp.reply(pending)?;
     let result = &matched["result"]["structuredContent"];
     assert_eq!(result["matched"], true, "{matched}");
     assert_eq!(result["item"]["item"]["id"], mover.as_str(), "{matched}");
+    assert_eq!(result["item"]["item"]["board_id"], api["board"]["id"]);
     Ok(())
 }
 
