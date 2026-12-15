@@ -1704,8 +1704,12 @@ optional `stale_for_secs`, `owner_state` and `sort` (`rank` or `activity`)
 parameters of `list_items` and `find_items` (§7 "Owner liveness").
 
 The manifest feature `item.resolve_refs` announces `resolve_items` when the
-store implements it. The method is meant for inline task-reference chips in
-the web UI. No client calls it. Params `{ refs }`: 1 to 100 strings in the
+store implements it. The web item panel calls it for `slug#number` in saved
+descriptions, comments and thread replies. Each document contributes at most
+50 distinct strings. The panel batches reads across documents. It displays
+only the row for the exact requested spelling. It leaves an omitted reference
+as text. Events invalidate results but never supply display data. The panel
+does not write the rendered text back. Params `{ refs }`: 1 to 100 strings in the
 forms `get_item` takes (item id, `<board>#<number>`, `<board>/<key>`, former
 board slugs, a moved item's former number or key). Zero refs or over 100 is
 `invalid_request`. The result `{ items: [{ ref, item }], cursor }` comes from
@@ -5700,7 +5704,7 @@ Decision record: `docs/decisions/0001-web-ui-stack.md`.
   typical task open (160 KB: the first load, the board view, the task panel,
   its lazy sections and the comment box, measured by a Playwright case in
   CI, never listed). Two more guard growth: each lazy chunk stays ≤ 40 KB,
-  and the total JS and CSS stays at or below 316,393 B (about 309.0 KB)
+  and the total JS and CSS stays at or below 321,595 B (about 314.1 KB)
   (`scripts/check-ui-budget.sh`). The total is only a growth alarm: it
   counts code no session loads at once and the overhead of splitting (the
   same code as one bundle measured 205,674 B against 230,954 B split), so it
@@ -6845,9 +6849,11 @@ default is a later step.
   `X-Content-Type-Options: nosniff`). `img-src` adds `blob:` for one reason:
   attachment previews (§8.2) are raster images fetched with the bearer header
   and shown through object URLs, which no other origin can name. No script,
-  style, frame or connection source changes. Links become clickable only
+  style, frame or connection source changes. Markdown destinations become clickable only
   for `http`, `https` and `mailto` targets; anything else (`javascript:`,
-  `data:`, fleet ids) is shown as text. A link that would hand an access
+  `data:`, fleet ids) is shown as text. A resolved item reference is a separate
+  internal link. The client builds its route from validated `resolve_items`
+  fields, not from a Markdown destination. A link that would hand an access
   token to this daemon (this page's origin, or `http:` with a host on the
   daemon's Host allowlist, `127.0.0.1`, `localhost` or `[::1]`, on its
   port, with a `token=` parameter in the fragment or the query in a

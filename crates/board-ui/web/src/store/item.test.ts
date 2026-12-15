@@ -1,7 +1,11 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { createRoot } from "solid-js";
 import type { Attachment, Comment, Cursor, EventEnvelope, ItemCard, ItemDetail, MethodName, Paged, Rpc, UploadMeta } from "../api/types";
 import { ApiError } from "../api/client";
 import { ItemStore, MAX_EARLY } from "./item";
+import { TaskRefs } from "./taskRefs";
+import { inlineText, parseMarkdown } from "../markdown";
+import { taskRefPass } from "../taskRefPass";
 import { COMMENT_PAGE, HISTORY_PAGE, ItemController, MAX_PENDING, PROJECT_COMMENT_PAGE, PROJECT_HISTORY_PAGE, ReloadPendingError, type AttachmentTransport } from "./itemController";
 import { DraftKey } from "../draftKey";
 import { blankAfterSave, editReplyDraft, saveReplyDraft, sendQuickReply, waitIdentity } from "./quickReply";
@@ -96,6 +100,368 @@ const boardInfo = {
 };
 
 // ---- The store -------------------------------------------------------------
+
+describe("task reference access and ordering", () => {
+  beforeEach(() => {
+    vi.stubGlobal("requestAnimationFrame", vi.fn(() => 1));
+    vi.stubGlobal("cancelAnimationFrame", vi.fn());
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+  const current = "web#4";
+  const alias = "old#2";
+  const row = { ref: current, item: { ...card(1), board_slug: "web", status_category: "active" } };
+
+  it("keeps the hosted link during a routine refresh", async () => {
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    const { rpc } = fakeRpc({ resolve_items: (_, call) => page([row], call) });
+    const refs = new TaskRefs(rpc, store, vi.fn());
+    const changed = vi.fn();
+    refs.watch([current], changed);
+    await refs.flush();
+    await vi.advanceTimersByTimeAsync(30_000);
+    refs.refresh();
+    await vi.advanceTimersByTimeAsync(50);
+    expect(refs.get(current), "keep the link until the second answer").toBeDefined();
+    await refs.flush();
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(refs.get(current)).toBeDefined();
+    expect(changed).toHaveBeenCalledTimes(1);
+    refs.dispose();
+  });
+
+  it("keeps all visible links through a full refresh of 2000 references", async () => {
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    const links = Array.from({ length: 200 }, (_, index) => `web#${index + 1}`);
+    const { rpc, calls } = fakeRpc({ resolve_items: ({ refs }, call) => {
+      const answer = page((refs as string[]).map((ref) => ({ ...row, ref })), call);
+      return call <= 20 ? answer : new Promise((resolve) => setTimeout(() => resolve(answer), 4000));
+    } });
+    const refs = new TaskRefs(rpc, store, vi.fn());
+    refs.watch(Array.from({ length: 1800 }, (_, index) => `one#${index + 1}`), vi.fn());
+    const changed = vi.fn();
+    const initial = refs.watch(links, vi.fn());
+    for (let index = 0; index < 20; index++) await refs.flush();
+    initial();
+    refs.watch(links, changed, links);
+    expect(links.every((ref) => refs.get(ref))).toBe(true);
+    await vi.advanceTimersByTimeAsync(30_000);
+    refs.refresh();
+    for (let index = 0; index < 20; index++) {
+      const read = refs.flush();
+      await vi.advanceTimersByTimeAsync(4000);
+      await read;
+      expect(links.every((ref) => refs.get(ref)), "keep all visible links during the sweep").toBe(true);
+    }
+    expect(calls).toHaveLength(40);
+    expect(changed).not.toHaveBeenCalled();
+    refs.refresh();
+    await vi.advanceTimersByTimeAsync(90_000);
+    expect(links.some((ref) => refs.get(ref))).toBe(false);
+    expect(changed).toHaveBeenCalledTimes(2);
+    refs.dispose();
+  });
+
+  it("expires a hosted link while its refresh waits for another batch", async () => {
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    let finish!: (value: unknown) => void;
+    const response = new Promise((resolve) => { finish = resolve; });
+    const { rpc } = fakeRpc({ resolve_items: (_, call) => call === 3 ? response : page([row], 10 + call) });
+    const refs = new TaskRefs(rpc, store, vi.fn());
+    const local = new TaskRefs(rpc, store, vi.fn(), boardId);
+    const changed = vi.fn();
+    refs.watch([current], changed);
+    local.watch([current], vi.fn());
+    await refs.flush();
+    await local.flush();
+    await vi.advanceTimersByTimeAsync(89_999);
+    expect(refs.get(current)).toBeDefined();
+    const other = vi.fn();
+    refs.watch([alias], other);
+    const pending = refs.flush();
+    refs.refresh();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(refs.get(current), "use plain text at expiry").toBeUndefined();
+    expect(changed).toHaveBeenCalledTimes(2);
+    expect(other).not.toHaveBeenCalled();
+    expect(local.get(current)).toBeDefined();
+    finish(page([], 13));
+    await pending;
+    await refs.flush();
+    expect(refs.get(current)).toBeDefined();
+    refs.dispose();
+    local.dispose();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("combines refreshes during a read into one more batch", async () => {
+    const { rpc, calls } = fakeRpc({ resolve_items: (_, call) => page(call === 1 ? [row] : [], 10 + call) });
+    const refs = new TaskRefs(rpc, store, vi.fn());
+    refs.watch([current], vi.fn());
+    const pending = refs.flush();
+    refs.refresh();
+    refs.refresh();
+    await refs.flush();
+    expect(calls).toHaveLength(1);
+    await pending;
+    await refs.flush();
+    await refs.flush();
+    expect(calls, "repeat the active read once").toHaveLength(2);
+    expect(refs.get(current)).toBeUndefined();
+    refs.dispose();
+  });
+
+  it("admits a waiting reference when a cache slot opens", async () => {
+    const { rpc, calls } = fakeRpc({ resolve_items: (_, call) => page([row], 10 + call) });
+    const refs = new TaskRefs(rpc, store, vi.fn());
+    const release = refs.watch([alias], vi.fn());
+    refs.watch(Array.from({ length: 1999 }, (_, index) => `app#${index + 1}`), vi.fn());
+    refs.watch([current, "web#5"], vi.fn());
+    for (let batch = 0; batch < 21; batch++) await refs.flush();
+    expect(calls).toHaveLength(20);
+    expect(refs.get(current)).toBeUndefined();
+    release();
+    await settle();
+    await refs.flush();
+    expect(calls[20]?.params.refs, "use the free slot").toEqual([current]);
+    expect(refs.get(current)).toBeDefined();
+    refs.dispose();
+  });
+
+  it("keeps links when only the board name changes", async () => {
+    const { rpc, calls } = fakeRpc({ resolve_items: () => page([row], 10) });
+    const refs = new TaskRefs(rpc, store, vi.fn());
+    const changed = vi.fn();
+    refs.watch([current], changed);
+    await refs.flush();
+    refs.applyEvent(event(11, "board_updated", { fields: ["name"] }, { item: undefined }));
+    expect(refs.get(current), "keep the link on a name change").toBeDefined();
+    expect(changed).toHaveBeenCalledTimes(1);
+    await refs.flush();
+    expect(calls).toHaveLength(1);
+    refs.applyEvent(event(12, "board_updated", { fields: ["name", "aliases"] }, { item: undefined }));
+    expect(refs.get(current)).toBeUndefined();
+    refs.dispose();
+  });
+
+  it("assigns the link slots to the visible project tab", async () => {
+    const { rpc } = fakeRpc({ resolve_items: () => page([row], 10) });
+    const refs = new TaskRefs(rpc, store, vi.fn());
+    const initial = refs.watch([current], vi.fn());
+    await refs.flush();
+    const mount = (visible: boolean) => {
+      const pass = taskRefPass(parseMarkdown(`${current} `.repeat(200)), undefined, visible);
+      const links = pass.compose((ref) => refs.get(ref), undefined, refs.available);
+      const close = refs.watch(pass.refs, vi.fn(), Array.from(links.values(), (chip) => chip.key), pass.limited);
+      return { count: links.size, close };
+    };
+    const overview = mount(false);
+    const activity = mount(true);
+    expect(activity.count, "give the visible tab all link slots").toBe(200);
+    expect(overview.count).toBe(0);
+    expect(refs.available).toBe(0);
+    overview.close();
+    activity.close();
+    expect(mount(true).count).toBe(200);
+    initial();
+    refs.dispose();
+  });
+
+  it("checks project tab visibility without checkVisibility", async () => {
+    const { render } = await import("../views/TaskRefChips");
+    let visible = false;
+    class Paragraph {
+      isConnected = true;
+      append() {}
+      getClientRects() { return visible ? [{}] : []; }
+    }
+    vi.stubGlobal("Element", Paragraph);
+    vi.stubGlobal("HTMLAnchorElement", class {});
+    vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} });
+    vi.stubGlobal("document", { createElement: () => new Paragraph(), createTextNode: String });
+    vi.mocked(requestAnimationFrame).mockImplementation((check) => { check(0); return 1; });
+    const subscribe = vi.fn(() => vi.fn());
+    const scope = {
+      controller: { store: { card: { kind: "project" }, subscribe } },
+      props: { membershipFailed: true, onReload: () => vi.fn() },
+      blocked: () => true,
+    } as unknown as Parameters<typeof render>[0];
+    createRoot((dispose) => {
+      const initial = render(scope, current, undefined, undefined);
+      const hidden = render(scope, current, undefined, initial);
+      expect(subscribe).not.toHaveBeenCalled();
+      visible = true;
+      render(scope, current, undefined, hidden);
+      expect(subscribe).toHaveBeenCalledTimes(1);
+      dispose();
+    });
+  });
+
+  it("updates a mounted comment when the description returns link slots", async () => {
+    const { rpc } = fakeRpc({ resolve_items: () => page([row], 10) });
+    const refs = new TaskRefs(rpc, store, vi.fn());
+    const description = refs.watch([current], vi.fn(), Array(200).fill(current));
+    await refs.flush();
+    const comment = vi.fn();
+    const pass = taskRefPass(parseMarkdown(current));
+    const chips = pass.compose((ref) => refs.get(ref), undefined, 0);
+    expect(chips.size).toBe(0);
+    const close = refs.watch(pass.refs, comment, pass.links, pass.limited);
+    const other = vi.fn();
+    refs.watch([current], other);
+    description();
+    await settle();
+    expect(comment, "notify the comment about free slots").toHaveBeenCalledTimes(1);
+    expect(other).not.toHaveBeenCalled();
+    expect(refs.available).toBe(200);
+    const updated = taskRefPass(parseMarkdown(current));
+    expect(updated.compose((ref) => refs.get(ref), undefined, refs.available).size).toBe(1);
+    close();
+    refs.dispose();
+  });
+
+  it("admits the next document after more than 4000 documents wait", async () => {
+    const { rpc, calls } = fakeRpc({ resolve_items: () => page([row], 10) });
+    const refs = new TaskRefs(rpc, store, vi.fn());
+    const release = refs.watch(["one#2000"], vi.fn());
+    refs.watch(Array.from({ length: 1999 }, (_, index) => `one#${index + 1}`), vi.fn());
+    for (let index = 0; index < 20; index++) await refs.flush();
+    const earlier = Array.from({ length: 4001 }, (_, index) => refs.watch([`two#${index + 1}`], () => {}));
+    const changed = vi.fn();
+    refs.watch([current], changed);
+    refs.watch([alias], vi.fn());
+    earlier.forEach((close) => close());
+    release();
+    await settle();
+    await refs.flush();
+    expect(calls[20]?.params.refs, "admit the next document in order").toEqual([current]);
+    expect(changed).toHaveBeenCalledTimes(1);
+    refs.dispose();
+  });
+
+  it("admits a mounted reference after 4000 earlier references leave", async () => {
+    const { rpc, calls } = fakeRpc({ resolve_items: () => page([row], 10) });
+    const refs = new TaskRefs(rpc, store, vi.fn());
+    const first = refs.watch(Array.from({ length: 2000 }, (_, index) => `one#${index + 1}`), vi.fn());
+    const second = refs.watch(Array.from({ length: 2000 }, (_, index) => `two#${index + 1}`), vi.fn());
+    const changed = vi.fn();
+    refs.watch([current], changed);
+    second();
+    first();
+    await settle();
+    await refs.flush();
+    expect(calls[0]?.params.refs, "read the last mounted reference").toEqual([current]);
+    expect(refs.get(current)).toBeDefined();
+    expect(changed).toHaveBeenCalledTimes(1);
+    refs.dispose();
+  });
+
+  it.each(["item_updated", "item_board_changed", "item_deleted"])("rejects a first read overtaken by %s", async (kind) => {
+    let release!: (value: unknown) => void;
+    const held = new Promise((resolve) => { release = resolve; });
+    const { rpc, calls } = fakeRpc({ resolve_items: (_, call) => call === 1 ? held : page([row], 12) });
+    const refs = new TaskRefs(rpc, store, vi.fn());
+    const changed = vi.fn();
+    refs.watch([current, alias], changed);
+    const read = refs.flush();
+    refs.applyEvent(event(11, kind, { item: card(2, { title: "Do not display" }) }));
+    release(page([row, { ...row, ref: alias }], 10));
+    await read;
+    expect(changed).not.toHaveBeenCalled();
+    expect(refs.get(current)).toBeUndefined();
+    await refs.flush();
+    expect(calls).toHaveLength(2);
+    expect(refs.get(current)?.title).toBe("Task");
+    expect(refs.get(alias)).toBeUndefined();
+    refs.applyEvent(event(9, "item_deleted", {}));
+    expect(refs.get(current)).toBeDefined();
+    refs.applyEvent(event(13, "item_board_changed", {}));
+    expect(refs.get(current)).toBeUndefined();
+    refs.dispose();
+  });
+
+  it("shows plain text for an alias that lost access, without reading the destination", async () => {
+    const { rpc } = fakeRpc({ resolve_items: (_, call) => page(call === 1 ? [row, { ...row, ref: alias }] : [row], 10 + call) });
+    const refs = new TaskRefs(rpc, store, vi.fn());
+    refs.watch([current, alias], vi.fn());
+    await refs.flush();
+    expect(refs.get(alias)).toBeDefined();
+    refs.refresh();
+    await refs.flush();
+    expect(refs.get(alias)).toBeUndefined();
+    expect(refs.get(current)).toBeDefined();
+    refs.dispose();
+  });
+
+  it("ignores an authorization error after disposal", async () => {
+    let fail!: (error: ApiError) => void;
+    const response = new Promise<never>((_, reject) => { fail = reject; });
+    const { rpc } = fakeRpc({ resolve_items: (_, call) => call === 1 ? page([row], 10) : response });
+    const onUnauthorized = vi.fn();
+    const refs = new TaskRefs(rpc, store, onUnauthorized);
+    refs.watch([current], vi.fn());
+    await refs.flush();
+    expect(refs.get(current)).toBeDefined();
+    refs.refresh();
+    const pending = refs.flush();
+    refs.dispose();
+    fail(new ApiError({ code: "unauthorized", message: "Sign in", retryable: false }, 401));
+    await pending;
+    expect(onUnauthorized).not.toHaveBeenCalled();
+    expect(refs.get(current)).toBeUndefined();
+  });
+
+  it.each([
+    { status: 401, code: "unknown" },
+    { status: 403, code: "forbidden" },
+    { status: 404, code: "not_found" },
+  ] as const)("shows the original text on access loss ($status)", async ({ status, code }) => {
+    const { rpc } = fakeRpc({ resolve_items: (_, call) => {
+      if (call === 1) return page([row], 10);
+      throw new ApiError({ code, message: "No access", retryable: false }, status);
+    } });
+    const refs = new TaskRefs(rpc, store, vi.fn());
+    const changed = vi.fn();
+    refs.watch([current], changed);
+    await refs.flush();
+    expect(refs.get(current)).toBeDefined();
+    changed.mockClear();
+    refs.watch(["web#5"], vi.fn());
+    await refs.flush();
+    expect(refs.get(current), "remove the previous link").toBeUndefined();
+    expect(changed).toHaveBeenCalledTimes(1);
+    const blocks = parseMarkdown(`See ${current}`);
+    expect(taskRefPass(blocks).compose((ref) => refs.get(ref)).size).toBe(0);
+    const paragraph = blocks[0];
+    expect(paragraph?.t === "p" && inlineText(paragraph.c)).toBe(`See ${current}`);
+    refs.dispose();
+  });
+
+  it("ends a pending batch at the deadline and accepts the next refresh", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    let finish!: (value: unknown) => void;
+    const response = new Promise((resolve) => { finish = resolve; });
+    const { rpc } = fakeRpc({ resolve_items: (_, call) => call === 2 ? response : page([row], 10 + call) });
+    const refs = new TaskRefs(rpc, store, vi.fn());
+    refs.watch([current], vi.fn());
+    await refs.flush();
+    expect(refs.get(current)).toBeDefined();
+    refs.refresh();
+    const pending = refs.flush();
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(refs.get(current), "remove the link at the deadline").toBeUndefined();
+    await pending;
+    refs.refresh();
+    await refs.flush();
+    expect(refs.get(current)).toBeDefined();
+    finish(page([], 12));
+    await settle();
+    expect(refs.get(current)).toBeDefined();
+    refs.dispose();
+  });
+});
 
 describe("ItemStore: versions and seqs", () => {
   it("applies a card only when its version is newer", () => {

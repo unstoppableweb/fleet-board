@@ -1,0 +1,34 @@
+.ui-chip {
+  box-sizing: border-box;
+  display: inline-flex;
+  align-items: center;
+  max-width: 100%;
+  height: 24px;
+  border-radius: var(--radius-row);
+  background: var(--chip-bg);
+  color: var(--chip-fg);
+  font-family: var(--font-sans);
+  font-size: var(--text-xs);
+  line-height: var(--text-xs--line-height);
+  overflow: hidden;
+}
+
+.ui-chip-body {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-tight);
+  min-width: 0;
+  height: 100%;
+  padding: 0 var(--space-inline);
+  border: 0;
+  background: none;
+  font: inherit;
+  color: inherit;
+}
+
+.ui-chip-text {
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
