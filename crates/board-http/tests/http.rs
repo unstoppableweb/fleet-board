@@ -8871,6 +8871,76 @@ async fn test_delivery_runs_in_worker_for_owner_and_local_administrator() -> Tes
     h.finish().await
 }
 
+async fn active_wait(h: &Harness) -> TestResult<(String, String, Value)> {
+    let item = create_item(h, "options").await?;
+    let (_, token) = h.fixture_agent("responder").await?;
+    let params = json!({"item":item,"agent":"responder","question":"Ready?"});
+    let set = h.fixture_rpc("set_waiting", params).await?;
+    let wait = &set["result"]["item"]["wait_id"];
+    assert!(wait.is_string());
+    Ok((item, token, wait.clone()))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wait_options_reject_unsupported_clears_and_keep_the_id_guard() -> TestResult {
+    let h = Harness::start().await?;
+    let (item, _, wait) = active_wait(&h).await?;
+    for params in [
+        json!({"item":item,"agent":"test-agent"}),
+        json!({"item":item,"asker":"responder"}),
+        json!({"item":item,"force":true}),
+        json!({"item":item,"reason":"Resolved"}),
+    ] {
+        let request = json!({"method":"clear_waiting","params":params});
+        let (status, reply) = h.rpc(request).await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(reply["error"]["code"], "invalid_request");
+    }
+    let stale = json!({"item":item,"wait":board_core::WaitId::new(),"force":false});
+    let (status, reply) = h
+        .rpc(json!({"method":"clear_waiting","params":stale}))
+        .await?;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(reply["error"]["details"]["reason"], "wait_cleared");
+    let read = h.fixture_rpc("get_item", json!({"item":item})).await?;
+    assert_eq!(read["result"]["item"]["wait_id"], wait);
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wait_options_reject_a_stale_comment_target_without_a_write() -> TestResult {
+    let h = Harness::start().await?;
+    let (item, token, wait) = active_wait(&h).await?;
+    let params = json!({"item":item,"body":"Done","clear_wait":board_core::WaitId::new()});
+    let request = json!({"method":"add_comment","params":params});
+    let (status, reply) = h.rpc_as(true, Some(&token), request).await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(reply["error"]["code"], "invalid_request");
+    let read = h.fixture_rpc("get_item", json!({"item":item})).await?;
+    assert_eq!(read["result"]["item"]["wait_id"], wait);
+    assert_eq!(read["result"]["item"]["comment_count"], 0);
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wait_options_reject_unsupported_read_filters() -> TestResult {
+    let h = Harness::start().await?;
+    let (item, _, wait) = active_wait(&h).await?;
+    for params in [
+        json!({"item":item,"wait":board_core::WaitId::new()}),
+        json!({"item":item,"agent":"test-agent"}),
+        json!({"item":item,"asker":"responder"}),
+    ] {
+        let request = json!({"method":"get_wait","params":params});
+        let (status, reply) = h.rpc(request).await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(reply["error"]["code"], "invalid_request");
+    }
+    let read = h.fixture_rpc("get_wait", json!({"item":item})).await?;
+    assert_eq!(read["result"]["wait"]["wait_id"], wait);
+    h.finish().await
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn wait_rpc_rejects_a_mismatched_replacement_without_a_write() -> TestResult {
     let h = Harness::start().await?;
