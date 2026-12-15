@@ -4012,11 +4012,7 @@ async fn agent_command(app: &App, command: Agent) -> Result<u8> {
             print_token,
             no_save,
         } => {
-            let lock = if identity::require_token_env() {
-                None
-            } else {
-                Some(identity::lock(&app.home).await?)
-            };
+            let lock = identity::lock(&app.home).await?;
             let (client, agent) = management_client(app, agent, admin).await?;
             let name = match agent.as_ref() {
                 Some(AgentLookup::Name(name)) => Some(name.clone()),
@@ -4058,7 +4054,7 @@ async fn agent_command(app: &App, command: Agent) -> Result<u8> {
                 .into());
             }
             let replaced = if no_save
-                && lock.is_some()
+                && !identity::require_token_env()
                 && let Some(name) = &name
             {
                 match client.credential() {
@@ -4092,12 +4088,12 @@ async fn agent_command(app: &App, command: Agent) -> Result<u8> {
                 eprintln!(
                     "board: the new token is not saved; pass BOARD_AGENT_TOKEN to the target session"
                 );
-                let cleanup = match (lock, replaced) {
-                    (Some(lock), Ok(Some(token))) => {
+                let cleanup = match replaced {
+                    Ok(Some(token)) => {
                         identity::remove_matching(lock, &app.home, &result.agent.name, token).await
                     }
-                    (_, Err(error)) => Err(error),
-                    _ => Ok(()),
+                    Err(error) => Err(error),
+                    Ok(None) => Ok(()),
                 };
                 if let Err(error) = cleanup {
                     let file = identity::path(&app.home, &result.agent.name);
@@ -4109,7 +4105,6 @@ async fn agent_command(app: &App, command: Agent) -> Result<u8> {
             } else {
                 let local = local || identity::exists(&app.home, &result.agent.name).await?;
                 let credential_file = if local {
-                    let lock = lock.context("missing rotation lock")?;
                     Some(
                         identity::save(lock, &app.home, &result.agent.name, result.token.clone())
                             .await?,

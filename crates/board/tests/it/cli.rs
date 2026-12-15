@@ -406,22 +406,27 @@ impl Cli {
     ) -> Result<Output> {
         let stdout_path = self.spool_path("stdout");
         let stderr_path = self.spool_path("stderr");
-        let stdout = File::create(&stdout_path)
-            .with_context(|| format!("create stdout spool for {line}"))?;
+        let capture = if command
+            .get_args()
+            .any(|arg| arg == "--no-save" || arg == "--print-token")
+        {
+            command.stdout(Stdio::piped());
+            StdoutCapture::Stream(Arc::new(AtomicU64::new(0)))
+        } else {
+            let stdout = File::create(&stdout_path)
+                .with_context(|| format!("create stdout spool for {line}"))?;
+            command.stdout(stdout);
+            StdoutCapture::File(stdout_path.clone())
+        };
         let stderr = File::create(&stderr_path)
             .with_context(|| format!("create stderr spool for {line}"))?;
         let command_info = ActiveCommand {
             line: line.to_owned(),
-            stdout: StdoutCapture::File(stdout_path.clone()),
+            stdout: capture,
             stderr_path: stderr_path.clone(),
         };
         self.set_active(command_info.clone());
-        let mut child = match command
-            .stdin(stdin)
-            .stdout(Stdio::from(stdout))
-            .stderr(Stdio::from(stderr))
-            .spawn()
-        {
+        let mut child = match command.stdin(stdin).stderr(Stdio::from(stderr)).spawn() {
             Ok(child) => child,
             Err(error) => {
                 self.clear_active();
@@ -429,6 +434,13 @@ impl Cli {
                     .with_context(|| format!("failed to spawn {line}\n{}", self.diagnostics()));
             }
         };
+        let reader = child.stdout.take().map(|mut pipe| {
+            thread::spawn(move || -> Result<Vec<u8>> {
+                let mut bytes = Vec::new();
+                pipe.read_to_end(&mut bytes)?;
+                Ok(bytes)
+            })
+        });
         let deadline = Instant::now() + timeout;
         loop {
             if self.cancelled() {
@@ -443,8 +455,16 @@ impl Cli {
             match child.try_wait() {
                 Ok(Some(status)) => {
                     self.clear_active();
-                    let stdout = fs::read(&stdout_path)
-                        .with_context(|| format!("read stdout spool for {line}"))?;
+                    let stdout = match reader {
+                        Some(reader) => {
+                            join_worker(reader, self, "stdout reader", CLEANUP_TIMEOUT)?
+                        }
+                        None => fs::read(&stdout_path)
+                            .with_context(|| format!("read stdout spool for {line}"))?,
+                    };
+                    if let StdoutCapture::Stream(count) = &command_info.stdout {
+                        count.store(stdout.len() as u64, Ordering::Relaxed);
+                    }
                     let stderr = fs::read(&stderr_path)
                         .with_context(|| format!("read stderr spool for {line}"))?;
                     return Ok(Output {
@@ -9712,6 +9732,18 @@ fn list_footers_paste_back_as_the_exact_token() -> Result<()> {
 #[test]
 fn no_save_register_and_rotate_omit_token_files() -> Result<()> {
     let board = Board::new()?;
+    let check_stdout = |value: &str| -> Result<()> {
+        for entry in fs::read_dir(board.home.path())? {
+            let entry = entry?;
+            if entry.file_name().to_string_lossy().ends_with("-stdout.log") {
+                assert!(
+                    !fs::read_to_string(entry.path())?.contains(value),
+                    "unexpected credential in stdout capture"
+                );
+            }
+        }
+        Ok(())
+    };
 
     // Register with --no-save (--json): returns token, omits credential_file,
     // writes no file on disk and prints no token on stderr.
@@ -9727,6 +9759,7 @@ fn no_save_register_and_rotate_omit_token_files() -> Result<()> {
         .context("token missing from register --no-save --json")?
         .to_owned();
     assert!(reg.get("credential_file").is_none());
+    check_stdout(&reg_token)?;
     assert!(!board.home.path().join("agents/ephem-a.token").exists());
     assert!(
         !String::from_utf8_lossy(&reg_out.stderr).contains(&reg_token),
@@ -9753,6 +9786,7 @@ fn no_save_register_and_rotate_omit_token_files() -> Result<()> {
         .trim()
         .to_owned();
     assert!(text_token.starts_with("bat_"));
+    check_stdout(&text_token)?;
     assert!(!board.home.path().join("agents/ephem-b.token").exists());
     assert!(
         !String::from_utf8_lossy(&text_out.stderr).contains(&text_token),
@@ -9791,6 +9825,7 @@ fn no_save_register_and_rotate_omit_token_files() -> Result<()> {
         .to_owned();
     assert!(rot.get("credential_file").is_none());
     assert!(!token_path.exists(), "rotate --no-save kept old token file");
+    check_stdout(&new_token)?;
     assert!(
         new_token != old_token,
         "rotation must issue a different token"
@@ -9892,6 +9927,11 @@ fn no_save_register_and_rotate_omit_token_files() -> Result<()> {
 
 #[test]
 fn rotation_waits_for_credential_publication() -> Result<()> {
+    check_rotation_publication(false)?;
+    check_rotation_publication(true)
+}
+
+fn check_rotation_publication(env_only: bool) -> Result<()> {
     let board = Board::new()?;
     let cli = board.cli();
     cli.with_identity(&["agent", "register", "writer"], None, None, 0)?;
@@ -9903,11 +9943,12 @@ fn rotation_waits_for_credential_publication() -> Result<()> {
     fs::rename(&file, &pending)?;
     let (send, receive) = mpsc::channel();
     let rotation = thread::spawn(move || {
-        let result = cli.with_identity(
+        let result = cli.with_identity_env(
             &["agent", "rotate-token", "writer", "--admin", "--no-save"],
             None,
             None,
             0,
+            &[("BOARD_REQUIRE_TOKEN_ENV", if env_only { "1" } else { "0" })],
         );
         let _ = send.send(());
         result.map(drop)
@@ -9917,7 +9958,7 @@ fn rotation_waits_for_credential_publication() -> Result<()> {
     drop(lock);
     rotation.join().expect("rotation worker")?;
     assert!(!early, "rotation completed during publication");
-    assert!(!file.exists(), "the replaced credential remains");
+    assert_eq!(file.exists(), env_only, "unexpected credential file state");
     Ok(())
 }
 
