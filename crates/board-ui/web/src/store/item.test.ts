@@ -113,6 +113,88 @@ describe("task reference access and ordering", () => {
   const alias = "old#2";
   const row = { ref: current, item: { ...card(1), board_slug: "web", status_category: "active" } };
 
+  it("expires a hosted link while its refresh waits for another batch", async () => {
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    let finish!: (value: unknown) => void;
+    const response = new Promise((resolve) => { finish = resolve; });
+    const { rpc } = fakeRpc({ resolve_items: (_, call) => call === 3 ? response : page([row], 10 + call) });
+    const refs = new TaskRefs(rpc, store, vi.fn());
+    const local = new TaskRefs(rpc, store, vi.fn(), boardId);
+    const changed = vi.fn();
+    refs.watch([current], changed);
+    local.watch([current], vi.fn());
+    await refs.flush();
+    await local.flush();
+    await vi.advanceTimersByTimeAsync(29_999);
+    expect(refs.get(current)).toBeDefined();
+    const other = vi.fn();
+    refs.watch([alias], other);
+    const pending = refs.flush();
+    refs.refresh();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(refs.get(current), "use plain text at expiry").toBeUndefined();
+    expect(changed).toHaveBeenCalledTimes(2);
+    expect(other).not.toHaveBeenCalled();
+    expect(local.get(current)).toBeDefined();
+    finish(page([], 13));
+    await pending;
+    await refs.flush();
+    expect(refs.get(current)).toBeDefined();
+    refs.dispose();
+    local.dispose();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("combines refreshes during a read into one more batch", async () => {
+    const { rpc, calls } = fakeRpc({ resolve_items: (_, call) => page(call === 1 ? [row] : [], 10 + call) });
+    const refs = new TaskRefs(rpc, store, vi.fn());
+    refs.watch([current], vi.fn());
+    const pending = refs.flush();
+    refs.refresh();
+    refs.refresh();
+    await refs.flush();
+    expect(calls).toHaveLength(1);
+    await pending;
+    await refs.flush();
+    await refs.flush();
+    expect(calls, "repeat the active read once").toHaveLength(2);
+    expect(refs.get(current)).toBeUndefined();
+    refs.dispose();
+  });
+
+  it("admits a waiting reference when a cache slot opens", async () => {
+    const { rpc, calls } = fakeRpc({ resolve_items: (_, call) => page([row], 10 + call) });
+    const refs = new TaskRefs(rpc, store, vi.fn());
+    const release = refs.watch([alias], vi.fn());
+    refs.watch(Array.from({ length: 1999 }, (_, index) => `app#${index + 1}`), vi.fn());
+    refs.watch([current, "web#5"], vi.fn());
+    for (let batch = 0; batch < 21; batch++) await refs.flush();
+    expect(calls).toHaveLength(20);
+    expect(refs.get(current)).toBeUndefined();
+    release();
+    await settle();
+    await refs.flush();
+    expect(calls[20]?.params.refs, "use the free slot").toEqual([current]);
+    expect(refs.get(current)).toBeDefined();
+    refs.dispose();
+  });
+
+  it("keeps links when only the board name changes", async () => {
+    const { rpc, calls } = fakeRpc({ resolve_items: () => page([row], 10) });
+    const refs = new TaskRefs(rpc, store, vi.fn());
+    const changed = vi.fn();
+    refs.watch([current], changed);
+    await refs.flush();
+    refs.applyEvent(event(11, "board_updated", { fields: ["name"] }, { item: undefined }));
+    expect(refs.get(current), "keep the link on a name change").toBeDefined();
+    expect(changed).toHaveBeenCalledTimes(1);
+    await refs.flush();
+    expect(calls).toHaveLength(1);
+    refs.applyEvent(event(12, "board_updated", { fields: ["name", "aliases"] }, { item: undefined }));
+    expect(refs.get(current)).toBeUndefined();
+    refs.dispose();
+  });
+
   it.each(["item_updated", "item_board_changed", "item_deleted"])("rejects a first read overtaken by %s", async (kind) => {
     let release!: (value: unknown) => void;
     const held = new Promise((resolve) => { release = resolve; });

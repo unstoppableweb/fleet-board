@@ -25,6 +25,7 @@ function bind(scope: TaskRefScope): Binding {
     const version = () => `${controller.timeline}:${controller.reloading}:${controller.isDisposed}:${controller.store.storeId}`;
     const [timeline, setTimeline] = createSignal(version());
     const [epoch, reload] = createSignal(0, { equals: false });
+    const member = createMemo(() => !props.membershipFailed && props.member());
     onCleanup(controller.store.subscribe(() => setTimeline(version())));
     onCleanup(props.onReload(() => reload(0)));
     const current = createMemo(() => {
@@ -35,10 +36,10 @@ function bind(scope: TaskRefScope): Binding {
       if (scope.blocked() || controller.reloading || controller.isDisposed || !store || !props.self
           || !props.features?.includes("item.resolve_refs")) return;
       const local = allowsBoardSelfJoin(props.features) ? board : undefined;
-      if (!local && (props.membershipFailed || !props.member())) return;
-      const refs = new TaskRefs(props.rpc, store, props.onUnauthorized);
+      if (!local && !member()) return;
+      const refs = new TaskRefs(props.rpc, store, props.onUnauthorized, local);
       const refresh = () => {
-        if (document.visibilityState !== "hidden") refs.refresh(local);
+        if (document.visibilityState !== "hidden") refs.refresh();
       };
       onCleanup(props.tap((event) => refs.applyEvent(event, props.self)));
       const timer = setInterval(refresh, 30_000);

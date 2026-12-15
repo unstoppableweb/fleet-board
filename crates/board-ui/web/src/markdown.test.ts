@@ -205,6 +205,24 @@ describe("task reference redaction", () => {
     }
   });
 
+  it("keeps one text leaf for 11000 unresolved references", () => {
+    const source = "web#4 ".repeat(11_000) + "last words";
+    const blocks = parseMarkdown(source);
+    const paragraph = blocks[0];
+    if (paragraph?.t !== "p") throw new Error("Expected a paragraph");
+    const original = paragraph.c[0];
+    expect(paragraph.c).toHaveLength(1);
+    const pass = taskRefPass(blocks);
+    expect(pass.refs).toEqual(["web#4"]);
+    expect(pass.compose(() => undefined).size).toBe(0);
+    expect(paragraph.c.length, "keep one prose leaf").toBe(1);
+    expect(paragraph.c[0]).toBe(original);
+    expect(inlineText(paragraph.c)).toBe(source);
+    const { nodes } = resolved(source, "Title", undefined, 1);
+    expect(nodes[0]?.children).toHaveLength(2);
+    expect(nodes[0]?.children[1]?.text).toBe(source.slice(5));
+  });
+
   it("bounds the DOM even when the same reference repeats", () => {
     const { created, nodes } = resolved("web#4 ".repeat(12_000), "Title");
     expect(created.length).toBeLessThan(MAX_RENDER_NODES);

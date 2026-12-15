@@ -4,12 +4,15 @@ import { cursorSeq, cursorStoreId, kindOfId, type EventEnvelope, type ResolvedRe
 type Item = ResolvedRef["item"];
 type Listener = () => void;
 const READ_MS = 10_000;
+const HOSTED_FRESH_MS = 30_000;
+const MAX_ENTRIES = 2000;
 const MAX_PANEL_CHIPS = 200;
 
 interface Entry {
   ref: string;
   listeners: Set<Listener>;
   item?: Item;
+  until: number;
   seq: number;
   minimum: number;
 }
@@ -26,27 +29,33 @@ function valid(item: Item): boolean {
 export class TaskRefs {
   available = MAX_PANEL_CHIPS;
   private entries = new Map<string, Entry>();
+  private waiting = new Map<string, Entry>();
   private byId = new Map<string, Set<Entry>>();
   private pending = new Set<Entry>();
   private frame?: number;
   private flight?: { batch: Map<string, Entry>; events: Map<string, number>; overflow: boolean; abort: AbortController };
   private timer?: ReturnType<typeof setTimeout>;
+  private expiry?: ReturnType<typeof setTimeout>;
 
-  constructor(private rpc: Rpc, private store: string, private unauthorized: Listener) {}
+  constructor(private rpc: Rpc, private store: string, private unauthorized: Listener, private localBoard?: string) {}
 
   get(ref: string): Item | undefined {
-    return this.entries.get(ref)?.item;
+    const entry = this.entries.get(ref);
+    if (entry?.item && entry.until > Date.now()) return entry.item;
+  }
+
+  private find(ref: string): Entry | undefined {
+    return this.entries.get(ref) ?? this.waiting.get(ref);
   }
 
   watch(refs: string[], changed: Listener): Listener {
     const active: Entry[] = [];
     for (const ref of refs) {
-      let entry = this.entries.get(ref);
+      let entry = this.find(ref);
       if (!entry) {
-        if (this.entries.size >= 2000) continue;
-        entry = { ref, listeners: new Set(), seq: -1, minimum: 0 };
-        this.entries.set(ref, entry);
-        this.pending.add(entry);
+        if (this.entries.size + this.waiting.size >= 2 * MAX_ENTRIES) continue;
+        entry = { ref, listeners: new Set(), seq: -1, minimum: 0, until: Infinity };
+        this.waiting.set(ref, entry);
       }
       entry.listeners.add(changed);
       active.push(entry);
@@ -56,11 +65,13 @@ export class TaskRefs {
       for (const entry of active) entry.listeners.delete(changed);
       queueMicrotask(() => {
         for (const entry of active) {
-          if (entry.listeners.size || this.entries.get(entry.ref) !== entry) continue;
-          this.pending.delete(entry);
+          if (entry.listeners.size || this.find(entry.ref) !== entry) continue;
+          this.waiting.delete(entry.ref);
           this.entries.delete(entry.ref);
+          this.pending.delete(entry);
           this.set(entry, undefined, new Set());
         }
+        this.schedule();
       });
     };
   }
@@ -78,17 +89,31 @@ export class TaskRefs {
       if (!keys) this.byId.set(item.id, keys = new Set());
       keys.add(entry);
     }
-    if (old?.id !== item?.id || old?.title !== item?.title || old?.status_category !== item?.status_category
+    const now = Date.now();
+    if (entry.until <= now || old?.id !== item?.id || old?.title !== item?.title || old?.status_category !== item?.status_category
         || old?.board_id !== item?.board_id || old?.board_slug !== item?.board_slug || old?.number !== item?.number) {
       entry.listeners.forEach((notify) => changed.add(notify));
     }
+    entry.until = item && !this.localBoard ? now + HOSTED_FRESH_MS : Infinity;
   }
 
-  refresh(localBoard?: string): void {
+  private expire(changed = new Set<Listener>()): void {
+    clearTimeout(this.expiry);
+    const now = Date.now();
+    let next = Infinity;
+    for (const entry of this.entries.values()) {
+      if (entry.until <= now) this.set(entry, undefined, changed);
+      next = Math.min(next, entry.until);
+    }
+    if (next < Infinity) this.expiry = setTimeout(() => this.expire(), next - now);
+    changed.forEach((notify) => notify());
+  }
+
+  refresh(): void {
     for (const entry of this.entries.values()) {
       const item = entry.item;
-      if (item && item.board_id === localBoard && entry.ref === `${item.board_slug}#${item.number}`) continue;
-      if (!this.flight?.batch.has(entry.ref)) this.pending.add(entry);
+      if (item && item.board_id === this.localBoard && entry.ref === `${item.board_slug}#${item.number}`) continue;
+      this.pending.add(entry);
     }
     this.schedule();
   }
@@ -96,8 +121,10 @@ export class TaskRefs {
   applyEvent(event: EventEnvelope, viewer?: string | null): void {
     if (cursorStoreId(event.cursor) !== this.store) return;
     const { kind, seq } = event;
-    const data = event.data as { agent?: { id: string }; item_id?: string; item?: { id?: string; number?: number } } | null;
-    const reset = /^(board_updated|board_deleted)$/.test(kind) || (kind.startsWith("member_") && data?.agent?.id === viewer);
+    const data = event.data as { fields?: string[]; agent?: { id: string }; item_id?: string; item?: { id?: string; number?: number } } | null;
+    const reset = kind === "board_updated"
+      ? !Array.isArray(data?.fields) || data.fields.some((field) => /slug|alias|access/.test(field))
+      : kind === "board_deleted" || (kind.startsWith("member_") && data?.agent?.id === viewer);
     if (!reset && !/^item_(created|updated|moved|claimed|released|deleted|board_changed)$/.test(kind)) return;
     const id = event.item ?? data?.item_id ?? data?.item?.id;
     const flight = this.flight;
@@ -123,6 +150,12 @@ export class TaskRefs {
   }
 
   private schedule(): void {
+    for (const [ref, entry] of this.waiting) {
+      if (this.entries.size >= MAX_ENTRIES) break;
+      this.waiting.delete(ref);
+      this.entries.set(ref, entry);
+      this.pending.add(entry);
+    }
     if (!this.flight && this.pending.size && this.frame === undefined) {
       this.frame = requestAnimationFrame(() => void this.flush());
     }
@@ -182,16 +215,18 @@ export class TaskRefs {
       this.set(entry, item, changed);
     }
     this.schedule();
-    changed.forEach((notify) => notify());
+    this.expire(changed);
     if (unauthorized) this.unauthorized();
   }
 
   dispose(): void {
     clearTimeout(this.timer);
+    clearTimeout(this.expiry);
     if (this.frame !== undefined) cancelAnimationFrame(this.frame);
     this.flight?.abort.abort();
     this.flight = undefined;
     this.entries.clear();
+    this.waiting.clear();
     this.pending.clear();
     this.byId.clear();
   }

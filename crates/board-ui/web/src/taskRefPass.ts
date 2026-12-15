@@ -37,9 +37,9 @@ function rewrite(run: Inline[], replace: (part: Inline) => Inline[]): void {
   for (const part of next) run.push(part);
 }
 
-function scan(run: Inline[], accept: (node: Leaf) => boolean): void {
+function scan(run: Inline[], accept: (part: Leaf, match: RegExpExecArray) => void): void {
   const pieces: string[] = [];
-  const offsets = new Map<Inline, number>();
+  const offsets = new Map<Leaf, number>();
   let offset = 0;
   function collect(list: Inline[], eligible: boolean): void {
     for (const part of list) {
@@ -57,11 +57,7 @@ function scan(run: Inline[], accept: (node: Leaf) => boolean): void {
   const joined = pieces.join("");
   let tokenEnd = 0;
   let url = false;
-  rewrite(run, (part) => {
-    const base = offsets.get(part);
-    if (base === undefined || part.t !== "text") return [part];
-    const result: Leaf[] = [];
-    let from = 0;
+  for (const [part, base] of offsets) {
     for (const match of part.v.matchAll(/[a-z0-9][a-z0-9-]{0,39}#([1-9][0-9]{0,15})/g)) {
       const start = base + match.index;
       const end = start + match[0].length;
@@ -75,57 +71,62 @@ function scan(run: Inline[], accept: (node: Leaf) => boolean): void {
         while (tokenEnd < joined.length && !/\s/.test(joined.charAt(tokenEnd))) tokenEnd++;
         url = /[\\/=&]|\?\S|:\S|#(?:[^0-9]|$)/.test(joined.slice(left, tokenEnd));
       }
-      if (url) continue;
-      const node = leaf(match[0]);
-      if (!accept(node)) continue;
-      if (from < match.index) result.push(leaf(part.v.slice(from, match.index)));
-      result.push(node);
-      from = end - base;
+      if (!url) accept(part, match);
     }
-    if (!from) return [part];
-    if (from < part.v.length) result.push(leaf(part.v.slice(from)));
-    return result;
-  });
+  }
 }
 
 export function taskRefPass(blocks: Block[]) {
-  const refs = new Set<string>();
-  const matches: Leaf[] = [];
-  runs(blocks, (run) => scan(run, (node) => {
-    if (matches.length >= MAX_RENDER_NODES || (refs.size >= 50 && !refs.has(node.v))) return false;
-    refs.add(node.v);
-    matches.push(node);
-    return true;
+  const refs = new Map<string, number>();
+  const matches = new Map<Inline, RegExpExecArray[]>();
+  let remaining = MAX_RENDER_NODES;
+  runs(blocks, (run) => scan(run, (part, match) => {
+    if (!remaining || (refs.size >= 50 && !refs.has(match[0]))) return;
+    remaining--;
+    refs.set(match[0], 0);
+    let list = matches.get(part);
+    if (!list) matches.set(part, list = []);
+    list.push(match);
   }));
   return {
-    refs: [...refs],
+    refs: [...refs.keys()],
     compose(get: (ref: string) => Item | undefined, label?: (agent: AgentRef) => string, available = MAX_RENDER_NODES / CHIP_NODES) {
       const chips = new Map<Inline, Chip>();
-      const pieces = new Map<Inline, Inline[]>();
-      const occurrences = new Map<string, number>();
       const restore = new Map<Inline, Inline[]>();
       const pending: Array<() => void> = [];
-      for (const source of matches) {
-        if (pieces.size >= available) break;
-        const item = get(source.v);
-        if (!item) continue;
-        const count = (occurrences.get(source.v) ?? 0) + 1;
-        occurrences.set(source.v, count);
-        const ref = leaf(`${item.board_slug}#${item.number}`);
-        const space = leaf(" ");
-        const title = leaf(item.title);
-        pieces.set(source, [ref, space, title]);
-        restore.set(ref, [source]);
-        restore.set(space, []);
-        restore.set(title, []);
-        pending.push(() => {
-          const safeTitle = redactText(title.v);
-          const text = redactText(ref.v + space.v + safeTitle);
-          chips.set(source, { item, ref: ref.v, title: safeTitle, text, key: `${source.v}:${count}` });
-        });
-      }
-      if (pieces.size) {
-        runs(blocks, (run) => rewrite(run, (part) => pieces.get(part) ?? [part]));
+      runs(blocks, (run) => rewrite(run, (part) => {
+        const list = matches.get(part);
+        if (!list || part.t !== "text") return [part];
+        const result: Leaf[] = [];
+        let from = 0;
+        for (const match of list) {
+          if (pending.length >= available) break;
+          const key = match[0];
+          const item = get(key);
+          if (!item) continue;
+          if (from < match.index) result.push(leaf(part.v.slice(from, match.index)));
+          from = match.index + key.length;
+          const count = (refs.get(key) ?? 0) + 1;
+          refs.set(key, count);
+          const source = leaf(key);
+          const ref = leaf(`${item.board_slug}#${item.number}`);
+          const space = leaf(" ");
+          const title = leaf(item.title);
+          result.push(ref, space, title);
+          restore.set(ref, [source]);
+          restore.set(space, []);
+          restore.set(title, []);
+          pending.push(() => {
+            const safeTitle = redactText(title.v);
+            const text = redactText(ref.v + space.v + safeTitle);
+            chips.set(source, { item, ref: ref.v, title: safeTitle, text, key: `${key}:${count}` });
+          });
+        }
+        if (!from) return [part];
+        if (from < part.v.length) result.push(leaf(part.v.slice(from)));
+        return result;
+      }));
+      if (pending.length) {
         redactParsed(blocks, label);
         runs(blocks, (run) => rewrite(run, (part) => restore.get(part) ?? [part]));
         pending.forEach((finish) => finish());
