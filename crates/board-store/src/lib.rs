@@ -63,8 +63,8 @@ pub struct WriteCtx {
     /// The client surface the request came through, stamped on the
     /// events and comments it writes; `None` for internal writes.
     pub surface: Option<board_core::Surface>,
-    /// Caller session reported through `Board-Session`, stamped on the
-    /// events and comments it writes; `None` when absent or internal.
+    /// Optional client-reported claim (`Board-Session`): 1 to 256 ASCII bytes
+    /// from `[A-Za-z0-9_.-]`. The caller sets the value; no access decision reads it.
     pub client_session: Option<String>,
 }
 
