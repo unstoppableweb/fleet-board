@@ -3,7 +3,7 @@
 // meaning. The state leads, the explanation follows on the same line, and
 // `sm` actions sit at the end (their own row on a narrow host). A warning
 // or a danger is an alert; information and success are a status.
-import { Match, Show, Switch, type JSX } from "solid-js";
+import { Show, type JSX } from "solid-js";
 import { InfoIcon, SuccessIcon, WarningIcon } from "./icons";
 import "./notice.css";
 
@@ -12,14 +12,7 @@ export function Notice(props: { intent?: "info" | "success" | "warning" | "dange
   return (
     <div class="ui-notice" data-intent={intent()} role={intent() === "warning" || intent() === "danger" ? "alert" : "status"} data-testid={props.testid}>
       <span class="ui-notice-glyph" aria-hidden="true">
-        <Switch fallback={<InfoIcon />}>
-          <Match when={intent() === "success"}>
-            <SuccessIcon />
-          </Match>
-          <Match when={intent() === "warning" || intent() === "danger"}>
-            <WarningIcon />
-          </Match>
-        </Switch>
+        {intent() === "success" ? <SuccessIcon /> : intent() === "warning" || intent() === "danger" ? <WarningIcon /> : <InfoIcon />}
       </span>
       <div class="ui-notice-text">{props.children}</div>
       <Show when={props.actions}>

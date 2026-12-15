@@ -32,6 +32,7 @@ import { PresenceDot, type PresenceUi } from "./Presence";
 import { LabelsSection, StatusesSection } from "./SettingsCatalog";
 import { busyState, Confirm, onReadOnly, READ_ONLY, ROLE_UNKNOWN, type SettingsCtx } from "./settingsKit";
 import "./panelStyles";
+import "./sidePanelStyles";
 
 export interface BoardSettingsProps {
   /** The route's section (`#/b/<slug>/settings/<section>`); "" or an unknown one shows General. */

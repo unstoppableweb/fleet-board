@@ -448,6 +448,13 @@ impl Store for GateStore {
         }
         result
     }
+    async fn resolve_items(
+        &self,
+        refs: &[String],
+        member: Option<AgentId>,
+    ) -> Result<Snapshot<Vec<board_core::ResolvedRef>>, StoreError> {
+        self.inner.resolve_items(refs, member).await
+    }
     async fn get_board(&self, board: BoardId) -> Result<Snapshot<BoardWithStatuses>, StoreError> {
         self.inner.get_board(board).await
     }

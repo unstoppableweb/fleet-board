@@ -5,6 +5,7 @@
 // leaves the field. It filters what is in view; it never says "no results"
 // itself (the view does, in place).
 import { Show, type JSX } from "solid-js";
+import { redactText } from "../safeLinks";
 import { IconButton } from "./Button";
 import { CloseIcon, SearchIcon } from "./icons";
 import { uid } from "./ids";
@@ -52,11 +53,17 @@ export function SearchField(props: SearchFieldProps): JSX.Element {
         role="searchbox"
         autocomplete="off"
         spellcheck={false}
-        maxLength={props.maxLength ?? 256}
         aria-keyshortcuts={props.shortcut}
         placeholder={props.placeholder}
         value={props.value}
-        onInput={(e) => props.onInput(e.currentTarget.value)}
+        onInput={(e) => {
+          const field = e.currentTarget;
+          const limit = props.maxLength ?? 256;
+          if (field.value.length > limit) {
+            field.value = redactText(redactText(field.value).slice(0, limit));
+          }
+          props.onInput(field.value);
+        }}
         onKeyDown={(e) => {
           if (e.isComposing) return;
           if (e.key === "Escape") {

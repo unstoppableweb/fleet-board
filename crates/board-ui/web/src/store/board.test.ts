@@ -1049,6 +1049,32 @@ describe("BoardController resets, retries and disposal", () => {
     expect(controller.store.outOfSync).toBe(false);
   });
 
+  it.each(["unsupported", "invalid_request"])("marks a held snapshot stale when a reset returns %s", async (code) => {
+    const fake = deferredRpc();
+    const time = manualTime();
+    const empty = [{ status: status(todo, 0), total: 0 }];
+    const controller = await loadedController(fake, snapshot(boardA, 1, empty), time);
+    const { store } = controller;
+    expect(store.outOfSync).toBe(false);
+
+    const reset = controller.reset();
+    fake.reject("get_board_view", { code, message: "snapshot rejected", retryable: false });
+    await expect(reset).rejects.toMatchObject({ code });
+    expect(time.pending()).toBe(0);
+    expect(store.reloading).toBe(false);
+    expect(store.cursor).toBe(cursor(boardA, 1));
+    expect(store.outOfSync).toBe(true);
+
+    const recovery = controller.reset();
+    expect(store.reloading).toBe(true);
+    expect(store.outOfSync).toBe(true);
+    fake.resolve("get_board_view", snapshot(boardA, 2, empty));
+    await recovery;
+    expect(store.reloading).toBe(false);
+    expect(store.cursor).toBe(cursor(boardA, 2));
+    expect(store.outOfSync).toBe(false);
+  });
+
   it("dispose cancels re-pull retries, aborts in-flight requests and closes tracked resources", async () => {
     const fake = deferredRpc();
     const time = manualTime();

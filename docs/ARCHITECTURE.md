@@ -268,7 +268,9 @@ messages and enforces ownership.
   default. With hosted read scoping enabled,
   `list_boards` filters by the authenticated agent's membership before paging.
   `get_board`, `get_item` and `list_comments` check membership of the target
-  board in the same snapshot as the data they return. Board-qualified item
+  board in the same snapshot as the data they return. `resolve_items` omits
+  references whose referenced board or current board is not granted, with no
+  error. Board-qualified item
   references also require membership of the referenced board, including for
   moved-item aliases. Item detail omits relation and dependency endpoints on
   ungranted boards and counts only visible dependencies. Denied reads and
@@ -298,7 +300,21 @@ messages and enforces ownership.
   wait the read checks the credential and its expiry again, and an event
   reply also the redaction generation; an MCP frame waits without the credential decision and
   decides again; it waits for one or more rollbacks within one budget and
-  hands off no frame past it. A hosted download reads the watch of its own
+  hands off no frame past it. Every hosted RPC request registers a watch
+  before it runs (reads, keyed replays, first-run writes, uploads): on the
+  agent, its grants and item moves or deletes on readable boards. Board
+  metadata and member lists watch only the named board. Reads confined to
+  one stable item id watch only that item's moves and deletes, plus all
+  grants. The request's own commit alone does not end its watch. Only
+  the requests that hold no
+  board data register none: `whoami`, `get_presence`, `daemon_status`,
+  `get_settings`, `inbox_counts`, `shutdown`, `test_delivery` and the
+  eight unchecked first-run writes without an idempotency key (§5).
+  Hosted wiki requests watch the grant of their board, and a hosted
+  download the grant on its attachment's board from before its content
+  opens. A read whose watch ends while it runs runs again with a new
+  watch. `/mcp` is refused to hosted agents (403).
+  A hosted download reads the watch of its own
   attachment, which a delete of the attachment, its comment, item or board,
   or an end of the caller's grant ends; a delete elsewhere does not end it.
   Each hosted delivery claim and each attempt sets the payload's item names
@@ -1588,7 +1604,7 @@ unauthenticated local-administrator Unix socket.
 | Boards | `create_board`, `list_boards` (optional `member` filter, feature `board.list_member_filter`), `get_board` (former `aliases`), `update_board` (incl. `instructions`, `move_policy` and `estimate_scale`), `release_board_alias` (feature `board.alias_release`), `delete_board`, `join_board`, `leave_board`, `add_member`, `remove_member`, `list_members`, `set_member_role`, `watch_board`, `unwatch_board`, `list_board_watches` |
 | Statuses | `list_statuses`, `create_status`, `update_status`, `reorder_statuses`, `delete_status` (each with `kind: task \| project`) |
 | Labels | `create_label`, `list_labels`, `update_label`, `delete_label` |
-| Items | `create_item`, `get_item`, `list_items`, `find_items` (cross-board search by PR/repo, stale owner or owner state, and by field, link, owner, subscriber, category, `waiting_on`, mention or title text; criteria combine; `kind` filters and `prefer_board` lists one board's matches first, feature `item.title_search`), `mentions_of`, `get_board_view` (columns of one kind), `get_unified_column` (one status category's tasks across boards, feature `board.unified_column`; see "Unified column" below), `parse_filter` (the filter language's one parser; see "Filter language" below), `query_items` (the cards that match a filter across boards, in one order, optionally grouped, feature `query`; see "Query items" below), `stats` (day series of item counts and activity, feature `stats`; see "Stats" below), `facet_counts` (the counts for each value of one property under the other filters, feature `query`), `update_item`, `move_item`, `move_item_board` (feature `item.move_board`), `set_owner`, `add_subscribers`, `set_subscription_level`, `remove_subscribers`, `set_waiting`, `clear_waiting`, `reactivate_wait`, `get_wait`, `answer_wait`, `claim_item`, `claim_next_task`, `release_item`, `heartbeat_item`, `delete_item`, `mark_duplicate`, `relate_items`, `unrelate_items` (feature `item.relations`) |
+| Items | `create_item`, `get_item`, `resolve_items` (a batch of item references to their current display data, feature `item.resolve_refs`; see below), `list_items`, `find_items` (cross-board search by PR/repo, stale owner or owner state, and by field, link, owner, subscriber, category, `waiting_on`, mention or title text; criteria combine; `kind` filters and `prefer_board` lists one board's matches first, feature `item.title_search`), `mentions_of`, `get_board_view` (columns of one kind), `get_unified_column` (one status category's tasks across boards, feature `board.unified_column`; see "Unified column" below), `parse_filter` (the filter language's one parser; see "Filter language" below), `query_items` (the cards that match a filter across boards, in one order, optionally grouped, feature `query`; see "Query items" below), `stats` (day series of item counts and activity, feature `stats`; see "Stats" below), `facet_counts` (the counts for each value of one property under the other filters, feature `query`), `update_item`, `move_item`, `move_item_board` (feature `item.move_board`), `set_owner`, `add_subscribers`, `set_subscription_level`, `remove_subscribers`, `set_waiting`, `clear_waiting`, `reactivate_wait`, `get_wait`, `answer_wait`, `claim_item`, `claim_next_task`, `release_item`, `heartbeat_item`, `delete_item`, `mark_duplicate`, `relate_items`, `unrelate_items` (feature `item.relations`) |
 | History | `item_history` (with `since`), `activity`, `get_description_revision`, `purge_description_revisions` |
 | Comments | `add_comment`, `list_comments` (on items of either kind), `get_comment`, `list_thread`, `resolve_thread`, `reopen_thread` (feature `comment.threads`), `edit_comment`, `list_comment_revisions` (feature `comment.edit`), `delete_comment`, `purge_comment_revisions` (feature `comment.delete`), `react`, `unreact`, `list_reactions` (feature `comment.reactions`; §3 "History and comments") |
 | Inbox | `send_message`, `list_inbox`, `read_messages`, `mark_read`, `inbox_counts`, `inbox_after` (poll the private stream), `inbox_hook`, `ack_inbox_hook`, `delivery_report` (local administrator only, feature `delivery.urgency`; §8.5 "Typed urgency") |
@@ -1667,6 +1683,22 @@ The manifest feature `item.owner_activity` announces `owner_active_at` on
 cards, the `heartbeat_item` method, the `owner_activity` event, and the
 optional `stale_for_secs`, `owner_state` and `sort` (`rank` or `activity`)
 parameters of `list_items` and `find_items` (§7 "Owner liveness").
+
+The manifest feature `item.resolve_refs` announces `resolve_items` when the
+store implements it. The method is meant for inline task-reference chips in
+the web UI. No client calls it. Params `{ refs }`: 1 to 100 strings in the
+forms `get_item` takes (item id, `<board>#<number>`, `<board>/<key>`, former
+board slugs, a moved item's former number or key). Zero refs or over 100 is
+`invalid_request`. The result `{ items: [{ ref, item }], cursor }` comes from
+one read snapshot, in request order: `ref` is the string as sent, and `item`
+is `{ id, board_id, board_slug, number, kind, title, status_category }`, the
+item's current data. A ref that does not parse, names no item, names a deleted
+item, or names a board the caller cannot read is left out, with no error and
+no reason, and so is a repeated ref. Access follows `get_item`: any registered
+agent reads all boards in local mode, and with hosted read scoping enabled
+both the referenced board (including aliases) and the item's current board
+must grant membership to the caller. The transport re-checks the credential
+before replying (§9). The method is a read and writes no event.
 
 ### Wiki write transport
 
@@ -2568,9 +2600,13 @@ one text copy, above), `mention_events` keeps agent ids, and
 `hook_cursors` keeps positions.
 
 **Buffered copies** of stored payloads are reloaded across a delete. The
-store keeps a redaction generation (`started`, `finished`): the writer
-raises `started` before a batch with a delete or a purge commits (such a
-job runs alone, §6) and sets `finished` after the commit. The rule for
+store keeps a redaction generation (`started`, `finished`, `committed`):
+the writer raises `started` before a batch with a delete or a purge
+commits (such a job runs alone, §6), sets `committed` to that `started`
+value when the commit succeeds, and then sets `finished`. A rolled-back
+batch moves `started` and `finished` and leaves `committed`, so
+`committed_since(noted)` (a noted `finished`) tells whether a delete that
+began after the note committed. The rule for
 every send path: a frame, reply, chunk or payload that was decided before
 a redaction or credential commit may still be delivered only when no await
 separates its last redaction check (and its last credential check) from
@@ -2680,11 +2716,32 @@ generation right before they send:
   (`unauthorized`, HTTP 401, with no `WWW-Authenticate` challenge on the
   RPC API; `/mcp` adds the challenge) first; then the read-first `unavailable` of a
   keyed replay whose stored result a delete removed, also while a
-  credential change is pending; then a credential change that is still
+  credential change is pending; then a credential change that is
   pending (the retryable pending-change `unavailable`); then the retryable
   `unavailable` of a read that a delete overtook.
   The table
   below gives what each class of method does when `started` changed.
+- **Hosted release decision.** The request guard holds every hosted reply
+  of an API route (not an SSE stream) to one decision within 5 s.
+  RPC and wiki reads share that deadline across attempts and release.
+  A reply without a hosted check fails closed
+  with `internal`. It waits for a pending end of the reply's watch, a
+  delete that began after its noted generation and the caller's
+  credential lock, then checks again with no await before the hand-off; a
+  rollback runs it again, and nothing leaves past the deadline. After a
+  confirmed revocation or expiry (401) the answer follows the reply's
+  kind: a first-run `read_messages` gets the retryable `unavailable` with
+  `details.reread_ids` (`board inbox read --unread` then reads the same
+  ids once more, and prints them to stderr when that fails too); another
+  first-run write with board data the read-first `unavailable`, and one
+  with none (a new token too) is never withheld; a read a pending
+  credential answer, then the retryable `unavailable`; a keyed replay 410
+  `snapshot_required` for a changed access and read-first for a delete or
+  a passed deadline; a download 410; an error that names protected state
+  a data-free 410. A wiki write reply holds no stored text. The hand-off
+  is in process: the credential decision covers the return of the
+  serialized response or the transfer of a chunk into its body frame.
+  Every local reply keeps the immediate last check above.
 - **First-run mutation replies.** The reply of an RPC mutation or an
   upload that commits (not a replay) gets its last check in the request
   guard too, after the guard's awaits. The check compares `started` with
@@ -2877,13 +2934,17 @@ a relay already received, are delivered copies.
 
 | RPC method class | Methods | When `started` changed after the noted generation |
 |---|---|---|
-| Read | every method that does not mutate, except the two below | in the handler: waits for the generation to settle and runs the read again (after three runs, a retryable `unavailable`); in the request guard: a retryable `unavailable` |
-| Keyed mutation, replayed | a mutation with an idempotency key (or a `create_item` key) whose result is a replay | waits for the generation to settle and reads the stored result again, which the delete rewrote, without running the request or a delete's erasure pass; when the stored result is gone or replaced, the read-first `unavailable` (`retryable: false`, `details.read_first`); in the request guard: the same read-first `unavailable` |
-| Mutation, first run | a mutation whose result comes from its own commit | never runs again; in the request guard, compared with the generation at the request's own commit: when it changed, the read-first `unavailable` that says the change committed; the eight methods whose replies hold no removable text are not checked (above) |
-| Upload, keyed replay | `PUT /api/v1/attachments` whose key replays | the read-first `unavailable` |
+| Read | every method that does not mutate, except the two below | in the handler: waits for the generation to settle and runs the read again (after three runs, a retryable `unavailable`); in the request guard: a retryable `unavailable` (hosted: after a wait for a rollback within 5 s, and past it with no delete claimed) |
+| Keyed mutation, replayed | a mutation with an idempotency key (or a `create_item` key) whose result is a replay | waits for the generation to settle and reads the stored result again, which the delete rewrote, without running the request or a delete's erasure pass; when the stored result is gone or replaced, the read-first `unavailable` (`retryable: false`, `details.read_first`); in the request guard: the same read-first `unavailable`, also past the 5 s budget of a hosted reply; a hosted replay waits within that budget for a rollback and goes out when no delete commits |
+| Mutation, first run | a mutation whose result comes from its own commit | never runs again; in the request guard, compared with the generation at the request's own commit: when it changed, the read-first `unavailable` that says the change committed; a hosted `read_messages` gets a retryable `unavailable`, and the same request reads its messages again; the eight methods whose replies hold no removable text are not checked (above) |
+| Upload, keyed replay | `PUT /api/v1/attachments` whose key replays | the read-first `unavailable`; a hosted replay waits within the 5 s budget for a rollback and goes out when no delete commits |
 | Upload, first run | `PUT /api/v1/attachments` that commits | as a first-run mutation |
 | Probe | `test_delivery` | not run again or stored for replay: the reply holds no stored text and gets only the last credential check |
 | Shutdown | `shutdown` | not run again: the reply holds no stored text and gets no last check |
+
+A hosted reply whose watch ended answers by its kind (above): a read
+the retryable `unavailable`, a keyed replay 410 `snapshot_required`, a
+first-run write withheld.
 
 No search index holds comment text: `find_items` and `query_items` search
 titles, fields and other item data, never comments, and there is no FTS
@@ -3588,7 +3649,20 @@ fn feed(&self) -> EventFeed;
      it while no other active admin remains, and the sweep hands the role
      to an active member;
   8. snapshot reads (`get_board_view`, lists) return the cursor they are
-     consistent with.
+     consistent with;
+  9. read watches (`watch_visibility`): an `AllItemMoves` watch with no
+     named boards ends with a move off, or a delete on, a board that its
+     agent reads when the change commits; with named boards, with a move
+     off or a delete on one of them, or a delete of one of them. A change
+     whose source board is unknown ends every such watch, and an
+     attachment watch with no item ends with every item change. The SQLite
+     writer reads the board members in the write's transaction; a failed
+     read ends every watch with no named boards and logs the board and an
+     error class at most once a minute. A role change ends the agent's
+     grant watch on that board. A watch counts each committed end with the
+     event seq of its write (`is_open_for`, `revoked_for`): a reply leaves
+     out the end by its own commit alone, and a second end, also by the
+     same agent, or a credential change counts.
 - **Conformance suite.** `board_store::conformance::run_all(factory)` and
   `conformance_tests!` run the common cases on fresh stores, including wiki
   limits, keyed replay and the nonempty vault guard. The macro generates
@@ -5347,17 +5421,22 @@ Decision record: `docs/decisions/0001-web-ui-stack.md`.
   "Omni-search"). An exact board slug pins first if the highlight is still
   on the first row, and Enter opens the highlighted row now (with no row
   it does nothing).
-- **Unified view** (`#/unified`): every readable board's tasks in six
-  status-category columns, each board's own controller and store fed by one
-  event stream for all of them; a drag across categories is a normal
-  `move_item` to the card's board's first status in that category. Each
-  column pages `get_unified_column` (feature `board.unified_column`), the
-  daemon's exact cross-board order, and shows the boards' held cards up to
-  the last card loaded; an older daemon falls back to a client-side merge
-  of what each board's pages loaded (`docs/agents/web.md`, "Unified view").
-  At most 2 column pages are in flight at one time. First pages and the
-  visible columns go first. A retryable `unavailable` retries by itself,
-  after a jittered wait, before the column shows Retry.
+- **Unified view** (`#/unified`): every readable board's tasks grouped by the
+  six status categories, in either the Board layout (six columns) or the List
+  layout (lazy `GroupedList`, switched from the toolbar or with `v` and saved
+  separately in `localStorage`). Each board keeps its own controller and store
+  fed by one event stream for all of them; a drag across categories in Board
+  layout is a normal `move_item` to the card's board's first status in that
+  category, while List layout disables drag. Each category pages
+  `get_unified_column` (feature `board.unified_column`), the daemon's exact
+  cross-board order, and shows the boards' held cards up to the last card
+  loaded; List requires server-ordered paging (the List toggle and `v`
+  shortcut are offered only when `board.unified_column` is present), while an
+  older daemon without the feature keeps Board layout's client-side merge of
+  per-board pages (`docs/agents/web.md`, "Unified view"). At most 2 column
+  pages are in flight at one time. First pages and the visible columns go
+  first. A retryable `unavailable` retries by itself, after a jittered wait,
+  before the column shows Retry.
 - **Creating items**: "New task"/"New project", a column's "+" and `c`
   open a lazy form that sends `create_item` under one idempotency key per
   draft. The answer's card is merged by version and the `item_created`
@@ -5479,22 +5558,32 @@ Decision record: `docs/decisions/0001-web-ui-stack.md`.
   the item panel's title and description editors, the inbox panel, the
   Find PR menu and a structured wait's question form) are lazy chunks loaded with dynamic
   `import()` when first opened, outside that budget, each with the
-  stylesheets it imports (per-chunk CSS: the lazy panels' surface rules
-  load with them through `views/panelStyles.ts`, never in the first load). The Members list is
+  stylesheets it imports (per-chunk CSS: item-panel, activity, markdown, and
+  mentions rules load through `views/panelStyles.ts`, while board settings,
+  inbox, and create-form rules load separately through
+  `views/sidePanelStyles.ts` so they stay out of the task panel load; the
+  board empty-filter summary `NoMatches.tsx` also loads lazily). The Members list is
   lazy while the presence dots and cache stay in the entry. Two budgets
   guard what a user loads: the first load (80 KB, the maintainers' cap) and a
   typical task open (160 KB: the first load, the board view, the task panel,
   its lazy sections and the comment box, measured by a Playwright case in
   CI, never listed). Two more guard growth: each lazy chunk stays ≤ 40 KB,
-  and the total JS and CSS stays at or below 311,674 B (about 304.4 KB)
+  and the total JS and CSS stays at or below 316,393 B (about 309.0 KB)
   (`scripts/check-ui-budget.sh`). The total is only a growth alarm: it
   counts code no session loads at once and the overhead of splitting (the
   same code as one bundle measured 205,674 B against 230,954 B split), so it
   does not measure what a user loads. The first-load cap is the owner's; the
   total cap is the fleet-board lead's, set by the cap rule in docs/agents/web.md.
-  The current cap is main's CI-measured total after the sub-task breadcrumb
-  change (310,491 B), plus 879 B for the Boards group in Quick open, plus 100
-  B of room. The cap before it (310,591 B) was main's CI-measured total after
+  The current cap is main's CI-measured total after the description editor
+  font change (311,610 B), plus 1,106 B for the board view changes (312,716
+  B), plus 100 B of room. The cap before it (311,674 B) was main's CI-
+  measured total after the Task Activity focus change (311,450 B), plus 124 B
+  for the Jump to newest slot, plus 100 B of room. The one before that
+  (311,631 B) was main's CI-measured total after Quick open boards (311,370
+  B), plus 161 B for the Unified View page bound, plus 100 B of room. The one
+  before that (311,470 B) was main's CI-measured total after the sub-task
+  breadcrumb change (310,491 B), plus 879 B for the Boards group in Quick
+  open, plus 100 B of room. The one before that (310,591 B) was main's CI-measured total after
   the theme token change
   (310,352 B), plus 139 B for the parent link in the sub-task breadcrumb, plus
   100 B of room. The one before that (310,452 B) was main's CI-measured total

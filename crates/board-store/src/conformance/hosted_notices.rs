@@ -469,10 +469,16 @@ pub async fn hosted_delivery_watch_contract(store: Arc<dyn Store>) -> CaseResult
 /// An `AllItemMoves` watch with no boards ends with a move off, or a
 /// delete on, a board that its agent reads at the commit (also one joined
 /// after the watch started), and is open through a move or a delete
-/// between boards that it does not read. A `BoardsOnly` watch ignores item
-/// changes; an attachment watch ends with its item, board or grant.
+/// between boards that it does not read. A watch on named boards ends with
+/// a move off one of them or its delete, and is open through a move off
+/// another board. A role change on a board ends its grant watch. A change
+/// by the agent itself ends its watches too; a reply's own commit alone
+/// does not end the watch it checks. A
+/// `BoardsOnly` watch ignores item changes; an attachment
+/// watch ends with its item (any item when unknown), board or grant.
 async fn item_move_watches(s: &dyn Store, owner: &WriteCtx) -> CaseResult {
-    let reader = id_of(&context_as(s, "moves-reader", 1).await?)?;
+    let reader_ctx = context_as(s, "moves-reader", 1).await?;
+    let reader = id_of(&reader_ctx)?;
     let mut boards = Vec::new();
     for slug in ["mv-read", "mv-hidden", "mv-other", "mv-late", "mv-gone"] {
         boards.push(board(s, owner, slug).await?);
@@ -525,6 +531,69 @@ async fn item_move_watches(s: &dyn Store, owner: &WriteCtx) -> CaseResult {
     assert!(watch.is_open(), "a new grant");
     move_to(s, joined, hidden).await?;
     assert!(watch.revoked().await, "a move off a board joined later");
+    let role = s
+        .watch_visibility(VisibilityScope::grants(reader, &[late]))
+        .await?;
+    let admin_role = board_core::BoardRole::Admin;
+    s.set_member_role(&admin(), late, AgentLookup::Id(reader), admin_role)
+        .await?;
+    assert!(role.revoked().await, "a role change on the board");
+    // The agent's own changes end its watches. A reply leaves out its own
+    // commit alone: another commit that ends the watch counts.
+    let mine = task(s, owner, late, "Own move", vec![]).await?;
+    let next = task(s, owner, late, "Next move", vec![]).await?;
+    let watch = all().await?;
+    let move_off = |item| {
+        let precondition = Precondition::default();
+        s.move_item_board(
+            &reader_ctx,
+            item,
+            readable,
+            None,
+            None,
+            None,
+            precondition,
+            u64::MAX,
+        )
+    };
+    let own = move_off(mine).await?.events.last().map(|event| event.seq);
+    assert!(!watch.revoked_for(own).await, "its own commit");
+    assert!(
+        watch.revoked().await,
+        "the agent's own move, for another reply"
+    );
+    move_off(next).await?;
+    assert!(watch.revoked_for(own).await, "a second commit");
+    let role = s
+        .watch_visibility(VisibilityScope::grants(reader, &[late]))
+        .await?;
+    let member = board_core::BoardRole::Member;
+    s.set_member_role(&reader_ctx, late, AgentLookup::Id(reader), member)
+        .await?;
+    assert!(role.revoked().await, "the agent's own role change");
+    let left = s
+        .watch_visibility(VisibilityScope::grants(reader, &[late]))
+        .await?;
+    s.leave_board(&reader_ctx, late).await?;
+    assert!(left.revoked().await, "the agent's own departure");
+
+    let on_gone = || s.watch_visibility(VisibilityScope::hosted(reader, vec![gone], AllItemMoves));
+    let named_moves = on_gone().await?;
+    let any_item = s.watch_visibility(VisibilityScope::Attachment {
+        agent: reader,
+        board: readable,
+        item: None,
+        attachment: AttachmentId::new(),
+    });
+    let any_item = any_item.await?;
+    let away = task(s, owner, gone, "Away", vec![]).await?;
+    let elsewhere = task(s, owner, hidden, "Elsewhere", vec![]).await?;
+    move_to(s, elsewhere, other).await?;
+    assert!(named_moves.is_open(), "a move off another board");
+    assert!(any_item.revoked().await, "an item change, unknown item");
+    move_to(s, away, other).await?;
+    assert!(named_moves.revoked().await, "a move off a named board");
+    let named_moves = on_gone().await?;
 
     let kept = task(s, owner, readable, "Kept", vec![]).await?;
     // The reader holds no grant on `gone`: only the board delete ends
@@ -538,6 +607,7 @@ async fn item_move_watches(s: &dyn Store, owner: &WriteCtx) -> CaseResult {
     s.delete_board(&admin(), gone).await?;
     assert!(on_board.revoked().await, "an attachment's board delete");
     assert!(named.revoked().await, "a named board's delete");
+    assert!(named_moves.revoked().await, "a named board's delete, moves");
     assert!(
         on_grant.is_open() && other_named.is_open(),
         "another board's delete"

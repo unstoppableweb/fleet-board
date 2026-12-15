@@ -75,8 +75,9 @@ pub type CommitProbe = Arc<dyn Fn(&[serde_json::Value], &[Arc<board_core::Event>
 
 /// Where the writer finds the test's commit probe, whether it drops the
 /// feed copies of the next batch, whether it fails the commit of the next
-/// batch that ends a read grant, and the hold after the commit of the next
-/// such batch (`test-support` only).
+/// batch that ends a read grant, the hold after the commit of the next
+/// such batch, and the hold after the next board member read
+/// (`test-support` only).
 #[cfg(feature = "test-support")]
 #[derive(Clone, Default)]
 struct CommitProbeSlot(
@@ -85,6 +86,7 @@ struct CommitProbeSlot(
     Arc<AtomicBool>,
     Arc<Mutex<Option<RevokingCommitHold>>>,
     Arc<(AtomicU64, AtomicBool, AtomicU64)>,
+    Arc<Mutex<Option<RevokingCommitHold>>>,
 );
 
 /// Tells the test that the writer reached the hold, and waits for its release.
@@ -124,7 +126,17 @@ impl CommitProbeSlot {
     /// Holds the writer after the commit of a batch that ends a read grant,
     /// before it settles the watches (`test_support::hold_next_revoking_commit`).
     fn hold_after_revoking_commit(&self) {
-        let hold = self.3.lock().ok().and_then(|mut slot| slot.take());
+        Self::hold(&self.3);
+    }
+
+    /// Holds the writer after its board member read, while it holds no
+    /// watch lock (`test_support::hold_next_member_read`).
+    fn hold_after_member_read(&self) {
+        Self::hold(&self.5);
+    }
+
+    fn hold(slot: &Mutex<Option<RevokingCommitHold>>) {
+        let hold = slot.lock().ok().and_then(|mut slot| slot.take());
         if let Some((reached, release)) = hold {
             let _ = reached.send(());
             let _ = release.recv();
@@ -168,6 +180,10 @@ impl CommitProbeSlot {
     }
 
     fn hold_after_revoking_commit(&self) {
+        let _ = self;
+    }
+
+    fn hold_after_member_read(&self) {
         let _ = self;
     }
 
@@ -311,6 +327,7 @@ fn follows_item_moves(scope: &board_store::VisibilityScope) -> bool {
 
 enum ReadRevocation {
     Agent(AgentId),
+    /// The end of an agent's grant on a board, or of its role there.
     Grant(AgentId, BoardId),
     Board(BoardId),
     /// A move of `item` off `board`, or its delete on it.
@@ -318,7 +335,7 @@ enum ReadRevocation {
         board: Option<BoardId>,
         item: ItemId,
     },
-    /// The source board of the item changes of a batch, once per board.
+    /// The source board of the item changes of one write, once per board.
     /// `readers` are its members in the write's transaction; `None` when
     /// unread or unknown, which every watch over all read boards matches.
     ItemBoard {
@@ -328,45 +345,53 @@ enum ReadRevocation {
     Attachment(AttachmentId),
 }
 
+/// A revocation with the event seq of its write; `None` (a credential
+/// change) ends every reply's watch.
+type Revocation = (Option<board_core::Seq>, ReadRevocation);
+
 impl ReadRevocation {
-    /// Adds one `ItemBoard` for each source board of the item changes.
-    fn add_item_boards(changes: &mut Vec<Self>) {
+    /// Adds one `ItemBoard` for each source board of the item changes of
+    /// each write.
+    fn add_item_boards(changes: &mut Vec<Revocation>) {
         let mut boards: Vec<_> = changes
             .iter()
-            .filter_map(|change| match change {
-                Self::Item { board, .. } => Some(*board),
+            .filter_map(|(seq, change)| match change {
+                Self::Item { board, .. } => Some((*seq, *board)),
                 _ => None,
             })
             .collect();
         boards.sort_unstable();
         boards.dedup();
         let boards = boards.into_iter();
-        changes.extend(boards.map(|board| Self::ItemBoard {
-            board,
-            readers: None,
+        changes.extend(boards.map(|(seq, board)| {
+            let readers = None;
+            (seq, Self::ItemBoard { board, readers })
         }));
     }
 
     /// Reads the members of each `ItemBoard`, in the open write transaction
-    /// of the changes.
-    fn read_readers(changes: &mut [Self], conn: &Connection, probe: &CommitProbeSlot) {
+    /// of the changes. A failed read leaves `None` and logs its board and
+    /// error class, at most once a minute.
+    fn read_readers(changes: &mut [Revocation], conn: &Connection, probe: &CommitProbeSlot) {
         let sql = "SELECT agent_id FROM board_members WHERE board_id=?1";
-        for change in changes {
+        for (_, change) in changes {
             if let Self::ItemBoard {
                 board: Some(board),
                 readers,
             } = change
             {
-                *readers = (|| {
-                    let mut statement = conn.prepare_cached(sql).ok()?;
+                let read = (|| {
+                    let mut statement = conn.prepare_cached(sql).map_err(|_| "prepare")?;
                     if probe.reader_query() {
-                        return None;
+                        return Err("probe");
                     }
-                    let rows = statement.query_map([board.to_string()], |row| row.get(0));
-                    rows.ok()?
-                        .map(|row| row.ok().and_then(|id: String| id.parse().ok()))
+                    let rows = statement
+                        .query_map([board.to_string()], |row| row.get::<_, String>(0))
+                        .map_err(|_| "query")?;
+                    rows.map(|row| row.map_err(|_| "row")?.parse().map_err(|_| "agent_id"))
                         .collect()
                 })();
+                *readers = read.map_err(|class| warn_member_read(*board, class)).ok();
             }
         }
     }
@@ -391,17 +416,18 @@ impl ReadRevocation {
                     boards,
                     items: Items::AllItemMoves,
                 },
-            ) => match readers {
-                _ if !boards.is_empty() => board.is_some_and(|board| boards.contains(&board)),
-                Some(readers) => readers.contains(agent),
-                None => true,
+            ) => match (board, readers) {
+                (None, _) => true,
+                (Some(board), _) if !boards.is_empty() => boards.contains(board),
+                (_, Some(readers)) => readers.contains(agent),
+                (_, None) => true,
             },
             (Self::Grant(id, source), Scope::Attachment { agent, board, .. }) => {
                 id == agent && source == board
             }
             (Self::Board(id), Scope::Attachment { board, .. }) => id == board,
             (Self::Item { item, .. }, Scope::Attachment { item: watched, .. }) => {
-                *watched == Some(*item)
+                watched.is_none_or(|watched| watched == *item)
             }
             (Self::Attachment(id), Scope::Attachment { attachment, .. }) => id == attachment,
             (Self::ItemBoard { .. }, _) | (Self::Attachment(_), Scope::Hosted { .. }) => false,
@@ -409,9 +435,34 @@ impl ReadRevocation {
     }
 }
 
+/// Logs a failed board member read of the writer's read watches, at most
+/// once a minute: the board and the error class only.
+fn warn_member_read(board: BoardId, class: &'static str) {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs());
+    // One claim of the minute, so two writers never both log it.
+    let last = LAST.load(Ordering::Relaxed);
+    if at >= last.saturating_add(60)
+        && LAST
+            .compare_exchange(last, at, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+    {
+        tracing::warn!(board = %board, class, "sqlite.read_watch.member_read_failed");
+    }
+}
+
 impl Outcome {
-    fn read_revocations(&self) -> impl Iterator<Item = ReadRevocation> + '_ {
+    /// The event seq of this write's last event: a reply leaves out the
+    /// end of its watch by its own commit.
+    fn seq(&self) -> Option<board_core::Seq> {
+        self.events.last().map(|event| event.seq)
+    }
+
+    fn read_revocations(&self) -> impl Iterator<Item = Revocation> + '_ {
         use ReadRevocation as Revoke;
+        let seq = self.seq();
         self.revoked_agents
             .iter()
             .copied()
@@ -422,7 +473,11 @@ impl Outcome {
                     .map(|&(agent, board)| Revoke::Grant(agent, board)),
             )
             .chain(self.events.iter().filter_map(|event| match &event.body {
+                // A role change can end a read that the role allowed.
                 EventBody::MemberLeft {
+                    board_id, agent, ..
+                }
+                | EventBody::MemberRoleChanged {
                     board_id, agent, ..
                 } => Some(Revoke::Grant(agent.id, *board_id)),
                 EventBody::BoardDeleted { board_id } => Some(Revoke::Board(*board_id)),
@@ -444,6 +499,8 @@ impl Outcome {
                 }
                 _ => None,
             }))
+            // A credential change ends every reply's watch: it has no seq.
+            .map(move |change| (seq.filter(|_| !matches!(change, Revoke::Agent(_))), change))
     }
 }
 
@@ -925,7 +982,8 @@ impl SqliteStore {
         let result = receive
             .await
             .map_err(|e| StoreError::Unavailable(e.to_string()))??;
-        board_store::commit_note::record(result.generation, result.checkpoint);
+        let seq = result.seq();
+        board_store::commit_note::record_at(result.generation, result.checkpoint, seq);
         Ok(Written {
             erasure: result.erasure,
             value: serde_json::from_value(result.value).map_err(db::json_error)?,
@@ -1095,8 +1153,9 @@ fn writer_loop(
         // until the outcome: a reader that checks it meanwhile waits, then
         // sees the end after a commit and the open access after a rollback.
         // The board members behind an item change are read without the
-        // fence, and only while a watch needs them; a watch that registers
-        // between that check and the fence reads them on a second pass.
+        // fence, and only while a watch needs them. A watch that registers
+        // while the writer reads them is in the list at the second lock,
+        // which matches it against the same member sets.
         let mut readers_read = false;
         let fence = loop {
             if revocations.is_empty() {
@@ -1108,27 +1167,33 @@ fn writer_loop(
             }
             drop(watches);
             ReadRevocation::read_readers(&mut revocations, conn, commit_probe);
+            commit_probe.hold_after_member_read();
             readers_read = true;
         };
+        // Each watch that a revocation ends, with the seqs of the writes
+        // that end it: one that ended already is marked as ending again.
         let mut pending = Vec::new();
         if let Some(watches) = &fence {
-            pending.extend(
-                watches
-                    .0
+            for (scope, watch) in &watches.0 {
+                let mut seqs: Vec<_> = revocations
                     .iter()
-                    .filter(|(scope, _)| {
-                        revocations.iter().any(|change| {
-                            if matches!(change, ReadRevocation::ItemBoard { .. })
-                                && follows_item_moves(scope)
-                            {
-                                commit_probe.roster_check();
-                            }
-                            change.matches(scope)
-                        })
+                    .filter(|(_, change)| {
+                        if matches!(change, ReadRevocation::ItemBoard { .. })
+                            && follows_item_moves(scope)
+                        {
+                            commit_probe.roster_check();
+                        }
+                        change.matches(scope)
                     })
-                    .filter_map(|(_, watch)| watch.upgrade())
-                    .filter(|watch| watch.mark_pending()),
-            );
+                    .map(|(seq, _)| *seq)
+                    .collect();
+                seqs.sort_unstable();
+                seqs.dedup();
+                if let Some(watch) = watch.upgrade().filter(|_| !seqs.is_empty()) {
+                    let marked = watch.begin_end();
+                    pending.push((watch, marked, seqs));
+                }
+            }
         }
         let committed = if (fence.is_some() || redacting) && commit_probe.fails_commit() {
             Err(rusqlite::Error::InvalidQuery)
@@ -1151,8 +1216,8 @@ fn writer_loop(
         if !pending.is_empty() {
             commit_probe.hold_after_revoking_commit();
         }
-        for watch in pending {
-            watch.settle(committed.is_ok());
+        for (watch, marked, seqs) in pending {
+            watch.finish_end(marked, committed.is_ok(), &seqs);
         }
         drop(fence);
         match committed {
@@ -1826,6 +1891,33 @@ pub mod test_support {
             *slot = Some((reached, released));
         }
         (at_hold, release)
+    }
+
+    /// Holds the writer after its next board member read for item watches,
+    /// while it holds no watch lock. The first receiver gets a message when
+    /// the writer holds; a message on the returned sender (or its drop)
+    /// releases it.
+    pub fn hold_next_member_read(
+        store: &crate::SqliteStore,
+    ) -> (std::sync::mpsc::Receiver<()>, std::sync::mpsc::Sender<()>) {
+        let (reached, at_hold) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        if let Ok(mut slot) = store.commit_probe.5.lock() {
+            *slot = Some((reached, released));
+        }
+        (at_hold, release)
+    }
+
+    /// Whether a move off `board` (`None`: an unknown board), or a delete
+    /// on it, of `item` ends a watch on `scope`, before any member read.
+    pub fn item_change_ends(
+        scope: &board_store::VisibilityScope,
+        board: Option<board_core::BoardId>,
+        item: board_core::ItemId,
+    ) -> bool {
+        let mut changes = vec![(None, crate::ReadRevocation::Item { board, item })];
+        crate::ReadRevocation::add_item_boards(&mut changes);
+        changes.iter().any(|(_, change)| change.matches(scope))
     }
 
     /// Leaves the feed copies of the next committed batch with events out

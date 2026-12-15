@@ -4,10 +4,10 @@ use board_core::{
 };
 use board_store::{BoardColumn, BoardView, Snapshot, StoreError};
 
-use super::{Query, cards, load, relations, require_unlinked, subscribers};
+use super::{Query, cards, deps, load, relations, subscribers};
 use crate::store::{
     Conn, Result,
-    db::{col, deferred, enum_text, head, integer, invalid},
+    db::{col, enum_text, head, integer, invalid},
     ops::{labels, page, statuses, token},
 };
 
@@ -110,7 +110,7 @@ pub(in crate::store) fn member_list(
         };
         q.project = Some(id);
     }
-    let mut page = list_items(c, store, &q, request)?;
+    let mut page = list_items(c, store, (&q, Some(member)), request)?;
     relations::redact(c, &mut page.items, member)?;
     Ok(page)
 }
@@ -130,8 +130,9 @@ pub(in crate::store) fn member_board_view(
     Ok(view)
 }
 
-/// An item, its subscriptions and its relations. A hosted reader must be
-/// a member of its board, and sees the related tasks of its boards only.
+/// An item, its subscriptions, relations and dependencies. A hosted reader
+/// must be a member of its board, and sees the related tasks of its boards
+/// only.
 pub(in crate::store) fn item_snapshot(
     c: &mut Conn<'_, '_>,
     store: StoreId,
@@ -142,24 +143,34 @@ pub(in crate::store) fn item_snapshot(
     if let Some(member) = member {
         crate::store::ops::require_member(c, detail.card.board_id, member).map_err(hidden)?;
     }
-    require_unlinked(c, id)?;
-    detail.dependencies.clear();
-    detail.dependents.clear();
     detail.mentions.clear();
     detail.subscribers = subscribers(c, id)?;
     relations::relations(c, &mut detail, member)?;
+    deps::read(c, &mut detail, member)?;
     Ok(Snapshot {
         value: detail,
         cursor: head(c, store)?,
     })
 }
 
-/// The filters of an item list, after its board, kind and status.
-fn filters(c: &mut Conn<'_, '_>, q: &ItemQuery, query: &mut Query) -> Result<()> {
+/// The filters of an item list, after its board, kind and status. A
+/// hosted `member` sees a task blocked by open dependencies on its boards
+/// only.
+fn filters(
+    c: &mut Conn<'_, '_>,
+    (q, member): (&ItemQuery, Option<AgentId>),
+    query: &mut Query,
+) -> Result<()> {
     match q.owner {
         OwnerFilter::Any => {}
         OwnerFilter::Unowned => query.push(" AND items.owner IS NULL"),
         OwnerFilter::Is(owner) => query.bind(" AND items.owner=?", owner.to_string()),
+    }
+    if let Some(before) = q.active_before {
+        query.bind(
+            " AND items.owner IS NOT NULL AND items.owner_active_at<?",
+            before.0,
+        );
     }
     if let Some(state) = q.owner_state {
         query.bind(
@@ -202,10 +213,19 @@ fn filters(c: &mut Conn<'_, '_>, q: &ItemQuery, query: &mut Query) -> Result<()>
     if let Some(parent) = q.parent {
         query.bind(" AND items.parent_id=?", parent.to_string());
     }
-    match q.blocked {
-        Some(true) => query.push(" AND items.open_deps>0"),
-        Some(false) => query.push(" AND items.open_deps=0"),
-        None => {}
+    match (q.blocked, member) {
+        (Some(true), None) => query.push(" AND items.open_deps>0"),
+        (Some(false), None) => query.push(" AND items.open_deps=0"),
+        (Some(blocked), Some(member)) => query.bind(
+            &format!(
+                " AND {}EXISTS(SELECT 1 FROM @.task_deps d JOIN @.items t ON t.id=d.depends_on \
+                 JOIN @.statuses ts ON ts.id=t.status_id JOIN @.board_members g ON g.board_id=t.board_id \
+                 AND g.agent_id=? WHERE d.task=items.id AND ts.category<>'done')",
+                if blocked { "" } else { "NOT " }
+            ),
+            member.to_string(),
+        ),
+        (None, _) => {}
     }
     for field in &q.fields {
         query.bind(
@@ -217,23 +237,22 @@ fn filters(c: &mut Conn<'_, '_>, q: &ItemQuery, query: &mut Query) -> Result<()>
     Ok(())
 }
 
-/// Item cards in status column order, then rank. Activity order and the
-/// `active_before` filter come with the owner activity queries.
+/// Item cards in status column order, then rank.
 pub(in crate::store) fn list_items(
     c: &mut Conn<'_, '_>,
     store: StoreId,
-    q: &ItemQuery,
+    (q, member): (&ItemQuery, Option<AgentId>),
     request: &PageRequest,
 ) -> Result<board_core::Page<ItemCard>> {
     q.validate().map_err(invalid)?;
-    if q.sort == ItemSort::Activity || q.active_before.is_some() {
-        return Err(deferred("activity-ordered item lists"));
-    }
     let statuses = statuses(c, q.board, q.kind)?;
     if q.status
         .is_some_and(|id| !statuses.iter().any(|s| s.id == id))
     {
         return Err(invalid("status belongs to another board"));
+    }
+    if q.sort == ItemSort::Activity || q.active_before.is_some() {
+        return ordered(c, store, (q, member, &statuses), request);
     }
     let after: Option<(StatusId, String, String)> = token(request)?;
     let start = match &after {
@@ -256,7 +275,7 @@ pub(in crate::store) fn list_items(
         );
         query.params.push(Box::new(q.board.to_string()));
         query.params.push(Box::new(status.id.to_string()));
-        filters(c, q, &mut query)?;
+        filters(c, (q, member), &mut query)?;
         if let Some((anchor, rank, id)) = &after
             && status.id == *anchor
         {
@@ -273,6 +292,66 @@ pub(in crate::store) fn list_items(
     page(found, request, head(c, store)?, |card: &ItemCard| {
         (card.status_id, card.rank.to_string(), card.id.to_string())
     })
+}
+
+/// An item list in owner activity order (the owned items active longest
+/// ago first, then those without an activity time), or with
+/// `active_before` only, in status column order: one statement each.
+fn ordered(
+    c: &mut Conn<'_, '_>,
+    store: StoreId,
+    (q, member, statuses): (&ItemQuery, Option<AgentId>, &[board_core::Status]),
+    request: &PageRequest,
+) -> Result<board_core::Page<ItemCard>> {
+    const ACTIVITY: &str = "(items.owner_active_at IS NULL),\
+        COALESCE(items.owner_active_at,9223372036854775807),items.id";
+    let mut query = Query::new(
+        "SELECT items.card,s.category FROM @.items items JOIN @.statuses s ON s.id=items.status_id \
+         WHERE items.board_id=$1 AND items.kind=$2",
+    );
+    query.params.push(Box::new(q.board.to_string()));
+    query.params.push(Box::new(enum_text(&q.kind)?));
+    if let Some(status) = q.status {
+        query.bind(" AND items.status_id=?", status.to_string());
+    }
+    filters(c, (q, member), &mut query)?;
+    let activity = q.sort == ItemSort::Activity;
+    if activity {
+        if let Some((unowned, at, id)) = token::<(bool, i64, String)>(request)? {
+            query.bind(&format!(" AND ({ACTIVITY})>(?"), unowned);
+            query.bind(",?", at);
+            query.bind(",?)", id);
+        }
+    } else if let Some((anchor, rank, id)) = token::<(StatusId, String, String)>(request)? {
+        let at = statuses.iter().position(|s| s.id == anchor);
+        let at =
+            at.ok_or_else(|| invalid("page token refers to a deleted status; re-read the board"))?;
+        query.bind(
+            " AND (s.position,items.rank,items.id)>(?",
+            i64::try_from(at).map_err(invalid)?,
+        );
+        query.bind(",?", rank);
+        query.bind(",?)", id);
+    }
+    let order = if activity {
+        ACTIVITY
+    } else {
+        "s.position,items.rank,items.id"
+    };
+    query.push(&format!(" ORDER BY {order}"));
+    query.bind(" LIMIT ?", i64::from(request.limit) + 1);
+    let found = cards(&query.rows(c)?)?;
+    let cursor = head(c, store)?;
+    if activity {
+        page(found, request, cursor, |card: &ItemCard| {
+            let at = card.owner_active_at.map_or(i64::MAX, |at| at.0);
+            (card.owner_active_at.is_none(), at, card.id.to_string())
+        })
+    } else {
+        page(found, request, cursor, |card: &ItemCard| {
+            (card.status_id, card.rank.to_string(), card.id.to_string())
+        })
+    }
 }
 
 /// The first page of each status column, with totals and the labels.
