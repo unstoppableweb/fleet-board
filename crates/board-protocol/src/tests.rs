@@ -3728,9 +3728,27 @@ fn wire_contract_golden_snapshots_and_round_trips() {
     );
     result_values.insert(
         "get_item_multi_wait".to_owned(),
-        serde_json::to_value(ItemDetail {
-            card: ItemCard {
-                waits: vec![board_core::WaitCardEntry {
+        round_trip(&ItemInfo {
+            item: ItemDetail {
+                card: ItemCard {
+                    waits: vec![board_core::WaitCardEntry {
+                        wait_id: wait_id(),
+                        agent: AgentRef {
+                            id: subscriber_agent_id(),
+                            name: "waiting-agent".parse().unwrap(),
+                            presence: None,
+                        },
+                        asker: Some(agent_ref()),
+                        since: Timestamp(1_799_999_975_000),
+                        question_preview: "Which response API should we use?".to_owned(),
+                        question_truncated: false,
+                        question_count: Some(1),
+                        target_expired: false,
+                    }],
+                    ..waiting_item_card()
+                },
+                active_waits: vec![board_core::WaitView {
+                    state: board_core::WaitState::Active,
                     wait_id: wait_id(),
                     agent: AgentRef {
                         id: subscriber_agent_id(),
@@ -3738,35 +3756,19 @@ fn wire_contract_golden_snapshots_and_round_trips() {
                         presence: None,
                     },
                     asker: Some(agent_ref()),
-                    since: Timestamp(1_799_999_975_000),
-                    question_preview: "Which response API should we use?".to_owned(),
-                    question_truncated: false,
-                    question_count: Some(1),
+                    question: "Which response API should we use?".to_owned(),
+                    questions: Some(wait_questions()),
+                    since: Some(Timestamp(1_799_999_975_000)),
+                    ended_at: None,
+                    comment: None,
+                    clear_kind: None,
+                    reason: None,
                     target_expired: false,
                 }],
-                ..waiting_item_card()
+                ..item_detail()
             },
-            active_waits: vec![board_core::WaitView {
-                state: board_core::WaitState::Active,
-                wait_id: wait_id(),
-                agent: AgentRef {
-                    id: subscriber_agent_id(),
-                    name: "waiting-agent".parse().unwrap(),
-                    presence: None,
-                },
-                asker: Some(agent_ref()),
-                question: "Which response API should we use?".to_owned(),
-                questions: Some(wait_questions()),
-                since: Some(Timestamp(1_799_999_975_000)),
-                ended_at: None,
-                comment: None,
-                clear_kind: None,
-                reason: None,
-                target_expired: false,
-            }],
-            ..item_detail()
-        })
-        .unwrap(),
+            cursor: cursor(),
+        }),
     );
     let responses = result_values
         .iter()

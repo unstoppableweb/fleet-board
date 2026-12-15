@@ -5622,162 +5622,165 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
     "get_item_multi_wait": {
       "ok": true,
       "result": {
-        "active_waits": [
-          {
-            "agent": {
-              "id": "agt_00000000000000000000000004",
-              "name": "waiting-agent"
-            },
-            "asker": {
-              "id": "agt_00000000000000000000000000",
-              "name": "protocol-agent"
-            },
-            "question": "Which response API should we use?",
-            "questions": [
-              {
-                "context": "https://example.invalid/decision",
-                "header": "API shape",
-                "id": "api-shape",
-                "options": [
-                  {
-                    "description": "Use the existing endpoints",
-                    "label": "REST"
-                  }
-                ],
-                "question": "Which response API should we use?",
-                "recommended": 0
-              }
-            ],
-            "since": 1799999975000,
-            "state": "active",
-            "wait_id": "wqt_00000000000000000000000000"
-          }
-        ],
-        "attachment_count": 2,
-        "board_id": "brd_00000000000000000000000000",
-        "child_count": 1,
-        "claimed_at": 1799999950000,
-        "comment_count": 2,
-        "created_at": 1799999900000,
-        "created_by": {
-          "id": "agt_00000000000000000000000000",
-          "name": "protocol-agent"
-        },
-        "dependencies": [
-          {
-            "done": false,
-            "id": "tsk_00000000000000000000000008",
-            "number": 8,
-            "status_id": "sts_00000000000000000000000008",
-            "title": "Parent task"
-          }
-        ],
-        "description": "@protocol-agent",
-        "due": "2026-11-20",
-        "estimate": 3,
-        "fields": {
-          "brief": "docs/brief.md",
-          "fleet.session": "ses_abc123"
-        },
-        "id": "tsk_0000000000000000000000000g",
-        "key": "release/42",
-        "kind": "task",
-        "labels": [
-          "lbl_00000000000000000000000000"
-        ],
-        "links": [
-          {
-            "kind": "url",
-            "target": "https://example.invalid/board/42",
-            "title": "Spec"
-          }
-        ],
-        "mentions": [
-          {
-            "agent": {
-              "id": "agt_00000000000000000000000000",
-              "name": "protocol-agent"
-            },
-            "len": 15,
-            "source": {
-              "kind": "description"
-            },
-            "start": 0
-          }
-        ],
-        "number": 42,
-        "open_child_count": 1,
-        "owner": {
-          "id": "agt_00000000000000000000000000",
-          "name": "protocol-agent"
-        },
-        "owner_active_at": 1799999950000,
-        "parent_id": "tsk_00000000000000000000000008",
-        "priority": "high",
-        "project_id": "prj_00000000000000000000000000",
-        "rank": "a0",
-        "relations": {},
-        "status_category": "active",
-        "status_changed_at": 1800000000000,
-        "status_id": "sts_00000000000000000000000008",
-        "subscriber_count": 1,
-        "subscriber_ids": [
-          "agt_00000000000000000000000004"
-        ],
-        "subscribers": [
-          {
-            "agent": {
-              "id": "agt_00000000000000000000000000",
-              "name": "protocol-agent"
-            },
-            "level": "all"
-          }
-        ],
-        "title": "Ship the protocol",
-        "updated_at": 1800000000123,
-        "version": 5,
-        "wait_id": "wqt_00000000000000000000000000",
-        "waiting_by": {
-          "id": "agt_00000000000000000000000000",
-          "name": "protocol-agent"
-        },
-        "waiting_on": {
-          "id": "agt_00000000000000000000000004",
-          "name": "waiting-agent"
-        },
-        "waiting_question": "### API shape\n\nWhich response API should we use?\n1. REST (recommended) — Use the existing endpoints\nContext: https://example.invalid/decision",
-        "waiting_questions": [
-          {
-            "context": "https://example.invalid/decision",
-            "header": "API shape",
-            "id": "api-shape",
-            "options": [
-              {
-                "description": "Use the existing endpoints",
-                "label": "REST"
-              }
-            ],
-            "question": "Which response API should we use?",
-            "recommended": 0
-          }
-        ],
-        "waiting_since": 1799999975000,
-        "waits": [
-          {
-            "agent": {
-              "id": "agt_00000000000000000000000004",
-              "name": "waiting-agent"
-            },
-            "asker": {
-              "id": "agt_00000000000000000000000000",
-              "name": "protocol-agent"
-            },
-            "question_count": 1,
-            "question_preview": "Which response API should we use?",
-            "since": 1799999975000,
-            "wait_id": "wqt_00000000000000000000000000"
-          }
-        ]
+        "cursor": "dbs_00000000000000000000000000.7.0a0b0c0d",
+        "item": {
+          "active_waits": [
+            {
+              "agent": {
+                "id": "agt_00000000000000000000000004",
+                "name": "waiting-agent"
+              },
+              "asker": {
+                "id": "agt_00000000000000000000000000",
+                "name": "protocol-agent"
+              },
+              "question": "Which response API should we use?",
+              "questions": [
+                {
+                  "context": "https://example.invalid/decision",
+                  "header": "API shape",
+                  "id": "api-shape",
+                  "options": [
+                    {
+                      "description": "Use the existing endpoints",
+                      "label": "REST"
+                    }
+                  ],
+                  "question": "Which response API should we use?",
+                  "recommended": 0
+                }
+              ],
+              "since": 1799999975000,
+              "state": "active",
+              "wait_id": "wqt_00000000000000000000000000"
+            }
+          ],
+          "attachment_count": 2,
+          "board_id": "brd_00000000000000000000000000",
+          "child_count": 1,
+          "claimed_at": 1799999950000,
+          "comment_count": 2,
+          "created_at": 1799999900000,
+          "created_by": {
+            "id": "agt_00000000000000000000000000",
+            "name": "protocol-agent"
+          },
+          "dependencies": [
+            {
+              "done": false,
+              "id": "tsk_00000000000000000000000008",
+              "number": 8,
+              "status_id": "sts_00000000000000000000000008",
+              "title": "Parent task"
+            }
+          ],
+          "description": "@protocol-agent",
+          "due": "2026-11-20",
+          "estimate": 3,
+          "fields": {
+            "brief": "docs/brief.md",
+            "fleet.session": "ses_abc123"
+          },
+          "id": "tsk_0000000000000000000000000g",
+          "key": "release/42",
+          "kind": "task",
+          "labels": [
+            "lbl_00000000000000000000000000"
+          ],
+          "links": [
+            {
+              "kind": "url",
+              "target": "https://example.invalid/board/42",
+              "title": "Spec"
+            }
+          ],
+          "mentions": [
+            {
+              "agent": {
+                "id": "agt_00000000000000000000000000",
+                "name": "protocol-agent"
+              },
+              "len": 15,
+              "source": {
+                "kind": "description"
+              },
+              "start": 0
+            }
+          ],
+          "number": 42,
+          "open_child_count": 1,
+          "owner": {
+            "id": "agt_00000000000000000000000000",
+            "name": "protocol-agent"
+          },
+          "owner_active_at": 1799999950000,
+          "parent_id": "tsk_00000000000000000000000008",
+          "priority": "high",
+          "project_id": "prj_00000000000000000000000000",
+          "rank": "a0",
+          "relations": {},
+          "status_category": "active",
+          "status_changed_at": 1800000000000,
+          "status_id": "sts_00000000000000000000000008",
+          "subscriber_count": 1,
+          "subscriber_ids": [
+            "agt_00000000000000000000000004"
+          ],
+          "subscribers": [
+            {
+              "agent": {
+                "id": "agt_00000000000000000000000000",
+                "name": "protocol-agent"
+              },
+              "level": "all"
+            }
+          ],
+          "title": "Ship the protocol",
+          "updated_at": 1800000000123,
+          "version": 5,
+          "wait_id": "wqt_00000000000000000000000000",
+          "waiting_by": {
+            "id": "agt_00000000000000000000000000",
+            "name": "protocol-agent"
+          },
+          "waiting_on": {
+            "id": "agt_00000000000000000000000004",
+            "name": "waiting-agent"
+          },
+          "waiting_question": "### API shape\n\nWhich response API should we use?\n1. REST (recommended) — Use the existing endpoints\nContext: https://example.invalid/decision",
+          "waiting_questions": [
+            {
+              "context": "https://example.invalid/decision",
+              "header": "API shape",
+              "id": "api-shape",
+              "options": [
+                {
+                  "description": "Use the existing endpoints",
+                  "label": "REST"
+                }
+              ],
+              "question": "Which response API should we use?",
+              "recommended": 0
+            }
+          ],
+          "waiting_since": 1799999975000,
+          "waits": [
+            {
+              "agent": {
+                "id": "agt_00000000000000000000000004",
+                "name": "waiting-agent"
+              },
+              "asker": {
+                "id": "agt_00000000000000000000000000",
+                "name": "protocol-agent"
+              },
+              "question_count": 1,
+              "question_preview": "Which response API should we use?",
+              "since": 1799999975000,
+              "wait_id": "wqt_00000000000000000000000000"
+            }
+          ]
+        }
       }
     },
     "get_presence": {
