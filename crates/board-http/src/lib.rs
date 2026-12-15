@@ -499,9 +499,6 @@ fn api_error(error: ApiError) -> Response {
     error_reply(status, error)
 }
 
-/// An error reply with `status`. It holds no board data: a hosted caller's
-/// reply takes the global release check, which a scoped call replaces with
-/// its own.
 fn error_reply(status: StatusCode, error: ApiError) -> Response {
     let mut response = (status, Json(RpcResponse::Err(error))).into_response();
     response.extensions_mut().insert(LastCheck::global());
@@ -594,13 +591,18 @@ async fn guard(
                 // here, and its last check below still decides its reply
                 // (#228). The test hook fails this read once, as a store
                 // error.
+                let mut check = response.extensions().get::<LastCheck>().cloned();
                 if let Some(agent) = agent {
-                    let count = match &state.egress {
-                        Some(gate) if gate.unread_fails() => {
+                    let read = unread.read(&state.board, agent);
+                    let deadline = check.as_ref().and_then(LastCheck::deadline);
+                    let count = match (&state.egress, deadline) {
+                        (_, Some(by)) if by <= tokio::time::Instant::now() => None,
+                        (Some(gate), _) if gate.unread_fails() => {
                             note_unread_miss(UnreadMiss::StoreError);
                             None
                         }
-                        _ => unread.read(&state.board, agent).await,
+                        (_, Some(by)) => tokio::time::timeout_at(by, read).await.ok().flatten(),
+                        (_, None) => read.await,
                     };
                     if let Some(count) = count
                         && let Ok(value) = HeaderValue::from_str(&count.to_string())
@@ -613,10 +615,7 @@ async fn guard(
                     .is_some_and(|auth| state.board.hosted_read_member(&auth.actor()).is_some());
                 if attachment_download
                     && !hosted
-                    && !matches!(
-                        response.extensions().get::<LastCheck>(),
-                        Some(LastCheck::Download { .. })
-                    )
+                    && !matches!(check, Some(LastCheck::Download { .. }))
                     && let Some(authentication) = &request_identity
                     && let Err(error) = state.board.still_valid(authentication).await
                 {
@@ -626,22 +625,12 @@ async fn guard(
                 // credential and redaction checks, with no await before the
                 // hand-off. A failed check replaces the response, which then
                 // gets the headers below.
-                let mut check = response.extensions().get::<LastCheck>().cloned();
                 if let Some(gate) = &state.egress
                     && gate.drops_check()
                 {
                     check = None;
                 }
-                let released = matches!(
-                    check,
-                    Some(
-                        LastCheck::Hosted { .. }
-                            | LastCheck::Download {
-                                membership: Some(_),
-                                ..
-                            }
-                    )
-                );
+                let released = check.as_ref().is_some_and(LastCheck::is_hosted);
                 let check =
                     check.filter(|check| hosted || !matches!(check, LastCheck::Hosted { .. }));
                 if hosted && (api || mcp) && !sse && !released {
@@ -997,18 +986,28 @@ enum ReplyKind {
 }
 
 impl LastCheck {
-    /// The check of a reply with no board data.
-    const fn global() -> Self {
-        Self::Hosted {
-            kind: ReplyKind::Global,
-            deadline: None,
-            noted: None,
-            visibility: None,
-            own: None,
+    fn global() -> Self {
+        Self::hosted_or(true, None, ReplyKind::Global, None, Self::Credential)
+    }
+
+    const fn deadline(&self) -> Option<tokio::time::Instant> {
+        match self {
+            Self::Hosted { deadline, .. } => *deadline,
+            _ => None,
         }
     }
 
-    /// The check of a `hosted` caller's reply of `kind`, else `fallback`.
+    const fn is_hosted(&self) -> bool {
+        matches!(
+            self,
+            Self::Hosted { .. }
+                | Self::Download {
+                    membership: Some(_),
+                    ..
+                }
+        )
+    }
+
     fn hosted_or(
         hosted: bool,
         visibility: Option<&Arc<board_store::ReadWatch>>,
@@ -1061,14 +1060,7 @@ async fn last_check<'a>(
     identity: Option<&'a Authenticated>,
     check: LastCheck,
 ) -> Result<Handoff<'a>, ApiError> {
-    if matches!(
-        check,
-        LastCheck::Hosted { .. }
-            | LastCheck::Download {
-                membership: Some(_),
-                ..
-            }
-    ) {
+    if check.is_hosted() {
         return hosted_last_check(state, identity, check).await;
     }
     let store = state.board.store();
@@ -1172,18 +1164,15 @@ async fn hosted_last_check<'a>(
     identity: Option<&'a Authenticated>,
     check: LastCheck,
 ) -> Result<Handoff<'a>, ApiError> {
-    let mut deadline = release_deadline();
+    let deadline = check.deadline().unwrap_or_else(release_deadline);
     let (kind, noted, watches, own) = match &check {
         LastCheck::Hosted {
             kind,
-            deadline: by,
             noted,
             visibility,
             own,
-        } => {
-            deadline = by.unwrap_or(deadline);
-            (*kind, *noted, visibility.iter().cloned().collect(), *own)
-        }
+            ..
+        } => (*kind, *noted, visibility.iter().cloned().collect(), *own),
         LastCheck::Download {
             membership: Some(grant),
             ..
@@ -1192,14 +1181,10 @@ async fn hosted_last_check<'a>(
                 identity.ok_or_else(|| ApiError::unauthorized("an agent token is required"))?;
             let checked = check_download_grant(state, auth, grant, deadline);
             let checked = tokio::time::timeout_at(deadline, checked).await;
-            // A busy grant answers a confirmed refusal or expiry first.
-            checked
+            let watches = checked
                 .unwrap_or_else(|_| Err(download_grant_busy()))
-                .map_err(|error| match credential_answers(&check, identity).0 {
-                    Some(refusal) if error == download_grant_busy() => refusal,
-                    _ => error,
-                })?;
-            let watches = grant.watches().ok_or_else(download_grant_busy)?;
+                .and_then(|()| grant.watches().ok_or_else(download_grant_busy))
+                .map_err(|error| credential_answers(&check, identity).0.unwrap_or(error))?;
             (ReplyKind::Download, None, watches.to_vec(), None)
         }
         _ => return Ok(None),
@@ -1228,8 +1213,6 @@ async fn hosted_last_check<'a>(
     hosted_answer(release.await, kind)
 }
 
-/// The answer to a hosted release decision for a reply of `kind`, in the
-/// order of ARCHITECTURE §5 "Hosted release decision".
 fn hosted_answer(release: ReleaseDecision<'_>, kind: ReplyKind) -> Result<Handoff<'_>, ApiError> {
     use {ReleaseDecision as D, ReplyKind as K};
     let refused = |error: &ApiError| error.code == board_protocol::ErrorCode::Unauthorized;
@@ -1288,7 +1271,6 @@ async fn bounded_read(hosted: bool, read: impl Future<Output = Response>) -> Res
     response
 }
 
-/// The outcome of [`verify_before_release`].
 enum ReleaseDecision<'a> {
     /// The reply or chunk may leave, with the credential decision when the
     /// check took it. No await may come between this and the hand-off.
@@ -1305,14 +1287,6 @@ enum ReleaseDecision<'a> {
     DeadlineExceeded,
 }
 
-/// The one release-time check of every hosted reply, replay and download
-/// chunk, bounded by one absolute `deadline`. It waits for a pending end of
-/// a `visibility` watch (an end by the reply's `own` commit alone does not
-/// count) and (with `settle_redactions`) for a pending delete
-/// after `noted`, takes the credential decision of `lock`, and ends with
-/// synchronous checks: no await between an `Allow` and the hand-off. A
-/// rollback seen at those checks runs the loop again. The deadline is read
-/// again after each wait, so a wait that ends past it never allows.
 async fn verify_before_release<'a>(
     store: &dyn board_store::Store,
     (visibility, own): (&[&board_store::ReadWatch], Option<board_core::Seq>),
@@ -1721,14 +1695,15 @@ async fn dispatch_rpc(
         }
         runs += 1;
         if runs == RPC_REDACTION_RUNS {
-            return api_error(if mutates {
+            let error = if mutates {
                 board_daemon::board::stored_result_gone()
             } else {
                 ApiError::unavailable(
                     "a delete committed while the reply was prepared; send the request again",
                     true,
                 )
-            });
+            };
+            break (Err(error), reload.and(last));
         }
         let settled = board_daemon::hub::settled_generation(store.as_ref());
         if hosted && mutates {
@@ -2874,32 +2849,22 @@ pub mod test_support {
         answer.is_ok() && lock.try_decide().is_none()
     }
 
-    /// The path of every route, with whether it is an SSE stream.
     pub fn route_paths() -> Vec<(&'static str, bool)> {
         let sse = [super::PATH_EVENTS, super::PATH_INBOX_EVENTS];
         let routes = super::routes().map(|(path, _)| (path, sse.contains(&path)));
         routes.to_vec()
     }
 
-    /// The answer to the release decision of a read, or a keyed replay with
-    /// `replay`, noted at `noted` with no watch.
     pub async fn release_answer(
         store: &dyn board_store::Store,
         noted: u64,
         replay: bool,
         credential: impl Fn() -> (Option<super::ApiError>, Option<super::ApiError>),
     ) -> Result<(), super::ApiError> {
-        let deadline = tokio::time::Instant::now() + super::HOSTED_DECISION_BUDGET;
+        let by = super::release_deadline();
         let noted = Some(noted);
-        let decision = super::verify_before_release(
-            store,
-            (&[], None),
-            noted,
-            None,
-            true,
-            credential,
-            deadline,
-        );
+        let decision =
+            super::verify_before_release(store, (&[], None), noted, None, true, credential, by);
         let kind = if replay {
             super::ReplyKind::KeyedReplay
         } else {

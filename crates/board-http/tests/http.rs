@@ -7220,8 +7220,6 @@ async fn download_during<T>(
     Ok((first, total, value))
 }
 
-/// A gated hosted harness, a reader member of `granted` and `other`, and
-/// the reader's token.
 async fn start_hosted_guard()
 -> TestResult<(Harness, Arc<board_http::test_support::EgressGate>, String)> {
     let (gate, _queued) = board_http::test_support::EgressGate::new();
@@ -7241,9 +7239,6 @@ type WriterHold = (
     Duration,
 );
 
-/// Runs `reply` while the request guard holds the next authenticated
-/// response, and sends the local administrator's `change` in the hold.
-/// Returns the reply and the status of `change`.
 async fn at_guard<T>(
     h: &Harness,
     gate: &board_http::test_support::EgressGate,
@@ -7520,6 +7515,20 @@ async fn hosted_read_retries_share_the_release_deadline() -> TestResult {
 }
 
 #[tokio::test]
+async fn expired_hosted_read_skips_the_unread_lookup() -> TestResult {
+    let (h, gate, token) = start_hosted_guard().await?;
+    let _hold = gate.hold_next_dispatched();
+    gate.fail_next_unread();
+    let request = json!({"method":"get_item","params":{"item":"granted#1"}});
+    let (status, _) = h.rpc_as(true, Some(&token), request).await?;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    let next = h.uds(get("/api/v1/hello")?).await?;
+    assert_eq!(next.status(), StatusCode::OK);
+    assert!(!next.headers().contains_key("x-board-unread"));
+    h.finish().await
+}
+
+#[tokio::test]
 async fn hosted_named_reads_ignore_unrelated_changes() -> TestResult {
     let (h, gate, token) = start_hosted_guard().await?;
     let item = h
@@ -7609,6 +7618,26 @@ async fn hosted_replies_wait_for_a_credential_decision() -> TestResult {
         json!({"method":"mark_read","params":{"all":true},"meta":{"idempotency_key":"lock"}});
     let send = |request| h.rpc_as(true, Some(&token), request);
     assert_eq!(send(mark.clone()).await?.0, StatusCode::OK);
+    let mut hold = gate.hold_next_dispatched();
+    let exhaust = async {
+        for run in 1..=3 {
+            let (held, release) = hold;
+            tokio::time::timeout(Duration::from_secs(10), held).await??;
+            board_store_sqlite::test_support::advance_redaction_generation(&h.sqlite);
+            if run == 3 {
+                tokio::time::sleep(Duration::from_millis(5100)).await;
+                break;
+            }
+            hold = gate.hold_next_dispatched();
+            drop(release);
+        }
+        TestResult::Ok(())
+    };
+    let (replay, ended) = tokio::join!(send(mark.clone()), exhaust);
+    ended?;
+    let error = &replay?.1["error"];
+    assert_eq!(error["details"]["read_first"], true);
+    assert!(error["message"].to_string().contains("in time"));
     let busy = StatusCode::SERVICE_UNAVAILABLE;
     for (request, early, pause, expected) in [
         (mark, true, 6_000, busy),
@@ -7790,12 +7819,27 @@ async fn hosted_download_release_checks_visibility_within_its_deadline() -> Test
         let sent = body_len(&mut response.into_body(), Duration::from_secs(10)).await?;
         assert_eq!(sent == 256 * 1024, refuse, "refuse={refuse}: {sent} bytes");
     }
+    let agent = "downloader";
+    let (_, token) = h.fixture_agent(agent).await?;
+    h.fixture_membership("add_member", "granted", agent).await?;
+    let bearer = format!("Bearer {token}");
+    let auth = [("Authorization", bearer.as_str())];
+    let (held, release) = gate.hold_next_guard();
+    let end = async {
+        tokio::time::timeout(Duration::from_secs(10), held).await??;
+        h.fixture_membership("remove_member", "granted", agent)
+            .await?;
+        let rotate = json!({"method":"rotate_agent_token","params":{"agent":agent}});
+        h.fixture_admin(rotate).await?;
+        drop(release);
+        TestResult::Ok(())
+    };
+    let (reply, ended) = tokio::join!(h.tcp(&path, &auth), end);
+    ended?;
+    assert_eq!(reply?.status(), StatusCode::UNAUTHORIZED);
     h.finish().await
 }
 
-/// Every route of the router: a hosted reply of each non-SSE route leaves
-/// through a release check, and one whose check is taken off fails closed.
-/// A hosted `/mcp` call is refused.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn every_hosted_reply_leaves_through_its_release_check() -> TestResult {
     use board_protocol::wiki::{PATH_WIKI_PAGES, PATH_WIKI_READ, PATH_WIKI_WRITE};
