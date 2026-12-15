@@ -4428,6 +4428,17 @@ impl Store for SqliteStore {
         })
         .await
     }
+    async fn scope_inbox_items(
+        &self,
+        agent: AgentId,
+        mut messages: Vec<board_core::MessageSummary>,
+    ) -> Result<Vec<board_core::MessageSummary>> {
+        self.read(move |conn, _| {
+            crate::delivery::scope_inbox_names(conn, &mut messages, agent)?;
+            Ok(messages)
+        })
+        .await
+    }
     async fn delivery_batch(
         &self,
         channel: &str,

@@ -8040,6 +8040,384 @@ async fn hosted_mcp_inbox_wait_match_refuses_a_move_of_its_item_before_the_item_
     Ok(())
 }
 
+/// A hosted inbox with a subscriber notice about a new task and a direct
+/// message about the same task with a subject. Returns the task's id and
+/// the inbox cursor from before both.
+async fn hosted_inbox_about_task(h: &Harness, token: &str) -> TestResult<(Value, Value)> {
+    h.create_fixture_board("hidden").await?;
+    let list = json!({"method":"list_inbox","params":{}});
+    let before = h.rpc_as(true, Some(token), list).await?.1["result"]["cursor"].clone();
+    let task = json!({"kind":"task","board":"granted","title":"Secret title",
+        "subscribers":["event-reader"]});
+    let item = h.fixture_rpc("create_item", task).await?["result"]["item"]["id"].clone();
+    let direct = json!({"recipients":["event-reader"],"subject":"Hand written",
+        "body":"about","about":item});
+    h.fixture_rpc("send_message", direct).await?;
+    Ok((item, before))
+}
+
+/// Ends the caller's read access to the task of
+/// [`hosted_inbox_about_task`]: the task moves to a board without a grant,
+/// or the grant on its board ends.
+async fn end_hosted_inbox_access(h: &Harness, item: &Value, moved: bool) -> TestResult {
+    if moved {
+        let to_board = json!({"item":item,"to_board":"hidden"});
+        h.fixture_rpc("move_item_board", to_board).await?;
+        // The move can join the task's subscriber to the new board.
+        let leave = json!({"method":"remove_member","params":{"board":"hidden",
+            "agent":"event-reader"}});
+        h.rpc_as(false, None, leave).await?;
+        return Ok(());
+    }
+    h.fixture_membership("remove_member", "granted", "event-reader")
+        .await
+}
+
+/// The notice and the direct message of [`hosted_inbox_about_task`].
+fn notice_and_direct(rows: &[Value]) -> TestResult<(&Value, &Value)> {
+    let find = |kind: &str, topic: Option<&str>| {
+        let row = rows
+            .iter()
+            .find(|row| row["kind"] == kind && row["topic"].as_str() == topic);
+        row.ok_or("missing inbox row")
+    };
+    Ok((
+        find("notification", Some("subscribe"))?,
+        find("direct", None)?,
+    ))
+}
+
+/// Whether `message` names the task or its board by reference or by title.
+fn shows_task(message: &Value) -> bool {
+    message["ref"]["item"].is_string()
+        || message["ref"]["board"].is_string()
+        || message.to_string().contains("Secret title")
+}
+
+/// The rows show the task with its subjects while the caller reads its
+/// board.
+fn assert_task_shown(rows: &[Value], item: &Value) -> TestResult {
+    let (notice, direct) = notice_and_direct(rows)?;
+    for row in [notice, direct] {
+        assert_eq!(row["ref"]["item"], *item, "{row}");
+        assert!(row["ref"]["board"].is_string(), "{row}");
+    }
+    let subject = notice["subject"].as_str().ok_or("no notice subject")?;
+    assert!(subject.contains("Secret title"), "{subject}");
+    assert_eq!(direct["subject"], "Hand written");
+    Ok(())
+}
+
+/// After the access ended, the rows give neither a reference nor the
+/// generated subject; the subject of the direct message stays.
+fn assert_task_hidden(rows: &[Value]) -> TestResult {
+    let (notice, direct) = notice_and_direct(rows)?;
+    for row in [notice, direct] {
+        assert!(!shows_task(row), "{row}");
+    }
+    assert!(notice.get("subject").is_none(), "{notice}");
+    assert_eq!(direct["subject"], "Hand written");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_list_inbox_hides_a_task_after_a_move_or_a_grant_end() -> TestResult {
+    for moved in [true, false] {
+        let (h, _gate, token) = start_hosted_guard().await?;
+        let (item, _) = hosted_inbox_about_task(&h, &token).await?;
+        let list = json!({"method":"list_inbox","params":{}});
+        let rows = |reply: Value| reply["result"]["items"].as_array().cloned();
+        let shown = rows(h.rpc_as(true, Some(&token), list.clone()).await?.1);
+        let shown = shown.ok_or("no items")?;
+        assert_task_shown(&shown, &item)?;
+        end_hosted_inbox_access(&h, &item, moved).await?;
+        let hidden = rows(h.rpc_as(true, Some(&token), list).await?.1);
+        let hidden = hidden.ok_or("no items")?;
+        let listed = |id: &Value| hidden.iter().any(|row| row["id"] == *id);
+        assert!(
+            shown.iter().all(|row| listed(&row["id"])),
+            "blanking keeps every row"
+        );
+        assert_task_hidden(&hidden)?;
+        h.finish().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_inbox_stream_hides_a_task_after_a_move_or_a_grant_end() -> TestResult {
+    for moved in [true, false] {
+        let (h, _gate, token) = start_hosted_guard().await?;
+        let (item, before) = hosted_inbox_about_task(&h, &token).await?;
+        end_hosted_inbox_access(&h, &item, moved).await?;
+        let path = format!(
+            "/api/v1/inbox/events?after={}",
+            before.as_str().ok_or("cursor")?
+        );
+        let bearer = format!("Bearer {token}");
+        let response = h.tcp(&path, &[("Authorization", &bearer)]).await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut body = response.into_body();
+        let mut parser = SseParser::new();
+        // The two stored messages replay, then a live message arrives.
+        let rows = inbox_stream_messages(&mut body, &mut parser, |rows| rows.len() >= 2).await?;
+        assert_task_hidden(&rows)?;
+        let live = json!({"recipients":["event-reader"],"subject":"Live","body":"about",
+            "about":item});
+        h.fixture_rpc("send_message", live).await?;
+        let rows = inbox_stream_messages(&mut body, &mut parser, |rows| {
+            rows.iter().any(|row| row["subject"] == "Live")
+        })
+        .await?;
+        let live = rows.iter().find(|row| row["subject"] == "Live");
+        assert!(!shows_task(live.ok_or("no live message")?), "{rows:?}");
+        drop(body);
+        h.finish().await?;
+    }
+    Ok(())
+}
+
+/// `read_messages` (a first run and a keyed replay) and `inbox_after` give
+/// no item names of a task after a move or a grant end, and keep the
+/// subject of the direct message.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_read_messages_and_inbox_after_hide_a_task_after_a_move_or_a_grant_end() -> TestResult
+{
+    // The checks cover the item names, not the body text.
+    let names_task = |row: &Value| {
+        row["ref"]["item"].is_string()
+            || row["ref"]["board"].is_string()
+            || row["subject"]
+                .as_str()
+                .is_some_and(|s| s.contains("Secret title"))
+    };
+    for moved in [true, false] {
+        let (h, _gate, token) = start_hosted_guard().await?;
+        let (item, before) = hosted_inbox_about_task(&h, &token).await?;
+        let list = json!({"method":"list_inbox","params":{}});
+        let listed = h.rpc_as(true, Some(&token), list).await?.1;
+        let ids: Vec<Value> = listed["result"]["items"]
+            .as_array()
+            .ok_or("items")?
+            .iter()
+            .map(|row| row["id"].clone())
+            .collect();
+        let read = json!({"method":"read_messages","params":{"ids":ids}});
+        let mut keyed = read.clone();
+        keyed["meta"] = json!({"idempotency_key":"hidden-read"});
+        let first = h.rpc_as(true, Some(&token), keyed.clone()).await?.1;
+        let shown = first["result"]["messages"].as_array().ok_or("messages")?;
+        assert!(
+            shown.iter().any(|row| row["ref"]["item"] == item),
+            "{first}"
+        );
+        end_hosted_inbox_access(&h, &item, moved).await?;
+        let replay = h.rpc_as(true, Some(&token), keyed).await?.1;
+        assert_eq!(replay["result"]["replayed"], true, "{moved}: {replay}");
+        let fresh = h.rpc_as(true, Some(&token), read).await?.1;
+        for reply in [&replay, &fresh] {
+            let rows = reply["result"]["messages"].as_array().ok_or("messages")?;
+            assert_eq!(rows.len(), ids.len(), "{moved}: {reply}");
+            let (notice, direct) = notice_and_direct(rows)?;
+            assert!(
+                !names_task(notice) && !names_task(direct),
+                "{moved}: {reply}"
+            );
+            assert_eq!(direct["subject"], "Hand written", "{moved}");
+        }
+        let after = json!({"method":"inbox_after","params":{"after":before}});
+        let batch = h.rpc_as(true, Some(&token), after).await?.1;
+        let events = batch["result"]["events"].as_array().ok_or("events")?;
+        let messages: Vec<Value> = events
+            .iter()
+            .filter(|event| event["kind"] == "message_received")
+            .map(|event| event["data"]["message"].clone())
+            .collect();
+        let (notice, direct) = notice_and_direct(&messages)?;
+        assert!(
+            !names_task(notice) && !names_task(direct),
+            "{moved}: {batch}"
+        );
+        assert_eq!(direct["subject"], "Hand written", "{moved}");
+        h.finish().await?;
+    }
+    Ok(())
+}
+
+/// `inbox_hook` gives no item names of a task after a move or a grant end,
+/// and keeps the subject of the direct message.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_inbox_hook_hides_a_task_after_a_move_or_a_grant_end() -> TestResult {
+    // The checks cover the item names, not the body text.
+    let names_task =
+        |row: &Value| row["ref"]["item"].is_string() || row["ref"]["board"].is_string();
+    for moved in [true, false] {
+        let (h, _gate, token) = start_hosted_guard().await?;
+        let (item, _) = hosted_inbox_about_task(&h, &token).await?;
+        let hook = json!({"method":"inbox_hook","params":{"session":"s","limit":20}});
+        let rows = |reply: &Value| reply["result"]["messages"].as_array().cloned();
+        let shown = h.rpc_as(true, Some(&token), hook.clone()).await?.1;
+        assert_task_shown(&rows(&shown).ok_or("messages")?, &item)?;
+        end_hosted_inbox_access(&h, &item, moved).await?;
+        let hidden = h.rpc_as(true, Some(&token), hook).await?.1;
+        let hidden = rows(&hidden).ok_or("messages")?;
+        let (notice, direct) = notice_and_direct(&hidden)?;
+        assert!(
+            !names_task(notice) && !names_task(direct),
+            "{moved}: {hidden:?}"
+        );
+        assert!(notice.get("subject").is_none(), "{moved}: {notice}");
+        assert_eq!(direct["subject"], "Hand written", "{moved}");
+        h.finish().await?;
+    }
+    Ok(())
+}
+
+/// The messages of the next `message_received` events of an inbox stream,
+/// until `done` accepts them.
+async fn inbox_stream_messages(
+    body: &mut Incoming,
+    parser: &mut SseParser,
+    done: impl Fn(&[Value]) -> bool,
+) -> TestResult<Vec<Value>> {
+    let mut messages = Vec::new();
+    let read = async {
+        while !done(&messages) {
+            let frame = body.frame().await.ok_or("the inbox stream ended")??;
+            let Ok(bytes) = frame.into_data() else {
+                continue;
+            };
+            for event in parser.feed(&bytes) {
+                let data: Value = serde_json::from_str(&event.data)?;
+                messages.push(data["data"]["message"].clone());
+            }
+        }
+        TestResult::Ok(())
+    };
+    tokio::time::timeout(Duration::from_secs(5), read).await??;
+    Ok(messages)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_mcp_inbox_wait_hides_a_task_after_a_move_or_a_grant_end() -> TestResult {
+    // The stream matches with `after`; the scan of unread messages without.
+    for (moved, with_after) in [(true, true), (false, true), (true, false), (false, false)] {
+        let (h, _gate, token) = start_hosted_guard().await?;
+        let (item, before) = hosted_inbox_about_task(&h, &token).await?;
+        let mut params = json!({"topic":"subscribe","timeout_secs":5});
+        if with_after {
+            params["after"] = before;
+        }
+        let wait = mcp_call(1, "board_inbox_wait", &params);
+        let shown = h.mcp(true, Some(&token), &wait).await?;
+        assert_eq!(shown.tool_ok()["message"]["ref"]["item"], item);
+        end_hosted_inbox_access(&h, &item, moved).await?;
+        let reply = h.mcp(true, Some(&token), &wait).await?;
+        let found = reply.tool_ok();
+        assert_eq!(found["matched"], true, "{moved} {with_after}: {found}");
+        let message = &found["message"];
+        assert!(
+            message.get("subject").is_none(),
+            "{moved} {with_after}: {message}"
+        );
+        assert!(!shows_task(message), "{moved} {with_after}: {message}");
+        if with_after {
+            // The next message, after the first, is the direct message.
+            let after = json!({"after":found["cursor"],"timeout_secs":5});
+            let wait = mcp_call(1, "board_inbox_wait", &after);
+            let next = h.mcp(true, Some(&token), &wait).await?;
+            let message = &next.tool_ok()["message"];
+            assert_eq!(message["subject"], "Hand written", "{moved}: {message}");
+            assert!(!shows_task(message), "{moved}: {message}");
+        }
+        h.finish().await?;
+    }
+    Ok(())
+}
+
+/// The filters match the stored message: a task that moved to a board
+/// without a grant matches the board filter of its stored board, and the
+/// message that the wait returns names neither.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_mcp_inbox_wait_scan_matches_the_stored_board_of_a_moved_task() -> TestResult {
+    let (h, _gate, token) = start_hosted_guard().await?;
+    let (item, _) = hosted_inbox_about_task(&h, &token).await?;
+    end_hosted_inbox_access(&h, &item, true).await?;
+    let params = json!({"topic":"subscribe","board":"granted","timeout_secs":2});
+    let wait = mcp_call(1, "board_inbox_wait", &params);
+    let reply = h.mcp(true, Some(&token), &wait).await?;
+    let found = reply.tool_ok();
+    assert_eq!(found["matched"], true, "{found}");
+    let message = &found["message"];
+    assert!(message.get("subject").is_none(), "{message}");
+    assert!(!shows_task(message), "{message}");
+    h.finish().await
+}
+
+/// An `about` subscription matches the stored item: after the task became
+/// unreadable, its message comes without the item names.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_mcp_inbox_event_about_matches_the_stored_item_of_a_hidden_task() -> TestResult {
+    for moved in [true, false] {
+        let (h, _gate, token) = start_hosted_guard().await?;
+        let (item, _) = hosted_inbox_about_task(&h, &token).await?;
+        let poll = |cursor: Value| {
+            let params = json!({"name":"fleet_board.inbox_message",
+                "arguments":{"about":item},"cursor":cursor});
+            mcp_events(1, "events/poll", &params)
+        };
+        let start = h.mcp(true, Some(&token), &poll(Value::Null)).await?;
+        let cursor = start.rpc_ok()["cursor"].clone();
+        let live = json!({"recipients":["event-reader"],"subject":"Live","body":"about",
+            "about":item});
+        h.fixture_rpc("send_message", live).await?;
+        end_hosted_inbox_access(&h, &item, moved).await?;
+        let got = h.mcp(true, Some(&token), &poll(cursor)).await?;
+        let events = got.rpc_ok()["events"].as_array().ok_or("events")?.clone();
+        // The message, and for a move the notice of the move.
+        let live = events
+            .iter()
+            .find(|event| event["data"]["subject"] == "Live");
+        assert!(live.is_some(), "{moved}: {} events", events.len());
+        for event in &events {
+            assert!(!shows_task(&event["data"]), "{moved}: {}", event["data"]);
+        }
+        h.finish().await?;
+    }
+    Ok(())
+}
+
+/// A page of matching messages about one task is scoped in one store read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_mcp_inbox_event_page_scopes_its_messages_in_one_read() -> TestResult {
+    let (h, _gate, token) = start_hosted_guard().await?;
+    let (item, _) = hosted_inbox_about_task(&h, &token).await?;
+    let poll = |cursor: Value| {
+        let params = json!({"name":"fleet_board.inbox_message",
+            "arguments":{"about":item},"cursor":cursor});
+        mcp_events(1, "events/poll", &params)
+    };
+    let start = h.mcp(true, Some(&token), &poll(Value::Null)).await?;
+    let cursor = start.rpc_ok()["cursor"].clone();
+    for n in 0..4 {
+        let body = format!("about {n}");
+        let direct = json!({"recipients":["event-reader"],"body":body,"about":item});
+        h.fixture_rpc("send_message", direct).await?;
+    }
+    let before = board_daemon::test_support::scope_inbox_reads(&h.board);
+    let got = h.mcp(true, Some(&token), &poll(cursor)).await?;
+    let reads = board_daemon::test_support::scope_inbox_reads(&h.board) - before;
+    let events = got.rpc_ok()["events"].as_array().ok_or("events")?.clone();
+    assert_eq!(events.len(), 4, "{}", got.body);
+    assert_eq!(
+        reads,
+        1,
+        "scoping reads for one page of {} events",
+        events.len()
+    );
+    h.finish().await
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hosted_mcp_inbox_wait_stream_match_ignores_an_unrelated_move_that_commits_first()
 -> TestResult {

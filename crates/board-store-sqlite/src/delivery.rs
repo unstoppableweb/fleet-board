@@ -463,6 +463,40 @@ fn scope_item_names_checked(
     Ok(())
 }
 
+/// Sets the item names of hosted inbox messages from the current state for
+/// `member`. A message that references an item keeps its item and board
+/// reference when `member` holds a grant on the item's current board.
+/// Otherwise both references are cleared, and so is the subject of a
+/// message that is not a direct message, because the board built that
+/// subject from the item.
+pub(crate) fn scope_inbox_names(
+    conn: &Connection,
+    messages: &mut [board_core::MessageSummary],
+    member: AgentId,
+) -> Result<()> {
+    let mut readable = std::collections::HashMap::new();
+    for message in messages {
+        let Some(reference) = message.reference.as_mut() else {
+            continue;
+        };
+        let Some(item) = reference.item else {
+            continue;
+        };
+        if let std::collections::hash_map::Entry::Vacant(entry) = readable.entry(item) {
+            let granted = granted_item(conn, item, member).map_err(head_failure_to_store)?;
+            entry.insert(granted.is_some());
+        }
+        if !readable[&item] {
+            reference.item = None;
+            reference.board = None;
+            if message.kind != MessageKind::Direct {
+                message.subject = None;
+            }
+        }
+    }
+    Ok(())
+}
+
 fn enrich_payload(conn: &Connection, payload: &mut DeliveryPayload) -> Result<()> {
     for message in &mut payload.messages {
         if message.sender_name.is_none() {

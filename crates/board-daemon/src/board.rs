@@ -1414,11 +1414,18 @@ impl Board {
         let target = member.map(|_| hosted_write_target(&request.body));
         let dispatch =
             Box::pin(self.dispatch_checked(request, actor, surface, client_session, again));
-        if let Some((member, target)) = member.zip(target) {
+        let mut result = if let Some((member, target)) = member.zip(target) {
             board_store::write_scope::run(member, method, target, dispatch).await
         } else {
             dispatch.await
+        }?;
+        if matches!(
+            method,
+            "list_inbox" | "read_messages" | "inbox_hook" | "inbox_after"
+        ) {
+            self.scope_inbox_result(actor, method, &mut result).await?;
         }
+        Ok(result)
     }
 
     async fn dispatch_checked(

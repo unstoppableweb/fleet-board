@@ -3632,6 +3632,82 @@ async fn scoped_fixture_board(
         .id)
 }
 
+/// The inbox scoping reads each message's item from the item's row: a
+/// message about an item that has no row has no item and board reference, as
+/// has a message about an item on a board without a grant. A direct message
+/// keeps its subject and a board-generated notice does not.
+#[tokio::test]
+async fn inbox_scoping_clears_messages_about_a_missing_item() -> TestResult {
+    use board_store::{SendMessage, Store};
+    let ScopedReadFixture {
+        dir: _dir,
+        store,
+        admin,
+    } = ScopedReadFixture::new().await?;
+    let reader = fixture_actor(&store, "inbox-reader", 12, 10).await?;
+    let reader = reader.id().ok_or("missing reader")?;
+    let board = scoped_fixture_board(&store, &admin, "inbox-scoped").await?;
+    let lookup = board_core::AgentLookup::Id(reader);
+    store.add_member(&admin, board, lookup, None).await?;
+    let item = store
+        .create_item(&admin, task_input(board, "Present title")?, None)
+        .await?
+        .value
+        .item
+        .id;
+    let direct = SendMessage {
+        recipients: vec![reader],
+        subject: Some(board_core::MessageSubject::parse("Written subject")?),
+        body: board_core::MessageBody::parse("about")?,
+        reference: Some(board_core::MessageRef {
+            board: Some(board),
+            item: Some(item),
+            ..board_core::MessageRef::default()
+        }),
+        urgent: false,
+    };
+    store.send_message(&admin, direct).await?;
+    let page = store
+        .list_inbox(
+            reader,
+            board_store::InboxFilter::default(),
+            board_core::PageRequest::first(),
+        )
+        .await?;
+    let mut rows: Vec<_> = page
+        .items
+        .iter()
+        .map(board_core::MessageSummary::from)
+        .collect();
+    let row = rows
+        .iter()
+        .find(|row| row.kind == board_core::MessageKind::Direct)
+        .cloned()
+        .ok_or("missing direct message")?;
+    let scoped = store.scope_inbox_items(reader, vec![row.clone()]).await?;
+    assert_eq!(scoped, std::slice::from_ref(&row), "an item with a grant");
+
+    let mut missing = row.clone();
+    if let Some(reference) = missing.reference.as_mut() {
+        reference.item = Some(board_core::ItemId::Task(board_core::TaskId::new()));
+    }
+    let mut notice = missing.clone();
+    notice.kind = board_core::MessageKind::Notification;
+    rows = store
+        .scope_inbox_items(reader, vec![missing, notice])
+        .await?;
+    for row in &rows {
+        let reference = row.reference.as_ref().ok_or("missing reference")?;
+        assert!(
+            reference.item.is_none() && reference.board.is_none(),
+            "{row:?}"
+        );
+    }
+    assert_eq!(rows[0].subject, row.subject, "a direct message");
+    assert!(rows[1].subject.is_none(), "a notice");
+    Ok(())
+}
+
 #[tokio::test]
 async fn hosted_activation_preserves_only_memberships_left_after_audit() -> TestResult {
     let ScopedReadFixture { dir, store, admin } = ScopedReadFixture::new().await?;

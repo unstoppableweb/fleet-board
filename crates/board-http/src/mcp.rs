@@ -1713,7 +1713,11 @@ impl HttpBackend {
         filters: &InboxFilters,
     ) -> Result<(Option<MessageSummary>, Cursor), ApiError> {
         self.calls.floor.store(u64::MAX, Ordering::Relaxed);
-        let mut page = self.read::<ListInboxMethod>(filters.params(None)).await?;
+        // The filters match the stored messages: the caller scopes the one
+        // that it returns.
+        let mut page = self
+            .stored_inbox(self.read::<ListInboxMethod>(filters.params(None)))
+            .await?;
         let cursor = page.cursor;
         loop {
             if let Some(message) = page
@@ -1727,7 +1731,7 @@ impl HttpBackend {
                 return Ok((None, cursor));
             };
             page = self
-                .read::<ListInboxMethod>(filters.params(Some(next)))
+                .stored_inbox(self.read::<ListInboxMethod>(filters.params(Some(next))))
                 .await?;
         }
     }
@@ -2343,6 +2347,28 @@ impl Backend for HttpBackend {
         Ok(())
     }
 
+    fn stored_inbox<T: Send>(
+        &self,
+        read: impl Future<Output = T> + Send,
+    ) -> impl Future<Output = T> + Send {
+        Board::with_stored_inbox(read)
+    }
+
+    async fn scope_inbox_messages(
+        &self,
+        messages: Vec<MessageSummary>,
+    ) -> Result<Vec<MessageSummary>, ApiError> {
+        let actor = self.auth.actor();
+        let scope = self.board.scope_inbox_summaries(&actor, messages);
+        // A poll's reads end at the reply's deadline, as in `call`.
+        if self.hosted && !self.hosted_stream {
+            return tokio::time::timeout_at(self.calls.deadline(), scope)
+                .await
+                .map_err(|_| ApiError::unavailable("the read ran out of time", true))?;
+        }
+        scope.await
+    }
+
     async fn call(
         &self,
         body: RequestBody,
@@ -2455,7 +2481,7 @@ impl Backend for HttpBackend {
                 let scope = VisibilityScope::grants(self.auth.agent.id, &[]);
                 visibility = self.hosted_watch(&scope).await?;
             }
-            let matched = self.inbox_match(filter).await?;
+            let mut matched = self.inbox_match(filter).await?;
             // The release decision watches the matched message's item.
             let item = matched.message.reference.as_ref().and_then(|r| r.item);
             let mut item_watch = None;
@@ -2466,6 +2492,13 @@ impl Backend for HttpBackend {
                 let items = board_store::ItemVisibility::Items(vec![item]);
                 let scope = VisibilityScope::hosted(self.auth.agent.id, vec![], items);
                 item_watch = self.hosted_watch(&scope).await?;
+            }
+            // The message gives its item names for the caller's current
+            // grants, read after the item watch registered.
+            if self.hosted {
+                let actor = self.auth.actor();
+                let message = matched.message;
+                matched.message = self.board.scope_inbox_summary(&actor, message).await?;
             }
             Ok((visibility, matched, item_watch))
         };
