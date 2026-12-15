@@ -13,7 +13,8 @@ Commands are noun then verb. Global options may appear before or after subcomman
   owner's name, the CLI exits 7 and skips the command RPC.
 - `BOARD_REQUIRE_TOKEN_ENV=1` disables reading `$BOARD_HOME/agents/*.token`
   files, including for `board web`. Commands that need an agent credential
-  exit 7 if `BOARD_AGENT_TOKEN` is absent or empty.
+  exit 7 if `BOARD_AGENT_TOKEN` is absent or empty. On either credential error,
+  `board inbox hook` exits 0 silently without fetching messages.
 - `FLEET_SESSION_ID`: when set to a valid session identifier (1 to 256 ASCII bytes from `[A-Za-z0-9_.-]`, excluding token-shaped values), sent as `Board-Session` and recorded as `client_session` on emitted events and comments.
 - `-b B` / `--board B` / `BOARD_SLUG`: board ID or slug. Repeat to select several boards for watch; other commands use the last board.
 - `--idempotency-key KEY` / `BOARD_IDEMPOTENCY_KEY`: safely retry a mutation; retain the same parameters. The daemon scopes this to the authenticated agent and keeps keys for seven days.
