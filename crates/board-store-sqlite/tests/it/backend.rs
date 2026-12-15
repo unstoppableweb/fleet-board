@@ -3826,6 +3826,97 @@ async fn item_watches_read_board_members_once_per_board() -> TestResult {
     Ok(())
 }
 
+/// A write-reply watch skips the move of an item off a board that its agent
+/// does not read. A failed board member read, alone or among the reads of
+/// one batch for that board, keeps the move: the keys of the moved items
+/// end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_member_read_ends_the_keys_of_a_write_reply_watch() -> TestResult {
+    use board_store::{ItemVisibility::WriteReply, VisibilityScope, WriteDependency::Item};
+    let fixture = ScopedReadFixture::new().await?;
+    let ScopedReadFixture { store, admin, .. } = fixture;
+    let store = Arc::new(store);
+    let reader = fixture_actor(&store, "reply-reader", 12, 10).await?;
+    let reader = reader.id().ok_or("missing reader")?;
+    let source = scoped_fixture_board(&store, &admin, "reply-source").await?;
+    let target = scoped_fixture_board(&store, &admin, "reply-target").await?;
+    let mut tasks = Vec::new();
+    for title in ["Read", "Failed read", "First of batch", "Second of batch"] {
+        let input = task_input(source, title)?;
+        tasks.push(store.create_item(&admin, input, None).await?.value.item.id);
+    }
+    let move_off = |item| {
+        let precondition = Precondition::default();
+        store.move_item_board(
+            &admin,
+            item,
+            target,
+            None,
+            None,
+            None,
+            precondition,
+            u64::MAX,
+        )
+    };
+    let reply = store
+        .watch_visibility(VisibilityScope::hosted(reader, vec![], WriteReply))
+        .await?;
+    let key = |index: usize| reply.dependency(Item(tasks[index]));
+
+    move_off(tasks[0]).await?;
+    assert_eq!(test_support::reader_queries(&store), 1, "one read");
+    assert!(key(0).is_open(), "a board that the agent does not read");
+    test_support::fail_next_reader_query(&store);
+    move_off(tasks[1]).await?;
+    assert!(!key(1).is_open(), "a failed read");
+
+    // Two moves from one board in one batch: the first member read fails
+    // and the second succeeds.
+    let (entered, held) = std::sync::mpsc::channel::<()>();
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let gate = Arc::new(std::sync::Mutex::new(Some((entered, released))));
+    test_support::set_commit_probe(
+        &store,
+        Some(Arc::new({
+            let gate = Arc::clone(&gate);
+            move |_, _| {
+                let taken = gate.lock().ok().and_then(|mut slot| slot.take());
+                if let Some((entered, released)) = taken {
+                    let _ = entered.send(());
+                    let _ = released.recv();
+                }
+            }
+        })),
+    );
+    let holder = {
+        let (store, admin) = (Arc::clone(&store), admin.clone());
+        let input = task_input(source, "Holds the writer")?;
+        tokio::spawn(async move { store.create_item(&admin, input, None).await })
+    };
+    tokio::task::spawn_blocking(move || held.recv()).await??;
+    let before = test_support::reader_queries(&store);
+    let queued = async { tokio::join!(move_off(tasks[2]), move_off(tasks[3])) };
+    let mut queued = std::pin::pin!(queued);
+    // One poll sends both moves to the writer queue.
+    std::future::poll_fn(|cx| {
+        assert!(queued.as_mut().poll(cx).is_pending());
+        std::task::Poll::Ready(())
+    })
+    .await;
+    test_support::fail_next_reader_query(&store);
+    release.send(())?;
+    holder.await??;
+    let (first, second) = queued.await;
+    test_support::set_commit_probe(&store, None);
+    first?;
+    second?;
+    let reads = test_support::reader_queries(&store) - before;
+    assert_eq!(reads, 2, "one read for each move of the batch");
+    assert!(!key(2).is_open(), "the move of the failed read");
+    assert!(!key(3).is_open(), "the move after the failed read");
+    Ok(())
+}
+
 /// A watch that registers while the writer reads board members, with no
 /// watch lock held, ends with the item change of that batch.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

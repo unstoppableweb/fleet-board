@@ -1277,6 +1277,14 @@ struct Release {
     own: Option<board_core::Seq>,
 }
 
+impl Release {
+    /// Drops the watches and the item-delete flag of the reads so far.
+    fn forget_reads(&mut self) {
+        self.visibility.clear();
+        self.item_deletes_watched = None;
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct Calls {
     replayed: std::sync::atomic::AtomicBool,
@@ -1360,7 +1368,7 @@ impl Calls {
         self.floor.store(u64::MAX, Ordering::Relaxed);
         let mut release = self.release();
         release.deadline = None;
-        release.visibility.clear();
+        release.forget_reads();
     }
 
     /// The generation that the reply's last check compares; `None` for a
@@ -1372,6 +1380,15 @@ impl Calls {
             noted => Some(noted),
         }
     }
+}
+
+/// Whether a restart clears the item-delete flag that an earlier check set.
+#[cfg(feature = "test-support")]
+pub(crate) fn restart_clears_item_deletes() -> bool {
+    let calls = Calls::default();
+    calls.release().item_deletes_watched = Some(true);
+    calls.restart();
+    calls.release().item_deletes_watched.is_none()
 }
 
 /// Clears the reply's data reads when a wait is dropped before it ends
@@ -1598,9 +1615,6 @@ impl HttpBackend {
                 .into_iter()
                 .find(|message| filters.matches(message))
             {
-                // The scan's watches end with the scan. The result keeps the
-                // generation of its reads and gets its own watches.
-                self.calls.release().visibility.clear();
                 return Ok((Some(message), cursor));
             }
             let Some(next) = page.next else {
@@ -2322,22 +2336,24 @@ impl Backend for HttpBackend {
     }
 
     async fn inbox_wait(&self, filter: InboxWaitFilter) -> Result<InboxWaitMatch, ApiError> {
-        let mut visibility = None;
-        if self.hosted {
-            // The agent and its grants for the wait's lifetime: a delete or
-            // a move of an unrelated item does not end the wait.
-            let scope = VisibilityScope::grants(self.auth.agent.id, &[]);
-            visibility = self.hosted_watch(&scope).await?;
-        }
-        let watching = visibility.is_some();
-        // The release decision watches the matched message's item. The
-        // registration is part of the wait, so a deadline or a cancel before
-        // it ends drops the reads of the wait.
+        // The registrations are part of the wait, so a deadline or a cancel
+        // before they end drops the reads of the wait.
         let matching = async {
+            let mut visibility = None;
+            if self.hosted {
+                if let Some(hold) = &self.hold {
+                    hold.at_wait_watch().await;
+                }
+                // The agent and its grants for the wait's lifetime: a delete
+                // or a move of an unrelated item does not end the wait.
+                let scope = VisibilityScope::grants(self.auth.agent.id, &[]);
+                visibility = self.hosted_watch(&scope).await?;
+            }
             let matched = self.inbox_match(filter).await?;
+            // The release decision watches the matched message's item.
             let item = matched.message.reference.as_ref().and_then(|r| r.item);
             let mut item_watch = None;
-            if let Some(item) = item.filter(|_| watching) {
+            if let Some(item) = item.filter(|_| visibility.is_some()) {
                 if let Some(hold) = &self.hold {
                     hold.at_item_watch().await;
                 }
@@ -2345,22 +2361,25 @@ impl Backend for HttpBackend {
                 let scope = VisibilityScope::hosted(self.auth.agent.id, vec![], items);
                 item_watch = self.hosted_watch(&scope).await?;
             }
-            Ok((matched, item_watch))
+            Ok((visibility, matched, item_watch))
         };
-        let result = self.while_valid(matching).await;
         // The watch from before the wait opened guards a matched message. A
         // timeout, a cancel or an error holds no board data: the wait drops
         // the watches of its reads and keeps no watch.
-        match (visibility, result) {
-            (Some(watch), Ok((matched, item_watch))) => {
-                let mut release = self.calls.release();
-                release.kind = Some(ReplyKind::Read);
-                release.visibility.push(watch);
-                release.visibility.extend(item_watch);
-                Ok(matched)
-            }
-            (_, result) => result.map(|(matched, _)| matched),
+        let (visibility, matched, item_watch) = self.while_valid(matching).await?;
+        let Some(watch) = visibility else {
+            return Ok(matched);
+        };
+        let mut release = self.calls.release();
+        release.kind = Some(ReplyKind::Read);
+        // The scan's watches end with the scan when no scan watch ended
+        // before the watch of the matched item registered.
+        if item_watch.is_none() || release.visibility.iter().all(|scan| scan.is_open()) {
+            release.forget_reads();
         }
+        release.visibility.push(watch);
+        release.visibility.extend(item_watch);
+        Ok(matched)
     }
 
     async fn task_wait(
