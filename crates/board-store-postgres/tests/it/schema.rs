@@ -1153,11 +1153,14 @@ fn a_version_six_workspace_upgrades_and_backfills_item_waits() -> TestResult {
         assert_eq!(tables(&mut migrator, schema)?, PORTED);
     }
 
-    let session: Option<String> = migrator
-        .query_one(&format!("SELECT client_session FROM {schema}.events"), &[])
-        .map_err(safe("read the single event"))?
-        .try_get(0)
-        .map_err(safe("read the event session"))?;
+    let event = migrator
+        .query_one(
+            &format!("SELECT client_session, seq FROM {schema}.events"),
+            &[],
+        )
+        .map_err(safe("read the single event"))?;
+    let session: Option<String> = event.try_get(0).map_err(safe("read the event session"))?;
+    assert_eq!(event.get::<_, i64>(1), 7);
     assert_eq!(session.as_deref(), Some("ses_pg_v6"));
 
     let rows = migrator
@@ -1181,26 +1184,25 @@ fn a_version_six_workspace_upgrades_and_backfills_item_waits() -> TestResult {
     assert_eq!(rows[0].get::<_, String>(5), "Ship it?");
     assert_eq!(rows[0].get::<_, i64>(6), 50);
 
-    let generated_wait_id = rows[1].get::<_, String>(0);
-    assert!(generated_wait_id.parse::<board_core::WaitId>().is_ok());
+    let generated_wait_id = rows[1].get::<_, String>(0).parse::<board_core::WaitId>()?;
     assert_eq!(rows[1].get::<_, String>(1), item_plain.to_string());
     assert_eq!(rows[1].get::<_, Option<String>>(3), None);
 
     let plain_row = migrator
         .query_one(
-            &format!("SELECT version, card FROM {schema}.items WHERE id = $1"),
+            &format!("SELECT version, card, data FROM {schema}.items WHERE id = $1"),
             &[&item_plain.to_string()],
         )
         .map_err(safe("read upgraded plain item"))?;
     assert_eq!(plain_row.get::<_, i64>(0), 2);
     let plain_card: board_core::ItemCard = serde_json::from_str(&plain_row.get::<_, String>(1))?;
-    assert_eq!(
-        plain_card.wait_id, None,
-        "pre-identity card.wait_id stays absent"
-    );
-    assert_eq!(plain_card.waits.len(), 1);
-    assert_eq!(plain_card.waits[0].wait_id.to_string(), generated_wait_id);
-    assert!(!plain_card.waits[0].target_expired);
+    let detail: board_core::ItemDetail = serde_json::from_str(&plain_row.get::<_, String>(2))?;
+    for stored in [&plain_card, &detail.card] {
+        assert_eq!(stored.wait_id, Some(generated_wait_id));
+        assert_eq!(stored.waits.len(), 1);
+        assert_eq!(stored.waits[0].wait_id, generated_wait_id);
+        assert!(!stored.waits[0].target_expired);
+    }
     assert_eq!(rows[1].get::<_, i64>(7), 0);
     let check = migrator
         .query_one(
@@ -1212,6 +1214,8 @@ fn a_version_six_workspace_upgrades_and_backfills_item_waits() -> TestResult {
         )
         .map_err(safe("read expiry marker and wait indexes"))?;
     let card: board_core::ItemCard = serde_json::from_str(&check.get::<_, String>(0))?;
+    assert_eq!(card.wait_id, Some(existing_wait_id));
+    assert_eq!(card.waits[0].wait_id, existing_wait_id);
     assert_eq!(
         (
             rows[0].get::<_, i64>(7),

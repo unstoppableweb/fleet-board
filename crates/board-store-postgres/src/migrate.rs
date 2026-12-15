@@ -1880,6 +1880,8 @@ fn backfill_item_waits(transaction: &mut impl Sql, schema: &str) -> Result<(), M
             question_count,
             target_expired,
         };
+        card.wait_id = Some(wait_id);
+        detail.card.wait_id = Some(wait_id);
         card.waits = vec![entry.clone()];
         detail.card.waits = vec![entry];
         detail.active_waits.clear();
