@@ -1704,8 +1704,8 @@ optional `stale_for_secs`, `owner_state` and `sort` (`rank` or `activity`)
 parameters of `list_items` and `find_items` (§7 "Owner liveness").
 
 The manifest feature `item.resolve_refs` announces `resolve_items` when the
-store implements it. The web item panel calls it for `slug#number` in saved
-descriptions, comments and thread replies. Each document contributes at most
+store implements it. The web UI calls it for `slug#number` in saved board
+instructions, descriptions, comments and thread replies. Each document contributes at most
 50 distinct strings. The panel batches reads across documents. It displays
 only the row for the exact requested spelling. It leaves an omitted reference
 as text. Events invalidate results but never supply display data. The panel

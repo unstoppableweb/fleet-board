@@ -1163,10 +1163,11 @@ Every UI response carries
 
 ## Task references in saved Markdown
 
-The signed-in item panel enables references with `item.resolve_refs`.
-Only saved descriptions, comments and thread replies receive the panel scope.
-The editor, draft, preview, wait question, structured answer, feed excerpt and
-board instructions keep the original text. No write uses the rendered DOM.
+Signed-in views enable references with `item.resolve_refs`.
+Saved descriptions, comments and thread replies use the item scope.
+The instructions panel, join prompt and settings read view use the board scope.
+Editors, drafts, previews, wait questions, structured answers and feed excerpts
+keep the original text. No write uses the rendered DOM.
 
 `views/Markdown.tsx` checks the raw text before loading `views/TaskRefChips.tsx`
 and its CSS. A normal open loads neither file. The initial render uses ordinary
