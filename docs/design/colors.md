@@ -50,8 +50,8 @@ On a solid intent fill (--bg-accent, --bg-destructive)?
  └── No
       ├── Primary content (a title, a value) → --fg-primary
       ├── Supporting text, one step down → --fg-secondary
-      ├── Explanation after a state on the same line → --fg-tertiary
-      ├── A count beside a label, a shortcut hint → --fg-quaternary
+      ├── Explanation on the same line or a column count → --fg-tertiary
+      ├── A tab count or a shortcut hint → --fg-quaternary
       ├── Disabled → --fg-disabled
       ├── Small text in a state (a badge label) → --fg-{intent}-strong
       │      (--fg-success-strong, --fg-warning-strong,

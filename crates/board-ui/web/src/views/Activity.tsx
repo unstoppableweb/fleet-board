@@ -57,7 +57,7 @@ function PartView(props: { part: Part; ctx: PartContext }): JSX.Element {
       return (
         <span class="label act-label" classList={{ colored }} data-testid="label-chip" data-sign={part.sign} data-label={redactText(part.name)} style={colored ? { "--label": part.color as string } : {}}>
           <Sign sign={part.sign} />
-          {redactText(part.name)}
+          <span class="label-text">{redactText(part.name)}</span>
         </span>
       );
     }

@@ -389,7 +389,9 @@ pub(super) fn write_once<T: Serialize>(
         if let Some(idem) = &ctx.idempotency {
             let agent = ctx.actor.id().ok_or(StoreError::Unauthorized)?;
             let stored = match proof {
-                Some(proof) => hosted::remember(proof, m.checked_boards, value.clone())?,
+                Some(proof) => {
+                    hosted::remember(proof, m.checked_boards, (&idem.method, value.clone()))?
+                }
                 None => hosted::remember_plain(&value)?,
             };
             #[rustfmt::skip]

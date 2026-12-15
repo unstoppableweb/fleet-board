@@ -335,6 +335,18 @@ test("the token gate G2 to G4: no surface shows a token", async ({ page }) => {
   await page.goto(`${boardUrl(state, board)}?q=${encodeURIComponent(gateForm("G3", body))}`);
   await expect(page.locator('[role="searchbox"]').first()).toBeVisible({ timeout: 15_000 });
   expect.soft(await readerFindsOnPage(page, parts), "G3 query").toEqual(none);
+  // A relative access link typed into search leaves no token part in the no-matches banner.
+  await expect(page.getByTestId("new-item")).toBeVisible({ timeout: 15_000 });
+  const relTok = "opaque_no_matches_token_9876543210";
+  const relInput = `/?token=${relTok}`;
+  const search = page.getByTestId("board-search");
+  await search.fill(relInput);
+  await expect(search).toHaveValue(relInput);
+  const noMatches = page.getByTestId("no-matches");
+  await expect(noMatches).toBeVisible({ timeout: 15_000 });
+  await expect(noMatches).toContainText("Search “/?token=…” hides every task.");
+  const bannerText = (await noMatches.textContent()) ?? "";
+  expect.soft(bannerText.includes(relTok.slice(0, 12)) || bannerText.includes(relTok.slice(-12)), "no-matches relative access link").toBe(false);
   const attachment = await upload(state, { item: g1Ref, name: "notes.txt", type: "text/plain" }, Buffer.from("notes\n"));
   await page.addInitScript(() => {
     Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText: async (text: string) => void ((window as unknown as { __copied?: string }).__copied = text) } });
@@ -351,7 +363,7 @@ test("the token gate G2 to G4: no surface shows a token", async ({ page }) => {
     return route.fulfill({ status: 400, contentType: "application/json", body: JSON.stringify({ ok: false, error: { code: "invalid_request", message: gateForm("G4", body), retryable: false } }) });
   });
   await page.goto(boardUrl(state, board));
-  await expect(page.locator('.notice.error[role="alert"]')).toBeVisible({ timeout: 15_000 });
+  await expect(page.locator('[data-testid="board-error"][role="alert"]')).toBeVisible({ timeout: 15_000 });
   expect.soft(await readerFindsOnPage(page, parts), "G4 error").toEqual(none);
 });
 
@@ -660,6 +672,51 @@ test("a label chip, a related item's title and an unlisted owner's handle show n
   await showsText(panel.locator('[data-testid="item-project"]'), `#${project.item.number} Roll out bat_…`, "equals", "the related title redacted");
   await expect(panel.locator(`[data-testid="owner-picker"] option[value="${shaped.agent.id}"]`), "the unlisted owner's own option").toHaveCount(1);
   expect(await tokenOnPage(page, secrets), "item panel: the related title, the owner picker, the labels").toEqual({ text: false, html: false, values: false, copied: false });
+});
+
+test("quoted access links and long search input", async ({ page }) => {
+  const state = readState();
+  const board = uniqueSlug("quoted-links");
+  const opaque = ["sample", "value", "89"].join("-");
+  const link = `/#token=${opaque}`;
+  const shown = new Shown();
+  const status = shown.seed(`See “${link}”`);
+  const label = shown.seed(`See ‘${link}’`);
+  await rpc(state, "create_board", { slug: board, name: "Quoted links", task_statuses: [
+    { name: status, category: "queued" },
+    { name: "Doing", category: "active" },
+    { name: "Done", category: "done" },
+  ] });
+  await rpc(state, "create_label", { board, name: label });
+  const { item } = await createTask(state, board, "Plain title", { status, owner: state.agent.name, labels: [label] });
+  await shown.install(page);
+  await openBoard(page, state, board);
+
+  const search = page.getByTestId("board-search");
+  const banner = page.getByTestId("no-matches");
+  for (const [name, open, close] of [["angle quotes", "«", "»"], ["low quotes", "„", "“"], ["corner brackets", "「", "」"]]) {
+    await search.fill(`See ${open}${link}${close}`);
+    await expect(banner).toBeVisible();
+    expect.soft((await banner.innerText()).includes(`See ${open}/#token=…${close}`), name).toBe(true);
+  }
+
+  await search.fill("");
+  await expect(banner).toHaveCount(0);
+  await page.keyboard.insertText(`${"x".repeat(236)} ${["bat", BOARD_TAIL].join("_")}`);
+  await expect(banner).toBeVisible();
+  expect.soft((await banner.innerText()).includes(" bat_…”"), "long search summary redaction").toBe(true);
+
+  await page.evaluate((id: string) => localStorage.setItem("board.unified.boards", JSON.stringify([id])), item.board_id);
+  await page.goto(`${state.httpUrl}/#/unified`);
+  const card = page.locator(`article.card[data-ref="${board}#${item.number}"]`);
+  const titles = [
+    ["hidden label", card.locator(".label.more"), "See ‘/#token=…’"],
+    ["status note", card.getByTestId("status-note"), "Board status: See “/#token=…”"],
+  ] as const;
+  for (const [name, title, expected] of titles) {
+    await expect(title).toBeVisible();
+    expect.soft(await title.getAttribute("title") === expected, `${name} redaction`).toBe(true);
+  }
 });
 
 // An editor opening on text that holds a token shows

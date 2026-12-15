@@ -1,4 +1,4 @@
-import { createEffect, createMemo, createResource, createSignal, For, onCleanup, Show, untrack, type Accessor, type JSX } from "solid-js";
+import { createEffect, createMemo, createResource, createSignal, For, mapArray, onCleanup, Show, untrack, type Accessor, type JSX } from "solid-js";
 import { countEdits, registerDraft, relocate } from "../navGuard";
 import { errorReason, isApiError, type ApiClient } from "../api/client";
 import { createBoardSlugs } from "./boardSlugs";
@@ -9,6 +9,9 @@ import { boardHash, hashQuery, itemHash, parseRoute, settingsHash, withQuery } f
 import type { KnownCard, PaletteKit, PaletteProvider } from "../search/providers";
 import { SearchField } from "../ui/SearchField";
 import { Button } from "../ui/Button";
+import { Notice } from "../ui/Notice";
+import { Tooltip } from "../ui/Tooltip";
+import { GearIcon } from "../ui/icons";
 import { itemOpener, type Openable } from "./itemOpener";
 import { createViewSearch, modalOpen } from "../search/viewSearch";
 import { readPreference, readSettings, writePreference, writeSettings, type Settings } from "../settings";
@@ -30,7 +33,7 @@ import { lazyPanel } from "./lazy";
 import { propertyPicker, propertyShortcuts } from "./properties";
 import { keyLabel, QUICK_OPEN, registerShortcut, shortcutKey } from "../ui/shortcuts";
 import { PresenceDot, type PresenceUi } from "./Presence";
-import { ROW, type BoardCtx } from "./context";
+import { rowHeight, type BoardCtx } from "./context";
 import { dismissOutside } from "../ui/dismiss";
 import { redactText, tokenTableSettled } from "../safeLinks";
 import { replaceAddress, setHash } from "../egress";
@@ -51,6 +54,7 @@ const CreateItemForm = lazyPanel(() => import("./CreateItemForm").then((m) => m.
 export const ItemPanel = lazyPanel(() => import("./ItemPanel").then((m) => m.ItemPanel), "the item");
 /** The Markdown renderer (parser and DOM builder), loaded when instructions first show: it isn't needed for the first paint. */
 const Markdown = lazyPanel(() => import("./Markdown").then((m) => m.Markdown), "the instructions");
+const NoMatches = lazyPanel(() => import("./NoMatches").then((m) => m.NoMatches), "the filter summary");
 
 const CATEGORY_NAME: Record<string, string> = { backlog: "Backlog", queued: "Queued", active: "Active", review: "Review", blocked: "Blocked", done: "Done" };
 
@@ -98,10 +102,10 @@ function SettingsMenu(props: { settings: Accessor<Settings>; change: (next: Sett
         aria-controls="settings-menu"
         onClick={() => setOpen(!open())}
       >
-        Settings
+        Preferences
       </button>
       <Show when={open()}>
-        <div class="settings-menu" id="settings-menu" role="group" aria-label="Settings" data-testid="settings-menu">
+        <div class="settings-menu" id="settings-menu" role="group" aria-label="Preferences" data-testid="settings-menu">
           <label class="setting">
             <input
               type="checkbox"
@@ -300,6 +304,17 @@ export function BoardView(props: {
     return f(card, boardSlugNow(), labelName);
   };
 
+  const rawIds = (status: StatusId): readonly string[] => {
+    const all = store.columnIds(status);
+    const shown = filtering()
+      ? all.filter((id) => {
+          const card = store.card(id);
+          return card !== undefined && matches(card);
+        })
+      : all;
+    return sortedByActivity() ? sortByActivity(shown, (id) => store.card(id)) : shown;
+  };
+
   const ctx: BoardCtx = {
     controller,
     store,
@@ -320,17 +335,9 @@ export function BoardView(props: {
     boardSlug,
     dragging,
     filtering,
+    allEmpty: () => noMatches(),
     sortedByActivity,
-    ids: (status) => {
-      const all = store.columnIds(status);
-      const shown = filtering()
-        ? all.filter((id) => {
-            const card = store.card(id);
-            return card !== undefined && matches(card);
-          })
-        : all;
-      return sortedByActivity() ? sortByActivity(shown, (id) => store.card(id)) : shown;
-    },
+    ids: (status) => columnIds().find((c) => c.id === status)?.ids() ?? rawIds(status),
   };
 
   const picker = propertyPicker((text) => notify(text), () => props.onUnauthorized(), (status) => ctx.ids(status), unavailable);
@@ -439,6 +446,16 @@ export function BoardView(props: {
       return !store.hidesColumn(status.id);
     }),
   );
+  const columnIds = mapArray(shownStatuses, (status) => {
+    const ids = createMemo((): readonly string[] => {
+      view.column(status.id);
+      if (!filtering() && !sortedByActivity()) return store.columnIds(status.id);
+      for (const id of store.columnIds(status.id)) view.card(id);
+      return rawIds(status.id);
+    }, undefined, { equals: false });
+    const empty = createMemo(() => ids().length === 0 && !store.hasMore(status.id) && !store.isStale(status.id));
+    return { id: status.id, ids, empty };
+  });
   const board = createMemo(() => {
     view.board();
     return unavailable() ? null : store.board();
@@ -470,6 +487,7 @@ export function BoardView(props: {
     view.board();
     return store.outOfSync;
   });
+  const reloading = createMemo(() => (view.board(), store.reloading));
   const member = createMemo(() => {
     view.board();
     return store.member;
@@ -597,11 +615,7 @@ export function BoardView(props: {
     // live changes: a task moved, removed, or no longer matching the search.
     order: function* () {
       if (listKey()) return yield* listOrder()?.() ?? [];
-      for (const status of shownStatuses()) {
-        view.column(status.id);
-        if (filtering() || sortedByActivity()) for (const id of store.columnIds(status.id)) view.card(id);
-        yield* ctx.ids(status.id);
-      }
+      for (const c of columnIds()) yield* c.ids();
     },
     close: () => closeItem(),
     busy: openerBusy,
@@ -748,7 +762,7 @@ export function BoardView(props: {
     if (unavailable() || !root) return;
     const detach = attachDnd({
       root,
-      row: ROW,
+      row: rowHeight,
       ids: (status) => ctx.ids(status),
       statuses: () => shownStatuses().map((s) => s.id),
       // Moves need membership: a known non-member joins first.
@@ -796,7 +810,21 @@ export function BoardView(props: {
     });
   });
 
+  const noun = kind === "project" ? "project" : "task";
   const slug = (): string => board()?.slug ?? props.slug;
+  const clearFilters = (): void => {
+    setQuery("");
+    setLabelFilter("");
+    setProjectFilter("");
+    setPrFilterText("");
+    setCategoryFilter("");
+    setStaleFilter(0);
+    searchField?.focus();
+  };
+  const noMatches = createMemo(() =>
+    loaded() && !deleted() && !unavailable() && !outOfSync() && !reloading() && !settingsOpen() && (filtersActive(filters()) || !!queryFilter()) &&
+    columnIds().length > 0 && columnIds().every((c) => c.empty())
+  );
 
   // The header's panel toggles, shared by the inline buttons and the ⋯ menu's rows.
   const toggleInstructions = (): void => {
@@ -897,16 +925,17 @@ export function BoardView(props: {
                 </button>
               </Show>
               <Show when={board()}>
-                <a
-                  class="tool gear"
-                  href={settingsHash(slug())}
-                  data-testid="board-settings-open"
-                  aria-label="Board settings"
-                  title="Board settings"
-                  aria-current={settingsOpen() ? "page" : undefined}
-                >
-                  ⚙
-                </a>
+                <Tooltip label="Board settings">
+                  <a
+                    class="tool gear"
+                    href={settingsHash(slug())}
+                    data-testid="board-settings-open"
+                    aria-label="Board settings"
+                    aria-current={settingsOpen() ? "page" : undefined}
+                  >
+                    <GearIcon />
+                  </a>
+                </Tooltip>
               </Show>
               <SettingsMenu settings={settings} change={changeSettings} />
             </div>
@@ -922,16 +951,16 @@ export function BoardView(props: {
       />
       <div class="toolbar" hidden={settingsOpen() || unavailable()} inert={pageOpen() || unavailable()}>
         <Show when={board() && !deleted()}>
-          <button
-            type="button"
-            class="primary new-item"
-            data-testid="new-item"
-            title={`New ${kind === "project" ? "project" : "task"} (c)`}
-            aria-keyshortcuts="c"
+          <Button
+            variant="primary"
+            size="sm"
+            class="new-item"
+            testid="new-item"
+            shortcut="item.create"
             onClick={() => openCreate()}
           >
-            {kind === "project" ? "New project" : "New task"}
-          </button>
+            {`New ${noun}`}
+          </Button>
         </Show>
         <nav class="kind-toggle" aria-label="Item kind" data-testid="kind-toggle">
           <a href={boardHash(slug(), "task")} aria-current={kind === "task" ? "page" : undefined} data-kind="task">
@@ -956,8 +985,8 @@ export function BoardView(props: {
         </div>
         <div class="board-search">
           <SearchField
-            label={kind === "project" ? "Search projects" : "Search tasks"}
-            placeholder={kind === "project" ? "Search projects" : "Search tasks"}
+            label={`Search ${noun}s`}
+            placeholder={`Search ${noun}s`}
             shortcut="/"
             value={query()}
             onInput={setQuery}
@@ -1048,40 +1077,33 @@ export function BoardView(props: {
             type="button"
             class="tool"
             data-testid="clear-filters"
-            onClick={() => {
-              setQuery("");
-              setLabelFilter("");
-              setProjectFilter("");
-              setPrFilterText("");
-              setCategoryFilter("");
-              setStaleFilter(0);
-            }}
+            onClick={clearFilters}
           >
             Clear filters
           </button>
         </Show>
       </div>
       <Show when={unavailable() || error()}>
-        <div class="notice error" role="alert" data-testid={unavailable() ? "board-unavailable" : undefined}>
-          <Show when={unavailable()} fallback={redactText(error() ?? "")}>
-            This board is unavailable. {boardMembershipGuidance("", false)}{" "}
-            <Button variant="link" testid="board-retry" busy={retrying()} onClick={retryUnavailable}>Retry</Button>
-          </Show>{" "}
-          <a href="#/">All boards</a>
+        <div class="board-notice">
+          <Notice
+            intent="danger"
+            testid={unavailable() ? "board-unavailable" : "board-error"}
+            actions={unavailable() ? <Button variant="link" size="sm" testid="board-retry" busy={retrying()} onClick={retryUnavailable}>Retry</Button> : undefined}
+          >
+            {unavailable() ? `This board is unavailable. ${boardMembershipGuidance("", false)}` : redactText(error() ?? "")}{" "}
+            <a href="#/">All boards</a>
+          </Notice>
         </div>
       </Show>
-      <Show when={outOfSync() && !deleted() && !unavailable()}>
-        <div class="notice error" role="status" data-testid="out-of-sync">
-          {loaded() ? (
-            "Lost contact; retrying. The board may be out of date."
-          ) : (
-            <>
-              Could not load this board; retrying.{" "}
-              <button type="button" class="tool" data-testid="board-retry" onClick={() => void controller.load().catch(fail)}>
-                Retry
-              </button>
-            </>
-          )}
+      <Show when={outOfSync() && reloading() && !deleted() && !unavailable()}>
+        <div class="board-notice">
+          <Notice
+            intent={loaded() ? "info" : "danger"}
+            testid="out-of-sync"
+            actions={!loaded() ? <Button variant="link" size="sm" testid="board-retry" onClick={() => void controller.load().catch(fail)}>Retry</Button> : undefined}
+          >
+            {loaded() ? "Lost contact; retrying. The board may be out of date." : "Could not load this board; retrying."}
+          </Notice>
         </div>
       </Show>
       <Show when={deleted()}>
@@ -1118,6 +1140,20 @@ export function BoardView(props: {
             </div>
           </section>
         )}
+      </Show>
+      <Show when={noMatches()}>
+        <div class="board-notice" inert={pageOpen()}>
+          <NoMatches
+            noun={noun}
+            query={queryFilter() ? query().trim() : undefined}
+            label={labelFilter() ? (view.labels(), store.label(labelFilter())?.name) : undefined}
+            project={projectFilter() === "none" ? "No project" : projectOptions().find((x) => x.id === projectFilter())?.title}
+            category={CATEGORY_NAME[categoryFilter()]}
+            pr={prFilter() ? prFilterText().trim() : undefined}
+            stale={ownerActivity && staleFilter() > 0 ? STALE_OPTIONS.find((o) => o.ms === staleFilter())?.label : undefined}
+            onClear={clearFilters}
+          />
+        </div>
       </Show>
       <main
         class="board"

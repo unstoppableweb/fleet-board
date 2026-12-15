@@ -47,13 +47,14 @@ import { applyServerPage, CATEGORY_LABEL, categoryOf, categoryVisibleInArea, new
 import { autoRetryDelay, PageQueue } from "../store/unifiedLoad";
 import { allBoards } from "./BoardPicker";
 import { MenuButton, type MenuItem } from "../ui/Menu";
+import { StatusGlyph } from "../ui/StatusGlyph";
 import { DropMessage, type PendingDrop } from "./BoardView";
 import { readPreference, readSettings, writePreference } from "../settings";
 import { bridge, type View } from "./bridge";
 import { Entries } from "./entries";
 import { Card } from "./Card";
 import { minuteNow } from "./clock";
-import { HEX, OVERSCAN, PREFETCH, ROW, type BoardCtx } from "./context";
+import { HEX, OVERSCAN, PREFETCH, rowHeight, type BoardCtx } from "./context";
 import type { InboxUi } from "./Inbox";
 import { lazyPanel } from "./lazy";
 import type { GroupedListHandle, ListGroup } from "./ListView";
@@ -69,6 +70,7 @@ import { egressText, setHash } from "../egress";
 
 const Palette = lazyPanel(() => import("../search/Palette").then((m) => m.Palette), "quick open");
 const GroupedList = lazyPanel(() => import("./ListView").then((m) => m.GroupedList), "the list");
+const NoMatches = lazyPanel(() => import("./NoMatches").then((m) => m.NoMatches), "the filter summary");
 
 /** Cards per server page: the board view's default per status. */
 const SERVER_PAGE = 50;
@@ -756,7 +758,7 @@ function Unified(props: UnifiedViewProps & { boards: readonly BoardSummary[] }):
     if (!root) return;
     const detach = attachDnd({
       root,
-      row: ROW,
+      row: rowHeight,
       ids: (category) => categoryByName.get(category as Category)?.ids() ?? [],
       statuses: () => UNIFIED_CATEGORIES,
       canDrag: (task) => {
@@ -1182,14 +1184,14 @@ function Unified(props: UnifiedViewProps & { boards: readonly BoardSummary[] }):
                   })
                 }
               >
-                <div class="list-empty" role="status" data-testid="list-empty">
-                  <span>
-                    <strong>No matches</strong>{" "}No tasks match the current search or filters.
-                  </span>
-                  <Button variant="secondary" size="sm" onClick={clearFilters}>
-                    Clear filters
-                  </Button>
-                </div>
+                <NoMatches
+                  noun="task"
+                  query={queryFilter() ? query().trim() : undefined}
+                  label={labelName()}
+                  pr={prFilter() ? prText().trim() : undefined}
+                  stale={ownerActivity && staleMs() > 0 ? STALE_OPTIONS.find((option) => option.ms === staleMs())?.label : undefined}
+                  onClear={clearFilters}
+                />
               </Show>
             }
           />
@@ -1326,10 +1328,12 @@ function UnifiedColumn(props: {
     return col === null ? failedPages().length > 0 : col.failed;
   };
   const pageLoading = (): boolean => model.server()?.loading ?? false;
+  const [row, setRow] = createSignal(rowHeight());
   const range = createMemo(() => {
     const n = model.ids().length;
-    const start = Math.max(0, Math.floor(top() / ROW) - OVERSCAN);
-    const end = Math.min(n, Math.ceil((top() + height()) / ROW) + OVERSCAN);
+    const size = row();
+    const start = Math.max(0, Math.floor(top() / size) - OVERSCAN);
+    const end = Math.min(n, Math.ceil((top() + height()) / size) + OVERSCAN);
     return { start, end: Math.max(start, end) };
   });
   const pinned = createMemo(() => {
@@ -1369,8 +1373,12 @@ function UnifiedColumn(props: {
   onMount(() => {
     if (!scroll) return;
     const el = scroll;
-    setHeight(el.clientHeight || 800);
-    const observer = new ResizeObserver(() => setHeight(el.clientHeight));
+    const measure = (): void => {
+      setHeight(el.clientHeight || 800);
+      setRow(rowHeight());
+    };
+    measure();
+    const observer = new ResizeObserver(measure);
     observer.observe(el);
     onCleanup(() => observer.disconnect());
   });
@@ -1383,7 +1391,7 @@ function UnifiedColumn(props: {
   };
   return (
     <section
-      class={`column cat-${model.category}`}
+      class="column"
       classList={{ "no-drop": refuses() }}
       data-status={model.category}
       data-status-name={model.title}
@@ -1391,7 +1399,7 @@ function UnifiedColumn(props: {
       aria-label={`${model.title}, ${model.total()} tasks`}
     >
       <header class="column-head">
-        <span class="column-dot" aria-hidden="true" />
+        <StatusGlyph category={model.category} />
         <h2 class="column-name">{model.title}</h2>
         <span class="column-total" data-total={model.total()} data-shown={props.filtering() ? model.ids().length : undefined}>
           {props.filtering() ? `${model.ids().length}/${model.total()}` : model.total()}
@@ -1404,14 +1412,14 @@ function UnifiedColumn(props: {
         </Show>
       </header>
       <div class="column-scroll" data-scroll ref={scroll} onScroll={(e) => setTop(e.currentTarget.scrollTop)}>
-        <div class="column-space" data-space style={{ height: `${(model.ids().length + (hasMore() ? 1 : 0)) * ROW}px` }}>
+        <div class="column-space" data-space style={{ height: `${(model.ids().length + (hasMore() ? 1 : 0)) * row()}px` }}>
           <For each={visible()}>
             {(task, i) => (
-              <Show when={entryById().get(task)}>{(entry) => <Card id={task} top={rowOf(i()) * ROW} ctx={entry().ctx} />}</Show>
+              <Show when={entryById().get(task)}>{(entry) => <Card id={task} top={rowOf(i()) * row()} ctx={entry().ctx} />}</Show>
             )}
           </For>
           <Show when={hasMore()}>
-            <div class="column-more" style={{ transform: `translateY(${model.ids().length * ROW}px)` }}>
+            <div class="column-more" style={{ transform: `translateY(${model.ids().length * row()}px)` }}>
               <Show when={pageFailed()} fallback="Loading…">
                 <span class="column-error" role="alert" data-testid="page-error">
                   Could not load more tasks.{" "}

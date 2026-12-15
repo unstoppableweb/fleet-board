@@ -44,24 +44,6 @@
   align-self: flex-start;
 }
 
-.list-empty {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--space-inline);
-  margin-bottom: var(--space-inline);
-  padding: var(--space-item) var(--space-group);
-  font-size: var(--text-xs);
-  color: var(--fg-secondary);
-}
-
-.list-empty strong {
-  margin-inline-end: var(--space-inline);
-  color: var(--fg-primary);
-  font-weight: var(--font-weight-medium);
-}
-
 @media (width < 768px) {
   .board-list .grouped-labels { display: none; }
   .board-list .grouped-ref { max-width: 40%; }

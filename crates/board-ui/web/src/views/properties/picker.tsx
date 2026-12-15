@@ -2,7 +2,7 @@
 // pick opens, and focus kept on the card a write moves or re-sorts. The entry side (`../properties.tsx`) only loads this.
 import { createSignal, Show, type JSX } from "solid-js";
 import type { ItemCard, ItemId } from "../../api/types";
-import { ROW, type BoardCtx } from "../context";
+import { rowHeight, type BoardCtx } from "../context";
 import { boardMembershipGuidance } from "../../features";
 import PropertyMenu from "./PropertyMenu";
 import type { PropertyKind } from "./model";
@@ -48,7 +48,8 @@ export function pickerController(env: PickerEnv): PickerController {
     const ids = env.ids(column);
     const target = ids.includes(id) ? id : ids[Math.min(at, ids.length - 1)];
     if (target === undefined) return;
-    scroll.scrollTop = ids.indexOf(target) * ROW - (scroll.clientHeight - ROW) / 2;
+    const row = rowHeight();
+    scroll.scrollTop = ids.indexOf(target) * row - (scroll.clientHeight - row) / 2;
     requestAnimationFrame(() => focusCard(target, column, at, tries - 1));
   };
   /**

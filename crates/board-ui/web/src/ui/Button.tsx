@@ -5,7 +5,7 @@
 // `aria-label`) and gets a Tooltip with the shortcut. Busy keeps the width
 // and sets `aria-disabled`.
 import { Show, type JSX } from "solid-js";
-import { keyLabel, shortcutKey } from "./shortcuts";
+import { isApple, keyLabel, shortcutKey } from "./shortcuts";
 import { Tooltip } from "./Tooltip";
 import "./button.css";
 
@@ -49,6 +49,7 @@ export function Button(props: ButtonProps): JSX.Element {
       data-testid={props.testid}
       disabled={props.disabled}
       aria-label={props["aria-label"]}
+      aria-keyshortcuts={props.shortcut && shortcutKey(props.shortcut).replace("Mod+", isApple() ? "Meta+" : "Control+")}
       aria-disabled={props.busy === true ? true : undefined}
       aria-expanded={props["aria-expanded"]}
       aria-controls={props["aria-controls"]}

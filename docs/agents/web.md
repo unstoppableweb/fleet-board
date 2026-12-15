@@ -156,19 +156,22 @@ user-facing guards. Two growth guards follow:
 
 - **Each lazy chunk ≤ 40 KB** (`UI_CHUNK_BUDGET_KB`): every JS or CSS file
   `index.html` doesn't reference, so no one surface grows too big.
-- **Total at most 311,674 B** (about 304.4 KB) covers all JS and CSS in
+- **Total at most 312,816 B** (about 305.5 KB) covers all JS and CSS in
   `dist/`, lazy chunks included. `UI_TOTAL_BUDGET_KB` overrides it in whole
   KB. Lazy chunks are also listed on their own.
   It is only a growth alarm, not a measure of what a user loads: it counts
   code that no session loads at once, and the overhead of splitting (each
   chunk compresses alone and carries import glue: the same code as one
   bundle measured 205,674 B against 230,954 B split on 2026-11-15). The
-  current cap is main's CI-measured total after the Task Activity focus
-  change (311,450 B), plus 124 B for the Jump to newest slot, plus 100 B of
-  room. The cap before it (311,631 B) was main's CI-measured total after
-  Quick open boards (311,370 B), plus 161 B for the Unified View page bound,
-  plus 100 B of room. The one before that (311,470 B) was main's CI-measured
-  total after the sub-task
+  current cap is main's CI-measured total after the description editor font
+  change (311,610 B), plus 1,106 B for the board view changes (312,716 B),
+  plus 100 B of room. The cap before it (311,674 B) was main's CI-measured
+  total after the Task Activity focus change (311,450 B), plus 124 B for the
+  Jump to newest slot, plus 100 B of room. The one before that (311,631 B) was
+  main's
+  CI-measured total after Quick open boards (311,370 B), plus 161 B for the
+  Unified View page bound, plus 100 B of room. The one before that
+  (311,470 B) was main's CI-measured total after the sub-task
   breadcrumb change (310,491 B), plus 879 B for the Boards group in Quick
   open, plus 100 B of room. The one before that (310,591 B) was main's
   CI-measured total after the
@@ -346,27 +349,29 @@ the board activity panel both use (`Activity`: the history rows and
 `modulePreload: { polyfill: false }`, and per-chunk CSS (`cssCodeSplit:
 true`): the entry stylesheet carries what the first screen draws (the
 `styles.css` index and the entry's kit rules), and each lazy chunk brings
-the stylesheets its modules import. The lazy panels' surface rules
-(`activity.css`, `attachments.css`, `inbox-panel.css`,
-`board-settings-page.css`, and the item panel's pull-request and
-dependency rules, `item-prs.css`) come in through `views/panelStyles.ts`, which
-every lazy panel that draws them imports, so the bundler emits them once,
-as a shared `panelStyles` stylesheet. Vite's preload fetches a chunk's CSS
-with its JS and waits for it, so a panel never renders unstyled; the CSS is
-a same-origin `<link>` under `default-src 'self'`. The Find PR menu's rules load with it (`find-pr-menu.css`, imported by
-`FindPrMenu.tsx`). A lazy panel that draws
-these surfaces must import `./panelStyles` (the "lazy panels" smoke in
-`board.spec.ts` checks that a rule from each arrives). Vite's preload skips a
-stylesheet that is already linked, a failed link included, so every dynamic
-import goes through `withStyles` (`src/lazyStyles.ts`; `lazyPanel` does),
-which first links each failed stylesheet again, once for all callers, and
-waits for it; otherwise a retried chunk would render unstyled. Only lint-clean rules
-move between stylesheets (the ratchet counts per file); `markdown.css`
-stays in the entry stylesheet while the instructions panel renders
-Markdown there, its `.md` rules after `toolbar.css`'s
-`.instructions-text`. `dist/index.html` references only the entry script
-and the entry stylesheet: nothing is preloaded, and the lazy chunks are
-never preloaded.
+the stylesheets its modules import. The lazy panels' surface rules split
+across two shared style modules so each surface loads only its own CSS:
+`views/panelStyles.ts` carries `activity.css`, `attachments.css`,
+`markdown.css`, `mentions.css`, `item-prs.css`, and `item-detail.css` for
+the item panel, board activity, markdown, and mention editors;
+`views/sidePanelStyles.ts` carries `board-settings-page.css`,
+`inbox-panel.css`, and `create-form.css` for `BoardSettings.tsx`,
+`InboxPanel.tsx`, and `CreateItemForm.tsx`, keeping those rules out of the
+task panel load. Vite's preload fetches a chunk's CSS with its JS and waits
+for it, so a panel never renders unstyled; the CSS is a same-origin `<link>`
+under `default-src 'self'`. The Find PR menu's rules load with it
+(`find-pr-menu.css`, imported by `FindPrMenu.tsx`), and the board empty-filter
+summary (`NoMatches.tsx`) loads lazily via `lazyPanel`. A lazy panel that
+draws these surfaces must import `./panelStyles` or `./sidePanelStyles` (the
+"lazy panels" smoke in `board.spec.ts` checks that a rule from each arrives).
+Vite's preload skips a stylesheet that is already linked, a failed link
+included, so every dynamic import goes through `withStyles`
+(`src/lazyStyles.ts`; `lazyPanel` does), which first links each failed
+stylesheet again, once for all callers, and waits for it; otherwise a retried
+chunk would render unstyled. Only lint-clean rules move between stylesheets
+(the ratchet counts per file). `dist/index.html` references only the entry
+script and the entry stylesheet: nothing is preloaded, and the lazy chunks
+are never preloaded.
 
 Figures (`scripts/build-ui.sh`, Node's zlib at level 9, main after the
 board settings gate fixes, plus the primitives kit): first
@@ -3065,8 +3070,8 @@ Its fields are the kit's (docs/design/forms.md): `TextField` and `TextArea`
 for Status (with its glyph), Project and Owner, and `SelectMany` (checkbox
 rows that stay open while picking) for Labels (led by their dot) and
 Subscribers. The optional fields say so in their labels. Cancel shows `Esc`
-and Create shows `Ctrl/⌘ Enter` (the `shortcut` prop). Its own rules are
-in `styles/create-form.css`, loaded with it through `views/panelStyles.ts`.
+and Create shows `Ctrl/⌘ Enter` (the `shortcut` prop). Its own rules are in
+`styles/create-form.css`, loaded through `views/sidePanelStyles.ts`.
 One idempotency key covers a draft: a double submit or a retry after a lost
 answer replays the first item, and a draft edited after a failure gets a new
 key. The answer's card is merged by version and the `item_created` event
