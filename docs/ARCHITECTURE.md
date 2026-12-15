@@ -535,6 +535,10 @@ that duplicate's board.
     wait (with its `wait_id`) in `from`, and the event's envelope names the
     actor. This holds for `clear_waiting`, `answer_wait`, a comment by the
     waited-on agent and a replacement by `set_waiting`.
+    When `mark_duplicate` ends several waits, one event names each wait
+    in a separate change. Each `from` keeps the ID, recipient, asker and
+    a 500-character question preview. It omits structured groups to bound
+    the SSE frame. The ended rows retain the full questions.
     `clear_waiting` takes an optional `wait` (the `wait_id` the caller
     read). A client checks the feature first, because an older daemon
     ignores the field. The clear contract: A non-null `wait` turns on the

@@ -2101,8 +2101,13 @@ fn mark_duplicate(
         });
     }
     for wait in &old_waits {
+        let mut from = wait.to_snapshot();
+        if old_waits.len() > 1 {
+            from.question = board_core::wait_question_preview(&from.question).0;
+            from.questions = None;
+        }
         changes.push(ItemChange::WaitingOn {
-            from: Some(wait.to_snapshot()),
+            from: Some(from),
             to: None,
             comment: None,
             answers: None,
