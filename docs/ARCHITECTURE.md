@@ -2907,7 +2907,9 @@ generation right before they send:
   does not drop a hosted cancel: the release decision waits for the change.
   Only a confirmed revocation ends the body read. A write that runs while
   a credential change is pending at its body read gets HTTP 401 when that
-  change commits, with no `read_first` detail. The write may have
+  change commits, with no `read_first` detail. This applies to a reply
+  that gets the credential check. A successful first-run write with no
+  board data skips that check and is not withheld. The write may have
   committed before its reply got the 401, and the status does not tell the
   client whether it did. A decision that fails (a pending change at the
   deadline, a revocation or an expiry) leaves the call open and answers

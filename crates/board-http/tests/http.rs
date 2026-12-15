@@ -8532,6 +8532,15 @@ async fn hosted_upload_by_key_reserves_the_item_that_it_commits_to() -> TestResu
     h.finish().await
 }
 
+/// A board write with its two values, the read of the stored value and the
+/// extraction of that value from the read.
+type BoardWriteArm = (
+    fn(&str) -> Value,
+    [&'static str; 2],
+    (&'static str, Value),
+    fn(&Value) -> Option<String>,
+);
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hosted_board_write_replies_end_with_the_grant() -> TestResult {
     let (h, gate, token) = start_hosted_guard().await?;
@@ -8542,29 +8551,63 @@ async fn hosted_board_write_replies_end_with_the_grant() -> TestResult {
         .await?;
     let admin = json!({"board":"granted","agent":"event-reader","role":"admin"});
     h.fixture_rpc("set_member_role", admin.clone()).await?;
-    let requests = [
-        json!({"method":"set_member_role","params":{"board":"granted","agent":"peer","role":"admin"}}),
-        json!({"method":"update_label","params":{"board":"granted","label":"bug","description":"d"}}),
-        json!({"method":"update_board","params":{"board":"granted","description":"Changed"}}),
+    // Each arm writes two different values, so each write emits its own
+    // change event. The read shows the value that the write stored.
+    let arms: [BoardWriteArm; 3] = [
+        (
+            |role| json!({"method":"set_member_role","params":{"board":"granted","agent":"peer","role":role}}),
+            ["admin", "member"],
+            ("list_members", json!({"board":"granted"})),
+            |reply| {
+                let members = reply["result"]["items"].as_array()?;
+                let peer = members.iter().find(|m| m["agent"]["name"] == "peer")?;
+                peer["role"].as_str().map(str::to_owned)
+            },
+        ),
+        (
+            |text| json!({"method":"update_label","params":{"board":"granted","label":"bug","description":text}}),
+            ["first label", "second label"],
+            ("list_labels", json!({"board":"granted"})),
+            |reply| {
+                let labels = reply["result"]["items"].as_array()?;
+                let bug = labels.iter().find(|l| l["name"] == "bug")?;
+                bug["description"].as_str().map(str::to_owned)
+            },
+        ),
+        (
+            |text| json!({"method":"update_board","params":{"board":"granted","description":text}}),
+            ["first board", "second board"],
+            ("get_board", json!({"board":"granted"})),
+            |reply| {
+                reply["result"]["board"]["description"]
+                    .as_str()
+                    .map(str::to_owned)
+            },
+        ),
     ];
-    for request in requests {
+    for (write, values, (read, read_params), stored) in arms {
         // The end of the grant on another board leaves the reply as it is.
         let other = json!({"board":"other","agent":"event-reader"});
-        let call = h.rpc_as(true, Some(&token), request.clone());
+        let call = h.rpc_as(true, Some(&token), write(values[0]));
         let leave = json!({"method":"remove_member","params":other});
         let ((status, reply), changed) = at_guard(&h, &gate, call, leave).await?;
-        let case = format!("{}: {reply}", request["method"]);
+        let case = format!("{}: {reply}", values[0]);
         assert_eq!(changed, StatusCode::OK, "{case}");
         assert_eq!(status, StatusCode::OK, "{case}");
         assert_eq!(reply["ok"], true, "{case}");
         h.fixture_rpc("add_member", other).await?;
-        let call = h.rpc_as(true, Some(&token), request.clone());
+        // The end of the grant on the board of the write withholds it.
+        let call = h.rpc_as(true, Some(&token), write(values[1]));
         let remove = reader_grant("remove_member");
         let ((status, reply), changed) = at_guard(&h, &gate, call, remove).await?;
-        let case = format!("{}: {reply}", request["method"]);
+        let case = format!("{}: {reply}", values[1]);
         assert_eq!(changed, StatusCode::OK, "{case}");
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{case}");
         assert_eq!(reply["error"]["details"]["read_first"], true, "{case}");
+        let message = reply["error"]["message"].to_string();
+        assert!(message.contains("board access changed"), "{case}");
+        let read = h.fixture_rpc(read, read_params).await?;
+        assert_eq!(stored(&read).as_deref(), Some(values[1]), "{read}");
         h.fixture_rpc("add_member", admin.clone()).await?;
     }
     h.finish().await
