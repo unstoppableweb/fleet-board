@@ -7618,6 +7618,62 @@ async fn hosted_mcp_cancel_in_a_rotation_that_rolls_back_takes_effect() -> TestR
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_mcp_cancel_with_a_rotation_pending_at_its_body_read_takes_effect() -> TestResult {
+    let (h, gate, token) = start_hosted_guard().await?;
+    let agent = h.board.authenticate(&token).await?.agent.id;
+    let list = json!({"method":"list_inbox","params":{}});
+    let after = h.rpc_as(true, Some(&token), list).await?.1["result"]["cursor"].clone();
+    let wait = mcp_call(
+        1,
+        "board_inbox_wait",
+        &json!({"after":after,"timeout_secs":30}),
+    );
+    let cancel = json!({"jsonrpc":"2.0","method":"notifications/cancelled",
+        "params":{"requestId":1}});
+    let cancel_wait = async {
+        until("the hosted wait is open", || async {
+            Ok(board_http::test_support::mcp_open_waits(agent) == 1)
+        })
+        .await?;
+        // The rotation is pending while the cancel body is read, and rolls
+        // back after the body read ends. The cancel reaches its credential
+        // check only when the pending change did not end the body read.
+        let (at_body, release_body) = gate.hold_next_body_read();
+        let (at_check, release_check) = gate.hold_next_store_check();
+        let call = h.mcp(true, Some(&token), &cancel);
+        let rotation = async {
+            let wait = Duration::from_secs(10);
+            tokio::time::timeout(wait, at_body).await??;
+            board_daemon::test_support::refuse_next_credential_change(&h.board);
+            let (pending, change) =
+                board_daemon::test_support::hold_next_credential_change(&h.board);
+            let rotate = json!({"method":"rotate_agent_token","params":{"agent":"event-reader"}});
+            let rotating = h.rpc_as(false, None, rotate);
+            let decide = async {
+                tokio::time::timeout(wait, pending).await??;
+                let _ = release_body.send(());
+                tokio::time::timeout(wait, at_check)
+                    .await
+                    .map_err(|_| "the pending change ended the cancel body read")??;
+                let _ = release_check.send(());
+                drop(change);
+                TestResult::Ok(())
+            };
+            let (rotated, decided) = tokio::join!(rotating, decide);
+            assert_ne!(rotated?.0, StatusCode::OK, "the rotation");
+            decided
+        };
+        let (accepted, rotated) = tokio::join!(call, rotation);
+        rotated?;
+        assert_eq!(accepted?.status, StatusCode::ACCEPTED);
+        TestResult::Ok(())
+    };
+    let (reply, ()) = tokio::try_join!(h.mcp(true, Some(&token), &wait), cancel_wait)?;
+    assert_eq!(reply.tool_error_code(), "unavailable");
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hosted_mcp_inbox_wait_matches_after_an_unrelated_item_delete() -> TestResult {
     let (h, _gate, token) = start_hosted_guard().await?;
     let agent = h.board.authenticate(&token).await?.agent.id;
@@ -7646,6 +7702,68 @@ async fn hosted_mcp_inbox_wait_matches_after_an_unrelated_item_delete() -> TestR
     assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
     assert_eq!(reply.tool_ok()["matched"], true);
     h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_mcp_inbox_wait_timeout_during_the_item_watch_registration_holds_no_reads()
+-> TestResult {
+    let (h, gate, token) = start_hosted_guard().await?;
+    let list = json!({"method":"list_inbox","params":{}});
+    let after = h.rpc_as(true, Some(&token), list).await?.1["result"]["cursor"].clone();
+    let task = json!({"kind":"task","board":"granted","title":"Unrelated"});
+    let item = h.fixture_rpc("create_item", task).await?["result"]["item"]["id"].clone();
+    let delete = json!({"method":"delete_item","params":{"item":item}});
+    let sent = json!({"recipients":["event-reader"],"body":"about","about":"granted#1"});
+    h.fixture_rpc("send_message", sent).await?;
+    let wait = mcp_call(
+        1,
+        "board_inbox_wait",
+        &json!({"after":after,"timeout_secs":1}),
+    );
+    // The message matches on the first read, and the watch of its item
+    // cannot register before the tool deadline passes.
+    let (registering, _stalled) = gate.hold_next_item_watch();
+    let call = h.mcp(true, Some(&token), &wait);
+    let (reply, deleted) = at_guard(&h, &gate, call, delete).await?;
+    tokio::time::timeout(Duration::from_secs(10), registering).await??;
+    assert_eq!(deleted, StatusCode::OK);
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    assert_eq!(reply.tool_ok()["reason"], "timeout");
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_mcp_inbox_wait_unread_match_ignores_an_unrelated_item_move() -> TestResult {
+    // The match is on the first page, then on the second page of the scan.
+    for later in [0, 100] {
+        let (h, gate, token) = start_hosted_guard().await?;
+        let about = json!({"recipients":["event-reader"],"body":"about","about":"granted#1"});
+        h.fixture_rpc("send_message", about).await?;
+        // One sender sends at most 10 messages to one recipient per minute.
+        for sender in 0..later / 10 {
+            let (_, from) = h.fixture_agent(&format!("sender-{sender}")).await?;
+            for _ in 0..10 {
+                let plain = json!({"recipients":["event-reader"],"body":"plain"});
+                h.expect_rpc(Some(&from), StatusCode::OK, "send_message", plain)
+                    .await?;
+            }
+        }
+        let task = json!({"kind":"task","board":"granted","title":"Unrelated"});
+        let item = h.fixture_rpc("create_item", task).await?["result"]["item"]["id"].clone();
+        let moved = json!({"method":"move_item_board","params":{"item":item,"to_board":"other"}});
+        let wait = mcp_call(
+            1,
+            "board_inbox_wait",
+            &json!({"about":"granted#1","timeout_secs":5}),
+        );
+        let call = h.mcp(true, Some(&token), &wait);
+        let (reply, status) = at_guard(&h, &gate, call, moved).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(reply.status, StatusCode::OK, "{later}: {}", reply.body);
+        assert_eq!(reply.tool_ok()["matched"], true, "{later}");
+        h.finish().await?;
+    }
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -2757,7 +2757,12 @@ generation right before they send:
   credential answer, then the retryable `unavailable`; a keyed replay 410
   `snapshot_required` for a changed access and read-first for a delete or
   a passed deadline; a download 410; an error that names protected state
-  a data-free 410. A wiki write reply holds no stored text. The hand-off
+  a data-free 410. At a passed deadline, a read, a wait, a poll or a
+  cancel gets the retryable `unavailable`; a first-run write with board data
+  or a keyed replay gets the read-first `unavailable` (`retryable: false`);
+  a first-run `read_messages` gets `details.reread_ids`. A client follows
+  `retryable` and the recovery details, not the status code. A wiki write
+  reply holds no stored text. The hand-off
   is in process: the credential decision covers the return of the
   serialized response or the transfer of a chunk into its body frame.
   Every local reply keeps the immediate last check above.
@@ -2819,7 +2824,10 @@ generation right before they send:
   all its reads. An inbox wait watches the agent and its grants before it
   opens, not item moves. A delete or a move of an unrelated item does
   not end it. A matched result keeps that watch, and adds a watch on the
-  item that the message names. A timeout or cancel answer holds no board data
+  item that the message names. The scan of unread messages keeps its read
+  watches only while it runs, and the item watch registers inside the wait:
+  a tool deadline or a cancel during the registration drops the reads of
+  the wait. A timeout or cancel answer holds no board data
   and keeps no watch of a read: a delete or a move that commits while the
   wait is open does not refuse it. Time spent waiting for a message does
   not count against the result's release budget.
@@ -2867,8 +2875,9 @@ generation right before they send:
   the local rules. A hosted cancel takes no lock of its own: its reply gets
   the hosted release decision, and the request guard ends the call under
   that decision, with no await between the decision and the hand-off of the
-  202. A pending change at the first credential check does not drop a hosted
-  cancel: the release decision waits for the change. A decision that fails (a pending change at the deadline, a
+  202. A pending change at the body read or at the first credential check
+  does not drop a hosted cancel: the release decision waits for the change.
+  Only a confirmed revocation ends the body read. A decision that fails (a pending change at the deadline, a
   revocation or an expiry) leaves the call open and answers 503 or 401.
 - **Attachment download.** The handler notes `finished` before it opens
   the file, and opens it again when `started` changed after its credential
@@ -5794,8 +5803,9 @@ its 250 ms budget is left out of that reply).
   waits at most 100 ms
   (`CANCEL_DECISION_RETRY`) for another cancel or stream frame of the same
   agent, never for a credential change, then answers the same retryable
-  503 (§5). These are the local rules. A hosted cancel waits for a pending
-  change within the 5 s release budget, and takes effect under the
+  503 (§5). These are the local rules. A hosted cancel meets a pending
+  change at its body read and its credential check without an end. It
+  waits for the change within the 5 s release budget, and takes effect under the
   decision that hands off its 202 (§5).
   Each request gets its own MCP server bound to the authenticated agent;
   the call and wait caps are per agent across both listeners. Without the

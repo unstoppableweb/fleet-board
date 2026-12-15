@@ -3295,6 +3295,9 @@ pub mod test_support {
         /// A pause of the next last check.
         credential_read: std::sync::Mutex<Option<ReplyHold>>,
         body_read: std::sync::Mutex<Option<ReplyHold>>,
+        /// A pause of the next hosted inbox match before the watch of its
+        /// message's item registers.
+        item_watch: std::sync::Mutex<Option<ReplyHold>>,
         /// When each reported chunk was queued, with the chunk.
         queued_log: std::sync::Mutex<Vec<(std::time::Instant, axum::body::Bytes)>>,
         /// A pause of the next `/mcp` credential check before its store read.
@@ -3350,6 +3353,7 @@ pub mod test_support {
                     cancel_retry: std::sync::Mutex::new(None),
                     credential_read: std::sync::Mutex::new(None),
                     body_read: std::sync::Mutex::new(None),
+                    item_watch: std::sync::Mutex::new(None),
                     queued_log: std::sync::Mutex::new(Vec::new()),
                     store_check: std::sync::Mutex::new(None),
                     at_lock: std::sync::Mutex::new(None),
@@ -3660,6 +3664,22 @@ pub mod test_support {
             Self::held(&self.body_read).await;
         }
 
+        /// Holds the next hosted `/mcp` inbox match, one time, before the watch
+        /// of its message's item registers. As [`Self::hold_next_reply`].
+        #[must_use]
+        pub fn hold_next_item_watch(
+            &self,
+        ) -> (
+            tokio::sync::oneshot::Receiver<()>,
+            tokio::sync::oneshot::Sender<()>,
+        ) {
+            Self::arm(&self.item_watch)
+        }
+
+        pub(crate) async fn at_item_watch(&self) {
+            Self::held(&self.item_watch).await;
+        }
+
         /// Holds the next `/mcp` credential check of a read, a replay, a
         /// wait's result or a cancellation, once, before `Board::still_valid`.
         /// As [`Self::hold_next_reply`].
@@ -3825,6 +3845,10 @@ mod test_support {
         }
 
         pub(crate) fn at_body_read(&self) -> std::future::Ready<()> {
+            match *self {}
+        }
+
+        pub(crate) fn at_item_watch(&self) -> std::future::Ready<()> {
             match *self {}
         }
 
