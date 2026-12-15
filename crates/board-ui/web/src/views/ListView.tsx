@@ -192,8 +192,8 @@ export function GroupedList(props: {
   }
   if (props.groupJump) {
     for (const [id, key, label, direction] of [
-      ["list.next-group", "Alt+ArrowDown", "Next status group", 1],
-      ["list.prev-group", "Alt+ArrowUp", "Previous status group", -1],
+      ["list.next-group", "Shift+J", "Next status group", 1],
+      ["list.prev-group", "Shift+K", "Previous status group", -1],
     ] as const) {
       onCleanup(registerShortcut({
         id,
