@@ -701,10 +701,11 @@ pub(crate) enum Task {
         #[arg(long, value_parser = parse_duration)]
         timeout: Option<std::time::Duration>,
     },
-    /// Submit one structured answer set and clear the active wait.
+    /// Submit one structured answer set as the recipient. A recipient clear,
+    /// comment or reopened duplicate also permits a late answer.
     Answer {
         item: String,
-        /// Expected wait id. Omitted: the wait of the task card, or, when the task has no active wait, its latest cleared wait.
+        /// Expected wait id. Omitted: the wait of the task card, or, when the task has no active wait, its latest end if eligible.
         #[arg(long)]
         wait: Option<WaitId>,
         /// Read JSON answers from a file or '-' for stdin; omit for a TTY prompt.
@@ -967,12 +968,14 @@ pub(crate) enum Item {
     )]
     Ask {
         item: String,
-        /// Clear the current wait instead of setting or replacing it.
+        /// Clear as the recipient without answering, or withdraw as the asker.
+        /// Others, including administrators, need force. This command does
+        /// not offer force.
         #[arg(long, conflicts_with_all = ["agent", "question", "questions", "reactivate"])]
         clear: bool,
-        /// Bring the latest cleared wait back as the active wait: the same
-        /// questions and asker, no repost. Nothing changes when that wait is
-        /// active already.
+        /// Reactivate a wait after a recipient clear, a comment or reopening
+        /// a duplicate. Only the asker or a local administrator can reactivate
+        /// a withdrawal. Selecting the active wait changes nothing.
         #[arg(long, conflicts_with_all = ["agent", "question", "questions"])]
         reactivate: bool,
         /// With `--clear`: clear only this wait (the card's `wait_id`);

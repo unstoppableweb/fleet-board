@@ -2088,6 +2088,22 @@ fn tasks_projects_messages_counters_and_deletion() -> Result<()> {
         .as_str()
         .context("plain wait id")?
         .to_owned();
+    let withdrawn = board.output_as(
+        "wait-owner",
+        &[
+            "--json",
+            "-b",
+            "web",
+            "task",
+            "answer",
+            tid,
+            "--wait",
+            &plain_wait_id,
+        ],
+        4,
+    )?;
+    let error: Value = serde_json::from_slice(&withdrawn.stderr)?;
+    assert_eq!(error["error"]["details"]["reason"], "wait_cleared");
     let reactivated = board.json(&[
         "-b",
         "web",

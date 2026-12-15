@@ -238,8 +238,14 @@ comment exceeds 16 KiB, its error reports the excess. During an interactive
 answer, the CLI also lets you choose one answer to edit while keeping the
 rest. Malformed JSON is `invalid_request` (exit 64); an unreadable input path
 follows the existing `unavailable` convention (exit 1).
-The handshake manifest lists these bounds. Active and cleared waits accept
-answers. An answered or replaced wait returns `conflict/wait_cleared` (exit 4);
+The handshake manifest lists these bounds. The recipient can clear without
+answering. The asker withdraws the wait. Others, including administrators,
+need force (`forbidden/wait_clear_requires_force`, exit 7). The CLI does not
+offer force. An active structured wait accepts answers. For `state: cleared`,
+check `clear_kind`: `cleared`, `commented` and `duplicate` after reopening
+allow late answers and reactivation. Only the asker or local administrator
+can reactivate `withdrawn`. A forced, replaced, answered or unknown end
+allows neither action. An ineligible answer gives `conflict/wait_cleared` (exit 4);
 same-key retries return the original result. The CLI always sends the current
 wait id or the explicit `--wait`; direct `answer_wait` RPC calls require
 `wait` from the item (omission is `invalid_request`). The CLI limits structured

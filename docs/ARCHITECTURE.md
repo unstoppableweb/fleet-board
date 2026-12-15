@@ -566,6 +566,9 @@ that duplicate's board.
     use the newest `waiting_on` change in the last `limits::WAIT_LOOKUP_EVENTS`
     (500) item events. Hosted fallback requires a visible event on the
     current board. Wire states are `active`, `cleared` and `answered`.
+    For `cleared`, check `clear_kind`, not the state alone. A missing kind
+    in a stored event uses the answer, force or comment evidence, else a
+    recipient clear. An unknown kind does not imply a recipient clear.
     `reactivate_wait { item, wait?, if_version?, if_owner? }`
     makes an eligible wait active in one transaction: the same
     `wait_id`, questions and asker, `waiting_since` now, and one
@@ -1690,8 +1693,8 @@ the optional `wait_id`, question, comment and notice fields, the
 `wait_cleared` conflict reason and the structured wait limits above. It does
 not add a migration: new fields are persisted in the existing JSON item,
 event, comment and message payloads. The feature `wait.reactivate` announces
-the `get_wait` and `reactivate_wait` methods, the late `answer_wait` of a
-cleared wait and the optional `reactivated` field of the `waiting_on` change.
+the `get_wait` and `reactivate_wait` methods, the late `answer_wait` of an
+eligible wait and the optional `reactivated` field of the `waiting_on` change.
 The feature `wait.target_expired` announces the optional `target_expired` field
 of the `waiting_on` change, the expiry-sweep event and asker notice for active
 waits on an expired non-human agent, and the expiry check in `set_waiting` and

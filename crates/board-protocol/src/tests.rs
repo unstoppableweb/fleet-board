@@ -2777,7 +2777,7 @@ fn results() -> Vec<(String, Value)> {
                     since: None,
                     ended_at: Some(Timestamp(1_700_000_000_000)),
                     comment: Some(comment_id()),
-                    clear_kind: None,
+                    clear_kind: Some(board_core::WaitClearKind::Commented),
                     reason: None,
                     target_expired: false,
                 }),
@@ -3706,6 +3706,45 @@ fn wire_contract_golden_snapshots_and_round_trips() {
 
     let mut result_values = results().into_iter().collect::<BTreeMap<_, _>>();
     assert_eq!(result_values.len(), METHOD_NAMES.len());
+    {
+        use board_core::{ActorRef, WaitClearKind, WaitView};
+        let member = ActorRef::Agent {
+            agent: agent_ref(),
+            token_digest: board_core::TokenDigest::new([0; 32]),
+        };
+        let mut wire = result_values["get_wait"]["wait"].clone();
+        wire.as_object_mut().unwrap().remove("clear_kind");
+        let plain: WaitView = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(round_trip(&plain), wire);
+        for (name, kind, late, resume) in [
+            ("cleared", WaitClearKind::Cleared, true, true),
+            ("commented", WaitClearKind::Commented, true, true),
+            ("duplicate", WaitClearKind::Duplicate, true, true),
+            ("withdrawn", WaitClearKind::Withdrawn, false, true),
+            ("forced", WaitClearKind::Forced, false, false),
+            ("replaced", WaitClearKind::Replaced, false, false),
+            ("answered", WaitClearKind::Answered, false, false),
+            ("future_end", WaitClearKind::Unknown, false, false),
+        ] {
+            wire["clear_kind"] = json!(name);
+            wire["state"] = json!(if kind == WaitClearKind::Answered {
+                "answered"
+            } else {
+                "cleared"
+            });
+            let read: WaitView = serde_json::from_value(wire.clone()).unwrap();
+            let end = read.clear_kind.unwrap();
+            assert_eq!(end, kind);
+            assert_eq!(end.allows_late_answer(), late);
+            assert_eq!(end.allows_reactivation(&member, Some(agent_id())), resume);
+            assert_eq!(
+                end.allows_reactivation(&member, Some(subscriber_agent_id())),
+                late
+            );
+            assert_eq!(end.allows_reactivation(&ActorRef::LocalAdmin, None), resume);
+            assert_eq!(round_trip(&read)["clear_kind"], kind.as_str());
+        }
+    }
     result_values.insert(
         "query_items_grouped".to_owned(),
         serde_json::to_value(QueryItemsResult::from(board_core::filter::GroupedPage {

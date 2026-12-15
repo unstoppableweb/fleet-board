@@ -452,7 +452,9 @@ The asker's `waiting_on` inbox notice carries the same `answers` array:
 
 Use a plain wait (`board task ask "web/$RUN/api" alice "..."`) only for a
 question that has no options. `board task ask "web/$RUN/api" --clear`
-clears a sole wait. For multiple waits, specify `--wait WAIT_ID`.
+clears a sole wait as its recipient or withdraws it as its asker. Others,
+including administrators, need force, which the CLI does not offer.
+For multiple waits, specify `--wait WAIT_ID`.
 
 ### An owner has gone quiet
 
