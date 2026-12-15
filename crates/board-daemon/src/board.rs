@@ -371,12 +371,7 @@ impl Authenticated {
             client_session.filter(|value| board_core::is_valid_client_session(value))
             && let Some(expected) = self.agent.harness_ref.as_deref()
         {
-            log_session_mismatch(
-                &board_core::AgentRef::from(&self.agent),
-                method,
-                session,
-                expected,
-            );
+            log_session_mismatch(self.agent.id, method, session, expected);
         }
     }
 
@@ -1624,7 +1619,7 @@ impl Board {
                     .ok()
                     .and_then(|identities| identities.get(&agent.id)?.harness_ref.clone());
                 if let Some(expected) = expected {
-                    log_session_mismatch(agent, &method, session, &expected);
+                    log_session_mismatch(agent.id, &method, session, &expected);
                 }
             }
             let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -6533,7 +6528,7 @@ pub(crate) fn token_refused(method: &str, field: &str) -> ApiError {
     ApiError::token_in_text(field)
 }
 
-fn log_session_mismatch(agent: &board_core::AgentRef, method: &str, session: &str, expected: &str) {
+fn log_session_mismatch(agent: AgentId, method: &str, session: &str, expected: &str) {
     if expected != session {
         let expected_session = if board_core::is_valid_client_session(expected) {
             expected
@@ -6541,8 +6536,7 @@ fn log_session_mismatch(agent: &board_core::AgentRef, method: &str, session: &st
             "<redacted>"
         };
         tracing::warn!(
-            actor = %agent.id,
-            actor_name = %agent.name,
+            actor = %agent,
             method,
             client_session = %session,
             expected_session = %expected_session,

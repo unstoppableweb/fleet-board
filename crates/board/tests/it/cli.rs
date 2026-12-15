@@ -10105,7 +10105,7 @@ fn fleet_session_id_records_client_session_and_logs_mismatch() -> Result<()> {
             "--json",
             "agent",
             "register",
-            "worker",
+            "session-fixture",
             "--harness",
             "fleet",
             "--harness-ref",
@@ -10116,7 +10116,9 @@ fn fleet_session_id_records_client_session_and_logs_mismatch() -> Result<()> {
         None,
         0,
     )?;
-    let token = serde_json::from_slice::<Value>(&reg_out.stdout)?["token"]
+    let registration = serde_json::from_slice::<Value>(&reg_out.stdout)?;
+    let agent_id = registration["agent"]["id"].as_str().context("worker id")?;
+    let token = registration["token"]
         .as_str()
         .context("worker token")?
         .to_owned();
@@ -10213,6 +10215,13 @@ fn fleet_session_id_records_client_session_and_logs_mismatch() -> Result<()> {
         "expected actor.session_mismatch warning in boardd.log"
     );
     assert!(!log.contains(&token), "boardd.log holds the agent token");
+    for line in log
+        .lines()
+        .filter(|line| line.contains("actor.session_mismatch"))
+    {
+        assert!(line.contains(agent_id), "missing agent id");
+        assert!(!line.contains("session-fixture"), "unexpected agent name");
+    }
     assert!(log.lines().any(|line| {
         line.contains("actor.session_mismatch") && line.contains("expected_session=<redacted>")
     }));
