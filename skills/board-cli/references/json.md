@@ -243,7 +243,7 @@ answers. An answered or replaced wait returns `conflict/wait_cleared` (exit 4);
 same-key retries return the original result. The CLI always sends the current
 wait id or the explicit `--wait`; direct `answer_wait` RPC calls require
 `wait` from the item (omission is `invalid_request`). The CLI limits structured
-waits and answers to tasks. The daemon also accepts them on projects.
+waits and answers to tasks. The daemon accepts them on projects only with SQLite.
 
 A complete `--questions` file is a JSON array of one to ten questions. This
 example shows every field. `options`, `multi_select`, `recommended` and
