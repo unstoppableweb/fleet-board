@@ -61,6 +61,7 @@ the keyboard can do, and the frequent things take one key.
   Unified, when server-ordered paging is available). In List, `j` / Down Arrow
   selects the next row and `k` / Up Arrow the previous row, across expanded
   groups. Enter opens the selected item's page.
+- In a single board's task or project List, `Alt+↓` and `Alt+↑` focus the first row of the next or previous nonempty, expanded status group. The shortcuts stop at the ends.
 - **On the task page**: `J` / `K` (next and previous task of the view it was
   opened from), `⌘.` / `Ctrl+.` (copy the ID, `board#n`), `⌘⇧.` (copy the
   branch name, `<slug>-<n>-<title>`) and `⌘⇧,` (copy the link), Linear's keys.

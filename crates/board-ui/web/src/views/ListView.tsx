@@ -37,6 +37,7 @@ export function GroupedList(props: {
   onOrder: (order: (() => Iterable<string>) | undefined) => void;
   item: () => string | number | null;
   keyboard: () => boolean;
+  groupJump?: boolean;
   fallbackToLayout?: boolean;
   onApi?: (api: GroupedListHandle | undefined) => void;
   empty?: JSX.Element;
@@ -189,6 +190,29 @@ export function GroupedList(props: {
       run: () => move(direction),
     }));
   }
+  if (props.groupJump) {
+    for (const [id, key, label, direction] of [
+      ["list.next-group", "Alt+ArrowDown", "Next status group", 1],
+      ["list.prev-group", "Alt+ArrowUp", "Previous status group", -1],
+    ] as const) {
+      onCleanup(registerShortcut({
+        id,
+        key,
+        scope: "board",
+        label,
+        when: () => props.keyboard() && rowFocus === document.activeElement,
+        run: () => {
+          const id = rowFocus?.dataset.task;
+          if (id === undefined) return;
+          const groupId = props.groupOf(id);
+          const groups = expanded().filter((group) => group.rows.length > 0);
+          const index = groups.findIndex((group) => group.id === groupId);
+          const next = index < 0 ? undefined : groups[index + direction]?.rows[0];
+          if (next !== undefined) focusRow(next);
+        },
+      }));
+    }
+  }
 
   return (
     <div class="board-list" role="region" aria-label={props.ariaLabel} tabIndex={-1} ref={scroll} onScroll={refresh} style={{ "--list-row-height": `${ROW_HEIGHT}px` }}>
@@ -298,6 +322,7 @@ export default function ListView(props: {
       onOrder={props.onOrder}
       item={props.item}
       keyboard={props.keyboard}
+      groupJump
       footer={(group) => {
         const paging = () => { ctx.view.column(group.id); return ctx.store.hasMore(group.id); };
         const loading = () => { ctx.view.column(group.id); return ctx.store.isLoading(group.id); };
