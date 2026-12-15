@@ -25,6 +25,7 @@ fn admin(now: i64) -> WriteCtx {
         now: Timestamp(now),
         idempotency: None,
         surface: None,
+        client_session: None,
     }
 }
 

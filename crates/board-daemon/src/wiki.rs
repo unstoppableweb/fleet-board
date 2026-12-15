@@ -92,6 +92,7 @@ impl Board {
                 fingerprint: Fingerprint::from_bytes([0; 32]),
             }),
             surface: Some(surface),
+            client_session: None,
         };
         let store = self.store();
         let limits = self.wiki_limits();

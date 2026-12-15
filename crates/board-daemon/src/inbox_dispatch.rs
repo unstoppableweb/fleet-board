@@ -450,6 +450,7 @@ mod tests {
                     now: Timestamp(1),
                     idempotency: None,
                     surface: None,
+                    client_session: None,
                 },
                 NewAgent {
                     name: AgentName::parse("page-reader")?,
@@ -473,6 +474,7 @@ mod tests {
             now: Timestamp(2),
             idempotency: None,
             surface: None,
+            client_session: None,
         };
         let message = |text: &'static str| -> Result<SendMessage, board_core::CoreError> {
             Ok(SendMessage {

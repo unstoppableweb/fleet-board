@@ -1375,6 +1375,7 @@ async fn a_comment_delete_erases_its_exclusive_attachment_files() -> TestResult 
                 now: Timestamp::now(),
                 idempotency: None,
                 surface: None,
+                client_session: None,
             },
             third.parse()?,
         )
@@ -2368,6 +2369,7 @@ async fn a_file_published_before_a_failed_attachment_commit_is_erased() -> TestR
                 now: Timestamp::now(),
                 idempotency: None,
                 surface: None,
+                client_session: None,
             },
             comment.parse()?,
         )
@@ -2913,6 +2915,7 @@ async fn a_replay_read_again_after_its_key_is_reused_reads_first() -> TestResult
                     fingerprint: other.fingerprint(),
                 }),
                 surface: None,
+                client_session: None,
             },
             item,
             board_core::CommentBody::parse("other")?,
