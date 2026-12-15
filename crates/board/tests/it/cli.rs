@@ -4100,16 +4100,27 @@ fn missing_ambiguous_and_invalid_identity_exit_seven() -> Result<()> {
 }
 
 #[test]
-fn multi_wait_feature_reserves_the_cli_topic() -> Result<()> {
+fn multi_wait_feature_accepts_the_cli_topic() -> Result<()> {
     let board = Board::new()?;
     board.board()?;
-    for args in [
-        ["inbox", "list", "--topic", "wait_requested"],
-        ["agent", "update", "--immediate", "wait_requested"],
-        ["agent", "update", "--digest-topics", "wait_requested"],
-    ] {
-        board.output(&args, 64)?;
-    }
+    board.json(&["inbox", "list", "--topic", "wait_requested"])?;
+    let immediate = board.json(&["agent", "update", "--immediate", "wait_requested"])?;
+    assert_eq!(
+        immediate["agent"]["delivery_prefs"]["immediate_topics"],
+        json!(["wait_requested"])
+    );
+    let digest = board.json(&[
+        "agent",
+        "update",
+        "--immediate",
+        "",
+        "--digest-topics",
+        "wait_requested",
+    ])?;
+    assert_eq!(
+        digest["agent"]["delivery_prefs"]["digest_topics"],
+        json!(["wait_requested"])
+    );
     Ok(())
 }
 

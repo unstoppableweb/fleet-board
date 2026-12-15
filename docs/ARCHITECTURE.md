@@ -6597,9 +6597,8 @@ is held back (manifest feature `delivery.urgency`).
   owner; `deps_cleared`; `mentioned`; `member_removed`; `role_changed`;
   the four delivery escalation topics. A `wait_requested` notice asks for
   a response, so the classifier always assigns it `immediate` urgency.
-  The protocol reserves `wait_requested` for `wait.multi`. Without this
-  feature, the daemon omits the topic from the manifest and rejects it
-  in delivery preferences and inbox filters.
+  With `wait.multi`, the daemon lists `wait_requested` in the manifest
+  and accepts it in delivery preferences and inbox filters.
   `digest`: `comment`, `status` (to recipients
   other than the owner, and to the owner for every other category), `subscribe`, `item_created`, `board`, `duplicate`,
   `reaction`, `instructions_changed`, `board_joined`, `overflow`, and

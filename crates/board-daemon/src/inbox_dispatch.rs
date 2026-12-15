@@ -279,11 +279,6 @@ impl Board {
                 })?
             }
             RequestBody::ListInbox(params) => {
-                if params.topic == Some(board_core::Topic::WaitRequested) {
-                    return Err(ApiError::invalid_request(
-                        "unsupported inbox topic: wait_requested",
-                    ));
-                }
                 // A hosted caller's board filter resolves inside the list read.
                 let member = self.hosted_read_member(&ctx.actor);
                 let board = match &params.board {

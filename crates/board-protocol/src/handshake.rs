@@ -71,6 +71,7 @@ pub const TOPICS: &[&str] = &[
     "overflow",
     "deps_cleared",
     "waiting_on",
+    "wait_requested",
     "delivery_degraded",
     "delivery_recovered",
     "delivery_repointed",

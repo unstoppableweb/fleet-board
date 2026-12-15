@@ -410,7 +410,7 @@ impl DeliveryPrefs {
             if topics.len() > PREF_TOPICS_MAX {
                 return Err(CoreError::invalid(field, "at most 32 topics"));
             }
-            if topics.contains(&Topic::Unknown) || topics.contains(&Topic::WaitRequested) {
+            if topics.contains(&Topic::Unknown) {
                 return Err(CoreError::invalid(field, "must name known topics"));
             }
         }
@@ -1122,7 +1122,7 @@ mod tests {
     }
 
     #[test]
-    fn multi_wait_feature_reserves_the_delivery_topic() {
+    fn multi_wait_feature_accepts_the_delivery_topic() {
         for immediate in [false, true] {
             let mut prefs = DeliveryPrefs::default();
             if immediate {
@@ -1130,7 +1130,7 @@ mod tests {
             } else {
                 prefs.digest_topics.push(Topic::WaitRequested);
             }
-            assert!(prefs.validate().is_err());
+            assert!(prefs.validate().is_ok());
         }
     }
 
@@ -1138,7 +1138,7 @@ mod tests {
     fn delivery_prefs_patch_limits_supplied_topic_lists() {
         let known: Vec<_> = TOPICS
             .into_iter()
-            .filter(|topic| !matches!(topic, Topic::Unknown | Topic::WaitRequested))
+            .filter(|topic| *topic != Topic::Unknown)
             .collect();
         let defaults = DeliveryPrefs::default();
         let accepted = DeliveryPrefsPatch {

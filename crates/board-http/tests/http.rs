@@ -10855,12 +10855,12 @@ async fn test_delivery_runs_in_worker_for_owner_and_local_administrator() -> Tes
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn multi_wait_feature_reserves_the_inbox_topic() -> TestResult {
+async fn multi_wait_feature_accepts_the_inbox_topic() -> TestResult {
     let harness = Harness::start().await?;
     let request = json!({"method":"list_inbox","params":{"topic":"wait_requested"}});
     let (status, reply) = harness.rpc(request).await?;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(reply["error"]["code"], "invalid_request");
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(reply["result"]["items"], json!([]));
     harness.finish().await
 }
 
