@@ -9942,8 +9942,9 @@ fn check_rotation_publication(env_only: bool) -> Result<()> {
     lock.lock()?;
     fs::rename(&file, &pending)?;
     let (send, receive) = mpsc::channel();
+    let worker = cli.clone();
     let rotation = thread::spawn(move || {
-        let result = cli.with_identity_env(
+        let result = worker.with_identity_env(
             &["agent", "rotate-token", "writer", "--admin", "--no-save"],
             None,
             None,
@@ -9956,7 +9957,7 @@ fn check_rotation_publication(env_only: bool) -> Result<()> {
     let early = receive.recv_timeout(Duration::from_secs(1)).is_ok();
     fs::rename(pending, &file)?;
     drop(lock);
-    rotation.join().expect("rotation worker")?;
+    join_worker(rotation, &cli, "rotation", THREAD_JOIN_TIMEOUT)?;
     assert!(!early, "rotation completed during publication");
     assert_eq!(file.exists(), env_only, "unexpected credential file state");
     Ok(())
