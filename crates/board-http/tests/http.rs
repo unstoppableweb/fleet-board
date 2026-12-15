@@ -3035,7 +3035,6 @@ async fn hosted_event_scans_resume_before_an_unfinished_row() -> TestResult {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "hosted /mcp is refused"]
 async fn hosted_mcp_poll_ends_a_withheld_gap_at_the_log_end() -> TestResult {
     let h = Harness::start_gated(None, None, "127.0.0.1:0", McpMode::Events, None, true).await?;
     let token = event_test_boards(&h, &["granted", "hidden"]).await?;
@@ -3074,7 +3073,6 @@ async fn hosted_mcp_poll_ends_a_withheld_gap_at_the_log_end() -> TestResult {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "hosted /mcp is refused"]
 async fn hosted_mcp_stream_resumes_an_open_gap_cursor() -> TestResult {
     let tuning = board_http::test_support::McpTuning {
         stream_timing: board_mcp::StreamTiming {
@@ -3153,7 +3151,6 @@ async fn hosted_mcp_stream_resumes_an_open_gap_cursor() -> TestResult {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "hosted /mcp is refused"]
 async fn hosted_mcp_poll_gap_with_more_pages_does_not_repeat() -> TestResult {
     let h = Harness::start_gated(None, None, "127.0.0.1:0", McpMode::Events, None, true).await?;
     let token = event_test_boards(&h, &["granted", "other", "hidden"]).await?;
@@ -3535,8 +3532,7 @@ async fn hosted_board_events_scope_replay_live_and_rpc() -> TestResult {
                 .mcp(true, Some(&token), &mcp_call(7, tool, &arguments))
                 .await?;
             if hosted {
-                // `/mcp` is refused to a hosted agent.
-                assert_eq!(reply.status, StatusCode::FORBIDDEN, "{tool}");
+                assert_eq!(reply.tool_error_code(), "not_found", "{tool}");
             } else {
                 reply.tool_ok();
             }
@@ -3560,11 +3556,25 @@ async fn hosted_board_events_scope_replay_live_and_rpc() -> TestResult {
                     }),
                 )
             };
-            let refused = h.mcp(true, Some(&token), &poll(Value::Null)).await?;
-            assert_eq!(refused.status, StatusCode::FORBIDDEN);
+            let start_poll = h.mcp(true, Some(&token), &poll(Value::Null)).await?;
             let (status, _) = h.rpc(json!({"method":"move_item_board","params":{"item":"granted#1","to_board":"hidden"}})).await?;
             assert_eq!(status, StatusCode::OK);
             let next = event_test_write(&h, "granted").await?;
+            let first_poll = h
+                .mcp(
+                    true,
+                    Some(&token),
+                    &poll(start_poll.rpc_ok()["cursor"].clone()),
+                )
+                .await?;
+            let filtered = first_poll.rpc_ok();
+            assert_eq!(filtered["events"], json!([]));
+            assert_eq!(filtered["hasMore"], true);
+            assert_eq!(filtered["truncated"], true);
+            let second_poll = h
+                .mcp(true, Some(&token), &poll(filtered["cursor"].clone()))
+                .await?;
+            assert_eq!(second_poll.rpc_ok()["events"][0]["data"]["cursor"], next);
             let read = |after: &str| json!({"method":"events_after","params":{"after":after,"limit":1,"budgeted":true}});
             let (status, filtered) = h.rpc_as(true, Some(&token), read(&granted_live)).await?;
             assert_eq!(status, StatusCode::OK);
@@ -3663,7 +3673,6 @@ async fn hosted_board_event_handoff_fails_closed_after_membership_changes() -> T
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "hosted /mcp is refused"]
 async fn hosted_mcp_drops_buffered_board_frames_after_membership_changes() -> TestResult {
     let (gate, queued) = board_http::test_support::EgressGate::new();
     let h = Harness::start_gated(
@@ -3779,7 +3788,6 @@ async fn hosted_event_reply_checks_credential_and_redaction_after_a_pending_gran
 /// decision that ends past the budget, the stream ends. The budget starts
 /// before the frame registers its grant watch.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "hosted /mcp is refused"]
 async fn hosted_mcp_frame_waits_for_a_pending_grant_end() -> TestResult {
     let budget = Duration::from_secs(2);
     let tuning = board_http::test_support::McpTuning {
@@ -3952,7 +3960,6 @@ async fn registration_past_the_budget(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "hosted /mcp is refused"]
 async fn hosted_mcp_resume_refuses_revoked_board_before_activation() -> TestResult {
     let h = Harness::start_gated(None, None, "127.0.0.1:0", McpMode::Events, None, true).await?;
     let token = event_test_boards(&h, &["granted"]).await?;
@@ -3979,7 +3986,6 @@ async fn hosted_mcp_resume_refuses_revoked_board_before_activation() -> TestResu
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "hosted /mcp is refused"]
 async fn hosted_mcp_idle_wake_skips_membership_queries_for_hidden_events() -> TestResult {
     for arguments in [json!({}), json!({"boards":["granted"]})] {
         assert_hosted_mcp_idle_wake(arguments).await?;
@@ -4304,7 +4310,6 @@ async fn next_within(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "hosted /mcp is refused"]
 async fn hosted_mcp_idle_stream_settles_after_a_withheld_backlog() -> TestResult {
     // The default heartbeat, and one shorter than the wake's backlog scan.
     for heartbeat in [None, Some(Duration::from_millis(250))] {
@@ -4380,7 +4385,6 @@ async fn assert_idle_stream_settles(heartbeat: Option<Duration>) -> TestResult {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "hosted /mcp is refused"]
 async fn hosted_mcp_wake_scan_restarts_after_a_grant() -> TestResult {
     use board_store_sqlite::test_support::{set_query_budget, set_query_probe};
 
@@ -4474,7 +4478,6 @@ async fn hosted_mcp_wake_scan_restarts_after_a_grant() -> TestResult {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "hosted /mcp is refused"]
 async fn hosted_mcp_wake_scan_restarts_after_a_revoke_and_regrant() -> TestResult {
     use board_store_sqlite::test_support::{set_query_budget, set_query_probe};
 
@@ -4580,7 +4583,6 @@ async fn hosted_mcp_wake_scan_restarts_after_a_revoke_and_regrant() -> TestResul
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "hosted /mcp is refused"]
 async fn hosted_mcp_wake_scan_keeps_the_head_after_the_end_of_the_log() -> TestResult {
     use board_http::test_support::McpWakeOutcome;
     use board_store_sqlite::test_support::{
@@ -4836,7 +4838,6 @@ async fn hosted_sse_limit_is_shared_and_released_on_disconnect() -> TestResult {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "hosted /mcp is refused"]
 async fn hosted_mcp_rechecks_only_selected_and_referenced_boards() -> TestResult {
     for referenced in [false, true] {
         let (gate, queued) = board_http::test_support::EgressGate::new();
@@ -7405,7 +7406,7 @@ async fn start_hosted_guard()
     gate.open();
     let limit = Some(1 << 20);
     let gated = Some(Arc::clone(&gate));
-    let h = Harness::start_gated(limit, None, "127.0.0.1:0", McpMode::Off, gated, true).await?;
+    let h = Harness::start_gated(limit, None, "127.0.0.1:0", McpMode::Events, gated, true).await?;
     let token = event_test_boards(&h, &["granted", "other"]).await?;
     event_test_write(&h, "granted").await?;
     Ok((h, gate, token))
@@ -7486,6 +7487,135 @@ async fn across_changes<T>(
     let (reply, changed) = tokio::join!(reply, step);
     changed?;
     reply
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_agent_delivery_when_a_peer_leaves_the_last_shared_board() -> TestResult {
+    let (h, gate, token) = start_hosted_guard().await?;
+    let (peer, _) = h.fixture_agent("peer").await?;
+    let remove = json!({"method":"remove_member","params":{"board":"granted","agent":"peer"}});
+    let get = json!({"method":"get_agent","params":{"agent":"peer"}});
+    let list = json!({"method":"list_agents","params":{}});
+    let members = json!({"method":"list_members","params":{"board":"granted"}});
+    let read = |request| h.rpc_as(true, Some(&token), request);
+    for request in [members, get, list] {
+        let roster = request["method"] == "list_members";
+        let delivery = |reply: Value| -> TestResult<bool> {
+            let result = &reply["result"];
+            let row = match result["items"].as_array() {
+                Some(items) if roster => {
+                    return Ok(items
+                        .iter()
+                        .any(|row| row["agent"]["id"] == peer && !row["delivery"].is_null()));
+                }
+                Some(items) => items
+                    .iter()
+                    .find(|row| row["id"] == peer)
+                    .ok_or("no peer")?,
+                None => &result["agent"],
+            };
+            assert_eq!(row["id"], peer);
+            Ok(!row["delivery"].is_null())
+        };
+        h.fixture_membership("add_member", "granted", "peer")
+            .await?;
+        assert!(delivery(read(request.clone()).await?.1)?);
+        let held = gate.hold_next_dispatched();
+        let ((status, reply), changed) =
+            at_hold(&h, held, read(request.clone()), remove.clone(), None).await?;
+        assert_eq!(changed, StatusCode::OK);
+        assert_eq!(status, StatusCode::OK);
+        assert!(!delivery(reply)?, "{}", request["method"]);
+        h.fixture_membership("add_member", "granted", "peer")
+            .await?;
+        let ((status, reply), _) = at_guard(&h, &gate, read(request), remove.clone()).await?;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(reply.get("result").is_none());
+    }
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_mcp_replies_lose_access_before_release() -> TestResult {
+    let (h, gate, token) = start_hosted_guard().await?;
+    let get = mcp_call(1, "board_item_get", &json!({"item":"granted#1"}));
+    h.mcp(true, Some(&token), &get).await?.tool_ok();
+    let after = h.board.store().head().await?;
+    let sent = json!({"recipients":["event-reader"],"body":"guarded"});
+    let ids = h.fixture_rpc("send_message", sent).await?["result"]["ids"].clone();
+    let read = mcp_call(2, "board_inbox_read", &json!({"ids":ids}));
+    let events = mcp_call(3, "board_events_after", &json!({"after":after}));
+    let wait = mcp_call(
+        4,
+        "board_inbox_wait",
+        &json!({"after":after,"timeout_secs":2}),
+    );
+    let create = mcp_call(
+        5,
+        "board_item_create",
+        &json!({"board":"granted","kind":"task","title":"Guarded","idempotency_key":"guarded-mcp"}),
+    );
+    let claim = mcp_call(
+        6,
+        "board_item_claim",
+        &json!({"item":"granted#1","steal":false}),
+    );
+    let owned = json!({"item":"granted#1","steal":false,"owner":"test-agent"});
+    h.fixture_rpc("claim_item", owned).await?;
+    let unavailable = StatusCode::SERVICE_UNAVAILABLE;
+    for (message, expected, marker) in [
+        (&get, unavailable, None),
+        (&events, unavailable, None),
+        (&wait, unavailable, None),
+        (&read, unavailable, Some("reread_ids")),
+        (&create, unavailable, Some("read_first")),
+        (&create, StatusCode::GONE, None),
+        (&claim, StatusCode::GONE, None),
+    ] {
+        let call = h.mcp(true, Some(&token), message);
+        let (reply, changed) = at_guard(&h, &gate, call, reader_grant("remove_member")).await?;
+        assert_eq!(changed, StatusCode::OK);
+        assert_eq!(reply.status, expected, "{}", message["id"]);
+        let error = &reply.body["error"];
+        assert!(reply.body.get("result").is_none());
+        assert!(!reply.body.to_string().contains("test-agent"));
+        if let Some(field) = marker {
+            assert_eq!(error["details"][field], true);
+        } else {
+            assert!(error["details"].is_null());
+        }
+        assert_eq!(
+            error["retryable"],
+            expected == unavailable && marker != Some("read_first")
+        );
+        h.fixture_admin(reader_grant("add_member")).await?;
+    }
+    let held = gate.hold_next_dispatched();
+    let call = h.mcp(true, Some(&token), &get);
+    at_rotation(&h, held, call, 200, true).await?.tool_ok();
+    let held = gate.hold_next_dispatched();
+    let call = h.mcp(true, Some(&token), &get);
+    let (reply, _) = at_hold(&h, held, call, reader_grant("remove_member"), None).await?;
+    assert_eq!(reply.tool_error_code(), "not_found");
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_mcp_grant_is_pending_past_the_read_deadline() -> TestResult {
+    let (h, gate, token) = start_hosted_guard().await?;
+    let get = mcp_call(1, "board_item_get", &json!({"item":"granted#1"}));
+    let hold = board_store_sqlite::test_support::hold_next_revoking_commit(&h.sqlite);
+    let writer = Some((hold, Duration::from_secs(6)));
+    let call = h.mcp(true, Some(&token), &get);
+    let remove = reader_grant("remove_member");
+    let (reply, _) = at_hold(&h, gate.hold_next_guard(), call, remove, writer).await?;
+    assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(
+        reply.body["error"]["message"]
+            .to_string()
+            .contains("in time")
+    );
+    h.finish().await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -8049,7 +8179,12 @@ async fn every_hosted_reply_leaves_through_its_release_check() -> TestResult {
             let name = if unchecked { "c.md" } else { "b.md" };
             let mut request = match path {
                 PATH_HELLO => get(path)?,
-                PATH_MCP | PATH_RPC => Request::post(path)
+                PATH_MCP => Request::post(path)
+                    .header("Content-Type", "application/json")
+                    .header("Accept", "application/json, text/event-stream")
+                    .header("MCP-Protocol-Version", "2025-11-25")
+                    .body(Full::new(Bytes::from(serde_json::to_vec(&mcp_list(1))?)))?,
+                PATH_RPC => Request::post(path)
                     .header("Content-Type", "application/json")
                     .body(Full::new(Bytes::from(serde_json::to_vec(&rpc)?)))?,
                 PATH_WIKI_WRITE => wiki_write::create(board, name).body(data.clone())?,
@@ -8073,8 +8208,6 @@ async fn every_hosted_reply_leaves_through_its_release_check() -> TestResult {
                 let error = board_protocol::ApiError::internal("the reply has no release check");
                 let expected = json!({"ok":false,"error":error});
                 assert_eq!(serde_json::from_slice::<Value>(&body)?, expected, "{path}");
-            } else if path == PATH_MCP {
-                assert_eq!(status, StatusCode::FORBIDDEN);
             } else {
                 assert_eq!(status, StatusCode::OK, "{path}");
                 if path == PATH_ATTACHMENT_CONTENT {
@@ -8085,6 +8218,11 @@ async fn every_hosted_reply_leaves_through_its_release_check() -> TestResult {
                 let result = &value["result"];
                 match path {
                     PATH_HELLO => assert_eq!(value["protocol"], 4),
+                    PATH_MCP => assert!(
+                        result["tools"]
+                            .as_array()
+                            .is_some_and(|tools| !tools.is_empty())
+                    ),
                     PATH_RPC => assert_eq!(result["board"]["id"], board),
                     PATH_WIKI_WRITE => assert_eq!(result["revision"], 1),
                     PATH_WIKI_READ => assert_eq!(result["markdown"], "x"),
@@ -10483,12 +10621,6 @@ async fn mcp_discovery_omits_join_when_membership_requires_a_grant() -> TestResu
         let h = Harness::start_gated(None, None, "127.0.0.1:0", McpMode::On(None), None, hosted)
             .await?;
         let reply = h.mcp(true, Some(&h.token), &mcp_list(1)).await?;
-        if hosted {
-            // `/mcp` is refused to a hosted agent.
-            assert_eq!(reply.status, StatusCode::FORBIDDEN);
-            h.finish().await?;
-            continue;
-        }
         assert_eq!(reply.status, StatusCode::OK);
         let tools = reply.body["result"]["tools"].as_array().ok_or("tools")?;
         assert!(tools.iter().any(|tool| tool["name"] == "board_get"));

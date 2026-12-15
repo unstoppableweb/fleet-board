@@ -3878,8 +3878,10 @@ async fn a_rolled_back_redaction_is_not_committed() -> TestResult {
     let item = store.create_item(&admin, input, None).await?.value.item.id;
     let delete = || store.delete_item(&admin, item, false, false, Precondition::default());
     let noted = store.redaction_generation();
+    let reader = store.redaction_settled();
     test_support::fail_next_revoking_commit(&store);
     assert!(delete().await.is_err(), "the commit rolls back");
+    tokio::time::timeout(std::time::Duration::from_secs(1), reader).await?;
     let failed = store.redaction_generation();
     assert!(failed.started > noted.started && failed.finished > noted.finished);
     assert_eq!(failed.committed, noted.committed);
