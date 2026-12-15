@@ -41,7 +41,7 @@ pub use wiki::WikiRevision;
 
 pub mod commit_note;
 mod read_watch;
-pub use read_watch::ReadWatch;
+pub use read_watch::{ReadWatch, WriteDependency};
 #[cfg(feature = "conformance")]
 pub mod conformance;
 pub mod write_scope;
@@ -519,6 +519,7 @@ pub struct RedactionGeneration {
     pub finished: u64,
     /// The `started` value of the newest redacting write that committed.
     pub committed: u64,
+    pub committed_except_item_deletes: u64,
 }
 
 impl RedactionGeneration {
@@ -537,6 +538,7 @@ impl RedactionGeneration {
 /// The item changes that end a hosted read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ItemVisibility {
+    WriteReply,
     /// No item change: only the agent and its board grants.
     BoardsOnly,
     PeerLeftSharedBoard,

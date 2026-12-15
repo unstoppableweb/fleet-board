@@ -422,6 +422,7 @@ pub async fn hosted_delivery_scope_contract(store: Arc<dyn Store>) -> CaseResult
 /// a move of another item and a grant end of another agent.
 #[doc(hidden)]
 pub async fn hosted_delivery_watch_contract(store: Arc<dyn Store>) -> CaseResult {
+    use crate::WriteDependency::{Grant, Item};
     let s = store.as_ref();
     let owner = context_as(s, "watch-owner", 1).await?;
     let reader = id_of(&context_as(s, "watch-reader", 1).await?)?;
@@ -442,8 +443,18 @@ pub async fn hosted_delivery_watch_contract(store: Arc<dyn Store>) -> CaseResult
     let peers = || s.watch_visibility(VisibilityScope::hosted(reader, vec![], PeerLeftSharedBoard));
     let shared = peers().await?;
     let watch = s.watch_visibility(items(vec![watched])).await?;
+    let reply = s
+        .watch_visibility(VisibilityScope::hosted(
+            reader,
+            vec![],
+            crate::ItemVisibility::WriteReply,
+        ))
+        .await?;
     assert!(watch.is_open());
     move_to(s, unwatched, second).await?;
+    assert!(!reply.dependency(Item(unwatched)).is_open());
+    let selected = reply.dependency(Item(watched));
+    assert!(selected.is_open());
     let hidden = board(s, &owner, "hw-hidden").await?;
     grant(s, hidden, other).await?;
     s.remove_member(&admin(), hidden, AgentLookup::Id(other), false)
@@ -464,6 +475,7 @@ pub async fn hosted_delivery_watch_contract(store: Arc<dyn Store>) -> CaseResult
     assert!(shared.revoked().await);
     assert!(watch.is_open());
     move_to(s, watched, second).await?;
+    assert!(!selected.is_open());
     assert!(watch.revoked().await);
 
     let shared = peers().await?;
@@ -473,14 +485,22 @@ pub async fn hosted_delivery_watch_contract(store: Arc<dyn Store>) -> CaseResult
     assert!(shared.revoked().await);
 
     let watch = s.watch_visibility(items(vec![deleted])).await?;
+    let before = s.redaction_generation();
     let precondition = Precondition::default();
     s.delete_item(&owner, deleted, false, false, precondition)
         .await?;
+    assert!(!reply.dependency(Item(deleted)).is_open());
+    assert_eq!(
+        s.redaction_generation().committed_except_item_deletes,
+        before.committed_except_item_deletes
+    );
     assert!(watch.revoked().await);
 
     let watch = s.watch_visibility(items(vec![])).await?;
     s.remove_member(&admin(), second, AgentLookup::Id(reader), false)
         .await?;
+    assert!(reply.dependency(Grant(first)).is_open());
+    assert!(!reply.dependency(Grant(second)).is_open());
     assert!(watch.revoked().await);
 
     let watch = s.watch_visibility(items(vec![])).await?;

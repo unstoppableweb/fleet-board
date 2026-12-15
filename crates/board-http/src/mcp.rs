@@ -268,6 +268,7 @@ pub(crate) async fn serve(
         let check = calls.release();
         response.extensions_mut().insert(LastCheck::Hosted {
             kind: check.kind.unwrap_or(ReplyKind::Global),
+            item_deletes_watched: false,
             deadline: Some(check.deadline.unwrap_or_else(release_deadline)),
             noted: calls.generation(),
             visibility: check.visibility.clone(),
@@ -1286,6 +1287,7 @@ impl Calls {
             noted,
             visibility,
             own,
+            ..
         } = check
         {
             let mut release = self.release();

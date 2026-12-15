@@ -30,7 +30,8 @@ A Claude Code subagent shares its parent's MCP server, so it acts as the **paren
 On a hosted HTTP server the daemon holds a reply for up to five seconds
 while it checks access. HTTP 401 takes priority. For `snapshot_required`
 (410), read a new snapshot. For `details.read_first`, check the current
-state before you act. The change can have committed. For
+state before you act. A first-run refusal with this detail means the
+change committed. The message gives the reason for withholding it. For
 `details.reread_ids`, repeat `board_inbox_read` with the same message ids.
 The messages are marked read.
 

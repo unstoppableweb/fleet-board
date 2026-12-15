@@ -53,7 +53,7 @@ use board_protocol::{
     PATH_MCP, PATH_RPC, PROTOCOL_MAX, PROTOCOL_MIN, PROTOCOL_VERSION, Request, RequestBody,
     Response as RpcResponse, Welcome, sse,
 };
-use board_store::{ItemVisibility, VisibilityScope};
+use board_store::{ItemVisibility, VisibilityScope, WriteDependency};
 use futures::{StreamExt, TryStreamExt, stream};
 use tokio::{
     net::{TcpListener, UnixListener},
@@ -947,6 +947,7 @@ enum LastCheck {
     /// commit at `own` alone does not count.
     Hosted {
         kind: ReplyKind,
+        item_deletes_watched: bool,
         deadline: Option<tokio::time::Instant>,
         noted: Option<u64>,
         visibility: Vec<Arc<board_store::ReadWatch>>,
@@ -971,7 +972,7 @@ enum ReplyKind {
     /// Its messages are marked read: the same ids read them again.
     FirstRunReadMessages,
     /// A first-run write whose reply holds board data.
-    FirstRunData,
+    FirstRunData(&'static str),
     FirstRunNoData,
     /// The error of a scoped call, which can name protected state.
     ScopedError,
@@ -979,6 +980,19 @@ enum ReplyKind {
 }
 
 impl LastCheck {
+    fn watch_write(&mut self, keys: &[WriteDependency], scoped: bool) {
+        if let Self::Hosted {
+            visibility,
+            item_deletes_watched,
+            ..
+        } = self
+            && let Some(parent) = visibility.first().cloned()
+        {
+            visibility.extend(keys.iter().map(|key| parent.dependency(*key)));
+            *item_deletes_watched = scoped;
+        }
+    }
+
     fn global() -> Self {
         Self::hosted_or(true, None, ReplyKind::Global, None, Self::Credential)
     }
@@ -1014,6 +1028,7 @@ impl LastCheck {
         let visibility = visibility.into_iter().cloned().collect();
         Self::Hosted {
             kind,
+            item_deletes_watched: false,
             deadline: None,
             noted,
             visibility,
@@ -1022,9 +1037,15 @@ impl LastCheck {
     }
 }
 
-/// First-run replies that the request guard did not send because a delete
-/// or purge committed after their commit (all servers of this process).
 static FIRST_RUN_WITHHELD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn note_withheld(state: &HttpState, method: &'static str) {
+    let count = FIRST_RUN_WITHHELD.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    tracing::warn!(method, count, "rpc.first_run_reply_withheld");
+    if let Some(gate) = &state.egress {
+        gate.first_run_withheld();
+    }
+}
 
 /// A first-run reply that holds no text that a delete or purge removes, and
 /// so gets no redaction check: a new token (withheld, it would lock the
@@ -1085,12 +1106,7 @@ async fn last_check<'a>(
             if store.redaction_generation().started == expected {
                 return Ok(None);
             }
-            let count = FIRST_RUN_WITHHELD.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-            // The method name and a count only: no text and no ids.
-            tracing::warn!(method, count, "rpc.first_run_reply_withheld");
-            if let Some(gate) = &state.egress {
-                gate.first_run_withheld();
-            }
+            note_withheld(state, method);
             return Err(board_daemon::board::first_run_reply_withheld());
         }
     };
@@ -1132,14 +1148,15 @@ async fn hosted_last_check<'a>(
     mcp_pending: Option<bool>,
 ) -> Result<Handoff<'a>, ApiError> {
     let deadline = check.deadline().unwrap_or_else(release_deadline);
-    let (kind, noted, watches, own) = match check {
+    let (kind, noted, watches, own, scoped) = match check {
         LastCheck::Hosted {
             kind,
             noted,
             visibility,
             own,
+            item_deletes_watched,
             ..
-        } => (kind, noted, visibility, own),
+        } => (kind, noted, visibility, own, item_deletes_watched),
         LastCheck::Download {
             membership: Some(grant),
             ..
@@ -1152,7 +1169,7 @@ async fn hosted_last_check<'a>(
                 .unwrap_or_else(|_| Err(download_grant_busy()))
                 .and_then(|()| grant.watches().ok_or_else(download_grant_busy))
                 .map_err(|error| credential_answers(None, identity).0.unwrap_or(error))?;
-            (ReplyKind::Download, None, watches.to_vec(), None)
+            (ReplyKind::Download, None, watches.to_vec(), None, false)
         }
         _ => return Ok(None),
     };
@@ -1173,11 +1190,17 @@ async fn hosted_last_check<'a>(
         (&watches, own),
         noted,
         lock,
-        true,
+        scoped,
         answers,
         deadline,
     );
-    hosted_answer(release.await, kind)
+    let answer = hosted_answer(release.await, kind);
+    if let (ReplyKind::FirstRunData(method), Err(error)) = (kind, &answer)
+        && error.code != board_protocol::ErrorCode::Unauthorized
+    {
+        note_withheld(state, method);
+    }
+    answer
 }
 
 fn hosted_answer(release: ReleaseDecision<'_>, kind: ReplyKind) -> Result<Handoff<'_>, ApiError> {
@@ -1193,7 +1216,15 @@ fn hosted_answer(release: ReleaseDecision<'_>, kind: ReplyKind) -> Result<Handof
             Some(serde_json::json!({ "reread_ids": true })),
             true,
         ),
-        (_, K::FirstRunData) => board_daemon::board::first_run_reply_withheld(),
+        (D::Redacted(_), K::FirstRunData(_)) => board_daemon::board::first_run_reply_withheld(),
+        (D::VisibilityChanged, K::FirstRunData(_)) => ApiError::read_first(
+            "the change committed, but board access changed before the reply was sent; \
+             read the current state, and do not send this request again as it is",
+        ),
+        (D::Refused(_), K::FirstRunData(_)) => ApiError::read_first(
+            "the change committed, but the credential check was inconclusive; \
+             read the current state, and do not send this request again as it is",
+        ),
         (D::Refused(error) | D::Redacted(Some(error)), K::Read) | (D::Refused(error), _) => error,
         (D::VisibilityChanged, K::Read) => ApiError::unavailable(
             "board access changed while the reply was prepared; send the request again",
@@ -1203,7 +1234,7 @@ fn hosted_answer(release: ReleaseDecision<'_>, kind: ReplyKind) -> Result<Handof
             ApiError::snapshot_required("board access changed; read a new snapshot")
         }
         (D::Redacted(_), K::KeyedReplay) => board_daemon::board::stored_result_gone(),
-        (D::DeadlineExceeded, K::KeyedReplay) => ApiError::read_first(
+        (D::DeadlineExceeded, K::KeyedReplay | K::FirstRunData(_)) => ApiError::read_first(
             "the change committed, but its reply was not released in time; \
              read the current state, and do not send this request again as it is",
         ),
@@ -1259,7 +1290,7 @@ async fn verify_before_release<'a>(
     (visibility, own): (&[&board_store::ReadWatch], Option<board_core::Seq>),
     mut noted: Option<u64>,
     lock: Option<&'a board_daemon::CredentialLock>,
-    settle_redactions: bool,
+    item_deletes_watched: bool,
     credential: impl Fn() -> (Option<ApiError>, Option<ApiError>),
     deadline: tokio::time::Instant,
 ) -> ReleaseDecision<'a> {
@@ -1286,12 +1317,12 @@ async fn verify_before_release<'a>(
             continue;
         }
         if let Some(before) = noted.filter(|_| redacted(noted)) {
-            if committed || !settle_redactions {
+            if committed {
                 let (refused, pending) = credential();
                 return refused
                     .map_or(ReleaseDecision::Redacted(pending), ReleaseDecision::Refused);
             }
-            match unredacted_since(store, before, deadline).await {
+            match unredacted_since(store, before, deadline, item_deletes_watched).await {
                 Some(after) => noted = Some(after),
                 None if past() => return refused_or(ReleaseDecision::DeadlineExceeded),
                 // The delete can end a watch too: that end answers first.
@@ -1334,6 +1365,7 @@ async fn unredacted_since(
     store: &dyn board_store::Store,
     mut noted: u64,
     deadline: tokio::time::Instant,
+    item_deletes_watched: bool,
 ) -> Option<u64> {
     loop {
         if tokio::time::Instant::now() >= deadline {
@@ -1344,7 +1376,9 @@ async fn unredacted_since(
         if generation.started == noted {
             return Some(noted);
         }
-        if generation.committed_since(noted) {
+        if generation.committed_since(noted)
+            && (!item_deletes_watched || generation.committed_except_item_deletes > noted)
+        {
             return None;
         }
         if generation.settled() {
@@ -1448,6 +1482,99 @@ async fn read_scope(
     };
     *reference = BoardRef::Id(id);
     Some(VisibilityScope::grants(agent, &[id]))
+}
+
+fn scope_write(
+    check: &mut LastCheck,
+    body: &RequestBody,
+    result: Option<&serde_json::Value>,
+) -> bool {
+    use WriteDependency::{AllGrants, AllItems, Grant, Item};
+    use board_store::write_scope::Target;
+    let Some(reply) = result else {
+        check.watch_write(&[AllGrants, AllItems], false);
+        return false;
+    };
+    if first_run_unchecked(body) {
+        check.watch_write(&[AllGrants], true);
+        return true;
+    }
+    let target = board_daemon::board::hosted_write_target(body);
+    let mut grant = AllGrants;
+    let mut keys = Vec::new();
+    let claim = matches!(
+        body,
+        RequestBody::ClaimNextTask(_) | RequestBody::ClaimNextOwnedTask(_)
+    );
+    let create = matches!(body, RequestBody::CreateItem(_));
+    let card = if claim {
+        &reply["task"]
+    } else {
+        &reply["item"]
+    };
+    let mut scoped = true;
+    if let Target::Board(reference) | Target::AdminBoard(reference) = &target {
+        let named = match reference {
+            BoardRef::Id(id) => Some(*id),
+            BoardRef::Slug(_) => [
+                &reply["board"]["id"],
+                &reply["label"]["board_id"],
+                &reply["status"]["board_id"],
+                &reply["watch"]["board_id"],
+                &reply["statuses"][0]["board_id"],
+                &card["board_id"],
+            ]
+            .into_iter()
+            .find_map(|value| value.as_str()?.parse().ok()),
+        };
+        if let Some(board) = named
+            && (!(claim || create) || reply["replayed"] == false)
+        {
+            grant = Grant(board);
+        }
+        if !claim && !create {
+            check.watch_write(&[grant], true);
+            return true;
+        }
+    }
+    let item = [
+        &card["id"],
+        &reply["comment"]["item_id"],
+        &reply["root"]["item_id"],
+        &reply["attachment"]["item_id"],
+    ]
+    .into_iter()
+    .find_map(|value| value.as_str()?.parse().ok())
+    .or(match target {
+        Target::Item(ItemRef::Id(id), _) => Some(id),
+        _ => None,
+    });
+    if !reply["cleared_relation"].is_null() {
+        scoped = false;
+    } else if let Some(id) = item {
+        keys.push(Item(id));
+        for related in [
+            &card["parent_id"],
+            &card["project_id"],
+            &card["duplicate_of"]["id"],
+            &reply["cleared"]["project"]["id"],
+            &reply["cleared"]["parent"]["id"],
+        ] {
+            if let Some(id) = related.as_str().and_then(|value| value.parse().ok()) {
+                keys.push(Item(id));
+                grant = AllGrants;
+            }
+        }
+    } else if !claim || !card.is_null() {
+        scoped = false;
+    }
+    if scoped {
+        keys.push(grant);
+        check.watch_write(&keys, true);
+    } else {
+        check.watch_write(&[AllGrants, AllItems], false);
+    }
+    scoped
 }
 
 async fn watch_hosted(
@@ -1580,7 +1707,21 @@ async fn dispatch_checked(
     // result (`replay_stored`), and never runs the mutation.
     let mut replayed: Option<serde_json::Value> = None;
     let hosted = member.is_some();
-    let scope = match member.filter(|_| !mutates) {
+    let write = hosted
+        && mutates
+        && (first_run_unchecked(&request.body)
+            || !matches!(
+                board_daemon::board::hosted_write_target(&request.body),
+                board_store::write_scope::Target::Global
+                    | board_store::write_scope::Target::Relation(..)
+            ));
+    let scope = match member {
+        Some(agent) if write => Some(VisibilityScope::hosted(
+            agent,
+            vec![],
+            ItemVisibility::WriteReply,
+        )),
+        Some(_) if mutates => None,
         Some(agent) => read_scope(board, agent, &mut request.body).await,
         None => None,
     };
@@ -1634,7 +1775,7 @@ async fn dispatch_checked(
         // Hosted, a reply with board data is also checked against its watch,
         // and an error of a scoped call too.
         let (expected, method) = (note.expected().unwrap_or(generation), request.body.name());
-        let last = match &result {
+        let mut last = match &result {
             Ok(_) if shutdown => None,
             Ok(_) if probe => Some(check(ReplyKind::Global, None, LastCheck::Credential)),
             Ok(_) if reread && mutates => Some(check(
@@ -1654,7 +1795,7 @@ async fn dispatch_checked(
                 let kind = if matches!(request.body, RequestBody::ReadMessages(_)) {
                     ReplyKind::FirstRunReadMessages
                 } else {
-                    ReplyKind::FirstRunData
+                    ReplyKind::FirstRunData(method)
                 };
                 let mut last = check(
                     kind,
@@ -1677,6 +1818,10 @@ async fn dispatch_checked(
             )),
             _ => None,
         };
+        let scoped = write
+            && last
+                .as_mut()
+                .is_some_and(|check| scope_write(check, &request.body, result.as_ref().ok()));
         if reread && let Some(auth) = &identity.0 {
             if let Some(gate) = egress {
                 gate.reply_held().await;
@@ -1694,6 +1839,16 @@ async fn dispatch_checked(
         if !reread || !rerun || (store.redaction_generation().started == generation && !watch_ended)
         {
             break (result, last);
+        }
+        if hosted && mutates {
+            let by = *reload.get_or_insert_with(release_deadline);
+            if unredacted_since(store.as_ref(), generation, by, scoped)
+                .await
+                .is_some()
+                || tokio::time::Instant::now() >= by
+            {
+                break (result, last);
+            }
         }
         if mutates
             && replayed.is_none()
@@ -1714,8 +1869,7 @@ async fn dispatch_checked(
             break (Err(error), reload.and(last));
         }
         let settled = board_daemon::hub::settled_generation(store.as_ref());
-        if hosted && mutates {
-            let by = *reload.get_or_insert_with(release_deadline);
+        if let Some(by) = reload {
             if tokio::time::timeout_at(by, settled).await.is_err() {
                 break (Err(board_daemon::board::stored_result_gone()), last);
             }
@@ -1755,11 +1909,27 @@ async fn upload_attachment(
     let mut reader = StreamReader::new(stream);
     let store = state.board.store();
     let generation = store.redaction_generation().finished;
-    let membership = match watch_hosted(&state.board, &actor, false, None).await {
+    let scope = state
+        .board
+        .hosted_read_member(&actor)
+        .map(|agent| VisibilityScope::hosted(agent, vec![], ItemVisibility::WriteReply));
+    let membership = match watch_hosted(&state.board, &actor, false, scope.as_ref()).await {
         Ok(membership) => membership,
         Err(error) => return api_error(error),
     };
     let hosted = membership.is_some();
+    if let Some(parent) = &membership {
+        let item = match &request.item {
+            ItemRef::Id(id) => Some(*id),
+            reference => store
+                .resolve_item_for_member(reference, authentication.agent.id)
+                .await
+                .ok(),
+        };
+        if let Some(id) = item {
+            parent.dependency(WriteDependency::Item(id));
+        }
+    }
     let check = |kind, noted, fallback| {
         LastCheck::hosted_or(hosted, membership.as_ref(), kind, noted, fallback)
     };
@@ -1775,7 +1945,7 @@ async fn upload_attachment(
     }
     match uploaded {
         Ok(uploaded) => {
-            let last = if uploaded.replayed {
+            let mut last = if uploaded.replayed {
                 if let Some(gate) = &state.egress {
                     gate.reply_held().await;
                 }
@@ -1789,8 +1959,15 @@ async fn upload_attachment(
                 let expected = note.expected().unwrap_or(generation);
                 let method = "upload_attachment";
                 let committed = LastCheck::Committed { expected, method };
-                check(ReplyKind::FirstRunData, Some(expected), committed)
+                check(ReplyKind::FirstRunData(method), Some(expected), committed)
             };
+            last.watch_write(
+                &[
+                    WriteDependency::AllGrants,
+                    WriteDependency::Item(uploaded.attachment.item_id),
+                ],
+                true,
+            );
             let mut response = match serde_json::to_value(uploaded) {
                 Ok(value) => (StatusCode::OK, Json(RpcResponse::Ok(value))).into_response(),
                 Err(_) => return api_error(ApiError::internal("response encoding failed")),
@@ -1803,10 +1980,14 @@ async fn upload_attachment(
             let scoped = error.details.is_some();
             let mut response = attachment_upload_error(error);
             if scoped {
-                let last = check(
+                let mut last = check(
                     ReplyKind::ScopedError,
                     Some(generation),
                     LastCheck::global(),
+                );
+                last.watch_write(
+                    &[WriteDependency::AllGrants, WriteDependency::AllItems],
+                    false,
                 );
                 response.extensions_mut().insert(last);
             }
@@ -2848,7 +3029,7 @@ pub mod test_support {
         let by = super::release_deadline();
         let noted = Some(noted);
         let decision =
-            super::verify_before_release(store, (&[], None), noted, None, true, credential, by);
+            super::verify_before_release(store, (&[], None), noted, None, false, credential, by);
         let kind = if replay {
             super::ReplyKind::KeyedReplay
         } else {

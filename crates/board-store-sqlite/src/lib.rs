@@ -260,6 +260,7 @@ pub(crate) struct RedactionCounters {
     started: AtomicU64,
     finished: AtomicU64,
     committed: AtomicU64,
+    committed_except_item_deletes: AtomicU64,
     pub(crate) settled: tokio::sync::Notify,
 }
 
@@ -270,11 +271,14 @@ impl RedactionCounters {
         // which keeps the generation of the last committed batch.
         let finished = self.finished.load(std::sync::atomic::Ordering::SeqCst);
         let committed = self.committed.load(std::sync::atomic::Ordering::SeqCst);
+        let committed_except_item_deletes =
+            self.committed_except_item_deletes.load(Ordering::SeqCst);
         let started = self.started.load(std::sync::atomic::Ordering::SeqCst);
         board_store::RedactionGeneration {
             started,
             finished,
             committed,
+            committed_except_item_deletes,
         }
     }
 }
@@ -368,6 +372,26 @@ enum ReadRevocation {
 type Revocation = (Option<board_core::Seq>, ReadRevocation);
 
 impl ReadRevocation {
+    fn write_dependencies(
+        &self,
+        agent: AgentId,
+        mut mark: impl FnMut(board_store::WriteDependency),
+    ) {
+        use board_store::WriteDependency::{AllGrants, AllItems, Grant, Item};
+        match self {
+            Self::Grant(id, board) if *id == agent => {
+                mark(AllGrants);
+                mark(Grant(*board));
+            }
+            Self::Board(board) => mark(Grant(*board)),
+            Self::Item { item, .. } => {
+                mark(AllItems);
+                mark(Item(*item));
+            }
+            _ => {}
+        }
+    }
+
     fn peer_boards(changes: &[Revocation]) -> Vec<Revocation> {
         let mut boards: Vec<_> = changes
             .iter()
@@ -445,6 +469,13 @@ impl ReadRevocation {
             (Self::Agent(id), Scope::Hosted { agent, .. } | Scope::Attachment { agent, .. }) => {
                 id == agent
             }
+            (
+                Self::Grant(..),
+                Scope::Hosted {
+                    items: Items::WriteReply,
+                    ..
+                },
+            ) => false,
             (Self::Grant(id, board), Scope::Hosted { agent, boards, .. }) => {
                 id == agent && (boards.is_empty() || boards.contains(board))
             }
@@ -1243,6 +1274,30 @@ fn writer_loop(
         let mut pending = Vec::new();
         if let Some(watches) = &fence {
             for (scope, watch) in &watches.0 {
+                if let board_store::VisibilityScope::Hosted {
+                    agent,
+                    items: board_store::ItemVisibility::WriteReply,
+                    ..
+                } = scope
+                    && let Some(parent) = watch.upgrade()
+                {
+                    let mut children = std::collections::HashMap::new();
+                    for (seq, change) in &revocations {
+                        change.write_dependencies(*agent, |key| {
+                            let child = parent.dependency(key);
+                            let (_, seqs) = children
+                                .entry(Arc::as_ptr(&child))
+                                .or_insert_with(|| (child, Vec::new()));
+                            if seqs.last() != Some(seq) {
+                                seqs.push(*seq);
+                            }
+                        });
+                    }
+                    for (child, seqs) in children.into_values() {
+                        let marked = child.begin_end();
+                        pending.push((child, marked, seqs));
+                    }
+                }
                 let mut seqs: Vec<_> = revocations
                     .iter()
                     .chain(&peers)
@@ -1274,6 +1329,20 @@ fn writer_loop(
         if redacting {
             let started = redaction.started.load(std::sync::atomic::Ordering::SeqCst);
             if committed.is_ok() {
+                let item_delete = replies
+                    .iter()
+                    .filter_map(|(_, result)| result.as_ref().ok())
+                    .flat_map(|outcome| &outcome.events)
+                    .any(|event| matches!(event.body, EventBody::ItemDeleted { .. }));
+                if !item_delete
+                    || revocations
+                        .iter()
+                        .any(|(_, change)| matches!(change, ReadRevocation::Board(_)))
+                {
+                    redaction
+                        .committed_except_item_deletes
+                        .store(started, Ordering::SeqCst);
+                }
                 redaction
                     .committed
                     .store(started, std::sync::atomic::Ordering::SeqCst);
@@ -1938,6 +2007,10 @@ pub mod test_support {
             .started
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
             + 1;
+        store
+            .redaction
+            .committed_except_item_deletes
+            .store(started, std::sync::atomic::Ordering::SeqCst);
         store
             .redaction
             .committed

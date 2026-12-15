@@ -305,7 +305,19 @@ messages and enforces ownership.
   agent, its grants and item moves or deletes on readable boards. Board
   metadata reads watch only the named board. Reads confined to
   one stable item id watch only that item's moves and deletes, plus all
-  grants. `get_agent`, `list_agents` and `list_members` also watch for a
+  grants. A hosted write registers before dispatch, including a keyed
+  replay and an upload. The writer records pending changes by grant and
+  item. The reply selects the watches for its result. This includes
+  changes during the store call, even when the store selects the task.
+  Board writes watch the named grant. Claims and creates also watch the
+  returned item. Their replays watch all grants as the item can move.
+  A single-item write or upload watches its item and all grants. The
+  upload reserves the item's watch before the body transfer and checks
+  the returned item id. A card also watches its parent, project and
+  duplicate target. An ambiguous scope keeps the wider check. Each
+  request holds up to 64 distinct keys plus two fallback watches for
+  all grants and all items. Keys beyond that bound use the fallback.
+  `get_agent`, `list_agents` and `list_members` also watch for a
   member leaving or changing role on any board the caller reads. A shared
   board can permit the caller to see a peer's delivery health. A departure,
   role change or deletion of that board ends the watch even if access
@@ -2758,16 +2770,24 @@ generation right before they send:
   store records it in a commit note that the transport opens around the
   dispatch (a task-local scope in `board-store`). So a request's own delete
   does not withhold its reply. A delete that commits after the request's
-  commit and before the check does, also a delete of other text (the store
-  has one generation for all text). The answer is the read-first
+  commit and before the check does. The global check includes deletes
+  of other text. For a hosted write or replay that watches the items in
+  its result, the watches cover item deletes. Its generation check uses
+  the last commit excluding item deletes. Board deletes, comment deletes
+  and purges stay global. A hosted replay only spends a reload attempt
+  on a committed redaction. The answer is the read-first
   `unavailable` (`retryable: false`, `details.read_first`), and its message
   says that the change committed: the client reads the current state and
   does not send the request again as it is. The mutation never runs again,
   for a keyed request too, because the delete can have removed what the
-  key would replay. The check does not check the credential again: the
-  write checked it in its own transaction (§9). Each withheld reply is
-  logged as `rpc.first_run_reply_withheld` with the method name and a
-  count, never text or ids. When the note has no generation (no write
+  key would replay. The local check uses the credential decision from
+  the write transaction (§9). A hosted refusal names the cause: a
+  committed redaction, changed access, a credential check without a
+  decision or an expired deadline. Each first-run read-first refusal
+  increments one process counter and logs `rpc.first_run_reply_withheld`
+  with only the method and count. This includes uploads and hosted wiki
+  writes. It excludes 401, replays and hosted `read_messages` replies
+  with `details.reread_ids`. When the note has no generation (no write
   committed, a write ran in a spawned task, or another redacting commit
   came between two writes of the request), the check uses `finished` as
   noted before the dispatch, so it withholds more replies, never fewer.
