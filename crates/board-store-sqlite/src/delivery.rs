@@ -468,9 +468,10 @@ fn scope_item_names_checked(
 /// reference when `member` holds a grant on the item's current board. A
 /// duplicate or move notice must also name only tasks and boards that
 /// `member` can read, by the event at its `ref.seq`; a missing event hides
-/// the notice. Otherwise both references and the copied answers are cleared,
-/// and so is the subject of a message that is not a direct message, because
-/// the board built that subject from the item.
+/// the notice. A notice that is not a direct message is hidden too when the
+/// board that it stored is unreadable. Otherwise both references and the
+/// copied answers are cleared, and so is the subject of a message that is not
+/// a direct message, because the board built that subject from the item.
 pub(crate) fn scope_inbox_names(
     conn: &Connection,
     messages: &mut [board_core::MessageSummary],
@@ -487,6 +488,13 @@ pub(crate) fn scope_inbox_names(
         };
         let current = item_readable(conn, &mut readable, item, member)?;
         let mut visible = current.is_some();
+        // The text of a notice can name the board that it stored.
+        if visible
+            && message.kind != MessageKind::Direct
+            && let Some(stored) = reference.board
+        {
+            visible = db::is_board_member(conn, stored, member)?;
+        }
         if visible && matches!(message.topic, Some(Topic::Duplicate | Topic::Board)) {
             visible = match reference.seq {
                 None => false,

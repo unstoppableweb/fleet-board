@@ -764,14 +764,15 @@ mod tests {
         let more = super::write_scoped(vec![&mut first], vec![message.clone(), message.clone()]);
         assert!(format!("{more:?}").contains("more"), "{more:?}");
         assert_eq!((&first, &second), (&row, &row), "an error leaves the rows");
-        let mut text = json!("not an object");
-        let odd = super::write_scoped(vec![&mut first, &mut text], vec![message.clone(); 2]);
-        assert!(format!("{odd:?}").contains("not an object"), "{odd:?}");
-        assert_eq!(first, row, "an error leaves the rows");
         let hidden = MessageSummary {
             reference: None,
-            ..message
+            ..message.clone()
         };
+        let mut text = json!("not an object");
+        let scoped = vec![hidden.clone(), message];
+        let odd = super::write_scoped(vec![&mut first, &mut text], scoped);
+        assert!(format!("{odd:?}").contains("not an object"), "{odd:?}");
+        assert_eq!(first, row, "an error leaves the first row as it was");
         super::write_scoped(vec![&mut first], vec![hidden]).map_err(|e| format!("{e:?}"))?;
         assert_eq!(first.get("ref"), None);
         assert_eq!(first["subject"], "Hand written");

@@ -1791,7 +1791,8 @@ pub fn overflow_digest_counts(body: &str) -> &str {
 
 /// The tasks and boards that a notice built from `body` can name besides the
 /// task in its reference: the event's own task, the tasks that it relates,
-/// and the board that a moved task left.
+/// and the boards that the event records for them (a moved task's source and
+/// target boards included).
 #[must_use]
 pub fn quoted_items(body: &EventBody) -> (Vec<ItemId>, Vec<BoardId>) {
     let (mut items, mut boards) = (Vec::new(), Vec::new());
@@ -1799,10 +1800,13 @@ pub fn quoted_items(body: &EventBody) -> (Vec<ItemId>, Vec<BoardId>) {
         EventBody::ItemMoved { item, changes, .. }
         | EventBody::ItemReleased { item, changes, .. } => {
             items.push(item.id);
+            boards.push(item.board_id);
             items.extend(item.duplicate_of.iter().map(|duplicate| duplicate.id));
+            boards.extend(item.duplicate_of.iter().map(|duplicate| duplicate.board_id));
             for change in changes.as_deref().unwrap_or_default() {
                 if let ItemChange::Relations { added, .. } = change {
                     items.extend(added.iter().map(|relation| relation.item.id));
+                    boards.extend(added.iter().map(|relation| relation.item.board_id));
                 }
             }
         }
@@ -1813,16 +1817,18 @@ pub fn quoted_items(body: &EventBody) -> (Vec<ItemId>, Vec<BoardId>) {
             ..
         } => {
             items.push(*item_id);
-            items.extend(
-                item.iter()
-                    .filter_map(|card| card.duplicate_of.as_ref())
-                    .map(|duplicate| duplicate.id),
-            );
+            boards.extend(item.iter().map(|card| card.board_id));
+            let duplicates = item.iter().filter_map(|card| card.duplicate_of.as_ref());
+            for duplicate in duplicates {
+                items.push(duplicate.id);
+                boards.push(duplicate.board_id);
+            }
             items.extend(added.iter().map(|relation| relation.item.id));
+            boards.extend(added.iter().map(|relation| relation.item.board_id));
         }
-        EventBody::ItemBoardChanged { item, from, .. } => {
+        EventBody::ItemBoardChanged { item, from, to, .. } => {
             items.push(item.id);
-            boards.push(from.board_id);
+            boards.extend([from.board_id, to.board_id]);
         }
         _ => {}
     }
@@ -3223,7 +3229,10 @@ mod tests {
         };
         assert_eq!(
             quoted_items(&moved),
-            (vec![duplicate.id, canonical.id], vec![])
+            (
+                vec![duplicate.id, canonical.id],
+                vec![duplicate.board_id, canonical.board_id]
+            )
         );
 
         let related = crate::item::Relation {
@@ -3246,7 +3255,7 @@ mod tests {
         };
         assert_eq!(
             quoted_items(&relations),
-            (vec![canonical.id, duplicate.id], vec![])
+            (vec![canonical.id, duplicate.id], vec![duplicate.board_id])
         );
 
         let position = |board_id| crate::event::ItemBoardPosition {
@@ -3265,7 +3274,7 @@ mod tests {
         };
         assert_eq!(
             quoted_items(&board_changed),
-            (vec![canonical.id], vec![source])
+            (vec![canonical.id], vec![source, canonical.board_id])
         );
         assert_eq!(
             quoted_items(&EventBody::ColumnReranked {

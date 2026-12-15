@@ -2489,7 +2489,14 @@ impl Backend for HttpBackend {
                 if let Some(hold) = &self.hold {
                     hold.at_item_watch().await;
                 }
-                let items = board_store::ItemVisibility::Items(vec![item]);
+                // A duplicate or move notice is scoped with its other tasks
+                // too, so a move of any task ends the watch.
+                let items = match matched.message.topic {
+                    Some(Topic::Duplicate | Topic::Board) => {
+                        board_store::ItemVisibility::AllItemMoves
+                    }
+                    _ => board_store::ItemVisibility::Items(vec![item]),
+                };
                 let scope = VisibilityScope::hosted(self.auth.agent.id, vec![], items);
                 item_watch = self.hosted_watch(&scope).await?;
             }

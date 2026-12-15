@@ -8040,6 +8040,45 @@ async fn hosted_mcp_inbox_wait_match_refuses_a_move_of_its_item_before_the_item_
     Ok(())
 }
 
+/// A matched duplicate notice is scoped with the other task of its event. A
+/// move of that task off the caller's boards, after the scoping and before
+/// the reply goes out, withholds the reply.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_mcp_inbox_wait_duplicate_match_refuses_a_move_of_the_other_task() -> TestResult {
+    // The scan of unread messages matches without `after`; the stream with it.
+    for with_after in [false, true] {
+        let (h, gate, token) = start_hosted_guard().await?;
+        h.create_fixture_board("hidden").await?;
+        let list = json!({"method":"list_inbox","params":{}});
+        let after = h.rpc_as(true, Some(&token), list).await?.1["result"]["cursor"].clone();
+        let copy = json!({"kind":"task","board":"granted","title":"Copy",
+            "subscribers":["event-reader"]});
+        let copy = h.fixture_rpc("create_item", copy).await?["result"]["item"]["id"].clone();
+        let other = json!({"kind":"task","board":"other","title":"Original"});
+        let other = h.fixture_rpc("create_item", other).await?["result"]["item"]["id"].clone();
+        h.fixture_rpc("mark_duplicate", json!({"item":copy,"of":other}))
+            .await?;
+        let moved = json!({"method":"move_item_board","params":{"item":other,"to_board":"hidden"}});
+        let mut params = json!({"topic":"duplicate","timeout_secs":5});
+        if with_after {
+            params["after"] = after;
+        }
+        let wait = mcp_call(1, "board_inbox_wait", &params);
+        let call = h.mcp(true, Some(&token), &wait);
+        let (reply, status) = at_guard(&h, &gate, call, moved).await?;
+        assert_eq!(status, StatusCode::OK, "{with_after}");
+        let body = &reply.body;
+        assert_eq!(
+            reply.status,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{with_after}: {body}"
+        );
+        assert!(body.get("result").is_none(), "{with_after}: {body}");
+        h.finish().await?;
+    }
+    Ok(())
+}
+
 /// A hosted inbox with a subscriber notice about a new task and a direct
 /// message about the same task with a subject. Returns the task's id and
 /// the inbox cursor from before both.

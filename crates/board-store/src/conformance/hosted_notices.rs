@@ -902,6 +902,7 @@ pub async fn hosted_inbox_scope_contract(store: Arc<dyn Store>) -> CaseResult {
     s.send_message(&reader, plain).await?;
     let quoted = hosted_inbox_quoted_task_setup(s, &owner, reader_id).await?;
     let moving = hosted_inbox_moved_board_setup(s, &owner).await?;
+    let recorded = hosted_inbox_recorded_board_setup(s, &owner).await?;
     store.set_admin_grants_only(true);
 
     let listed = || async {
@@ -987,7 +988,8 @@ pub async fn hosted_inbox_scope_contract(store: Arc<dyn Store>) -> CaseResult {
         }
     }
     hosted_inbox_quoted_task_scope(s, reader_id, quoted).await?;
-    hosted_inbox_moved_board_scope(s, moving).await
+    hosted_inbox_moved_board_scope(s, moving).await?;
+    hosted_inbox_recorded_board_scope(s, recorded).await
 }
 
 /// A reader with a grant on one board gets a message about a task on a board
@@ -1114,5 +1116,102 @@ async fn hosted_inbox_quoted_task_scope(
     }
     let scoped = s.scope_inbox_items(reader_id, missing).await?;
     assert!(hidden(&scoped[0]), "{scoped:?}");
+    Ok(())
+}
+
+/// Two cases of a notice whose event records a board that the task later
+/// left. A task moves from a board to a second board and on to a third; and
+/// a duplicate's canonical task moves to another board after the mark.
+/// Returns each task with the board that its notice stored, and the two
+/// boards that the reader loses.
+async fn hosted_inbox_recorded_board_setup(
+    s: &dyn Store,
+    owner: &WriteCtx,
+) -> CaseResult<RecordedBoards> {
+    let reader = id_of(&context_as(s, "inbox-recorded-reader", 1).await?)?;
+    let mut boards = Vec::new();
+    for slug in ["hr-a", "hr-b", "hr-c", "hr-own", "hr-old", "hr-new"] {
+        let id = board(s, owner, slug).await?;
+        boards.push(id);
+    }
+    let [a, b, c, own, old, new] = boards[..] else {
+        return Err(StoreError::Internal("six boards expected".into()));
+    };
+    for board in [a, c, own, new] {
+        grant(s, board, reader).await?;
+    }
+    grant(s, old, reader).await?;
+    let moving = task(s, owner, a, "Travelling task", vec![reader]).await?;
+    move_to(s, moving, b).await?;
+    move_to(s, moving, c).await?;
+    let duplicate = task(s, owner, own, "Recorded duplicate", vec![reader]).await?;
+    let canonical = task(s, owner, old, "Recorded canonical", vec![]).await?;
+    s.mark_duplicate(owner, duplicate, canonical, mark())
+        .await?;
+    move_to(s, canonical, new).await?;
+    Ok(RecordedBoards {
+        reader,
+        moving: (moving, b),
+        duplicate: (duplicate, own),
+        left: [b, old],
+    })
+}
+
+struct RecordedBoards {
+    reader: AgentId,
+    moving: (ItemId, BoardId),
+    duplicate: (ItemId, BoardId),
+    left: [BoardId; 2],
+}
+
+/// A move notice and a duplicate notice are hidden when a board that their
+/// event records is unreadable, though every task they name is on a readable
+/// board. An ordinary notice is hidden when the board that it stored is
+/// unreadable.
+async fn hosted_inbox_recorded_board_scope(s: &dyn Store, recorded: RecordedBoards) -> CaseResult {
+    let reader = recorded.reader;
+    let notices = |topic: Topic, item: ItemId, board: BoardId| async move {
+        let filter = InboxFilter {
+            topic: Some(topic),
+            ..InboxFilter::default()
+        };
+        let page = s.list_inbox(reader, filter, PageRequest::first()).await?;
+        let rows: Vec<_> = page
+            .items
+            .iter()
+            .map(board_core::MessageSummary::from)
+            .filter(|row| row.reference.as_ref().is_some_and(|r| r.item == Some(item)))
+            .filter(|row| row.reference.as_ref().and_then(|r| r.board) == Some(board))
+            .collect();
+        CaseResult::Ok(rows)
+    };
+    let hidden = |row: &board_core::MessageSummary| {
+        row.reference
+            .as_ref()
+            .is_none_or(|r| r.item.is_none() && r.board.is_none())
+            && row.subject.is_none()
+    };
+    let (moving, middle) = recorded.moving;
+    let (duplicate, own) = recorded.duplicate;
+    let moves = notices(Topic::Board, moving, middle).await?;
+    let marks = notices(Topic::Duplicate, duplicate, own).await?;
+    assert_eq!((moves.len(), marks.len()), (1, 1), "{moves:?} {marks:?}");
+    let ordinary = {
+        let mut row = moves[0].clone();
+        row.topic = Some(Topic::Comment);
+        row
+    };
+    for row in [&moves[0], &marks[0], &ordinary] {
+        let scoped = s.scope_inbox_items(reader, vec![row.clone()]).await?;
+        assert!(!hidden(&scoped[0]), "every board is readable: {scoped:?}");
+    }
+    for board in recorded.left {
+        s.remove_member(&admin(), board, AgentLookup::Id(reader), false)
+            .await?;
+    }
+    for row in [&moves[0], &marks[0], &ordinary] {
+        let scoped = s.scope_inbox_items(reader, vec![row.clone()]).await?;
+        assert!(hidden(&scoped[0]), "{scoped:?}");
+    }
     Ok(())
 }
