@@ -3438,6 +3438,8 @@ pub mod test_support {
         /// A pause of the next hosted inbox wait before its first watch
         /// registers.
         wait_watch: std::sync::Mutex<Option<ReplyHold>>,
+        /// A pause of the next hosted inbox wait before its stream read.
+        stream_read: std::sync::Mutex<Option<ReplyHold>>,
         /// When each reported chunk was queued, with the chunk.
         queued_log: std::sync::Mutex<Vec<(std::time::Instant, axum::body::Bytes)>>,
         /// A pause of the next `/mcp` credential check before its store read.
@@ -3496,6 +3498,7 @@ pub mod test_support {
                     before_dispatch: std::sync::Mutex::new(None),
                     item_watch: std::sync::Mutex::new(None),
                     wait_watch: std::sync::Mutex::new(None),
+                    stream_read: std::sync::Mutex::new(None),
                     queued_log: std::sync::Mutex::new(Vec::new()),
                     store_check: std::sync::Mutex::new(None),
                     at_lock: std::sync::Mutex::new(None),
@@ -3854,6 +3857,22 @@ pub mod test_support {
             Self::held(&self.wait_watch).await;
         }
 
+        /// Holds the next hosted `/mcp` inbox wait, one time, before its
+        /// stream read. As [`Self::hold_next_reply`].
+        #[must_use]
+        pub fn hold_next_stream_read(
+            &self,
+        ) -> (
+            tokio::sync::oneshot::Receiver<()>,
+            tokio::sync::oneshot::Sender<()>,
+        ) {
+            Self::arm(&self.stream_read)
+        }
+
+        pub(crate) async fn at_stream_read(&self) {
+            Self::held(&self.stream_read).await;
+        }
+
         /// Holds the next `/mcp` credential check of a read, a replay, a
         /// wait's result or a cancellation, once, before `Board::still_valid`.
         /// As [`Self::hold_next_reply`].
@@ -4027,6 +4046,10 @@ mod test_support {
         }
 
         pub(crate) fn at_wait_watch(&self) -> std::future::Ready<()> {
+            match *self {}
+        }
+
+        pub(crate) fn at_stream_read(&self) -> std::future::Ready<()> {
             match *self {}
         }
 

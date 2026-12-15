@@ -1452,11 +1452,23 @@ impl HttpBackend {
         &self,
         scope: &VisibilityScope,
     ) -> Result<Option<Arc<board_store::ReadWatch>>, ApiError> {
+        self.hosted_watch_by(scope, self.calls.deadline()).await
+    }
+
+    /// A hosted watch for `scope`, within `by`.
+    async fn hosted_watch_by(
+        &self,
+        scope: &VisibilityScope,
+        by: tokio::time::Instant,
+    ) -> Result<Option<Arc<board_store::ReadWatch>>, ApiError> {
         let actor = self.auth.actor();
         let watch = super::watch_hosted(&self.board, &actor, false, Some(scope));
-        tokio::time::timeout_at(self.calls.deadline(), watch)
-            .await
-            .map_err(|_| ApiError::unavailable("the read ran out of time", true))?
+        // A timeout polls its future first: a result that came past `by`
+        // is no result.
+        match tokio::time::timeout_at(by, watch).await {
+            Ok(watch) if tokio::time::Instant::now() < by => watch,
+            _ => Err(ApiError::unavailable("the read ran out of time", true)),
+        }
     }
 
     /// A typed read through [`Backend::call`].
@@ -1531,35 +1543,49 @@ impl HttpBackend {
         };
         let store_id = self.board.store().store_id();
         let mut moves = None;
-        loop {
+        // The cursor of the last event that the wait read.
+        let mut resume = cursor;
+        'streams: loop {
+            // A watch on item moves covers the hand-off of a message, up to
+            // the registration of its item watch. It opens before the
+            // stream does. A committed end of it, while no message matched,
+            // opens a new watch and a new stream from `resume`.
+            moves = self.watch_item_moves(moves).await?;
             let stream = self
                 .board
-                .inbox_stream_tagged(self.auth.agent.id, Some(cursor));
+                .inbox_stream_tagged(self.auth.agent.id, Some(resume));
             futures::pin_mut!(stream);
             let reset = loop {
                 // A wait point: the reads before it hold none of the reply's
                 // data (a timeout result holds none).
                 self.calls.restart();
-                // A watch on item moves covers the hand-off of a message,
-                // up to the registration of its item watch. A move that
-                // ends it while the wait is open starts a new one.
-                moves = self.watch_item_moves(moves).await?;
-                let next = loop {
-                    let Some(watch) = moves.clone() else {
-                        break stream.next().await;
-                    };
-                    tokio::select! {
-                        biased;
-                        next = stream.next() => break next,
-                        () = watch.ended() => {
-                            self.calls.restart();
-                            moves = self.watch_item_moves(moves.take()).await?;
+                if self.hosted
+                    && let Some(hold) = &self.hold
+                {
+                    hold.at_stream_read().await;
+                }
+                // A watch that ended does not cover the events that the
+                // stream holds: the wait opens a new watch and a new stream.
+                if let Some(watch) = &moves {
+                    if !watch.is_open() {
+                        continue 'streams;
+                    }
+                    self.calls.release().visibility.push(Arc::clone(watch));
+                }
+                let next = match moves.clone() {
+                    None => stream.next().await,
+                    Some(watch) => {
+                        tokio::select! {
+                            biased;
+                            () = watch.ended() => continue 'streams,
+                            next = stream.next() => next,
                         }
                     }
                 };
                 match next {
                     Some((generation, InboxHubItem::Event(event))) => {
                         let envelope = InboxEventEnvelope::from_event(store_id, &event);
+                        resume = envelope.cursor;
                         if let Ok(Some(InboxEventBody::MessageReceived { message })) =
                             envelope.body()
                             && filters.matches(&message)
@@ -1598,7 +1624,10 @@ impl HttpBackend {
                         cursor: at,
                     });
                 }
-                (None, at) => cursor = at,
+                (None, at) => {
+                    cursor = at;
+                    resume = at;
+                }
             }
         }
     }
@@ -1617,7 +1646,8 @@ impl HttpBackend {
         } else {
             let items = board_store::ItemVisibility::AllItemMoves;
             let scope = VisibilityScope::hosted(self.auth.agent.id, vec![], items);
-            self.hosted_watch(&scope).await?
+            // Its own bound: the reply deadline starts at the match.
+            self.hosted_watch_by(&scope, release_deadline()).await?
         };
         self.calls.release().visibility.extend(watch.clone());
         Ok(watch)
