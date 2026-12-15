@@ -8358,6 +8358,37 @@ async fn hosted_mcp_inbox_event_about_matches_the_stored_item_of_a_hidden_task()
     Ok(())
 }
 
+/// A page of matching messages about one task is scoped in one store read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_mcp_inbox_event_page_scopes_its_messages_in_one_read() -> TestResult {
+    let (h, _gate, token) = start_hosted_guard().await?;
+    let (item, _) = hosted_inbox_about_task(&h, &token).await?;
+    let poll = |cursor: Value| {
+        let params = json!({"name":"fleet_board.inbox_message",
+            "arguments":{"about":item},"cursor":cursor});
+        mcp_events(1, "events/poll", &params)
+    };
+    let start = h.mcp(true, Some(&token), &poll(Value::Null)).await?;
+    let cursor = start.rpc_ok()["cursor"].clone();
+    for n in 0..4 {
+        let body = format!("about {n}");
+        let direct = json!({"recipients":["event-reader"],"body":body,"about":item});
+        h.fixture_rpc("send_message", direct).await?;
+    }
+    let before = board_daemon::test_support::scope_inbox_reads(&h.board);
+    let got = h.mcp(true, Some(&token), &poll(cursor)).await?;
+    let reads = board_daemon::test_support::scope_inbox_reads(&h.board) - before;
+    let events = got.rpc_ok()["events"].as_array().ok_or("events")?.clone();
+    assert_eq!(events.len(), 4, "{}", got.body);
+    assert_eq!(
+        reads,
+        1,
+        "scoping reads for one page of {} events",
+        events.len()
+    );
+    h.finish().await
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hosted_mcp_inbox_wait_stream_match_ignores_an_unrelated_move_that_commits_first()
 -> TestResult {

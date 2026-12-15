@@ -139,6 +139,10 @@ impl Board {
         if !messages.iter().any(names_item) {
             return Ok(messages);
         }
+        #[cfg(feature = "test-support")]
+        self.hooks()
+            .scope_inbox_reads
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let store = self.store();
         store
             .scope_inbox_items(agent, messages)

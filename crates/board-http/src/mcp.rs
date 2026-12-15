@@ -2354,13 +2354,19 @@ impl Backend for HttpBackend {
         Board::with_stored_inbox(read)
     }
 
-    async fn scope_inbox_message(
+    async fn scope_inbox_messages(
         &self,
-        message: MessageSummary,
-    ) -> Result<MessageSummary, ApiError> {
-        self.board
-            .scope_inbox_summary(&self.auth.actor(), message)
-            .await
+        messages: Vec<MessageSummary>,
+    ) -> Result<Vec<MessageSummary>, ApiError> {
+        let actor = self.auth.actor();
+        let scope = self.board.scope_inbox_summaries(&actor, messages);
+        // A poll's reads end at the reply's deadline, as in `call`.
+        if self.hosted && !self.hosted_stream {
+            return tokio::time::timeout_at(self.calls.deadline(), scope)
+                .await
+                .map_err(|_| ApiError::unavailable("the read ran out of time", true))?;
+        }
+        scope.await
     }
 
     async fn call(

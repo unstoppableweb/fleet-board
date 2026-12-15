@@ -601,14 +601,34 @@ pub(crate) async fn read_page<B: Backend>(
                 }
                 Err(error) => return Err(error),
             };
+            // The matches of the page are scoped in one read.
+            let floored = |envelope: &InboxEventEnvelope| {
+                floor.is_some_and(|floor| envelope.at.millis() < floor)
+            };
+            let mut matched = batch
+                .events
+                .iter()
+                .map(|envelope| {
+                    let keep = !floored(envelope);
+                    keep.then(|| inbox_match(filter, &cursor.targets, envelope))
+                        .flatten()
+                })
+                .collect::<Vec<_>>();
+            let hits = matched.iter().map(Option::is_some).collect::<Vec<_>>();
+            let found = matched.iter_mut().filter_map(Option::take).collect();
+            let mut scoped = backend.scope_inbox_messages(found).await?.into_iter();
             let mut page = Collect::new(cursor);
-            for envelope in &batch.events {
-                if floor.is_some_and(|floor| envelope.at.millis() < floor) {
+            for (envelope, hit) in batch.events.iter().zip(hits) {
+                if floored(envelope) {
                     page.skip(envelope.cursor);
                     continue;
                 }
-                if let Some(message) = inbox_match(filter, &cursor.targets, envelope) {
-                    let message = backend.scope_inbox_message(message).await?;
+                if hit {
+                    let message = scoped.next().ok_or_else(|| {
+                        ApiError::internal(
+                            "inbox scoping returned fewer messages than it was given",
+                        )
+                    })?;
                     let after = cursor.at(envelope.cursor).encode();
                     page.push(
                         inbox_occurrence(name, agent, envelope, &message, &after),
