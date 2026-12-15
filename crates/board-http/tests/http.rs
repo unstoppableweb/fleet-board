@@ -5387,6 +5387,11 @@ async fn remaining_dispatch_methods_preserve_wire_shapes() -> TestResult {
     for (method, params, field) in [
         ("get_item", json!({"item":"ops#1"}), "item"),
         (
+            "resolve_items",
+            json!({"refs":["ops#1","ops#99","not a ref","ops#1"]}),
+            "items",
+        ),
+        (
             "list_items",
             json!({"kind":"task","board":"ops","unowned":true,"limit":1}),
             "items",
@@ -5406,7 +5411,33 @@ async fn remaining_dispatch_methods_preserve_wire_shapes() -> TestResult {
         if method == "item_history" {
             assert!(value["result"]["items"][0]["kind"].is_string());
         }
+        if method == "resolve_items" {
+            // Only the live item, once; the rest is left out with no reason.
+            let items = value["result"]["items"].as_array().ok_or("items")?;
+            assert_eq!(items.len(), 1, "{value}");
+            assert_eq!(items[0]["ref"], "ops#1");
+            assert_eq!(items[0]["item"]["board_slug"], "ops");
+            assert_eq!(items[0]["item"]["title"], "updated");
+        }
     }
+    // `resolve_items` takes 1 to 100 refs.
+    for refs in [Vec::new(), vec!["ops#1".to_owned(); 101]] {
+        let (status, value) = h
+            .rpc(json!({"method":"resolve_items","params":{"refs":refs}}))
+            .await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{value}");
+        assert_eq!(value["error"]["code"], "invalid_request", "{value}");
+    }
+    // Over TCP, `resolve_items` needs a token, as every method does.
+    let (status, value) = h
+        .rpc_as(
+            true,
+            None,
+            json!({"method":"resolve_items","params":{"refs":["ops#1"]}}),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{value}");
+    assert_eq!(value["error"]["code"], "unauthorized", "{value}");
     for (method, params) in [
         (
             "delete_status",
@@ -6332,6 +6363,154 @@ async fn hosted_duplicate_replies_omit_ungranted_dependents() -> TestResult {
         retained["result"]["item"]["dependencies"][0]["title"],
         "Second duplicate"
     );
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_resolve_items_omits_ungranted_boards_and_aliases() -> TestResult {
+    let h = Harness::start_gated(None, None, "127.0.0.1:0", McpMode::Off, None, true).await?;
+    let (setup_agent, setup_token) = h.fixture_agent("resolve-setup").await?;
+    let (reader_agent, reader_token) = h.fixture_agent("resolve-reader").await?;
+    for board in ["visible", "hidden"] {
+        h.create_fixture_board(board).await?;
+        h.fixture_membership("add_member", board, &setup_agent)
+            .await?;
+    }
+    h.fixture_membership("add_member", "visible", &reader_agent)
+        .await?;
+
+    h.fixture_ok(
+        Some(&setup_token),
+        json!({"method":"create_item","params":{"board":"visible","kind":"task","title":"Visible task"}}),
+    )
+    .await?;
+    let hidden = h
+        .fixture_ok(
+            Some(&setup_token),
+            json!({"method":"create_item","params":{"board":"hidden","kind":"task","title":"Secret board task"}}),
+        )
+        .await?;
+    let hidden_id = hidden["result"]["item"]["id"]
+        .as_str()
+        .ok_or("hidden item id")?
+        .to_owned();
+    let moving = h
+        .fixture_ok(
+            Some(&setup_token),
+            json!({"method":"create_item","params":{"board":"visible","kind":"task","title":"Moved secret task"}}),
+        )
+        .await?;
+    let moved_id = moving["result"]["item"]["id"]
+        .as_str()
+        .ok_or("moved item id")?
+        .to_owned();
+    let moved = h
+        .fixture_ok(
+            Some(&setup_token),
+            json!({"method":"move_item_board","params":{"item":"visible#2","to_board":"hidden"}}),
+        )
+        .await?;
+    let moved_current = format!(
+        "hidden#{}",
+        moved["result"]["item"]["number"]
+            .as_u64()
+            .ok_or("moved item number")?
+    );
+
+    let batch = json!({
+        "method": "resolve_items",
+        "params": {
+            "refs": [
+                "visible#1",
+                "visible#2",
+                "hidden#1",
+                moved_current.clone(),
+                hidden_id.clone(),
+                moved_id.clone()
+            ]
+        }
+    });
+
+    // Reader granted only `visible` resolves `visible#1`; `hidden` and the
+    // item moved from `visible#2` to `hidden` are omitted.
+    let (status, reply) = h.rpc_as(true, Some(&reader_token), batch.clone()).await?;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let items = reply["result"]["items"].as_array().ok_or("items")?;
+    assert_eq!(items.len(), 1, "{reply}");
+    assert_eq!(items[0]["ref"], "visible#1");
+    assert_eq!(items[0]["item"]["title"], "Visible task");
+    let raw = reply.to_string();
+    assert!(!raw.contains("hidden"), "{raw}");
+    assert!(!raw.contains("Secret"), "{raw}");
+    assert!(!raw.contains(&hidden_id), "{raw}");
+    assert!(!raw.contains(&moved_id), "{raw}");
+
+    // Swap grants to `hidden` only: `hidden` items and `moved_id` resolve,
+    // while `visible#1` and the former alias `visible#2` stay omitted.
+    h.fixture_membership("add_member", "hidden", &reader_agent)
+        .await?;
+    h.fixture_membership("remove_member", "visible", &reader_agent)
+        .await?;
+    let (status, swapped) = h.rpc_as(true, Some(&reader_token), batch.clone()).await?;
+    assert_eq!(status, StatusCode::OK, "{swapped}");
+    let swapped_items = swapped["result"]["items"].as_array().ok_or("items")?;
+    let resolved_refs: Vec<&str> = swapped_items
+        .iter()
+        .filter_map(|entry| entry["ref"].as_str())
+        .collect();
+    assert_eq!(
+        resolved_refs,
+        vec![
+            "hidden#1",
+            moved_current.as_str(),
+            hidden_id.as_str(),
+            moved_id.as_str()
+        ],
+        "{swapped}"
+    );
+    assert!(!swapped.to_string().contains("visible"), "{swapped}");
+
+    // Hosted TCP rejects unauthenticated calls.
+    let (status, unauth) = h.rpc_as(true, None, batch.clone()).await?;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{unauth}");
+    assert_eq!(unauth["error"]["code"], "unauthorized", "{unauth}");
+
+    // Hosted local administrator resolves items across all boards.
+    let admin_reply = h.fixture_admin(batch).await?;
+    let admin_items = admin_reply["result"]["items"].as_array().ok_or("items")?;
+    let admin_refs: Vec<_> = admin_items
+        .iter()
+        .filter_map(|e| e["ref"].as_str())
+        .collect();
+    assert_eq!(
+        admin_refs,
+        vec![
+            "visible#1",
+            "visible#2",
+            "hidden#1",
+            moved_current.as_str(),
+            hidden_id.as_str(),
+            moved_id.as_str()
+        ]
+    );
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_malformed_reference_is_omitted_from_the_batch() -> TestResult {
+    let h = Harness::start().await?;
+    let item_id = create_item(&h, "ops").await?;
+    let overlong = format!("ops/{}", "k".repeat(253));
+    let padded = format!("{}ops#1", " ".repeat(256));
+    let refs = json!(["ops#1", "  ops#1  ", "not a ref", overlong, padded]);
+    let (status, reply) = h
+        .rpc(json!({"method":"resolve_items","params":{"refs":refs}}))
+        .await?;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let items = reply["result"]["items"].as_array().ok_or("items")?;
+    let got: Vec<_> = items.iter().filter_map(|e| e["ref"].as_str()).collect();
+    assert_eq!(got, vec!["ops#1", "  ops#1  ", padded.as_str()]);
+    assert!(items.iter().all(|entry| entry["item"]["id"] == item_id));
     h.finish().await
 }
 

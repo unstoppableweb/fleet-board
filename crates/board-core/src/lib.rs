@@ -85,9 +85,9 @@ pub use item::{
     Description, DueDate, DueMark, DuplicateOf, Estimate, ItemBoard, ItemBoardMoved,
     ItemBoardSource, ItemCard, ItemDetail, ItemId, ItemKey, ItemKind, ItemRelations, ItemTitle,
     Link, LinkKind, LinkTarget, NotRepointed, NotSubscribedRelation, OwnerFilter, Priority,
-    RelatedItem, Relation, RelationKind, RelationRecord, RelationRecordKind,
-    RelationSubscriberReason, RepointReason, SubscriptionLevel, SubscriptionRef, TitleQuery,
-    WaitingQuestion,
+    RefItem, RelatedItem, Relation, RelationKind, RelationRecord, RelationRecordKind,
+    RelationSubscriberReason, RepointReason, ResolvedRef, SubscriptionLevel, SubscriptionRef,
+    TitleQuery, WaitingQuestion,
 };
 pub use label::{Label, LabelAppliesTo, LabelCatalogEntry, LabelName, LabelRef};
 pub use mention::{

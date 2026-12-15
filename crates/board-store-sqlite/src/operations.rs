@@ -3577,6 +3577,10 @@ impl Store for SqliteStore {
         self.admin_grants_only.load(Ordering::Relaxed)
     }
 
+    fn supports_resolve_items(&self) -> bool {
+        true
+    }
+
     fn set_admin_grants_only(&self, enabled: bool) {
         self.admin_grants_only.store(enabled, Ordering::Relaxed);
     }
@@ -4521,6 +4525,34 @@ impl Store for SqliteStore {
         let r = r.clone();
         self.read(move |conn, _| queries::hosted_item(conn, &r, member))
             .await
+    }
+    async fn resolve_items(
+        &self,
+        refs: &[String],
+        member: Option<AgentId>,
+    ) -> Result<Snapshot<Vec<board_core::ResolvedRef>>> {
+        if refs.is_empty() || refs.len() > board_core::limits::MAX_RESOLVE_REFS {
+            return Err(StoreError::Invalid(format!(
+                "resolve_items takes 1 to {} references",
+                board_core::limits::MAX_RESOLVE_REFS
+            )));
+        }
+        let refs = refs.to_vec();
+        #[cfg(feature = "test-support")]
+        let probe = crate::test_support::MEMBER_READ_PROBE
+            .try_with(Arc::clone)
+            .ok();
+        self.read(move |conn, store| {
+            queries::resolve_items(
+                conn,
+                store,
+                &refs,
+                member,
+                #[cfg(feature = "test-support")]
+                probe,
+            )
+        })
+        .await
     }
     async fn get_board(&self, id: BoardId) -> Result<Snapshot<BoardWithStatuses>> {
         self.read(move |conn, store| queries::board_snapshot(conn, store, id, None))
