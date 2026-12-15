@@ -105,7 +105,8 @@ mod items {
         open_child_count_races_contract, pagination_board_contract, snapshot_read_race_contract,
         stale_credential_writes_contract, unresolved_mentions_contract,
         // Comments, subscribers, history, activity and mentions.
-        activity_paging_filters_and_scope_contract, bounds_contract, done_claim_reopen_contract,
+        activity_paging_filters_and_scope_contract, bounds_contract, client_session_contract,
+        done_claim_reopen_contract,
         history_keyed_replay_race_contract, identity_attribution_contract,
         if_owner_handoff_race_contract, item_history_since_cursor_contract,
         move_rerank_old_rank_contract, newest_first_contract,
@@ -152,6 +153,7 @@ mod fixtures {
             now: Timestamp::now(),
             idempotency: None,
             surface: None,
+            client_session: None,
         };
         let token_digest = TokenDigest::new([byte; 32]);
         let new = input(json!({ "name": name, "kind": "agent" }))?;

@@ -792,11 +792,27 @@ fn ui_on_alias(policy: &Policy, request: &http::Request<Body>, api: bool) -> Opt
 /// a second value must not pick the first). The value is never logged.
 const BOARD_CLIENT: &str = "board-client";
 
+/// The `Board-Session` request header: optional caller session recorded on
+/// events and comments. Only a single valid non-token value is accepted;
+/// absent, duplicate, malformed or token-shaped values become `None`.
+const BOARD_SESSION: &str = "board-session";
+
 fn client_surface(headers: &HeaderMap) -> board_core::Surface {
     let mut values = headers.get_all(BOARD_CLIENT).iter();
     match (values.next(), values.next()) {
         (Some(value), None) => board_core::Surface::from_header(value.to_str().ok()),
         _ => board_core::Surface::Api,
+    }
+}
+
+pub(crate) fn client_session(headers: &HeaderMap) -> Option<String> {
+    let mut values = headers.get_all(BOARD_SESSION).iter();
+    match (values.next(), values.next()) {
+        (Some(value), None) => value
+            .to_str()
+            .ok()
+            .and_then(board_core::parse_client_session),
+        _ => None,
     }
 }
 
@@ -1687,6 +1703,7 @@ async fn dispatch_rpc(
         &identity,
         state.egress.as_ref(),
         client_surface(&headers),
+        client_session(&headers).as_deref(),
         request,
     )
     .await;
@@ -1722,6 +1739,7 @@ async fn dispatch_checked(
     identity: &Identity,
     egress: Option<&test_support::Hold>,
     surface: board_core::Surface,
+    client_session: Option<&str>,
     mut request: Request,
 ) -> (Result<serde_json::Value, ApiError>, Option<LastCheck>) {
     let member = board.hosted_read_member(&identity.actor());
@@ -1780,16 +1798,21 @@ async fn dispatch_checked(
             gate.before_dispatch_held().await;
         }
         let surface = Some(surface);
+        let session = client_session.map(str::to_owned);
         // The scope notes the generation at the request's own commits.
         let dispatch = Box::pin(board_store::write_scope::collect(
             board_store::commit_note::scope(async {
                 match &replayed {
                     Some(first) => {
                         board
-                            .replay_stored(request.clone(), &actor, surface, first)
+                            .replay_stored_session(request.clone(), &actor, surface, session, first)
                             .await
                     }
-                    None => board.dispatch_from(request.clone(), &actor, surface).await,
+                    None => {
+                        board
+                            .dispatch_from_session(request.clone(), &actor, surface, session)
+                            .await
+                    }
                 }
             }),
         ));
@@ -1970,12 +1993,16 @@ async fn upload_attachment(
     let check = |kind, noted, fallback| {
         LastCheck::hosted_or(hosted, membership.as_ref(), kind, noted, fallback)
     };
-    let (uploaded, note) = Box::pin(board_store::commit_note::scope(attachments.upload(
-        request,
-        &actor,
-        Some(client_surface(&headers)),
-        &mut reader,
-    )))
+    let session = client_session(&headers);
+    let (uploaded, note) = Box::pin(board_store::commit_note::scope(
+        attachments.upload_with_session(
+            request,
+            &actor,
+            Some(client_surface(&headers)),
+            session.clone(),
+            &mut reader,
+        ),
+    ))
     .await;
     if let Some(gate) = &state.egress {
         gate.dispatched_held().await;
@@ -1993,6 +2020,7 @@ async fn upload_attachment(
                 check(ReplyKind::KeyedReplay, Some(generation), replay)
             } else {
                 // A first-run upload is a first-run mutation.
+                authentication.check_session_mismatch("attachment.add", session.as_deref());
                 let expected = note.expected().unwrap_or(generation);
                 let method = "upload_attachment";
                 let committed = LastCheck::Committed { expected, method };

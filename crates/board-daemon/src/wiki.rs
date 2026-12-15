@@ -20,6 +20,17 @@ pub enum WikiWriteTarget {
     Append(WikiPageId, u64),
 }
 
+/// Transport metadata for a wiki write request.
+#[derive(Debug, Clone)]
+pub struct WikiWriteMeta {
+    /// Optional idempotency key.
+    pub key: Option<IdempotencyKey>,
+    /// Client surface reported through `Board-Client`.
+    pub surface: Surface,
+    /// Caller session reported through `Board-Session`.
+    pub client_session: Option<String>,
+}
+
 impl Board {
     /// Reads a page under the local or hosted board read rule.
     pub async fn read_wiki(
@@ -61,9 +72,13 @@ impl Board {
         board: BoardId,
         target: WikiWriteTarget,
         markdown: String,
-        key: Option<IdempotencyKey>,
-        surface: Surface,
+        meta: WikiWriteMeta,
     ) -> Result<WikiWriteResult, ApiError> {
+        let WikiWriteMeta {
+            key,
+            surface,
+            client_session,
+        } = meta;
         let method = match target {
             WikiWriteTarget::Create(_) => "wiki.create",
             WikiWriteTarget::Replace(_, _) => "wiki.update",
@@ -92,6 +107,8 @@ impl Board {
                 fingerprint: Fingerprint::from_bytes([0; 32]),
             }),
             surface: Some(surface),
+            client_session: client_session
+                .and_then(|value| board_core::parse_client_session(&value)),
         };
         let store = self.store();
         let limits = self.wiki_limits();
@@ -125,6 +142,9 @@ impl Board {
             }
             error => map_store_error(error),
         })?;
+        if !written.replayed {
+            auth.check_session_mismatch(method, context.stored_client_session());
+        }
         Ok(WikiWriteResult {
             id: written.value.id,
             revision: written.value.revision,

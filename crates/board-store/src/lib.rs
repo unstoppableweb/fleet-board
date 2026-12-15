@@ -63,6 +63,9 @@ pub struct WriteCtx {
     /// The client surface the request came through, stamped on the
     /// events and comments it writes; `None` for internal writes.
     pub surface: Option<board_core::Surface>,
+    /// Optional client-reported claim (`Board-Session`): 1 to 256 ASCII bytes
+    /// from `[A-Za-z0-9_.-]`. The caller sets the value; no access decision reads it.
+    pub client_session: Option<String>,
 }
 
 impl WriteCtx {
@@ -70,6 +73,15 @@ impl WriteCtx {
     #[must_use]
     pub fn stored_surface(&self) -> Option<board_core::Surface> {
         self.surface.map(board_core::Surface::stored)
+    }
+
+    /// Validated caller session recorded on writes, or `None` when absent or
+    /// rejected by [`board_core::is_valid_client_session`].
+    #[must_use]
+    pub fn stored_client_session(&self) -> Option<&str> {
+        self.client_session
+            .as_deref()
+            .filter(|value| board_core::is_valid_client_session(value))
     }
 }
 

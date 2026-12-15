@@ -619,6 +619,7 @@ async fn repoint_fixture(
                 now,
                 idempotency: None,
                 surface: None,
+                client_session: None,
             },
             NewAgent {
                 name: AgentName::parse("repoint-worker")?,
@@ -645,6 +646,7 @@ async fn repoint_fixture(
                 now: Timestamp(now.0.saturating_add(1)),
                 idempotency: None,
                 surface: None,
+                client_session: None,
             },
             SendMessage {
                 recipients: vec![agent.id],
@@ -663,6 +665,7 @@ async fn repoint_fixture(
                 now: Timestamp(now.0.saturating_add(2)),
                 idempotency: None,
                 surface: None,
+                client_session: None,
             },
             agent.id,
             channel_id.clone(),
@@ -1601,6 +1604,7 @@ async fn worker_restarts_frozen_batch_then_completes_probe_and_shutdown() -> Tes
         now: Timestamp::now(),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let digest = TokenDigest::new([91; 32]);
     let agent = store
@@ -1646,6 +1650,7 @@ async fn worker_restarts_frozen_batch_then_completes_probe_and_shutdown() -> Tes
         now: Timestamp::now(),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(
@@ -1711,6 +1716,7 @@ async fn worker_restarts_frozen_batch_then_completes_probe_and_shutdown() -> Tes
         now: Timestamp::now(),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     for _ in 0..3 {
         store
@@ -1871,6 +1877,7 @@ esac
                 now: Timestamp::now(),
                 idempotency: None,
                 surface: None,
+                client_session: None,
             },
             NewAgent {
                 name: AgentName::parse("repoint-notices")?,
@@ -1893,6 +1900,7 @@ esac
                 now: Timestamp::now(),
                 idempotency: None,
                 surface: None,
+                client_session: None,
             },
             NewAgent {
                 name: AgentName::parse("fleet-recovery")?,
@@ -1941,6 +1949,7 @@ esac
                 now: Timestamp::now(),
                 idempotency: None,
                 surface: None,
+                client_session: None,
             },
             SendMessage {
                 recipients: vec![recipient.id],
@@ -1969,6 +1978,7 @@ esac
                     now: Timestamp::now(),
                     idempotency: None,
                     surface: None,
+                    client_session: None,
                 },
                 SendMessage {
                     recipients: vec![recipient.id],
@@ -2002,6 +2012,7 @@ esac
                 now: Timestamp::now(),
                 idempotency: None,
                 surface: None,
+                client_session: None,
             },
             recipient.id,
             channel_id,
@@ -2100,6 +2111,7 @@ async fn probes_never_hold_back_deliveries_and_a_stale_requester_runs_nothing() 
         now: Timestamp::now(),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let register = |name: &'static str, channel: serde_json::Value, digest: u8| {
         let store = Arc::clone(&store);
@@ -2213,6 +2225,7 @@ async fn probes_never_hold_back_deliveries_and_a_stale_requester_runs_nothing() 
                 now: Timestamp::now(),
                 idempotency: None,
                 surface: None,
+                client_session: None,
             },
             SendMessage {
                 recipients: vec![receiver.id],
@@ -2493,6 +2506,7 @@ async fn guarded_probe(recovery: bool, expired: bool, via_start: bool) -> TestRe
         now: Timestamp::now(),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     if expired {
         ctx.now = Timestamp(ctx.now.0.saturating_sub(120_000));
@@ -2772,6 +2786,7 @@ async fn the_epoch_registry_holds_an_entry_only_while_it_is_held() -> TestResult
                 now: Timestamp::now(),
                 idempotency: None,
                 surface: None,
+                client_session: None,
             },
             NewAgent {
                 name: AgentName::parse("registry-agent")?,
@@ -3163,6 +3178,7 @@ async fn delete_across_a_claimed_batch(at: DeleteAt) -> TestResult {
         now: Timestamp::now(),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let register = |name: &'static str, digest: u8, channels, ttl_secs: Option<u64>| {
         let (store, mut admin) = (Arc::clone(&store), admin.clone());
@@ -3197,6 +3213,7 @@ async fn delete_across_a_claimed_batch(at: DeleteAt) -> TestResult {
                 now: Timestamp::now(),
                 idempotency: None,
                 surface: None,
+                client_session: None,
             })
         }
     };
@@ -4469,6 +4486,7 @@ fi
         now: Timestamp::now(),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let digest = TokenDigest::new([71; 32]);
     let agent = store
@@ -4500,6 +4518,7 @@ fi
                 now: Timestamp::now(),
                 idempotency: None,
                 surface: None,
+                client_session: None,
             },
             SendMessage {
                 recipients: vec![agent.id],
@@ -4639,6 +4658,7 @@ async fn backstop_case(
         now: Timestamp::now(),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let digest = TokenDigest::new([72; 32]);
     let agent = store
@@ -4670,6 +4690,7 @@ async fn backstop_case(
                 now: Timestamp::now(),
                 idempotency: None,
                 surface: None,
+                client_session: None,
             },
             SendMessage {
                 recipients: vec![agent.id],
@@ -5545,6 +5566,7 @@ impl HeldCase {
                             now: Timestamp::now(),
                             idempotency: None,
                             surface: None,
+                            client_session: None,
                         },
                         NewAgent {
                             name: AgentName::parse(name)?,
@@ -5570,6 +5592,7 @@ impl HeldCase {
                     now: Timestamp::now(),
                     idempotency: None,
                     surface: None,
+                    client_session: None,
                 };
                 Ok::<_, Box<dyn std::error::Error + Send + Sync>>((agent, ctx))
             }
@@ -5616,6 +5639,7 @@ impl HeldCase {
             now: Timestamp::now(),
             idempotency: None,
             surface: None,
+            client_session: None,
         };
         let new = NewAgent {
             name: AgentName::parse(name)?,

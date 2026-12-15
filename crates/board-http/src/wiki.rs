@@ -9,13 +9,13 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use board_core::{BoardId, IdempotencyKey, PageRequest, WikiPath};
-use board_daemon::WikiWriteTarget;
+use board_daemon::{WikiWriteMeta, WikiWriteTarget};
 use board_protocol::{ApiError, HEADER_X_BOARD_IDEMPOTENCY_KEY, Response as RpcResponse, wiki};
 use futures::StreamExt;
 
 use super::{
-    HttpState, Identity, LastCheck, ReplyKind, api_error, client_surface, error_reply,
-    optional_header, percent_decode_utf8, required_header,
+    HttpState, Identity, LastCheck, ReplyKind, api_error, client_session, client_surface,
+    error_reply, optional_header, percent_decode_utf8, required_header,
 };
 
 /// The redaction generation and, hosted, a watch on the caller's grant of
@@ -86,8 +86,11 @@ pub(super) async fn write(
             metadata.board,
             metadata.target,
             markdown,
-            metadata.key,
-            client_surface(&headers),
+            WikiWriteMeta {
+                key: metadata.key,
+                surface: client_surface(&headers),
+                client_session: client_session(&headers),
+            },
         )
         .await;
     if let Some(gate) = &state.egress {

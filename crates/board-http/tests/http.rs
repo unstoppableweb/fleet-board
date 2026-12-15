@@ -447,6 +447,23 @@ impl Harness {
     /// An RPC on the socket with one `Board-Client` header per
     /// value in `clients`.
     async fn rpc_from(&self, clients: &[&str], value: Value) -> TestResult<(StatusCode, Value)> {
+        self.rpc_with_headers(clients, &[], value).await
+    }
+
+    async fn rpc_with_sessions(
+        &self,
+        sessions: &[&str],
+        value: Value,
+    ) -> TestResult<(StatusCode, Value)> {
+        self.rpc_with_headers(&["cli"], sessions, value).await
+    }
+
+    async fn rpc_with_headers(
+        &self,
+        clients: &[&str],
+        sessions: &[&str],
+        value: Value,
+    ) -> TestResult<(StatusCode, Value)> {
         let mut request = Request::builder()
             .method("POST")
             .uri("/api/v1/rpc")
@@ -454,6 +471,9 @@ impl Harness {
             .header("Content-Type", "application/json");
         for client in clients {
             request = request.header("Board-Client", *client);
+        }
+        for session in sessions {
+            request = request.header("Board-Session", *session);
         }
         let response = self
             .uds(request.body(Full::new(Bytes::from(serde_json::to_vec(&value)?)))?)
@@ -764,6 +784,64 @@ async fn activity_and_history_rpc_work_over_uds_and_loopback_tcp() -> TestResult
             json!("api"),
             json!("api"),
             json!("api")
+        ]
+    );
+    assert!(!history.to_string().contains(token_like));
+
+    // Caller session: `Board-Session` records one valid non-token identifier on
+    // events and comments; malformed, overlong, token-like or duplicate headers
+    // are dropped and never enter storage.
+    let too_long = "s".repeat(257);
+    for (sessions, body) in [
+        (&["ses_valid_1.a-b"][..], "valid session"),
+        (&["bad space"], "space session"),
+        (&[too_long.as_str()], "long session"),
+        (&[token_like], "token session"),
+        (&["ses_one", "ses_two"], "duplicate session"),
+        (&[], "no session"),
+    ] {
+        let (status, added) = harness
+            .rpc_with_sessions(
+                sessions,
+                json!({"method":"add_comment","params":{"item":task_id,"body":body}}),
+            )
+            .await?;
+        assert_eq!(status, StatusCode::OK, "add_comment failed for {body}");
+        let expected = if body == "valid session" {
+            json!("ses_valid_1.a-b")
+        } else {
+            Value::Null
+        };
+        assert_eq!(
+            added["result"]["comment"]
+                .get("client_session")
+                .cloned()
+                .unwrap_or(Value::Null),
+            expected,
+            "unexpected comment client_session for {body}"
+        );
+    }
+    let (status, history) = harness
+        .rpc(json!({"method":"item_history","params":{"item":task_id}}))
+        .await?;
+    assert_eq!(status, StatusCode::OK, "item_history failed");
+    let comment_sessions: Vec<Value> = history["result"]["items"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+        .iter()
+        .filter(|event| event["kind"] == "comment_added")
+        .map(|event| event.get("client_session").cloned().unwrap_or(Value::Null))
+        .collect();
+    assert_eq!(
+        comment_sessions,
+        [
+            json!("ses_valid_1.a-b"),
+            Value::Null,
+            Value::Null,
+            Value::Null,
+            Value::Null,
+            Value::Null,
         ]
     );
     assert!(!history.to_string().contains(token_like));
@@ -4067,6 +4145,7 @@ async fn assert_hosted_mcp_idle_wake(arguments: Value) -> TestResult {
                 now: Timestamp::now(),
                 idempotency: None,
                 surface: None,
+                client_session: None,
             },
             hidden,
             board_core::input::BoardPatch {
@@ -6639,6 +6718,7 @@ async fn hosted_replays_require_current_grants_and_original_admin_role() -> Test
                 .fingerprint(),
         }),
         surface: None,
+        client_session: None,
     };
     let erase = || {
         board_store::write_scope::run(
@@ -9796,6 +9876,7 @@ async fn credential_revocation_closes_streams_and_preserves_attribution() -> Tes
                 now: Timestamp(expires_at.0.saturating_sub(60_000)),
                 idempotency: None,
                 surface: None,
+                client_session: None,
             },
             board_core::NewAgent {
                 name: "expiry-stream".parse()?,

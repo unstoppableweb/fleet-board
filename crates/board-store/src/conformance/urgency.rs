@@ -84,6 +84,7 @@ pub async fn delivery_urgency_contract(store: Arc<dyn Store>) -> CaseResult {
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let statuses = make_board(&store, "urgency", 10).await?;
     let board = statuses.board.id;
