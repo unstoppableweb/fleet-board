@@ -5421,17 +5421,22 @@ Decision record: `docs/decisions/0001-web-ui-stack.md`.
   "Omni-search"). An exact board slug pins first if the highlight is still
   on the first row, and Enter opens the highlighted row now (with no row
   it does nothing).
-- **Unified view** (`#/unified`): every readable board's tasks in six
-  status-category columns, each board's own controller and store fed by one
-  event stream for all of them; a drag across categories is a normal
-  `move_item` to the card's board's first status in that category. Each
-  column pages `get_unified_column` (feature `board.unified_column`), the
-  daemon's exact cross-board order, and shows the boards' held cards up to
-  the last card loaded; an older daemon falls back to a client-side merge
-  of what each board's pages loaded (`docs/agents/web.md`, "Unified view").
-  At most 2 column pages are in flight at one time. First pages and the
-  visible columns go first. A retryable `unavailable` retries by itself,
-  after a jittered wait, before the column shows Retry.
+- **Unified view** (`#/unified`): every readable board's tasks grouped by the
+  six status categories, in either the Board layout (six columns) or the List
+  layout (lazy `GroupedList`, switched from the toolbar or with `v` and saved
+  separately in `localStorage`). Each board keeps its own controller and store
+  fed by one event stream for all of them; a drag across categories in Board
+  layout is a normal `move_item` to the card's board's first status in that
+  category, while List layout disables drag. Each category pages
+  `get_unified_column` (feature `board.unified_column`), the daemon's exact
+  cross-board order, and shows the boards' held cards up to the last card
+  loaded; List requires server-ordered paging (the List toggle and `v`
+  shortcut are offered only when `board.unified_column` is present), while an
+  older daemon without the feature keeps Board layout's client-side merge of
+  per-board pages (`docs/agents/web.md`, "Unified view"). At most 2 column
+  pages are in flight at one time. First pages and the visible columns go
+  first. A retryable `unavailable` retries by itself, after a jittered wait,
+  before the column shows Retry.
 - **Creating items**: "New task"/"New project", a column's "+" and `c`
   open a lazy form that sends `create_item` under one idempotency key per
   draft. The answer's card is merged by version and the `item_created`
@@ -5563,7 +5568,7 @@ Decision record: `docs/decisions/0001-web-ui-stack.md`.
   typical task open (160 KB: the first load, the board view, the task panel,
   its lazy sections and the comment box, measured by a Playwright case in
   CI, never listed). Two more guard growth: each lazy chunk stays ≤ 40 KB,
-  and the total JS and CSS stays at or below 312,816 B (about 305.5 KB)
+  and the total JS and CSS stays at or below 316,393 B (about 309.0 KB)
   (`scripts/check-ui-budget.sh`). The total is only a growth alarm: it
   counts code no session loads at once and the overhead of splitting (the
   same code as one bundle measured 205,674 B against 230,954 B split), so it

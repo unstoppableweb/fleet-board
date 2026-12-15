@@ -46,6 +46,9 @@
 
 @media (width < 768px) {
   .board-list .grouped-labels { display: none; }
+  .board-list .grouped-ref { max-width: 40%; }
+  .board-list .grouped-ref .board-chip { max-width: 10ch; }
+  .board-list .grouped-row .status-note { max-width: 10ch; }
   .board-list .grouped-toggle { min-height: var(--list-row-height); }
 
   .board-list .ui-button.list-more {
