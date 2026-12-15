@@ -7691,19 +7691,18 @@ async fn hosted_mcp_write_replies_ignore_an_unrelated_item_delete() -> TestResul
     let first = h
         .mcp(true, Some(&token), &update(1, "Keyed", Some("keyed")))
         .await?;
-    assert_eq!(first.status, StatusCode::OK, "{}", first.body);
+    assert_eq!(first.tool_ok()["item"]["title"], "Keyed", "{}", first.body);
     // A first run and a keyed replay.
-    for message in [update(2, "Saved", None), update(3, "Keyed", Some("keyed"))] {
+    for (message, title, replayed) in [
+        (update(2, "Saved", None), "Saved", false),
+        (update(3, "Keyed", Some("keyed")), "Keyed", true),
+    ] {
         let call = h.mcp(true, Some(&token), &message);
         let (reply, changed) = at_guard(&h, &gate, call, unrelated().await?).await?;
         assert_eq!(changed, StatusCode::OK);
-        assert_eq!(
-            reply.status,
-            StatusCode::OK,
-            "{}: {}",
-            message["id"],
-            reply.body
-        );
+        let result = reply.tool_ok();
+        assert_eq!(result["item"]["title"], title, "{}", reply.body);
+        assert_eq!(result["replayed"] == true, replayed, "{}", reply.body);
     }
     // The delete of the item that the reply names withholds it.
     let delete = json!({"method":"delete_item","params":{"item":"granted#1"}});
@@ -8229,6 +8228,64 @@ async fn hosted_writes_by_reference_ignore_changes_to_other_targets() -> TestRes
         assert_eq!(status, StatusCode::OK, "{}: {reply}", request["method"]);
     }
     assert_eq!(gate.first_run_withheld_count(), 0);
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_write_watches_the_board_that_its_dispatch_resolved() -> TestResult {
+    let (h, gate, token) = start_hosted_guard().await?;
+    h.fixture_agent("peer").await?;
+    let role = json!({"method":"set_member_role","params":{"board":"granted","agent":"peer","role":"admin"}});
+    let (before, release_before) = gate.hold_next_before_dispatch();
+    let call = h.rpc_as(true, Some(&token), role);
+    let steps = async {
+        let wait = Duration::from_secs(10);
+        tokio::time::timeout(wait, before).await??;
+        // The slug names another board when the dispatch resolves it.
+        let rename = json!({"board":"granted","slug":"granted-old"});
+        h.fixture_rpc("update_board", rename).await?;
+        let alias = json!({"board":"granted-old","alias":"granted"});
+        h.fixture_rpc("release_board_alias", alias).await?;
+        h.create_fixture_board("granted").await?;
+        h.fixture_membership("add_member", "granted", "peer")
+            .await?;
+        let admin = json!({"board":"granted","agent":"event-reader","role":"admin"});
+        h.fixture_rpc("add_member", admin).await?;
+        // The guard holds the next reply: the one of the write.
+        let (guarded, release_guard) = gate.hold_next_guard();
+        let _ = release_before.send(());
+        tokio::time::timeout(wait, guarded).await??;
+        let leave = json!({"board":"granted-old","agent":"event-reader"});
+        h.fixture_rpc("remove_member", leave).await?;
+        let _ = release_guard.send(());
+        TestResult::Ok(())
+    };
+    let (reply, steps) = tokio::join!(call, steps);
+    steps?;
+    let (status, reply) = reply?;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_keyed_delete_replay_by_id_ignores_an_unrelated_move() -> TestResult {
+    let (h, gate, token) = start_hosted_guard().await?;
+    let task = json!({"kind":"task","board":"granted","title":"Doomed"});
+    let item = h.fixture_rpc("create_item", task).await?["result"]["item"]["id"].clone();
+    let delete =
+        json!({"method":"delete_item","params":{"item":item},"meta":{"idempotency_key":"doomed"}});
+    assert_eq!(
+        h.rpc_as(true, Some(&token), delete.clone()).await?.0,
+        StatusCode::OK
+    );
+    let task = json!({"kind":"task","board":"granted","title":"Unrelated"});
+    let other = h.fixture_rpc("create_item", task).await?["result"]["item"]["id"].clone();
+    let moved = json!({"method":"move_item_board","params":{"item":other,"to_board":"other"}});
+    let call = h.rpc_as(true, Some(&token), delete);
+    let ((status, reply), changed) = at_guard(&h, &gate, call, moved).await?;
+    assert_eq!(changed, StatusCode::OK);
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["result"]["replayed"], true);
     h.finish().await
 }
 
@@ -8807,6 +8864,40 @@ async fn release_answers_put_a_pending_change_before_a_read_redaction() -> TestR
         assert_eq!(answer.as_ref(), expected.as_ref(), "replay={replay}");
     }
     store.close().await?;
+    Ok(())
+}
+
+/// The lock is free and the deadline has passed when the release decision
+/// takes the credential lock after a watch ended: the deadline answers.
+#[tokio::test]
+async fn release_answers_the_deadline_when_the_lock_and_the_deadline_are_ready() -> TestResult {
+    use board_protocol::ApiError;
+    let lock = board_daemon::CredentialLock::default();
+    let dir = tempfile::tempdir()?;
+    let store = SqliteStore::open(&dir.path().join("board.db"))?;
+    let watch = board_store::ReadWatch::default();
+    let marked = watch.begin_end();
+    watch.finish_end(marked, true, &[None]);
+    let within = Duration::from_millis(400);
+    let started = std::time::Instant::now();
+    let calls = std::sync::atomic::AtomicU32::new(0);
+    // The first credential read finds a change pending. The clock passes the
+    // deadline during it, and the change has ended at the next read.
+    let credential = || {
+        if calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+            std::thread::sleep(
+                within.saturating_sub(started.elapsed()) + Duration::from_millis(50),
+            );
+            return (None, Some(ApiError::credential_change_pending()));
+        }
+        (None, None)
+    };
+    let answer = board_http::test_support::release_with_lock(
+        &store, &watch, &lock, within, true, credential,
+    )
+    .await;
+    let error = answer.err().ok_or("the reply was released")?;
+    assert!(error.message.contains("not released in time"), "{error:?}");
     Ok(())
 }
 

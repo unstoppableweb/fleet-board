@@ -43,7 +43,7 @@ use axum::{
 };
 use board_core::{
     ActorRef, AgentId, AgentLookup, AttachmentId, BoardId, BoardRef, CommentId, Cursor,
-    IdempotencyKey, ItemId, ItemRef, limits::MAX_UNIFIED_BOARDS,
+    IdempotencyKey, ItemRef, limits::MAX_UNIFIED_BOARDS,
 };
 use board_daemon::{Authenticated, Board, HubItem, map_store_error};
 use board_protocol::{
@@ -1317,7 +1317,10 @@ async fn verify_before_release<'a>(
                 // first, within the same deadline.
                 if let (Some(lock), Some(_)) = (lock, credential().1) {
                     let left = deadline.saturating_duration_since(tokio::time::Instant::now());
-                    if lock.decide(left).await.is_none() {
+                    let guard = lock.decide(left).await;
+                    // A ready lock and an expired deadline: the deadline
+                    // answers.
+                    if guard.is_none() || past() {
                         return refused_or(ReleaseDecision::DeadlineExceeded);
                     }
                     let (refused, pending) = credential();
@@ -1497,33 +1500,11 @@ async fn read_scope(
     Some(VisibilityScope::grants(agent, &[id]))
 }
 
-/// The board and the item that the references of a hosted write name before
-/// it runs. A reply that names them overrides these ids.
-async fn write_ids(
-    board: &Board,
-    agent: AgentId,
-    body: &RequestBody,
-) -> (Option<BoardId>, Option<ItemId>) {
-    use board_store::write_scope::Target;
-    let store = board.store();
-    match board_daemon::board::hosted_write_target(body) {
-        Target::Board(reference) | Target::AdminBoard(reference) => (
-            store.resolve_board_for_member(&reference, agent).await.ok(),
-            None,
-        ),
-        Target::Item(reference, _) => (
-            None,
-            store.resolve_item_for_member(&reference, agent).await.ok(),
-        ),
-        _ => (None, None),
-    }
-}
-
 fn scope_write(
     check: &mut LastCheck,
     body: &RequestBody,
     result: Option<&serde_json::Value>,
-    (named_board, named_item): (Option<BoardId>, Option<ItemId>),
+    seen: &board_store::write_scope::References,
 ) -> bool {
     use WriteDependency::{AllGrants, AllItems, Grant, Item};
     use board_store::write_scope::Target;
@@ -1550,19 +1531,26 @@ fn scope_write(
     };
     let mut scoped = true;
     if let Target::Board(reference) | Target::AdminBoard(reference) = &target {
+        // The board that the dispatch resolved comes first: the reply names
+        // the board of its own write.
         let named = match reference {
             BoardRef::Id(id) => Some(*id),
-            BoardRef::Slug(_) => [
-                &reply["board"]["id"],
-                &reply["label"]["board_id"],
-                &reply["status"]["board_id"],
-                &reply["watch"]["board_id"],
-                &reply["statuses"][0]["board_id"],
-                &card["board_id"],
-            ]
-            .into_iter()
-            .find_map(|value| value.as_str()?.parse().ok())
-            .or(named_board),
+            BoardRef::Slug(_) => seen
+                .boards
+                .iter()
+                .find_map(|(bound, id)| (bound == reference).then_some(*id))
+                .or_else(|| {
+                    [
+                        &reply["board"]["id"],
+                        &reply["label"]["board_id"],
+                        &reply["status"]["board_id"],
+                        &reply["watch"]["board_id"],
+                        &reply["statuses"][0]["board_id"],
+                        &card["board_id"],
+                    ]
+                    .into_iter()
+                    .find_map(|value| value.as_str()?.parse().ok())
+                }),
         };
         if let Some(board) = named
             && (!(claim || create) || reply["replayed"] == false)
@@ -1582,7 +1570,14 @@ fn scope_write(
     ]
     .into_iter()
     .find_map(|value| value.as_str()?.parse().ok())
-    .or(named_item);
+    .or(match &target {
+        Target::Item(ItemRef::Id(id), _) => Some(*id),
+        Target::Item(reference, _) => seen
+            .items
+            .iter()
+            .find_map(|(bound, id)| (bound == reference).then_some(*id)),
+        _ => None,
+    });
     // The counts of a card come from tasks on other boards, and the store
     // names none: the watch covers every grant and item.
     let counts = card["dep_count"].as_u64().is_some_and(|count| count > 0);
@@ -1752,10 +1747,6 @@ async fn dispatch_checked(
                 board_store::write_scope::Target::Global
                     | board_store::write_scope::Target::Relation(..)
             ));
-    let named = match member {
-        Some(agent) if write => write_ids(board, agent, &request.body).await,
-        _ => (None, None),
-    };
     let scope = match member {
         Some(agent) if write => Some(VisibilityScope::hosted(
             agent,
@@ -1785,19 +1776,24 @@ async fn dispatch_checked(
         let check = |kind, noted, fallback| {
             LastCheck::hosted_or(hosted, membership.as_ref(), kind, noted, fallback)
         };
+        if let Some(gate) = egress {
+            gate.before_dispatch_held().await;
+        }
         let surface = Some(surface);
         // The scope notes the generation at the request's own commits.
-        let dispatch = board_store::commit_note::scope(async {
-            match &replayed {
-                Some(first) => {
-                    board
-                        .replay_stored(request.clone(), &actor, surface, first)
-                        .await
+        let dispatch = Box::pin(board_store::write_scope::collect(
+            board_store::commit_note::scope(async {
+                match &replayed {
+                    Some(first) => {
+                        board
+                            .replay_stored(request.clone(), &actor, surface, first)
+                            .await
+                    }
+                    None => board.dispatch_from(request.clone(), &actor, surface).await,
                 }
-                None => board.dispatch_from(request.clone(), &actor, surface).await,
-            }
-        });
-        let (result, note) = if let Some(by) = reload {
+            }),
+        ));
+        let ((result, note), seen) = if let Some(by) = reload {
             let Ok(reply) = tokio::time::timeout_at(by, dispatch).await else {
                 let last = check(ReplyKind::KeyedReplay, None, LastCheck::Credential);
                 break (Err(board_daemon::board::stored_result_gone()), Some(last));
@@ -1861,7 +1857,7 @@ async fn dispatch_checked(
         };
         let scoped = write
             && last.as_mut().is_some_and(|check| {
-                scope_write(check, &request.body, result.as_ref().ok(), named)
+                scope_write(check, &request.body, result.as_ref().ok(), &seen)
             });
         if reread && let Some(auth) = &identity.0 {
             if let Some(gate) = egress {
@@ -3079,6 +3075,35 @@ pub mod test_support {
         super::hosted_answer(decision.await, kind).map(drop)
     }
 
+    /// The release decision of a reply that watches `watch`, which ended,
+    /// with the credential lock `lock` and the deadline `within` from now.
+    pub async fn release_with_lock(
+        store: &dyn board_store::Store,
+        watch: &board_store::ReadWatch,
+        lock: &board_daemon::CredentialLock,
+        within: std::time::Duration,
+        replay: bool,
+        credential: impl Fn() -> (Option<super::ApiError>, Option<super::ApiError>),
+    ) -> Result<(), super::ApiError> {
+        let by = tokio::time::Instant::now() + within;
+        let watches = [watch];
+        let decision = super::verify_before_release(
+            store,
+            (&watches, None),
+            None,
+            Some(lock),
+            false,
+            credential,
+            by,
+        );
+        let kind = if replay {
+            super::ReplyKind::KeyedReplay
+        } else {
+            super::ReplyKind::Read
+        };
+        super::hosted_answer(decision.await, kind).map(drop)
+    }
+
     /// The task wait's backoff after a stopped read, with `deadline` as the
     /// wait's deadline.
     #[must_use]
@@ -3336,6 +3361,8 @@ pub mod test_support {
         /// A pause of the next last check.
         credential_read: std::sync::Mutex<Option<ReplyHold>>,
         body_read: std::sync::Mutex<Option<ReplyHold>>,
+        /// A pause of the next hosted write before its dispatch.
+        before_dispatch: std::sync::Mutex<Option<ReplyHold>>,
         /// A pause of the next hosted inbox match before the watch of its
         /// message's item registers.
         item_watch: std::sync::Mutex<Option<ReplyHold>>,
@@ -3394,6 +3421,7 @@ pub mod test_support {
                     cancel_retry: std::sync::Mutex::new(None),
                     credential_read: std::sync::Mutex::new(None),
                     body_read: std::sync::Mutex::new(None),
+                    before_dispatch: std::sync::Mutex::new(None),
                     item_watch: std::sync::Mutex::new(None),
                     queued_log: std::sync::Mutex::new(Vec::new()),
                     store_check: std::sync::Mutex::new(None),
@@ -3705,6 +3733,22 @@ pub mod test_support {
             Self::held(&self.body_read).await;
         }
 
+        /// Holds the next hosted write right before its dispatch, one time.
+        /// As [`Self::hold_next_reply`].
+        #[must_use]
+        pub fn hold_next_before_dispatch(
+            &self,
+        ) -> (
+            tokio::sync::oneshot::Receiver<()>,
+            tokio::sync::oneshot::Sender<()>,
+        ) {
+            Self::arm(&self.before_dispatch)
+        }
+
+        pub(crate) async fn before_dispatch_held(&self) {
+            Self::held(&self.before_dispatch).await;
+        }
+
         /// Holds the next hosted `/mcp` inbox match, one time, before the watch
         /// of its message's item registers. As [`Self::hold_next_reply`].
         #[must_use]
@@ -3890,6 +3934,10 @@ mod test_support {
         }
 
         pub(crate) fn at_item_watch(&self) -> std::future::Ready<()> {
+            match *self {}
+        }
+
+        pub(crate) fn before_dispatch_held(&self) -> std::future::Ready<()> {
             match *self {}
         }
 

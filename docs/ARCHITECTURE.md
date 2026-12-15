@@ -2780,8 +2780,9 @@ generation right before they send:
   its result, the watches cover item deletes. Its generation check uses
   the last commit excluding item deletes. Board deletes, comment deletes
   and purges stay global. A write that names its target by reference
-  watches the id that the reference names before the write runs; a card with
-  dependency counts gets the watches of every grant and item. A watch that a
+  watches the id that its dispatch resolved for that reference. A keyed
+  replay of a delete by id watches that id. A card with dependency counts
+  gets the watches of every grant and item. A watch that a
   credential change ends waits for the outcome of that change first, and the
   answer is 401, the credential check refusal or an expired deadline. A
   hosted replay only spends a reload attempt on a committed redaction. The

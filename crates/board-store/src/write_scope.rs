@@ -46,6 +46,18 @@ pub struct Scope {
 }
 
 tokio::task_local! { static SCOPE: Scope; }
+tokio::task_local! { static SEEN: RefCell<References>; }
+
+/// Runs `future` and returns the bindings that its hosted dispatch resolved,
+/// as the dispatch authorized them. A write in a task that the request
+/// spawns records none.
+pub async fn collect<F: Future>(future: F) -> (F::Output, References) {
+    SEEN.scope(RefCell::default(), async {
+        let output = future.await;
+        (output, SEEN.with(|seen| seen.borrow().clone()))
+    })
+    .await
+}
 
 /// Runs one hosted dispatch without spawning or sharing its reference bindings.
 pub async fn run<F: Future>(
@@ -113,6 +125,7 @@ impl Scope {
 
 /// Records a board binding for the write transaction to recheck.
 pub fn record_board(reference: BoardRef, board: BoardId) {
+    let _ = SEEN.try_with(|seen| seen.borrow_mut().boards.push((reference.clone(), board)));
     let _ = SCOPE.try_with(|scope| {
         scope
             .references
@@ -124,5 +137,6 @@ pub fn record_board(reference: BoardRef, board: BoardId) {
 
 /// Records an item binding for the write transaction to recheck.
 pub fn record_item(reference: ItemRef, item: ItemId) {
+    let _ = SEEN.try_with(|seen| seen.borrow_mut().items.push((reference.clone(), item)));
     let _ = SCOPE.try_with(|scope| scope.references.borrow_mut().items.push((reference, item)));
 }
