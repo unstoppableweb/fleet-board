@@ -1,7 +1,7 @@
 import { type Locator, type Page } from "@playwright/test";
-import { expectQuiet, installBackstop, quietRoutes, test, expect } from "../backstop";
+import { expectQuiet, flagsArrived, installBackstop, quietRoutes, test, expect } from "../backstop";
 import { randomBytes } from "node:crypto";
-import { authorize, boardUrl, createBoard, createProjectItem, createTask, gate2Form, gateForm, gateTitle, joinBoard, newAgent, openBoard, openFeedGroups, readState, rpc, seededBody, uniqueSlug, upload } from "../helpers";
+import { authorize, boardUrl, createBoard, createProjectItem, createTask, frames, gate2Form, gateForm, gateTitle, joinBoard, newAgent, openBoard, openFeedGroups, readState, rpc, seededBody, uniqueSlug, upload } from "../helpers";
 import { Shown } from "../inject";
 import { PROTOCOL, adminRpc, registerAgent } from "../rpc";
 
@@ -37,7 +37,9 @@ test("serves security and cache headers and loads without CSP violations", async
   const html = await index.text();
   const assetPath = html.match(/(?:src|href)=["']([^"']*\/assets\/[^"']+\.js)["']/)?.[1];
   expect(assetPath, "HTML should reference a bundled JavaScript asset").toBeTruthy();
-  expect(assetPath).toMatch(/-[\w-]{8,}\.js$/);
+  // An immutable asset's name carries a content hash: the build writes 7 characters, the minimum it
+  // allows for this number of chunks (a build that needs a longer hash fails).
+  expect(assetPath).toMatch(/-[\w-]{7,}\.js$/);
   const assetUrl = new URL(assetPath!, state.httpUrl).toString();
   const asset = await request.get(assetUrl);
   expect(asset.status()).toBe(200);
@@ -333,6 +335,18 @@ test("the token gate G2 to G4: no surface shows a token", async ({ page }) => {
   await page.goto(`${boardUrl(state, board)}?q=${encodeURIComponent(gateForm("G3", body))}`);
   await expect(page.locator('[role="searchbox"]').first()).toBeVisible({ timeout: 15_000 });
   expect.soft(await readerFindsOnPage(page, parts), "G3 query").toEqual(none);
+  // A relative access link typed into search leaves no token part in the no-matches banner.
+  await expect(page.getByTestId("new-item")).toBeVisible({ timeout: 15_000 });
+  const relTok = "opaque_no_matches_token_9876543210";
+  const relInput = `/?token=${relTok}`;
+  const search = page.getByTestId("board-search");
+  await search.fill(relInput);
+  await expect(search).toHaveValue(relInput);
+  const noMatches = page.getByTestId("no-matches");
+  await expect(noMatches).toBeVisible({ timeout: 15_000 });
+  await expect(noMatches).toContainText("Search “/?token=…” hides every task.");
+  const bannerText = (await noMatches.textContent()) ?? "";
+  expect.soft(bannerText.includes(relTok.slice(0, 12)) || bannerText.includes(relTok.slice(-12)), "no-matches relative access link").toBe(false);
   const attachment = await upload(state, { item: g1Ref, name: "notes.txt", type: "text/plain" }, Buffer.from("notes\n"));
   await page.addInitScript(() => {
     Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText: async (text: string) => void ((window as unknown as { __copied?: string }).__copied = text) } });
@@ -349,7 +363,7 @@ test("the token gate G2 to G4: no surface shows a token", async ({ page }) => {
     return route.fulfill({ status: 400, contentType: "application/json", body: JSON.stringify({ ok: false, error: { code: "invalid_request", message: gateForm("G4", body), retryable: false } }) });
   });
   await page.goto(boardUrl(state, board));
-  await expect(page.locator('.notice.error[role="alert"]')).toBeVisible({ timeout: 15_000 });
+  await expect(page.locator('[data-testid="board-error"][role="alert"]')).toBeVisible({ timeout: 15_000 });
   expect.soft(await readerFindsOnPage(page, parts), "G4 error").toEqual(none);
 });
 
@@ -658,6 +672,51 @@ test("a label chip, a related item's title and an unlisted owner's handle show n
   await showsText(panel.locator('[data-testid="item-project"]'), `#${project.item.number} Roll out bat_…`, "equals", "the related title redacted");
   await expect(panel.locator(`[data-testid="owner-picker"] option[value="${shaped.agent.id}"]`), "the unlisted owner's own option").toHaveCount(1);
   expect(await tokenOnPage(page, secrets), "item panel: the related title, the owner picker, the labels").toEqual({ text: false, html: false, values: false, copied: false });
+});
+
+test("quoted access links and long search input", async ({ page }) => {
+  const state = readState();
+  const board = uniqueSlug("quoted-links");
+  const opaque = ["sample", "value", "89"].join("-");
+  const link = `/#token=${opaque}`;
+  const shown = new Shown();
+  const status = shown.seed(`See “${link}”`);
+  const label = shown.seed(`See ‘${link}’`);
+  await rpc(state, "create_board", { slug: board, name: "Quoted links", task_statuses: [
+    { name: status, category: "queued" },
+    { name: "Doing", category: "active" },
+    { name: "Done", category: "done" },
+  ] });
+  await rpc(state, "create_label", { board, name: label });
+  const { item } = await createTask(state, board, "Plain title", { status, owner: state.agent.name, labels: [label] });
+  await shown.install(page);
+  await openBoard(page, state, board);
+
+  const search = page.getByTestId("board-search");
+  const banner = page.getByTestId("no-matches");
+  for (const [name, open, close] of [["angle quotes", "«", "»"], ["low quotes", "„", "“"], ["corner brackets", "「", "」"]]) {
+    await search.fill(`See ${open}${link}${close}`);
+    await expect(banner).toBeVisible();
+    expect.soft((await banner.innerText()).includes(`See ${open}/#token=…${close}`), name).toBe(true);
+  }
+
+  await search.fill("");
+  await expect(banner).toHaveCount(0);
+  await page.keyboard.insertText(`${"x".repeat(236)} ${["bat", BOARD_TAIL].join("_")}`);
+  await expect(banner).toBeVisible();
+  expect.soft((await banner.innerText()).includes(" bat_…”"), "long search summary redaction").toBe(true);
+
+  await page.evaluate((id: string) => localStorage.setItem("board.unified.boards", JSON.stringify([id])), item.board_id);
+  await page.goto(`${state.httpUrl}/#/unified`);
+  const card = page.locator(`article.card[data-ref="${board}#${item.number}"]`);
+  const titles = [
+    ["hidden label", card.locator(".label.more"), "See ‘/#token=…’"],
+    ["status note", card.getByTestId("status-note"), "Board status: See “/#token=…”"],
+  ] as const;
+  for (const [name, title, expected] of titles) {
+    await expect(title).toBeVisible();
+    expect.soft(await title.getAttribute("title") === expected, `${name} redaction`).toBe(true);
+  }
 });
 
 // An editor opening on text that holds a token shows
@@ -1000,6 +1059,8 @@ test("the rich comment input pastes text only, and a hostile display name stays 
 // backstop watches both identities' pages.
 const WAIT = { id: "b6".repeat(26), prompt: "c7".repeat(26), label: "d2".repeat(26), description: "e3".repeat(26), context: "f4".repeat(26) };
 const WAIT_ALL = Object.values(WAIT);
+const SPLIT_LABEL = `bat_${"a".repeat(26)}`;
+const SPLIT_DESCRIPTION = "j".repeat(26);
 
 test("a structured wait's questions, options and context show no token, to the waited-on agent and to another viewer", async ({ page, browser }) => {
   const state = readState();
@@ -1009,7 +1070,7 @@ test("a structured wait's questions, options and context show no token, to the w
   // boardd refuses a token in caller text: it stores seeds, and the page gets the tokens.
   const shown = new Shown();
   const asker = await registerAgent(state.socket, shown.seed(`bat_${askerTail}`), "agent");
-  const secrets = [...WAIT_ALL, askerTail];
+  const secrets = [...WAIT_ALL, askerTail, `${SPLIT_LABEL}${SPLIT_DESCRIPTION}`];
   const reader = await newAgent(state, "token-wait-reader", "human");
   await joinBoard(state, board, asker);
   await joinBoard(state, board, reader);
@@ -1020,11 +1081,17 @@ test("a structured wait's questions, options and context show no token, to the w
       id: shown.seed(`bat_${WAIT.id}`),
       header: "Deploy key",
       question: `Use ${shown.seed(`bat_${WAIT.prompt}`)} for the deploy?`,
-      options: [{ label: shown.seed(`bat_${WAIT.label}`), description: `Rotate ${shown.seed(`bat_${WAIT.description}`)} after` }, { label: "No" }],
+      options: [
+        { label: shown.seed(`bat_${WAIT.label}`), description: `Rotate ${shown.seed(`bat_${WAIT.description}`)} after` },
+        { label: "No" },
+        { label: shown.seed(SPLIT_LABEL), description: shown.seed(SPLIT_DESCRIPTION) },
+      ],
       recommended: 0,
       context: `${state.httpUrl}/#/b/${board}&token=${shown.seed(`bat_${WAIT.context}`)}`,
     },
   ];
+  const viewTitle = `<img src=x onerror=alert(1)> ${state.httpUrl}/#token=`;
+  const viewSecret = shown.seed(SECRET);
   await rpc(state, "set_waiting", { item: ref, agent: state.agent.name, question: "One question", questions }, asker);
 
   // Another viewer: the read-only summary and the feed's history row.
@@ -1071,6 +1138,21 @@ test("a structured wait's questions, options and context show no token, to the w
   expect(await tokenOnPage(page, secrets), "the list's form").toEqual({ text: false, html: false, values: false, copied: false });
   await page.locator('[data-testid="waiting-toggle"]').click();
   await expect(row).toHaveCount(0);
+
+  // The Waiting on you view, with a title that holds markup:
+  // its row shows the title as text, and the asker, the questions and the context
+  // in its row and its panel stay redacted. (Back to the board's panel after, with the pick kept.)
+  await rpc(state, "update_item", { item: ref, title: viewTitle + viewSecret });
+  await page.goto(`${state.httpUrl}/#/waiting/b/${board}/i/${created.item.number}`);
+  const viewRow = page.locator(`[data-testid="waiting-row"][data-ref="${ref}"]`);
+  await showsText(viewRow.locator(".waiting-row-title"), `${viewTitle}…`, "equals", "the view's row: the redacted title as text");
+  await showsText(viewRow.locator(".waiting-row-slug"), board, "equals", "the view's row: the board slug stays separate from the title");
+  await showsText(viewRow.locator(".waiting-row-asker"), "@bat_…", "equals", "the view's row: the asker redacted");
+  await expect(page.locator('[data-testid="waiting-view"] img')).toHaveCount(0);
+  await expect(page.locator('[data-testid="waiting-pane"] [data-testid="waiting-questions-form"] [data-testid="question"]')).toHaveCount(1);
+  expect(await tokenOnPage(page, [...secrets, SECRET]), "the Waiting on you view").toEqual({ text: false, html: false, values: false, copied: false });
+  await page.goto(`${boardUrl(state, board)}/i/${created.item.number}`);
+  await expect(form.locator('[data-testid="question-option"]').first().locator("input")).toBeChecked();
 
   // Sent: the feed's answer reads compactly, redacted, and the daemon keeps the answer as chosen.
   await form.locator('[data-testid="question-form-submit"]').click();
@@ -1266,7 +1348,7 @@ test("the property pickers show no token: label, group, agent and item names, th
 // preview, and a deleted board. Each fake is checked whole and by halves, so a token split across
 // two lines or elements is found too. Each surface's result is a boolean, all asserted at the end:
 // a failure names every surface that leaked and never prints a token.
-const GATE = { board: "v2".repeat(26), status: "w3".repeat(26), label: "x4".repeat(26), member: "y5".repeat(26), project: "z6".repeat(26), pr: "a7".repeat(26), pr2: "f7".repeat(26), wrapped: "c3".repeat(26), file: "b2".repeat(26), cutA: "g5".repeat(26), cutB: "h6".repeat(26), gone: "e5".repeat(26) };
+const GATE = { board: "v2".repeat(26), status: "w3".repeat(26), label: "x4".repeat(26), member: "y5".repeat(26), candidate: "n3".repeat(26), project: "z6".repeat(26), pr: "a7".repeat(26), pr2: "f7".repeat(26), wrapped: "c3".repeat(26), file: "b2".repeat(26), cutA: "g5".repeat(26), cutB: "h6".repeat(26), gone: "e5".repeat(26) };
 
 test("every gate surface shows no token, whole or in part", async ({ page }) => {
   const state = readState();
@@ -1296,6 +1378,8 @@ test("every gate surface shows no token, whole or in part", async ({ page }) => 
   await rpc(state, "create_label", { board, name: labelName }, viewer);
   const member = await newAgent(state, "gate-member", "agent", `Ops ${shown.seed(`bat_${GATE.member}`)}`);
   await joinBoard(state, board, member);
+  // Not a member: it appears only in the Add Member picker.
+  const candidate = await newAgent(state, "gate-candidate", "agent", `Ops ${shown.seed(`bat_${GATE.candidate}`)}`);
   await rpc(state, "create_item", { board, kind: "project", title: `Plan ${shown.seed(`bat_${GATE.project}`)}` }, viewer);
   const task = await createTask(state, board, "Gate task", { labels: [labelName], pull_requests: ["acme/web#2", `acme/${shown.seed(`bat_${GATE.pr}`)}#1`] }, viewer);
   const ref = `${board}#${task.item.number}`;
@@ -1363,10 +1447,19 @@ test("every gate surface shows no token, whole or in part", async ({ page }) => 
   await page.goto(`${boardUrl(state, board)}/settings`);
   await expect(page.getByTestId("board-settings")).toHaveAttribute("data-access", "edit", { timeout: 15_000 });
   await check("settings general");
+  // The rows this case seeded: the scan runs once they are on the page and drawn.
+  const sectionRows: Record<string, Locator> = {
+    statuses: page.getByTestId("status-row").filter({ hasText: "QA" }),
+    labels: page.getByTestId("label-row"),
+    members: page.getByTestId("settings-member").filter({ hasText: "gate-member" }),
+  };
   for (const section of ["statuses", "labels", "members"]) {
     await page.locator(`[data-testid="settings-nav"][data-section="${section}"]`).click();
     await expect(page.getByTestId("board-settings")).toHaveAttribute("data-section", section);
-    await page.waitForTimeout(200);
+    await expect(sectionRows[section]!.first()).toBeVisible();
+    // The picker's agents load after the section opens: its option for the candidate is the sign that it is drawn.
+    if (section === "members") await expect(page.getByTestId("member-add-agent").locator(`option[value="${candidate.agent.id}"]`)).toHaveCount(1);
+    await frames(page);
     await check(`settings ${section}`);
   }
 
@@ -1403,8 +1496,16 @@ test("every gate surface shows no token, whole or in part", async ({ page }) => 
   await check("move dialog");
   for (let i = 0; i < 3 && (await move.count()) > 0; i += 1) await page.keyboard.press("Escape");
 
-  // A board deleted while the unified view shows it.
-  await page.goto(`${state.httpUrl}/#/unified`);
+  // A board deleted while the unified view uses its all-board stream.
+  const { items: visibleBoards } = await rpc(state, "list_boards", { limit: 201 }, viewer);
+  for (let i = visibleBoards.length; i < 201; i += 1) await createBoard(state, "unified-extra");
+  await Promise.all([
+    page.waitForResponse((response) => {
+      const url = new URL(response.url());
+      return response.ok() && url.pathname === "/api/v1/events" && !url.searchParams.has("board");
+    }),
+    page.goto(`${state.httpUrl}/#/unified`),
+  ]);
   await expect(page.getByTestId("unified")).toBeVisible({ timeout: 15_000 });
   await expect(page.locator("article.card", { hasText: `${board}#${task.item.number}` })).toHaveCount(1, { timeout: 15_000 });
   await rpc(state, "delete_board", { board: gone }, viewer);
@@ -1654,7 +1755,7 @@ test("the backstop flags a token in text that stops being editable", async ({ br
     box.textContent = t;
     document.body.append(box);
   }, `bat_${"u4".repeat(26)}`);
-  await page.waitForTimeout(200);
+  await flagsArrived(page, hits);
   expect(hits.length, "editable text is the viewer's own: not flagged").toBe(0);
   await page.evaluate(() => document.getElementById("e2e-editable")?.setAttribute("contenteditable", "false"));
   await expect.poll(() => hits.length > 0, { message: "flagged once it stops being editable" }).toBe(true);
@@ -2009,7 +2110,7 @@ test("a comment with a token shows the daemon's refusal in the panel, keeps the 
   const text = `Deploy with bat_${BOARD_TAIL} now`;
   await page.keyboard.insertText(text);
   const sent = page.waitForRequest((r) => r.url().endsWith("/api/v1/rpc") && (r.postDataJSON() as { method?: string } | null)?.method === "add_comment");
-  await page.waitForTimeout(300);
+  await flagsArrived(page, tokenBackstop);
   expect(tokenBackstop.length, "no token on the page before the post").toBe(0);
   await panel.locator('[data-testid="comment-post"]').click();
   expect(((await sent).postDataJSON() as { params: { body: string } }).params.body === text, "the comment goes out as written").toBe(true);
@@ -2029,4 +2130,147 @@ test("a comment with a token shows the daemon's refusal in the panel, keeps the 
   // The read-only composer's draft while it posted, and only that (labels only).
   expect(tokenBackstop.every((where) => where === "text" || where === "text joined across elements"), "the backstop's hits are the composer's text").toBe(true);
   tokenBackstop.splice(0);
+});
+
+test("the Waiting on you view hides sensitive text in row labels", async ({ page, tokenBackstop }) => {
+  const state = readState();
+  const slug = BOARD_TAIL.slice(12);
+  await rpc(state, "create_board", { slug, name: "E2E split row" }).catch(() => undefined);
+  const viewer = await newAgent(state, "split-row-viewer", "human");
+  const asker = await newAgent(state, "split-row-asker");
+  await joinBoard(state, slug, asker);
+  await joinBoard(state, slug, viewer);
+  const created = await createTask(state, slug, `Rotate bat_${BOARD_TAIL.slice(0, 12)}`);
+  const plainRef = `${slug}#${created.item.number}`;
+  await rpc(state, "set_waiting", { item: plainRef, agent: viewer.agent.name, question: "Done?" }, asker);
+  const structured = await createTask(state, slug, "Choose the next step");
+  const structuredRef = `${slug}#${structured.item.number}`;
+  const questions = [{ id: "next", header: "Next step", question: "Proceed?", options: [{ label: "Yes" }, { label: "No" }] }];
+  await rpc(state, "set_waiting", { item: structuredRef, agent: viewer.agent.name, question: "Next step?", questions }, asker);
+  await authorize(page, state, viewer);
+  await page.goto(`${state.httpUrl}/#/waiting`);
+  const rows = page.getByTestId("waiting-row");
+  await expect(rows).toHaveCount(2);
+  const labels = page.locator(`[data-testid="waiting-row"][data-ref="${plainRef}"] .waiting-row-line`).first();
+  expect(await labels.evaluate((el) => (el.textContent ?? "").includes(" · ")), "the split row keeps a visible boundary in its text").toBe(true);
+  for (const [ref, hasCount] of [[plainRef, false], [structuredRef, true]] as const) {
+    const row = page.locator(`[data-testid="waiting-row"][data-ref="${ref}"]`);
+    const metadata = row.locator(".waiting-row-line").last();
+    const boundaries = await metadata.evaluate((el, counted) => {
+      const asker = el.querySelector(".waiting-row-asker")?.textContent ?? "";
+      const count = el.querySelector(".waiting-row-mark")?.textContent ?? "";
+      const age = (el.querySelector(".waiting-row-age")?.textContent ?? "").replace(/^ · /, "");
+      const fields = counted ? [asker, count, age] : [asker, age];
+      return fields.every(Boolean) && Boolean(count) === counted && el.textContent?.replace(/\s+/g, " ").trim() === fields.join(" · ");
+    }, hasCount);
+    expect(boundaries, `the metadata has literal boundaries ${hasCount ? "with" : "without"} a question count`).toBe(true);
+  }
+  await expect(page.locator('[data-testid="waiting-pane"] [data-testid="item-panel"]')).toHaveAttribute("data-loaded", "true", { timeout: 15_000 });
+  await page.getByTestId("waiting-toggle").click();
+  await expect(page.getByTestId("waiting-entry")).toHaveCount(2);
+  const quickBoundaries = await page.getByTestId("waiting-entry").evaluateAll((entries) => entries.every((entry) => {
+    const [head, meta, question] = Array.from(entry.children);
+    return head?.textContent?.includes(" · ") && meta?.textContent?.includes(" · ") &&
+      entry.textContent?.includes(`${head.textContent}\n\n${meta.textContent}\n\n${question?.textContent}`);
+  }));
+  expect(quickBoundaries, "the quick view separates the title, asker, age and question blocks").toBe(true);
+  expect(await tokenOnPage(page, [`bat_${BOARD_TAIL}`]), "the view").toEqual({ text: false, html: false, values: false, copied: false });
+  expect(tokenBackstop, "no token shape on the page, text joined across elements included").toEqual([]);
+});
+
+test("unified list row links redact a token-shaped search query", async ({ browser }) => {
+  const state = readState();
+  const slug = await createBoard(state, "ul-egress");
+  const task = await createTask(state, slug, "Unified list row link task", { status: "Queued" });
+
+  const context = await browser.newContext();
+  const hits = await installBackstop(context);
+  try {
+    const page = await context.newPage();
+    await authorize(page, state);
+    // Abort the fuzzy filter chunk so rows stay mounted while the search field holds the token.
+    await page.route("**/assets/filter-*.js", (route) => route.abort());
+
+    await page.goto(`${state.httpUrl}/#/unified`);
+    await expect(page.getByTestId("unified")).toBeVisible();
+    await expect(page.getByTestId("connection")).toHaveAttribute("data-state", "live", { timeout: 10_000 });
+
+    await page.getByTestId("board-filter-toggle").click();
+    const menu = page.locator('[data-testid="board-filter-menu"] [role="menu"]');
+    await menu.locator(`[role="menuitemcheckbox"][data-board="${slug}"]`).click();
+    await page.keyboard.press("Escape");
+
+    const prefix = ["b", "a", "t", "_"].join("");
+    const body = seededBody(0x4601, 52);
+    const synthetic = `${prefix}${body}`;
+    const piece = body.slice(0, 20);
+    await page.getByTestId("board-search").fill(synthetic);
+    await page.getByTestId("view-toggle").getByRole("button", { name: /^List/ }).click();
+
+    const row = page.locator(`a.grouped-row[data-task="${task.item.id}"]`);
+    await expect(row).toBeVisible();
+    await expect(row).toHaveAccessibleName(/Queued Unified list row link task/);
+    await expect.poll(async () => (await row.getAttribute("href")) ?? "").toContain("?q=");
+    const href = (await row.getAttribute("href")) ?? "";
+    expect(href.includes(piece), "row href holds no raw token").toBe(false);
+    expect(decodeURIComponent(href).includes(piece), "decoded row href holds no token").toBe(false);
+
+    // Create a task whose title and label hold two halves of a token-shaped string
+    // while List is active, so row text stays separated without depending on Board cards.
+    const splitBody = seededBody(0x4602, 52);
+    const splitFirst = `${prefix}${splitBody.slice(0, 12)}`;
+    const splitSecond = splitBody.slice(12);
+    const splitFull = `${splitFirst}${splitSecond}`;
+    await rpc(state, "create_label", { board: slug, name: splitSecond });
+    const splitTask = await createTask(state, slug, `Unified list row ${splitFirst}`, {
+      status: "Queued",
+      labels: [splitSecond],
+    });
+    const splitRow = page.locator(`a.grouped-row[data-task="${splitTask.item.id}"]`);
+    await expect(splitRow).toBeVisible({ timeout: 10_000 });
+    await expect(splitRow.locator(".grouped-labels .label")).toHaveText(splitSecond);
+    const rowText = await splitRow.evaluate((el) => el.textContent ?? "");
+    expect(rowText.includes(splitFull), "adjacent row fields stay separated in textContent").toBe(false);
+    expect(rowText.includes(`${splitFirst} ${splitSecond}`), "row text keeps a space between title and label").toBe(true);
+
+    // Wrapped credential across title and status note is masked across both fields.
+    const titleNoteBody = seededBody(0x4603, 52);
+    const titleFirst = `${prefix}${titleNoteBody.slice(0, 12)}`;
+    const noteTail = `%0A${titleNoteBody.slice(12)}`;
+    await rpc(state, "create_status", { board: slug, kind: "task", name: noteTail, category: "queued" });
+    const titleNoteTask = await createTask(state, slug, `Wrap ${titleFirst}`, { status: noteTail });
+    const titleNoteRow = page.locator(`a.grouped-row[data-task="${titleNoteTask.item.id}"]`);
+    await expect(titleNoteRow).toBeVisible({ timeout: 10_000 });
+    await expect(titleNoteRow.locator(".grouped-title")).toContainText("Wrap bat_");
+    const titleNoteText = await titleNoteRow.evaluate((el) => el.textContent ?? "");
+    expect(titleNoteText.includes(titleNoteBody.slice(12)), "title and status note mask wrapped values").toBe(false);
+
+    // Wrapped credential across status note and label name is masked across both fields.
+    const noteLabelBody = seededBody(0x4604, 52);
+    const noteFirst = `Step ${prefix}${noteLabelBody.slice(0, 12)}`;
+    const labelTail = `%0A${noteLabelBody.slice(12)}`;
+    await rpc(state, "create_status", { board: slug, kind: "task", name: noteFirst, category: "active" });
+    await rpc(state, "create_label", { board: slug, name: labelTail });
+    const noteLabelTask = await createTask(state, slug, "Status label item", { status: noteFirst, labels: [labelTail] });
+    const noteLabelRow = page.locator(`a.grouped-row[data-task="${noteLabelTask.item.id}"]`);
+    await expect(noteLabelRow).toBeVisible({ timeout: 10_000 });
+    await expect(noteLabelRow.getByTestId("status-note")).toContainText("Step bat_");
+    const noteLabelText = await noteLabelRow.evaluate((el) => el.textContent ?? "");
+    expect(noteLabelText.includes(noteLabelBody.slice(12)), "status note and label mask wrapped values").toBe(false);
+
+    const statusTitleBody = seededBody(0x4605, 52);
+    const statusName = `Status ${prefix}${statusTitleBody.slice(0, 12)}`;
+    await rpc(state, "create_status", { board: slug, kind: "task", name: statusName, category: "queued" });
+    const statusTitleTask = await createTask(state, slug, `%0A${statusTitleBody.slice(12)} Row title`, { status: statusName });
+    const statusTitleRow = page.locator(`a.grouped-row[data-task="${statusTitleTask.item.id}"]`);
+    await expect(statusTitleRow).toHaveAccessibleName(/Row title Status bat_/);
+    const wrappedName = page.getByRole("link", { name: /Status bat_[a-z2-7]{12} %0A[a-z2-7]{40}/ });
+    expect(await statusTitleRow.and(wrappedName).count(), "the row link name masks wrapped values").toBe(0);
+
+    await flagsArrived(page, hits);
+    expect(hits.filter((where) => where !== "value of input"), "no backstop hit outside the search field").toEqual([]);
+  } finally {
+    await quietRoutes(context);
+    await context.close();
+  }
 });

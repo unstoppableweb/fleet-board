@@ -1,13 +1,13 @@
 import { createResource, For, Show, type JSX } from "solid-js";
 import { isApiError, type ApiClient } from "../api/client";
 import type { BoardSummary } from "../api/types";
+import { allowsBoardSelfJoin } from "../features";
 import { redactText } from "../safeLinks";
-import { InboxButton, type InboxUi } from "./Inbox";
-import { WaitingEntry, type WaitingUi } from "./Waiting";
+import type { InboxUi } from "./Inbox";
+import type { WaitingUi } from "./Waiting";
 import type { Identity } from "../session";
 import { FindPr, hasPullRequests } from "./PullRequests";
-import { SignedIn } from "./SignedIn";
-import { Brand } from "./Topbar";
+import { Topbar } from "./Topbar";
 
 const MAX_PAGES = 20;
 
@@ -16,11 +16,12 @@ const MAX_PAGES = 20;
  * order: the picker, the unified view and the item panel's dependency board
  * select.
  */
-export async function allBoards(client: Pick<ApiClient, "rpc">): Promise<BoardSummary[]> {
+export async function allBoards(client: Pick<ApiClient, "rpc">, signal?: AbortSignal): Promise<BoardSummary[]> {
   const boards: BoardSummary[] = [];
   let after: string | undefined;
   for (let page = 0; page < MAX_PAGES; page += 1) {
-    const result = await client.rpc("list_boards", { limit: 500, after });
+    signal?.throwIfAborted();
+    const result = await client.rpc("list_boards", { limit: 500, after }, signal);
     boards.push(...result.items);
     if (!result.next) break;
     after = result.next;
@@ -39,20 +40,18 @@ export function BoardPicker(props: { client: ApiClient; identity: Identity; inbo
   });
   return (
     <div class="app">
-      <header class="topbar">
-        <Brand />
-        <span class="crumb-sep" aria-hidden="true">
-          /
-        </span>
-        <h1 class="board-name">Boards</h1>
-        <span class="spacer" />
-        <Show when={hasPullRequests(props.client.manifest)}>
-          <FindPr rpc={props.client.rpc} onUnauthorized={props.onUnauthorized} />
-        </Show>
-        <WaitingEntry waiting={props.waiting} identity={props.identity} manifest={props.client.manifest} />
-        <Show when={props.inbox}>{(inbox) => <InboxButton inbox={inbox()} />}</Show>
-        <SignedIn agent={props.client.agent} identity={props.identity} />
-      </header>
+      <Topbar
+        client={props.client}
+        identity={props.identity}
+        title="Boards"
+        actions={
+          <Show when={hasPullRequests(props.client.manifest)}>
+            <FindPr rpc={props.client.rpc} onUnauthorized={props.onUnauthorized} />
+          </Show>
+        }
+        waiting={props.waiting}
+        inbox={props.inbox}
+      />
       <main class="picker">
         <Show when={!boards.error} fallback={<p class="notice error">Could not load boards.</p>}>
           <Show when={boards()} fallback={<p class="muted">Loading…</p>}>
@@ -61,7 +60,9 @@ export function BoardPicker(props: { client: ApiClient; identity: Identity; inbo
                 when={list().length > 0}
                 fallback={
                   <p class="muted">
-                    No boards yet. Create one with <code>board board create &lt;slug&gt;</code>.
+                    <Show when={allowsBoardSelfJoin(props.client.manifest?.features)} fallback="You don’t have access to any boards. Ask a board administrator for access.">
+                      No boards yet. Create one with <code>board board create &lt;slug&gt;</code>.
+                    </Show>
                   </p>
                 }
               >

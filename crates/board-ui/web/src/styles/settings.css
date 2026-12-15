@@ -43,6 +43,10 @@
   z-index: var(--z-index-modal);
 }
 
+.dialog-backdrop[hidden] {
+  display: none;
+}
+
 /* The kit's dialog surface (ui/dialog.css): popover background, extra-large radius and shadow. */
 .dialog {
   width: min(480px, 100%);
@@ -98,6 +102,12 @@
 }
 
 .status-note {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 5rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   font-size: var(--text-2xs);
   color: var(--fg-secondary);
 }

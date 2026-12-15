@@ -1,0 +1,687 @@
+//! Store methods run through the PostgreSQL pool and workspace transactions.
+
+use std::{
+    collections::{BTreeSet, HashSet},
+    path::Path,
+    sync::Arc,
+    time::Duration,
+};
+
+use async_trait::async_trait;
+use board_core::{
+    ActivityQuery, ActivitySince, Agent, AgentId, AgentLookup, AgentPatch, AnswerWait, Attachment,
+    AttachmentId, BlobDigest, Board, BoardId, BoardMember, BoardRef, BoardRole, BoardSlug,
+    BoardWatch, BoardWatchLevel, Comment, CommentBody, CommentId, Cursor, DescriptionRevision,
+    Event, Fingerprint, IdempotencyKey, ItemBoardMoved, ItemCard, ItemDetail, ItemId, ItemKind,
+    ItemRef, Label, LabelId, LabelRef, MentionListItem, NewAgent, Page, PageRequest, ProjectId,
+    RelationRecord, Status, StatusId, StatusMessage, StatusRef, StoreId, Timestamp, TokenDigest,
+    input::{
+        BoardPatch, ClaimItem, ClaimNext, ItemPatch, ItemQuery, LabelPatch, MarkDuplicate, MoveTo,
+        NewBoard, NewItem, NewLabel, NewStatus, Precondition, ReleaseItem, SetOwner, StatusPatch,
+    },
+};
+use board_store::{
+    AgentListQuery, AttachmentAdmission, BoardView, BoardWithStatuses, CatalogQuery,
+    ChannelExclusion, ChannelProbe, CommentAdded, CommentOptions, DeliveryBatch, DeliveryOutcome,
+    EventFeed, EventFilter, FacetResolver, FilterQuery, FindItemsQuery, GroupQuery, GroupResolver,
+    HookMessages, InboxCounts, InboxFeed, InboxFilter, InboxPage, ItemCreated, ItemTransition,
+    ItemUpdated, MarkDuplicateResult, MemberListQuery, MessageSent, NewAttachment, ScopeCatalog,
+    ScopeResolver, ScopedQueryError, SendMessage, Snapshot, StatsQuery, Store, StoreError,
+    StoredResult, WaitAnswered, WriteCtx, Written,
+};
+
+use board_store::write_scope;
+
+use super::{
+    PgStore, Result,
+    db::{self, deferred},
+    hosted,
+    ops::{self, agents, items, labels, members},
+};
+
+#[async_trait]
+impl Store for PgStore {
+    #[rustfmt::skip]    fn store_id(&self) -> StoreId { self.store_id }
+    #[rustfmt::skip]    fn feed(&self) -> EventFeed { EventFeed::new(self.feed.subscribe()) }
+    /// Empty until the inbox is in this backend.
+    #[rustfmt::skip]    fn inbox_feed(&self) -> InboxFeed { InboxFeed::new(self.inbox_feed.subscribe()) }
+    #[rustfmt::skip]    async fn head(&self) -> Result<Cursor> { self.read(db::head).await }
+    async fn check_cursor(&self, cursor: &Cursor) -> Result<()> {
+        let cursor = *cursor;
+        self.read(move |c, store| db::check_cursor(c, store, &cursor))
+            .await
+    }
+    async fn events_after(
+        &self,
+        cursor: &Cursor,
+        filter: &EventFilter,
+        limit: u32,
+    ) -> Result<Vec<Arc<Event>>> {
+        db::check_event_filter(filter)?;
+        let (cursor, filter) = (*cursor, filter.clone());
+        self.read(move |c, store| {
+            db::check_cursor(c, store, &cursor)?;
+            db::events(c, cursor.seq.0, &filter, limit)
+        })
+        .await
+    }
+    async fn events_after_budgeted(
+        &self,
+        cursor: &Cursor,
+        filter: &EventFilter,
+        limit: u32,
+    ) -> Result<Vec<Arc<Event>>> {
+        db::check_event_filter(filter)?;
+        let (cursor, filter) = (*cursor, filter.clone());
+        let budget = Duration::from_millis(board_core::limits::QUERY_PAGE_BUDGET_MS);
+        self.lease(Some(budget), move |c, store| {
+            db::check_cursor(c, store, &cursor)?;
+            db::events(c, cursor.seq.0, &filter, limit)
+        })
+        .await
+    }
+    async fn lookup_idempotency(
+        &self,
+        agent: AgentId,
+        key: &IdempotencyKey,
+        method: &str,
+        fingerprint: &Fingerprint,
+        now: Timestamp,
+    ) -> Result<Option<StoredResult>> {
+        // Hosted mode: only the scoped lookup, which checks access again.
+        if self.grants_only() {
+            return Err(write_scope::missing_scope());
+        }
+        let input = (
+            agent,
+            key.clone(),
+            method.to_owned(),
+            fingerprint.clone(),
+            now,
+        );
+        self.read(move |c, _| ops::lookup_idempotency(c, input))
+            .await
+    }
+    async fn idempotency_method(
+        &self,
+        agent: AgentId,
+        key: &IdempotencyKey,
+        now: Timestamp,
+    ) -> Result<Option<String>> {
+        let key = key.clone();
+        let scope = self.scope()?;
+        self.read(move |c, _| {
+            if let Some(scope) = &scope {
+                scope.check_agent(agent)?;
+                hosted::authorize(c, agent, scope)?;
+            }
+            ops::idempotency_row(c, agent, &key, now)?
+                .map(|row| db::col(&row, 0))
+                .transpose()
+        })
+        .await
+    }
+    fn admin_grants_only(&self) -> bool {
+        self.grants_only()
+    }
+    fn set_admin_grants_only(&self, enabled: bool) {
+        self.set_grants_only(enabled);
+    }
+    async fn lookup_scoped_idempotency(&self, ctx: &WriteCtx) -> Result<Option<StoredResult>> {
+        let ctx = ctx.clone();
+        let scope = write_scope::capture().ok_or_else(write_scope::missing_scope)?;
+        self.read(move |c, _| {
+            db::authorize_write(c, &ctx)?;
+            let member = ctx.actor.id().ok_or(StoreError::Unauthorized)?;
+            scope.check_agent(member)?;
+            hosted::replay(c, member, &ctx, &scope)
+        })
+        .await
+    }
+
+    #[rustfmt::skip]    async fn register_agent(&self, ctx: &WriteCtx, new: NewAgent, digest: TokenDigest) -> Result<Written<Agent>> { self.write(ctx, (new, digest), ops::register_agent).await }
+    async fn agent_by_token(&self, digest: &TokenDigest) -> Result<Option<Agent>> {
+        let digest = *digest;
+        self.read(move |c, _| {
+            c.opt(
+                "SELECT data FROM @.agents WHERE token_sha256=$1",
+                &[&digest.as_bytes().as_slice()],
+            )?
+            .map(|row| db::decode(db::col(&row, 0)?))
+            .transpose()
+        })
+        .await
+    }
+    async fn get_agent(&self, agent: &AgentLookup) -> Result<Agent> {
+        let lookup = agent.clone();
+        self.read(move |c, _| ops::get_agent(c, &lookup)).await
+    }
+    async fn list_agents(&self, page: PageRequest) -> Result<Page<Agent>> {
+        self.list_agents_filtered(AgentListQuery {
+            page,
+            parent: None,
+            presence: None,
+            board: None,
+            connected_agents: Vec::new(),
+            recent_agents: Vec::new(),
+            now: Timestamp(0),
+        })
+        .await
+    }
+    async fn list_agents_filtered(&self, query: AgentListQuery) -> Result<Page<Agent>> {
+        self.list_agents_filtered_scoped(query, None).await
+    }
+    async fn list_agents_filtered_scoped(
+        &self,
+        query: AgentListQuery,
+        member: Option<AgentId>,
+    ) -> Result<Page<Agent>> {
+        self.read(move |c, store| {
+            if let (Some(board), Some(member)) = (query.board, member) {
+                hosted::board(c, &BoardRef::Id(board), member)?;
+            }
+            ops::agent_page(c, store, &query)
+        })
+        .await
+    }
+    #[rustfmt::skip]    async fn rotate_agent_token(&self, ctx: &WriteCtx, agent: AgentId, digest: TokenDigest) -> Result<Written<Agent>> { self.write(ctx, (agent, digest), ops::rotate_agent_token) .await }
+
+    async fn get_settings(&self) -> Result<Snapshot<board_core::Settings>> {
+        self.read(|c, store| {
+            Ok(Snapshot {
+                value: db::settings(c)?,
+                cursor: db::head(c, store)?,
+            })
+        })
+        .await
+    }
+
+    async fn resolve_board(&self, board: &BoardRef) -> Result<BoardId> {
+        let reference = board.clone();
+        // A hosted dispatch resolves for its member only and records the
+        // binding, which the write checks again.
+        let Some(member) = write_scope::agent() else {
+            return self
+                .read(move |c, _| ops::resolve_board(c, &reference))
+                .await;
+        };
+        let id = self
+            .read(move |c, _| hosted::board(c, &reference, member))
+            .await?;
+        write_scope::record_board(board.clone(), id);
+        Ok(id)
+    }
+    async fn resolve_board_for_member(&self, board: &BoardRef, member: AgentId) -> Result<BoardId> {
+        let reference = board.clone();
+        self.read(move |c, _| hosted::board(c, &reference, member))
+            .await
+    }
+    async fn resolve_status(
+        &self,
+        board: BoardId,
+        kind: ItemKind,
+        status: &StatusRef,
+    ) -> Result<StatusId> {
+        let status = status.clone();
+        let scope = write_scope::capture().zip(write_scope::agent());
+        self.read(move |c, _| {
+            if let Some((scope, member)) = &scope {
+                hosted::authorize(c, *member, scope)?;
+                hosted::board(c, &BoardRef::Id(board), *member)?;
+            }
+            ops::resolve_status(c, board, kind, &status)
+        })
+        .await
+    }
+    async fn get_board(&self, board: BoardId) -> Result<Snapshot<BoardWithStatuses>> {
+        self.read(move |c, store| {
+            Ok(Snapshot {
+                value: ops::board_with_statuses(c, board)?,
+                cursor: db::head(c, store)?,
+            })
+        })
+        .await
+    }
+    #[rustfmt::skip]    async fn list_boards(&self, page: PageRequest, member: Option<AgentId>) -> Result<Page<Board>> { self.read(move |c, store| ops::board_page(c, store, &page, member)) .await }
+    #[rustfmt::skip]    async fn create_board(&self, ctx: &WriteCtx, new: NewBoard) -> Result<Written<BoardWithStatuses>> { self.write(ctx, new, ops::create_board).await }
+    #[rustfmt::skip]    async fn update_board(&self, ctx: &WriteCtx, board: BoardId, patch: BoardPatch) -> Result<Written<BoardWithStatuses>> { self.write(ctx, (board, patch), ops::update_board).await }
+    async fn join_board(
+        &self,
+        ctx: &WriteCtx,
+        board: BoardId,
+    ) -> Result<Written<BoardWithStatuses>> {
+        self.write(ctx, board, |m, board| {
+            let agent = m.ctx.actor.id().ok_or(StoreError::Unauthorized)?;
+            ops::join(m, board, agent, false)?;
+            ops::board_with_statuses(&mut m.c, board)
+        })
+        .await
+    }
+    #[rustfmt::skip]    async fn leave_board(&self, ctx: &WriteCtx, board: BoardId) -> Result<Written<()>> { self.write(ctx, board, ops::leave_board).await }
+
+    async fn list_statuses(&self, board: BoardId, kind: ItemKind) -> Result<Snapshot<Vec<Status>>> {
+        self.read(move |c, store| {
+            Ok(Snapshot {
+                value: ops::statuses(c, board, kind)?,
+                cursor: db::head(c, store)?,
+            })
+        })
+        .await
+    }
+    #[rustfmt::skip]    async fn create_status(&self, ctx: &WriteCtx, board: BoardId, kind: ItemKind, new: NewStatus, after: Option<StatusId>) -> Result<Written<Status>> { self.write(ctx, (board, kind, new, after), ops::create_status) .await }
+    #[rustfmt::skip]    async fn update_status(&self, ctx: &WriteCtx, status: StatusId, patch: StatusPatch) -> Result<Written<Status>> { self.write(ctx, (status, patch), ops::update_status).await }
+    #[rustfmt::skip]    async fn reorder_statuses(&self, ctx: &WriteCtx, board: BoardId, kind: ItemKind, ids: Vec<StatusId>) -> Result<Written<Vec<Status>>> { self.write(ctx, (board, kind, ids), ops::reorder_statuses) .await }
+    #[rustfmt::skip]    async fn delete_status(&self, ctx: &WriteCtx, status: StatusId, move_to: Option<StatusId>) -> Result<Written<u64>> { self.write(ctx, (status, move_to), ops::delete_status).await }
+
+    async fn next_agent_expiry(&self) -> Result<Option<Timestamp>> {
+        self.read(|c, _| agents::next_agent_expiry(c)).await
+    }
+    /// Telemetry only: the writer takes the workspace write lock and checks
+    /// the workspace, then writes one row. No credential check, ledger
+    /// retention pass, replay lookup or event.
+    #[rustfmt::skip]
+    async fn touch_agent(&self, agent: AgentId, now: Timestamp) -> Result<()> {
+        let (schema, store_id) = (Arc::clone(&self.schema), self.store_id);
+        let work: super::Work = Box::new(move |client| super::retried(|| touch_once(client, &schema, store_id, agent, now)));
+        let (reply, receive) = tokio::sync::oneshot::channel();
+        let sender = self.sender.as_ref().ok_or_else(|| StoreError::Unavailable("writer closed".into()))?;
+        sender.send(super::Job { work, reply }).await.map_err(|e| StoreError::Unavailable(e.to_string()))?;
+        receive.await.map_err(|e| StoreError::Unavailable(e.to_string()))?.map(|_| ())
+    }
+    async fn update_agent(
+        &self,
+        ctx: &WriteCtx,
+        agent: AgentId,
+        patch: AgentPatch,
+    ) -> Result<Written<Agent>> {
+        self.write(ctx, (agent, patch), agents::update_agent).await
+    }
+    async fn disable_agent(&self, ctx: &WriteCtx, agent: AgentId) -> Result<Written<Agent>> {
+        self.write(ctx, agent, agents::disable_agent).await
+    }
+    async fn expire_agents(&self, ctx: &WriteCtx, limit: u32) -> Result<Written<Vec<AgentId>>> {
+        self.write(ctx, limit, agents::expire_agents).await
+    }
+    async fn release_board_alias(
+        &self,
+        ctx: &WriteCtx,
+        board: BoardId,
+        alias: BoardSlug,
+    ) -> Result<Written<BoardWithStatuses>> {
+        self.write(ctx, (board, alias), ops::release_board_alias)
+            .await
+    }
+    async fn set_settings(
+        &self,
+        ctx: &WriteCtx,
+        patch: board_core::SettingsPatch,
+    ) -> Result<Written<board_core::Settings>> {
+        self.write(ctx, patch, |m, patch| ops::set_settings(m, &patch))
+            .await
+    }
+    async fn list_members(&self, board: BoardId, page: PageRequest) -> Result<Page<BoardMember>> {
+        self.list_members_scoped(board, page, None).await
+    }
+    async fn list_members_scoped(
+        &self,
+        board: BoardId,
+        page: PageRequest,
+        reader: Option<AgentId>,
+    ) -> Result<Page<BoardMember>> {
+        self.read(move |c, store| members::list_members(c, store, board, &page, reader))
+            .await
+    }
+    async fn add_member(
+        &self,
+        ctx: &WriteCtx,
+        board: BoardId,
+        agent: AgentLookup,
+        role: Option<BoardRole>,
+    ) -> Result<Written<BoardMember>> {
+        self.write(ctx, (board, agent, role), members::add_member)
+            .await
+    }
+    async fn remove_member(
+        &self,
+        ctx: &WriteCtx,
+        board: BoardId,
+        agent: AgentLookup,
+        release: bool,
+    ) -> Result<Written<()>> {
+        self.write(ctx, (board, agent, release), members::remove_member)
+            .await
+    }
+    async fn set_member_role(
+        &self,
+        ctx: &WriteCtx,
+        board: BoardId,
+        agent: AgentLookup,
+        role: BoardRole,
+    ) -> Result<Written<BoardMember>> {
+        self.write(ctx, (board, agent, role), members::set_member_role)
+            .await
+    }
+    async fn agents_sharing_a_board(
+        &self,
+        caller: AgentId,
+        targets: &[AgentId],
+    ) -> Result<HashSet<AgentId>> {
+        if targets.is_empty() {
+            return Ok(HashSet::new());
+        }
+        let targets: Vec<_> = targets.iter().map(ToString::to_string).collect();
+        let budget = Duration::from_millis(board_core::limits::QUERY_PAGE_BUDGET_MS);
+        self.lease(Some(budget), move |c, _| {
+            members::agents_sharing_a_board(c, caller, &targets)
+        })
+        .await
+    }
+    async fn list_members_with_presence(
+        &self,
+        query: MemberListQuery,
+    ) -> Result<Page<BoardMember>> {
+        self.list_members_with_presence_scoped(query, None).await
+    }
+    async fn list_members_with_presence_scoped(
+        &self,
+        query: MemberListQuery,
+        reader: Option<AgentId>,
+    ) -> Result<Page<BoardMember>> {
+        let budget = Duration::from_millis(board_core::limits::QUERY_PAGE_BUDGET_MS);
+        self.lease(Some(budget), move |c, store| {
+            members::list_members_with_presence(c, store, &query, reader)
+        })
+        .await
+    }
+    async fn watch_board(
+        &self,
+        ctx: &WriteCtx,
+        board: BoardId,
+        level: BoardWatchLevel,
+    ) -> Result<Written<BoardWatch>> {
+        self.write(ctx, (board, level), members::watch_board).await
+    }
+    async fn unwatch_board(&self, ctx: &WriteCtx, board: BoardId) -> Result<Written<()>> {
+        self.write(ctx, board, members::unwatch_board).await
+    }
+    async fn list_board_watches(
+        &self,
+        agent: AgentId,
+        page: PageRequest,
+    ) -> Result<Page<BoardWatch>> {
+        self.read(move |c, store| members::list_board_watches(c, store, agent, &page))
+            .await
+    }
+    async fn resolve_label(&self, board: BoardId, label: &LabelRef) -> Result<LabelId> {
+        let label = label.clone();
+        let scope = write_scope::capture().zip(write_scope::agent());
+        self.read(move |c, _| {
+            if let Some((scope, member)) = &scope {
+                hosted::authorize(c, *member, scope)?;
+                hosted::board(c, &BoardRef::Id(board), *member)?;
+            }
+            labels::resolve_label(c, board, &label)
+        })
+        .await
+    }
+    async fn create_label(
+        &self,
+        ctx: &WriteCtx,
+        board: BoardId,
+        label: NewLabel,
+    ) -> Result<Written<Label>> {
+        self.write(ctx, (board, label), labels::create_label).await
+    }
+    async fn list_labels(&self, board: BoardId, page: PageRequest) -> Result<Page<Label>> {
+        self.read(move |c, store| labels::list_labels(c, store, board, &page))
+            .await
+    }
+    async fn list_labels_for_member(
+        &self,
+        board: BoardId,
+        page: PageRequest,
+        member: AgentId,
+    ) -> Result<Page<Label>> {
+        self.read(move |c, store| {
+            hosted::board(c, &BoardRef::Id(board), member)?;
+            labels::list_labels(c, store, board, &page)
+        })
+        .await
+    }
+    async fn update_label(
+        &self,
+        ctx: &WriteCtx,
+        label: LabelId,
+        patch: LabelPatch,
+    ) -> Result<Written<Label>> {
+        self.write(ctx, (label, patch), labels::update_label).await
+    }
+    async fn delete_label(&self, ctx: &WriteCtx, label: LabelId) -> Result<Written<()>> {
+        self.write(ctx, label, labels::delete_label).await
+    }
+
+    // A hosted dispatch resolves for its member only and records the item.
+    #[rustfmt::skip]    async fn resolve_item(&self, item: &ItemRef) -> Result<ItemId> { let (reference, member) = (item.clone(), write_scope::agent()); let id = self.read(move |c, _| items::resolve_item(c, &reference, member)).await?; if member.is_some() { write_scope::record_item(item.clone(), id); } Ok(id) }
+    #[rustfmt::skip]    async fn get_item(&self, item: ItemId) -> Result<Snapshot<ItemDetail>> { let member = write_scope::agent(); self.read(move |c, store| items::item_snapshot(c, store, item, member)).await }
+    // A hosted reader resolves, checks and reads in one snapshot; an item or
+    // board outside its grants is missing.
+    #[rustfmt::skip]    async fn resolve_item_for_member(&self, item: &ItemRef, member: AgentId) -> Result<ItemId> { let item = item.clone(); self.read(move |c, _| items::member_item(c, &item, member)).await }
+    #[rustfmt::skip]    async fn get_item_for_member(&self, item: &ItemRef, member: AgentId) -> Result<Snapshot<ItemDetail>> { self.get_item_and_statuses_for_member(item, [None; 2], member).await.map(|(detail, _)| detail) }
+    #[rustfmt::skip]
+    async fn get_item_and_statuses_for_member(&self, item: &ItemRef, statuses: [Option<&StatusRef>; 2], member: AgentId) -> Result<(Snapshot<ItemDetail>, [Option<StatusId>; 2])> {
+        let (item, [to, expected]) = (item.clone(), statuses.map(Option::<&StatusRef>::cloned));
+        self.read(move |c, store| {
+            let id = items::member_item(c, &item, member)?;
+            let snapshot = items::item_snapshot(c, store, id, Some(member))?;
+            let (board, kind) = (snapshot.value.card.board_id, snapshot.value.card.kind);
+            let mut status = |s: Option<StatusRef>| s.map(|s| ops::resolve_status(c, board, kind, &s)).transpose();
+            Ok((snapshot, [status(to)?, status(expected)?]))
+        }).await
+    }
+    #[rustfmt::skip]    async fn list_items_for_member(&self, query: ItemQuery, refs: board_store::ItemListRefs, page: PageRequest, member: AgentId) -> Result<Page<ItemCard>> { self.read(move |c, store| items::member_list(c, store, (query, refs, member), &page)).await }
+    #[rustfmt::skip]    async fn get_board_view_for_member(&self, board: BoardId, kind: ItemKind, per_status: u32, member: AgentId) -> Result<BoardView> { self.read(move |c, store| items::member_board_view(c, store, (board, kind, per_status), member)).await }
+    #[rustfmt::skip]    async fn get_description_revision_for_member(&self, item: &ItemRef, revision: u64, member: AgentId) -> Result<Snapshot<DescriptionRevision>> { let item = item.clone(); self.read(move |c, store| { let id = items::member_item(c, &item, member)?; items::description_revision(c, store, id, revision) }).await }
+    #[rustfmt::skip]    async fn list_items(&self, query: ItemQuery, page: PageRequest) -> Result<Page<ItemCard>> { self.read(move |c, store| items::list_items(c, store, (&query, None), &page)).await }
+    #[rustfmt::skip]    async fn get_board_view(&self, board: BoardId, kind: ItemKind, per_status: u32) -> Result<BoardView> { self.read(move |c, store| items::board_view(c, store, board, kind, per_status)).await }
+    #[rustfmt::skip]    async fn get_description_revision(&self, item: ItemId, revision: u64) -> Result<Snapshot<DescriptionRevision>> { self.read(move |c, store| items::description_revision(c, store, item, revision)).await }
+    #[rustfmt::skip]
+    async fn create_item(&self, ctx: &WriteCtx, item: NewItem, key_fingerprint: Option<Fingerprint>) -> Result<Written<ItemCreated>> {
+        let mut written = self.write(ctx, (item, key_fingerprint), items::create_item).await?;
+        written.replayed |= !written.value.created;
+        Ok(written)
+    }
+    #[rustfmt::skip]    async fn replay_item_key(&self, ctx: &WriteCtx, board: BoardId, key: board_core::ItemKey, fingerprint: Fingerprint) -> Result<Written<ItemCreated>> { let mut written = self.write(ctx, (board, key, fingerprint), items::replay_item_key).await?; written.replayed = true; Ok(written) }
+    #[rustfmt::skip]    async fn update_item(&self, ctx: &WriteCtx, item: ItemId, patch: ItemPatch, precondition: Precondition) -> Result<Written<ItemUpdated>> { self.write(ctx, (item, patch, precondition), items::update_item).await }
+    #[rustfmt::skip]    async fn purge_description_revisions(&self, ctx: &WriteCtx, item: ItemId) -> Result<Written<()>> { self.write(ctx, item, items::purge_description_revisions).await }
+
+    #[rustfmt::skip]    async fn move_item(&self, ctx: &WriteCtx, item: ItemId, to: MoveTo, message: Option<StatusMessage>, precondition: Precondition) -> Result<Written<ItemTransition>> { self.write(ctx, (item, to, message, precondition), items::move_item).await }
+    #[rustfmt::skip]    async fn set_owner(&self, ctx: &WriteCtx, item: ItemId, set: SetOwner, pre: Precondition) -> Result<Written<ItemCard>> { self.write(ctx, (item, set, pre), items::set_owner).await }
+    #[rustfmt::skip]    async fn claim_item(&self, ctx: &WriteCtx, item: ItemId, claim: ClaimItem, precondition: Precondition) -> Result<Written<ItemTransition>> { self.write(ctx, (item, claim, precondition), items::claim_item).await }
+    #[rustfmt::skip]    async fn claim_next_task(&self, ctx: &WriteCtx, claim: ClaimNext) -> Result<Written<Option<ItemTransition>>> { self.write(ctx, claim, items::claim_next_task).await }
+    #[rustfmt::skip]    async fn release_item(&self, ctx: &WriteCtx, item: ItemId, release: ReleaseItem, precondition: Precondition) -> Result<Written<ItemTransition>> { self.write(ctx, (item, release, precondition), items::release_item).await }
+    #[rustfmt::skip]    async fn heartbeat_item(&self, ctx: &WriteCtx, item: ItemId) -> Result<Written<ItemCard>> { self.write(ctx, item, items::heartbeat_item).await }
+
+    #[rustfmt::skip]    async fn add_subscribers(&self, ctx: &WriteCtx, item: ItemId, agents: Vec<AgentId>, level: Option<board_core::SubscriptionLevel>, pre: Precondition) -> Result<Written<ItemCard>> { self.write(ctx, (item, agents, true, level, pre), items::change_subscribers).await }
+    #[rustfmt::skip]    async fn remove_subscribers(&self, ctx: &WriteCtx, item: ItemId, agents: Vec<AgentId>, pre: Precondition) -> Result<Written<ItemCard>> { self.write(ctx, (item, agents, false, None, pre), items::change_subscribers).await }
+    #[rustfmt::skip]    async fn set_subscription_level(&self, ctx: &WriteCtx, item: ItemId, agent: AgentId, level: board_core::SubscriptionLevel, pre: Precondition) -> Result<Written<ItemCard>> { self.write(ctx, (item, agent, level, pre), items::set_subscription_level).await }
+    #[rustfmt::skip]    async fn add_comment_with_options(&self, ctx: &WriteCtx, item: ItemId, body: CommentBody, options: CommentOptions) -> Result<Written<CommentAdded>> { self.write(ctx, (item, body, options), items::add_comment).await }
+    #[rustfmt::skip]    async fn get_comment(&self, comment: CommentId) -> Result<Comment> { self.read(move |c, _| items::comment(c, comment)).await }
+    #[rustfmt::skip]    async fn get_live_comment_body(&self, comment: CommentId) -> Result<Option<CommentBody>> { self.read(move |c, _| items::comment(c, comment).map(|comment| (!comment.is_deleted() && !comment.redacted).then_some(comment.body))).await }
+    // A hosted reader reads the comment and checks its item's current board
+    // in one snapshot; a comment on an item that it cannot see is missing.
+    async fn get_comment_for_member(&self, comment: CommentId, member: AgentId) -> Result<Comment> {
+        self.read(move |c, _| {
+            let found = items::comment(c, comment)?;
+            match items::member_item(c, &ItemRef::Id(found.item_id), member) {
+                Ok(_) => Ok(found),
+                Err(StoreError::NotFound { .. }) => Err(StoreError::NotFound { what: "comment" }),
+                Err(error) => Err(error),
+            }
+        })
+        .await
+    }
+    #[rustfmt::skip]    async fn list_comments(&self, item: ItemId, page: PageRequest) -> Result<Page<Comment>> { self.read(move |c, store| items::comments(c, store, (item, false, None), &page)).await }
+    #[rustfmt::skip]    async fn list_comments_newest_first(&self, item: ItemId, page: PageRequest) -> Result<Page<Comment>> { self.read(move |c, store| items::comments(c, store, (item, true, None), &page)).await }
+    #[rustfmt::skip]    async fn list_comments_for_member(&self, item: &ItemRef, page: PageRequest, newest_first: bool, member: AgentId) -> Result<Page<Comment>> { let item = item.clone(); self.read(move |c, store| { let id = items::member_item(c, &item, member)?; items::comments(c, store, (id, newest_first, Some(member)), &page) }).await }
+    #[rustfmt::skip]    async fn item_history(&self, item: ItemId, page: PageRequest) -> Result<Page<Event>> { self.read(move |c, store| items::history(c, store, (item, None, false, None), &page)).await }
+    #[rustfmt::skip]    async fn item_history_since(&self, item: ItemId, since: Option<ActivitySince>, page: PageRequest) -> Result<Page<Event>> { self.read(move |c, store| items::history(c, store, (item, since, false, None), &page)).await }
+    #[rustfmt::skip]    async fn item_history_newest_first(&self, item: ItemId, since: Option<ActivitySince>, page: PageRequest) -> Result<Page<Event>> { self.read(move |c, store| items::history(c, store, (item, since, true, None), &page)).await }
+    // Hosted event reads have the page budget, as in the SQLite store.
+    #[rustfmt::skip]    async fn item_history_for_member(&self, item: ItemId, since: Option<ActivitySince>, page: PageRequest, newest_first: bool, member: AgentId) -> Result<Page<Event>> { self.scanned(member, move |c, store, scan| items::history(c, store, (item, since, newest_first, Some(scan)), &page)).await }
+    #[rustfmt::skip]    async fn activity(&self, query: ActivityQuery, page: PageRequest) -> Result<Page<Event>> { self.read(move |c, store| items::activity(c, store, (query, None), &page)).await }
+    #[rustfmt::skip]    async fn activity_for_member(&self, query: ActivityQuery, page: PageRequest, member: AgentId) -> Result<Page<Event>> { self.scanned(member, move |c, store, scan| items::activity(c, store, (query, Some(scan)), &page)).await }
+    #[rustfmt::skip]    async fn mentions_of(&self, agent: AgentId, page: PageRequest) -> Result<Page<MentionListItem>> { self.read(move |c, store| items::mentions_of(c, store, (agent, None), &page)).await }
+    // A hosted mention read groups and orders the agent's mentions before
+    // its limit, so it has the page budget too.
+    #[rustfmt::skip]    async fn mentions_of_for_member(&self, agent: AgentId, page: PageRequest, member: AgentId) -> Result<Page<MentionListItem>> { let budget = Duration::from_millis(board_core::limits::QUERY_PAGE_BUDGET_MS); self.lease(Some(budget), move |c, store| items::mentions_of(c, store, (agent, Some(member)), &page)).await }
+
+    #[rustfmt::skip]    async fn move_item_board(&self, ctx: &WriteCtx, item: ItemId, to_board: BoardId, status: Option<StatusRef>, project: Option<ProjectId>, message: Option<StatusMessage>, precondition: Precondition, quota: u64) -> Result<Written<ItemBoardMoved>> { self.write(ctx, (item, to_board, status, project, message, precondition, quota), items::move_item_board).await }
+    // Item and board deletes redact stored text in place (events, keyed
+    // results, instruction revisions). The runtime role only appends events
+    // and cannot delete boards, so these wait for that privilege change.
+    #[rustfmt::skip]    async fn delete_item(&self, _ctx: &WriteCtx, _item: ItemId, _cascade: bool, _detach: bool, _precondition: Precondition) -> Result<Written<u64>> { Err(deferred("delete_item")) }
+    #[rustfmt::skip]    async fn delete_board(&self, _ctx: &WriteCtx, _board: BoardId) -> Result<Written<u64>> { Err(deferred("delete_board")) }
+
+    // Operations outside the PostgreSQL store surface.
+    #[rustfmt::skip]    async fn claim_delivery(&self, _now: Timestamp, _excluded: &ChannelExclusion) -> Result<Option<DeliveryBatch>> { Err(deferred("claim_delivery")) }
+    #[rustfmt::skip]    async fn finish_delivery_with_failure(&self, _batch: &DeliveryBatch, _outcome: DeliveryOutcome, _failure: Option<board_core::DeliveryFailure>, _now: Timestamp) -> Result<()> { Err(deferred("finish_delivery_with_failure")) }
+    #[rustfmt::skip]    async fn delivery_is_current(&self, _batch: &DeliveryBatch) -> Result<bool> { Err(deferred("delivery_is_current")) }
+    #[rustfmt::skip]    async fn renew_delivery(&self, _batch: &DeliveryBatch, _now: Timestamp) -> Result<bool> { Err(deferred("renew_delivery")) }
+    #[rustfmt::skip]    async fn delivery_counts(&self) -> Result<std::collections::BTreeMap<String, u64>> { Err(deferred("delivery_counts")) }
+    #[rustfmt::skip]    async fn next_delivery_due(&self, _excluded: &ChannelExclusion) -> Result<Option<Timestamp>> { Err(deferred("next_delivery_due")) }
+    #[rustfmt::skip]    async fn maintain_deliveries(&self, _now: Timestamp) -> Result<()> { Err(deferred("maintain_deliveries")) }
+    #[rustfmt::skip]    async fn claim_channel_probes(&self, _now: Timestamp, _agent: Option<AgentId>, _limit: u32) -> Result<Vec<ChannelProbe>> { Err(deferred("claim_channel_probes")) }
+    #[rustfmt::skip]    async fn test_delivery_succeeded(&self, _agent: AgentId, _channel: &str, _now: Timestamp) -> Result<()> { Err(deferred("test_delivery_succeeded")) }
+    #[rustfmt::skip]    async fn delivery_probe_failed(&self, _agent: AgentId, _channel: &str, _failure: board_core::DeliveryFailure, _now: Timestamp) -> Result<()> { Err(deferred("delivery_probe_failed")) }
+    #[rustfmt::skip]    async fn inbox_hook(&self, _agent: AgentId, _session: &str, _limit: u32) -> Result<HookMessages> { Err(deferred("inbox_hook")) }
+    #[rustfmt::skip]    async fn ack_inbox_hook(&self, _ctx: &WriteCtx, _session: String, _through: board_core::Seq) -> Result<Written<board_core::Seq>> { Err(deferred("ack_inbox_hook")) }
+    #[rustfmt::skip]    async fn inbox_head(&self, _agent: AgentId) -> Result<Cursor> { Err(deferred("inbox_head")) }
+    #[rustfmt::skip]    async fn send_message(&self, _ctx: &WriteCtx, _message: SendMessage) -> Result<Written<MessageSent>> { Err(deferred("send_message")) }
+    #[rustfmt::skip]    async fn list_inbox(&self, _agent: AgentId, _filter: InboxFilter, _page: PageRequest) -> Result<InboxPage> { Err(deferred("list_inbox")) }
+    #[rustfmt::skip]    async fn read_messages(&self, _ctx: &WriteCtx, _ids: Vec<board_core::MessageId>) -> Result<Written<Vec<board_core::Message>>> { Err(deferred("read_messages")) }
+    #[rustfmt::skip]    async fn mark_read(&self, _ctx: &WriteCtx, _ids: Option<Vec<board_core::MessageId>>) -> Result<Written<Vec<board_core::MessageId>>> { Err(deferred("mark_read")) }
+    #[rustfmt::skip]    async fn unread_count(&self, _agent: AgentId) -> Result<u64> { Err(deferred("unread_count")) }
+    #[rustfmt::skip]    async fn inbox_counts(&self, _agent: AgentId) -> Result<InboxCounts> { Err(deferred("inbox_counts")) }
+    #[rustfmt::skip]    async fn inbox_after(&self, _agent: AgentId, _cursor: &Cursor, _limit: u32) -> Result<Vec<Arc<board_core::InboxEvent>>> { Err(deferred("inbox_after")) }
+    #[rustfmt::skip]    async fn repoint_fleet_channel(&self, _ctx: &WriteCtx, _agent: AgentId, _channel: String, _session: String) -> Result<Written<Agent>> { Err(deferred("repoint_fleet_channel")) }
+    #[rustfmt::skip]    async fn accept_fleet_repoint(&self, _agent: AgentId, _channel: String, _pending_session: String, _now: Timestamp) -> Result<bool> { Err(deferred("accept_fleet_repoint")) }
+    #[rustfmt::skip]    async fn refuse_fleet_repoint(&self, _agent: AgentId, _channel: String, _pending_session: String, _reason: board_core::RepointRefusedReason, _now: Timestamp) -> Result<bool> { Err(deferred("refuse_fleet_repoint")) }
+    #[rustfmt::skip]    async fn set_waiting(&self, ctx: &WriteCtx, item: ItemId, waiting: board_core::SetWaiting, pre: Precondition) -> Result<Written<ItemCard>> { self.write(ctx, (item, waiting, pre), items::set_waiting).await }
+    #[rustfmt::skip]    async fn clear_waiting(&self, ctx: &WriteCtx, item: ItemId, expected: Option<board_core::WaitId>, pre: Precondition) -> Result<Written<ItemCard>> { self.write(ctx, (item, expected, pre), items::clear_waiting).await }
+    #[rustfmt::skip]    async fn reactivate_wait(&self, ctx: &WriteCtx, item: ItemId, expected: Option<board_core::WaitId>, pre: Precondition) -> Result<Written<ItemCard>> { self.write(ctx, (item, expected, pre), items::reactivate_wait).await }
+    #[rustfmt::skip]    async fn get_wait(&self, item: ItemId) -> Result<board_core::WaitRead> { self.read(move |c, store| items::wait_read(c, store, (item, None))).await }
+    // A hosted reader resolves, checks and reads in one snapshot; an item
+    // outside its grants is missing.
+    #[rustfmt::skip]
+    async fn get_wait_for_member(&self, item: &ItemRef, kind: Option<ItemKind>, member: AgentId) -> Result<board_core::WaitRead> {
+        let item = item.clone();
+        self.read(move |c, store| {
+            let id = items::member_item(c, &item, member)?;
+            if let Some(kind) = kind.filter(|kind| *kind != id.kind()) {
+                return Err(StoreError::Invalid(format!("expected a {} item", kind.as_str())));
+            }
+            items::wait_read(c, store, (id, Some(member)))
+        }).await
+    }
+    #[rustfmt::skip]    async fn answer_wait(&self, ctx: &WriteCtx, item: ItemId, answer: AnswerWait, pre: Precondition) -> Result<Written<WaitAnswered>> { self.write(ctx, (item, answer, pre), items::answer_wait).await }
+    #[rustfmt::skip]    async fn mark_duplicate(&self, ctx: &WriteCtx, item: ItemId, of: ItemId, options: MarkDuplicate) -> Result<Written<MarkDuplicateResult>> { self.write(ctx, (item, of, options), items::mark_duplicate).await }
+    #[rustfmt::skip]    async fn relate_items(&self, ctx: &WriteCtx, a: ItemId, b: ItemId) -> Result<Written<RelationRecord>> { self.write(ctx, (a, b), items::relate_items).await }
+    #[rustfmt::skip]    async fn unrelate_items(&self, ctx: &WriteCtx, a: ItemId, b: ItemId) -> Result<Written<Option<RelationRecord>>> { self.write(ctx, (a, b), items::unrelate_items).await }
+    #[rustfmt::skip]    async fn resolve_items(&self, _refs: &[String], _member: Option<AgentId>) -> Result<Snapshot<Vec<board_core::ResolvedRef>>> { Err(deferred("resolve_items")) }
+    #[rustfmt::skip]    async fn find_items(&self, _query: FindItemsQuery, _page: PageRequest) -> Result<Page<ItemCard>> { Err(deferred("find_items")) }
+    #[rustfmt::skip]    async fn query_items(&self, _query: FilterQuery, _page: PageRequest) -> Result<Page<ItemCard>> { Err(deferred("query_items")) }
+    #[rustfmt::skip]    async fn query_groups(&self, _query: GroupQuery, _page: PageRequest) -> Result<board_core::filter::GroupedPage> { Err(deferred("query_groups")) }
+    #[rustfmt::skip]    async fn facet_counts(&self, _query: FilterQuery, _property: board_core::filter::Grouping) -> Result<board_core::filter::FacetCounts> { Err(deferred("facet_counts")) }
+    #[rustfmt::skip]    async fn stats(&self, _query: StatsQuery) -> Result<board_core::Stats> { Err(deferred("stats")) }
+    #[rustfmt::skip]    async fn query_items_in_scope(&self, _scope: CatalogQuery, _resolve: ScopeResolver, _page: PageRequest) -> Result<Page<ItemCard>, ScopedQueryError> { Err(deferred("query_items_in_scope").into()) }
+    #[rustfmt::skip]    async fn query_groups_in_scope(&self, _scope: CatalogQuery, _resolve: GroupResolver, _page: PageRequest) -> Result<board_core::filter::GroupedPage, ScopedQueryError> { Err(deferred("query_groups_in_scope").into()) }
+    #[rustfmt::skip]    async fn facet_counts_in_scope(&self, _scope: CatalogQuery, _resolve: FacetResolver) -> Result<board_core::filter::FacetCounts, ScopedQueryError> { Err(deferred("facet_counts_in_scope").into()) }
+    #[rustfmt::skip]    async fn filter_catalog(&self, _query: CatalogQuery) -> Result<ScopeCatalog> { Err(deferred("filter_catalog")) }
+    #[rustfmt::skip]    async fn checked_blob_erasures(&self) -> Result<Vec<(String, bool)>> { Err(deferred("checked_blob_erasures")) }
+    #[rustfmt::skip]    async fn recorded_blob_erasures(&self, _keys: &[String]) -> Result<BTreeSet<String>> { Err(deferred("recorded_blob_erasures")) }
+    #[rustfmt::skip]    async fn add_attachment(&self, _ctx: &WriteCtx, _new: NewAttachment) -> Result<Written<Attachment>> { Err(deferred("add_attachment")) }
+    #[rustfmt::skip]    async fn delete_attachment(&self, _ctx: &WriteCtx, _attachment: AttachmentId, _if_owner: Option<Option<AgentId>>) -> Result<Written<Attachment>> { Err(deferred("delete_attachment")) }
+    #[rustfmt::skip]    async fn list_attachments(&self, _item: ItemId, _comment: Option<CommentId>, _page: PageRequest) -> Result<Page<Attachment>> { Err(deferred("list_attachments")) }
+    #[rustfmt::skip]    async fn get_attachment(&self, _attachment: AttachmentId) -> Result<Snapshot<Attachment>> { Err(deferred("get_attachment")) }
+    #[rustfmt::skip]    async fn attachment_blob(&self, _attachment: AttachmentId) -> Result<Snapshot<(Attachment, String)>> { Err(deferred("attachment_blob")) }
+    #[rustfmt::skip]    async fn attachment_keys_referenced(&self, _keys: &[String]) -> Result<BTreeSet<String>> { Err(deferred("attachment_keys_referenced")) }
+    #[rustfmt::skip]    async fn attachment_admission(&self, _item: ItemId, _comment: Option<CommentId>, _agent: AgentId) -> Result<AttachmentAdmission> { Err(deferred("attachment_admission")) }
+    #[rustfmt::skip]    async fn attachment_bytes_total(&self) -> Result<u64> { Err(deferred("attachment_bytes_total")) }
+    #[rustfmt::skip]    async fn backup(&self, _dest: &Path) -> Result<Vec<BlobDigest>> { Err(deferred("backup")) }
+}
+
+/// One telemetry transaction (see `touch_agent`).
+fn touch_once(
+    client: &mut super::client::PgClient,
+    schema: &str,
+    store_id: StoreId,
+    agent: AgentId,
+    now: Timestamp,
+) -> Result<super::Outcome> {
+    use crate::open::Sql;
+    let mut tx = client
+        .transaction(postgres::IsolationLevel::ReadCommitted, false)
+        .map_err(db::error)?;
+    tx.batch_execute("SET LOCAL lock_timeout = '5s'")
+        .map_err(db::error)?;
+    let mut c = db::Conn::new(&mut tx, schema);
+    // Migration 0005 creates the lock row, so a workspace without it is refused.
+    let lock = format!(
+        "SELECT 1 FROM @.settings WHERE key='{}' FOR UPDATE",
+        db::WRITE_LOCK
+    );
+    c.opt(&lock, &[])?
+        .ok_or_else(|| StoreError::Internal("write lock row missing".into()))?;
+    db::same_workspace(&mut c, store_id)?;
+    agents::touch_agent(&mut c, agent, now)?;
+    let cursor = db::head(&mut c, store_id)?;
+    tx.commit().map_err(db::error)?;
+    Ok(super::Outcome {
+        value: serde_json::Value::Null,
+        events: Vec::new(),
+        cursor,
+        inbox_cursor: None,
+        replayed: false,
+    })
+}
+
+impl PgStore {
+    /// A hosted event read with the page budget. Its scan returns what it
+    /// has at half of the budget, and publishes its progress before each
+    /// further statement and when it returns: when the budget ends during a
+    /// statement or the end of the transaction, the read returns the page of
+    /// that progress, and the worker ends the statement on its own.
+    pub(super) async fn scanned(
+        &self,
+        member: board_core::AgentId,
+        read: impl FnOnce(&mut super::Conn<'_, '_>, StoreId, items::Scan) -> Result<Page<Event>>
+        + Send
+        + 'static,
+    ) -> Result<Page<Event>> {
+        let budget = Duration::from_millis(board_core::limits::QUERY_PAGE_BUDGET_MS);
+        let done: Arc<std::sync::Mutex<items::Progress>> = Arc::default();
+        let (scans, stop) = (
+            Arc::clone(&self.scans),
+            std::time::Instant::now() + budget / 2,
+        );
+        let scan = items::Scan {
+            member,
+            scans,
+            stop,
+            done: Arc::clone(&done),
+        };
+        match self
+            .lease(Some(budget), move |c, store| read(c, store, scan))
+            .await
+        {
+            Err(StoreError::QueryBudget(text)) => {
+                let page = done
+                    .lock()
+                    .map_err(|e| StoreError::Internal(e.to_string()))?
+                    .page();
+                page.unwrap_or(Err(StoreError::QueryBudget(text)))
+            }
+            result => result,
+        }
+    }
+}

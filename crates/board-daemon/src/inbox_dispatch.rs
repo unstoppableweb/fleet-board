@@ -279,7 +279,10 @@ impl Board {
                 })?
             }
             RequestBody::ListInbox(params) => {
+                // A hosted caller's board filter resolves inside the list read.
+                let member = self.hosted_read_member(&ctx.actor);
                 let board = match &params.board {
+                    Some(_) if member.is_some() => None,
                     Some(board) => Some(
                         self.store()
                             .resolve_board(board)
@@ -306,11 +309,15 @@ impl Board {
                 };
                 let page = PageRequest::new(params.limit, params.after.clone())
                     .map_err(|e| ApiError::invalid_request(e.to_string()))?;
-                let list = self
-                    .store()
-                    .list_inbox(caller(ctx)?, filter, page)
-                    .await
-                    .map_err(map_store_error)?;
+                let list = match (member, &params.board) {
+                    (Some(member), Some(board)) => {
+                        self.store()
+                            .list_inbox_for_member(member, board.clone(), filter, page)
+                            .await
+                    }
+                    _ => self.store().list_inbox(caller(ctx)?, filter, page).await,
+                }
+                .map_err(map_store_error)?;
                 encode(&inbox::InboxPage {
                     items: list
                         .items

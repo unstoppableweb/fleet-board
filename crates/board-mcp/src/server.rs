@@ -250,7 +250,7 @@ impl<B: Backend> McpServer<B> {
             .await;
         match outcome {
             Ok(Outcome::Value(value)) if spec.name == "board_inbox_read" => {
-                Ok(result::read_messages(value, unread))
+                result::read_messages(value, unread)
             }
             Ok(Outcome::Value(value)) => Ok(result::success(value, unread)),
             Err(error) => result::from_error(error, unread),
@@ -586,7 +586,7 @@ impl<B: Backend> ServerHandler for McpServer<B> {
             },
             _ => Err(ErrorData::new(
                 rmcp::model::ErrorCode::METHOD_NOT_FOUND,
-                format!("Method not found: {}", result::shown_tool_name(method)),
+                "Method not found",
                 None,
             )),
         };
@@ -599,13 +599,16 @@ impl<B: Backend> ServerHandler for McpServer<B> {
         result.map(CustomResult)
     }
 
-    fn list_tools(
+    async fn list_tools(
         &self,
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
-    ) -> impl Future<Output = Result<ListToolsResult, ErrorData>> + Send + '_ {
-        std::future::ready(Ok(ListToolsResult::with_all_items(
-            tools::tool_definitions(self.toolsets, self.backend.manifest()),
+    ) -> Result<ListToolsResult, ErrorData> {
+        let current = self.backend.current_manifest().await;
+        let listed = tools::listed_manifest(self.backend.manifest(), &current);
+        Ok(ListToolsResult::with_all_items(tools::tool_definitions(
+            self.toolsets,
+            &listed,
         )))
     }
 
@@ -621,7 +624,7 @@ impl<B: Backend> ServerHandler for McpServer<B> {
                 outcome = "unknown_tool",
                 "mcp.tool_call"
             );
-            return Err(result::unknown_tool(&request.name));
+            return Err(result::unknown_tool());
         };
         let _call = match &self.calls {
             Some(calls) => {

@@ -11,8 +11,8 @@
 //! its board is renamed. The targets only narrow the caller's own reads:
 //! the daemon checks access on every read.
 
-use board_core::{AgentId, BoardId, Cursor, ItemId};
-use data_encoding::BASE64URL_NOPAD;
+use board_core::{AgentId, BoardId, Cursor, ItemId, StoreId};
+use data_encoding::{BASE32HEX_NOPAD, BASE64URL_NOPAD};
 use rmcp::ErrorData;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -91,6 +91,48 @@ struct Wire {
     pos: Cursor,
 }
 
+/// The open-gap mark: it flips the UUID version of the store id in `pos`
+/// from 7, the version of a generated store id, to 15. A decoder without
+/// the mark reads a cursor of another store, which the daemon answers with
+/// `snapshot_required`.
+const GAP_MARK: u8 = 0x80;
+
+/// The UUID version of a store id that can carry the open-gap mark.
+const MARKABLE_VERSION: usize = 7;
+
+/// The UUID version of a store id that carries the open-gap mark.
+const MARKED_VERSION: usize = 15;
+
+/// `pos` with the open-gap mark, for a store id that can carry it. A store
+/// id of another UUID version stays as it is: its cursor has no open-gap
+/// state.
+fn mark_gap(pos: Cursor) -> Cursor {
+    if pos.store_id.as_uuid().get_version_num() == MARKABLE_VERSION {
+        flip_gap_mark(pos)
+    } else {
+        pos
+    }
+}
+
+/// `pos` with the open-gap mark of its store id flipped.
+fn flip_gap_mark(pos: Cursor) -> Cursor {
+    let mut bytes = *pos.store_id.as_uuid().as_bytes();
+    bytes[6] ^= GAP_MARK;
+    let text = format!(
+        "{}{}",
+        StoreId::PREFIX,
+        BASE32HEX_NOPAD.encode(&bytes).to_ascii_lowercase()
+    );
+    // The encoding is canonical, so the id parses.
+    let store_id = text.parse().unwrap_or(pos.store_id);
+    Cursor { store_id, ..pos }
+}
+
+/// Whether `pos` carries the open-gap mark.
+fn gap_marked(pos: &Cursor) -> bool {
+    pos.store_id.as_uuid().get_version_num() == MARKED_VERSION
+}
+
 /// A decoded, checked event cursor.
 #[derive(Debug)]
 pub(crate) struct EventCursor {
@@ -101,6 +143,9 @@ pub(crate) struct EventCursor {
     pub(crate) targets: Targets,
     /// The position in the board or inbox log.
     pub(crate) pos: Cursor,
+    /// A reported gap whose continuation pages have not delivered an event
+    /// yet: `pos` can fall back to before the withheld event.
+    gap: bool,
 }
 
 /// The hash that binds a cursor to an event type and its normalized
@@ -134,6 +179,7 @@ impl EventCursor {
             filter: filter_hash(parsed),
             targets,
             pos,
+            gap: false,
         }
     }
 
@@ -150,7 +196,29 @@ impl EventCursor {
             filter: self.filter.clone(),
             targets: self.targets.clone(),
             pos,
+            gap: false,
         }
+    }
+
+    /// The same subscription at `pos`, with its reported gap still open.
+    pub(crate) fn in_gap(&self, pos: Cursor) -> Self {
+        Self {
+            gap: true,
+            ..self.at(pos)
+        }
+    }
+
+    /// The same subscription at the same position, with the same open gap.
+    pub(crate) fn resumed(&self) -> Self {
+        Self {
+            gap: self.gap,
+            ..self.at(self.pos)
+        }
+    }
+
+    /// Whether a reported gap is still open at this cursor.
+    pub(crate) fn gap_open(&self) -> bool {
+        self.gap
     }
 
     pub(crate) fn encode(&self) -> String {
@@ -160,7 +228,11 @@ impl EventCursor {
             agent: self.agent,
             filter: self.filter.clone(),
             targets: self.targets.clone(),
-            pos: self.pos,
+            pos: if self.gap {
+                mark_gap(self.pos)
+            } else {
+                self.pos
+            },
         };
         BASE64URL_NOPAD.encode(serde_json::to_string(&wire).unwrap_or_default().as_bytes())
     }
@@ -194,12 +266,18 @@ impl EventCursor {
                 None,
             ));
         }
+        let gap = gap_marked(&wire.pos);
         Ok(Self {
             stream: wire.stream,
             agent: wire.agent,
             filter: wire.filter,
             targets: wire.targets,
-            pos: wire.pos,
+            pos: if gap {
+                flip_gap_mark(wire.pos)
+            } else {
+                wire.pos
+            },
+            gap,
         })
     }
 }
@@ -250,4 +328,99 @@ pub(crate) mod test_support {
 
     pub(crate) use super::Stream as CursorStream;
     pub(crate) use super::Targets as CursorTargets;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{EventCursor, Stream, Targets, VERSION};
+    use crate::events::catalog::Subscription;
+    use board_core::{AgentId, Cursor, EventTag, Seq, StoreId};
+    use data_encoding::{BASE32HEX_NOPAD, BASE64URL_NOPAD};
+    use serde::Deserialize;
+
+    /// The cursor wire of a decoder without open-gap state.
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct PlainWire {
+        v: u8,
+        stream: Stream,
+        #[serde(default)]
+        agent: Option<AgentId>,
+        filter: String,
+        #[serde(default)]
+        targets: Targets,
+        pos: Cursor,
+    }
+
+    #[test]
+    fn an_open_gap_cursor_decodes_with_and_without_gap_state() {
+        let parsed = Subscription::parse("fleet_board.board_event", Some(serde_json::json!({})))
+            .unwrap()
+            .unwrap();
+        let store_id = StoreId::new();
+        assert_eq!(store_id.as_uuid().get_version_num(), 7);
+        let pos = Cursor {
+            store_id,
+            seq: Seq((1 << 63) | 0x2a),
+            tag: EventTag(7),
+        };
+        let cursor = EventCursor::new(Stream::Board, None, &parsed, Targets::default(), pos);
+        for (text, gap) in [
+            (cursor.encode(), false),
+            (cursor.in_gap(pos).encode(), true),
+        ] {
+            let decoded = EventCursor::decode(&text, Stream::Board, None, &parsed).unwrap();
+            assert_eq!((decoded.pos, decoded.gap_open()), (pos, gap));
+            let plain: PlainWire =
+                serde_json::from_slice(&BASE64URL_NOPAD.decode(text.as_bytes()).unwrap()).unwrap();
+            assert_eq!(plain.v, VERSION);
+            assert_eq!(plain.stream, Stream::Board);
+            assert_eq!(plain.agent, None);
+            assert_eq!(plain.filter.len(), 32);
+            assert_eq!(plain.targets, Targets::default());
+            assert_eq!((plain.pos.seq, plain.pos.tag), (pos.seq, pos.tag));
+            // An open gap names a store that no store id names.
+            assert_eq!(plain.pos.store_id == store_id, !gap);
+            let version = plain.pos.store_id.as_uuid().get_version_num();
+            assert_eq!(version, if gap { 15 } else { 7 });
+        }
+    }
+
+    /// A store id with the UUID version `version` and the other bits of a
+    /// generated store id.
+    fn store_id_of_version(version: u8) -> StoreId {
+        let mut bytes = *StoreId::new().as_uuid().as_bytes();
+        bytes[6] = (bytes[6] & 0x0f) | (version << 4);
+        let text = format!(
+            "{}{}",
+            StoreId::PREFIX,
+            BASE32HEX_NOPAD.encode(&bytes).to_ascii_lowercase()
+        );
+        text.parse().unwrap()
+    }
+
+    #[test]
+    fn only_a_v7_store_id_carries_the_open_gap_mark() {
+        let parsed = Subscription::parse("fleet_board.board_event", Some(serde_json::json!({})))
+            .unwrap()
+            .unwrap();
+        for (version, marked) in [(7, true), (4, false), (8, false), (0, false)] {
+            let store_id = store_id_of_version(version);
+            assert_eq!(store_id.as_uuid().get_version_num(), usize::from(version));
+            let pos = Cursor {
+                store_id,
+                seq: Seq(0x2a),
+                tag: EventTag(7),
+            };
+            let cursor = EventCursor::new(Stream::Board, None, &parsed, Targets::default(), pos);
+            let text = cursor.in_gap(pos).encode();
+            let decoded = EventCursor::decode(&text, Stream::Board, None, &parsed).unwrap();
+            assert_eq!((decoded.pos, decoded.gap_open()), (pos, marked));
+            let plain: PlainWire =
+                serde_json::from_slice(&BASE64URL_NOPAD.decode(text.as_bytes()).unwrap()).unwrap();
+            let wire = plain.pos.store_id.as_uuid().get_version_num();
+            assert_eq!(wire, if marked { 15 } else { usize::from(version) });
+            assert_eq!(plain.pos.store_id == store_id, !marked);
+        }
+    }
 }

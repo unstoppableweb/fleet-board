@@ -21,6 +21,7 @@ expression: "tools::tool_names(Toolsets::default(), &manifest)"
   "board_item_move",
   "board_item_claim",
   "board_task_claim_next",
+  "board_task_claim_next_owned",
   "board_item_release",
   "board_item_set_owner",
   "board_item_heartbeat",

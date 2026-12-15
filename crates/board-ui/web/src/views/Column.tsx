@@ -2,7 +2,8 @@ import { createEffect, createMemo, createSignal, For, onCleanup, onMount, Show, 
 import type { Status } from "../api/types";
 import { Card } from "./Card";
 import { redactText } from "../safeLinks";
-import { HEX, OVERSCAN, PREFETCH, ROW, type BoardCtx } from "./context";
+import { StatusGlyph } from "../ui/StatusGlyph";
+import { HEX, OVERSCAN, PREFETCH, rowHeight, type BoardCtx } from "./context";
 
 /** A windowed column: only the visible rows plus overscan are in the DOM. */
 export function Column(props: { status: Status; ctx: BoardCtx }): JSX.Element {
@@ -11,17 +12,9 @@ export function Column(props: { status: Status; ctx: BoardCtx }): JSX.Element {
   let scroll: HTMLDivElement | undefined;
   const [top, setTop] = createSignal(0);
   const [height, setHeight] = createSignal(800);
+  const [row, setRow] = createSignal(rowHeight());
 
-  // The shown ids. With a filter or the activity sort on, a card's own change
-  // (a label added or removed, its owner active again) can change whether it
-  // matches or where it sorts, so each loaded card is tracked.
-  const ids = createMemo((): readonly string[] => {
-    ctx.view.column(id());
-    if (!ctx.filtering() && !ctx.sortedByActivity()) return ctx.store.columnIds(id());
-    for (const card of ctx.store.columnIds(id())) ctx.view.card(card);
-    return ctx.ids(id());
-    // The store splices its id arrays in place: every notice is a change.
-  }, undefined, { equals: false });
+  const ids = (): readonly string[] => ctx.ids(id());
   const length = (): number => ids().length;
   const noun = (): string => (ctx.kind === "project" ? "projects" : "tasks");
   const total = (): number => {
@@ -42,8 +35,9 @@ export function Column(props: { status: Status; ctx: BoardCtx }): JSX.Element {
   };
   const range = createMemo(() => {
     const n = length();
-    const start = Math.max(0, Math.floor(top() / ROW) - OVERSCAN);
-    const end = Math.min(n, Math.ceil((top() + height()) / ROW) + OVERSCAN);
+    const r = row();
+    const start = Math.max(0, Math.floor(top() / r) - OVERSCAN);
+    const end = Math.min(n, Math.ceil((top() + height()) / r) + OVERSCAN);
     return { start, end: Math.max(start, end) };
   });
   // A dragged card stays rendered (and focused) even when the column scrolls
@@ -81,27 +75,30 @@ export function Column(props: { status: Status; ctx: BoardCtx }): JSX.Element {
   onMount(() => {
     if (!scroll) return;
     const el = scroll;
-    setHeight(el.clientHeight || 800);
-    const observer = new ResizeObserver(() => setHeight(el.clientHeight));
+    const measure = (): void => {
+      setHeight(el.clientHeight || 800);
+      setRow(rowHeight());
+    };
+    measure();
+    const observer = new ResizeObserver(measure);
     observer.observe(el);
     onCleanup(() => observer.disconnect());
   });
 
-  const accent = (): JSX.CSSProperties => {
+  const glyphColor = (): string | undefined => {
     const color = props.status.color;
-    return color && HEX.test(color) ? { "--accent": color } : {};
+    return color && HEX.test(color) ? color : undefined;
   };
 
   return (
     <section
-      class={`column cat-${props.status.category}`}
+      class="column"
       data-status={id()}
       data-status-name={redactText(props.status.name)}
-      style={accent()}
       aria-label={redactText(`${props.status.name}, ${total()} ${noun()}`)}
     >
       <header class="column-head">
-        <span class="column-dot" aria-hidden="true" />
+        <StatusGlyph category={props.status.role === "duplicate" ? "duplicate" : props.status.category} color={glyphColor()} />
         <h2 class="column-name" title={redactText(props.status.name)}>
           {redactText(props.status.name)}
         </h2>
@@ -138,10 +135,10 @@ export function Column(props: { status: Status; ctx: BoardCtx }): JSX.Element {
         data-scroll
         data-stale={stale() ? "true" : "false"}
         ref={scroll} onScroll={(e) => setTop(e.currentTarget.scrollTop)}>
-        <div class="column-space" data-space style={{ height: `${(length() + (more() ? 1 : 0)) * ROW}px` }}>
-          <For each={visible()}>{(task, i) => <Card id={task} top={rowOf(i()) * ROW} ctx={ctx} />}</For>
+        <div class="column-space" data-space style={{ height: `${(length() + (more() ? 1 : 0)) * row()}px` }}>
+          <For each={visible()}>{(task, i) => <Card id={task} top={rowOf(i()) * row()} ctx={ctx} />}</For>
           <Show when={more()}>
-            <div class="column-more" style={{ transform: `translateY(${length() * ROW}px)` }}>
+            <div class="column-more" style={{ transform: `translateY(${length() * row()}px)` }}>
               <Show when={failed()} fallback="Loading…">
                 <span class="column-error" role="alert" data-testid="page-error">
                   Could not load more {noun()}.{" "}
@@ -152,7 +149,7 @@ export function Column(props: { status: Status; ctx: BoardCtx }): JSX.Element {
               </Show>
             </div>
           </Show>
-          <Show when={length() === 0 && !more()}>
+          <Show when={length() === 0 && !more() && !(ctx.filtering() && ctx.allEmpty?.())}>
             <div class="column-empty">{ctx.filtering() ? "No matches" : `No ${noun()}`}</div>
           </Show>
         </div>

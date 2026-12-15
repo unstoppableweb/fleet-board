@@ -1,14 +1,14 @@
 //! A pull-based fan-out over the store's durable event log and bounded feed.
 
 use std::{
-    collections::VecDeque,
+    collections::{HashSet, VecDeque},
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
 };
 
-use board_core::{Cursor, Event, Seq, StoreId};
+use board_core::{BoardId, Cursor, Event, Seq, StoreId};
 use board_store::{EventFeed, EventFilter, FeedError, Store, StoreError};
 use futures::{Stream, StreamExt, stream};
 
@@ -78,6 +78,7 @@ impl EventHub {
             store_id,
             feed,
             filter,
+            grants: None,
             resume,
             cursor: Cursor::start(store_id),
             replay_until: None,
@@ -117,6 +118,7 @@ struct Subscription {
     store_id: StoreId,
     feed: EventFeed,
     filter: EventFilter,
+    grants: Option<HashSet<BoardId>>,
     resume: Option<Cursor>,
     cursor: Cursor,
     replay_until: Option<Cursor>,
@@ -225,7 +227,11 @@ impl Subscription {
                         let page_size = usize::try_from(REPLAY_PAGE_SIZE).unwrap_or(usize::MAX);
                         self.replay.extend(events.into_iter().take(page_size));
                     }
-                    Err(StoreError::SnapshotRequired) => {
+                    Err(
+                        StoreError::SnapshotRequired
+                        | StoreError::QueryBudget(_)
+                        | StoreError::QueryBusy(_),
+                    ) => {
                         return self.reset_to_head("head_after_replay_reset").await;
                     }
                     Err(error) => {
@@ -255,6 +261,16 @@ impl Subscription {
                         seq: event.seq,
                         tag: event.tag,
                     };
+                    if self.filter.matches_access_loss(&event) {
+                        self.done = true;
+                        return Some(HubItem::Reset(self.cursor));
+                    }
+                    if let Some(grants) = &mut self.grants {
+                        self.filter.update_grants(grants, &event);
+                        if event.board.is_none_or(|board| !grants.contains(&board)) {
+                            continue;
+                        }
+                    }
                     if matches_filter(&self.filter, &event) {
                         return Some(HubItem::Event(event));
                     }
@@ -276,16 +292,13 @@ impl Subscription {
                             return None;
                         }
                     }
-                    match self.store.head().await {
+                    match self.scoped_head("head_after_lag").await {
                         Ok(head) => {
                             if head.seq > self.cursor.seq {
                                 self.replay_until = Some(head);
                             }
                         }
-                        Err(error) => {
-                            self.fail("head_after_lag", &error);
-                            return None;
-                        }
+                        Err(reset) => return reset,
                     }
                 }
                 Err(FeedError::Closed) => {
@@ -309,15 +322,12 @@ impl Subscription {
         self.generation = settled_generation(self.store.as_ref()).await;
         self.replay.clear();
         self.replay_page_start = None;
-        match self.store.head().await {
+        match self.scoped_head("head_after_redaction").await {
             Ok(head) => {
                 self.replay_until = (head.seq > self.cursor.seq).then_some(head);
                 None
             }
-            Err(error) => {
-                self.fail("head_after_redaction", &error);
-                None
-            }
+            Err(reset) => reset,
         }
     }
 
@@ -335,7 +345,7 @@ impl Subscription {
             }
         }
 
-        match self.store.head().await {
+        match self.scoped_head("head").await {
             Ok(head) => {
                 if self.resume.is_some() {
                     if head.seq > self.cursor.seq {
@@ -349,9 +359,39 @@ impl Subscription {
                 }
                 None
             }
+            Err(reset) => reset,
+        }
+    }
+
+    async fn scoped_head(&mut self, operation: &'static str) -> Result<Cursor, Option<HubItem>> {
+        let read = async {
+            let head = self.store.head().await?;
+            let allowed = if let Some(member) = self.filter.member {
+                let grants = self
+                    .store
+                    .board_memberships(member, &self.filter.boards)
+                    .await?;
+                if self.filter.boards.is_empty() {
+                    self.grants = Some(grants);
+                    true
+                } else {
+                    grants.len() == self.filter.boards.len()
+                }
+            } else {
+                true
+            };
+            Ok((head, allowed))
+        }
+        .await;
+        match read {
+            Ok((head, true)) => Ok(head),
+            Ok((head, false)) => {
+                self.done = true;
+                Err(Some(HubItem::Reset(head)))
+            }
             Err(error) => {
-                self.fail("head", &error);
-                None
+                self.fail(operation, &error);
+                Err(None)
             }
         }
     }
@@ -419,9 +459,9 @@ mod tests {
 
     use async_trait::async_trait;
     use board_core::{
-        Board, BoardId, BoardRef, Comment, CommentBody, CommentId, CommentKind, Cursor, Event,
-        EventBody, EventTag, Fingerprint, IdempotencyKey, ItemCard, ItemDetail, ItemId, ItemRef,
-        Page, PageRequest, Seq, Status, StatusId, StatusRef, StoreId, Timestamp,
+        Board, BoardId, BoardRef, Comment, CommentBody, CommentId, Cursor, Event, EventBody,
+        EventTag, Fingerprint, IdempotencyKey, ItemCard, ItemDetail, ItemId, ItemRef, Page,
+        PageRequest, Seq, Status, StatusId, StatusRef, StoreId, Timestamp,
         input::{
             BoardPatch, ClaimItem, ClaimNext, ItemPatch, ItemQuery, MoveTo, NewBoard, NewItem,
             NewStatus, Precondition, ReleaseItem, SetOwner, StatusPatch,
@@ -472,6 +512,7 @@ mod tests {
         events: Mutex<Vec<Arc<Event>>>,
         replay_gates: Mutex<VecDeque<Arc<ReplayGate>>>,
         head_gates: Mutex<VecDeque<Arc<HeadGate>>>,
+        replay_errors: Mutex<VecDeque<StoreError>>,
     }
 
     impl fmt::Debug for TestStore {
@@ -492,7 +533,15 @@ mod tests {
                 events: Mutex::new(Vec::new()),
                 replay_gates: Mutex::new(VecDeque::new()),
                 head_gates: Mutex::new(VecDeque::new()),
+                replay_errors: Mutex::new(VecDeque::new()),
             }
+        }
+
+        fn fail_replay(&self, error: StoreError) {
+            self.replay_errors
+                .lock()
+                .expect("replay error lock is not poisoned")
+                .push_back(error);
         }
 
         fn arm_replay(&self, gate: Arc<ReplayGate>) {
@@ -886,6 +935,14 @@ mod tests {
         }
 
         async fn resolve_item(&self, _item: &ItemRef) -> StoreResult<ItemId> {
+            unimplemented!("not used by EventHub tests")
+        }
+
+        async fn resolve_items(
+            &self,
+            _refs: &[String],
+            _member: Option<AgentId>,
+        ) -> StoreResult<Snapshot<Vec<board_core::ResolvedRef>>> {
             unimplemented!("not used by EventHub tests")
         }
 
@@ -1432,15 +1489,24 @@ mod tests {
             unimplemented!("not used by EventHub tests")
         }
 
-        async fn add_comment(
+        async fn add_comment_with_options(
             &self,
             _ctx: &WriteCtx,
             _item: ItemId,
             _body: CommentBody,
-            _kind: CommentKind,
-            _reply_to: Option<CommentId>,
-            _precondition: Precondition,
+            _options: board_store::CommentOptions,
         ) -> StoreResult<Written<CommentAdded>> {
+            unimplemented!("not used by EventHub tests")
+        }
+
+        async fn get_comment(&self, _comment: CommentId) -> StoreResult<Comment> {
+            unimplemented!("not used by EventHub tests")
+        }
+
+        async fn get_live_comment_body(
+            &self,
+            _comment: CommentId,
+        ) -> StoreResult<Option<CommentBody>> {
             unimplemented!("not used by EventHub tests")
         }
 
@@ -1569,6 +1635,14 @@ mod tests {
             }
 
             self.check_cursor(cursor).await?;
+            if let Some(error) = self
+                .replay_errors
+                .lock()
+                .expect("replay error lock is not poisoned")
+                .pop_front()
+            {
+                return Err(error);
+            }
             let limit = usize::try_from(limit).expect("u32 fits usize on supported targets");
             Ok(self
                 .events
@@ -1721,6 +1795,29 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn replay_read_limits_emit_one_reset_then_close() {
+        for error in [
+            StoreError::QueryBusy("no query permit".into()),
+            StoreError::QueryBudget("query budget used".into()),
+        ] {
+            let store = Arc::new(TestStore::new());
+            store.append(None, None);
+            store.fail_replay(error);
+            let hub = EventHub::new(store.clone());
+            let mut subscription = Box::pin(
+                hub.subscribe(EventFilter::default(), Some(Cursor::start(store.store_id))),
+            );
+
+            match subscription.next().await {
+                Some(HubItem::Reset(cursor)) => assert_eq!(cursor, store.current_head()),
+                other => panic!("expected one reset, got {other:?}"),
+            }
+            assert!(subscription.next().await.is_none());
+            assert_eq!(hub.subscribers(), 0);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn board_and_item_filters_apply_to_replay_and_live_events() {
         let store = Arc::new(TestStore::new());
         let board_a = BoardId::new();
@@ -1736,6 +1833,7 @@ mod tests {
             EventFilter {
                 boards: vec![board_b, board_a, board_b],
                 item: Some(item_a),
+                member: None,
             },
             Some(Cursor::start(store.store_id)),
         ));
@@ -1754,5 +1852,46 @@ mod tests {
         assert_eq!(hub.subscribers(), 1);
         drop(subscription);
         assert_eq!(hub.subscribers(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_store_without_resolve_items_omits_the_feature() {
+        use board_core::{ActorRef, AgentId, AgentName, AgentRef, TokenDigest};
+        use board_protocol::{
+            ErrorCode, feature,
+            rpc::{Request, RequestBody, RequestMeta, ResolveItemsParams},
+        };
+        let meta = || crate::DaemonMeta {
+            version: "0.1.0".into(),
+            build: "test".into(),
+            pid: 1,
+            started_at: Timestamp(1),
+            http_url: None,
+            fleet_bin: None,
+        };
+        let stub = crate::Board::new(Arc::new(TestStore::new()), meta());
+        assert!(!stub.manifest().has_feature(feature::ITEM_RESOLVE_REFS));
+        assert!(!stub.manifest().has_method("resolve_items"));
+        let req = Request {
+            body: RequestBody::ResolveItems(ResolveItemsParams {
+                refs: vec!["ops#1".into()],
+            }),
+            meta: RequestMeta::default(),
+        };
+        let caller = ActorRef::Agent {
+            agent: AgentRef {
+                id: AgentId::new(),
+                name: AgentName::parse("caller").expect("name"),
+                presence: None,
+            },
+            token_digest: TokenDigest::new([1; 32]),
+        };
+        let err = stub.dispatch(req, &caller).await.expect_err("unsupported");
+        assert_eq!(err.code, ErrorCode::Unsupported);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = board_store_sqlite::SqliteStore::open(&dir.path().join("board.db")).expect("db");
+        let full = crate::Board::new(Arc::new(db), meta());
+        assert!(full.manifest().has_feature(feature::ITEM_RESOLVE_REFS));
+        assert!(full.manifest().has_method("resolve_items"));
     }
 }

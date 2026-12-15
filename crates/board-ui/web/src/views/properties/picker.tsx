@@ -2,7 +2,8 @@
 // pick opens, and focus kept on the card a write moves or re-sorts. The entry side (`../properties.tsx`) only loads this.
 import { createSignal, Show, type JSX } from "solid-js";
 import type { ItemCard, ItemId } from "../../api/types";
-import { ROW, type BoardCtx } from "../context";
+import { rowHeight, type BoardCtx } from "../context";
+import { boardMembershipGuidance } from "../../features";
 import PropertyMenu from "./PropertyMenu";
 import type { PropertyKind } from "./model";
 import { pick, shown } from "./queue";
@@ -18,6 +19,7 @@ export interface PickerEnv {
 export interface PickerController {
   open(kind: PropertyKind, ctx: BoardCtx, id: ItemId, anchor: HTMLElement): void;
   assignMe(ctx: BoardCtx, id: ItemId): void;
+  close(): void;
   view(): JSX.Element;
 }
 
@@ -46,7 +48,8 @@ export function pickerController(env: PickerEnv): PickerController {
     const ids = env.ids(column);
     const target = ids.includes(id) ? id : ids[Math.min(at, ids.length - 1)];
     if (target === undefined) return;
-    scroll.scrollTop = ids.indexOf(target) * ROW - (scroll.clientHeight - ROW) / 2;
+    const row = rowHeight();
+    scroll.scrollTop = ids.indexOf(target) * row - (scroll.clientHeight - row) / 2;
     requestAnimationFrame(() => focusCard(target, column, at, tries - 1));
   };
   /**
@@ -74,7 +77,7 @@ export function pickerController(env: PickerEnv): PickerController {
     const card = ctx.store.card(id);
     if (!card) return true;
     if (ctx.store.member !== false) return false;
-    env.notify(`Join this board to change ${ctx.slug()}#${card.number}.`);
+    env.notify(boardMembershipGuidance(`Join this board to change ${ctx.slug()}#${card.number}.`, ctx.selfJoinAllowed));
     return true;
   };
   return {
@@ -88,6 +91,7 @@ export function pickerController(env: PickerEnv): PickerController {
       const target = cardTarget(ctx, id);
       if (shown(target, "owner") !== self) void pick(target, "owner", (version, fresh) => target.write.owner(self, version, fresh), self);
     },
+    close: () => setOpen(null),
     view: () => (
       <Show when={open()}>
         {(o) => {

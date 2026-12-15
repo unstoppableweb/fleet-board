@@ -261,3 +261,8 @@ export async function seedProject(state: E2EState, board: string, owners: Creden
   await rpc(state, "add_comment", { item: ref, body: "The beta date moves by two days." }, owners[2]);
   return { project, tasks };
 }
+
+/** Two animation frames have drawn: what a click or a key press started in the page has run. */
+export async function frames(page: Page): Promise<void> {
+  await page.evaluate(() => new Promise<void>((done) => requestAnimationFrame(() => requestAnimationFrame(() => done()))));
+}

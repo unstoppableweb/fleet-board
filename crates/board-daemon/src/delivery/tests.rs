@@ -95,7 +95,7 @@ printf '%s\n' "$2" "$3" "$4" > "$1.args"
         serde_json::json!({"kind":"exec","argv":[path,output,"{agent}","{count}","{session}"],"timeout_secs":30}),
     );
     assert_eq!(
-        ExecChannel
+        ExecChannel::default()
             .deliver(&channel, "test-channel", &agent, &payload, "key")
             .await,
         Attempt::Delivered
@@ -121,13 +121,33 @@ printf '%s\n' "$2" "$3" "$4" > "$1.args"
     for code in [75, 1] {
         script(&path, &format!("#!/bin/sh\nexit {code}\n")).await?;
         assert!(matches!(
-            ExecChannel
+            ExecChannel::default()
                 .deliver(&channel, "test-channel", &agent, &payload, "key")
                 .await,
             Attempt::Retry { .. }
         ));
     }
     Ok(())
+}
+
+/// Waits until the process is gone, a zombie or exiting. Returns its last
+/// state when it is still running at the bound.
+async fn wait_until_not_running(pid: &board_core::SignalPid) -> TestResult<Option<String>> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let status = tokio::process::Command::new("/bin/ps")
+            .args(["-o", "stat=", "-p", &pid.to_string()])
+            .output()
+            .await?;
+        let state = String::from_utf8_lossy(&status.stdout).trim().to_owned();
+        if state.is_empty() || state.starts_with('Z') || state.contains('E') {
+            return Ok(None);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Ok(Some(state));
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -176,16 +196,11 @@ wait
             .await??
             .is_err()
     );
-    // A killed orphan can briefly remain a zombie, which is no longer running.
-    let status = tokio::process::Command::new("/bin/ps")
-        .args(["-o", "stat=", "-p", &pid.to_string()])
-        .output()
-        .await?;
-    let state = String::from_utf8_lossy(&status.stdout);
-    assert!(
-        state.trim().is_empty() || state.trim().starts_with('Z'),
-        "grandchild survived: {state}"
-    );
+    // A killed orphan can still be exiting or a zombie; wait until it is
+    // gone. The bound only ends a wait on a process that does not exit.
+    if let Some(state) = wait_until_not_running(&pid).await? {
+        return Err(format!("grandchild survived: {state}").into());
+    }
     script(
         &path,
         "#!/bin/sh\n/usr/bin/head -c 200000 /dev/zero\n/usr/bin/head -c 200000 /dev/zero >&2\n",
@@ -699,6 +714,7 @@ async fn repoint_worker_case(
     let fleet = Arc::new(fake_fleet(dir.path()).await?);
     deliver_batch(
         Arc::clone(&store),
+        ExecChannel::default(),
         WebhookChannel {
             home: dir.path().to_path_buf(),
             allow_remote_https: false,
@@ -721,6 +737,7 @@ async fn repoint_worker_case(
             .ok_or("waited repoint batch was not reclaimed")?;
         deliver_batch(
             Arc::clone(&store),
+            ExecChannel::default(),
             WebhookChannel {
                 home: dir.path().to_path_buf(),
                 allow_remote_https: false,
@@ -789,10 +806,18 @@ async fn manual_probe_admission_reserves_the_reap_bound() -> TestResult {
     let channel = stored.delivery_channels[0].clone();
     let limit = attempt_timeout(&channel.registration) + process::REAP_BOUND;
     assert_eq!(limit, Duration::from_secs(5 + 2 + 10));
+    // The clock is held: both probes read the same instant, and the timeouts
+    // of the attempt do not fire, so the row does not depend on the time that
+    // passes between its steps.
+    let now = tokio::time::Instant::now();
+    let held = process::Seams {
+        probe_now: Some(now),
+        hold_attempt_timeout: true,
+        ..process::Seams::default()
+    };
     let probe_with = |slack: Duration, late: bool| {
         let (mut probe, answer) = manual_probe(channel.clone());
         probe.agent = AgentRef::from(&stored);
-        let now = tokio::time::Instant::now();
         probe.deadline = if late {
             now + limit - slack
         } else {
@@ -802,24 +827,27 @@ async fn manual_probe_admission_reserves_the_reap_bound() -> TestResult {
     };
     let deliver = |probe: Probe| {
         let epochs = Disables::default().watch(probe.agent.id, inactive_shutdown());
-        deliver_probe(
-            Arc::clone(&store),
-            WebhookChannel {
-                home: dir.path().to_path_buf(),
-                allow_remote_https: false,
-            },
-            Arc::new(FleetChannel::default()),
-            probe,
-            epochs,
+        process::SEAMS.scope(
+            held.clone(),
+            deliver_probe(
+                Arc::clone(&store),
+                WebhookChannel {
+                    home: dir.path().to_path_buf(),
+                    allow_remote_https: false,
+                },
+                Arc::new(FleetChannel::default()),
+                probe,
+                epochs,
+            ),
         )
     };
-    let (late, answer) = probe_with(Duration::from_secs(1), true);
+    let (late, answer) = probe_with(Duration::from_millis(1), true);
     assert!(deliver(late).await.is_none());
     let result = answer.await??;
     assert_eq!(result.outcome, TestDeliveryOutcome::Retrying);
     assert_eq!(result.failure, None);
     assert!(!pid_file.exists(), "no probe runs past its admission");
-    let (in_time, answer) = probe_with(Duration::from_secs(5), false);
+    let (in_time, answer) = probe_with(Duration::from_millis(1), false);
     assert!(
         tokio::time::timeout(Duration::from_secs(30), deliver(in_time))
             .await?
@@ -916,6 +944,7 @@ async fn an_overdue_repoint_lookup_stops_the_repoint_until_its_reap() -> TestRes
             seams,
             deliver_batch(
                 Arc::clone(&store),
+                ExecChannel::default(),
                 transports(dir.path()).webhook,
                 Arc::clone(&fleet),
                 batch,
@@ -967,6 +996,8 @@ async fn an_overdue_repoint_lookup_stops_the_repoint_until_its_reap() -> TestRes
 pub(super) struct SchedulerSeed {
     failed_reap: bool,
     sample: std::sync::Mutex<Option<oneshot::Sender<(bool, bool)>>>,
+    release_channels: std::sync::Mutex<Vec<String>>,
+    release_each_pass: std::sync::Mutex<VecDeque<(oneshot::Sender<()>, tokio::task::AbortHandle)>>,
 }
 
 impl SchedulerSeed {
@@ -976,9 +1007,20 @@ impl SchedulerSeed {
             Arc::new(Self {
                 failed_reap,
                 sample: std::sync::Mutex::new(Some(sample)),
+                release_channels: std::sync::Mutex::new(Vec::new()),
+                release_each_pass: std::sync::Mutex::new(VecDeque::new()),
             }),
             received,
         )
+    }
+
+    fn release_each_pass(channels: Vec<String>) -> Arc<Self> {
+        Arc::new(Self {
+            failed_reap: false,
+            sample: std::sync::Mutex::new(None),
+            release_channels: std::sync::Mutex::new(channels),
+            release_each_pass: std::sync::Mutex::new(VecDeque::new()),
+        })
     }
 
     pub(super) async fn prepare(
@@ -987,6 +1029,23 @@ impl SchedulerSeed {
         deliveries: &mut Jobs,
         recoveries: &mut Jobs,
     ) {
+        let channels = std::mem::take(&mut *self.release_channels.lock().unwrap());
+        if !channels.is_empty() {
+            let mut queued = self.release_each_pass.lock().unwrap();
+            for channel in channels {
+                let (go, wait) = oneshot::channel::<()>();
+                let handle = deliveries.spawn(async move {
+                    let _ = wait.await;
+                    None
+                });
+                reservations
+                    .channels
+                    .insert(channel.clone(), Reservation::Running);
+                reservations.tasks.insert(handle.id(), channel);
+                queued.push_back((go, handle));
+            }
+            return;
+        }
         if self.failed_reap {
             let reap = tokio::spawn(std::future::pending::<()>());
             reap.abort();
@@ -1021,6 +1080,16 @@ impl SchedulerSeed {
         }
         while ready.iter().any(|job| !job.is_finished()) {
             tokio::task::yield_now().await;
+        }
+    }
+
+    pub(super) async fn before_second_join(&self) {
+        let next = self.release_each_pass.lock().unwrap().pop_front();
+        if let Some((go, handle)) = next {
+            let _ = go.send(());
+            while !handle.is_finished() {
+                tokio::task::yield_now().await;
+            }
         }
     }
 
@@ -2240,6 +2309,23 @@ async fn a_delete_during_the_older_fleet_show_is_reloaded_before_the_send() -> T
     delete_across_a_claimed_batch(DeleteAt::DuringTheFleetShow).await
 }
 
+/// Pause after the check that permits the command to start.
+/// Commit the delete before the runner writes input.
+/// The input check stops the stale payload before the first byte.
+/// The worker reloads the payload and tries again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_delete_after_the_exec_check_stops_stale_input() -> TestResult {
+    delete_across_a_claimed_batch(DeleteAt::BeforeTheExecStart).await
+}
+
+/// Pause before the exec channel checks if it can start the command.
+/// Commit the delete during the pause.
+/// Only the attempt with the reloaded payload reaches the runner.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_delete_before_the_exec_check_never_starts_the_stale_attempt() -> TestResult {
+    delete_across_a_claimed_batch(DeleteAt::BeforeTheExecCheck).await
+}
+
 /// G4: the webhook's connect (and a TLS handshake) sit
 /// between the check before the send and the body write. A delete that
 /// commits there must not see its text sent after it: the body checks the
@@ -2262,7 +2348,33 @@ async fn webhook_body_after_a_delete_during_connect_is_reloaded() -> TestResult 
 /// pipe, so the test spawns no process and sends no signal.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn process_payload_after_a_delete_after_launch_is_not_written() -> TestResult {
-    delete_across_a_claimed_batch(DeleteAt::AfterTheFleetStart).await
+    delete_across_a_claimed_batch(DeleteAt::AfterTheFleetStart).await?;
+    delete_across_a_claimed_batch(DeleteAt::MentionDeleteAfterLaunch).await?;
+    delete_across_a_claimed_batch(DeleteAt::MentionRetryAfterDelete).await?;
+    delete_across_a_claimed_batch(DeleteAt::MentionLive).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn process_payload_after_a_revision_purge_after_launch_is_not_written() -> TestResult {
+    delete_across_a_claimed_batch(DeleteAt::PurgeAfterTheFleetStart).await?;
+    delete_across_a_claimed_batch(DeleteAt::LegacyPurgeBeforeRetry).await?;
+    delete_across_a_claimed_batch(DeleteAt::MentionPurgeAfterLaunch).await
+}
+
+/// Hosted mode: the worker read the mention's comment through the
+/// receiver's grant, and the grant ends after the fleet channel's check. The
+/// send carries no preview of the comment and no name of the task.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn process_payload_after_a_grant_end_after_launch_has_no_preview() -> TestResult {
+    delete_across_a_claimed_batch(DeleteAt::MentionGrantEndAfterLaunch).await
+}
+
+/// Hosted mode: the task of the mention moves to a board without a grant
+/// for the receiver after the fleet channel's check. The send carries no
+/// preview of the comment and no name of the task.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn process_payload_after_a_task_move_after_launch_has_no_preview() -> TestResult {
+    delete_across_a_claimed_batch(DeleteAt::MentionMoveAfterLaunch).await
 }
 
 /// G4b, with the child alive past its deadline: the run found the payload
@@ -2405,9 +2517,29 @@ async fn guarded_probe(recovery: bool, expired: bool, via_start: bool) -> TestRe
         .value;
     let lookup = AgentLookup::Id(agent.id);
     if recovery {
+        // A sender with no expiry writes the fixture message. An expired
+        // receiver cannot write it.
+        let sender_digest = TokenDigest::new([82; 32]);
+        let sender = store
+            .register_agent(
+                &ctx,
+                NewAgent {
+                    name: AgentName::parse("probe-sender")?,
+                    parent: None,
+                    ttl_secs: None,
+                    kind: AgentKind::Agent,
+                    display_name: None,
+                    harness: None,
+                    harness_ref: None,
+                    delivery_channels: Vec::new(),
+                },
+                sender_digest,
+            )
+            .await?
+            .value;
         ctx.actor = ActorRef::Agent {
-            agent: AgentRef::from(&agent),
-            token_digest: digest,
+            agent: AgentRef::from(&sender),
+            token_digest: sender_digest,
         };
         store
             .send_message(
@@ -2748,6 +2880,18 @@ enum DeleteAt {
     AtTheWebhookBody,
     /// After the fleet channel's check, while its `send` process starts.
     AfterTheFleetStart,
+    PurgeAfterTheFleetStart,
+    LegacyPurgeBeforeRetry,
+    MentionLive,
+    MentionDeleteAfterLaunch,
+    MentionRetryAfterDelete,
+    MentionPurgeAfterLaunch,
+    /// Hosted mode: the receiver's board grant ends after the fleet
+    /// channel's check, while its `send` process starts.
+    MentionGrantEndAfterLaunch,
+    /// Hosted mode: the task moves to a board without a grant for the
+    /// receiver after the fleet channel's check, while its `send` starts.
+    MentionMoveAfterLaunch,
     /// As `AfterTheFleetStart`, and that `send` child never exits.
     AfterTheFleetStartThenTimeout,
     /// While the fleet `send` writes its payload to a full pipe.
@@ -2782,25 +2926,82 @@ enum DeleteAt {
     SweepThenClockStepBack,
     /// A refused disable holds the worker before its first attempt.
     RefusedDisable,
+    /// After the check that permits the exec command to start.
+    BeforeTheExecStart,
+    /// Before the check that permits the exec command to start.
+    BeforeTheExecCheck,
+}
+
+/// Runs the production input check without starting a process.
+/// Records the bytes that pass the check.
+#[derive(Debug, Default)]
+struct RecordedExec {
+    /// Counts one command start for each call.
+    starts: std::sync::atomic::AtomicUsize,
+    inputs: std::sync::Mutex<Vec<Vec<u8>>>,
+}
+
+#[async_trait::async_trait]
+impl super::channels::ExecRunner for RecordedExec {
+    async fn run(
+        &self,
+        _command: tokio::process::Command,
+        input: super::process::Input<'_>,
+        _timeout: Duration,
+    ) -> Result<super::process::ProcessOutput, super::process::RunError> {
+        self.starts
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let mut written = Vec::new();
+        let feed = super::process::write_checked(&mut written, input)
+            .await
+            .map_err(|_| super::process::RunError::Spawn)?;
+        if let Ok(mut inputs) = self.inputs.lock() {
+            inputs.push(written);
+        }
+        super::process::settle(
+            feed,
+            Ok(super::process::ProcessOutput {
+                code: Some(0),
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+                cut: false,
+            }),
+        )
+    }
 }
 
 impl DeleteAt {
-    const fn fleet(self) -> bool {
+    const fn mention(self) -> bool {
         matches!(
             self,
-            Self::DuringTheFleetShow
-                | Self::AfterTheFleetStart
-                | Self::AfterTheFleetStartThenTimeout
-                | Self::MidStdinWrite
-                | Self::RefusedDisableMidStdin
-                | Self::MidStdinWriteOnAnOlderFleet
-                | Self::AfterTheFleetStartThenCancel
-                | Self::AfterTheFleetStartThenMarkRead
-                | Self::DisableAfterTheFleetStart
-                | Self::RefusedDisableAfterTheFleetStart
-                | Self::DisableHeldAfterItsCommit
-                | Self::RefusedDisable
+            Self::MentionLive
+                | Self::MentionDeleteAfterLaunch
+                | Self::MentionRetryAfterDelete
+                | Self::MentionPurgeAfterLaunch
+                | Self::MentionGrantEndAfterLaunch
+                | Self::MentionMoveAfterLaunch
         )
+    }
+
+    const fn fleet(self) -> bool {
+        self.mention()
+            || matches!(
+                self,
+                Self::DuringTheFleetShow
+                    | Self::AfterTheFleetStart
+                    | Self::PurgeAfterTheFleetStart
+                    | Self::LegacyPurgeBeforeRetry
+                    | Self::AfterTheFleetStartThenTimeout
+                    | Self::MidStdinWrite
+                    | Self::RefusedDisableMidStdin
+                    | Self::MidStdinWriteOnAnOlderFleet
+                    | Self::AfterTheFleetStartThenCancel
+                    | Self::AfterTheFleetStartThenMarkRead
+                    | Self::DisableAfterTheFleetStart
+                    | Self::RefusedDisableAfterTheFleetStart
+                    | Self::DisableHeldAfterItsCommit
+                    | Self::RefusedDisable
+            )
     }
 
     /// Whether the receiver must get nothing (a disable or an expiry).
@@ -2813,6 +3014,10 @@ impl DeleteAt {
                 | Self::DisableHeldAfterItsCommit
                 | Self::SweepThenClockStepBack
         )
+    }
+
+    const fn exec(self) -> bool {
+        matches!(self, Self::BeforeTheExecStart | Self::BeforeTheExecCheck)
     }
 
     const fn mid_stdin(self) -> bool {
@@ -3000,6 +3205,12 @@ async fn delete_across_a_claimed_batch(at: DeleteAt) -> TestResult {
             "kind":"fleet","session":"ses_claimed","fleet_home":dir.path(),
             "wake":["idle"],"content":"summary"
         })
+    } else if at.exec() {
+        // The recording runner does not start this command.
+        serde_json::json!({
+            "kind":"exec","argv":["/nonexistent/board-exec-not-run"],
+            "timeout_secs":20,"content":"summary"
+        })
     } else {
         let target = if at.stops() || matches!(at, DeleteAt::DisabledBeforeARestart) {
             &quiet_url
@@ -3089,11 +3300,16 @@ async fn delete_across_a_claimed_batch(at: DeleteAt) -> TestResult {
             board_core::input::Precondition::default(),
         )
         .await?;
+    let body = if at.mention() {
+        format!("@claimed-receiver\t{SECRET}\r\nDo not preview this line")
+    } else {
+        format!("pasted {SECRET}")
+    };
     let comment = store
         .add_comment(
             &author,
             item.id,
-            board_core::CommentBody::parse(&format!("pasted {SECRET}"))?,
+            board_core::CommentBody::parse(&body)?,
             board_core::CommentKind::Comment,
             None,
             board_core::input::Precondition::default(),
@@ -3102,20 +3318,136 @@ async fn delete_across_a_claimed_batch(at: DeleteAt) -> TestResult {
         .value
         .comment;
 
+    let away = if matches!(at, DeleteAt::MentionMoveAfterLaunch) {
+        let away = board_core::input::NewBoard {
+            slug: board_core::BoardSlug::parse("claimed-away")?,
+            name: "claimed-away".to_owned(),
+            description: String::new(),
+            task_statuses: None,
+            project_statuses: None,
+            instructions: board_core::Instructions::empty(),
+        };
+        let away = store.create_board(&author, away).await?.value.board.id;
+        // A subscriber joins the target board with the task: the receiver
+        // unsubscribes, so the move grants it nothing.
+        let precondition = board_core::input::Precondition::default();
+        store
+            .remove_subscribers(&receiver, item.id, vec![receiver_id], precondition)
+            .await?;
+        Some(away)
+    } else {
+        None
+    };
+    if matches!(
+        at,
+        DeleteAt::MentionGrantEndAfterLaunch | DeleteAt::MentionMoveAfterLaunch
+    ) {
+        store.set_admin_grants_only(true);
+    }
     // The worker notes the generation, claims the batch (its summary quotes
     // the comment), and the delete commits before the send.
-    let generation = store.redaction_generation().finished;
-    let batch = store
+    let mut generation = store.redaction_generation().finished;
+    let mut batch = store
         .claim_delivery(Timestamp::now(), &board_store::ChannelExclusion::new())
         .await?
         .ok_or("no batch was claimed")?;
-    assert!(serde_json::to_string(&batch.payload)?.contains(SECRET));
+    assert_eq!(
+        serde_json::to_string(&batch.payload)?.contains(SECRET),
+        !at.mention(),
+        "only the ordinary comment excerpt can hold the source body"
+    );
+    if matches!(at, DeleteAt::MentionRetryAfterDelete) {
+        let due = Timestamp::now();
+        store
+            .finish_delivery(&batch, DeliveryOutcome::Retry { next_at: due }, due)
+            .await?;
+        store.delete_comment(&author, comment.id).await?;
+        generation = store.redaction_generation().finished;
+        let retry = store
+            .claim_delivery(Timestamp::now(), &board_store::ChannelExclusion::new())
+            .await?
+            .ok_or("no mention retry was claimed")?;
+        assert_eq!(retry.key, batch.key);
+        assert_eq!(retry.payload.message_ids, batch.payload.message_ids);
+        batch = retry;
+    }
+    let newest = batch
+        .payload
+        .message_ids
+        .last()
+        .copied()
+        .ok_or("no message")?;
+    if matches!(at, DeleteAt::LegacyPurgeBeforeRetry) {
+        let due = Timestamp::now();
+        store
+            .finish_delivery(&batch, DeliveryOutcome::Retry { next_at: due }, due)
+            .await?;
+        let current = format!("{}\nAdditional context", comment.body.as_str());
+        store
+            .edit_comment(
+                &author,
+                comment.id,
+                board_core::CommentBody::parse(&current)?,
+                None,
+            )
+            .await?;
+        let purged = store.purge_comment_revisions(&author, comment.id).await?;
+        assert_eq!(purged.value, 1);
+        let path = dir.path().join("claimed.db");
+        let (key, stale) = (batch.key.clone(), serde_json::to_string(&batch)?);
+        let changed = tokio::task::spawn_blocking(move || {
+            rusqlite::Connection::open(path)?.execute(
+                "UPDATE deliveries SET batch_data=? WHERE batch_key=? AND batch_data IS NOT NULL",
+                rusqlite::params![stale, key],
+            )
+        })
+        .await??;
+        assert_eq!(changed, 1, "the legacy retry fixture was not stored");
+        let retry = store
+            .claim_delivery(Timestamp::now(), &board_store::ChannelExclusion::new())
+            .await?
+            .ok_or("no retry was claimed")?;
+        assert_eq!(retry.key, batch.key);
+        assert_eq!(retry.payload.message_ids, batch.payload.message_ids);
+        let prompt = retry.payload.fleet_prompt(DeliveryContent::Summary);
+        assert!(!prompt.contains(SECRET), "the retry contains removed text");
+        assert!(
+            !prompt.contains("Preview for message "),
+            "unexpected preview"
+        );
+        return Ok(());
+    }
+    if matches!(
+        at,
+        DeleteAt::AfterTheFleetStart | DeleteAt::PurgeAfterTheFleetStart
+    ) {
+        let newest = batch
+            .payload
+            .message_ids
+            .last()
+            .ok_or("no message in the batch")?;
+        let prompt = batch.payload.fleet_prompt(DeliveryContent::Summary);
+        let label = format!(
+            "Preview for message {newest} · comment {}: pasted {SECRET}",
+            comment.id
+        );
+        assert!(
+            prompt.lines().any(|line| line == label),
+            "the claimed preview lacks its labels or text"
+        );
+    }
     let (pause, due, resume) = match at {
         DeleteAt::AtTheWebhookBody | DeleteAt::DisableAtTheWebhookBody => SendPause::at_the_body(),
         DeleteAt::AfterTheFleetStart
+        | DeleteAt::PurgeAfterTheFleetStart
+        | DeleteAt::MentionDeleteAfterLaunch
+        | DeleteAt::MentionPurgeAfterLaunch
+        | DeleteAt::MentionGrantEndAfterLaunch
+        | DeleteAt::MentionMoveAfterLaunch
         | DeleteAt::AfterTheFleetStartThenTimeout
         | DeleteAt::AfterTheFleetStartThenCancel
         | DeleteAt::AfterTheFleetStartThenMarkRead
+        | DeleteAt::BeforeTheExecStart
         | DeleteAt::DisableAfterTheFleetStart
         | DeleteAt::RefusedDisableAfterTheFleetStart
         | DeleteAt::DisableHeldAfterItsCommit
@@ -3127,8 +3459,15 @@ async fn delete_across_a_claimed_batch(at: DeleteAt) -> TestResult {
     let paused = matches!(
         at,
         DeleteAt::BeforeTheSend
+            | DeleteAt::BeforeTheExecStart
+            | DeleteAt::BeforeTheExecCheck
             | DeleteAt::AtTheWebhookBody
             | DeleteAt::AfterTheFleetStart
+            | DeleteAt::PurgeAfterTheFleetStart
+            | DeleteAt::MentionDeleteAfterLaunch
+            | DeleteAt::MentionPurgeAfterLaunch
+            | DeleteAt::MentionGrantEndAfterLaunch
+            | DeleteAt::MentionMoveAfterLaunch
             | DeleteAt::AfterTheFleetStartThenTimeout
             | DeleteAt::AfterTheFleetStartThenCancel
             | DeleteAt::AfterTheFleetStartThenMarkRead
@@ -3146,6 +3485,7 @@ async fn delete_across_a_claimed_batch(at: DeleteAt) -> TestResult {
     )
     .then(|| pause.hold_the_retry());
     let pause = paused.then(|| Arc::new(pause));
+    let recorded = Arc::new(RecordedExec::default());
     let (inside_show, show_entered) = oneshot::channel();
     let (leave_show, show_released) = oneshot::channel();
     let (pipe, mut piped) = tokio::io::duplex(PIPE_BYTES);
@@ -3279,6 +3619,7 @@ async fn delete_across_a_claimed_batch(at: DeleteAt) -> TestResult {
     };
     let mut worker = tokio::spawn(deliver_batch(
         Arc::clone(&store),
+        ExecChannel::with_runner(Arc::clone(&recorded) as Arc<dyn super::channels::ExecRunner>),
         WebhookChannel {
             home: dir.path().to_path_buf(),
             allow_remote_https: false,
@@ -3305,10 +3646,8 @@ async fn delete_across_a_claimed_batch(at: DeleteAt) -> TestResult {
         assert!(refused.is_err(), "the store refused the disable");
     }
     if paused {
-        // The worker checked the payload (no delete yet), set up the client
-        // and stopped right before the send (or after the channel's check,
-        // where the process start runs, or in the webhook body's first poll,
-        // after the connect): the delete commits there.
+        // Wait for the worker to reach the selected pause.
+        // Run the test action before the worker resumes.
         tokio::time::timeout(Duration::from_secs(30), due).await??;
         match at {
             DeleteAt::DisableAtTheWebhookBody | DeleteAt::DisableAfterTheFleetStart => {
@@ -3425,6 +3764,58 @@ async fn delete_across_a_claimed_batch(at: DeleteAt) -> TestResult {
                     tokio::time::sleep(Duration::from_millis(20)).await;
                 }
             }
+            DeleteAt::PurgeAfterTheFleetStart => {
+                let current = format!("{}\nAdditional context", comment.body.as_str());
+                store
+                    .edit_comment(
+                        &author,
+                        comment.id,
+                        board_core::CommentBody::parse(&current)?,
+                        None,
+                    )
+                    .await?;
+                let purged = store.purge_comment_revisions(&author, comment.id).await?;
+                assert_eq!(purged.value, 1, "the previous revision was purged");
+            }
+            DeleteAt::MentionGrantEndAfterLaunch => {
+                let receiver = board_core::AgentLookup::Id(receiver_id);
+                store
+                    .remove_member(&admin, board.id, receiver, false)
+                    .await?;
+            }
+            DeleteAt::MentionMoveAfterLaunch => {
+                let away = away.ok_or("no away board")?;
+                let precondition = board_core::input::Precondition::default();
+                store
+                    .move_item_board(
+                        &admin,
+                        item.id,
+                        away,
+                        None,
+                        None,
+                        None,
+                        precondition,
+                        1 << 40,
+                    )
+                    .await?;
+                let granted = store.board_memberships(receiver_id, &[away]).await?;
+                assert!(
+                    granted.is_empty(),
+                    "the move granted the receiver its board"
+                );
+            }
+            DeleteAt::MentionPurgeAfterLaunch => {
+                store
+                    .edit_comment(
+                        &author,
+                        comment.id,
+                        board_core::CommentBody::parse("Current visible text")?,
+                        None,
+                    )
+                    .await?;
+                let purged = store.purge_comment_revisions(&author, comment.id).await?;
+                assert_eq!(purged.value, 1, "the previous revision was purged");
+            }
             _ => {
                 store.delete_comment(&author, comment.id).await?;
             }
@@ -3483,6 +3874,36 @@ async fn delete_across_a_claimed_batch(at: DeleteAt) -> TestResult {
             (PIPE_BYTES..=2 * PIPE_BYTES).contains(&written.len()),
             "the check stops the input"
         );
+    }
+    if at.exec() {
+        tokio::time::timeout(Duration::from_secs(30), worker).await??;
+        let starts = recorded.starts.load(std::sync::atomic::Ordering::SeqCst);
+        let inputs = recorded
+            .inputs
+            .lock()
+            .map_err(|_| "the recording runner is poisoned")?
+            .iter()
+            .map(|input| String::from_utf8_lossy(input).into_owned())
+            .collect::<Vec<_>>();
+        assert!(
+            inputs.iter().all(|input| !input.contains(SECRET)),
+            "the exec input held removed text"
+        );
+        if matches!(at, DeleteAt::BeforeTheExecCheck) {
+            // The check stops the stale attempt before it starts the command.
+            assert_eq!(
+                starts, 1,
+                "the pre-start check keeps a stale attempt from the runner"
+            );
+            assert_eq!(inputs.len(), 1, "only the reloaded attempt ran");
+            assert!(inputs[0].contains("summary"), "the summary payload");
+            return Ok(());
+        }
+        assert_eq!(starts, 2, "the stale start, then the reloaded one");
+        assert_eq!(inputs.len(), 2, "the stale start, then the reloaded one");
+        assert_eq!(inputs[0], "", "the stale start got no bytes");
+        assert!(inputs[1].contains("summary"), "the summary payload");
+        return Ok(());
     }
     if matches!(at, DeleteAt::DuringTheFleetShow) {
         // The worker checked the payload, the guarded send found an older
@@ -3559,10 +3980,57 @@ async fn delete_across_a_claimed_batch(at: DeleteAt) -> TestResult {
             return Ok(());
         }
         assert_eq!(sent.len(), 1, "one send, with the reloaded payload");
+        if matches!(
+            at,
+            DeleteAt::MentionLive | DeleteAt::MentionPurgeAfterLaunch
+        ) {
+            let first_line = if matches!(at, DeleteAt::MentionLive) {
+                format!("@claimed-receiver\\t{SECRET}")
+            } else {
+                assert!(!sent[0].contains(SECRET), "the mention quotes removed text");
+                "Current visible text".to_owned()
+            };
+            let label = format!(
+                "Preview for message {newest} · comment {}: {first_line}",
+                comment.id
+            );
+            assert!(
+                sent[0].lines().any(|line| line == label),
+                "the Fleet mention lacks the current source preview"
+            );
+            assert!(!sent[0].contains("Do not preview this line"), "extra line");
+            return Ok(());
+        }
         assert!(
             sent.iter().all(|input| !input.contains(SECRET)),
             "the fleet channel sent removed text"
         );
+        if matches!(
+            at,
+            DeleteAt::AfterTheFleetStart
+                | DeleteAt::PurgeAfterTheFleetStart
+                | DeleteAt::MentionDeleteAfterLaunch
+                | DeleteAt::MentionRetryAfterDelete
+                | DeleteAt::MentionGrantEndAfterLaunch
+                | DeleteAt::MentionMoveAfterLaunch
+        ) {
+            assert!(
+                !sent[0].contains("Preview for message "),
+                "the reloaded prompt must not preview removed text"
+            );
+        }
+        if matches!(
+            at,
+            DeleteAt::MentionGrantEndAfterLaunch | DeleteAt::MentionMoveAfterLaunch
+        ) {
+            // The item line of each message: its reference and title.
+            let items = sent[0].lines().filter(|line| line.starts_with("- from "));
+            for line in items {
+                for name in ["claimed#1", "claimed batch", "claimed-away"] {
+                    assert!(!line.contains(name), "the retry names its task: {line}");
+                }
+            }
+        }
         return Ok(());
     }
     tokio::time::timeout(Duration::from_secs(30), worker).await??;
@@ -3589,8 +4057,9 @@ async fn delete_across_a_claimed_batch(at: DeleteAt) -> TestResult {
 /// Starts a real child in the group that `group` leads (a group of its own
 /// with no pin), as `process::run` does. The child starts a real grandchild
 /// (`sleep <secs>`, in the same group), writes the grandchild's pid to
-/// `pid_file`, and, unless `exit_first`, waits for it. Both end by
-/// themselves within `secs`.
+/// `pid_file` (written to a temporary name first and moved, so the file
+/// exists only with the whole pid in it), and, unless `exit_first`, waits for
+/// it. Both end by themselves within `secs`.
 async fn group_with_grandchild(
     dir: &Path,
     group: &process::ProcessGroup,
@@ -3602,9 +4071,9 @@ async fn group_with_grandchild(
     script(
         &path,
         &format!(
-            "#!/bin/sh\n/bin/sleep {secs} &\necho $! > '{}'\n{}\n",
-            pid_file.display(),
-            if exit_first { "exit 0" } else { "wait" }
+            "#!/bin/sh\n/bin/sleep {secs} &\necho $! > '{pid}.tmp'\nmv '{pid}.tmp' '{pid}'\n{wait}\n",
+            pid = pid_file.display(),
+            wait = if exit_first { "exit 0" } else { "wait" }
         ),
     )
     .await?;
@@ -4073,6 +4542,7 @@ fi
             Duration::from_secs(60),
             deliver_batch(
                 Arc::clone(&store),
+                ExecChannel::default(),
                 webhook.clone(),
                 Arc::clone(&fleet),
                 batch,
@@ -4244,6 +4714,7 @@ async fn shutdown_frees_a_delivery_slot_with_a_pending_disable() -> TestResult {
         let mut entered = Some(entered);
         let mut delivery = std::pin::pin!(deliver_batch(
             store,
+            ExecChannel::default(),
             transports.webhook,
             transports.fleet,
             batch,
@@ -4295,6 +4766,7 @@ fn deliver_with_seams(
         seams,
         deliver_batch(
             Arc::clone(store),
+            ExecChannel::default(),
             WebhookChannel {
                 home: dir.to_path_buf(),
                 allow_remote_https: false,
@@ -4454,6 +4926,7 @@ async fn a_reap_past_the_bound_records_nothing_and_leaves_the_batch_in_flight() 
     let dir = tempfile::tempdir()?;
     let (store, agent, batch, pid_file) = backstop_case(dir.path()).await?;
     let key = batch.key.clone();
+    let channel = batch.channel.id.clone();
     let (seams, release, held) = overdue_reap_seams();
     let task = deliver_with_seams(&store, dir.path(), batch, seams);
     let overdue = tokio::time::timeout(Duration::from_secs(30), task).await??;
@@ -4467,7 +4940,7 @@ async fn a_reap_past_the_bound_records_nothing_and_leaves_the_batch_in_flight() 
         "no retry is recorded"
     );
     assert!(
-        store.delivery_batch(&key).await?.is_some(),
+        store.delivery_batch(&channel, &key).await?.is_some(),
         "the batch stays in flight"
     );
     held_until_the_reap(overdue, &release, &pid_file).await
@@ -5035,7 +5508,7 @@ impl HeldCase {
         let held_relay = dir.join("held.sh");
         script(
             &held_relay,
-            "#!/bin/sh\n/bin/cat > /dev/null\nif [ -f \"$1/hang\" ]; then\n echo run >> \"$1/h-runs\"\n echo $$ > \"$1/h.pid.tmp\"\n /bin/mv \"$1/h.pid.tmp\" \"$1/h.pid\"\n exec /bin/sleep 30\nfi\necho ok >> \"$1/h-delivered\"\n",
+            "#!/bin/sh\nif [ -f \"$1/save-payload\" ]; then /bin/cat > \"$1/h-payload\"; else /bin/cat > /dev/null; fi\nif [ -f \"$1/hang\" ]; then\n echo run >> \"$1/h-runs\"\n echo $$ > \"$1/h.pid.tmp\"\n /bin/mv \"$1/h.pid.tmp\" \"$1/h.pid\"\n exec /bin/sleep 30\nfi\necho ok >> \"$1/h-delivered\"\n",
         )
         .await?;
         let other_relay = dir.join("other.sh");
@@ -5603,6 +6076,251 @@ async fn a_waiting_probe_does_not_start_after_shutdown() -> TestResult {
         "no waiting probe's relay runs after shutdown"
     );
     Ok(())
+}
+
+/// A job of a channel ends while the worker is in a pass that began before
+/// it. The maintenance pause holds the worker after its first join of the
+/// pass. With `batch_due`, a batch for the channel is due as well.
+async fn probe_after_job_ended(batch_due: bool) -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let case = HeldCase::new(dir.path()).await?;
+    let slow = ["slow-one", "slow-two"];
+    let mut slow_agents = Vec::new();
+    for (name, digest) in slow.into_iter().zip([83, 84]) {
+        slow_agents.push(case.slow(dir.path(), name, digest).await?);
+    }
+    let gap = process::Gap::default();
+    let (steps_sender, steps) = std::sync::mpsc::channel();
+    let seams = process::Seams {
+        maintenance: Some(Arc::clone(&gap)),
+        steps: Some(steps_sender),
+        ..process::Seams::default()
+    };
+    let (task, probes, shutdown) = case.worker(dir.path(), seams);
+    let mut answers = Vec::new();
+    for (agent, name) in slow_agents.iter().zip(slow) {
+        let (probe, answer) = HeldCase::probe(agent);
+        probes.send(probe).await?;
+        answers.push(answer);
+        wait_for_file(&dir.path().join(format!("{name}-started"))).await?;
+    }
+    let [one_answer, two_answer] = answers
+        .try_into()
+        .map_err(|_| "expected two probe answers")?;
+
+    let (waiting_probe, waiting_answer) = HeldCase::probe(&case.other);
+    probes.send(waiting_probe).await?;
+    let (barrier, barrier_answer) = HeldCase::probe(&slow_agents[1]);
+    probes.send(barrier).await?;
+    let error = tokio::time::timeout(Duration::from_secs(10), barrier_answer)
+        .await??
+        .err()
+        .ok_or("a probe of a running channel does not run")?;
+    assert_eq!(error.message, busy().message, "{error:?}");
+
+    let (paused, at_pause) = oneshot::channel();
+    let (go, resume) = oneshot::channel();
+    *gap.lock().map_err(|_| "poisoned")? = Some((paused, resume));
+    tokio::fs::write(dir.path().join("slow-one-go"), "").await?;
+    tokio::time::timeout(Duration::from_secs(30), at_pause).await??;
+    steps.try_iter().for_each(drop);
+
+    tokio::fs::write(dir.path().join("slow-two-go"), "").await?;
+    let result = tokio::time::timeout(Duration::from_secs(30), two_answer).await???;
+    assert_eq!(result.outcome, TestDeliveryOutcome::Delivered);
+
+    if batch_due {
+        tokio::fs::remove_file(dir.path().join("slow-two-go")).await?;
+        case.send(&slow_agents[1], &case.other_ctx).await?;
+    }
+    let (again_probe, again_answer) = HeldCase::probe(&slow_agents[1]);
+    probes.send(again_probe).await?;
+    go.send(()).map_err(|()| "the worker waits in the pause")?;
+
+    if batch_due {
+        let error = tokio::time::timeout(Duration::from_secs(10), again_answer)
+            .await??
+            .err()
+            .ok_or("the due batch runs before a probe of its channel")?;
+        assert_eq!(error.message, busy().message, "{error:?}");
+        let steps = steps.try_iter().collect::<Vec<_>>();
+        let claims_before_probe = steps
+            .iter()
+            .take_while(|step| **step != "probe")
+            .filter(|step| **step == "claims")
+            .count();
+        assert_eq!(
+            claims_before_probe, 2,
+            "the pass starts again before it admits the probe: {steps:?}"
+        );
+        tokio::fs::write(dir.path().join("slow-two-go"), "").await?;
+    } else {
+        let result = tokio::time::timeout(Duration::from_secs(30), again_answer).await???;
+        assert_eq!(
+            result.outcome,
+            TestDeliveryOutcome::Delivered,
+            "a probe of a channel whose job ended is admitted"
+        );
+    }
+    let result = tokio::time::timeout(Duration::from_secs(30), waiting_answer).await???;
+    assert_eq!(result.outcome, TestDeliveryOutcome::Delivered);
+    let result = tokio::time::timeout(Duration::from_secs(30), one_answer).await???;
+    assert_eq!(result.outcome, TestDeliveryOutcome::Delivered);
+
+    shutdown.send_replace(true);
+    tokio::time::timeout(Duration::from_secs(30), task)
+        .await
+        .map_err(|_| "the worker ends at shutdown")??;
+    Ok(())
+}
+
+/// A manual probe is admitted after its channel's job ends, not answered busy.
+#[tokio::test]
+async fn a_probe_of_a_channel_whose_job_just_ended_is_admitted_not_busy() -> TestResult {
+    probe_after_job_ended(false).await
+}
+
+/// A channel freed during a pass runs its due batch before a probe of it.
+#[tokio::test]
+async fn a_channel_freed_during_a_pass_runs_its_due_batch_before_a_probe() -> TestResult {
+    probe_after_job_ended(true).await
+}
+
+/// A job of a channel ends while the worker is about to answer a late probe,
+/// and the caller sends its next probe at once. The pause holds the worker
+/// before that answer. The late probe is either a request of the pass or a
+/// waiting probe that cannot finish in time (the elapsed-time seam); its
+/// caller waits in both.
+async fn probe_after_a_late_answer(waiting_late: bool) -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let case = HeldCase::new(dir.path()).await?;
+    let slow_one = case.slow(dir.path(), "slow-one", 83).await?;
+    let slow_two = case.slow(dir.path(), "slow-two", 84).await?;
+    let gap = process::Gap::default();
+    let seams = process::Seams {
+        late_answer: Some(Arc::clone(&gap)),
+        ..process::Seams::default()
+    };
+    let elapsed = Arc::clone(&seams.probe_elapsed);
+    let (task, probes, shutdown) = case.worker(dir.path(), seams);
+    let (first, first_answer) = HeldCase::probe(&slow_one);
+    probes.send(first).await?;
+    wait_for_file(&dir.path().join("slow-one-started")).await?;
+
+    let (paused, at_pause) = oneshot::channel();
+    let (go, resume) = oneshot::channel();
+    let late_answer = if waiting_late {
+        let (filler, filler_answer) = HeldCase::probe(&slow_two);
+        probes.send(filler).await?;
+        wait_for_file(&dir.path().join("slow-two-started")).await?;
+        let (waiting, waiting_answer) = HeldCase::probe(&case.other);
+        probes.send(waiting).await?;
+        let (barrier, barrier_answer) = HeldCase::probe(&slow_one);
+        probes.send(barrier).await?;
+        let error = tokio::time::timeout(Duration::from_secs(10), barrier_answer)
+            .await??
+            .err()
+            .ok_or("a probe of a running channel does not run")?;
+        assert_eq!(error.message, busy().message, "{error:?}");
+        *gap.lock().map_err(|_| "poisoned")? = Some((paused, resume));
+        elapsed.store(3_600_000, std::sync::atomic::Ordering::Relaxed);
+        tokio::fs::write(dir.path().join("slow-two-go"), "").await?;
+        tokio::time::timeout(Duration::from_secs(30), filler_answer).await???;
+        waiting_answer
+    } else {
+        *gap.lock().map_err(|_| "poisoned")? = Some((paused, resume));
+        let (mut late, answer) = HeldCase::probe(&case.other);
+        late.deadline = tokio::time::Instant::now();
+        probes.send(late).await?;
+        answer
+    };
+    tokio::time::timeout(Duration::from_secs(30), at_pause).await??;
+    elapsed.store(0, std::sync::atomic::Ordering::Relaxed);
+
+    tokio::fs::write(dir.path().join("slow-one-go"), "").await?;
+    let result = tokio::time::timeout(Duration::from_secs(30), first_answer).await???;
+    assert_eq!(result.outcome, TestDeliveryOutcome::Delivered);
+    let (next, next_answer) = HeldCase::probe(&slow_one);
+    probes.send(next).await?;
+    go.send(()).map_err(|()| "the worker waits in the pause")?;
+
+    let result = tokio::time::timeout(Duration::from_secs(30), late_answer).await???;
+    assert_eq!(result.outcome, TestDeliveryOutcome::Retrying);
+    let result = tokio::time::timeout(Duration::from_secs(30), next_answer).await???;
+    assert_eq!(
+        result.outcome,
+        TestDeliveryOutcome::Delivered,
+        "a probe of a channel whose job ended is admitted"
+    );
+
+    shutdown.send_replace(true);
+    tokio::time::timeout(Duration::from_secs(30), task)
+        .await
+        .map_err(|_| "the worker ends at shutdown")??;
+    Ok(())
+}
+
+/// A late request of the pass does not hold the next probe of a channel
+/// whose job just ended.
+#[tokio::test]
+async fn a_probe_after_a_job_ended_during_a_late_answer_is_admitted_not_busy() -> TestResult {
+    probe_after_a_late_answer(false).await
+}
+
+/// A late waiting probe does not hold the next probe of a channel whose job
+/// just ended.
+#[tokio::test]
+async fn a_probe_after_a_job_ended_during_a_waiting_probes_answer_is_admitted_not_busy()
+-> TestResult {
+    probe_after_a_late_answer(true).await
+}
+
+/// Starts a delivery job of a new channel and waits until it has ended.
+async fn ended_short_job(reservations: &mut Reservations, deliveries: &mut Jobs, channel: String) {
+    let job = deliveries.spawn(async { None });
+    reservations
+        .channels
+        .insert(channel.clone(), Reservation::Running);
+    reservations.tasks.insert(job.id(), channel);
+    while !job.is_finished() {
+        tokio::task::yield_now().await;
+    }
+}
+
+/// A pass whose second join ends a job starts again at most `MAX_JOIN_RESTARTS`
+/// times in a row; a pass that does not start again resets the count.
+#[tokio::test]
+async fn a_pass_starts_again_at_most_four_times_in_a_row() {
+    let mut reservations = Reservations::new(Arc::default());
+    let mut recoveries = Jobs::new();
+    let mut probes = Jobs::new();
+    let mut deliveries = Jobs::new();
+    let mut restarts = 0;
+    let mut again = Vec::new();
+    for round in 0..MAX_JOIN_RESTARTS + 2 {
+        let channel = format!("short-{round}");
+        ended_short_job(&mut reservations, &mut deliveries, channel).await;
+        again.push(second_join(
+            &mut reservations,
+            &mut recoveries,
+            &mut probes,
+            &mut deliveries,
+            &mut restarts,
+        ));
+        assert!(
+            reservations.channels.is_empty(),
+            "the second join joins the job that ended, also in the pass that does not start again"
+        );
+    }
+    assert_eq!(again, [true, true, true, true, false, true]);
+    assert!(!second_join(
+        &mut reservations,
+        &mut recoveries,
+        &mut probes,
+        &mut deliveries,
+        &mut restarts
+    ));
+    assert_eq!(restarts, 0, "a pass that joins nothing resets the count");
 }
 
 #[tokio::test]
@@ -6225,4 +6943,221 @@ async fn a_probe_taken_by_the_wait_counts_toward_the_next_pass() -> TestResult {
     );
     paused.reap().await?;
     paused.stop().await
+}
+
+/// Scheduler wait after a skipped head: waits one second, ends at once
+/// on an inbox wake, resets when a channel is released after an empty claim,
+/// and does not wait for an overdue maintenance deadline.
+#[tokio::test]
+async fn scheduler_wait_after_skipped_head_reset_maintenance_and_wake() -> TestResult {
+    use process::WaitEvent;
+
+    async fn next(rx: &mut mpsc::UnboundedReceiver<WaitEvent>) -> TestResult<Option<WaitEvent>> {
+        Ok(tokio::time::timeout(Duration::from_secs(10), rx.recv()).await?)
+    }
+    let spawn = |store: &Arc<dyn Store>, dir: &Path, seams: process::Seams| {
+        let (probes, receiver) = mpsc::channel(PROBE_QUEUE);
+        let (nudges, nudge_receiver) = mpsc::channel(16);
+        let (shutdown, stop) = watch::channel(false);
+        let task = tokio::spawn(process::SEAMS.scope(
+            seams,
+            run(
+                Arc::clone(store),
+                Disables::default(),
+                delivery_config(dir),
+                Arc::default(),
+                receiver,
+                nudge_receiver,
+                stop,
+            ),
+        ));
+        (task, probes, nudges, shutdown)
+    };
+
+    // Wait after a skipped head (production 1 s default), then wake on an inbox
+    // message during a long wait override so the wake depends on event order.
+    {
+        let dir = tempfile::tempdir()?;
+        let case = HeldCase::new(dir.path()).await?;
+        case.send(&case.held, &case.held_ctx).await?;
+        rusqlite::Connection::open(dir.path().join("scheduler.db"))?.execute(
+            "UPDATE delivery_channels SET data='{not json' WHERE id=?",
+            rusqlite::params![case.held.delivery_channels[0].id],
+        )?;
+        let (wait_tx, mut wait_rx) = mpsc::unbounded_channel();
+        let seams = process::Seams {
+            waits: Some(wait_tx),
+            ..Default::default()
+        };
+        let (task, _probes, _nudges, shutdown) = spawn(&case.store, dir.path(), seams);
+        assert_eq!(
+            next(&mut wait_rx).await?,
+            Some(WaitEvent::Delay(Duration::from_secs(1)))
+        );
+        assert_eq!(next(&mut wait_rx).await?, Some(WaitEvent::Wake("sleep")));
+        shutdown.send_replace(true);
+        tokio::time::timeout(Duration::from_secs(10), task).await??;
+
+        let long_wait = Duration::from_hours(8760);
+        let (wait_tx, mut wait_rx) = mpsc::unbounded_channel();
+        let seams = process::Seams {
+            waits: Some(wait_tx),
+            skipped_wait: Some(long_wait),
+            ..Default::default()
+        };
+        let (task, _probes, _nudges, shutdown) = spawn(&case.store, dir.path(), seams);
+        assert_eq!(next(&mut wait_rx).await?, Some(WaitEvent::Delay(long_wait)));
+        case.send(&case.other, &case.other_ctx).await?;
+        assert_eq!(next(&mut wait_rx).await?, Some(WaitEvent::Wake("inbox")));
+        wait_for_file(&dir.path().join("o-delivered")).await?;
+        shutdown.send_replace(true);
+        tokio::time::timeout(Duration::from_secs(10), task).await??;
+    }
+
+    // A channel released after an empty claim clears the skipped-head wait.
+    {
+        let dir = tempfile::tempdir()?;
+        let case = HeldCase::new(dir.path()).await?;
+        case.send(&case.held, &case.held_ctx).await?;
+        let mut channels: Vec<String> = (0..MAX_JOIN_RESTARTS)
+            .map(|i| format!("dummy-{i}"))
+            .collect();
+        channels.push(case.held.delivery_channels[0].id.clone());
+        let (wait_tx, mut wait_rx) = mpsc::unbounded_channel();
+        let seams = process::Seams {
+            scheduler: Some(SchedulerSeed::release_each_pass(channels)),
+            waits: Some(wait_tx),
+            ..Default::default()
+        };
+        let (task, _probes, _nudges, shutdown) = spawn(&case.store, dir.path(), seams);
+        assert_eq!(
+            next(&mut wait_rx).await?,
+            Some(WaitEvent::Delay(Duration::ZERO))
+        );
+        wait_for_file(&dir.path().join("h-delivered")).await?;
+        shutdown.send_replace(true);
+        tokio::time::timeout(Duration::from_secs(10), task).await??;
+    }
+
+    // An overdue maintenance pass does not take the one-second wait.
+    {
+        let dir = tempfile::tempdir()?;
+        let store = empty_store(dir.path()).await?;
+        let (wait_tx, mut wait_rx) = mpsc::unbounded_channel();
+        let seams = process::Seams {
+            waits: Some(wait_tx),
+            maintenance_interval_ms: Some(0),
+            ..Default::default()
+        };
+        let (task, _probes, _nudges, shutdown) = spawn(&store, dir.path(), seams);
+        let events = [
+            next(&mut wait_rx).await?,
+            next(&mut wait_rx).await?,
+            next(&mut wait_rx).await?,
+        ];
+        shutdown.send_replace(true);
+        tokio::time::timeout(Duration::from_secs(10), task).await??;
+        assert_eq!(
+            events,
+            [
+                Some(WaitEvent::Delay(Duration::ZERO)),
+                Some(WaitEvent::Wake("sleep")),
+                Some(WaitEvent::Delay(Duration::ZERO)),
+            ]
+        );
+    }
+
+    Ok(())
+}
+
+/// Redaction refresh rejects any stored batch envelope whose attempt, channel,
+/// batch key, or recipient disagrees with the claimed batch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_redaction_refresh_refuses_a_mismatched_envelope() -> TestResult {
+    for kind in [
+        "attempt",
+        "payload_recipient",
+        "batch_agent",
+        "channel",
+        "key",
+    ] {
+        let dir = tempfile::tempdir()?;
+        let case = HeldCase::new(dir.path()).await?;
+        case.send(&case.held, &case.held_ctx).await?;
+        let batch = case
+            .store
+            .claim_delivery(Timestamp::now(), &board_store::ChannelExclusion::new())
+            .await?
+            .ok_or("claimed")?;
+        let sql = match kind {
+            "attempt" => "UPDATE deliveries SET batch_data=json_set(batch_data,'$.attempt',9) WHERE batch_key=?".to_owned(),
+            "payload_recipient" => format!("UPDATE deliveries SET batch_data=json_set(batch_data,'$.payload.agent.id','{}') WHERE batch_key=?", case.other.id),
+            "batch_agent" => format!("UPDATE deliveries SET batch_data=json_set(batch_data,'$.agent.id','{}') WHERE batch_key=?", case.other.id),
+            "channel" => format!("UPDATE deliveries SET batch_data=json_set(batch_data,'$.channel.id','{}') WHERE batch_key=?", case.other.delivery_channels[0].id),
+            _ => "UPDATE deliveries SET batch_data=json_set(batch_data,'$.key','batch_other') WHERE batch_key=?".to_owned(),
+        };
+        rusqlite::Connection::open(dir.path().join("scheduler.db"))?
+            .execute(&sql, rusqlite::params![batch.key])?;
+        let stale_gen = case.store.redaction_generation().finished.wrapping_add(1);
+        let epochs = Disables::default().watch(batch.agent.id, inactive_shutdown());
+        let t = transports(dir.path());
+        let overdue = deliver_batch(
+            Arc::clone(&case.store),
+            ExecChannel::real(),
+            t.webhook,
+            t.fleet,
+            batch,
+            stale_gen,
+            epochs,
+            None,
+        )
+        .await;
+        assert!(overdue.is_none(), "{kind}");
+        assert!(!dir.path().join("h-delivered").exists(), "{kind}");
+    }
+    Ok(())
+}
+
+/// Redaction refresh adopts and sends a stored batch envelope whose channel,
+/// batch key, attempt, and recipient match the claimed batch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_redaction_refresh_adopts_a_matching_envelope() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let case = HeldCase::new(dir.path()).await?;
+    tokio::fs::write(dir.path().join("save-payload"), b"").await?;
+    case.send(&case.held, &case.held_ctx).await?;
+    let mut batch = case
+        .store
+        .claim_delivery(Timestamp::now(), &board_store::ChannelExclusion::new())
+        .await?
+        .ok_or("claimed")?;
+    batch.payload.session = "kept-session".to_owned();
+    rusqlite::Connection::open(dir.path().join("scheduler.db"))?.execute(
+        "UPDATE deliveries SET batch_data=json_set(batch_data,'$.payload.unread',77) WHERE batch_key=?",
+        rusqlite::params![batch.key],
+    )?;
+    let stale_gen = case.store.redaction_generation().finished.wrapping_add(1);
+    let epochs = Disables::default().watch(batch.agent.id, inactive_shutdown());
+    let t = transports(dir.path());
+    let overdue = deliver_batch(
+        Arc::clone(&case.store),
+        ExecChannel::real(),
+        t.webhook,
+        t.fleet,
+        batch,
+        stale_gen,
+        epochs,
+        None,
+    )
+    .await;
+    assert!(overdue.is_none());
+    assert!(
+        dir.path().join("h-delivered").exists(),
+        "matching refreshed envelope must be delivered"
+    );
+    let sent: DeliveryPayload =
+        serde_json::from_slice(&tokio::fs::read(dir.path().join("h-payload")).await?)?;
+    assert_eq!(sent.unread, 77, "refreshed stored payload must be adopted");
+    assert_eq!(sent.session, "kept-session", "repoint session must be kept");
+    Ok(())
 }

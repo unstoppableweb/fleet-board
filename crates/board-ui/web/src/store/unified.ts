@@ -18,7 +18,9 @@
 //   (by position) in that category, at the bottom; a board with no such
 //   status refuses the drop.
 import type { Cursor, ItemCard, ItemId, PageToken, Paged, Priority, Status, StatusCategory } from "../api/types";
+import { egressText } from "../egress";
 import { cardCategory } from "../filters";
+import { unifiedItemHash, withQuery } from "../route";
 import type { BoardStore } from "./board";
 
 /** The unified columns, in workflow order. */
@@ -175,26 +177,33 @@ export interface ServerColumn {
   generation: number;
   /** See `ColumnSource`. */
   through: UnifiedKey | null | undefined;
-  next: PageToken | undefined;
+  /** Null starts a first page. Undefined marks the end. */
+  next: PageToken | null | undefined;
   loading: boolean;
   failed: boolean;
 }
 
-export function newServerColumn(generation = 0): ServerColumn {
-  return { generation, through: null, next: undefined, loading: false, failed: false };
+export function newServerColumn(): ServerColumn {
+  return { generation: 0, through: null, next: null, loading: false, failed: false };
+}
+
+export function resetServerColumn(column: ServerColumn): void {
+  column.generation += 1;
+  column.next = null;
+  column.loading = column.failed = false;
 }
 
 /** Whether the column has (or, before its first page, may have) more pages. */
 export function serverHasMore(column: ServerColumn): boolean {
-  return column.through === null || column.next !== undefined;
+  return column.next !== undefined;
 }
 
 /**
  * Applies one server page to `column` (an answer for its current
  * generation): hands each card to its board (`merge`, which says whether the
  * board took it; a board not shown, or not loaded, does not), then moves
- * `through` to the last card a shown board took. A page without one keeps
- * `through`: the cards between belong to boards that are not shown.
+ * `through` to the last card a shown board took. An empty first page with
+ * a continuation clears the bound. A terminal page opens the whole range.
  */
 export function applyServerPage(
   column: ServerColumn,
@@ -216,6 +225,7 @@ export function applyServerPage(
   for (const [board, cards] of byBoard) if (merge(board, cards, page.cursor)) taken.add(board);
   column.loading = false;
   column.failed = false;
+  const first = column.next === null;
   column.next = page.next;
   if (page.next === undefined) {
     column.through = undefined;
@@ -230,7 +240,7 @@ export function applyServerPage(
     column.through = key;
     return;
   }
-  // No shown board's card on this page: `through` stays where it was.
+  if (first) column.through = null;
 }
 
 /** The included boards' statuses in `category` whose columns have more pages to load. */
@@ -242,6 +252,37 @@ export function statusesWithMore(boards: readonly UnifiedBoard[], category: Stat
     }
   }
   return out;
+}
+
+/** Builds a unified task row link with the search text redacted and the final link filtered through egress. */
+export function unifiedRowHref(slug: string, number: number, query: string): string {
+  return egressText(withQuery(unifiedItemHash(slug, number), egressText(query)));
+}
+
+export interface BoxBounds {
+  top: number;
+  bottom: number;
+  left: number;
+  right: number;
+  width: number;
+  height: number;
+}
+
+/** Whether a category's column or group intersects the visible scroll area (vertical in List, horizontal in Board). */
+export function categoryVisibleInArea(
+  area: Pick<BoxBounds, "top" | "bottom" | "left" | "right">,
+  box: BoxBounds,
+  viewport: { width: number; height: number },
+  vertical: boolean,
+): boolean {
+  if (vertical) {
+    const top = Math.max(area.top, 0);
+    const bottom = Math.min(area.bottom, viewport.height);
+    return box.height === 0 || (box.bottom > top && box.top < bottom);
+  }
+  const left = Math.max(area.left, 0);
+  const right = Math.min(area.right, viewport.width);
+  return box.width === 0 || (box.right > left && box.left < right);
 }
 
 function compare(a: string, b: string): number {

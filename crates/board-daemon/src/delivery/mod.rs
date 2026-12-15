@@ -9,16 +9,16 @@ pub(crate) use channels::Stale;
 pub use channels::{Attempt, DeliveryChannel, ExecChannel, FleetChannel, WebhookChannel};
 
 use board_core::{
-    AgentId, AgentRef, DeliveryChannelRegistration, DeliveryFailureReason, DeliveryPayload,
-    Timestamp,
+    AgentId, AgentRef, DeliveryChannelRegistration, DeliveryContent, DeliveryFailureReason,
+    DeliveryPayload, Timestamp, Topic,
 };
 use board_protocol::{
     ApiError,
     delivery::{TestDeliveryOutcome, TestDeliveryResult},
 };
 use board_store::{
-    BATCH_FAILING_LIMIT_MS, ChannelProbe, DeliveryBatch, DeliveryOutcome, Store,
-    WAIT_BACKOFF_CAP_MS,
+    BATCH_FAILING_LIMIT_MS, ChannelProbe, DeliveryBatch, DeliveryOutcome, ItemVisibility, Store,
+    VisibilityScope, WAIT_BACKOFF_CAP_MS,
 };
 use std::{
     collections::{HashMap, VecDeque},
@@ -124,6 +124,7 @@ async fn attempt(
     check: &SendCheck<'_>,
 ) -> Result<Attempt, process::Overdue> {
     attempt_checked(
+        &ExecChannel::real(),
         webhook,
         fleet,
         registration,
@@ -131,6 +132,7 @@ async fn attempt(
         agent,
         payload,
         key,
+        None,
         check,
     )
     .await
@@ -172,9 +174,10 @@ impl From<Stale> for Halt {
 /// delivered); a cut before any spawn stays `timeout`.
 #[expect(
     clippy::too_many_arguments,
-    reason = "one attempt needs both transports, the batch fields and the check"
+    reason = "one attempt needs the transports, the batch fields and the check"
 )]
 async fn attempt_checked(
+    exec: &ExecChannel,
     webhook: &WebhookChannel,
     fleet: &FleetChannel,
     registration: &DeliveryChannelRegistration,
@@ -182,12 +185,19 @@ async fn attempt_checked(
     agent: &AgentRef,
     payload: &DeliveryPayload,
     key: &str,
+    mention_source: Option<&str>,
     check: &SendCheck<'_>,
 ) -> Result<Attempt, Halt> {
     if registration.validate().is_err() {
         return Ok(Attempt::refused());
     }
     let timeout = attempt_timeout(registration);
+    #[cfg(test)]
+    let timeout = if process::seams().hold_attempt_timeout {
+        Duration::MAX
+    } else {
+        timeout
+    };
     let run = async {
         match registration {
             DeliveryChannelRegistration::Unknown => Ok(Attempt::refused()),
@@ -195,8 +205,7 @@ async fn attempt_checked(
             // after it, right before it writes the payload.
             DeliveryChannelRegistration::Exec { .. } => {
                 check.current().await?;
-                ExecChannel
-                    .deliver_checked(registration, agent, payload, check)
+                exec.deliver_checked(registration, agent, payload, check)
                     .await
             }
             DeliveryChannelRegistration::Webhook { .. } => {
@@ -208,7 +217,7 @@ async fn attempt_checked(
             // older-fleet fallback runs `session show` first).
             DeliveryChannelRegistration::Fleet { .. } => {
                 fleet
-                    .deliver_checked(registration, channel_id, payload, check)
+                    .deliver_checked(registration, channel_id, payload, mention_source, check)
                     .await
             }
         }
@@ -253,6 +262,10 @@ pub(crate) struct SendCheck<'a> {
     disable: Option<(&'a Hold, u64)>,
     /// When the receiver's credential expires: from then on, nothing is sent.
     expires_at: Option<Timestamp>,
+    /// Hosted mode: the recipient's grants and the boards of the payload's
+    /// items, watched since before the attempt read its item names and its
+    /// comment preview. An end of any of them makes the attempt stale.
+    reads: Option<Arc<board_store::ReadWatch>>,
     pause: Option<&'a SendPause>,
 }
 
@@ -262,6 +275,7 @@ impl SendCheck<'_> {
         generation: 0,
         disable: None,
         expires_at: None,
+        reads: None,
         pause: None,
     };
 
@@ -289,6 +303,7 @@ impl SendCheck<'_> {
             && disable
                 .is_none_or(|(hold, noted)| hold.epochs().epoch.load(Ordering::SeqCst) == noted)
             && self.expires_at.is_none_or(|at| Timestamp::now() < at)
+            && self.reads.as_ref().is_none_or(|watch| watch.is_open())
     }
 
     /// [`Self::is_current`], owned, for a request body that runs it when the
@@ -303,6 +318,7 @@ impl SendCheck<'_> {
             generation: self.generation,
             disable: None,
             expires_at: self.expires_at,
+            reads: self.reads.clone(),
             pause: None,
         };
         move || check.is_current_with_disable(disable.as_ref().map(|(hold, noted)| (hold, *noted)))
@@ -591,8 +607,13 @@ fn retry_delay(attempt: u32) -> Duration {
 /// One claimed batch: its attempts and its outcome. `Some`: a child of the
 /// channel is not reaped within the bound, so nothing is recorded and the
 /// scheduler keeps the channel `Held` until the reaps end.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one batch needs the transports, the generation, the receiver epoch and a test pause"
+)]
 async fn deliver_batch(
     store: Arc<dyn Store>,
+    exec: ExecChannel,
     webhook: WebhookChannel,
     fleet: Arc<FleetChannel>,
     mut batch: DeliveryBatch,
@@ -651,15 +672,77 @@ async fn deliver_batch(
     let result = loop {
         while store.redaction_generation().started != generation {
             generation = crate::hub::settled_generation(store.as_ref()).await;
-            match store.delivery_batch(&batch.key).await {
-                Ok(Some(stored)) => {
+            match store.delivery_batch(&batch.channel.id, &batch.key).await {
+                Ok(Some(stored))
+                    if stored.channel.id == batch.channel.id
+                        && stored.key == batch.key
+                        && stored.attempt == batch.attempt
+                        && stored.agent.id == batch.agent.id
+                        && stored.payload.agent.id == batch.agent.id =>
+                {
                     let session = std::mem::take(&mut batch.payload.session);
                     batch.payload = stored.payload;
                     batch.payload.session = session;
                 }
-                Ok(None) | Err(_) => return None,
+                Ok(Some(_) | None) | Err(_) => return None,
             }
         }
+        // Hosted mode: the watch on the recipient's grants and on the
+        // boards of the payload's items is registered before the item names
+        // and the comment preview are read for this attempt. A grant end or
+        // an item move after these reads makes the attempt stale.
+        let reads = if store.admin_grants_only() {
+            let mut items: Vec<_> = batch
+                .payload
+                .messages
+                .iter()
+                .filter_map(|message| message.reference.as_ref()?.item)
+                .collect();
+            items.sort_unstable();
+            items.dedup();
+            let scope =
+                VisibilityScope::hosted(batch.agent.id, Vec::new(), ItemVisibility::Items(items));
+            let Ok(watch) = store.watch_visibility(scope).await else {
+                return None;
+            };
+            let payload = batch.payload.clone();
+            let content = batch.channel.registration.content();
+            match store
+                .scope_delivery_items(batch.agent.id, payload, content)
+                .await
+            {
+                Ok(payload) => batch.payload = payload,
+                Err(_) => return None,
+            }
+            Some(watch)
+        } else {
+            None
+        };
+        let mention_source = if matches!(
+            batch.channel.registration,
+            DeliveryChannelRegistration::Fleet {
+                content: DeliveryContent::Summary,
+                format_json: false,
+                ..
+            }
+        ) && let Some((_, comment)) =
+            batch.payload.newest_summary_comment(Topic::Mentioned)
+        {
+            // Hosted mode reads the body only through the recipient's
+            // current grant on the comment's board.
+            if reads.is_some() {
+                store
+                    .get_comment_for_member(comment, batch.agent.id)
+                    .await
+                    .ok()
+                    .filter(|comment| !comment.is_deleted() && !comment.redacted)
+                    .map(|comment| comment.body)
+            } else {
+                store.get_live_comment_body(comment).await.ok().flatten()
+            }
+        } else {
+            None
+        };
         // A stale attempt and the settle wait can outlast the claim: before
         // each retry, renew the lease (the renewal also checks that the
         // batch is still in flight on an active channel of an active agent)
@@ -707,9 +790,11 @@ async fn deliver_batch(
             generation,
             disable: Some((&epochs.hold, epoch)),
             expires_at,
+            reads: reads.clone(),
             pause: pause.as_deref(),
         };
         match attempt_checked(
+            &exec,
             &webhook,
             &fleet,
             &batch.channel.registration,
@@ -717,12 +802,19 @@ async fn deliver_batch(
             &batch.agent,
             &batch.payload,
             &batch.key,
+            mention_source.as_ref().map(board_core::CommentBody::as_str),
             &check,
         )
         .await
         {
             Ok(result) => break result,
-            Err(Halt::Stale) => {}
+            // A grant end or an item move that is still committing is
+            // waited for, with no spin, before the next attempt reads again.
+            Err(Halt::Stale) => {
+                if let Some(watch) = &reads {
+                    let _ = watch.revoked().await;
+                }
+            }
             // A child is not reaped: record nothing (no retry can overlap it).
             Err(Halt::Unreaped(overdue)) => return Some(overdue),
         }
@@ -974,11 +1066,34 @@ fn too_late(probe: &Probe) -> bool {
     #[cfg(test)]
     let limit =
         limit + Duration::from_millis(process::seams().probe_elapsed.load(Ordering::Relaxed));
-    probe.reply.is_closed() || tokio::time::Instant::now() + limit > probe.deadline
+    let now = tokio::time::Instant::now();
+    #[cfg(test)]
+    let now = process::seams().probe_now.unwrap_or(now);
+    probe.reply.is_closed() || now + limit > probe.deadline
+}
+
+/// The test pause before a late answer that reads the cursor, that is, of a
+/// probe whose caller still waits: taken once (tests).
+#[cfg(test)]
+async fn late_answer_pause(probe: &Probe) {
+    if probe.reply.is_closed() {
+        return;
+    }
+    let pause = process::seams().late_answer.and_then(|gap| {
+        gap.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+    });
+    if let Some((paused, go)) = pause {
+        let _ = paused.send(());
+        let _ = go.await;
+    }
 }
 
 /// A late probe answers retrying only while its caller waits and the store can supply a cursor.
 async fn answer_late(store: &Arc<dyn Store>, probe: Probe) {
+    #[cfg(test)]
+    late_answer_pause(&probe).await;
     if !probe.reply.is_closed()
         && let Ok(cursor) = store.head().await
     {
@@ -1050,6 +1165,7 @@ async fn deliver_probe(
             generation: 0,
             disable: Some((&epochs.hold, epoch)),
             expires_at: receiver.expires_at,
+            reads: None,
             pause: None,
         };
         match attempt(
@@ -1169,6 +1285,7 @@ async fn deliver_channel_probe(
         generation: 0,
         disable: Some((&epochs.hold, epoch)),
         expires_at: receiver.expires_at,
+        reads: None,
         pause: None,
     };
     let result = match attempt(
@@ -1384,24 +1501,28 @@ fn admit(reservations: &mut Reservations, waiting: &mut VecDeque<Probe>, probe: 
     }
 }
 
-/// A waiting probe that cannot finish before its caller's deadline holds no waiting place.
-async fn drop_late(store: &Arc<dyn Store>, waiting: &mut VecDeque<Probe>) {
+/// A waiting probe that cannot finish before its caller's deadline holds no
+/// waiting place. Returns those probes for the caller to answer.
+fn drop_late(waiting: &mut VecDeque<Probe>) -> Vec<Probe> {
+    let mut late = Vec::new();
     for _ in 0..waiting.len() {
         let Some(probe) = waiting.pop_front() else {
             break;
         };
         if too_late(&probe) {
-            answer_late(store, probe).await;
+            late.push(probe);
         } else {
             waiting.push_back(probe);
         }
     }
+    late
 }
 
 /// Reads at most [`PROBES_INSPECTED_PER_PASS`] requests and admits at most
 /// [`PROBE_SLOTS`] live ones per pass, including busy answers and refusals.
 /// Dead or late requests hold no place; a late caller still waiting gets the
-/// retrying answer. No waiting probe starts after shutdown.
+/// retrying answer after the pass has admitted and started its probes. No
+/// waiting probe starts after shutdown.
 #[expect(
     clippy::too_many_arguments,
     reason = "probe admission uses both queues, the receiver registry and shutdown"
@@ -1419,12 +1540,12 @@ async fn drain_probes(
     if *shutdown.borrow() {
         return;
     }
-    drop_late(store, waiting).await;
+    let mut late = drop_late(waiting);
     let mut admitted = 0;
     for (offset, probe) in incoming.enumerate() {
         let inspected = offset + 1;
         if too_late(&probe) {
-            answer_late(store, probe).await;
+            late.push(probe);
         } else {
             admit(reservations, waiting, probe);
             admitted += 1;
@@ -1433,7 +1554,7 @@ async fn drain_probes(
             break;
         }
     }
-    let late = start_probes(
+    late.extend(start_probes(
         store,
         transports,
         reservations,
@@ -1441,7 +1562,7 @@ async fn drain_probes(
         tasks,
         disables,
         shutdown,
-    );
+    ));
     for probe in late {
         answer_late(store, probe).await;
     }
@@ -1658,12 +1779,59 @@ const fn with_seams<F: Future>(job: F) -> F {
     job
 }
 
+/// Joins every finished job and confirmed reap, without waiting, so that the
+/// reservations match the jobs that ended. Returns whether it joined any.
+fn join_ended(
+    reservations: &mut Reservations,
+    recovery_tasks: &mut Jobs,
+    probe_tasks: &mut Jobs,
+    tasks: &mut Jobs,
+) -> bool {
+    let mut joined = false;
+    while let Some(ended) = reservations.reaps.try_join_next_with_id() {
+        reservations.reap_ended(ended);
+        joined = true;
+    }
+    for jobs in [recovery_tasks, probe_tasks, tasks] {
+        while let Some(ended) = jobs.try_join_next_with_id() {
+            reservations.job_ended(ended);
+            joined = true;
+        }
+    }
+    joined
+}
+
+/// The most passes in a row that start again because the second join of the
+/// pass ended a job.
+const MAX_JOIN_RESTARTS: usize = 4;
+
+/// The second join of a pass. Returns whether the pass starts again: it does
+/// when the join ended a job, at most [`MAX_JOIN_RESTARTS`] times in a row.
+fn second_join(
+    reservations: &mut Reservations,
+    recovery_tasks: &mut Jobs,
+    probe_tasks: &mut Jobs,
+    tasks: &mut Jobs,
+    restarts: &mut usize,
+) -> bool {
+    let joined = join_ended(reservations, recovery_tasks, probe_tasks, tasks);
+    if joined && *restarts < MAX_JOIN_RESTARTS {
+        *restarts += 1;
+        return true;
+    }
+    *restarts = 0;
+    false
+}
+
 /// Runs at most eight deliveries, two probes and four recovery probes at
 /// once, each of a channel that no other job holds ([`Reservations`]).
 /// Each pass joins ready completions, runs maintenance (when due), claims
-/// deliveries, serves recovery nudges, starts recovery and manual probes,
-/// then queries due work and waits. A channel freed with a due batch runs
-/// that batch before another probe.
+/// deliveries, serves recovery nudges, joins ready completions again (a pass
+/// that finds one starts again, at most four times in a row), starts
+/// recovery and manual probes, then queries due work and waits. A pass that
+/// starts again runs its claim step first, when a delivery slot is free; after
+/// four restarts in a row, the pass starts its probes without another claim
+/// step.
 /// Inbox and board feeds are subscribed before querying the durable outbox,
 /// closing the query/sleep race. Timers exist only for due retries and
 /// minute-scale lease/retention maintenance.
@@ -1707,15 +1875,14 @@ pub(crate) async fn run(
     let mut carried: Option<Probe> = None;
     let mut carried_nudge: Option<AgentId> = None;
     let mut maintenance = Timestamp(0);
+    let mut restarts = 0;
     while !*shutdown.borrow() {
-        while let Some(ended) = reservations.reaps.try_join_next_with_id() {
-            reservations.reap_ended(ended);
-        }
-        for jobs in [&mut recovery_tasks, &mut probe_tasks, &mut tasks] {
-            while let Some(ended) = jobs.try_join_next_with_id() {
-                reservations.job_ended(ended);
-            }
-        }
+        join_ended(
+            &mut reservations,
+            &mut recovery_tasks,
+            &mut probe_tasks,
+            &mut tasks,
+        );
         let now = Timestamp::now();
         #[cfg(test)]
         let pause = maintenance_pause(&waiting, &probe_tasks);
@@ -1732,16 +1899,23 @@ pub(crate) async fn run(
                 let _ = paused.send(());
                 let _ = go.await;
             }
-            maintenance = Timestamp(now.0.saturating_add(60_000));
+            #[cfg(test)]
+            let maintenance_interval = process::seams().maintenance_interval_ms.unwrap_or(60_000);
+            #[cfg(not(test))]
+            let maintenance_interval = 60_000;
+            maintenance = Timestamp(now.0.saturating_add(maintenance_interval));
         }
         let mut store_failed = false;
+        // The time of the last claim that found nothing to claim.
+        let mut idle_claim_at: Option<Timestamp> = None;
         #[cfg(test)]
         step("claims");
         while tasks.len() < DELIVERY_SLOTS && !*shutdown.borrow() && !reservations.full() {
             // Noted before the claim reads the frozen payload.
             let generation = store.redaction_generation().finished;
+            let claim_at = Timestamp::now();
             match store
-                .claim_delivery(Timestamp::now(), &reservations.excluded())
+                .claim_delivery(claim_at, &reservations.excluded())
                 .await
             {
                 Ok(Some(batch)) => {
@@ -1758,6 +1932,7 @@ pub(crate) async fn run(
                         channel,
                         deliver_batch(
                             Arc::clone(&store),
+                            ExecChannel::real(),
                             transports.webhook.clone(),
                             Arc::clone(&transports.fleet),
                             batch,
@@ -1767,7 +1942,10 @@ pub(crate) async fn run(
                         ),
                     );
                 }
-                Ok(None) => break,
+                Ok(None) => {
+                    idle_claim_at = Some(claim_at);
+                    break;
+                }
                 Err(_) => {
                     store_failed = true;
                     break;
@@ -1786,6 +1964,25 @@ pub(crate) async fn run(
             &shutdown,
         )
         .await;
+        #[cfg(test)]
+        if let Some(seed) = &scheduler {
+            seed.before_second_join().await;
+        }
+        let held = reservations.channels.len();
+        if second_join(
+            &mut reservations,
+            &mut recovery_tasks,
+            &mut probe_tasks,
+            &mut tasks,
+            &mut restarts,
+        ) {
+            continue;
+        }
+        // A channel released after the claim may hold a batch due now that
+        // the claim could not take: that is no skipped head.
+        if reservations.channels.len() < held {
+            idle_claim_at = None;
+        }
         start_channel_probes(
             &store,
             &transports,
@@ -1811,18 +2008,32 @@ pub(crate) async fn run(
             seed.observe(&reservations, &recovery_tasks);
         }
         let now = Timestamp::now();
-        let due = if tasks.len() < DELIVERY_SLOTS && !store_failed && !reservations.full() {
+        let delivery_due = if tasks.len() < DELIVERY_SLOTS && !store_failed && !reservations.full()
+        {
             store
                 .next_delivery_due(&reservations.excluded())
                 .await
                 .ok()
                 .flatten()
-                .map_or(maintenance, |due| due.min(maintenance))
         } else {
-            maintenance
+            None
         };
-        let delay = if store_failed {
-            Duration::from_secs(1)
+        let due = delivery_due.map_or(maintenance, |due| due.min(maintenance));
+        // A batch due when a claim found nothing, and not hidden by the
+        // exclusion, is one the claim skipped (a damaged record): wait as
+        // after a store failure, not at zero delay. The maintenance deadline
+        // is no batch.
+        let skipped_due = idle_claim_at
+            .zip(delivery_due)
+            .is_some_and(|(at, due)| due.0 <= at.0);
+        #[cfg(test)]
+        let skipped_wait = process::seams()
+            .skipped_wait
+            .unwrap_or(Duration::from_secs(1));
+        #[cfg(not(test))]
+        let skipped_wait = Duration::from_secs(1);
+        let delay = if store_failed || skipped_due {
+            skipped_wait
         } else {
             Duration::from_millis(u64::try_from(due.0.saturating_sub(now.0)).unwrap_or(0))
         };
@@ -1878,6 +2089,8 @@ pub(crate) async fn run(
                 let _ = go.await;
             }
         }
+        #[cfg(test)]
+        process::wait_event(process::WaitEvent::Delay(delay));
         tokio::select! {
             biased;
             _ = shutdown.changed() => {},
@@ -1896,9 +2109,16 @@ pub(crate) async fn run(
                 }
                 carried = probe;
             }
-            result = inbox.recv() => { if result.is_err() { inbox = store.inbox_feed(); } },
+            result = inbox.recv() => {
+                #[cfg(test)]
+                process::wait_event(process::WaitEvent::Wake("inbox"));
+                if result.is_err() { inbox = store.inbox_feed(); }
+            },
             result = events.recv() => { if result.is_err() { events = store.feed(); } },
-            () = tokio::time::sleep(delay) => {},
+            () = tokio::time::sleep(delay) => {
+                #[cfg(test)]
+                process::wait_event(process::WaitEvent::Wake("sleep"));
+            },
         }
     }
     // Drop the carried probe, waiting probes and request queue before joining active jobs.

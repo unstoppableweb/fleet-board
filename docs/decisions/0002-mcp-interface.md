@@ -98,7 +98,11 @@ not fail), `unicode-general-category` and `unicode-normalization`.
   and every required feature. The three thread tools require `comment.threads`.
   Arguments can also require a feature. `board_comment_add.reply_to` requires
   `comment.threads` when non-null. A missing feature returns `unsupported`.
-  `tools/list` is in a deterministic order and `listChanged` is `false`.
+  `tools/list` is in a deterministic order and `listChanged` is `false`. The
+  stdio server lists what its startup manifest and its current connection
+  both announce. So the list cannot exceed the startup manifest. A reconnect
+  to an older daemon narrows it, and a later reconnect can restore a tool
+  that the startup manifest allowed. A client sees this on its next request.
 - **Annotations:** `readOnlyHint` on reads; `destructiveHint` on deletes,
   purges, `remove_member` and the tools that take `steal`;
   `openWorldHint: false` on every tool.
@@ -111,7 +115,8 @@ A toolset controls only what is **listed**; it grants nothing. The daemon
 authorizes every call exactly as it authorizes the RPC (§4's access matrix
 and board roles). `core` is the default; the others are opt-in with
 `board mcp --toolsets core,items,…` or `/mcp?toolsets=…`. The URL is fixed
-per client configuration, so `tools/list` never varies per connection.
+per client configuration, so the toolsets in `tools/list` never vary per
+connection.
 
 **`core` (default, 42 tools)**
 
@@ -202,6 +207,8 @@ lists these methods:
   `board_filter_parse` in `items`.)
 - `stats`. The Statistics page's day series; a later change names its
   toolset.
+- `resolve_items` (resolve a batch of item references for the web UI's
+  task-reference chips). A later change can add it as a read tool.
 
 ### Results
 
@@ -267,7 +274,7 @@ lists these methods:
 | An undecodable board event stream query | HTTP 400, `invalid_request` with the fixed decode message and `details.reason` `malformed_request`. No `details.field`. |
 | A malformed `CallToolRequest`, a request body that is not valid JSON, a header mismatch, an unsupported MCP version | rmcp's protocol errors, as rmcp classifies them (a `tools/call` whose params do not decode is `-32601` in rmcp 3.10 and 3.12; a request body that is not valid JSON is HTTP 400 with the JSON-RPC error `-32700` and a null id, and valid JSON that is not a JSON-RPC message is HTTP 400 with `-32600` and the request's id when it has a readable one; an unsupported `Content-Type` stays HTTP 415; the uniform reply does not cover these); `-32020` with HTTP 400; HTTP 400 for the version. |
 | Tasks (M3): a missing client capability; an unknown **or foreign** `taskId` | `-32021`; `-32602` (one answer for both, so there is no existence oracle). |
-| Events (M2): an unknown event name; a missing subscription target; the stream or poll cap; an invalid or foreign cursor or an argument over a limit; a missing `name` in poll or stream parameters, or parameters or subscription arguments that do not decode | `-32023` (`data.kind`: `event`, `board`, `item` or `agent`); `-32025` (`data.limit`, `retryable: true`); `-32602`; `-32602` with a fixed message and `data: {reason: "malformed_request", field?}`. The field is a schema path (for example `name` or `maxEvents`). Provisional codes, pinned with the draft commit. |
+| Events (M2): an unknown event name; a missing subscription target; the stream or poll cap; an invalid or foreign cursor or an argument over a limit; a missing `name` in poll or stream parameters, or parameters or subscription arguments that do not decode | `-32023` (`data.kind`: `event`, `board`, `item` or `agent`); `-32025` (`data.limit`, `retryable: true`); `-32602`; `-32602` with a fixed message and `data: {reason: "malformed_request", field?}`. The field is a schema path (for example `name` or `maxEvents`); omitted parameters name `name`, and subscription arguments of the wrong type name `arguments`. Parameters that are not an object are refused by the MCP library (HTTP 400, `-32600`, no field). Provisional codes, pinned with the draft commit. |
 | Events (M2): a daemon error | `data` keeps the daemon's code (`reason`), `retryable` and `details`, redacted. `forbidden` and `unauthorized` (a token revoked during the poll on stdio; on HTTP the reply's last check makes it a 401) are `-32024` Forbidden; `invalid_request` and `not_found` are `-32602`; `rate_limited`, and `unavailable` with `details.reason` `query_busy` or `query_budget`, are `-32025`; others are `-32603`. |
 
 `retryable` is the daemon's own `ApiError.retryable`, passed through

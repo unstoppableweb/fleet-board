@@ -53,6 +53,8 @@ pub const CONFLICT_REASONS: &[&str] = &[
     "wait_cleared",
     "comment_deleted",
     "revision_mismatch",
+    "wiki_revision_mismatch",
+    "wiki_vault_not_empty",
 ];
 
 /// Board notification topics understood by this protocol version.
@@ -109,6 +111,8 @@ pub mod feature {
     /// comment only when the item is still at that version.
     /// A daemon without this feature ignores the field.
     pub const COMMENT_IF_VERSION: &str = "comment.if_version";
+    /// `add_comment` can restrict mention side effects to current board members.
+    pub const COMMENT_MENTIONS_MEMBERS_ONLY: &str = "comment.mentions_members_only";
     /// Durable opt-in exec, webhook and fleet notifications.
     pub const INBOX_DELIVERY: &str = "inbox.delivery";
     /// Per-harness-session two-step hook cursors.
@@ -193,17 +197,29 @@ pub mod feature {
     pub const ITEM_MOVE_BOARD: &str = "item.move_board";
     /// `list_boards` can filter to the caller's board memberships.
     pub const BOARD_LIST_MEMBER_FILTER: &str = "board.list_member_filter";
+    /// An administrator must grant membership. `join_board` is unavailable
+    /// and `not_a_member` write conflicts carry `details.self_join_allowed: false`.
+    pub const BOARD_JOIN_REQUIRES_GRANT: &str = "board.join_requires_grant";
     /// `update_board` honours `append_instructions` and
     /// `if_instructions_version`.
     pub const BOARD_INSTRUCTIONS_EDIT: &str = "board.instructions_edit";
     /// The daemon supports file attachment metadata and content routes.
     pub const ATTACHMENTS: &str = "attachments";
+    /// The raw Markdown wiki write route is available.
+    pub const WIKI_WRITE: &str = "wiki.write";
+    /// The wiki read and list routes are available.
+    pub const WIKI_READ: &str = "wiki.read";
     /// `get_unified_column` lists one status category's tasks across boards
     /// in priority, board, status and rank order, keyset-paged.
     pub const BOARD_UNIFIED_COLUMN: &str = "board.unified_column";
     /// `find_items` takes `title` (case-insensitive substring), `kind` and
     /// `prefer_board`.
     pub const ITEM_TITLE_SEARCH: &str = "item.title_search";
+    /// `resolve_items` resolves a batch of item references (1 to 100) to
+    /// their current board, number, kind, title and status category, in one
+    /// snapshot. A reference that does not resolve is left out, with no
+    /// reason.
+    pub const ITEM_RESOLVE_REFS: &str = "item.resolve_refs";
     /// Structured questions and one-submit answers for item waits.
     pub const WAIT_QUESTIONS: &str = "wait.questions";
     /// Every wait has a `wait_id`, plain waits too, and a replacement wait
@@ -225,6 +241,12 @@ pub mod feature {
     /// `answer_wait` also accepts a cleared wait. The `waiting_on` change of
     /// the event of a re-activation has `reactivated: true`.
     pub const WAIT_REACTIVATE: &str = "wait.reactivate";
+    /// When the expiry sweep disables a non-human agent with active waits,
+    /// each wait stays on its card, receives one `item_updated` event whose
+    /// `waiting_on` change has `target_expired: true` and equal `from`/`to`
+    /// snapshots, and sends one `waiting_on` notice to its asker.
+    /// `set_waiting` and `reactivate_wait` refuse an expired target.
+    pub const WAIT_TARGET_EXPIRED: &str = "wait.target_expired";
     /// `list_comments` and `item_history` take `newest_first`: the page
     /// lists the newest items first, and its `next` token pages to older ones.
     pub const LIST_NEWEST_FIRST: &str = "list.newest_first";
@@ -276,6 +298,9 @@ pub mod feature {
 /// Configured daemon limits, when supplied by the daemon.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManifestLimits {
+    /// Maximum UTF-8 Markdown bytes in one wiki page or write body.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wiki_max_page_bytes: Option<u64>,
     /// Maximum permitted size of one attachment, in bytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attachment_max_bytes: Option<u64>,
@@ -399,6 +424,8 @@ impl Manifest {
                 feature::ACTIVITY,
                 feature::ITEM_OWNER_GUARD,
                 feature::ATTACHMENTS,
+                feature::WIKI_WRITE,
+                feature::WIKI_READ,
                 feature::DELIVERY_RECOVERY,
                 feature::DELIVERY_SUMMARY,
                 feature::ITEM_OWNER_ACTIVITY,
@@ -429,6 +456,7 @@ impl Manifest {
                 feature::COMMENT_DELETE,
                 feature::COMMENT_REACTIONS,
                 feature::COMMENT_IF_VERSION,
+                feature::COMMENT_MENTIONS_MEMBERS_ONLY,
                 feature::DELIVERY_URGENCY,
                 feature::DELIVERY_MAYBE_STARTED,
                 feature::DELIVERY_STATUS,
@@ -444,12 +472,15 @@ impl Manifest {
                 feature::WAIT_REACTIVATE,
                 feature::DELIVERY_LANES,
                 feature::LIST_NEWEST_FIRST,
+                feature::WAIT_TARGET_EXPIRED,
+                feature::ITEM_RESOLVE_REFS,
             ]
             .into_iter()
             .map(str::to_owned)
             .collect(),
             events,
             limits: Some(ManifestLimits {
+                wiki_max_page_bytes: Some(board_core::limits::DEFAULT_WIKI_PAGE_BYTES),
                 attachment_max_bytes: None,
                 attachment_board_quota_bytes: None,
                 attachment_total_bytes: None,

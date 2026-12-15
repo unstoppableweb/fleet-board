@@ -5,9 +5,9 @@ use board_core::input::{
 };
 use board_core::input::{LabelPatch, NewLabel};
 use board_core::{
-    ActorRef, Board as DomainBoard, BoardId, BoardRef, Comment, CommentBody, CommentId,
-    CommentKind, Cursor, Event, Fingerprint, IdempotencyKey, ItemCard, ItemDetail, ItemId, ItemRef,
-    Page, PageRequest, Status, StatusId, StatusRef, StoreId, Timestamp,
+    ActorRef, Board as DomainBoard, BoardId, BoardRef, Comment, CommentBody, CommentId, Cursor,
+    Event, Fingerprint, IdempotencyKey, ItemCard, ItemDetail, ItemId, ItemRef, Page, PageRequest,
+    Status, StatusId, StatusRef, StoreId, Timestamp,
 };
 use board_core::{AgentId, ItemKind, Label, LabelId, LabelRef, StatusMessage};
 use board_daemon::{Board, DaemonMeta};
@@ -450,6 +450,13 @@ impl Store for GateStore {
             self.committed.notified().await;
         }
         result
+    }
+    async fn resolve_items(
+        &self,
+        refs: &[String],
+        member: Option<AgentId>,
+    ) -> Result<Snapshot<Vec<board_core::ResolvedRef>>, StoreError> {
+        self.inner.resolve_items(refs, member).await
     }
     async fn get_board(&self, board: BoardId) -> Result<Snapshot<BoardWithStatuses>, StoreError> {
         self.inner.get_board(board).await
@@ -1012,18 +1019,25 @@ impl Store for GateStore {
     ) -> Result<Written<()>, StoreError> {
         self.inner.purge_description_revisions(ctx, item).await
     }
-    async fn add_comment(
+    async fn add_comment_with_options(
         &self,
         ctx: &WriteCtx,
         item: ItemId,
         body: CommentBody,
-        kind: CommentKind,
-        reply_to: Option<CommentId>,
-        precondition: Precondition,
+        options: board_store::CommentOptions,
     ) -> Result<Written<CommentAdded>, StoreError> {
         self.inner
-            .add_comment(ctx, item, body, kind, reply_to, precondition)
+            .add_comment_with_options(ctx, item, body, options)
             .await
+    }
+    async fn get_comment(&self, comment: CommentId) -> Result<Comment, StoreError> {
+        self.inner.get_comment(comment).await
+    }
+    async fn get_live_comment_body(
+        &self,
+        comment: CommentId,
+    ) -> Result<Option<CommentBody>, StoreError> {
+        self.inner.get_live_comment_body(comment).await
     }
     async fn list_comments(
         &self,
@@ -1652,6 +1666,8 @@ async fn every_mutation_decodes_its_stored_result_after_the_board_is_deleted() -
         ("heartbeat_item", json!({"item":"all#1"})),
         ("release_item", json!({"item":"all#1","to_status":"Queued"})),
         ("claim_next_task", json!({"board":"all"})),
+        ("move_item", json!({"item":"all#1","to":{"status":"Backlog"}})),
+        ("claim_next_owned_task", json!({"board":"all","from":["Backlog"]})),
         ("add_comment", json!({"item":"all#1","body":"a note"})),
         ("resolve_thread", json!({"root":"$root"})),
         ("reopen_thread", json!({"root":"$root"})),
@@ -1695,6 +1711,9 @@ async fn every_mutation_decodes_its_stored_result_after_the_board_is_deleted() -
             &actor
         };
         let mut expected = board.dispatch(req.clone(), request_actor).await?;
+        if method == "claim_next_owned_task" {
+            assert_eq!(expected["task"]["number"], 1);
+        }
         if method == "add_comment" {
             root_comment = expected["comment"]["id"].as_str().map(str::to_owned);
             if let Some(root) = &root_comment {

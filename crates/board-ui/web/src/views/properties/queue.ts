@@ -102,6 +102,7 @@ function versionConflict(error: unknown): boolean {
  * refusal. `value` is a one-value pick (shown at once); undefined for labels.
  */
 export function pick(target: PropertyTarget, prop: Prop, send: (ifVersion: number, fresh: ItemCard | undefined) => Promise<ItemCard | void>, value?: Value): Promise<boolean> {
+  if (target.unavailable?.()) return Promise.resolve(false);
   const queue = queueOf(target.id);
   const read = READ[prop];
   const base = value === undefined ? undefined : shown(target, prop);
@@ -128,6 +129,7 @@ export function pick(target: PropertyTarget, prop: Prop, send: (ifVersion: numbe
     await caughtUp(() => target.card(), queue.version);
     let fresh: ItemCard | undefined;
     for (let attempt = 0; ; attempt += 1) {
+      if (target.unavailable?.()) return { ok: false };
       let card = fresh ?? target.card();
       try {
         // Not shown, or older than what the queue knows (its board may be out of date): read it.
@@ -141,11 +143,13 @@ export function pick(target: PropertyTarget, prop: Prop, send: (ifVersion: numbe
         return { ok: false };
       }
       const ifVersion = Math.max(card.version, queue.version);
+      if (target.unavailable?.()) return { ok: false };
       try {
         const written = await send(ifVersion, fresh);
         if (written) queue.version = Math.max(queue.version, written.version);
         return { ok: true, version: written ? written.version : undefined };
       } catch (error) {
+        if (target.unavailable?.()) return { ok: false };
         if (!versionConflict(error) || attempt > 0) {
           target.report(error, prop);
           if (versionConflict(error)) target.refresh?.();

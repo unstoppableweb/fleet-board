@@ -100,6 +100,8 @@ pub enum Step {
     SmallSet,
     /// Before each statement of a `stats` read.
     Stats,
+    /// Before each statement and each row of a hosted event scan.
+    EventScan,
     /// After the page's work: its statements and its card decode.
     End,
     /// After the commit, before the result goes back to the caller.
@@ -206,6 +208,7 @@ pub(crate) struct Deadline {
     expiry: Expiry,
     /// Set when the handler stopped a statement.
     stopped: Arc<AtomicBool>,
+    event_progress: AtomicBool,
     probe: Option<Probe>,
 }
 
@@ -214,6 +217,7 @@ impl fmt::Debug for Deadline {
         f.debug_struct("Deadline")
             .field("expiry", &self.expiry)
             .field("stopped", &self.stopped)
+            .field("event_progress", &self.has_event_progress())
             .field("probe", &self.probe.is_some())
             .finish()
     }
@@ -229,6 +233,7 @@ impl Deadline {
                 at: Instant::now().checked_add(budget),
             },
             stopped: Arc::new(AtomicBool::new(false)),
+            event_progress: AtomicBool::new(false),
             probe,
         }
     }
@@ -241,6 +246,7 @@ impl Deadline {
                 at: None,
             },
             stopped: Arc::new(AtomicBool::new(false)),
+            event_progress: AtomicBool::new(false),
             probe: None,
         }
     }
@@ -249,6 +255,15 @@ impl Deadline {
     /// back.
     pub(crate) fn expiry(&self) -> Expiry {
         self.expiry
+    }
+
+    /// A hosted event scan can return the authorized rows it finished.
+    pub(crate) fn retain_event_progress(&self) {
+        self.event_progress.store(true, Ordering::Relaxed);
+    }
+
+    pub(crate) fn has_event_progress(&self) -> bool {
+        self.event_progress.load(Ordering::Relaxed)
     }
 
     /// Waits for `acquire` (a permit). The wait stops at the deadline with

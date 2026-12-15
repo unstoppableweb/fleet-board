@@ -179,6 +179,9 @@ pub(super) struct Seams {
     /// When set, the worker pauses once in its maintenance await, at a pass
     /// where a waiting manual probe can start.
     pub(super) maintenance: Option<Gap>,
+    /// When set, the worker pauses once before it reads the cursor for a late
+    /// probe whose caller still waits.
+    pub(super) late_answer: Option<Gap>,
     /// Sets the shutdown flag after each manual or recovery probe starts.
     pub(super) shutdown_after_probe_start: Option<tokio::sync::watch::Sender<bool>>,
     /// Pauses once before the wait when all manual probe slots are occupied.
@@ -194,7 +197,34 @@ pub(super) struct Seams {
         Option<std::sync::Arc<tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>>,
     pub(super) credential_read: Option<Gap>,
     pub(super) probe_elapsed: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// When set, a manual probe reads this instant as its now, so a deadline
+    /// check does not depend on the time that passed.
+    pub(super) probe_now: Option<tokio::time::Instant>,
+    /// When set, the timeouts of an attempt do not fire: its process runs
+    /// until it ends.
+    pub(super) hold_attempt_timeout: bool,
     pub(super) scheduler: Option<std::sync::Arc<super::tests::SchedulerSeed>>,
+    /// Records each wait delay and wake arm of the scheduler loop.
+    pub(super) waits: Option<tokio::sync::mpsc::UnboundedSender<WaitEvent>>,
+    /// Overrides the maintenance period in milliseconds (default `60_000`).
+    pub(super) maintenance_interval_ms: Option<i64>,
+    /// Overrides the skipped-head wait duration (default 1 s).
+    pub(super) skipped_wait: Option<Duration>,
+}
+
+/// One scheduler wait observation (tests only).
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum WaitEvent {
+    Delay(Duration),
+    Wake(&'static str),
+}
+
+#[cfg(test)]
+pub(super) fn wait_event(event: WaitEvent) {
+    if let Some(waits) = seams().waits {
+        let _ = waits.send(event);
+    }
 }
 
 #[cfg(test)]
@@ -756,6 +786,10 @@ pub(super) async fn run(
     input: Input<'_>,
     timeout: Duration,
 ) -> Result<ProcessOutput, RunError> {
+    #[cfg(test)]
+    if seams().hold_attempt_timeout {
+        return run_until(kind, command, input, std::future::pending()).await;
+    }
     // The deadline is absolute and taken before the spawn:
     // a slow spawn counts against the timeout, so the attempt
     // still ends before the worker's backstop.

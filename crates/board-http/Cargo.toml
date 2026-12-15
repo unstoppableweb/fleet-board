@@ -19,7 +19,7 @@ doctest = false
 # the dev-dependency below enables it, so no release build of `boardd` has
 # a test hold hook.
 [features]
-test-support = []
+test-support = ["board-mcp/test-support"]
 
 [dependencies]
 board-core.workspace = true
@@ -36,6 +36,8 @@ tokio-util.workspace = true
 tokio-stream.workspace = true
 futures.workspace = true
 http.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
@@ -48,9 +50,7 @@ board-blob.workspace = true
 board-store-sqlite = { workspace = true, features = ["test-support"] }
 board-ui = { workspace = true, features = ["test-support"] }
 tempfile.workspace = true
-hyper.workspace = true
 hyper-util.workspace = true
-http-body-util.workspace = true
 
 [lints]
 workspace = true

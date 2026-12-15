@@ -40,11 +40,14 @@ export interface QuestionGroupFormProps {
   asker?: string;
   /** Sends the answers with an idempotency key; resolves once written, throws on a refusal. */
   submit: (answers: WaitAnswer[], key: string) => Promise<void>;
+  /** Keeps the item pane open through the answer and its inline result. */
+  beginWrite?: () => () => void;
   /**
    * Why the form is closed, when the wait was answered, cleared or replaced
    * meanwhile ("Answered by @x"); null while it can be answered.
    */
   closed: Accessor<string | null>;
+  compactClosed?: boolean;
   directory?: MentionDirectory;
   waitingOn?: Accessor<string | undefined>;
   /** Where the draft is kept while the form is closed (`draftKey(item, wait)`): it outlives the form. */
@@ -101,6 +104,7 @@ export default function QuestionGroupForm(p: QuestionGroupFormProps): JSX.Elemen
   /** No group id to send: answering would not be pinned to the questions shown, so it is never sent. */
   const unpinned = (): boolean => p.waitId === undefined;
   const fresh = draftText(p.questions, initialDraft(p.questions));
+  const showFields = (): boolean => !p.compactClosed || closed() === null || draftText(p.questions, draft()) !== fresh;
   // A kept draft (a store key) is the store's, for the page's life: a reload warns (`questions.ts`).
   // A form with no key loses its draft when it closes: it asks before a move or a switch, as an editor does.
   if (p.storeKey === undefined) onCleanup(registerDraft("an answer", () => !sent() && draftText(p.questions, draft()) !== fresh));
@@ -131,6 +135,7 @@ export default function QuestionGroupForm(p: QuestionGroupFormProps): JSX.Elemen
     const key = keys.for(`${p.waitId ?? ""}\n${draftText(p.questions, draft())}`);
     setBusy(true);
     setError(null);
+    const done = p.beginWrite?.();
     p.submit(answers, key).then(
       () => {
         keys.settle();
@@ -149,37 +154,17 @@ export default function QuestionGroupForm(p: QuestionGroupFormProps): JSX.Elemen
         }
         setError(err instanceof Error && err.message !== "" ? redactText(`Could not send the answers: ${err.message}`) : "Could not send the answers.");
       },
-    );
+    ).finally(done);
   };
 
-  return (
-    <form
-      ref={(el) => countEdits((form = el))}
-      class="qg"
-      data-testid={p.testid ?? "question-form"}
-      data-state={closed() !== null ? "closed" : sent() ? "sent" : "open"}
-      aria-busy={busy() ? true : undefined}
-      onSubmit={(e) => {
-        e.preventDefault();
-        send();
-      }}
-      onKeyDown={(e) => {
-        if (e.key !== "Enter" || e.isComposing) return;
-        if (e.ctrlKey || e.metaKey) {
-          e.preventDefault();
-          send();
-          return;
-        }
-        // A plain Enter on an option never sends the group (the browser's implicit submission
-        // would): only Ctrl or Cmd+Enter, or the Submit button, sends (docs/design/forms.md).
-        if (e.target instanceof HTMLInputElement && (e.target.type === "radio" || e.target.type === "checkbox")) e.preventDefault();
-      }}
-    >
+  const fields = (): JSX.Element => (
+    <>
       <p class="qg-lead">
         <Show when={p.asker} fallback={`${questionCount(p.questions.length)} for you`}>
           {(asker) => redactText(`@${asker()} asks you ${questionCount(p.questions.length)}`)}
         </Show>
       </p>
+      {"\n\n"}
       <For each={p.questions}>
         {(q, at) => {
           const name = `${base}-${at()}`;
@@ -202,11 +187,14 @@ export default function QuestionGroupForm(p: QuestionGroupFormProps): JSX.Elemen
               <legend class="qg-legend">
                 {/* The kit Badge's look, from this chunk's own stylesheet (`questions.css`). */}
                 <span class="qg-badge">{redactText(q.header)}</span>
+                {" · "}
                 <span class="qg-count">
                   {at() + 1} of {p.questions.length}
                 </span>
               </legend>
+              {"\n\n"}
               <Markdown text={q.question} class="qg-prompt" testid="question-prompt" />
+              {"\n\n"}
               <Show when={q.context}>
                 {(context) => (
                   <p class="qg-context">
@@ -237,6 +225,7 @@ export default function QuestionGroupForm(p: QuestionGroupFormProps): JSX.Elemen
                   </p>
                 )}
               </Show>
+              {"\n\n"}
               <Show when={options() > 0}>
                 <div class="qg-options" role={q.multi_select === true ? "group" : "radiogroup"} aria-label={redactText(q.header)} onKeyDown={rove}>
                   <For each={q.options}>
@@ -252,13 +241,15 @@ export default function QuestionGroupForm(p: QuestionGroupFormProps): JSX.Elemen
                           <span class="qg-option-label">
                             {redactText(option.label)}
                             <Show when={q.recommended === index()}>
-                              {" "}
+                              {" · "}
                               <span class="qg-badge" data-tone="info">
                                 Recommended
                               </span>
                             </Show>
                           </span>
-                          <Show when={option.description}>{(d) => <span class="qg-option-description">{redactText(d())}</span>}</Show>
+                          {/* Preserve the field boundary in the joined text. */}
+                          <Show when={option.description}>{(d) => <>{"\n\n"}<span class="qg-option-description">{redactText(d())}</span></>}</Show>
+                          {"\n\n"}
                         </span>
                       </label>
                     )}
@@ -290,6 +281,7 @@ export default function QuestionGroupForm(p: QuestionGroupFormProps): JSX.Elemen
                   </p>
                 )}
               </Show>
+              {"\n\n"}
             </fieldset>
           );
         }}
@@ -302,6 +294,7 @@ export default function QuestionGroupForm(p: QuestionGroupFormProps): JSX.Elemen
             {(line) => (
               <li data-testid="question-form-preview-line">
                 <span class="qg-summary-header">{redactText(line.header)}</span> → <span class="qg-summary-detail">{redactText(line.text)}</span>
+                {"\n\n"}
               </li>
             )}
           </For>
@@ -314,13 +307,43 @@ export default function QuestionGroupForm(p: QuestionGroupFormProps): JSX.Elemen
           </p>
         )}
       </Show>
+    </>
+  );
+
+  return (
+    <form
+      ref={(el) => countEdits((form = el))}
+      class="qg"
+      data-testid={p.testid ?? "question-form"}
+      data-state={closed() !== null ? "closed" : sent() ? "sent" : "open"}
+      aria-busy={busy() ? true : undefined}
+      onSubmit={(e) => {
+        e.preventDefault();
+        send();
+      }}
+      onKeyDown={(e) => {
+        if (e.key !== "Enter" || e.isComposing) return;
+        if (e.ctrlKey || e.metaKey) {
+          e.preventDefault();
+          send();
+          return;
+        }
+        // A plain Enter on an option never sends the group (the browser's implicit submission
+        // would): only Ctrl or Cmd+Enter, or the Submit button, sends (docs/design/forms.md).
+        if (e.target instanceof HTMLInputElement && (e.target.type === "radio" || e.target.type === "checkbox")) e.preventDefault();
+      }}
+    >
+      <Show when={showFields()}>{fields()}</Show>
       <div class="qg-actions">
+        {"\n\n"}
         <span class="qg-status" role="status" data-testid="question-form-status">
           {redactText(closed() ?? (unpinned() ? NO_WAIT_ID : sent() ? "Sent. The wait clears when the update arrives." : "Answers all at once · Ctrl+Enter or ⌘+Enter"))}
         </span>
-        <Button type="submit" variant="primary" size="sm" busy={busy()} disabled={sent() || closed() !== null || unpinned()} testid="question-form-submit">
-          {busy() ? "Sending…" : "Submit answers"}
-        </Button>
+        <Show when={showFields()}>
+          <Button type="submit" variant="primary" size="sm" busy={busy()} disabled={sent() || closed() !== null || unpinned()} testid="question-form-submit">
+            {busy() ? "Sending…" : "Submit answers"}
+          </Button>
+        </Show>
       </div>
     </form>
   );

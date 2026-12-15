@@ -85,9 +85,10 @@ tone only for that state; a role like `admin` is `neutral`.
 
 ## Count
 
-- Beside a label (a column header, a tab): plain `--fg-quaternary` text,
-  the real number, proportional figures unless the stream updates it in
-  place.
+- In a column header: plain `--fg-tertiary` text with tabular figures.
+  On the column surface, contrast is 5.61:1 in light and 5.38:1 in dark.
+- Beside a tab label: plain `--fg-quaternary` text, proportional figures
+  unless the stream updates it in place.
 - On an icon (the inbox): a small tabular capsule, capped (`99+`).
   Neutral by default; unread uses the info tone.
 - A count the view knows is partial says so (`50+`, "Ordered among 50

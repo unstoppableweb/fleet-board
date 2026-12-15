@@ -275,7 +275,7 @@ export function readChange(value: unknown): ItemChange | undefined {
       const sides = scalar(readWaiting);
       if (sides.from === undefined && sides.to === undefined) return undefined;
       const answers = readAnswers(v.answers);
-      return { field: "waiting_on", ...sides, ...(str(v.comment) ? { comment: v.comment } : {}), ...(answers && answers.length > 0 ? { answers } : {}) };
+      return { field: "waiting_on", ...sides, ...(str(v.comment) ? { comment: v.comment } : {}), ...(answers && answers.length > 0 ? { answers } : {}), ...(v.target_expired === true ? { targetExpired: true } : {}) };
     }
     case "fields":
       return { field: "fields", set: fieldChanges(v.set), unset: stringMap(v.unset) };
@@ -390,6 +390,8 @@ export function changeRow(change: ItemChange, viewKind: ItemKind = "task"): Part
       return dependentRows(change.added, change.removed)[0] ?? null;
     case "waiting_on": {
       // The question is not part of the row: `describeEvent` gives it as the entry's `question`.
+      // A marker for an expired target: the wait stays, nothing is asked again.
+      if (change.targetExpired) return [text("wait target"), { t: "agent", name: (change.to ?? change.from)?.agent.name ?? "" }, text("expired")];
       if (change.to) return [text("waiting on"), { t: "agent", name: change.to.agent.name }];
       if (change.from) return [text("no longer waiting on"), { t: "agent", name: change.from.agent.name }, text(change.answers !== undefined ? `(answered ${change.answers.length === 1 ? "1 question" : `${change.answers.length} questions`})` : change.comment !== undefined ? "(answered by comment)" : "(cleared)")];
       return null;
@@ -624,7 +626,7 @@ export function describeEvent(event: EventEnvelope, context: DescribeContext, vi
   let question: string | undefined;
   let questions: WaitQuestion[] | undefined;
   for (const change of readChanges(event.data) ?? []) {
-    if (change.field !== "waiting_on" || !change.to) continue;
+    if (change.field !== "waiting_on" || !change.to || change.targetExpired) continue;
     question = change.to.question;
     questions = change.to.questions;
   }
@@ -806,15 +808,24 @@ function cardKey(event: EventEnvelope): string | undefined {
  * changes"), so the change shows once. Pairs from before subscription levels
  * keep the `subscribers_changed` (their `item_updated` is the echo instead).
  */
-export function withoutSubscriberPairs(events: readonly EventEnvelope[]): EventEnvelope[] {
+export function withoutSubscriberPairs(events: readonly EventEnvelope[], reverse = false): EventEnvelope[] {
   const leveled = new Set<string>();
   for (const event of events) {
     if (event.kind !== "item_updated" || !(readChanges(event.data) ?? []).some((c) => c.field === "subscription_level")) continue;
     const key = cardKey(event);
     if (key !== undefined) leveled.add(key);
   }
-  if (leveled.size === 0) return [...events];
-  return events.filter((event) => event.kind !== "subscribers_changed" || !leveled.has(cardKey(event) ?? ""));
+  const out: EventEnvelope[] = [];
+  const keep = (event: EventEnvelope): boolean => leveled.size === 0 || event.kind !== "subscribers_changed" || !leveled.has(cardKey(event) ?? "");
+  if (reverse) {
+    for (let i = events.length - 1; i >= 0; i -= 1) {
+      const event = events[i] as EventEnvelope;
+      if (keep(event)) out.push(event);
+    }
+  } else {
+    for (const event of events) if (keep(event)) out.push(event);
+  }
+  return out;
 }
 
 /**

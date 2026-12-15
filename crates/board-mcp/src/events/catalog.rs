@@ -188,7 +188,14 @@ fn decode<T: serde::de::DeserializeOwned + Default + JsonSchema>(
     match arguments {
         None | Some(Value::Null) => Ok(T::default()),
         Some(value) => serde_path_to_error::deserialize(value).map_err(|error| {
-            super::malformed(schema_path(error.path(), schema_for::<T>().as_value()).as_deref())
+            // A value of the wrong type has an empty path: the position is
+            // `arguments` itself.
+            let field = if error.path().iter().next().is_none() {
+                Some("arguments".to_owned())
+            } else {
+                schema_path(error.path(), schema_for::<T>().as_value())
+            };
+            super::malformed(field.as_deref())
         }),
     }
 }

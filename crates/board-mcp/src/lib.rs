@@ -17,6 +17,8 @@ pub use backend::{
     Backend, InboxWaitFilter, InboxWaitMatch, LogWatch, MissedFlag, TaskCondition, TaskWaitEnd,
     TaskWaitTarget,
 };
+#[cfg(feature = "test-support")]
+pub use events::ManualHeartbeat;
 pub use events::{EVENTS_DRAFT, StreamTiming, event_type_names};
 pub use result::{UNREAD_META_KEY, redact_text, unknown_outcome};
 pub use server::{

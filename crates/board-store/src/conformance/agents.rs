@@ -170,7 +170,10 @@ pub async fn agents_contract(store: Arc<dyn Store>) -> CaseResult {
     }
     assert_eq!(names, vec!["alpha", "builder", "zeta"]);
 
-    let board_ctx = super::context(store.as_ref(), 60_000).await?;
+    let presence_at = Timestamp::now();
+    let at = |offset| Timestamp(presence_at.0 + offset);
+    let after_expiry = at(70_000);
+    let board_ctx = super::context(store.as_ref(), presence_at.0).await?;
     let board = store
         .create_board(&board_ctx, board_input("presence-contract", None)?)
         .await?
@@ -180,7 +183,7 @@ pub async fn agents_contract(store: Arc<dyn Store>) -> CaseResult {
         .actor
         .as_agent()
         .ok_or_else(|| StoreError::Internal("board creator must be an agent".into()))?;
-    store.touch_agent(board_agent.id, Timestamp(60_000)).await?;
+    store.touch_agent(board_agent.id, presence_at).await?;
     let identities = [
         ("presence-a-disabled", [71; 32], None),
         ("presence-b-inactive", [72; 32], None),
@@ -197,7 +200,7 @@ pub async fn agents_contract(store: Arc<dyn Store>) -> CaseResult {
             .register_agent(
                 &WriteCtx {
                     actor: ActorRef::LocalAdmin,
-                    now: Timestamp(60_001),
+                    now: at(1),
                     idempotency: None,
                     surface: None,
                 },
@@ -210,7 +213,7 @@ pub async fn agents_contract(store: Arc<dyn Store>) -> CaseResult {
                 agent: AgentRef::from(&registered.value),
                 token_digest,
             },
-            now: Timestamp(60_001),
+            now: at(1),
             idempotency: None,
             surface: None,
         };
@@ -220,8 +223,8 @@ pub async fn agents_contract(store: Arc<dyn Store>) -> CaseResult {
             .map_err(|error| StoreError::Internal(format!("join {name}: {error}")))?;
         agents.push((registered.value, token_digest));
     }
-    store.touch_agent(agents[2].0.id, Timestamp(60_000)).await?;
-    store.touch_agent(agents[3].0.id, Timestamp(1_000)).await?;
+    store.touch_agent(agents[2].0.id, presence_at).await?;
+    store.touch_agent(agents[3].0.id, at(-59_000)).await?;
     store.disable_agent(&admin(), agents[0].0.id).await?;
     let recent_agents = vec![board_agent.id, agents[2].0.id];
 
@@ -233,7 +236,7 @@ pub async fn agents_contract(store: Arc<dyn Store>) -> CaseResult {
             board: Some(board.id),
             connected_agents: vec![agents[3].0.id],
             recent_agents: recent_agents.clone(),
-            now: Timestamp(130_000),
+            now: after_expiry,
         })
     };
     let mut active_after = None;
@@ -269,7 +272,7 @@ pub async fn agents_contract(store: Arc<dyn Store>) -> CaseResult {
                 board: Some(board.id),
                 connected_agents: vec![agents[3].0.id],
                 recent_agents: recent_agents.clone(),
-                now: Timestamp(130_000),
+                now: after_expiry,
             })
             .await?;
         assert_eq!(
@@ -288,7 +291,7 @@ pub async fn agents_contract(store: Arc<dyn Store>) -> CaseResult {
             board: Some(board.id),
             connected_agents: vec![agents[3].0.id],
             recent_agents: recent_agents.clone(),
-            now: Timestamp(130_000),
+            now: after_expiry,
         })
         .await?;
     assert_eq!(
@@ -341,7 +344,7 @@ pub async fn agents_contract(store: Arc<dyn Store>) -> CaseResult {
                 page: PageRequest::new(Some(1), member_after.clone())?,
                 connected_agents: vec![agents[3].0.id],
                 recent_agents: recent_agents.clone(),
-                now: Timestamp(130_000),
+                now: after_expiry,
                 delivery_reader: crate::DeliveryReader::Nobody,
             })
             .await?;
@@ -373,7 +376,7 @@ pub async fn agents_contract(store: Arc<dyn Store>) -> CaseResult {
             page: PageRequest::first(),
             connected_agents: Vec::new(),
             recent_agents: recent_agents.clone(),
-            now: Timestamp(130_000),
+            now: after_expiry,
             delivery_reader: crate::DeliveryReader::All,
         })
         .await;
@@ -384,11 +387,10 @@ pub async fn agents_contract(store: Arc<dyn Store>) -> CaseResult {
 
     // The `delivery` summary uses the request time
     // (`query.now`), as presence does, never the store's clock. The expiring
-    // agent expires at 120_001: before then it has no channel, after then it
-    // is inactive.
+    // agent has no channel before expiry and is inactive after expiry.
     for (now, state) in [
-        (100_000, board_core::ReachState::NoChannel),
-        (130_000, board_core::ReachState::Inactive),
+        (at(40_000), board_core::ReachState::NoChannel),
+        (after_expiry, board_core::ReachState::Inactive),
     ] {
         let members = store
             .list_members_with_presence(MemberListQuery {
@@ -396,7 +398,7 @@ pub async fn agents_contract(store: Arc<dyn Store>) -> CaseResult {
                 page: PageRequest::new(Some(50), None)?,
                 connected_agents: Vec::new(),
                 recent_agents: Vec::new(),
-                now: Timestamp(now),
+                now,
                 delivery_reader: crate::DeliveryReader::All,
             })
             .await?;
@@ -406,14 +408,16 @@ pub async fn agents_contract(store: Arc<dyn Store>) -> CaseResult {
             .find(|member| member.agent.id == agents[4].0.id)
             .and_then(|member| member.delivery)
             .ok_or_else(|| StoreError::Internal("summary missing for All".into()))?;
-        assert_eq!(delivery.state, state, "delivery state at {now}");
+        assert_eq!(delivery.state, state, "delivery state at {now:?}");
     }
     Ok(())
 }
 
 /// Delegate metadata, event attribution and expiry cleanup are store-atomic.
 pub async fn delegate_expiry_contract(store: Arc<dyn Store>) -> CaseResult {
-    let now = 100;
+    // Writes check credential expiry at the later of `now` and the store
+    // clock. The case starts at the current time.
+    let now = Timestamp::now().0;
     let admin = WriteCtx {
         actor: ActorRef::LocalAdmin,
         now: Timestamp(now),
@@ -706,6 +710,378 @@ pub async fn delegate_expiry_contract(store: Arc<dyn Store>) -> CaseResult {
     Ok(())
 }
 
+/// Fixture for the write-time eligibility contract. A controlled clock
+/// advances independently of the request timestamps.
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct WriteTimeExpiryCase {
+    store: Arc<dyn Store>,
+    clock: Option<Arc<std::sync::atomic::AtomicI64>>,
+}
+
+impl From<Arc<dyn Store>> for WriteTimeExpiryCase {
+    fn from(store: Arc<dyn Store>) -> Self {
+        Self { store, clock: None }
+    }
+}
+
+impl From<(Arc<dyn Store>, Arc<std::sync::atomic::AtomicI64>)> for WriteTimeExpiryCase {
+    fn from((store, clock): (Arc<dyn Store>, Arc<std::sync::atomic::AtomicI64>)) -> Self {
+        Self {
+            store,
+            clock: Some(clock),
+        }
+    }
+}
+
+/// Checks credential expiry, admin eligibility, member adds and delegate
+/// parents. A controlled clock checks the write time with stale requests.
+/// The sweep hands an expired sole admin's role to an active member.
+pub async fn write_time_expiry_contract(fixture: impl Into<WriteTimeExpiryCase>) -> CaseResult {
+    use std::sync::atomic::Ordering;
+
+    use board_core::{BoardRef, BoardRole, input::BoardPatch};
+
+    use crate::write_scope::{Target, run as scoped};
+
+    let WriteTimeExpiryCase { store, clock } = fixture.into();
+    let mut start = Timestamp::now();
+    if let Some(clock) = &clock {
+        start.0 += 60_000;
+        clock.store(start.0, Ordering::Relaxed);
+    }
+    let mut owner = context_as(store.as_ref(), "write-time-owner", start.0).await?;
+    let member = context_as(store.as_ref(), "write-time-member", start.0).await?;
+    let owner_id = owner.actor.id().ok_or(StoreError::Unauthorized)?;
+    let member_id = member.actor.id().ok_or(StoreError::Unauthorized)?;
+    let mut local = WriteCtx {
+        actor: ActorRef::LocalAdmin,
+        now: start,
+        idempotency: None,
+        surface: None,
+    };
+    let mut input = new_agent("write-time-delegate")?;
+    input.parent = Some(AgentLookup::Id(owner_id));
+    input.ttl_secs = Some(600);
+    let digest = TokenDigest::new([67; 32]);
+    let delegate = store.register_agent(&local, input, digest).await?.value;
+    let expires_at = delegate
+        .expires_at
+        .ok_or_else(|| StoreError::Internal("delegate expiry missing".into()))?;
+    let mut delegate_ctx = WriteCtx {
+        actor: ActorRef::Agent {
+            agent: AgentRef::from(&delegate),
+            token_digest: digest,
+        },
+        ..local.clone()
+    };
+    // The owner has the delegate as a backup admin. The delegate is the
+    // only admin of the board it creates.
+    let shared = store
+        .create_board(&owner, board_input("write-time-shared", None)?)
+        .await?
+        .value
+        .board
+        .id;
+    store
+        .add_member(
+            &owner,
+            shared,
+            AgentLookup::Id(delegate.id),
+            Some(BoardRole::Admin),
+        )
+        .await?;
+    let handoff = store
+        .create_board(&delegate_ctx, board_input("write-time-handoff", None)?)
+        .await?
+        .value
+        .board
+        .id;
+    store.join_board(&member, handoff).await?;
+    let third = store
+        .create_board(&owner, board_input("write-time-third", None)?)
+        .await?
+        .value
+        .board
+        .id;
+    let keyed = WriteCtx {
+        idempotency: Some(Idempotency {
+            key: IdempotencyKey::parse("write-time-replay")?,
+            method: "update_board".into(),
+            fingerprint: Fingerprint::from_bytes([69; 32]),
+        }),
+        ..delegate_ctx.clone()
+    };
+    store.set_admin_grants_only(true);
+    let target = || Target::Board(BoardRef::Id(handoff));
+    scoped(
+        delegate.id,
+        "update_board",
+        target(),
+        store.update_board(&keyed, handoff, BoardPatch::default()),
+    )
+    .await?;
+    let lookup = |ctx| {
+        scoped(
+            delegate.id,
+            "update_board",
+            target(),
+            store.lookup_scoped_idempotency(ctx),
+        )
+    };
+    assert!(lookup(&keyed).await?.is_some());
+    let future = WriteCtx {
+        now: expires_at,
+        ..keyed.clone()
+    };
+    assert!(matches!(
+        lookup(&future).await,
+        Err(StoreError::Unauthorized)
+    ));
+    if let Some(clock) = clock {
+        clock.store(expires_at.0, Ordering::Relaxed);
+        let expired = lookup(&keyed).await;
+        assert!(
+            matches!(expired, Err(StoreError::Unauthorized)),
+            "scoped replay checks the store clock"
+        );
+    } else {
+        local.now = expires_at;
+        owner.now = expires_at;
+        delegate_ctx.now = expires_at;
+    }
+    store.set_admin_grants_only(false);
+
+    let before = store.head().await?;
+    let shared_members = store.list_members(shared, PageRequest::first()).await?;
+    let handoff_members = store.list_members(handoff, PageRequest::first()).await?;
+    let late = store
+        .update_agent(
+            &delegate_ctx,
+            delegate.id,
+            AgentPatch {
+                display_name: Some(Some("too late".to_owned())),
+                ..AgentPatch::default()
+            },
+        )
+        .await;
+    assert!(
+        matches!(late, Err(StoreError::Unauthorized)),
+        "a delegate write after its expiry: {late:?}"
+    );
+    let demoted = store
+        .set_member_role(&owner, shared, AgentLookup::Id(owner_id), BoardRole::Member)
+        .await;
+    assert!(
+        matches!(&demoted, Err(StoreError::Conflict(ConflictReason::LastAdmin { board })) if *board == shared),
+        "an expired backup admin is not an active admin: {demoted:?}"
+    );
+    let removed = store
+        .remove_member(&local, handoff, AgentLookup::Id(delegate.id), false)
+        .await;
+    assert!(
+        matches!(&removed, Err(StoreError::Conflict(ConflictReason::LastAdmin { board })) if *board == handoff),
+        "an expired sole admin keeps its role until the sweep: {removed:?}"
+    );
+    let demoted = store
+        .set_member_role(
+            &local,
+            handoff,
+            AgentLookup::Id(delegate.id),
+            BoardRole::Member,
+        )
+        .await;
+    assert!(
+        matches!(&demoted, Err(StoreError::Conflict(ConflictReason::LastAdmin { board })) if *board == handoff),
+        "an expired sole admin keeps its role until the sweep: {demoted:?}"
+    );
+    let added = store
+        .add_member(&owner, third, AgentLookup::Id(delegate.id), None)
+        .await;
+    assert!(
+        matches!(added, Err(StoreError::Invalid(_))),
+        "an expired agent is not added: {added:?}"
+    );
+    let mut child = new_agent("write-time-child")?;
+    child.parent = Some(AgentLookup::Id(delegate.id));
+    child.ttl_secs = Some(60);
+    let registered = store
+        .register_agent(&local, child, TokenDigest::new([68; 32]))
+        .await;
+    assert!(
+        matches!(registered, Err(StoreError::Invalid(_))),
+        "an expired agent is not a parent: {registered:?}"
+    );
+    assert_eq!(
+        store.head().await?,
+        before,
+        "refused writes append no event"
+    );
+    assert_eq!(
+        store.list_members(shared, PageRequest::first()).await?,
+        shared_members
+    );
+    assert_eq!(
+        store.list_members(handoff, PageRequest::first()).await?,
+        handoff_members
+    );
+
+    let swept = store
+        .expire_agents(
+            &WriteCtx {
+                now: expires_at,
+                ..local
+            },
+            10,
+        )
+        .await?;
+    assert!(swept.value.contains(&delegate.id));
+    let handoff_roles = store
+        .list_members(handoff, PageRequest::first())
+        .await?
+        .items
+        .iter()
+        .map(|row| (row.agent.id, row.role))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        handoff_roles,
+        vec![(member_id, BoardRole::Admin)],
+        "the sweep hands the sole admin role to the active member"
+    );
+    Ok(())
+}
+
+/// A member resolves a board by id, slug or alias and lists the agents of
+/// the board, and each read checks the membership in its own snapshot. For
+/// a caller with no membership the board is not found.
+pub async fn member_board_reads_contract(store: Arc<dyn Store>) -> CaseResult {
+    use board_core::{BoardPatch, BoardRef};
+
+    let owner = context_as(store.as_ref(), "reads-owner", 1).await?;
+    let member = context_as(store.as_ref(), "reads-member", 2).await?;
+    let outsider = context_as(store.as_ref(), "reads-outsider", 3).await?;
+    let owner_id = owner.actor.id().ok_or(StoreError::Unauthorized)?;
+    let member_id = member.actor.id().ok_or(StoreError::Unauthorized)?;
+    let outsider_id = outsider.actor.id().ok_or(StoreError::Unauthorized)?;
+    let board = store
+        .create_board(&owner, board_input("reads-first", None)?)
+        .await?
+        .value
+        .board
+        .id;
+    store
+        .update_board(
+            &owner,
+            board,
+            BoardPatch {
+                slug: Some("reads-board".parse()?),
+                ..BoardPatch::default()
+            },
+        )
+        .await?;
+    store.join_board(&member, board).await?;
+    let mut delegate = new_agent("reads-delegate")?;
+    delegate.parent = Some(AgentLookup::Id(owner_id));
+    let delegate = store
+        .register_agent(&admin(), delegate, TokenDigest::new([69; 32]))
+        .await?
+        .value;
+    store
+        .add_member(&owner, board, AgentLookup::Id(delegate.id), None)
+        .await?;
+
+    let references: [BoardRef; 3] = [
+        BoardRef::Id(board),
+        "reads-board".parse()?,
+        "reads-first".parse()?,
+    ];
+    for reference in &references {
+        assert_eq!(
+            store.resolve_board_for_member(reference, member_id).await?,
+            board
+        );
+        assert!(matches!(
+            store.resolve_board_for_member(reference, outsider_id).await,
+            Err(StoreError::NotFound { what: "board" })
+        ));
+    }
+    assert!(matches!(
+        store
+            .resolve_board_for_member(&"reads-unknown".parse()?, member_id)
+            .await,
+        Err(StoreError::NotFound { what: "board" })
+    ));
+
+    let query =
+        |parent: Option<AgentLookup>, after: Option<board_core::PageToken>| AgentListQuery {
+            page: PageRequest { limit: 2, after },
+            parent,
+            presence: None,
+            board: Some(board),
+            connected_agents: Vec::new(),
+            recent_agents: Vec::new(),
+            now: Timestamp(4),
+        };
+    let names = |page: &board_core::Page<board_core::Agent>| {
+        page.items
+            .iter()
+            .map(|agent| agent.name.as_str().to_owned())
+            .collect::<Vec<_>>()
+    };
+    let first = store
+        .list_agents_filtered_scoped(query(None, None), Some(member_id))
+        .await?;
+    assert_eq!(names(&first), ["reads-delegate", "reads-member"]);
+    let next = first
+        .next
+        .clone()
+        .ok_or_else(|| StoreError::Internal("the agent page has no next page".into()))?;
+    let second = store
+        .list_agents_filtered_scoped(query(None, Some(next)), Some(member_id))
+        .await?;
+    assert_eq!(names(&second), ["reads-owner"]);
+    assert!(second.next.is_none());
+    let delegates = store
+        .list_agents_filtered_scoped(
+            query(Some(AgentLookup::Id(owner_id)), None),
+            Some(member_id),
+        )
+        .await?;
+    assert_eq!(names(&delegates), ["reads-delegate"]);
+    assert!(matches!(
+        store
+            .list_agents_filtered_scoped(query(None, None), Some(outsider_id))
+            .await,
+        Err(StoreError::NotFound { what: "board" })
+    ));
+    assert_eq!(
+        names(
+            &store
+                .list_agents_filtered_scoped(query(None, None), None)
+                .await?
+        ),
+        names(&first)
+    );
+
+    // A removed member reads the board as not found.
+    store
+        .remove_member(&owner, board, AgentLookup::Id(member_id), false)
+        .await?;
+    assert!(matches!(
+        store
+            .resolve_board_for_member(&BoardRef::Id(board), member_id)
+            .await,
+        Err(StoreError::NotFound { what: "board" })
+    ));
+    assert!(matches!(
+        store
+            .list_agents_filtered_scoped(query(None, None), Some(member_id))
+            .await,
+        Err(StoreError::NotFound { what: "board" })
+    ));
+    Ok(())
+}
+
 /// An idempotency key belongs to its agent, and board projections preserve identity.
 pub async fn identity_attribution_contract(store: Arc<dyn Store>) -> CaseResult {
     let a = context(store.as_ref(), 10).await?;
@@ -785,6 +1161,7 @@ pub async fn identity_attribution_contract(store: Arc<dyn Store>) -> CaseResult 
             &EventFilter {
                 boards: vec![p1.value.board.id],
                 item: None,
+                member: None,
             },
             500,
         )
@@ -985,6 +1362,15 @@ pub async fn list_boards_member_filter_contract(store: Arc<dyn Store>) -> CaseRe
 /// (the local administrator, or an agent that shares a board with the
 /// member), and the plain member list carries none.
 pub async fn agents_sharing_a_board_contract(store: Arc<dyn Store>) -> CaseResult {
+    exercise_shared_board_members(store, true).await
+}
+
+/// Board sharing and summary visibility for members without delivery channels.
+pub async fn shared_board_members_contract(store: Arc<dyn Store>) -> CaseResult {
+    exercise_shared_board_members(store, false).await
+}
+
+async fn exercise_shared_board_members(store: Arc<dyn Store>, with_channel: bool) -> CaseResult {
     use crate::DeliveryReader;
     use board_core::{DeliveryReach, ReachState};
     use std::collections::HashSet;
@@ -1070,34 +1456,40 @@ pub async fn agents_sharing_a_board_contract(store: Arc<dyn Store>) -> CaseResul
         HashSet::from([second_id])
     );
 
-    // Member lists carry the summary of each member's channels.
-    store
-        .update_agent(
-            &admin(),
-            second_id,
-            AgentPatch {
-                delivery_channels: Some(vec![board_core::DeliveryChannelRegistration::Exec {
-                    argv: vec!["/unused/share-relay".to_owned()],
-                    cwd: None,
-                    timeout_secs: 30,
-                    env: vec![],
-                    content: board_core::DeliveryContent::Notice,
-                    escalate_to: None,
-                }]),
-                ..AgentPatch::default()
-            },
-        )
-        .await?;
+    if with_channel {
+        // Member lists carry the summary of each member's channels.
+        store
+            .update_agent(
+                &admin(),
+                second_id,
+                AgentPatch {
+                    delivery_channels: Some(vec![board_core::DeliveryChannelRegistration::Exec {
+                        argv: vec!["/unused/share-relay".to_owned()],
+                        cwd: None,
+                        timeout_secs: 30,
+                        env: vec![],
+                        content: board_core::DeliveryContent::Notice,
+                        escalate_to: None,
+                    }]),
+                    ..AgentPatch::default()
+                },
+            )
+            .await?;
+    }
     let no_channel = Some(DeliveryReach {
         reachable: false,
         state: ReachState::NoChannel,
         last: None,
     });
-    let healthy = Some(DeliveryReach {
-        reachable: true,
-        state: ReachState::Ok,
-        last: None,
-    });
+    let peer_reach = if with_channel {
+        Some(DeliveryReach {
+            reachable: true,
+            state: ReachState::Ok,
+            last: None,
+        })
+    } else {
+        no_channel
+    };
     // The plain member list has no reader, so no member has a summary.
     let members = store
         .list_members(second.board.id, PageRequest::first())
@@ -1106,8 +1498,7 @@ pub async fn agents_sharing_a_board_contract(store: Arc<dyn Store>) -> CaseResul
     assert_eq!(members.len(), 2);
     assert!(members.iter().all(|member| member.delivery.is_none()));
 
-    // The second board has the caller (no channel) and the second peer (a
-    // healthy channel). Each member's summary as `reader` reads the page.
+    // Each member's summary as `reader` reads the page.
     let second_board = second.board.id;
     let summaries = |reader: DeliveryReader| {
         let store = Arc::clone(&store);
@@ -1134,13 +1525,16 @@ pub async fn agents_sharing_a_board_contract(store: Arc<dyn Store>) -> CaseResul
         }
     };
     // The local administrator reads every member's summary.
-    assert_eq!(summaries(DeliveryReader::All).await?, (no_channel, healthy));
+    assert_eq!(
+        summaries(DeliveryReader::All).await?,
+        (no_channel, peer_reach)
+    );
     // No reader: none.
     assert_eq!(summaries(DeliveryReader::Nobody).await?, (None, None));
     // A member of the board reads every member's summary.
     assert_eq!(
         summaries(DeliveryReader::SharedWith(caller_id)).await?,
-        (no_channel, healthy)
+        (no_channel, peer_reach)
     );
     // A reader that is not a member of the board, and shares no board with
     // either member, reads none (the first peer left the only board it

@@ -13,6 +13,8 @@
 
 use std::{cell::Cell, future::Future};
 
+use board_core::Seq;
+
 tokio::task_local! {
     static NOTE: Cell<CommitNote>;
 }
@@ -22,6 +24,7 @@ tokio::task_local! {
 pub struct CommitNote {
     expected: Option<u64>,
     gap: bool,
+    seq: Option<Seq>,
 }
 
 impl CommitNote {
@@ -31,6 +34,14 @@ impl CommitNote {
     #[must_use]
     pub const fn expected(self) -> Option<u64> {
         if self.gap { None } else { self.expected }
+    }
+
+    /// The event seq of the scope's last commit, which a read watch of the
+    /// request leaves out ([`crate::ReadWatch::is_open_for`]); `None` with
+    /// a gap.
+    #[must_use]
+    pub const fn seq(self) -> Option<Seq> {
+        if self.gap { None } else { self.seq }
     }
 
     /// The note after one more commit at `generation`; `raised` tells
@@ -63,5 +74,15 @@ pub async fn scope<F: Future>(future: F) -> (F::Output, CommitNote) {
 /// (`raised`: the commit raised the generation). Outside a scope it does
 /// nothing.
 pub fn record(generation: u64, raised: bool) {
-    let _ = NOTE.try_with(|note| note.set(note.get().recorded(generation, raised)));
+    record_at(generation, raised, None);
+}
+
+/// [`record`] with `seq`, the event seq of the commit's last event.
+pub fn record_at(generation: u64, raised: bool, seq: Option<Seq>) {
+    let _ = NOTE.try_with(|note| {
+        note.set(CommitNote {
+            seq,
+            ..note.get().recorded(generation, raised)
+        });
+    });
 }

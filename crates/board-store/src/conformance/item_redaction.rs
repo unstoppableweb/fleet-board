@@ -595,7 +595,7 @@ pub async fn item_delete_redaction_contract(store: Arc<dyn Store>) -> CaseResult
 /// file that only the deleted items used, owned by that delete; a file that
 /// a remaining item also uses stays.
 pub async fn delete_blob_erasure_contract(store: Arc<dyn Store>) -> CaseResult {
-    use super::attachments::attachment_input;
+    use super::attachments::{attachment_input, fixture_blob_digest};
     use crate::{BlobErasure, ErasureSource};
 
     let admin = context_as(store.as_ref(), "delete-erasure-admin", 100).await?;
@@ -633,7 +633,9 @@ pub async fn delete_blob_erasure_contract(store: Arc<dyn Store>) -> CaseResult {
     let [deleted, with_board, kept] = items.as_slice() else {
         return Err(StoreError::Invalid("three items expected".into()));
     };
-    for (item, key) in [
+    let item_key = fixture_blob_digest("item-delete-exclusive", 3)?.key;
+    let board_key = fixture_blob_digest("board-delete-exclusive", 3)?.key;
+    for (item, label) in [
         (deleted.id, "item-delete-exclusive"),
         (deleted.id, "delete-shared"),
         (with_board.id, "board-delete-exclusive"),
@@ -643,7 +645,7 @@ pub async fn delete_blob_erasure_contract(store: Arc<dyn Store>) -> CaseResult {
         store
             .add_attachment(
                 &admin,
-                attachment_input(item, None, key, "file.bin", 3, u64::MAX, None)?,
+                attachment_input(item, None, label, "file.bin", 3, u64::MAX, None)?,
             )
             .await?;
     }
@@ -665,51 +667,30 @@ pub async fn delete_blob_erasure_contract(store: Arc<dyn Store>) -> CaseResult {
             .delete_attachment(&admin, added.value.id, None)
             .await?;
     }
-    let owned = |keys: &[&str]| keys.iter().map(|key| (*key).to_owned()).collect::<Vec<_>>();
-    let item_keys = owned(&["item-delete-earlier", "item-delete-exclusive"]);
-    let board_keys = owned(&["board-delete-earlier", "board-delete-exclusive"]);
+    let board_pending = fixture_blob_digest("board-delete-earlier", 3)?.key;
+    let mut item_keys = vec![fixture_blob_digest("item-delete-earlier", 3)?.key, item_key];
+    let mut board_keys = vec![board_pending.clone(), board_key.clone()];
+    item_keys.sort_unstable();
+    board_keys.sort_unstable();
+    let item_source = ErasureSource::Item(deleted.id);
+    let board_source = ErasureSource::Board(board.id);
 
     store
         .delete_item(&admin, deleted.id, false, false, Precondition::default())
         .await?;
-    assert_eq!(
-        store.pending_blob_erasures().await?,
-        owned(&[
-            "board-delete-earlier",
-            "item-delete-earlier",
-            "item-delete-exclusive"
-        ])
-    );
-    assert_eq!(
-        store
-            .delete_blob_erasures(ErasureSource::Item(deleted.id))
-            .await?,
-        item_keys
-    );
+    let mut expected = item_keys.clone();
+    expected.push(board_pending);
+    expected.sort_unstable();
+    assert_eq!(store.pending_blob_erasures().await?, expected);
+    assert_eq!(store.delete_blob_erasures(item_source).await?, item_keys);
 
     store.delete_board(&admin, board.id).await?;
-    assert_eq!(
-        store.pending_blob_erasures().await?,
-        owned(&[
-            "board-delete-earlier",
-            "board-delete-exclusive",
-            "item-delete-earlier",
-            "item-delete-exclusive"
-        ])
-    );
+    expected.push(board_key);
+    expected.sort_unstable();
+    assert_eq!(store.pending_blob_erasures().await?, expected);
     // The board delete does not own files from the earlier item delete.
-    assert_eq!(
-        store
-            .delete_blob_erasures(ErasureSource::Board(board.id))
-            .await?,
-        board_keys
-    );
-    assert_eq!(
-        store
-            .delete_blob_erasures(ErasureSource::Item(deleted.id))
-            .await?,
-        item_keys
-    );
+    assert_eq!(store.delete_blob_erasures(board_source).await?, board_keys);
+    assert_eq!(store.delete_blob_erasures(item_source).await?, item_keys);
     store
         .finish_blob_erasures(
             item_keys
@@ -720,10 +701,7 @@ pub async fn delete_blob_erasure_contract(store: Arc<dyn Store>) -> CaseResult {
         )
         .await?;
     assert_eq!(store.pending_blob_erasures().await?, Vec::<String>::new());
-    for source in [
-        ErasureSource::Item(deleted.id),
-        ErasureSource::Board(board.id),
-    ] {
+    for source in [item_source, board_source] {
         assert_eq!(
             store.delete_blob_erasures(source).await?,
             Vec::<String>::new()

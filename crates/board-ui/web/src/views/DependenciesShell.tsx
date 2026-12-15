@@ -85,6 +85,7 @@ export function DependenciesShell(p: Props): JSX.Element {
         track={p.track}
         write={p.write}
         slug={p.slug}
+        addressBoard={p.addressBoard}
         boardId={p.boardId}
         number={p.number}
         crossBoard={p.crossBoard}

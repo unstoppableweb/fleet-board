@@ -1,0 +1,43 @@
+{
+  "appended": {
+    "cursor": "<cursor>",
+    "id": "wpg_0",
+    "replayed": false,
+    "revision": 3
+  },
+  "created": {
+    "cursor": "<cursor>",
+    "id": "wpg_0",
+    "replayed": false,
+    "revision": 1
+  },
+  "list": {
+    "cursor": "<cursor>",
+    "items": [
+      {
+        "id": "wpg_0",
+        "path": "Notes/café 100%.md",
+        "revision": 3
+      }
+    ],
+    "next": "<token>"
+  },
+  "read": {
+    "id": "wpg_0",
+    "markdown": "# Release\r\nDone\ttext",
+    "path": "Notes/café 100%.md",
+    "revision": 3
+  },
+  "replayed": {
+    "cursor": "<cursor>",
+    "id": "wpg_0",
+    "replayed": true,
+    "revision": 3
+  },
+  "updated": {
+    "cursor": "<cursor>",
+    "id": "wpg_0",
+    "replayed": false,
+    "revision": 2
+  }
+}

@@ -84,13 +84,14 @@ export function WaitingShell(p: Props): JSX.Element {
         controller={p.controller}
         track={p.track}
         write={p.write}
+        beginWrite={p.beginWrite}
         agents={p.agents}
         self={p.self}
         account={p.account}
         now={p.now}
         directory={p.directory}
         openAttachment={p.openAttachment}
-        attach={p.attach}
+        features={p.features}
         startAsking={asked()}
       />
     </Show>

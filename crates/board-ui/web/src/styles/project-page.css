@@ -4,7 +4,7 @@
    the Activity and Tasks tabs at the lane's width. Colors are tokens; the
    burndown's geometry is its SVG attributes. */
 
-@media (max-width: 900px) {
+@container (max-width: 900px) {
   .item-page .project-page .page-grid {
     grid-template-areas:
       "top"
@@ -29,8 +29,24 @@
   display: none;
 }
 
-.project-panel > .item-section > .comment-form {
-  margin-bottom: var(--space-group);
+/* Reserve the Jump to newest slot while the list overflows so showing or hiding it never shifts rows below. */
+.activity-jump-slot {
+  display: inline-flex;
+  flex: none;
+}
+
+.activity-jump-slot[inert] {
+  visibility: hidden;
+}
+
+.project-panel .activity-item {
+  scroll-margin-bottom: var(--space-inline);
+}
+
+.project-panel .activity-item:focus {
+  outline: 2px solid var(--line-focus);
+  outline-offset: 2px;
+  border-radius: var(--radius-sm);
 }
 
 .project-panel .activity-item > a {
