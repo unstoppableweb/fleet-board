@@ -1602,7 +1602,11 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         level: board_core::SubscriptionLevel,
         pre: Precondition,
     ) -> Result<Written<ItemCard>, StoreError>;
-    /// Sets or replaces the agent and question an item is waiting on.
+    /// Sets a single wait. SQLite lets the asker replace their sole active
+    /// wait, including a change to a different recipient. An active wait by
+    /// another asker gives `WaitExists`; several active waits by the caller
+    /// alone give `AmbiguousWait`. PostgreSQL replaces the active wait
+    /// regardless of the asker.
     async fn set_waiting(
         &self,
         ctx: &WriteCtx,
@@ -1651,14 +1655,19 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
             "multi-wait clear is not supported by this store".into(),
         ))
     }
-    /// Brings the latest cleared wait of an item back as its active wait
-    /// (feature `wait.reactivate`): the same `wait_id`, questions and asker,
-    /// and `waiting_since` is now. One `item_updated` event records it.
-    /// An item that already has that wait active is a no-op that returns the
-    /// card and writes nothing. With `expected`, only that wait is
-    /// re-activated. Only the asker or a local administrator can reactivate
-    /// a withdrawal. Any other case (another wait, an answered wait, no
-    /// wait, a duplicate item) is `Conflict(WaitCleared)` and writes nothing.
+    /// Reactivates an eligible wait (`wait.reactivate`) with the same
+    /// `wait_id`, questions and asker. Sets `waiting_since` to the write
+    /// time and emits one `item_updated` event. Selecting an active ID is
+    /// a no-op. Without `expected`, a sole active wait is a no-op and several
+    /// give `AmbiguousWait`. If none is active, select the latest visible end.
+    /// Only the asker or a local administrator can reactivate a withdrawal.
+    /// A missing or ineligible wait or a duplicate item gives `WaitCleared`.
+    ///
+    /// For an eligible end, SQLite returns `WaitExists` if the same recipient
+    /// has an active wait.
+    /// Waits for other recipients can coexist up to 32 active waits per item;
+    /// another gives `TooManyWaits`. PostgreSQL returns `WaitCleared` if
+    /// `expected` differs from the active ID.
     async fn reactivate_wait(
         &self,
         ctx: &WriteCtx,
@@ -1666,6 +1675,10 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         expected: Option<board_core::WaitId>,
         pre: Precondition,
     ) -> Result<Written<ItemCard>, StoreError>;
+    /// Single-wait form of [`Self::reactivate_wait`]. SQLite returns
+    /// `WaitExists` if any active wait would coexist with the selected
+    /// eligible end, even for a different recipient. PostgreSQL uses the
+    /// default delegation and returns `WaitCleared` for a different active ID.
     async fn reactivate_wait_single(
         &self,
         ctx: &WriteCtx,
