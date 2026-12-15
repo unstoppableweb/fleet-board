@@ -1615,7 +1615,8 @@ impl Board {
             result => result,
         };
         if is_mutating {
-            if result.is_ok()
+            if let Ok(value) = &result
+                && value.get("replayed").and_then(Value::as_bool) != Some(true)
                 && let Some(session) = ctx.stored_client_session()
                 && let ActorRef::Agent { agent, .. } = &ctx.actor
             {

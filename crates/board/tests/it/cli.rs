@@ -10156,13 +10156,34 @@ fn fleet_session_id_records_client_session_and_logs_mismatch() -> Result<()> {
         0,
         &[("FLEET_SESSION_ID", "ses_actual_2")],
     )?;
+    let create = [
+        "--json",
+        "task",
+        "create",
+        "-b",
+        "sess",
+        "session check",
+        "--key",
+        "session-task",
+    ];
     let task_out = board.cli().with_identity_env(
-        &["--json", "task", "create", "-b", "sess", "session check"],
+        &create,
         None,
         Some(&token),
         0,
         &[("FLEET_SESSION_ID", "ses_actual_2")],
     )?;
+    let retry = board.cli().with_identity_env(
+        &create,
+        None,
+        Some(&token),
+        0,
+        &[("FLEET_SESSION_ID", "ses_retry_3")],
+    )?;
+    assert_eq!(
+        serde_json::from_slice::<Value>(&retry.stdout)?["replayed"],
+        true
+    );
     let task_id = serde_json::from_slice::<Value>(&task_out.stdout)?["item"]["id"]
         .as_str()
         .context("task id")?
@@ -10246,6 +10267,7 @@ fn fleet_session_id_records_client_session_and_logs_mismatch() -> Result<()> {
         .filter(|line| line.contains("actor.session_mismatch"))
     {
         assert!(line.contains(agent_id), "missing agent id");
+        assert!(!line.contains("ses_retry_3"), "unexpected replay warning");
         assert!(!line.contains("session-fixture"), "unexpected agent name");
     }
     assert!(log.lines().any(|line| {
