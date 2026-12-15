@@ -410,8 +410,14 @@ pub(crate) fn backfill_item_waits(conn: &Connection) -> Result<()> {
         .optional()
         .map_err(db::error)?
     {
-        let mut card: ItemCard = db::decode(&card_json)?;
-        let mut detail: ItemDetail = db::decode(&data_json)?;
+        let item_id: ItemId = id_s.parse().map_err(db::invalid)?;
+        let invalid = |column: &str| {
+            board_store::StoreError::Internal(format!(
+                "cannot decode items.{column} for item {item_id} during wait migration"
+            ))
+        };
+        let mut card: ItemCard = db::decode(&card_json).map_err(|_| invalid("card"))?;
+        let mut detail: ItemDetail = db::decode(&data_json).map_err(|_| invalid("data"))?;
         let agent = match card.waiting_on.clone() {
             Some(a) => a,
             None => match agent_ref_by_id(conn, &on_s)? {
@@ -447,7 +453,7 @@ pub(crate) fn backfill_item_waits(conn: &Connection) -> Result<()> {
             .unwrap_or(false);
         let row = WaitRow {
             wait_id: card.wait_id.unwrap_or_default(),
-            item_id: id_s.parse().map_err(db::invalid)?,
+            item_id,
             board_id: board_s.parse().map_err(db::invalid)?,
             agent_id: agent.id,
             asker_id: asker.as_ref().map(|a| a.id),

@@ -21220,6 +21220,33 @@ async fn item_waits_upgrade_preserves_waits_store_id_and_history() -> TestResult
         assert_eq!(source.waiting_questions, card.waiting_questions);
         sources.push((source, card.waits[0].clone()));
     }
+    let last: String = fixture.query_row(
+        "SELECT max(id) FROM items WHERE waiting_on IS NOT NULL",
+        [],
+        |row| row.get(0),
+    )?;
+    for column in ["card", "data"] {
+        let original: String = fixture.query_row(
+            &format!("SELECT {column} FROM items WHERE id=?"),
+            [&last],
+            |row| row.get(0),
+        )?;
+        let update = format!("UPDATE items SET {column}=? WHERE id=?");
+        fixture.execute(&update, [r#""fixture payload""#, &last])?;
+        let expected =
+            format!("cannot decode items.{column} for item {last} during wait migration");
+        assert!(
+            matches!(SqliteStore::open(&path), Err(StoreError::Internal(message)) if message == expected)
+        );
+        let rolled_back: bool = fixture.query_row(
+            "SELECT user_version=45 AND NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='item_waits') \
+             AND NOT EXISTS(SELECT 1 FROM items WHERE json_extract(card,'$.waits') IS NOT NULL \
+             OR json_extract(data,'$.waits') IS NOT NULL) FROM pragma_user_version",
+            [], |row| row.get(0),
+        )?;
+        assert!(rolled_back);
+        fixture.execute(&update, [&original, &last])?;
+    }
     let upgraded = SqliteStore::open(&path)?;
     assert_eq!(upgraded.store_id(), store_id);
     assert_eq!(upgraded.head().await?, head);
