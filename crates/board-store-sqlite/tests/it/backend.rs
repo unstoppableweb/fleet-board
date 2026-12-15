@@ -21084,11 +21084,11 @@ async fn item_waits_upgrade_preserves_waits_store_id_and_history() -> TestResult
         question: "Pick one".into(),
         options: vec![board_core::WaitOption {
             label: "A".into(),
-            description: None,
+            description: Some("First choice".into()),
         }],
         multi_select: false,
-        recommended: None,
-        context: None,
+        recommended: Some(0),
+        context: Some("https://example.test/choices".into()),
     }];
     let wait_in = |q: &str, qs| -> Result<board_core::SetWaiting, Box<dyn std::error::Error>> {
         Ok(board_core::SetWaiting {
@@ -21146,42 +21146,54 @@ async fn item_waits_upgrade_preserves_waits_store_id_and_history() -> TestResult
     )?;
     assert_eq!(markers, 1);
 
+    let mut sources = Vec::new();
+    for card in [&w_struct, &w_plain, &w_proj] {
+        let json: String = fixture.query_row(
+            "SELECT card FROM items WHERE id=?",
+            [card.id.to_string()],
+            |row| row.get(0),
+        )?;
+        let source: board_core::ItemCard = serde_json::from_str(&json)?;
+        assert_eq!(source.waiting_questions, card.waiting_questions);
+        sources.push((source, card.waits[0].clone()));
+    }
     let upgraded = SqliteStore::open(&path)?;
     assert_eq!(upgraded.store_id(), store_id);
     assert_eq!(upgraded.head().await?, head);
 
-    let d_struct = upgraded.get_item(task_struct.id).await?.value;
-    assert_eq!(d_struct.card.version, w_struct.version);
-    assert_eq!(d_struct.card.wait_id, Some(struct_wait_id));
-    assert_eq!(d_struct.card.waits.len(), 1);
-    assert_eq!(d_struct.card.waits[0].wait_id, struct_wait_id);
-    assert_eq!(d_struct.active_waits.len(), 1);
-    assert_eq!(d_struct.active_waits[0].wait_id, struct_wait_id);
-
-    let d_plain = upgraded.get_item(task_plain.id).await?.value;
-    assert_eq!(d_plain.card.version, w_plain.version);
-    assert_eq!(d_plain.card.waits.len(), 1);
-    let plain = Some(d_plain.card.waits[0].wait_id);
-    let read = upgraded.get_wait(task_plain.id).await?;
-    assert_eq!(read.cursor, head);
-    assert_eq!(read.wait.map(|view| view.wait_id), plain);
-    assert_eq!(d_plain.card.wait_id, plain);
-    assert_eq!(d_plain.active_waits.len(), 1);
-    assert_eq!(
-        d_plain.card.waits[0].wait_id,
-        d_plain.active_waits[0].wait_id
-    );
-
-    let d_proj = upgraded.get_item(proj.id).await?.value;
-    assert_eq!(d_proj.card.version, w_proj.version);
-    assert_eq!(d_proj.active_waits.len(), 1);
-    assert!(d_proj.card.waits[0].target_expired);
-    assert!(d_proj.active_waits[0].target_expired);
-    assert!(!d_struct.active_waits[0].target_expired);
+    let mut plain = None;
+    for (source, mut preview) in sources {
+        let detail = upgraded.get_item(source.id).await?.value;
+        let read = upgraded.get_wait(source.id).await?;
+        let wait = read.wait.ok_or("migrated wait")?;
+        assert_eq!(read.cursor, head);
+        assert_eq!(detail.card.id, source.id);
+        assert_eq!(detail.card.version, source.version);
+        assert_eq!(detail.card.wait_id, Some(wait.wait_id));
+        assert_eq!(wait.state, board_core::WaitState::Active);
+        assert_eq!(Some(&wait.agent), source.waiting_on.as_ref());
+        assert_eq!(wait.asker, source.waiting_by);
+        assert_eq!(Some(&wait.question), source.waiting_question.as_ref());
+        assert_eq!(wait.questions, source.waiting_questions);
+        assert_eq!(wait.since, source.waiting_since);
+        if source.id == task_plain.id {
+            assert_eq!(source.wait_id, None);
+            plain = Some(wait.wait_id);
+            preview.wait_id = wait.wait_id;
+        } else {
+            assert_eq!(source.wait_id, Some(wait.wait_id));
+        }
+        preview.target_expired = source.id == proj.id;
+        assert_eq!(wait.target_expired, preview.target_expired);
+        assert_eq!(detail.card.waits, [preview]);
+        assert_eq!(detail.active_waits, read.waits);
+        assert_eq!(read.waits, [wait]);
+    }
     let ranked = || {
         fixture.query_row(
             "SELECT count(*) FROM item_waits w INDEXED BY item_waits_active_agent_rank \
              JOIN items i ON i.id=w.item_id AND i.board_id=w.board_id AND i.number=w.item_number \
+             AND i.waiting_by IS w.asker_id AND i.waiting_since=w.since AND i.waiting_question=w.question \
              WHERE w.state='active' AND w.agent_id=?",
             [recipient_id.to_string()],
             |row| row.get::<_, i64>(0),
@@ -21229,6 +21241,40 @@ async fn item_waits_upgrade_preserves_waits_store_id_and_history() -> TestResult
     upgraded.join_board(&reader, dest).await?;
     upgraded.join_board(&target, dest).await?;
     let structured = task_struct.id;
+    let answer = |wait| board_core::AnswerWait {
+        wait,
+        answers: vec![board_core::WaitAnswer {
+            question_id: "q1".into(),
+            selected: vec![0],
+            freeform: None,
+        }],
+    };
+    let answer_path = dir.path().join("answer.db");
+    upgraded.backup(&answer_path).await?;
+    let answers = SqliteStore::open(&answer_path)?;
+    let written = answers
+        .answer_wait(
+            &target,
+            structured,
+            answer(w_struct.wait_id),
+            Precondition::default(),
+        )
+        .await?
+        .value;
+    let resolved = written.comment.structured.ok_or("structured answer")?;
+    assert_eq!(written.comment.item_id, structured);
+    assert_eq!(resolved.wait_id, struct_wait_id);
+    assert_eq!(resolved.answers[0].selected[0].label, "A");
+    assert_eq!(
+        answers
+            .get_wait(structured)
+            .await?
+            .wait
+            .ok_or("answer")?
+            .state,
+        board_core::WaitState::Answered
+    );
+    answers.close().await?;
     for (item, wait) in [(task_plain.id, plain), (structured, w_struct.wait_id)] {
         upgraded
             .clear_waiting(&target, item, wait, Precondition::default())
@@ -21285,20 +21331,12 @@ async fn item_waits_upgrade_preserves_waits_store_id_and_history() -> TestResult
             );
             assert_eq!((hidden, refused), (true, true));
         }
-        let answer = board_core::AnswerWait {
-            wait: id,
-            answers: vec![board_core::WaitAnswer {
-                question_id: "q1".into(),
-                selected: vec![0],
-                freeform: None,
-            }],
-        };
         assert!(matches!(
             run(
                 recipient_id,
                 "answer_wait",
                 scope,
-                upgraded.answer_wait(&target, item, answer, Precondition::default())
+                upgraded.answer_wait(&target, item, answer(id), Precondition::default())
             )
             .await,
             Err(StoreError::Conflict(
