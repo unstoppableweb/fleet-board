@@ -1811,6 +1811,7 @@ mod graph {
     #[rustfmt::skip]
     fn hosted_waits_relations_and_duplicates() -> TestResult {
         let workspace = workspace()?;
+        let mut admin = workspace.admin()?;
         let store = conformance_store(&workspace.runtime_config(), &workspace.schema, None)?;
         runtime()?.block_on(async {
             let (owner, editor) = (agent(&store, "hg-owner", 111).await?, agent(&store, "hg-editor", 112).await?);
@@ -1879,6 +1880,15 @@ mod graph {
             ];
             assert!(refused.iter().all(|r| matches!(r, Err(StoreError::NotFound { .. }))), "{refused:?}");
             assert!(run(eid, "set_waiting", at(a1), store.set_waiting(&ask, a1, wait()?, NONE)).await?.replayed);
+            let extra = run(eid, "set_waiting", at(a1), store.set_waiting(&editor, a1, wait()?, NONE)).await?.value.wait_id.ok_or("wait id")?;
+            run(tid, "clear_waiting", at(a1), store.clear_waiting(&target, a1, Some(extra), NONE)).await?;
+            let sql = format!("DELETE FROM {}.item_waits WHERE wait_id=$1", workspace.schema);
+            assert_eq!(tokio::task::block_in_place(|| admin.execute(&sql, &[&extra.to_string()]))?, 1);
+            let result = run(eid, "reactivate_wait", at(a1), store.reactivate_wait(&editor, a1, Some(extra), NONE)).await;
+            assert!(matches!(result, Err(StoreError::Conflict(ConflictReason::WaitCleared))), "event fallback with stored history");
+            let filter = board_store::WaitFilter { wait: Some(extra), ..Default::default() };
+            assert!(store.get_wait_filtered_for_member(&ItemRef::Id(a1), None, filter, eid).await?.wait.is_none());
+            assert_eq!(store.get_wait_for_member(&ItemRef::Id(a1), None, eid).await?.wait.ok_or("stored history")?.wait_id, wait_id);
             store.set_admin_grants_only(false);
             Ok::<_, Box<dyn Error>>(())
         })
@@ -1997,6 +2007,7 @@ mod graph {
     #[rustfmt::skip]
     fn hosted_results_follow_current_grants() -> TestResult {
         let workspace = workspace()?;
+        let mut admin = workspace.admin()?;
         let store = conformance_store(&workspace.runtime_config(), &workspace.schema, None)?;
         runtime()?.block_on(async {
             let (owner, editor, reader) = (agent(&store, "r1-owner", 141).await?, agent(&store, "r1-editor", 142).await?, agent(&store, "r1-reader", 143).await?);
@@ -2021,9 +2032,21 @@ mod graph {
             let mover = store.create_item(&editor, keyed_task(a, "mover")?, Some(board_core::Fingerprint::from_bytes([8; 32]))).await?.value.item.id;
             let (parent, waited) = (task(&store, &owner, a, "parent").await?, task(&store, &owner, a, "waited").await?);
             let child = store.create_item(&editor, input(json!({ "board": a, "kind": "task", "title": "child", "parent": parent, "creator_level": "none" }))?, None).await?.value.item.id;
-            store.set_waiting(&owner, waited, input(json!({ "agent": eid, "question": "q" }))?, NONE).await?;
-            store.clear_waiting(&owner, waited, None, NONE).await?;
-            store.move_item_board(&owner, waited, b, None, None, None, NONE, u64::MAX).await?;
+            let history_only = task(&store, &owner, a, "history").await?;
+            let mut moved_waits = Vec::new();
+            for item in [waited, history_only] {
+                let set = store.set_waiting(&owner, item, input(json!({ "agent": eid, "question": "q" }))?, NONE).await?;
+                let wait_id = set.value.wait_id.ok_or("wait id")?;
+                store.clear_waiting(&editor, item, Some(wait_id), NONE).await?;
+                if item == history_only {
+                    let sql = format!("DELETE FROM {}.item_waits WHERE wait_id=$1", workspace.schema);
+                    assert_eq!(tokio::task::block_in_place(|| admin.execute(&sql, &[&wait_id.to_string()]))?, 1);
+                }
+                let source = store.get_wait_for_member(&ItemRef::Id(item), None, eid).await?;
+                assert_eq!(source.wait.ok_or("source wait")?.wait_id, wait_id);
+                store.move_item_board(&owner, item, b, None, None, None, NONE, u64::MAX).await?;
+                moved_waits.push((item, wait_id));
+            }
             let local = WriteCtx { actor: board_core::ActorRef::LocalAdmin, ..owner.clone() };
             let backlog = status(&store.list_statuses(a, board_core::ItemKind::Task).await?.value, "Backlog")?;
             let to_backlog = || input::<board_core::input::MoveTo>(json!({ "status": backlog }));
@@ -2063,20 +2086,20 @@ mod graph {
             assert!(replayed.replayed && replayed.value.cleared.parent.is_none(), "{replayed:?}");
             let card = run(eid, "set_waiting", at(child), store.set_waiting(&child_wait, child, wait()?, NONE)).await?.value;
             assert_eq!(card.parent_id, None);
-            // A wait that ended on board A is not read or brought back by a
-            // member of board B only.
-            let waited_ref = ItemRef::Id(waited);
-            let read = |member| store.get_wait_for_member(&waited_ref, None, member);
-            assert!(read(eid).await?.wait.is_some() && read(rid).await?.wait.is_none());
-            let refused = run(rid, "reactivate_wait", at(waited), store.reactivate_wait(&reader, waited, None, NONE)).await;
-            assert!(matches!(refused, Err(StoreError::Conflict(ConflictReason::WaitCleared))), "{refused:?}");
-            // A wait that ended on board A is not answered or brought back on
-            // board B, also by a member of both boards.
-            let wait_id = read(eid).await?.wait.ok_or("wait")?.wait_id;
-            let answer = input::<AnswerWait>(json!({ "wait": wait_id, "answers": [] }))?;
-            let late = run(eid, "answer_wait", at(waited), store.answer_wait(&editor, waited, answer, NONE)).await.map(drop);
-            let back = run(eid, "reactivate_wait", at(waited), store.reactivate_wait(&editor, waited, None, NONE)).await.map(drop);
-            assert!([&late, &back].iter().all(|r| matches!(r, Err(StoreError::Conflict(ConflictReason::WaitCleared)))), "{late:?} {back:?}");
+            for (item, wait_id) in moved_waits {
+                for (member, actor) in [(rid, &reader), (eid, &editor)] {
+                    for wait in [None, Some(wait_id)] {
+                        let filter = board_store::WaitFilter { wait, ..Default::default() };
+                        let read = store.get_wait_filtered_for_member(&ItemRef::Id(item), None, filter, member).await?;
+                        assert!(read.wait.is_none() && read.waits.is_empty(), "ended wait outside the current board");
+                        let back = run(member, "reactivate_wait", at(item), store.reactivate_wait(actor, item, wait, NONE)).await;
+                        assert!(matches!(back, Err(StoreError::Conflict(ConflictReason::WaitCleared))));
+                    }
+                }
+                let answer = input::<AnswerWait>(json!({ "wait": wait_id, "answers": [] }))?;
+                let late = run(eid, "answer_wait", at(item), store.answer_wait(&editor, item, answer, NONE)).await;
+                assert!(matches!(late, Err(StoreError::Conflict(ConflictReason::WaitCleared))));
+            }
             // An agent's parent is an agent, not an item.
             let new = input(json!({ "name": "r1-delegate", "kind": "agent", "parent": oid }))?;
             let delegate = store.register_agent(&local, new, board_core::TokenDigest::new([144; 32])).await?.value.id;

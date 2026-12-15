@@ -517,6 +517,13 @@ struct Ended {
 /// Searches the newest `WAIT_LOOKUP_EVENTS` events for a wait with no table row.
 fn ended(c: &mut Conn<'_, '_>, item: ItemId, member: Option<AgentId>) -> Result<Option<Ended>> {
     let id = item.to_string();
+    if c.flag(
+        "SELECT EXISTS(SELECT 1 FROM @.item_waits WHERE item_id=$1 AND state='active') \
+         OR EXISTS(SELECT 1 FROM @.item_waits WHERE item_id=$1 AND state<>'active')",
+        &[&id],
+    )? {
+        return Ok(None);
+    }
     let bound: Option<i64> = c
         .opt(
             "SELECT seq FROM @.events WHERE item_id=$1 ORDER BY seq DESC LIMIT 1 OFFSET $2",
@@ -572,6 +579,15 @@ pub(in crate::store) fn wait_read(
     store: StoreId,
     (id, filter, member): (ItemId, WaitFilter, Option<AgentId>),
 ) -> Result<WaitRead> {
+    let hosted_board = if member.is_some() {
+        let row = c.row(
+            "SELECT board_id FROM @.items WHERE id=$1",
+            &[&id.to_string()],
+        )?;
+        Some(col::<&str>(&row, 0)?.parse::<BoardId>().map_err(invalid)?)
+    } else {
+        None
+    };
     let matches_filter = |view: &WaitView| {
         filter.agent.is_none_or(|a| view.agent.id == a)
             && filter
@@ -605,10 +621,18 @@ pub(in crate::store) fn wait_read(
         }
     };
 
+    let fallback = |conn: &mut Conn<'_, '_>| -> Result<Option<WaitView>> {
+        Ok(ended(conn, id, member)?
+            .filter(|ended| hosted_board.is_none_or(|board| ended.origin == Some(board)))
+            .filter(|ended| filter.wait.is_none_or(|wait| wait == ended.wait_id))
+            .map(fallback_view)
+            .filter(matches_filter))
+    };
     let (wait, waits) = if let Some(wait_id) = filter.wait {
         if let Some(row) = get_by_id(c, id, wait_id)? {
             let visible = if let Some(member) = member.filter(|_| !row.is_active()) {
-                super::relations::Grants::new(member).holds(c, row.board_id)?
+                hosted_board == Some(row.board_id)
+                    && super::relations::Grants::new(member).holds(c, row.board_id)?
             } else {
                 true
             };
@@ -621,11 +645,7 @@ pub(in crate::store) fn wait_read(
                 .collect();
             (view, active)
         } else {
-            let fallback = ended(c, id, member)?
-                .filter(|e| e.wait_id == wait_id)
-                .map(fallback_view)
-                .filter(matches_filter);
-            (fallback, Vec::new())
+            (fallback(c)?, Vec::new())
         }
     } else {
         let active: Vec<WaitView> = active_for_item(c, id)?
@@ -635,13 +655,10 @@ pub(in crate::store) fn wait_read(
             .collect();
         if !active.is_empty() {
             (Some(active[0].clone()), active)
-        } else if let Some(row) = latest_ended(c, id, filter, None, member)? {
+        } else if let Some(row) = latest_ended(c, id, filter, hosted_board, member)? {
             (Some(row.to_view()), Vec::new())
         } else {
-            let fallback = ended(c, id, member)?
-                .map(fallback_view)
-                .filter(matches_filter);
-            (fallback, Vec::new())
+            (fallback(c)?, Vec::new())
         }
     };
     Ok(WaitRead {
