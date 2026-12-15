@@ -4418,7 +4418,6 @@ pub async fn wait_reactivate_contract(store: Arc<dyn Store>) -> CaseResult {
 /// A re-activation and an answer of one cleared wait in either order are
 /// valid: the answer ends the wait and no order leaves a half state.
 pub async fn wait_reactivate_concurrency_contract(store: Arc<dyn Store>) -> CaseResult {
-    type Attempt = CaseResult<crate::Written<board_core::ItemCard>>;
     let asker = context_as(store.as_ref(), "reactivate-twice-asker", 600).await?;
     let target = context_as(store.as_ref(), "reactivate-twice-target", 601).await?;
     let board = make_board(&store, "wait-reactivate-twice", 600)
@@ -4505,47 +4504,47 @@ pub async fn wait_reactivate_concurrency_contract(store: Arc<dyn Store>) -> Case
         store.get_wait(item.id).await?.wait.map(|view| view.state),
         Some(board_core::WaitState::Answered)
     );
+    Ok(())
+}
 
+pub async fn multi_wait_concurrency_contract(store: Arc<dyn Store>) -> CaseResult {
+    type Attempt = CaseResult<crate::Written<board_core::ItemCard>>;
+    let asker = context(store.as_ref(), 600).await?;
+    let target = context_as(store.as_ref(), "concurrent-target", 601).await?;
+    let board = make_board(&store, "mw-concurrent", 600).await?.board.id;
+    let item = make_item(&store, board, None, "Concurrent", 600)
+        .await?
+        .item;
     let race = |pair: (Attempt, Attempt)| match pair {
         (Ok(win), Err(StoreError::Conflict(reason)))
         | (Err(StoreError::Conflict(reason)), Ok(win)) => {
             assert_eq!(win.events.len(), 1);
             Ok((win.value, reason))
         }
-        _ => Err(StoreError::Internal(
-            "expected one wait and one conflict".into(),
-        )),
+        _ => Err(StoreError::Internal("expected one conflict".into())),
     };
     let pre = Precondition::default();
+    let recipient = actor_id(&target)?;
     let question = WaitingQuestion::parse("Ready?")?;
     let set = |agent, expected| {
-        store.set_waiting_with_replace(
-            &asker,
-            item.id,
-            board_core::SetWaiting {
-                agent,
-                question: question.clone(),
-                questions: None,
-            },
-            expected,
-            pre,
-        )
+        let next = board_core::SetWaiting {
+            agent,
+            question: question.clone(),
+            questions: None,
+        };
+        store.set_waiting_with_replace(&asker, item.id, next, expected, pre)
     };
+    let clear = |id| store.clear_waiting(&target, item.id, Some(id), pre);
     let restore = |id| store.reactivate_wait(&asker, item.id, Some(id), pre);
-    let recipient = actor_id(&target)?;
     let initial = set(recipient, None).await?.value.waits[0].wait_id;
     let replace = || set(recipient, Some(initial));
     let (winner, reason) = race(tokio::join!(replace(), replace()))?;
     assert!(matches!(reason, ConflictReason::WaitCleared));
     let first = winner.waits[0].wait_id;
     assert_ne!(first, initial);
-    store
-        .clear_waiting(&target, item.id, Some(first), pre)
-        .await?;
+    clear(first).await?;
     let second = set(recipient, None).await?.value.waits[0].wait_id;
-    store
-        .clear_waiting(&target, item.id, Some(second), pre)
-        .await?;
+    clear(second).await?;
     let (winner, reason) = race(tokio::join!(restore(first), restore(second)))?;
     assert_eq!(winner.waits.len(), 1);
     let active = winner.waits[0].wait_id;
@@ -4557,10 +4556,8 @@ pub async fn wait_reactivate_concurrency_contract(store: Arc<dyn Store>) -> Case
         let agent = actor_id(&ctx)?;
         let card = set(agent, None).await?.value;
         if index < 2 {
-            let id = card
-                .waits
-                .iter()
-                .find(|entry| entry.agent.id == agent)
+            let found = card.waits.iter().find(|entry| entry.agent.id == agent);
+            let id = found
                 .ok_or_else(|| StoreError::Internal("missing wait".into()))?
                 .wait_id;
             store.clear_waiting(&ctx, item.id, Some(id), pre).await?;
@@ -4570,18 +4567,10 @@ pub async fn wait_reactivate_concurrency_contract(store: Arc<dyn Store>) -> Case
     let (winner, reason) = race(tokio::join!(restore(cleared[0]), restore(cleared[1])))?;
     assert!(matches!(reason, ConflictReason::TooManyWaits { limit: 32 }));
     assert_eq!(winner.waits.len(), 32);
-    assert_eq!(
-        winner
-            .waits
-            .iter()
-            .filter(|entry| cleared.contains(&entry.wait_id))
-            .count(),
-        1
-    );
-    assert_eq!(
-        store.get_item(item.id).await?.value.card.waits,
-        winner.waits
-    );
+    let ids = winner.waits.iter().map(|entry| entry.wait_id);
+    assert_eq!(ids.filter(|id| cleared.contains(id)).count(), 1);
+    let stored = store.get_item(item.id).await?.value.card;
+    assert_eq!(stored.waits, winner.waits);
     Ok(())
 }
 
@@ -6645,28 +6634,7 @@ pub async fn wait_reactivate_duplicate_active_contract(store: Arc<dyn Store>) ->
         .await?
         .item;
 
-    let group = (0..7)
-        .map(|index| WaitQuestion {
-            id: format!("part-{index}"),
-            question: "\"".repeat(2000),
-            ..structured_questions()[0].clone()
-        })
-        .collect();
-    let (questions, question) = board_core::render_wait_questions(group)?;
-    for index in 0..32 {
-        let agent = super::owner(store.as_ref(), &format!("duplicate-recipient-{index}")).await?;
-        let ask = board_core::SetWaiting {
-            agent,
-            question: question.clone(),
-            questions: Some(questions.clone()),
-        };
-        store
-            .set_waiting_with_replace(&asker, duplicate.id, ask, None, Precondition::default())
-            .await?;
-    }
-    let mut waits = store.get_item(duplicate.id).await?.value.card.waits;
-    assert_eq!(waits.len(), 32);
-    let marked = store
+    store
         .mark_duplicate(
             &asker,
             duplicate.id,
@@ -6678,45 +6646,6 @@ pub async fn wait_reactivate_duplicate_active_contract(store: Arc<dyn Store>) ->
             },
         )
         .await?;
-    let transition = marked
-        .events
-        .iter()
-        .find(|event| matches!(event.body, EventBody::ItemMoved { .. }))
-        .ok_or_else(|| StoreError::Internal("missing duplicate move".into()))?;
-    let size = serde_json::to_vec(transition.as_ref())
-        .map_err(|error| StoreError::Internal(error.to_string()))?
-        .len();
-    assert!(size < 1024 * 1024, "duplicate event: {size} bytes");
-    if let EventBody::ItemMoved {
-        changes: Some(changes),
-        ..
-    } = &transition.body
-    {
-        for change in changes {
-            if let ItemChange::WaitingOn {
-                from: Some(from),
-                clear_kind: Some(board_core::WaitClearKind::Duplicate),
-                ..
-            } = change
-            {
-                assert_eq!(
-                    from.question,
-                    board_core::wait_question_preview(question.as_str()).0
-                );
-                assert_eq!(from.questions, None);
-                waits.retain(|entry| Some(entry.wait_id) != from.wait_id);
-            }
-        }
-    }
-    assert_eq!(waits, []);
-    assert_eq!(
-        store
-            .get_wait(duplicate.id)
-            .await?
-            .wait
-            .and_then(|view| view.questions),
-        Some(questions)
-    );
     let waiting = store
         .set_waiting(
             &asker,
@@ -6750,6 +6679,70 @@ pub async fn wait_reactivate_duplicate_active_contract(store: Arc<dyn Store>) ->
     ));
     assert_eq!(store.head().await?, before_head);
     assert_eq!(store.get_item(duplicate.id).await?.value.card, before_card);
+    Ok(())
+}
+
+pub async fn multi_wait_duplicate_contract(store: Arc<dyn Store>) -> CaseResult {
+    let asker = context(store.as_ref(), 760).await?;
+    let board = make_board(&store, "mw-dup", 760).await?.board.id;
+    let source = make_item(&store, board, None, "Source", 762).await?.item.id;
+    let copy = make_item(&store, board, None, "Copy", 763).await?.item.id;
+    let pre = Precondition::default();
+    let group = (0..7)
+        .map(|index| WaitQuestion {
+            id: format!("part-{index}"),
+            question: "\"".repeat(2000),
+            ..structured_questions()[0].clone()
+        })
+        .collect();
+    let (questions, question) = board_core::render_wait_questions(group)?;
+    for index in 0..32 {
+        let agent = super::owner(store.as_ref(), &format!("duplicate-recipient-{index}")).await?;
+        let ask = board_core::SetWaiting {
+            agent,
+            question: question.clone(),
+            questions: Some(questions.clone()),
+        };
+        store
+            .set_waiting_with_replace(&asker, copy, ask, None, pre)
+            .await?;
+    }
+    let mut waits = store.get_item(copy).await?.value.card.waits;
+    assert_eq!(waits.len(), 32);
+    let options = MarkDuplicate {
+        repoint_deps: false,
+        message: None,
+        precondition: pre,
+    };
+    let marked = store.mark_duplicate(&asker, copy, source, options).await?;
+    let transition = marked
+        .events
+        .iter()
+        .find(|event| matches!(event.body, EventBody::ItemMoved { .. }))
+        .ok_or_else(|| StoreError::Internal("missing duplicate move".into()))?;
+    let size = serde_json::to_vec(transition.as_ref())
+        .map_err(|error| StoreError::Internal(error.to_string()))?
+        .len();
+    assert!(size < 1024 * 1024, "duplicate event: {size} bytes");
+    let preview = board_core::wait_question_preview(question.as_str()).0;
+    if let EventBody::ItemMoved { changes, .. } = &transition.body {
+        let changes = changes.as_deref().unwrap_or_default();
+        for change in changes {
+            if let ItemChange::WaitingOn {
+                from: Some(from),
+                clear_kind: Some(board_core::WaitClearKind::Duplicate),
+                ..
+            } = change
+            {
+                assert_eq!(from.question, preview);
+                assert_eq!(from.questions, None);
+                waits.retain(|entry| Some(entry.wait_id) != from.wait_id);
+            }
+        }
+    }
+    assert_eq!(waits, []);
+    let ended = store.get_wait(copy).await?.wait;
+    assert_eq!(ended.and_then(|view| view.questions), Some(questions));
     Ok(())
 }
 
