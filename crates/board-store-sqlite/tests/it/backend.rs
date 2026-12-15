@@ -3679,7 +3679,8 @@ async fn a_revoking_commit_holds_its_read_watches_until_they_settle() -> TestRes
 /// rolled-back end, and returns after a committed end.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_read_watch_ends_only_after_a_committed_end() -> TestResult {
-    let store = ScopedReadFixture::new().await?.store;
+    let fixture = ScopedReadFixture::new().await?;
+    let ScopedReadFixture { store, .. } = fixture;
     let agent = fixture_actor(&store, "ended-reader", 31, 10).await?;
     let agent = agent.id().ok_or("missing agent")?;
     let scope = board_store::VisibilityScope::grants(agent, &[]);
@@ -3712,7 +3713,8 @@ async fn a_read_watch_ends_only_after_a_committed_end() -> TestResult {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_redacting_commit_publishes_its_generation_before_its_watches_settle() -> TestResult {
     use board_store::{ItemVisibility::Items, VisibilityScope};
-    let ScopedReadFixture { store, admin, .. } = ScopedReadFixture::new().await?;
+    let fixture = ScopedReadFixture::new().await?;
+    let ScopedReadFixture { store, admin, .. } = fixture;
     let store = Arc::new(store);
     let reader = fixture_actor(&store, "redaction-reader", 12, 10).await?;
     let reader = reader.id().ok_or("missing reader")?;
@@ -3749,11 +3751,12 @@ async fn a_redacting_commit_publishes_its_generation_before_its_watches_settle()
 
 /// An item change reads the members of its board only while a watch
 /// follows item changes on every board its agent reads, once per board in
-/// a batch, and a failed read ends every such watch.
+/// a batch, and a failed read ends every such watch, of every agent.
 #[tokio::test]
 async fn item_watches_read_board_members_once_per_board() -> TestResult {
     use board_store::{ItemVisibility::AllItemMoves, VisibilityScope};
-    let ScopedReadFixture { store, admin, .. } = ScopedReadFixture::new().await?;
+    let fixture = ScopedReadFixture::new().await?;
+    let ScopedReadFixture { store, admin, .. } = fixture;
     let reader = fixture_actor(&store, "member-reader", 12, 10).await?;
     let reader = reader.id().ok_or("missing reader")?;
     let hidden = scoped_fixture_board(&store, &admin, "hidden").await?;
@@ -3776,23 +3779,116 @@ async fn item_watches_read_board_members_once_per_board() -> TestResult {
         let precondition = Precondition::default();
         store.delete_item(&admin, item, cascade, false, precondition)
     };
-    let all = || store.watch_visibility(VisibilityScope::hosted(reader, vec![], AllItemMoves));
+    let other = fixture_actor(&store, "member-other", 13, 10).await?;
+    let other = other.id().ok_or("missing other")?;
+    let all = |agent| store.watch_visibility(VisibilityScope::hosted(agent, vec![], AllItemMoves));
 
     let grants = store
         .watch_visibility(VisibilityScope::grants(reader, &[]))
         .await?;
     delete(ids[0], false).await?;
     assert_eq!(test_support::reader_queries(&store), 0, "a grant watch");
-    let watch = all().await?;
+    let watch = all(reader).await?;
     delete(ids[2], true).await?;
     let reads = test_support::reader_queries(&store);
     assert_eq!(reads, 1, "one read per board");
     let checks = test_support::roster_checks(&store);
     assert_eq!(checks, 1, "one check per board");
     assert!(watch.is_open() && grants.is_open(), "an unread board");
+    let other_watch = all(other).await?;
     test_support::fail_next_reader_query(&store);
     delete(ids[1], false).await?;
     assert!(watch.revoked().await, "a failed read ends the watch");
+    assert!(other_watch.revoked().await, "another agent's watch");
+    Ok(())
+}
+
+/// A watch that registers while the writer reads board members, with no
+/// watch lock held, ends with the item change of that batch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_watch_registered_during_the_member_read_ends_with_the_batch() -> TestResult {
+    use board_store::{ItemVisibility::AllItemMoves, VisibilityScope};
+    let fixture = ScopedReadFixture::new().await?;
+    let ScopedReadFixture { store, admin, .. } = fixture;
+    let store = Arc::new(store);
+    let actor = fixture_actor(&store, "gap-reader", 12, 10).await?;
+    let reader = actor.id().ok_or("missing reader")?;
+    let board = scoped_fixture_board(&store, &admin, "gap").await?;
+    let member = WriteCtx {
+        actor,
+        ..admin.clone()
+    };
+    store.join_board(&member, board).await?;
+    let input = task_input(board, "Deleted")?;
+    let item = store.create_item(&admin, input, None).await?.value.item.id;
+    let all = || store.watch_visibility(VisibilityScope::hosted(reader, vec![], AllItemMoves));
+    let first = all().await?;
+    let (at_hold, release) = test_support::hold_next_member_read(&store);
+    let delete = tokio::spawn({
+        let store = Arc::clone(&store);
+        let precondition = Precondition::default();
+        async move {
+            store
+                .delete_item(&admin, item, false, false, precondition)
+                .await
+        }
+    });
+    let wait = std::time::Duration::from_secs(10);
+    tokio::task::spawn_blocking(move || at_hold.recv_timeout(wait)).await??;
+    let late = all().await?;
+    release.send(())?;
+    tokio::time::timeout(wait, delete).await???;
+    assert!(first.revoked().await, "a watch from before the batch");
+    assert!(late.revoked().await, "a watch from the member read");
+    Ok(())
+}
+
+/// An item change on an unknown board ends every watch over item moves,
+/// on named boards or not, and an attachment watch on an unknown item
+/// ends with every item change.
+#[test]
+fn item_changes_on_unknown_boards_or_items_end_the_watch() {
+    use board_store::{ItemVisibility::AllItemMoves, VisibilityScope};
+    let agent = board_core::AgentId::new();
+    let (named, other) = (BoardId::new(), BoardId::new());
+    let item = board_core::ItemId::Task(board_core::TaskId::new());
+    let on_named = VisibilityScope::hosted(agent, vec![named], AllItemMoves);
+    let on_all = VisibilityScope::hosted(agent, vec![], AllItemMoves);
+    let ends = test_support::item_change_ends;
+    assert!(ends(&on_named, None, item), "a named watch, unknown board");
+    assert!(ends(&on_all, None, item), "a watch on all boards");
+    assert!(!ends(&on_named, Some(other), item), "another board");
+    let any_item = VisibilityScope::Attachment {
+        agent,
+        board: named,
+        item: None,
+        attachment: board_core::AttachmentId::new(),
+    };
+    assert!(ends(&any_item, Some(other), item), "an unknown item");
+}
+
+/// A rolled-back redacting delete advances `started` and `finished`, and
+/// leaves `committed` as it was until a retry commits.
+#[tokio::test]
+async fn a_rolled_back_redaction_is_not_committed() -> TestResult {
+    let fixture = ScopedReadFixture::new().await?;
+    let ScopedReadFixture { store, admin, .. } = fixture;
+    let board = scoped_fixture_board(&store, &admin, "rolled-back").await?;
+    let input = task_input(board, "Deleted")?;
+    let item = store.create_item(&admin, input, None).await?.value.item.id;
+    let delete = || store.delete_item(&admin, item, false, false, Precondition::default());
+    let noted = store.redaction_generation();
+    test_support::fail_next_revoking_commit(&store);
+    assert!(delete().await.is_err(), "the commit rolls back");
+    let failed = store.redaction_generation();
+    assert!(failed.started > noted.started && failed.finished > noted.finished);
+    assert_eq!(failed.committed, noted.committed);
+    assert!(!failed.committed_since(noted.finished));
+    delete().await?;
+    let done = store.redaction_generation();
+    assert!(done.started > failed.started && done.settled());
+    assert_eq!(done.committed, done.started);
+    assert!(done.committed_since(noted.finished));
     Ok(())
 }
 

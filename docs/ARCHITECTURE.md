@@ -300,7 +300,21 @@ messages and enforces ownership.
   wait the read checks the credential and its expiry again, and an event
   reply also the redaction generation; an MCP frame waits without the credential decision and
   decides again; it waits for one or more rollbacks within one budget and
-  hands off no frame past it. A hosted download reads the watch of its own
+  hands off no frame past it. Every hosted RPC request registers a watch
+  before it runs (reads, keyed replays, first-run writes, uploads): on the
+  agent, its grants and item moves or deletes on readable boards. Board
+  metadata and member lists watch only the named board. Reads confined to
+  one stable item id watch only that item's moves and deletes, plus all
+  grants. The request's own commit alone does not end its watch. Only
+  the requests that hold no
+  board data register none: `whoami`, `get_presence`, `daemon_status`,
+  `get_settings`, `inbox_counts`, `shutdown`, `test_delivery` and the
+  eight unchecked first-run writes without an idempotency key (§5).
+  Hosted wiki requests watch the grant of their board, and a hosted
+  download the grant on its attachment's board from before its content
+  opens. A read whose watch ends while it runs runs again with a new
+  watch. `/mcp` is refused to hosted agents (403).
+  A hosted download reads the watch of its own
   attachment, which a delete of the attachment, its comment, item or board,
   or an end of the caller's grant ends; a delete elsewhere does not end it.
   Each hosted delivery claim and each attempt sets the payload's item names
@@ -2586,9 +2600,13 @@ one text copy, above), `mention_events` keeps agent ids, and
 `hook_cursors` keeps positions.
 
 **Buffered copies** of stored payloads are reloaded across a delete. The
-store keeps a redaction generation (`started`, `finished`): the writer
-raises `started` before a batch with a delete or a purge commits (such a
-job runs alone, §6) and sets `finished` after the commit. The rule for
+store keeps a redaction generation (`started`, `finished`, `committed`):
+the writer raises `started` before a batch with a delete or a purge
+commits (such a job runs alone, §6), sets `committed` to that `started`
+value when the commit succeeds, and then sets `finished`. A rolled-back
+batch moves `started` and `finished` and leaves `committed`, so
+`committed_since(noted)` (a noted `finished`) tells whether a delete that
+began after the note committed. The rule for
 every send path: a frame, reply, chunk or payload that was decided before
 a redaction or credential commit may still be delivered only when no await
 separates its last redaction check (and its last credential check) from
@@ -2698,11 +2716,32 @@ generation right before they send:
   (`unauthorized`, HTTP 401, with no `WWW-Authenticate` challenge on the
   RPC API; `/mcp` adds the challenge) first; then the read-first `unavailable` of a
   keyed replay whose stored result a delete removed, also while a
-  credential change is pending; then a credential change that is still
+  credential change is pending; then a credential change that is
   pending (the retryable pending-change `unavailable`); then the retryable
   `unavailable` of a read that a delete overtook.
   The table
   below gives what each class of method does when `started` changed.
+- **Hosted release decision.** The request guard holds every hosted reply
+  of an API route (not an SSE stream) to one decision within 5 s.
+  RPC and wiki reads share that deadline across attempts and release.
+  A reply without a hosted check fails closed
+  with `internal`. It waits for a pending end of the reply's watch, a
+  delete that began after its noted generation and the caller's
+  credential lock, then checks again with no await before the hand-off; a
+  rollback runs it again, and nothing leaves past the deadline. After a
+  confirmed revocation or expiry (401) the answer follows the reply's
+  kind: a first-run `read_messages` gets the retryable `unavailable` with
+  `details.reread_ids` (`board inbox read --unread` then reads the same
+  ids once more, and prints them to stderr when that fails too); another
+  first-run write with board data the read-first `unavailable`, and one
+  with none (a new token too) is never withheld; a read a pending
+  credential answer, then the retryable `unavailable`; a keyed replay 410
+  `snapshot_required` for a changed access and read-first for a delete or
+  a passed deadline; a download 410; an error that names protected state
+  a data-free 410. A wiki write reply holds no stored text. The hand-off
+  is in process: the credential decision covers the return of the
+  serialized response or the transfer of a chunk into its body frame.
+  Every local reply keeps the immediate last check above.
 - **First-run mutation replies.** The reply of an RPC mutation or an
   upload that commits (not a replay) gets its last check in the request
   guard too, after the guard's awaits. The check compares `started` with
@@ -2895,13 +2934,17 @@ a relay already received, are delivered copies.
 
 | RPC method class | Methods | When `started` changed after the noted generation |
 |---|---|---|
-| Read | every method that does not mutate, except the two below | in the handler: waits for the generation to settle and runs the read again (after three runs, a retryable `unavailable`); in the request guard: a retryable `unavailable` |
-| Keyed mutation, replayed | a mutation with an idempotency key (or a `create_item` key) whose result is a replay | waits for the generation to settle and reads the stored result again, which the delete rewrote, without running the request or a delete's erasure pass; when the stored result is gone or replaced, the read-first `unavailable` (`retryable: false`, `details.read_first`); in the request guard: the same read-first `unavailable` |
-| Mutation, first run | a mutation whose result comes from its own commit | never runs again; in the request guard, compared with the generation at the request's own commit: when it changed, the read-first `unavailable` that says the change committed; the eight methods whose replies hold no removable text are not checked (above) |
-| Upload, keyed replay | `PUT /api/v1/attachments` whose key replays | the read-first `unavailable` |
+| Read | every method that does not mutate, except the two below | in the handler: waits for the generation to settle and runs the read again (after three runs, a retryable `unavailable`); in the request guard: a retryable `unavailable` (hosted: after a wait for a rollback within 5 s, and past it with no delete claimed) |
+| Keyed mutation, replayed | a mutation with an idempotency key (or a `create_item` key) whose result is a replay | waits for the generation to settle and reads the stored result again, which the delete rewrote, without running the request or a delete's erasure pass; when the stored result is gone or replaced, the read-first `unavailable` (`retryable: false`, `details.read_first`); in the request guard: the same read-first `unavailable`, also past the 5 s budget of a hosted reply; a hosted replay waits within that budget for a rollback and goes out when no delete commits |
+| Mutation, first run | a mutation whose result comes from its own commit | never runs again; in the request guard, compared with the generation at the request's own commit: when it changed, the read-first `unavailable` that says the change committed; a hosted `read_messages` gets a retryable `unavailable`, and the same request reads its messages again; the eight methods whose replies hold no removable text are not checked (above) |
+| Upload, keyed replay | `PUT /api/v1/attachments` whose key replays | the read-first `unavailable`; a hosted replay waits within the 5 s budget for a rollback and goes out when no delete commits |
 | Upload, first run | `PUT /api/v1/attachments` that commits | as a first-run mutation |
 | Probe | `test_delivery` | not run again or stored for replay: the reply holds no stored text and gets only the last credential check |
 | Shutdown | `shutdown` | not run again: the reply holds no stored text and gets no last check |
+
+A hosted reply whose watch ended answers by its kind (above): a read
+the retryable `unavailable`, a keyed replay 410 `snapshot_required`, a
+first-run write withheld.
 
 No search index holds comment text: `find_items` and `query_items` search
 titles, fields and other item data, never comments, and there is no FTS
@@ -3606,7 +3649,20 @@ fn feed(&self) -> EventFeed;
      it while no other active admin remains, and the sweep hands the role
      to an active member;
   8. snapshot reads (`get_board_view`, lists) return the cursor they are
-     consistent with.
+     consistent with;
+  9. read watches (`watch_visibility`): an `AllItemMoves` watch with no
+     named boards ends with a move off, or a delete on, a board that its
+     agent reads when the change commits; with named boards, with a move
+     off or a delete on one of them, or a delete of one of them. A change
+     whose source board is unknown ends every such watch, and an
+     attachment watch with no item ends with every item change. The SQLite
+     writer reads the board members in the write's transaction; a failed
+     read ends every watch with no named boards and logs the board and an
+     error class at most once a minute. A role change ends the agent's
+     grant watch on that board. A watch counts each committed end with the
+     event seq of its write (`is_open_for`, `revoked_for`): a reply leaves
+     out the end by its own commit alone, and a second end, also by the
+     same agent, or a credential change counts.
 - **Conformance suite.** `board_store::conformance::run_all(factory)` and
   `conformance_tests!` run the common cases on fresh stores, including wiki
   limits, keyed replay and the nonempty vault guard. The macro generates
