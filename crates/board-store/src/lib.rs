@@ -161,6 +161,8 @@ pub struct StoredResult {
     pub cursor: Cursor,
     /// Caller's private cursor when this operation changed its inbox.
     pub inbox_cursor: Option<Cursor>,
+    /// Time the request wrote this ledger row, even when it reused a cursor.
+    pub created_at: Timestamp,
 }
 
 /// A mutation result, its committed events, and the cursor after the write.
@@ -1802,6 +1804,13 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         attachment: AttachmentId,
         if_owner: Option<Option<AgentId>>,
     ) -> Result<Written<Attachment>, StoreError>;
+
+    /// Checks if the item is gone or the optional comment is gone or deleted.
+    async fn attachment_parent_deleted(
+        &self,
+        item: ItemId,
+        comment: Option<CommentId>,
+    ) -> Result<bool, StoreError>;
 
     /// Lists item and comment attachments, or one comment's attachments, by id.
     async fn list_attachments(

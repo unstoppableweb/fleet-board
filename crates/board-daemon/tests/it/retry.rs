@@ -34,6 +34,8 @@ pub(super) struct GateStore {
     pub(super) missed: Notify,
     pub(super) committed: Notify,
     lookups: AtomicUsize,
+    pause_recheck: bool,
+    fail_ledger_read: AtomicBool,
     auth_lookup_gate: AtomicBool,
     harness_update_gate: AtomicBool,
     credential_gate: AtomicBool,
@@ -51,6 +53,8 @@ impl GateStore {
             missed: Notify::new(),
             committed: Notify::new(),
             lookups: AtomicUsize::new(0),
+            pause_recheck: false,
+            fail_ledger_read: AtomicBool::new(false),
             auth_lookup_gate: AtomicBool::new(false),
             harness_update_gate: AtomicBool::new(false),
             credential_gate: AtomicBool::new(false),
@@ -58,6 +62,17 @@ impl GateStore {
             delete_before_create: None,
             key_miss_gate: AtomicBool::new(false),
         }
+    }
+
+    pub(super) fn pause_recheck(mut self) -> Self {
+        self.pause_recheck = true;
+        self
+    }
+
+    /// Fails the second idempotency lookup once with a store error.
+    pub(super) fn fail_ledger_read(self) -> Self {
+        self.fail_ledger_read.store(true, Ordering::Release);
+        self
     }
 }
 
@@ -408,6 +423,17 @@ impl Store for GateStore {
         fingerprint: &Fingerprint,
         now: Timestamp,
     ) -> Result<Option<StoredResult>, StoreError> {
+        if self.lookups.load(Ordering::Relaxed) == 1
+            && self.fail_ledger_read.swap(false, Ordering::AcqRel)
+        {
+            return Err(StoreError::Unavailable(
+                "scripted ledger read failure".to_owned(),
+            ));
+        }
+        if self.pause_recheck && self.lookups.load(Ordering::Relaxed) == 1 {
+            self.missed.notify_one();
+            self.committed.notified().await;
+        }
         let result = self
             .inner
             .lookup_idempotency(agent, key, method, fingerprint, now)
@@ -1076,6 +1102,13 @@ impl Store for GateStore {
     ) -> Result<Snapshot<board_core::Attachment>, StoreError> {
         self.inner.get_attachment(attachment).await
     }
+    async fn attachment_parent_deleted(
+        &self,
+        item: ItemId,
+        comment: Option<CommentId>,
+    ) -> Result<bool, StoreError> {
+        self.inner.attachment_parent_deleted(item, comment).await
+    }
     async fn attachment_blob(
         &self,
         attachment: board_core::AttachmentId,
@@ -1165,6 +1198,8 @@ async fn retries_lookup_again_when_a_concurrent_delete_removes_the_reference() -
         missed: Notify::new(),
         committed: Notify::new(),
         lookups: AtomicUsize::new(0),
+        pause_recheck: false,
+        fail_ledger_read: AtomicBool::new(false),
         auth_lookup_gate: AtomicBool::new(false),
         harness_update_gate: AtomicBool::new(false),
         credential_gate: AtomicBool::new(false),
@@ -1781,6 +1816,8 @@ async fn key_deleted_between_lookup_and_create_cannot_insert_with_unresolved_def
         missed: Notify::new(),
         committed: Notify::new(),
         lookups: AtomicUsize::new(0),
+        pause_recheck: false,
+        fail_ledger_read: AtomicBool::new(false),
         auth_lookup_gate: AtomicBool::new(false),
         harness_update_gate: AtomicBool::new(false),
         credential_gate: AtomicBool::new(false),
@@ -1857,6 +1894,8 @@ async fn rotation_between_token_lookup_and_revocation_subscription_refuses_old_t
         missed: Notify::new(),
         committed: Notify::new(),
         lookups: AtomicUsize::new(0),
+        pause_recheck: false,
+        fail_ledger_read: AtomicBool::new(false),
         auth_lookup_gate: AtomicBool::new(true),
         harness_update_gate: AtomicBool::new(false),
         credential_gate: AtomicBool::new(false),
@@ -1980,6 +2019,8 @@ async fn cancelled_credential_requests_still_revoke_after_commit() -> TestResult
         missed: Notify::new(),
         committed: Notify::new(),
         lookups: AtomicUsize::new(0),
+        pause_recheck: false,
+        fail_ledger_read: AtomicBool::new(false),
         auth_lookup_gate: AtomicBool::new(false),
         harness_update_gate: AtomicBool::new(false),
         credential_gate: AtomicBool::new(false),
@@ -2077,6 +2118,8 @@ async fn held_self_rotation_cannot_replace_an_admin_rotation_or_disable() -> Tes
         missed: Notify::new(),
         committed: Notify::new(),
         lookups: AtomicUsize::new(0),
+        pause_recheck: false,
+        fail_ledger_read: AtomicBool::new(false),
         auth_lookup_gate: AtomicBool::new(false),
         harness_update_gate: AtomicBool::new(false),
         credential_gate: AtomicBool::new(false),
@@ -2172,6 +2215,8 @@ async fn key_created_after_preflight_miss_replays_across_reference_changes() -> 
             missed: Notify::new(),
             committed: Notify::new(),
             lookups: AtomicUsize::new(0),
+            pause_recheck: false,
+            fail_ledger_read: AtomicBool::new(false),
             auth_lookup_gate: AtomicBool::new(false),
             harness_update_gate: AtomicBool::new(false),
             credential_gate: AtomicBool::new(false),
@@ -2241,6 +2286,8 @@ async fn keyed_retry_replays_when_its_key_now_names_the_other_kind() -> TestResu
         missed: Notify::new(),
         committed: Notify::new(),
         lookups: AtomicUsize::new(0),
+        pause_recheck: false,
+        fail_ledger_read: AtomicBool::new(false),
         auth_lookup_gate: AtomicBool::new(false),
         harness_update_gate: AtomicBool::new(false),
         credential_gate: AtomicBool::new(false),

@@ -2153,18 +2153,30 @@ of every deleted item (below, "What an item or board delete clears").
   the blob store cannot delete keeps its record. Each record names the deletes that own it
   (`blob_erasure_sources`). It stores only ids: a
   comment, a deleted item or board, or a removed attachment.
-  A keyed retry can follow a delete that already committed; retry with the
-  same key to get its result.
-  The `unavailable` answer of a delete is
-  `retryable: true` when a retry acts on the same deleted object:
-  a keyed retry replays the result. If the daemon can confirm that the delete
-  has no pending erasure records, the retry skips the erase. An unkeyed second
-  comment delete (by the comment id) changes nothing and runs the erase again.
-  The retry answers success once the file is gone. An unkeyed
-  item or board delete answers `retryable: false` and says that the delete
-  committed: a second delete would resolve its number, key or slug again,
-  which can now name another item or board. The daemon tries the pending
-  erase again at its next start and at each collector pass.
+  On an erase failure, a keyed delete can answer `retryable: true` so the
+  same request can replay the result and finish the erase. If the daemon
+  finds no pending record for that delete, the replay skips the erase.
+  A second unkeyed comment delete by id changes nothing and can finish the
+  erase. An unkeyed item or board delete answers `retryable: false` after
+  commit: its number, key or slug could now name another object. An unkeyed
+  attachment delete also answers `retryable: false` after commit: its id
+  no longer resolves. The daemon tries the pending erase at its next start
+  and at each collector pass. By default `board attach rm` uses the fixed
+  key `attach-rm:<attachment>`. Use an immutable id and the same key from
+  the first attempt, within seven days. Never retry by number, key or slug.
+
+  A keyed delete with attachment storage reads its result again after the
+  erase, so it answers with any redaction made while it waited. It checks
+  the ledger row by cursor and `created_at`, as well as method and
+  fingerprint. A first write uses its own request time; a replay uses the
+  stored time. A writer replay looks up the row before the erase. A
+  replacement can reuse a cursor, but it has a different `created_at`.
+  If the row is missing or replaced, the daemon still runs the erase and
+  answers `unavailable` with `retryable: false` and `details.read_first`.
+  A transport's replay recheck only reads; it does not run another erase.
+  An unkeyed attachment delete checks its parent after the erase. If the
+  parent was deleted, the reply uses the store's redacted file metadata.
+
   If a delete has committed and the owner of the blob root refuses the file
   erase, the answer is a non-retryable `unavailable`.
   The file and its pending record stay until the operator resolves the owner
@@ -3082,11 +3094,12 @@ fn feed(&self) -> EventFeed;
 - `WriteCtx { actor, now, idempotency: Option<Idempotency { key, method,
   fingerprint }> }`.
 - `lookup_idempotency(agent, key, method, fingerprint, now) -> Option<StoredResult
-  { value, cursor }>` (records are keyed by `(agent, key)`, so one agent can
-  never replay another's result; results that carry a token are never stored) lets the daemon answer a retried mutation **before**
-  resolving its refs: a retried `delete_board web` must replay its stored
-  result even though `web` no longer resolves. The daemon checks it first
-  when a request carries an idempotency key, and again after a resolution
+  { value, cursor, inbox_cursor, created_at }>` lets the daemon answer a
+  retried mutation **before** resolving refs. A delete can remove the
+  very reference a retry would try to resolve. Records are keyed by
+  `(agent, key)`; one agent cannot replay another's result. No stored
+  result carries a token. The daemon checks the ledger first when a
+  request carries a key, and again after a resolution
   `not_found` (a concurrent identical request may have just committed); the
   transactional check inside each write stays the authority.
 - `update_board` returns the board with its statuses, read in the same

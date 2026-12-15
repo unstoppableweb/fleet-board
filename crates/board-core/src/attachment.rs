@@ -356,6 +356,23 @@ pub struct Attachment {
     pub created_at: Timestamp,
 }
 
+/// Replaces the file name after a parent delete.
+pub const DELETED_ATTACHMENT_NAME: &str = "deleted-attachment";
+/// Replaces the declared type after a parent delete.
+pub const DELETED_ATTACHMENT_TYPE: &str = "application/octet-stream";
+/// Replaces the file hash after a parent delete.
+pub const DELETED_ATTACHMENT_SHA256: &str =
+    "0000000000000000000000000000000000000000000000000000000000000000";
+
+impl Attachment {
+    /// Replaces file metadata while keeping the attachment identity.
+    pub fn redact_file_metadata(&mut self) {
+        self.name = AttachmentName::sanitize(DELETED_ATTACHMENT_NAME);
+        self.content_type = ContentType(DELETED_ATTACHMENT_TYPE.to_owned());
+        self.sha256 = Sha256Hex(DELETED_ATTACHMENT_SHA256.to_owned());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

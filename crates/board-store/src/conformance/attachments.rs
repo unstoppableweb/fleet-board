@@ -388,7 +388,18 @@ pub async fn attachment_usage_contract(store: Arc<dyn Store>) -> CaseResult {
             .await?
             .comment_deleted
     );
+    assert!(
+        !store
+            .attachment_parent_deleted(item.id, Some(staged))
+            .await?
+    );
     store.delete_comment(&actor, staged).await?;
+    assert!(
+        store
+            .attachment_parent_deleted(item.id, Some(staged))
+            .await?
+    );
+    assert!(!store.attachment_parent_deleted(item.id, None).await?);
     let after = store
         .attachment_admission(item.id, Some(staged), agent)
         .await?;

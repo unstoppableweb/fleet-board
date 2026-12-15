@@ -618,6 +618,16 @@ async fn run(mut cli: Cli, board_explicit: bool, unread: board_client::UnreadCou
             .as_ref()
             .map(|key| attach::child_key(key, "c"))
             .transpose()?
+    } else if let Command::Attach {
+        command: args::Attach::Rm { attachment, .. },
+    } = &cli.command
+        && parent_idempotency_key.is_none()
+    {
+        // A fixed key, so the same command replays the remove and finishes a
+        // file erase that failed.
+        Some(board_core::IdempotencyKey::parse(&format!(
+            "attach-rm:{attachment}"
+        ))?)
     } else {
         parent_idempotency_key.clone()
     };
