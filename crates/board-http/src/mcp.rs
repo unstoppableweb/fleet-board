@@ -1549,7 +1549,9 @@ impl HttpBackend {
             // A watch on item moves covers the hand-off of a message, up to
             // the registration of its item watch. It opens before the
             // stream does. A committed end of it, while no message matched,
-            // opens a new watch and a new stream from `resume`.
+            // opens a new watch and a new stream from `resume`. A failed
+            // registration does not leave the old watch in the reply's reads.
+            self.calls.restart();
             moves = self.watch_item_moves(moves).await?;
             let stream = self
                 .board
@@ -1559,11 +1561,6 @@ impl HttpBackend {
                 // A wait point: the reads before it hold none of the reply's
                 // data (a timeout result holds none).
                 self.calls.restart();
-                if self.hosted
-                    && let Some(hold) = &self.hold
-                {
-                    hold.at_stream_read().await;
-                }
                 // A watch that ended does not cover the events that the
                 // stream holds: the wait opens a new watch and a new stream.
                 if let Some(watch) = &moves {
@@ -1571,6 +1568,11 @@ impl HttpBackend {
                         continue 'streams;
                     }
                     self.calls.release().visibility.push(Arc::clone(watch));
+                }
+                if self.hosted
+                    && let Some(hold) = &self.hold
+                {
+                    hold.at_stream_read().await;
                 }
                 let next = match moves.clone() {
                     None => stream.next().await,
@@ -1584,6 +1586,11 @@ impl HttpBackend {
                 };
                 match next {
                     Some((generation, InboxHubItem::Event(event))) => {
+                        // A move may have ended the watch while the event was
+                        // read: drop it and read it again on a new stream.
+                        if moves.as_ref().is_some_and(|watch| !watch.is_open()) {
+                            continue 'streams;
+                        }
                         let envelope = InboxEventEnvelope::from_event(store_id, &event);
                         resume = envelope.cursor;
                         if let Ok(Some(InboxEventBody::MessageReceived { message })) =
@@ -1605,6 +1612,9 @@ impl HttpBackend {
                     None => break false,
                 }
             };
+            // The answers below hold no stored data: the stream's watch
+            // ends no reply.
+            self.calls.restart();
             if !reset {
                 return Err(ApiError::unavailable(
                     "the inbox stream ended before a message arrived",
