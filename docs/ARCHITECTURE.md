@@ -1728,8 +1728,8 @@ optional `stale_for_secs`, `owner_state` and `sort` (`rank` or `activity`)
 parameters of `list_items` and `find_items` (§7 "Owner liveness").
 
 The manifest feature `item.resolve_refs` announces `resolve_items` when the
-store implements it. The web item panel calls it for `slug#number` in saved
-descriptions, comments and thread replies. Each document contributes at most
+store implements it. The web UI calls it for `slug#number` in saved board
+instructions, descriptions, comments and thread replies. Each document contributes at most
 50 distinct strings. The panel batches reads across documents. It displays
 only the row for the exact requested spelling. It leaves an omitted reference
 as text. Events invalidate results but never supply display data. The panel
@@ -5802,7 +5802,7 @@ Decision record: `docs/decisions/0001-web-ui-stack.md`.
   typical task open (160 KB: the first load, the board view, the task panel,
   its lazy sections and the comment box, measured by a Playwright case in
   CI, never listed). Two more guard growth: each lazy chunk stays ≤ 40 KB,
-  and the total JS and CSS stays at or below 321,718 B (about 314.2 KB)
+  and the total JS and CSS stays at or below 321,948 B (about 314.4 KB)
   (`scripts/check-ui-budget.sh`). The total is only a growth alarm: it
   counts code no session loads at once and the overhead of splitting (the
   same code as one bundle measured 205,674 B against 230,954 B split), so it

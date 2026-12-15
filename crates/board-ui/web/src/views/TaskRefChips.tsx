@@ -22,7 +22,8 @@ const keys = new WeakMap<HTMLAnchorElement, string>();
 function bind(scope: TaskRefScope): Binding {
   const { controller, props } = scope;
   return createRoot((dispose) => {
-    const version = () => `${controller.timeline}:${controller.reloading}:${controller.isDisposed}:${controller.store.storeId}`;
+    const source = "timeline" in controller ? controller : controller.store;
+    const version = () => `${source.timeline}:${source.reloading}:${controller.isDisposed}:${controller.store.storeId}`;
     const [timeline, setTimeline] = createSignal(version());
     const [epoch, reload] = createSignal(0, { equals: false });
     const member = createMemo(() => !props.membershipFailed && props.member());
@@ -33,7 +34,7 @@ function bind(scope: TaskRefScope): Binding {
       timeline();
       const store = controller.store.storeId;
       const board = props.boardId;
-      if (scope.blocked() || controller.reloading || controller.isDisposed || !store || !props.self
+      if (scope.blocked() || source.reloading || controller.isDisposed || !store || !props.self
           || !props.features?.includes("item.resolve_refs")) return;
       const local = allowsBoardSelfJoin(props.features) ? board : undefined;
       if (!local && !member()) return;
@@ -106,7 +107,8 @@ function isVisible(element: Element): boolean {
 
 export function render(scope: TaskRefScope, text: string, mentions: MarkdownMentions | undefined, previous: Node[] | undefined): Node[] {
   const blocks = parseMarkdown(text, mentions?.spans, mentions?.label);
-  const project = scope.controller.store.card?.kind === "project";
+  const card = scope.controller.store.card;
+  const project = typeof card !== "function" && card?.kind === "project";
   const visible = !project || (previous?.[0] instanceof Element && isVisible(previous[0]));
   const pass = taskRefPass(blocks, (chip) => {
     const { item, ref, title, text } = chip;

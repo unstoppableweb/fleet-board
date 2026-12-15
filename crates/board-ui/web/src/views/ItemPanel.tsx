@@ -64,12 +64,12 @@ import { dueLabel, dueMark, todaySignal } from "../due";
 import { replyRoot, THREADS_FEATURE } from "../store/threads";
 import { keptThreadUi, Meta, openComposer, releaseThreadUis, resumeReplies, REPLY_KEY, ThreadEntry, type ThreadEnv, type ThreadUi } from "./threadRoot";
 import { replaceAddress } from "../egress";
+import type { BoardController } from "../store/controller";
 
 export interface TaskRefScope {
-  props: ItemPanelProps;
-  controller: ItemController;
+  props: Pick<ItemPanelProps, "boardId" | "addressBoard" | "rpc" | "self" | "features" | "member" | "membershipFailed" | "tap" | "onReload" | "onUnauthorized">;
+  controller: ItemController | BoardController;
   blocked: Accessor<boolean>;
-  load: () => Promise<typeof import("./TaskRefChips")>;
 }
 
 export interface ItemPanelProps {
@@ -422,9 +422,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
     return props.boardUnavailable || (error !== null && (controller.revalidating || (requiresGrant && errorCode(error) === "not_found")));
   };
   const blocked = createMemo(() => hidden() || unavailable());
-  const refs = props.self && props.features?.includes("item.resolve_refs")
-    ? { props, controller, blocked, load: () => withStyles(() => import("./TaskRefChips")) }
-    : undefined;
+  const refs = { props, controller, blocked };
   const loadFailed = (): string | null => {
     track();
     const error = controller.loadError;

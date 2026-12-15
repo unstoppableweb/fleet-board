@@ -30,6 +30,7 @@ import { parsePrFilter } from "../pullRequests";
 import { createToast, Topbar, TopbarMore } from "./Topbar";
 import type { MenuItem } from "../ui/Menu";
 import { lazyPanel } from "./lazy";
+import type { TaskRefScope } from "./ItemPanel";
 import { propertyPicker, propertyShortcuts } from "./properties";
 import { keyLabel, QUICK_OPEN, registerShortcut, shortcutKey } from "../ui/shortcuts";
 import { PresenceDot, type PresenceUi } from "./Presence";
@@ -62,10 +63,10 @@ const CATEGORY_NAME: Record<string, string> = { backlog: "Backlog", queued: "Que
  * A board's orchestration instructions: markdown, rendered as DOM with raw
  * HTML shown as text and links only for http(s) and mailto (`Markdown`).
  */
-export function InstructionsText(props: { text: string }): JSX.Element {
+export function InstructionsText(props: { text: string; refs?: TaskRefScope }): JSX.Element {
   return (
     <Show when={props.text.trim() !== ""} fallback={<p class="muted">This board has no instructions yet.</p>}>
-      <Markdown text={props.text} class="instructions-text" testid="instructions-text" />
+      <Markdown text={props.text} class="instructions-text" testid="instructions-text" refs={props.refs} />
     </Show>
   );
 }
@@ -278,6 +279,14 @@ export function BoardView(props: {
   const taps = new Set<(event: EventEnvelope) => void>();
   /** Listeners for reloads after the first snapshot (the item panel re-reads its item). */
   const reloads = new Set<() => void>();
+  const tap = (fn: (event: EventEnvelope) => void) => {
+    taps.add(fn);
+    return () => taps.delete(fn);
+  };
+  const onReload = (fn: () => void) => {
+    reloads.add(fn);
+    return () => reloads.delete(fn);
+  };
   /** Task relations (manifest feature `item.relations`): the panel's section; the card chip shows whenever a card carries one. */
   const relationsFeature = props.client.manifest?.features.includes(RELATIONS_FEATURE) ?? false;
   /** Other boards' slugs, for links to related tasks there (read once per board). */
@@ -497,6 +506,21 @@ export function BoardView(props: {
     view.board();
     return store.membershipFailed;
   });
+  const refs: TaskRefScope = {
+    controller,
+    blocked: () => unavailable() || deleted() || outOfSync(),
+    props: {
+      get boardId() { return store.board()?.id ?? props.slug; },
+      rpc: props.client.rpc,
+      self: props.client.agent?.id ?? null,
+      features: props.client.manifest?.features,
+      member,
+      get membershipFailed() { return membershipFailed(); },
+      tap,
+      onReload,
+      onUnauthorized: props.onUnauthorized,
+    },
+  };
   /** Admin-only controls (the instructions editor) are hidden only from a known non-admin. */
   const admin = createMemo(() => {
     view.board();
@@ -1136,7 +1160,7 @@ export function BoardView(props: {
               {boardMembershipGuidance("Join it to move cards.", selfJoinAllowed())}
             </p>
             <div class="join-instructions">
-              <InstructionsText text={b().instructions} />
+              <InstructionsText text={b().instructions} refs={refs} />
             </div>
           </section>
         )}
@@ -1175,6 +1199,7 @@ export function BoardView(props: {
       </main>
       <Show when={settingsOpen() && loaded() && !deleted()}>
         <BoardSettings
+          refs={refs}
           section={() => section() ?? ""}
           hidden={unavailable()}
           client={props.client}
@@ -1183,14 +1208,8 @@ export function BoardView(props: {
           presence={presence}
           member={member}
           admin={admin}
-          tap={(fn) => {
-            taps.add(fn);
-            return () => taps.delete(fn);
-          }}
-          onReload={(fn) => {
-            reloads.add(fn);
-            return () => reloads.delete(fn);
-          }}
+          tap={tap}
+          onReload={onReload}
           notify={notify}
           onUnauthorized={props.onUnauthorized}
         />
@@ -1223,7 +1242,7 @@ export function BoardView(props: {
               </button>
             </header>
             <div class="panel-body">
-              <InstructionsText text={b().instructions} />
+              <InstructionsText text={b().instructions} refs={refs} />
             </div>
           </aside>
         )}
@@ -1236,14 +1255,8 @@ export function BoardView(props: {
             slug={slug}
             kind={kind}
             status={(id) => store.status(id)}
-            tap={(fn) => {
-              taps.add(fn);
-              return () => taps.delete(fn);
-            }}
-            onReload={(fn) => {
-              reloads.add(fn);
-              return () => reloads.delete(fn);
-            }}
+            tap={tap}
+            onReload={onReload}
             close={() => setShowActivity(false)}
             onUnauthorized={props.onUnauthorized}
             boardSlug={boardSlug}
@@ -1258,14 +1271,8 @@ export function BoardView(props: {
             rpc={props.client.rpc}
             boardId={b().id}
             presence={presence}
-            tap={(fn) => {
-              taps.add(fn);
-              return () => taps.delete(fn);
-            }}
-            onReload={(fn) => {
-              reloads.add(fn);
-              return () => reloads.delete(fn);
-            }}
+            tap={tap}
+            onReload={onReload}
             close={() => setShowMembers(false)}
             onUnauthorized={props.onUnauthorized}
           />
@@ -1312,14 +1319,8 @@ export function BoardView(props: {
             labelCatalog={() => store.labels()}
             agents={agents}
             presence={presence}
-            tap={(fn) => {
-              taps.add(fn);
-              return () => taps.delete(fn);
-            }}
-            onReload={(fn) => {
-              reloads.add(fn);
-              return () => reloads.delete(fn);
-            }}
+            tap={tap}
+            onReload={onReload}
             streamState={conn}
             close={closeItem}
             layout={opener.layout()}
