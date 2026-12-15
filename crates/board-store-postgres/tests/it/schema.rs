@@ -681,10 +681,10 @@ fn a_fresh_workspace_migrates_once_and_keeps_its_store_id() -> TestResult {
     assert!(non_superuser, "the test migrator must not be a superuser");
     migrate(&workspace.migrator_config(), NoTls, &workspace.schema)?;
     let first = meta(&mut migrator, &workspace.schema)?;
-    assert_eq!(CURRENT_VERSION, 6);
+    assert_eq!(CURRENT_VERSION, 7);
     assert!(
-        first.get("postgres_schema").map(String::as_str) == Some("6"),
-        "meta does not record PostgreSQL schema version 6"
+        first.get("postgres_schema").map(String::as_str) == Some("7"),
+        "meta does not record PostgreSQL schema version 7"
     );
     assert!(
         first.get("sqlite_schema").map(String::as_str) == Some("45"),
@@ -763,14 +763,14 @@ fn a_version_one_workspace_upgrades_and_preserves_existing_rows() -> TestResult 
     };
     let before = replica_rows(&mut migrator)?;
     let mut expected_meta = meta(&mut migrator, schema)?;
-    expected_meta.insert("postgres_schema".into(), "6".into());
+    expected_meta.insert("postgres_schema".into(), CURRENT_VERSION.to_string());
     expected_meta.insert("sqlite_schema".into(), "45".into());
 
     for _ in 0..2 {
         migrate(&workspace.migrator_config(), NoTls, schema)?;
         assert!(
             meta(&mut migrator, schema)? == expected_meta,
-            "migration did not update only the PostgreSQL schema version to 6"
+            "migration did not update the schema versions"
         );
         assert!(
             replica_rows(&mut migrator)? == before,
@@ -849,14 +849,14 @@ fn a_version_two_workspace_upgrades_and_preserves_existing_rows() -> TestResult 
     };
     let before = existing_rows(&mut migrator)?;
     let mut expected_meta = meta(&mut migrator, schema)?;
-    expected_meta.insert("postgres_schema".into(), "6".into());
+    expected_meta.insert("postgres_schema".into(), CURRENT_VERSION.to_string());
     expected_meta.insert("sqlite_schema".into(), "45".into());
 
     for _ in 0..2 {
         migrate(&workspace.migrator_config(), NoTls, schema)?;
         assert!(
             meta(&mut migrator, schema)? == expected_meta,
-            "the version 2 migration did not update only the PostgreSQL version to 6"
+            "the version 2 migration did not update the schema versions"
         );
         assert!(
             existing_rows(&mut migrator)? == before,
@@ -997,7 +997,7 @@ fn a_version_four_workspace_upgrades_and_preserves_existing_rows() -> TestResult
     };
     let before = snapshot(&mut migrator)?;
     let mut expected_meta = meta(&mut migrator, schema)?;
-    expected_meta.insert("postgres_schema".into(), "6".into());
+    expected_meta.insert("postgres_schema".into(), CURRENT_VERSION.to_string());
     expected_meta.insert("sqlite_schema".into(), "45".into());
     for _ in 0..2 {
         migrate(&workspace.migrator_config(), NoTls, schema)?;
@@ -1037,6 +1037,44 @@ fn version_five_workspace() -> Result<Workspace, Box<dyn Error>> {
 }
 
 #[test]
+fn a_version_six_workspace_indexes_existing_events_by_actor() -> TestResult {
+    let workspace = version_five_workspace()?;
+    let schema = &workspace.schema;
+    let mut migrator = workspace.migrator()?;
+    migrator
+        .batch_execute(&format!(
+            "{}\nUPDATE {schema}.meta SET value = '6' WHERE key = 'postgres_schema';",
+            include_str!("../../migrations/0006_client_session.sql")
+                .replace("\"__workspace__\"", &format!("\"{schema}\""))
+        ))
+        .map_err(safe("apply migration 0006"))?;
+    seed_slug_owner(&mut migrator, schema)?;
+    migrator
+        .batch_execute(&format!(
+            "INSERT INTO {schema}.events (seq, tag, at, actor, actor_name, kind, data)
+             VALUES (12, 13, 14, 'agent_a', 'Alice', 'board_created', '{{}}')"
+        ))
+        .map_err(safe("seed the version 6 event"))?;
+    let mut expected = meta(&mut migrator, schema)?;
+    expected.insert("postgres_schema".into(), CURRENT_VERSION.to_string());
+    migrate(&workspace.migrator_config(), NoTls, schema)?;
+    assert_eq!(meta(&mut migrator, schema)?, expected);
+    let indexed: bool = migrator
+        .query_one(
+            &format!(
+                "SELECT EXISTS (SELECT 1 FROM {schema}.events WHERE actor='agent_a' AND seq=12)
+                    AND to_regclass('{schema}.events_actor') IS NOT NULL"
+            ),
+            &[],
+        )
+        .map_err(safe("query indexed event"))?
+        .try_get(0)
+        .map_err(safe("read indexed event"))?;
+    assert!(indexed);
+    Ok(())
+}
+
+#[test]
 fn a_version_five_workspace_upgrades_and_preserves_existing_rows() -> TestResult {
     let workspace = version_five_workspace()?;
     let schema = &workspace.schema;
@@ -1064,7 +1102,7 @@ fn a_version_five_workspace_upgrades_and_preserves_existing_rows() -> TestResult
     };
     let before = snapshot(&mut migrator)?;
     let mut expected_meta = meta(&mut migrator, schema)?;
-    expected_meta.insert("postgres_schema".into(), "6".into());
+    expected_meta.insert("postgres_schema".into(), CURRENT_VERSION.to_string());
     expected_meta.insert("sqlite_schema".into(), "45".into());
     for _ in 0..2 {
         migrate(&workspace.migrator_config(), NoTls, schema)?;
@@ -1589,7 +1627,7 @@ fn a_version_three_workspace_upgrades_and_preserves_existing_rows() -> TestResul
         .map_err(safe("insert a version 3 same-board alias"))?;
     let before = slug_rows(&mut runtime, schema)?;
     let mut expected_meta = meta(&mut runtime, schema)?;
-    expected_meta.insert("postgres_schema".into(), "6".into());
+    expected_meta.insert("postgres_schema".into(), CURRENT_VERSION.to_string());
     expected_meta.insert("sqlite_schema".into(), "45".into());
 
     for _ in 0..2 {
@@ -2003,6 +2041,8 @@ fn a_current_workspace_must_have_all_ported_tables() -> TestResult {
 
 #[test]
 fn invalid_metadata_is_not_repaired_by_migration() -> TestResult {
+    let noncanonical =
+        format!("UPDATE {{meta}} SET value = '0{CURRENT_VERSION}' WHERE key = 'postgres_schema'");
     for (change, expected) in [
         (
             "DELETE FROM {meta} WHERE key = 'store_id'",
@@ -2024,10 +2064,7 @@ fn invalid_metadata_is_not_repaired_by_migration() -> TestResult {
             "DELETE FROM {meta} WHERE key = 'postgres_schema'",
             MigrateError::VersionUnreadable,
         ),
-        (
-            "UPDATE {meta} SET value = '06' WHERE key = 'postgres_schema'",
-            MigrateError::SchemaCorrupt,
-        ),
+        (noncanonical.as_str(), MigrateError::SchemaCorrupt),
     ] {
         let workspace = migrated()?;
         let schema = &workspace.schema;
@@ -2493,21 +2530,21 @@ fn a_newer_schema_version_is_refused_and_left_unchanged() -> TestResult {
     migrator
         .execute(
             &format!(
-                "UPDATE {}.meta SET value = '7' WHERE key = 'postgres_schema'",
+                "UPDATE {}.meta SET value = '8' WHERE key = 'postgres_schema'",
                 workspace.schema
             ),
             &[],
         )
-        .map_err(safe("set version 7"))?;
+        .map_err(safe("set version 8"))?;
     let before = meta(&mut migrator, &workspace.schema)?;
     let result = migrate(&workspace.migrator_config(), NoTls, &workspace.schema);
     assert!(
-        result == Err(MigrateError::Newer { found: 7 }),
+        result == Err(MigrateError::Newer { found: 8 }),
         "migration did not refuse the newer version"
     );
     assert_eq!(
         open_runtime(&mut workspace.runtime()?, &workspace.schema, None),
-        Err(RuntimeOpenError::Newer { found: 7 })
+        Err(RuntimeOpenError::Newer { found: 8 })
     );
     assert!(
         meta(&mut migrator, &workspace.schema)? == before,

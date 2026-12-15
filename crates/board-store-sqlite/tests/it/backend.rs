@@ -15329,6 +15329,45 @@ fn runbook_40_to_39() -> Result<String, Box<dyn std::error::Error>> {
     runbook_step("  -- 40 → 39: put back the 0037 count index.")
 }
 
+fn runbook_47_to_46() -> Result<String, Box<dyn std::error::Error>> {
+    runbook_step("  -- 47 → 46: drop the event actor index.")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn event_actor_index_upgrade_preserves_store_and_cursor() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("activity.db");
+    let store = SqliteStore::open(&path)?;
+    test_actor(&store).await?;
+    let head = store.head().await?;
+    store.close().await?;
+
+    let step = runbook_47_to_46()?;
+    run_in_sqlite3_shell(&path, &step)?;
+    refused_44_to_43(&path, &step, "this step needs user_version 47", 46)?;
+    let index_keys = || -> TestResult<Option<String>> {
+        Ok(Connection::open(&path)?.query_row(
+            "SELECT group_concat(name) FROM (SELECT name FROM \
+             pragma_index_info('events_actor') ORDER BY seqno)",
+            [],
+            |row| row.get(0),
+        )?)
+    };
+    assert_eq!(index_keys()?, None);
+    let upgraded = SqliteStore::open(&path)?;
+    assert_eq!(upgraded.store_id(), head.store_id);
+    assert_eq!(upgraded.head().await?, head);
+    assert_eq!(index_keys()?.as_deref(), Some("actor,seq"));
+    upgraded.close().await?;
+    Ok(())
+}
+
+fn fixture_at_v45(path: &std::path::Path) -> TestResult {
+    run_in_sqlite3_shell(path, &runbook_47_to_46()?)?;
+    run_in_sqlite3_shell(path, &runbook_46_to_45()?)?;
+    Ok(())
+}
+
 fn runbook_46_to_45() -> Result<String, Box<dyn std::error::Error>> {
     runbook_step("  -- 46 → 45: remove item_waits and card.waits when single-wait compatible.")
 }
@@ -15397,7 +15436,7 @@ fn check_wait_downgrade_guards(source: &std::path::Path) -> TestResult {
 }
 
 fn fixture_at_v44(path: &std::path::Path) -> TestResult {
-    run_in_sqlite3_shell(path, &runbook_46_to_45()?)?;
+    fixture_at_v45(path)?;
     let connection = Connection::open(path)?;
     let count: i64 = connection.query_row(
         "SELECT count(*) FROM events WHERE client_session IS NOT NULL",
@@ -15457,7 +15496,7 @@ async fn wiki_v43_upgrade_preserves_board_and_cursor() -> TestResult {
         .board;
     let head = store.head().await?;
     store.close().await?;
-    run_in_sqlite3_shell(&path, &runbook_46_to_45()?)?;
+    fixture_at_v45(&path)?;
     run_in_sqlite3_shell(&path, &runbook_45_to_44()?)?;
     let downgrade = runbook_44_to_43()?;
     run_in_sqlite3_shell(&path, &downgrade)?;
@@ -15561,7 +15600,7 @@ async fn client_session_v44_upgrade_preserves_store_and_records_session() -> Tes
     let head = store.head().await?;
     store.close().await?;
 
-    run_in_sqlite3_shell(&path, &runbook_46_to_45()?)?;
+    fixture_at_v45(&path)?;
     let downgrade = runbook_45_to_44()?;
     run_in_sqlite3_shell(&path, &downgrade)?;
     refused_44_to_43(&path, &downgrade, "this step needs user_version 45", 44)?;
@@ -15665,7 +15704,7 @@ async fn client_session_v44_upgrade_preserves_store_and_records_session() -> Tes
             .join("client-session-upgrade.db.pre-45.bak")
             .is_file()
     );
-    run_in_sqlite3_shell(&path, &runbook_46_to_45()?)?;
+    fixture_at_v45(&path)?;
     refused_44_to_43(&path, &downgrade, "client_session data must be absent", 45)?;
     Ok(())
 }
@@ -15745,7 +15784,7 @@ async fn wiki_v44_downgrade_refuses_data_events_and_keys() -> TestResult {
         .update_wiki_page(&ctx, board, page.id, 1, "replacement".into(), limits)
         .await?;
     store.close().await?;
-    run_in_sqlite3_shell(&path, &runbook_46_to_45()?)?;
+    fixture_at_v45(&path)?;
     run_in_sqlite3_shell(&path, &runbook_45_to_44()?)?;
 
     let step = runbook_44_to_43()?;
@@ -21282,7 +21321,7 @@ async fn item_waits_upgrade_preserves_waits_store_id_and_history() -> TestResult
     let struct_wait_id = w_struct.wait_id.ok_or("missing structured wait_id")?;
     store.close().await?;
 
-    run_in_sqlite3_shell(&path, &runbook_46_to_45()?)?;
+    fixture_at_v45(&path)?;
     assert_eq!(
         board_store_sqlite::token_pass::count(&path, &std::fs::metadata(&path)?)?.schema_version,
         45
@@ -21462,7 +21501,7 @@ async fn item_waits_upgrade_preserves_waits_store_id_and_history() -> TestResult
     let compatible = dir.path().join("compatible.db");
     answers.backup(&compatible).await?;
     answers.close().await?;
-    run_in_sqlite3_shell(&compatible, &runbook_46_to_45()?)?;
+    fixture_at_v45(&compatible)?;
     assert_eq!(
         Connection::open(&compatible)?
             .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?,
@@ -21490,6 +21529,7 @@ async fn item_waits_upgrade_preserves_waits_store_id_and_history() -> TestResult
             .target_expired
     );
     reopened.close().await?;
+    run_in_sqlite3_shell(&answer_path, &runbook_47_to_46()?)?;
     check_wait_downgrade_guards(&answer_path)?;
     for (item, wait) in [(task_plain.id, plain), (structured, w_struct.wait_id)] {
         upgraded

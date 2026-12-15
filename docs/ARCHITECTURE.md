@@ -4274,7 +4274,9 @@ One database file `$BOARD_HOME/board.db`.
     (`item_waits_upgrade_preserves_waits_store_id_and_history`). All ten text
     columns of `item_waits` are registered in `token_pass.rs`. The downgrade
     checks that schema 45 can read the current wait from the item or its events.
-    `CURRENT_SCHEMA_VERSION = 46` (exported as
+  - `0047` adds `events_actor` on `events(actor, seq)`. Activity for one
+    actor can seek by sequence without scanning other actors' events.
+    `CURRENT_SCHEMA_VERSION = 47` (exported as
     `board_store_sqlite::SCHEMA_VERSION`). A committed guard requires the
     migration files to be exactly `0001` through that version, so two
     branches that each add the next number cannot both land unrenumbered.
@@ -4362,6 +4364,24 @@ One database file `$BOARD_HOME/board.db`.
   ALTER TABLE comments DROP COLUMN reply_to;
   PRAGMA user_version=31;
   DROP TABLE downgrade_guard;
+  COMMIT;
+  ```
+
+  **47 → 46 downgrade (activity index).** Stop the daemon and every agent
+  that can start it. Keep the schema 46 backup. Use the file-based
+  procedure above. This step removes only the index.
+
+  ```sql
+  -- 47 → 46: drop the event actor index.
+  .bail on
+  PRAGMA ignore_check_constraints=OFF;
+  BEGIN IMMEDIATE;
+  CREATE TEMP TABLE downgrade_version_guard (
+    v INTEGER NOT NULL CONSTRAINT "this step needs user_version 47" CHECK (v=47));
+  INSERT INTO downgrade_version_guard SELECT user_version FROM pragma_user_version;
+  DROP INDEX events_actor;
+  PRAGMA user_version=46;
+  DROP TABLE downgrade_version_guard;
   COMMIT;
   ```
 
@@ -4772,7 +4792,7 @@ One database file `$BOARD_HOME/board.db`.
   every older `board.db.pre-<N>.bak` and for `board backup` output.
 
   Stop the daemon and every agent that can start it, in the launchd order
-  above. To return to the schema-37 binary, run 46 → 45, 45 → 44, 44 → 43, 43 → 42, 42 → 41,
+  above. To return to the schema-37 binary, run 47 → 46, 46 → 45, 45 → 44, 44 → 43, 43 → 42, 42 → 41,
   41 → 40, 40 → 39 and 39 → 38 (above), then 38 → 37. For an older
   binary, run it first, then the 37 → 36 step below, the 36 → 35 step
   (the `0036` estimate note above) and the older steps, newest first. Use

@@ -4,8 +4,9 @@ This crate migrates and validates the PostgreSQL workspace schema for the
 store, and stages the first part of the PostgreSQL `Store`. It is not wired
 into `boardd` and is not ready for production use until the store wiring
 follow-up lands. It requires
-PostgreSQL 17 and a UTF8 database. Version 6 matches the ported tables of
-SQLite schema 45 and adds the hosted blob state. Upgrades preserve the store
+PostgreSQL 17 and a UTF8 database. Version 7 matches the ported tables of
+SQLite schema 45 and adds the hosted blob state and the event actor index
+from SQLite schema 47. Upgrades preserve the store
 ID and existing rows.
 
 | Migration | Schema changes |
@@ -16,6 +17,7 @@ ID and existing rows.
 | `0004_board_slug_triggers.sql` | ASCII-folded slug reservations across boards and aliases. A conflict reports `FB001` (`slug_reserved`). |
 | `0005_items_comments_attachments_wiki.sql` | Item graph, comments, mentions, attachments, blob state and erasure, wiki, and the metadata write lock |
 | `0006_client_session.sql` | Caller session column (`events.client_session`) matching SQLite schema 45 |
+| `0007_events_actor.sql` | Activity index on `events(actor, seq)` |
 
 The schema owner (the migrating role) is trusted. The verifier detects
 accidental schema changes that would break the store at runtime. It does not
