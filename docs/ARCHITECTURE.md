@@ -5642,6 +5642,7 @@ on the owner event; message options accept `-` to read stdin.
     `last_admin`), `5` not found, `6` nothing to claim, `7` not registered or not authenticated, or
     `forbidden` (`admin_required`, `attachment_removal`, `move_board_source`,
     `author_required`, `structured_answer`, `comment_delete_required`,
+    `wait_clear_requires_force`,
     `urgent_sender_required` (an urgent send by an agent outside
     `delivery.urgent_senders`), or a refused `settings` change), `8` not a member of the board (the hint
     names `board board join`) or `conflict/too_many_aliases` (release an

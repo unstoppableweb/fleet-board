@@ -421,6 +421,7 @@ fn error_exit_code(
                         | "author_required"
                         | "structured_answer"
                         | "comment_delete_required"
+                        | "wait_clear_requires_force"
                         | "urgent_sender_required"
                 )
             });
