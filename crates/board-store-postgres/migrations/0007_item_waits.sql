@@ -49,4 +49,10 @@ CREATE INDEX item_waits_item_ended
     ON "__workspace__".item_waits (item_id, ended_seq NULLS FIRST, wait_id)
     WHERE state OPERATOR(pg_catalog.<>) 'active';
 
+CREATE INDEX item_waits_board_ended
+    ON "__workspace__".item_waits (item_id, board_id, ended_seq NULLS FIRST, wait_id)
+    WHERE state OPERATOR(pg_catalog.<>) 'active';
+
+CREATE INDEX item_waits_item ON "__workspace__".item_waits (item_id);
+
 UPDATE "__workspace__".meta SET value = '46' WHERE key OPERATOR(pg_catalog.=) 'sqlite_schema';

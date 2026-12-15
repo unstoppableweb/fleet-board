@@ -5290,10 +5290,12 @@ Current pages and retained revisions store validated UTF-8 Markdown as
 
 Migration `0007` upgrades workspace schema 6 to 7 (matching SQLite schema 46)
 and preserves the store ID, item versions, and existing rows. It takes
-`acquire_workspace_write_lock()`, creates `item_waits` with the same four
+`acquire_workspace_write_lock()`, creates `item_waits` with the same five
 partial indexes as SQLite (`item_waits_active_key`, `item_waits_active_item`,
-`item_waits_active_agent_since`, `item_waits_item_ended`), backfills active
-single-wait rows from `items` into `item_waits` and `card.waits`, and updates
+`item_waits_active_agent_since`, `item_waits_item_ended`, `item_waits_board_ended`)
+and the unconditional `item_waits_item` index. It copies one active wait per
+step from `items` into `item_waits` and `card.waits`, checks the latest
+`waiting_on` change for a matching expiry marker, and updates
 `meta.sqlite_schema` to `46`. Runtime grants `SELECT, INSERT, UPDATE` on
 `item_waits`. Its upgrade test starts at workspace schema 6
 (`a_version_six_workspace_upgrades_and_backfills_item_waits`).

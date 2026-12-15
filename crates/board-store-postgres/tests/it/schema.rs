@@ -1072,13 +1072,20 @@ fn a_version_six_workspace_upgrades_and_backfills_item_waits() -> TestResult {
             &[&status_id.to_string(), &board_id.to_string()],
         )
         .map_err(safe("seed v6 status"))?;
+    let snapshot = serde_json::json!({
+        "wait_id": existing_wait_id, "agent": card_with_id["waiting_on"],
+        "asker": card_with_id["waiting_by"], "question": "Ship it?"
+    });
+    let marker = serde_json::json!({"changes": [{
+        "field": "waiting_on", "from": snapshot, "to": snapshot, "target_expired": true
+    }]});
     migrator
         .execute(
             &format!(
-                "INSERT INTO {schema}.events (seq, tag, at, actor, actor_name, kind, data, client_session) \
-                 VALUES (7, 1, 10, $1, 'asker', 'board_created', '{{}}', 'ses_pg_v6')"
+                "INSERT INTO {schema}.events (seq, tag, at, actor, actor_name, kind, data, client_session, item_id) \
+                 VALUES (7, 1, 70, $1, 'asker', 'item_updated', $2, 'ses_pg_v6', $3)"
             ),
-            &[&asker_id.to_string()],
+            &[&asker_id.to_string(), &marker.to_string(), &item_with_id.to_string()],
         )
         .map_err(safe("seed v6 event"))?;
     let insert_item = format!(
@@ -1156,7 +1163,7 @@ fn a_version_six_workspace_upgrades_and_backfills_item_waits() -> TestResult {
     let rows = migrator
         .query(
             &format!(
-                "SELECT wait_id, item_id, agent_id, asker_id, state, question, since \
+                "SELECT wait_id, item_id, agent_id, asker_id, state, question, since, target_expired \
                  FROM {schema}.item_waits ORDER BY since"
             ),
             &[],
@@ -1193,6 +1200,27 @@ fn a_version_six_workspace_upgrades_and_backfills_item_waits() -> TestResult {
     );
     assert_eq!(plain_card.waits.len(), 1);
     assert_eq!(plain_card.waits[0].wait_id.to_string(), generated_wait_id);
+    assert!(!plain_card.waits[0].target_expired);
+    assert_eq!(rows[1].get::<_, i64>(7), 0);
+    let check = migrator
+        .query_one(
+            &format!(
+                "SELECT card, to_regclass('{schema}.item_waits_board_ended') IS NOT NULL, \
+         to_regclass('{schema}.item_waits_item') IS NOT NULL FROM {schema}.items WHERE id=$1"
+            ),
+            &[&item_with_id.to_string()],
+        )
+        .map_err(safe("read expiry marker and wait indexes"))?;
+    let card: board_core::ItemCard = serde_json::from_str(&check.get::<_, String>(0))?;
+    assert_eq!(
+        (
+            rows[0].get::<_, i64>(7),
+            card.waits[0].target_expired,
+            check.get::<_, bool>(1),
+            check.get::<_, bool>(2)
+        ),
+        (1, true, true, true)
+    );
     Ok(())
 }
 

@@ -1446,6 +1446,8 @@ fk_triggers|item_waits|item_waits_item_id_fkey|4|true
 index|item_waits|item_waits_active_agent_since|btree|false|false|true|4 8 2 1|0 0 0 0||(state = 'active'::text)
 index|item_waits|item_waits_active_item|btree|false|false|true|2 8 1|0 0 0||(state = 'active'::text)
 index|item_waits|item_waits_active_key|btree|true|false|true|2 4 0|0 0 2|COALESCE(asker_id, ''::text)|(state = 'active'::text)
+index|item_waits|item_waits_board_ended|btree|false|false|true|2 3 10 1|0 0 2 0||(state <> 'active'::text)
+index|item_waits|item_waits_item|btree|false|false|true|2|0||
 index|item_waits|item_waits_item_ended|btree|false|false|true|2 10 1|0 2 0||(state <> 'active'::text)
 index|item_waits|item_waits_pkey|btree|true|true|true|1|0||
 index key|item_waits|item_waits_active_agent_since|1|pg_catalog.C|pg_catalog|text_ops
@@ -1458,6 +1460,11 @@ index key|item_waits|item_waits_active_item|3|pg_catalog.C|pg_catalog|text_ops
 index key|item_waits|item_waits_active_key|1|pg_catalog.C|pg_catalog|text_ops
 index key|item_waits|item_waits_active_key|2|pg_catalog.C|pg_catalog|text_ops
 index key|item_waits|item_waits_active_key|3|pg_catalog.C|pg_catalog|text_ops
+index key|item_waits|item_waits_board_ended|1|pg_catalog.C|pg_catalog|text_ops
+index key|item_waits|item_waits_board_ended|2|pg_catalog.C|pg_catalog|text_ops
+index key|item_waits|item_waits_board_ended|3||pg_catalog|int8_ops
+index key|item_waits|item_waits_board_ended|4|pg_catalog.C|pg_catalog|text_ops
+index key|item_waits|item_waits_item|1|pg_catalog.C|pg_catalog|text_ops
 index key|item_waits|item_waits_item_ended|1|pg_catalog.C|pg_catalog|text_ops
 index key|item_waits|item_waits_item_ended|2||pg_catalog|int8_ops
 index key|item_waits|item_waits_item_ended|3|pg_catalog.C|pg_catalog|text_ops
@@ -1761,21 +1768,24 @@ fn agent_ref_for_backfill(
 /// Backfills `item_waits` and `card.waits` from active single-wait columns on
 /// `items` without changing `version`, `events`, or `store_id`.
 fn backfill_item_waits(transaction: &mut impl Sql, schema: &str) -> Result<(), MigrateError> {
-    let rows = transaction.query(
-        &format!(
-            "SELECT id, board_id, waiting_on, waiting_by, waiting_question, waiting_since, \
-                    card, data \
+    let select = format!(
+        "SELECT id, board_id, waiting_on, waiting_by, waiting_question, waiting_since, \
+                    card, data, (SELECT change::pg_catalog.text FROM \"{schema}\".events e \
+                    CROSS JOIN LATERAL pg_catalog.jsonb_path_query(e.data::pg_catalog.jsonb, \
+                        '$.changes[*] ? (@.field == \"waiting_on\")') AS marker(change) \
+                    WHERE e.item_id OPERATOR(pg_catalog.=) items.id \
+                      AND e.kind OPERATOR(pg_catalog.=) ANY (ARRAY['item_updated', 'item_moved', \
+                          'item_released']::pg_catalog.text[]) ORDER BY e.seq DESC LIMIT 1) \
              FROM \"{schema}\".items \
-             WHERE waiting_on IS NOT NULL \
+             WHERE id OPERATOR(pg_catalog.>) $1 AND waiting_on IS NOT NULL \
                AND NOT EXISTS ( \
                    SELECT 1 FROM \"{schema}\".item_waits w \
                    WHERE w.item_id OPERATOR(pg_catalog.=) items.id \
                ) \
-             ORDER BY id"
-        ),
-        &[],
-    )?;
-    for row in rows {
+             ORDER BY id LIMIT 1"
+    );
+    let mut cursor = String::new();
+    while let Some(row) = transaction.query_opt(&select, &[&cursor])? {
         let id_s: &str = row.try_get(0)?;
         let board_s: &str = row.try_get(1)?;
         let on_s: &str = row.try_get(2)?;
@@ -1816,6 +1826,16 @@ fn backfill_item_waits(transaction: &mut impl Sql, schema: &str) -> Result<(), M
             .waiting_since
             .or_else(|| since_col.map(Timestamp))
             .unwrap_or(card.updated_at);
+        let change = row
+            .try_get::<_, Option<&str>>(8)?
+            .map(serde_json::from_str::<board_core::ItemChange>)
+            .transpose()
+            .map_err(|_| MigrateError::SchemaCorrupt)?;
+        let target_expired = matches!(change,
+            Some(board_core::ItemChange::WaitingOn { to: Some(snapshot), target_expired: true, .. })
+                if snapshot.wait_id == card.wait_id && snapshot.agent.id == agent.id
+                    && snapshot.asker.as_ref().map(|entry| entry.id) == asker.as_ref().map(|entry| entry.id)
+                    && snapshot.question == question);
         let data = BackfillWaitData {
             agent: agent.clone(),
             asker: asker.clone(),
@@ -1830,7 +1850,7 @@ fn backfill_item_waits(transaction: &mut impl Sql, schema: &str) -> Result<(), M
                 "INSERT INTO \"{schema}\".item_waits \
                  (wait_id, item_id, board_id, agent_id, asker_id, state, question, since, \
                   ended_at, ended_seq, ended_by, ended_comment, target_expired, data) \
-                 VALUES ($1, $2, $3, $4, $5, 'active', $6, $7, NULL, NULL, NULL, NULL, 0, $8) \
+                 VALUES ($1, $2, $3, $4, $5, 'active', $6, $7, NULL, NULL, NULL, NULL, $8, $9) \
                  RETURNING wait_id"
             ),
             &[
@@ -1841,6 +1861,7 @@ fn backfill_item_waits(transaction: &mut impl Sql, schema: &str) -> Result<(), M
                 &asker_id_s,
                 &question,
                 &since.0,
+                &i64::from(target_expired),
                 &wait_data,
             ],
         )?;
@@ -1857,7 +1878,7 @@ fn backfill_item_waits(transaction: &mut impl Sql, schema: &str) -> Result<(), M
             question_preview,
             question_truncated,
             question_count,
-            target_expired: false,
+            target_expired,
         };
         card.waits = vec![entry.clone()];
         detail.card.waits = vec![entry];
@@ -1872,6 +1893,7 @@ fn backfill_item_waits(transaction: &mut impl Sql, schema: &str) -> Result<(), M
             ),
             &[&encoded_card, &encoded_detail, &id_s],
         )?;
+        id_s.clone_into(&mut cursor);
     }
     Ok(())
 }
