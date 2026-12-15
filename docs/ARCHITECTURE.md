@@ -2796,8 +2796,10 @@ generation right before they send:
   that delete, nor its timeout result.
   Hosted tools and polls use RPC dispatch and its release decision, including
   scoped errors, replays and first-run writes. A poll keeps the watches of
-  all its reads. An inbox wait watches access before it opens. A matched
-  result keeps that watch. A timeout or cancel answer holds no board data
+  all its reads. An inbox wait watches the agent and its grants before it
+  opens, not item moves. A delete or a move of an unrelated item does
+  not end it. A matched result keeps that watch, and adds a watch on the
+  item that the message names. A timeout or cancel answer holds no board data
   and keeps no watch of a read: a delete or a move that commits while the
   wait is open does not refuse it. Time spent waiting for a message does
   not count against the result's release budget.
@@ -2845,7 +2847,8 @@ generation right before they send:
   the local rules. A hosted cancel takes no lock of its own: its reply gets
   the hosted release decision, and the request guard ends the call under
   that decision, with no await between the decision and the hand-off of the
-  202. A decision that fails (a pending change at the deadline, a
+  202. A pending change at the first credential check does not drop a hosted
+  cancel: the release decision waits for the change. A decision that fails (a pending change at the deadline, a
   revocation or an expiry) leaves the call open and answers 503 or 401.
 - **Attachment download.** The handler notes `finished` before it opens
   the file, and opens it again when `started` changed after its credential
@@ -5687,8 +5690,10 @@ its 250 ms budget is left out of that reply).
   delete removed (§5); a local first-run write has no last check, so its
   transaction's refusal of a revoked token stays an `unauthorized` tool
   error at HTTP 200, an open path of §5; a hosted first-run write that
-  returns board data gets the release decision of §5, and a decision that
-  fails is the read-first answer), `unsupported` (`-32602` unknown tool) and `internal` (`-32603`). Agent tokens in an error's message or details are
+  returns board data gets the release decision of §5. A confirmed
+  revocation or expiry is HTTP 401 first. Otherwise a decision that fails
+  is the read-first answer, and for `board_inbox_read` the retryable
+  `unavailable` with `details.reread_ids`), `unsupported` (`-32602` unknown tool) and `internal` (`-32603`). Agent tokens in an error's message or details are
   redacted. A change sent without an `idempotency_key` whose response was
   lost or timed out is `unavailable` with `details.outcome: "unknown"` and
   `retryable: false`. `board mcp` retries a keyed change once with the same

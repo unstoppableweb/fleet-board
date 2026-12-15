@@ -395,7 +395,12 @@ async fn serve_request(
                     if let Some(hold) = &hold {
                         hold.at_store_check().await;
                     }
-                    if let Err(error) = board.still_valid(&auth).await {
+                    // A hosted cancel meets a pending change at the release
+                    // decision, which waits for the change.
+                    let hosted = board.hosted_read_member(&auth.actor()).is_some();
+                    if let Err(error) = board.still_valid(&auth).await
+                        && !(hosted && error == board_daemon::board::credential_change_pending())
+                    {
                         return refused_before_dispatch(&auth, error);
                     }
                     cancels = Some(id);
@@ -1358,6 +1363,18 @@ impl HttpBackend {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    /// A hosted watch for `scope`, within the reply's deadline.
+    async fn hosted_watch(
+        &self,
+        scope: &VisibilityScope,
+    ) -> Result<Option<Arc<board_store::ReadWatch>>, ApiError> {
+        let actor = self.auth.actor();
+        let watch = super::watch_hosted(&self.board, &actor, false, Some(scope));
+        tokio::time::timeout_at(self.calls.deadline(), watch)
+            .await
+            .map_err(|_| ApiError::unavailable("the read ran out of time", true))?
+    }
+
     /// A typed read through [`Backend::call`].
     async fn read<M: Method>(&self, params: M::Params) -> Result<M::Result, ApiError> {
         let body = serde_json::from_value(json!({ "method": M::NAME, "params": params }))
@@ -2263,20 +2280,30 @@ impl Backend for HttpBackend {
     async fn inbox_wait(&self, filter: InboxWaitFilter) -> Result<InboxWaitMatch, ApiError> {
         let mut visibility = None;
         if self.hosted {
-            let actor = self.auth.actor();
-            let watch = super::watch_hosted(&self.board, &actor, false, None);
-            visibility = tokio::time::timeout_at(self.calls.deadline(), watch)
-                .await
-                .map_err(|_| ApiError::unavailable("the read ran out of time", true))??;
+            // The agent and its grants for the wait's lifetime: a delete or
+            // a move of an unrelated item does not end the wait.
+            let scope = VisibilityScope::grants(self.auth.agent.id, &[]);
+            visibility = self.hosted_watch(&scope).await?;
         }
         let result = self.while_valid(self.inbox_match(filter)).await;
         // The watch from before the wait opened guards a matched message. A
         // timeout, a cancel or an error holds no board data: the wait drops
         // the watches of its reads and keeps no watch.
-        if let (Some(watch), Ok(_)) = (visibility, &result) {
+        if let (Some(watch), Ok(matched)) = (visibility, &result) {
+            let item = matched.message.reference.as_ref().and_then(|r| r.item);
+            // The matched message's item is watched until the release.
+            let item_watch = match item {
+                Some(item) => {
+                    let items = board_store::ItemVisibility::Items(vec![item]);
+                    let scope = VisibilityScope::hosted(self.auth.agent.id, vec![], items);
+                    self.hosted_watch(&scope).await?
+                }
+                None => None,
+            };
             let mut release = self.calls.release();
             release.kind = Some(ReplyKind::Read);
             release.visibility.push(watch);
+            release.visibility.extend(item_watch);
         }
         result
     }
