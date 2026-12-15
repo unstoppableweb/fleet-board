@@ -1110,6 +1110,22 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         Err(hosted_read_unavailable())
     }
 
+    /// Returns `messages` with the item names of each message set from the
+    /// current state for `agent`, read in one snapshot. A message that
+    /// references an item keeps its item and board reference when `agent`
+    /// holds a grant on the item's current board. Otherwise the item and
+    /// board reference are cleared, and so is the subject of a
+    /// board-generated notice, which is built from the item. The subject of
+    /// a direct message stays.
+    async fn scope_inbox_items(
+        &self,
+        agent: AgentId,
+        messages: Vec<board_core::MessageSummary>,
+    ) -> Result<Vec<board_core::MessageSummary>, StoreError> {
+        let _ = (agent, messages);
+        Err(hosted_read_unavailable())
+    }
+
     /// Reads a claimed delivery batch again by its channel and key, with the
     /// payload as stored now (a delete rewrites a frozen excerpt); none when
     /// no row holds the batch any more.

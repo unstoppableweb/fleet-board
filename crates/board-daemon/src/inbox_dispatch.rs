@@ -1,9 +1,9 @@
 //! Inbox request validation and backend-neutral dispatch.
 use crate::{Board, map_store_error};
-use board_core::{AgentId, PageRequest};
+use board_core::{ActorRef, AgentId, InboxEvent, InboxEventBody, MessageSummary, PageRequest};
 use board_protocol::{ApiError, RequestBody, inbox};
 use board_store::{InboxFilter, WriteCtx};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::Arc;
 
@@ -84,7 +84,124 @@ fn caller(ctx: &WriteCtx) -> Result<AgentId, ApiError> {
         .ok_or_else(|| ApiError::unauthorized("an agent token is required"))
 }
 
+fn names_item(message: &MessageSummary) -> bool {
+    message
+        .reference
+        .as_ref()
+        .is_some_and(|reference| reference.item.is_some())
+}
+
+/// The message objects of a `list_inbox`, `read_messages` or `inbox_after`
+/// result.
+fn message_rows<'a>(method: &str, result: &'a mut Value) -> Vec<&'a mut Value> {
+    let key = match method {
+        "list_inbox" => "items",
+        "read_messages" => "messages",
+        _ => "events",
+    };
+    let Some(rows) = result.get_mut(key).and_then(Value::as_array_mut) else {
+        return Vec::new();
+    };
+    if method != "inbox_after" {
+        return rows.iter_mut().collect();
+    }
+    rows.iter_mut()
+        .filter(|row| row["kind"] == "message_received")
+        .filter_map(|row| row.get_mut("data")?.get_mut("message"))
+        .collect()
+}
+
 impl Board {
+    /// Scopes the item names of hosted inbox messages by the caller's
+    /// current grants (`Store::scope_inbox_items`). A local caller's
+    /// messages and a message without an item reference stay as they are.
+    pub async fn scope_inbox_summaries(
+        &self,
+        actor: &ActorRef,
+        messages: Vec<MessageSummary>,
+    ) -> Result<Vec<MessageSummary>, ApiError> {
+        let Some(agent) = self.hosted_read_member(actor) else {
+            return Ok(messages);
+        };
+        if !messages.iter().any(names_item) {
+            return Ok(messages);
+        }
+        let store = self.store();
+        store
+            .scope_inbox_items(agent, messages)
+            .await
+            .map_err(map_store_error)
+    }
+
+    /// [`Self::scope_inbox_summaries`] for one message.
+    pub async fn scope_inbox_summary(
+        &self,
+        actor: &ActorRef,
+        message: MessageSummary,
+    ) -> Result<MessageSummary, ApiError> {
+        let mut scoped = self.scope_inbox_summaries(actor, vec![message]).await?;
+        scoped.pop().ok_or_else(|| {
+            ApiError::internal("inbox scoping returned fewer messages than it was given")
+        })
+    }
+
+    /// [`Self::scope_inbox_summary`] for the message of a private stream
+    /// event.
+    pub async fn scope_inbox_event(
+        &self,
+        actor: &ActorRef,
+        event: Arc<InboxEvent>,
+    ) -> Result<Arc<InboxEvent>, ApiError> {
+        let InboxEventBody::MessageReceived { message } = &event.body else {
+            return Ok(event);
+        };
+        if self.hosted_read_member(actor).is_none() || !names_item(message) {
+            return Ok(event);
+        }
+        let message = self.scope_inbox_summary(actor, message.clone()).await?;
+        let mut scoped = (*event).clone();
+        scoped.body = InboxEventBody::MessageReceived { message };
+        Ok(Arc::new(scoped))
+    }
+
+    /// Scopes the messages of a hosted `list_inbox`, `read_messages` or
+    /// `inbox_after` result, a replayed one too.
+    pub(crate) async fn scope_inbox_result(
+        &self,
+        actor: &ActorRef,
+        method: &str,
+        result: &mut Value,
+    ) -> Result<(), ApiError> {
+        if self.hosted_read_member(actor).is_none() {
+            return Ok(());
+        }
+        let mut rows = message_rows(method, result);
+        rows.retain(|row| row.pointer("/ref/item").is_some());
+        let messages = rows
+            .iter()
+            .map(|row| MessageSummary::deserialize(&**row))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| ApiError::internal("stored inbox message invalid"))?;
+        if messages.is_empty() {
+            return Ok(());
+        }
+        let scoped = self.scope_inbox_summaries(actor, messages).await?;
+        for (row, message) in rows.into_iter().zip(scoped) {
+            let Some(row) = row.as_object_mut() else {
+                continue;
+            };
+            row.remove("subject");
+            if let Some(subject) = message.subject {
+                row.insert("subject".into(), encode(&subject)?);
+            }
+            row.remove("ref");
+            if let Some(reference) = message.reference {
+                row.insert("ref".into(), encode(&reference)?);
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) async fn dispatch_inbox(
         &self,
         body: &RequestBody,

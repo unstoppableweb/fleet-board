@@ -847,3 +847,120 @@ pub async fn hosted_duplicate_summary_contract(store: Arc<dyn Store>) -> CaseRes
     }
     Ok(())
 }
+
+/// `scope_inbox_items` sets the item names of inbox messages from the
+/// current state on each call. A message about an item on a board with a
+/// grant keeps its item and board reference and its subject. After the
+/// grant ended, or after the item moved to a board without a grant, the
+/// message has no item and board reference, a board-generated notice has no
+/// subject, and a direct message keeps its subject. A message with no item
+/// stays as it is. The names return with the grant.
+#[doc(hidden)]
+pub async fn hosted_inbox_scope_contract(store: Arc<dyn Store>) -> CaseResult {
+    let s = store.as_ref();
+    let owner = context_as(s, "inbox-scope-owner", 1).await?;
+    let reader = context_as(s, "inbox-scope-reader", 1).await?;
+    let reader_id = id_of(&reader)?;
+    let mut boards = Vec::new();
+    for slug in ["hi-kept", "hi-closed", "hi-away"] {
+        boards.push(board(s, &owner, slug).await?);
+    }
+    let [kept, closed, away] = boards[..] else {
+        return Err(StoreError::Internal("three boards expected".into()));
+    };
+    for board in [kept, closed] {
+        grant(s, board, reader_id).await?;
+    }
+    let mut tasks = Vec::new();
+    for (board, title) in [(kept, "Kept"), (closed, "Closed"), (kept, "Away")] {
+        let item = task(s, &owner, board, title, vec![reader_id]).await?;
+        let direct = SendMessage {
+            recipients: vec![reader_id],
+            subject: Some(MessageSubject::parse(&format!("Direct about {title}"))?),
+            body: MessageBody::parse("about")?,
+            reference: Some(MessageRef {
+                board: Some(board),
+                item: Some(item),
+                ..MessageRef::default()
+            }),
+            urgent: false,
+        };
+        s.send_message(&reader, direct).await?;
+        tasks.push(item);
+    }
+    let [kept_item, closed_item, away_item] = tasks[..] else {
+        return Err(StoreError::Internal("three tasks expected".into()));
+    };
+    let plain = SendMessage {
+        recipients: vec![reader_id],
+        subject: Some(MessageSubject::parse("Plain subject")?),
+        body: MessageBody::parse("no item")?,
+        reference: None,
+        urgent: false,
+    };
+    s.send_message(&reader, plain).await?;
+    store.set_admin_grants_only(true);
+
+    let listed = || async {
+        let page = s
+            .list_inbox(reader_id, InboxFilter::default(), PageRequest::first())
+            .await?;
+        let rows: Vec<_> = page
+            .items
+            .iter()
+            .map(board_core::MessageSummary::from)
+            .collect();
+        CaseResult::Ok(rows)
+    };
+    let stored = listed().await?;
+    let scoped = s.scope_inbox_items(reader_id, stored.clone()).await?;
+    assert_eq!(scoped, stored, "every grant holds");
+
+    s.remove_member(&admin(), closed, AgentLookup::Id(reader_id), false)
+        .await?;
+    move_to(s, away_item, away).await?;
+    // The move joins a subscriber to the new board; the grant ends again.
+    let _ = s
+        .remove_member(&admin(), away, AgentLookup::Id(reader_id), false)
+        .await;
+    let stored = listed().await?;
+    let scoped = s.scope_inbox_items(reader_id, stored.clone()).await?;
+    assert_eq!(scoped.len(), stored.len(), "no row is dropped");
+    let (mut notices, mut directs, mut kept_rows) = (0, 0, 0);
+    for (before, after) in stored.iter().zip(&scoped) {
+        let item = before.reference.as_ref().and_then(|r| r.item);
+        if item != Some(closed_item) && item != Some(away_item) {
+            assert_eq!(after, before);
+            kept_rows += usize::from(item == Some(kept_item));
+            continue;
+        }
+        let reference = after.reference.as_ref();
+        let named = reference.is_some_and(|r| r.item.is_some() || r.board.is_some());
+        assert!(!named, "{after:?}");
+        assert_eq!(after.id, before.id);
+        if before.kind == board_core::MessageKind::Direct {
+            assert_eq!(after.subject, before.subject);
+            directs += 1;
+        } else {
+            assert!(after.subject.is_none(), "{after:?}");
+            notices += 1;
+        }
+    }
+    assert!(
+        notices >= 2 && directs == 2 && kept_rows >= 2,
+        "{notices} {directs} {kept_rows}"
+    );
+    let plain = stored.iter().find(|row| row.reference.is_none());
+    assert!(plain.is_some_and(|row| row.subject.is_some()));
+
+    grant(s, closed, reader_id).await?;
+    let stored = listed().await?;
+    let scoped = s.scope_inbox_items(reader_id, stored.clone()).await?;
+    for (before, after) in stored.iter().zip(&scoped) {
+        let item = before.reference.as_ref().and_then(|r| r.item);
+        if item != Some(away_item) {
+            assert_eq!(after, before, "the names return with the grant");
+        }
+    }
+    Ok(())
+}

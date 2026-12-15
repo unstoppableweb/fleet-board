@@ -2770,6 +2770,8 @@ async fn inbox_events(
     let shutdown = state.board.shutdown_receiver();
     let (sender, receiver) = tokio::sync::mpsc::channel::<EgressChunk>(256);
     let gate = state.egress.clone();
+    let board = Arc::clone(&state.board);
+    let actor = auth.actor();
     tokio::spawn(async move {
         let _presence_guard = presence_guard;
         tokio::pin!(subscription);
@@ -2795,6 +2797,10 @@ async fn inbox_events(
                 },
                 item=subscription.next()=>match item {
                     Some((generation, board_daemon::InboxHubItem::Event(event)))=>{
+                        // The stream ends when the scoping read fails.
+                        let Ok(event) = board.scope_inbox_event(&actor, event).await else {
+                            break;
+                        };
                         let envelope=board_protocol::InboxEventEnvelope::from_event(store_id,&event);
                         (sse::format_inbox_event(&envelope),Some(generation),false)
                     }

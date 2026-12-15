@@ -2415,7 +2415,7 @@ impl Backend for HttpBackend {
                 let scope = VisibilityScope::grants(self.auth.agent.id, &[]);
                 visibility = self.hosted_watch(&scope).await?;
             }
-            let matched = self.inbox_match(filter).await?;
+            let mut matched = self.inbox_match(filter).await?;
             // The release decision watches the matched message's item.
             let item = matched.message.reference.as_ref().and_then(|r| r.item);
             let mut item_watch = None;
@@ -2426,6 +2426,13 @@ impl Backend for HttpBackend {
                 let items = board_store::ItemVisibility::Items(vec![item]);
                 let scope = VisibilityScope::hosted(self.auth.agent.id, vec![], items);
                 item_watch = self.hosted_watch(&scope).await?;
+            }
+            // The message gives its item names for the caller's current
+            // grants, read after the item watch registered.
+            if self.hosted {
+                let actor = self.auth.actor();
+                let message = matched.message;
+                matched.message = self.board.scope_inbox_summary(&actor, message).await?;
             }
             Ok((visibility, matched, item_watch))
         };

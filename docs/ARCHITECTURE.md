@@ -289,7 +289,18 @@ messages and enforces ownership.
 - The global agent directory, presence and recipient-private inbox keep their
   read access rules. A hosted inbox board filter resolves against the caller's
   grant in the list snapshot: a missing board and an ungranted board give the
-  same `not_found`. A hosted delivery names an item, and a fleet mention
+  same `not_found`. A hosted inbox list, `read_messages` result,
+  `inbox_after` batch, inbox event stream (live and replay) and inbox wait
+  result set the item names of each message from the item's current board
+  (`Store::scope_inbox_items`, one read snapshot). A message about an item
+  on a board where the caller holds a grant keeps its item and board
+  reference and its subject. Otherwise the message has no item and board
+  reference, a board-generated notice has no subject, and a direct message
+  keeps its subject. A deleted item counts as a board without a grant. The
+  `board` and `about` filters and the page keys read the stored message, and
+  a page keeps every row it matched. A local daemon gives messages as
+  stored. The PostgreSQL store refuses a hosted inbox read. A hosted delivery
+  names an item, and a fleet mention
   summary quotes a comment, only while the recipient holds a grant on its
   current board. A duplicate notice names the other task only to a recipient
   with a grant on that task's board. A hosted `mark_duplicate` needs a grant on
@@ -2855,7 +2866,8 @@ generation right before they send:
   stream keeps a watch on item moves from before each hand-off of a
   message to the registration of the item watch, and applies the same
   rule. A move that ends that watch while the wait is open starts a new
-  one. Both registrations are
+  one. The wait scopes the matched message by the caller's current grants
+  after the item watch registers. Both registrations are
   inside the wait: a tool deadline or a cancel during a registration drops
   the reads of the wait. A timeout or cancel answer holds no board data
   and keeps no watch of a read: a delete or a move that commits while the
