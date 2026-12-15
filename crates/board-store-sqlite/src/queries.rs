@@ -1425,7 +1425,22 @@ pub(crate) struct EndedWait {
 /// change at or after it (a descending index range, `LIMIT 1`, no sort).
 /// `None` when the newest wait change is not an end of a wait with a
 /// `wait_id`, or when there is none inside the bound.
-pub(crate) fn ended_wait(conn: &Connection, item: ItemId) -> Result<Option<EndedWait>> {
+pub(crate) fn ended_wait(
+    conn: &Connection,
+    item: ItemId,
+    scope: Option<(BoardId, AgentId)>,
+) -> Result<Option<EndedWait>> {
+    let has_rows: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM item_waits WHERE item_id=?1 AND state='active') \
+         OR EXISTS(SELECT 1 FROM item_waits WHERE item_id=?1 AND state!='active')",
+            [item.to_string()],
+            |row| row.get(0),
+        )
+        .map_err(db::error)?;
+    if has_rows {
+        return Ok(None);
+    }
     let bound: Option<i64> = conn
         .query_row(
             WAIT_BOUND_SQL,
@@ -1446,6 +1461,12 @@ pub(crate) fn ended_wait(conn: &Connection, item: ItemId) -> Result<Option<Ended
         return Ok(None);
     };
     let found = event(row)?;
+    if let Some((board, member)) = scope
+        && (found.board != Some(board)
+            || !event_scope_visible(conn, &found, member, &mut HashMap::new())?)
+    {
+        return Ok(None);
+    }
     let changes = match &found.body {
         EventBody::ItemUpdated { changes, .. }
         | EventBody::ItemMoved { changes, .. }
@@ -1512,19 +1533,28 @@ pub(crate) fn wait_read(
                 .asker
                 .is_none_or(|k| view.asker.as_ref().is_some_and(|a| a.id == k))
     };
-    let single_view = |state, wait_id, snapshot: WaitingSnapshot| WaitView {
-        state,
-        wait_id,
-        agent: snapshot.agent,
-        asker: snapshot.asker.map(|asker| *asker),
-        question: snapshot.question,
-        questions: snapshot.questions.map(Vec::from),
-        since: None,
-        ended_at: None,
-        comment: None,
-        clear_kind: None,
-        reason: None,
-        target_expired: false,
+    let fallback = || -> Result<Option<WaitView>> {
+        Ok(ended_wait(conn, item, hosted_board.zip(member))?
+            .filter(|ended| filter.wait.is_none_or(|id| id == ended.wait_id))
+            .map(|ended| WaitView {
+                state: if ended.answered {
+                    WaitState::Answered
+                } else {
+                    WaitState::Cleared
+                },
+                wait_id: ended.wait_id,
+                agent: ended.snapshot.agent,
+                asker: ended.snapshot.asker.map(|asker| *asker),
+                question: ended.snapshot.question,
+                questions: ended.snapshot.questions.map(Vec::from),
+                since: None,
+                ended_at: Some(ended.at),
+                comment: ended.comment,
+                clear_kind: None,
+                reason: None,
+                target_expired: false,
+            })
+            .filter(matches_filter))
     };
 
     let (wait, waits) = if let Some(wait_id) = filter.wait {
@@ -1539,23 +1569,7 @@ pub(crate) fn wait_read(
                 .collect();
             (view, active)
         } else {
-            let fallback = ended_wait(conn, item)?
-                .filter(|ended| ended.wait_id == wait_id)
-                .map(|ended| WaitView {
-                    ended_at: Some(ended.at),
-                    comment: ended.comment,
-                    ..single_view(
-                        if ended.answered {
-                            WaitState::Answered
-                        } else {
-                            WaitState::Cleared
-                        },
-                        ended.wait_id,
-                        ended.snapshot,
-                    )
-                })
-                .filter(matches_filter);
-            (fallback, Vec::new())
+            (fallback()?, Vec::new())
         }
     } else {
         let active: Vec<WaitView> = crate::waits::active_for_item(conn, item)?
@@ -1570,22 +1584,7 @@ pub(crate) fn wait_read(
         {
             (Some(row.to_view()), Vec::new())
         } else {
-            let fallback = ended_wait(conn, item)?
-                .map(|ended| WaitView {
-                    ended_at: Some(ended.at),
-                    comment: ended.comment,
-                    ..single_view(
-                        if ended.answered {
-                            WaitState::Answered
-                        } else {
-                            WaitState::Cleared
-                        },
-                        ended.wait_id,
-                        ended.snapshot,
-                    )
-                })
-                .filter(matches_filter);
-            (fallback, Vec::new())
+            (fallback()?, Vec::new())
         }
     };
     Ok(WaitRead {
@@ -2843,6 +2842,12 @@ pub(crate) fn find_source(
     } else {
         format!("{card} FROM items i WHERE 1=1")
     };
+    if query.sort == ItemSort::Waiting
+        && let Some(cutoff) = stale
+    {
+        sql.push_str(" AND i.kind='task' AND i.owner IS NOT NULL AND i.owner_active_at<?");
+        values.push(cutoff.0.into());
+    }
     append_find_selector(query, &mut sql, &mut values);
     if let Some(owner_state) = query.owner_state {
         if owner_state_index {

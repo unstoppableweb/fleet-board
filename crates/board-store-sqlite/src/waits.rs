@@ -282,6 +282,10 @@ pub(crate) fn insert_active(conn: &Connection, row: &WaitRow) -> Result<()> {
     Ok(())
 }
 
+pub(crate) const MARK_ENDED_SQL: &str = "UPDATE item_waits SET state=?2,ended_at=?3,\
+    ended_seq=COALESCE((SELECT MAX(ended_seq) FROM item_waits WHERE item_id=?7 AND state!='active'),0)+1,\
+    ended_by=?4,ended_comment=?5,data=?6 WHERE wait_id=?1";
+
 /// Marks an existing wait row ended.
 #[expect(
     clippy::too_many_arguments,
@@ -301,9 +305,7 @@ pub(crate) fn mark_ended(
     data.clear_kind = Some(clear_kind);
     data.clear_reason = clear_reason;
     conn.execute(
-        "UPDATE item_waits SET state=?2,ended_at=?3,\
-         ended_seq=COALESCE((SELECT MAX(ended_seq) FROM item_waits WHERE item_id=?7),0)+1,\
-         ended_by=?4,ended_comment=?5,data=?6 WHERE wait_id=?1",
+        MARK_ENDED_SQL,
         params![
             row.wait_id.to_string(),
             state,
