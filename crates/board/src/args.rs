@@ -1733,7 +1733,7 @@ pub(crate) enum Settings {
 /// protocol announces.
 fn parse_topic(raw: &str) -> Result<board_core::Topic, String> {
     match serde_json::from_value::<board_core::Topic>(serde_json::Value::String(raw.to_owned())) {
-        Ok(board_core::Topic::Unknown) | Err(_) => Err(format!(
+        Ok(board_core::Topic::Unknown | board_core::Topic::WaitRequested) | Err(_) => Err(format!(
             "expected {}",
             board_protocol::handshake::TOPICS.join(", ")
         )),

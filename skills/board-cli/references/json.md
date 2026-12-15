@@ -219,6 +219,8 @@ labels and optional freeform response, without repeating the prompt. The
 structured payload retains the question ids and resolved selections.
 The asker's `waiting_on` inbox notice carries the same resolved `answers`
 array; plain-comment quick replies have no fabricated structured answers.
+On a wait notice, optional `ref.wait` gives the `wait_id` of the affected
+wait. A notice without this field does not identify a specific wait.
 When a non-human wait target expires, the wait stays on the card, the expiry
 sweep records a `waiting_on` change with `target_expired: true` (`from` and
 `to` hold the same snapshot), and only the asker gets one `waiting_on` notice

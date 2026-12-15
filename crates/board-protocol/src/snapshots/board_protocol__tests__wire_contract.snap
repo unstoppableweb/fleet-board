@@ -8541,7 +8541,6 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
         "overflow",
         "deps_cleared",
         "waiting_on",
-        "wait_requested",
         "delivery_degraded",
         "delivery_recovered",
         "delivery_repointed",

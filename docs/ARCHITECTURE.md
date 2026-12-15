@@ -1146,7 +1146,7 @@ Every agent has an **inbox** of **messages** (`msg_…`):
 | `subject` | optional, ≤ 200 characters; generated for notifications ("web#42 Build API: In Progress → In Review", "@writer commented on web#42 Build API") |
 | `body` | markdown ≤ 16 KiB |
 | `answers` | optional resolved `answers[]` on a structured wait-clear notice; includes question ids, selected option indexes and labels, and freeform explanations |
-| `ref` | optional `{board, item, comment, seq, instruction_version, agent, channel}`: what it is about (`agent` and `channel` name the delivery channel of a `delivery_degraded` or `delivery_recovered` notice), and the event it came from (a direct message gets `{board, item}` from `send_message`'s optional `about` item ref); `read_messages` returns the referenced instruction text with `instructions_changed` and `board_joined` messages |
+| `ref` | optional `{board, item, comment, seq, instruction_version, agent, channel, wait}`: what it is about (`agent` and `channel` name the delivery channel of a `delivery_degraded` or `delivery_recovered` notice), and the event it came from (a direct message gets `{board, item}` from `send_message`'s optional `about` item ref). On a wait notice, optional `ref.wait` identifies the affected wait by its `wait_id`. `read_messages` returns the referenced instruction text with `instructions_changed` and `board_joined` messages |
 | `created_at`, `read_at` | unread while `read_at` is absent |
 | `role`, `urgency` | optional (feature `delivery.urgency`): why the recipient got the message (`owner`, `new_owner`, `previous_owner`, `subscriber`, `participant`, `mentioned`, `waited_on`, `asker`, `member`, `escalation`, `direct`; an overflow aggregate, which folds notices of many items, is `member`) and the classifier's `immediate` or `digest` (an overflow aggregate is always `digest`, also when a human's change folded last); absent on a message stored before the classifier existed (§8.5, "Typed urgency") |
 | `urgent` | `true` on a direct message its sender marked urgent (`send_message { urgent }`, §8.5) |
@@ -6308,6 +6308,9 @@ is held back (manifest feature `delivery.urgency`).
   owner; `deps_cleared`; `mentioned`; `member_removed`; `role_changed`;
   the four delivery escalation topics. A `wait_requested` notice asks for
   a response, so the classifier always assigns it `immediate` urgency.
+  The protocol reserves `wait_requested` for `wait.multi`. Without this
+  feature, the daemon omits the topic from the manifest and rejects it
+  in delivery preferences and inbox filters.
   `digest`: `comment`, `status` (to recipients
   other than the owner, and to the owner for every other category), `subscribe`, `item_created`, `board`, `duplicate`,
   `reaction`, `instructions_changed`, `board_joined`, `overflow`, and

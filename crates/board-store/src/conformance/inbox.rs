@@ -2289,6 +2289,14 @@ pub async fn waiting_on_contract(store: Arc<dyn Store>) -> CaseResult {
         Some("waiting-on#1 Waiting task: Waiting on you")
     );
     assert_eq!(target_notice.items[0].body.as_str(), question.as_str());
+    assert!(first.value.wait_id.is_some());
+    assert_eq!(
+        target_notice.items[0]
+            .reference
+            .as_ref()
+            .and_then(|notice| notice.wait),
+        first.value.wait_id
+    );
 
     store
         .add_subscribers(
