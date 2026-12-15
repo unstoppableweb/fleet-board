@@ -2856,6 +2856,15 @@ impl Board {
                 )
             }
             RequestBody::ClearWaiting(params) => {
+                if params.agent.is_some()
+                    || params.asker.is_some()
+                    || params.force
+                    || params.reason.is_some()
+                {
+                    return Err(ApiError::invalid_request(
+                        "clear_waiting does not support agent, asker, force or reason",
+                    ));
+                }
                 let item = self.item_of_kind(&params.item, params.kind).await?;
                 item_written(
                     self.store
@@ -2894,6 +2903,11 @@ impl Board {
                 )
             }
             RequestBody::GetWait(params) => {
+                if params.wait.is_some() || params.agent.is_some() || params.asker.is_some() {
+                    return Err(ApiError::invalid_request(
+                        "get_wait does not support wait, agent or asker",
+                    ));
+                }
                 let member = self.hosted_read_member(&ctx.actor);
                 let read = if let Some(member) = member {
                     self.store
@@ -4179,6 +4193,11 @@ impl Board {
                 })
             }
             RequestBody::AddComment(params) => {
+                if params.clear_wait.is_some() {
+                    return Err(ApiError::invalid_request(
+                        "add_comment does not support clear_wait",
+                    ));
+                }
                 let item = self
                     .store
                     .resolve_item(&params.item)
