@@ -361,6 +361,19 @@ export interface DuplicateOf {
   number: number;
 }
 
+export interface ResolvedRef {
+  ref: string;
+  item: {
+    id: ItemId;
+    board_id: BoardId;
+    board_slug: string;
+    number: number;
+    kind: ItemKind;
+    title: string;
+    status_category: StatusCategory;
+  };
+}
+
 // ---- Task relations (phase 16, manifest feature `item.relations`) -----------
 
 export const RELATIONS_FEATURE = "item.relations";
@@ -1387,6 +1400,7 @@ export interface Methods {
   };
   /** The item detail flattens every card field; the board store keeps only the card's. */
   get_item: { params: { item: string }; result: { item: ItemDetail; cursor: Cursor } };
+  resolve_items: { params: { refs: string[] }; result: { items: ResolvedRef[]; cursor: Cursor } };
   create_item: { params: CreateItemParams; result: ItemWritten };
   move_item: { params: MoveItemParams; result: ItemWritten };
   update_item: { params: UpdateItemParams; result: ItemWritten };

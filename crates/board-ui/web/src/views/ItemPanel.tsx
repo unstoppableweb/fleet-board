@@ -65,6 +65,13 @@ import { replyRoot, THREADS_FEATURE } from "../store/threads";
 import { keptThreadUi, Meta, openComposer, releaseThreadUis, resumeReplies, REPLY_KEY, ThreadEntry, type ThreadEnv, type ThreadUi } from "./threadRoot";
 import { replaceAddress } from "../egress";
 
+export interface TaskRefScope {
+  props: ItemPanelProps;
+  controller: ItemController;
+  blocked: Accessor<boolean>;
+  load: () => Promise<typeof import("./TaskRefChips")>;
+}
+
 export interface ItemPanelProps {
   number: number;
   /** How many times the view mounted a fresh panel for this route (shown as `data-mount`). */
@@ -415,6 +422,9 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
     return props.boardUnavailable || (error !== null && (controller.revalidating || (requiresGrant && errorCode(error) === "not_found")));
   };
   const blocked = createMemo(() => hidden() || unavailable());
+  const refs = props.self && props.features?.includes("item.resolve_refs")
+    ? { props, controller, blocked, load: () => withStyles(() => import("./TaskRefChips")) }
+    : undefined;
   const loadFailed = (): string | null => {
     track();
     const error = controller.loadError;
@@ -904,7 +914,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
                   <RelationsSection controller={controller} track={track} write={write} adder={relateAdder} slug={props.slug} addressBoard={props.addressBoard} boardId={props.boardId} boardSlug={boardSlug} number={props.number} crossBoard={props.crossBoardDependencies ?? false} rpc={props.rpc} cap={page() ? GUTTER_LIST_CAP : undefined} />
                 </Show>
               );
-              const description = <Description controller={controller} track={track} write={write} setNotice={setNotice} directory={directory} namer={namer} />;
+              const description = <Description controller={controller} track={track} write={write} setNotice={setNotice} directory={directory} namer={namer} refs={refs} />;
               // The task's sub-tasks, under the description (a lazy chunk of its own).
               const subTasks = (
                 <Show when={c().kind === "task"}>
@@ -958,7 +968,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
                   <AttachmentsSection env={attachEnv} frozen={reloading} />
                 </Show>
               );
-              const activity = <Activity controller={controller} track={track} blocked={blocked} write={write} now={now} props={props} directory={directory} namer={namer} agent={actorAgent} attach={controller.attachmentsEnabled ? attachEnv : undefined} />;
+              const activity = <Activity controller={controller} track={track} blocked={blocked} write={write} now={now} props={props} directory={directory} namer={namer} refs={refs} agent={actorAgent} attach={controller.attachmentsEnabled ? attachEnv : undefined} />;
               const body = <>{description}{subTasks}{attachments}</>;
               // One DOM for both layouts, in the page's reading order: the peek shows the same
               // containers as a single column (`display: contents`), so expanding a peek moves no
@@ -1810,7 +1820,7 @@ function RelatedLink(p: { id: string; controller: ItemController; props: ItemPan
 /** The description editor, loaded the first time Edit is used. */
 const LazyDescriptionEditor = lazyPanel(() => Promise.all([import("./DescriptionEditor"), tokenTableSettled()]).then(([m]) => m.default), "the description editor");
 
-function Description(p: { controller: ItemController; track: () => void; write: Write; setNotice: (text: string | null) => void; directory: MentionDirectory | undefined; namer: MentionNamer }): JSX.Element {
+function Description(p: { controller: ItemController; track: () => void; write: Write; setNotice: (text: string | null) => void; directory: MentionDirectory | undefined; namer: MentionNamer; refs?: TaskRefScope }): JSX.Element {
   const store = p.controller.store;
   /** A reload's read is in flight: nothing may start a page or a write. */
   const frozen = (): boolean => {
@@ -1867,7 +1877,7 @@ function Description(p: { controller: ItemController; track: () => void; write: 
         keyed
         fallback={
           <Show when={text().trim() !== ""} fallback={<p class="muted" data-testid="description-empty">No description.</p>}>
-            <Markdown text={text()} class="item-description" testid="item-description" mentions={mentions()} namer={p.namer} />
+            <Markdown text={text()} class="item-description" testid="item-description" mentions={mentions()} namer={p.namer} refs={p.refs} />
           </Show>
         }
       >
@@ -2014,7 +2024,7 @@ function Links(p: { controller: ItemController; track: () => void; write: Write 
  * demand), and the comment form at the bottom. Both lists read newest first
  * and render oldest to newest; "Load older" sits above the feed.
  */
-function Activity(p: { controller: ItemController; track: () => void; blocked: () => boolean; write: Write; now: Accessor<number>; props: ItemPanelProps; directory: MentionDirectory | undefined; namer: MentionNamer; agent: (id: string) => Agent | undefined; attach?: AttachmentsEnv }): JSX.Element {
+function Activity(p: { controller: ItemController; track: () => void; blocked: () => boolean; write: Write; now: Accessor<number>; props: ItemPanelProps; directory: MentionDirectory | undefined; namer: MentionNamer; refs?: TaskRefScope; agent: (id: string) => Agent | undefined; attach?: AttachmentsEnv }): JSX.Element {
   const store = p.controller.store;
   /** A reload's read is in flight: nothing may start a page or a write. */
   const frozen = (): boolean => {
@@ -2094,7 +2104,7 @@ function Activity(p: { controller: ItemController; track: () => void; blocked: (
   const commentBody = (comment: Comment): JSX.Element => (
     <>
       {/* A structured answer reads compactly (each question → the chosen labels); its text on demand. */}
-      <Show when={comment.structured} fallback={<Markdown text={comment.body} class="comment-body" testid="comment-body" mentions={comment.mentions} namer={p.namer} />}>
+      <Show when={comment.structured} fallback={<Markdown text={comment.body} class="comment-body" testid="comment-body" mentions={comment.mentions} namer={p.namer} refs={p.refs} />}>
         {(structured) => <AnsweredQuestions structured={structured()} questions={askedFor(structured().wait_id)} body={comment.body} mentions={comment.mentions} namer={p.namer} />}
       </Show>
       <Show when={p.attach}>{(env) => <AttachmentChips env={env()} comment={comment.id} />}</Show>

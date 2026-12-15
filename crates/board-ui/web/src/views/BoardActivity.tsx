@@ -8,7 +8,7 @@ import { ACTIVITY_FILTERS, ActivityFeed, actorLabel, eventItemId, itemLink } fro
 import { MoreRows, Row, type PartContext } from "./Activity";
 import { ago } from "./Inbox";
 import { Markdown } from "./Markdown";
-import { markdownText } from "../markdown";
+import { markdownText } from "../markdownText";
 import { redactText } from "../safeLinks";
 import "./panelStyles";
 

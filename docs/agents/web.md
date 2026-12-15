@@ -156,7 +156,7 @@ user-facing guards. Two growth guards follow:
 
 - **Each lazy chunk ≤ 40 KB** (`UI_CHUNK_BUDGET_KB`): every JS or CSS file
   `index.html` doesn't reference, so no one surface grows too big.
-- **Total at most 316,393 B** (about 309.0 KB) covers all JS and CSS in
+- **Total at most 321,595 B** (about 314.1 KB) covers all JS and CSS in
   `dist/`, lazy chunks included. `UI_TOTAL_BUDGET_KB` overrides it in whole
   KB. Lazy chunks are also listed on their own.
   It is only a growth alarm, not a measure of what a user loads: it counts
@@ -1160,6 +1160,35 @@ Every UI response carries
   status-change messages, board instructions) goes through the renderer
   below. Label and status colors are accepted only as CSS hex and set as
   custom properties through the CSSOM.
+
+## Task references in saved Markdown
+
+The signed-in item panel enables references with `item.resolve_refs`.
+Only saved descriptions, comments and thread replies receive the panel scope.
+The editor, draft, preview, wait question, structured answer, feed excerpt and
+board instructions keep the original text. No write uses the rendered DOM.
+
+`views/Markdown.tsx` checks the raw text before loading `views/TaskRefChips.tsx`
+and its CSS. A normal open loads neither file. The initial render uses ordinary
+Markdown. `taskRefPass.ts` scans the sanitized tree. It accepts `slug#number`
+in one prose leaf. It skips code, mentions, escapes, links and URL-like runs.
+Each document supplies at most 50 distinct strings. For a hit, the renderer
+sweeps the whole run again with the current reference, space and title in
+reading order. It redacts the link name and tooltip too. It charges each chip
+against the Markdown node limit. Source links still require `safeHref`.
+
+`store/taskRefs.ts` keeps up to 2,000 active strings per panel in memory.
+It sends 1 to 100 distinct strings per `resolve_items` call. It uses only
+the exact reply row. An alias never inherits access from another spelling.
+An omission or read error leaves plain text. The link uses the current slug
+on the same board and the stable board ID across boards or in an ID route.
+
+Events invalidate entries by sequence and item ID. A move or deletion hides
+the link. The panel rejects a read that a newer event overtook.
+A reload, blocked panel, identity change or store change discards the stored reads.
+Focus, visibility and a 30-second visible timer refresh foreign references,
+aliases and misses. Hosted panels recheck all entries on these triggers.
+The last document releases the listeners, timer and outstanding request.
 
 ## Unsaved drafts
 
