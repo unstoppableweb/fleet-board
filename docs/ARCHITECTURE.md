@@ -569,9 +569,16 @@ that duplicate's board.
     use the newest `waiting_on` change in the last `limits::WAIT_LOOKUP_EVENTS`
     (500) item events. Hosted fallback requires a visible event on the
     current board. Wire states are `active`, `cleared` and `answered`.
-    For `cleared`, check `clear_kind`, not the state alone. A missing kind
-    in a stored event uses the answer, force or comment evidence, else a
-    recipient clear. An unknown kind does not imply a recipient clear.
+    For `cleared`, check `clear_kind`, not the state alone. For a single-wait
+    event without a kind (including SQLite before 0046), use the recorded
+    answers, force flag or duplicate move or release, in that order. These
+    identify the outcome even without an actor. Otherwise compare the actor
+    ID with the recipient first. A matching recipient's comment or explicit
+    clear permits reactivation and a late answer to a structured question.
+    A match with a known asker means withdrawal. With no match or no actor,
+    the outcome is `unknown`, even with a comment ID. Neither action applies.
+    The shared contract covers 12 untyped ends: four operation records,
+    three recipient ends, one withdrawal and four unknown ends.
     `reactivate_wait { item, wait?, if_version?, if_owner? }`
     makes an eligible wait active in one transaction: the same
     `wait_id`, questions and asker, `waiting_since` now, and one
@@ -4412,7 +4419,8 @@ One database file `$BOARD_HOME/board.db`.
     same_board INTEGER NOT NULL CONSTRAINT "ended waits must match the current board" CHECK (same_board=1),
     readable INTEGER NOT NULL CONSTRAINT "schema 45 must reproduce each ended wait" CHECK (readable=1));
   WITH latest AS MATERIALIZED (
-    SELECT i.id,i.kind,i.board_id,e.board_id AS origin,e.at,
+    SELECT i.id,i.kind,i.board_id,e.board_id AS origin,e.at,e.actor,
+      e.kind IN ('item_moved','item_released') AND json_extract(e.data,'$.reason')='marked_duplicate' AS marked,
       (SELECT value FROM json_each(e.data,'$.changes') WHERE json_extract(value,'$.field')='waiting_on'
        ORDER BY key LIMIT 1) AS delta
     FROM items i JOIN events e ON e.seq=(
@@ -4425,7 +4433,11 @@ One database file `$BOARD_HOME/board.db`.
     SELECT *,coalesce(json_extract(delta,'$.clear_kind'),CASE
       WHEN json_extract(delta,'$.answers') IS NOT NULL THEN 'answered'
       WHEN json_extract(delta,'$.forced') THEN 'forced'
-      WHEN json_extract(delta,'$.comment') IS NOT NULL THEN 'commented' ELSE 'cleared' END) AS outcome
+      WHEN marked THEN 'duplicate'
+      WHEN actor=json_extract(delta,'$.from.agent.id') THEN
+        CASE WHEN json_extract(delta,'$.comment') IS NOT NULL THEN 'commented' ELSE 'cleared' END
+      WHEN actor=json_extract(delta,'$.from.asker.id') THEN 'withdrawn'
+      ELSE 'unknown' END) AS outcome
     FROM latest WHERE json_extract(delta,'$.to') IS NULL AND json_extract(delta,'$.from.wait_id') IS NOT NULL)
   INSERT INTO downgrade_waits_guard SELECT
     NOT EXISTS (SELECT 1 FROM item_waits GROUP BY item_id HAVING count(*) > 1),

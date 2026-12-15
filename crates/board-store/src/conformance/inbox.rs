@@ -3053,6 +3053,102 @@ pub(super) fn structured_answers() -> Vec<WaitAnswer> {
     ]
 }
 
+fn check_wait_end_kinds(events: &[Arc<Event>], member: AgentId) -> CaseResult {
+    use board_core::WaitClearKind::{
+        Answered, Cleared, Commented, Duplicate, Forced, Unknown, Withdrawn,
+    };
+    let (event, end) = events
+        .iter()
+        .find_map(|event| crate::EndedWait::from_event(event).map(|end| (event.as_ref(), end)))
+        .ok_or_else(|| StoreError::Internal("wait event".into()))?;
+    let recipient = Some(end.snapshot.agent.id);
+    let asker = end
+        .snapshot
+        .asker
+        .as_ref()
+        .ok_or(StoreError::Unauthorized)?
+        .id;
+    let check = |event: &Event, expected| {
+        assert_eq!(
+            crate::EndedWait::from_event(event).map(|end| end.kind),
+            Some(expected),
+            "wait end kind"
+        );
+    };
+    for (actor, keep_asker, keep_comment, expected) in [
+        (Some(asker), true, false, Withdrawn),
+        (recipient, true, true, Commented),
+        (recipient, false, true, Commented),
+        (recipient, true, false, Cleared),
+        (None, false, false, Unknown),
+        (None, true, true, Unknown),
+        (Some(member), true, false, Unknown),
+        (Some(member), true, true, Unknown),
+        (None, true, true, Answered),
+        (None, true, false, Forced),
+        (None, true, false, Duplicate),
+    ] {
+        let mut sample = event.clone();
+        sample.actor = actor;
+        let EventBody::ItemUpdated {
+            item,
+            changes: Some(changes),
+            ..
+        } = &mut sample.body
+        else {
+            return Err(StoreError::Internal("wait update".into()));
+        };
+        let Some(ItemChange::WaitingOn {
+            from: Some(snapshot),
+            clear_kind,
+            answers,
+            comment,
+            forced,
+            ..
+        }) = changes.first_mut()
+        else {
+            return Err(StoreError::Internal("wait change".into()));
+        };
+        *clear_kind = None;
+        *forced = expected == Forced;
+        if expected != Answered {
+            *answers = None;
+        }
+        if !keep_comment {
+            *comment = None;
+        }
+        if !keep_asker {
+            snapshot.asker = None;
+        }
+        if expected == Duplicate {
+            let from_status = item.status_id;
+            let item = item.clone();
+            let changes = Some(std::mem::take(changes));
+            sample.body = EventBody::ItemMoved {
+                item: item.clone(),
+                from_status,
+                reason: board_core::MoveReason::MarkedDuplicate,
+                changes: changes.clone(),
+                message: None,
+                cleared_relation: None,
+            };
+            check(&sample, Duplicate);
+            sample.body = EventBody::ItemReleased {
+                item,
+                from_status,
+                changes,
+                previous_owner: end.snapshot.agent.clone(),
+                reason: Some(board_core::HandOffReason::MarkedDuplicate),
+                message: None,
+                detail: None,
+                cleared_relation: None,
+            };
+        }
+        check(&sample, expected);
+    }
+    Ok(())
+}
+
 pub async fn multi_wait_contract(store: Arc<dyn Store>) -> CaseResult {
     use board_core::WaitClearKind;
     let board = make_board(&store, "wait-policy", 1).await?.board.id;
@@ -3169,6 +3265,7 @@ pub async fn multi_wait_contract(store: Arc<dyn Store>) -> CaseResult {
         .await?;
     let answered = store.answer_wait(&recipient, item, answer(), pre).await?;
     check(&answered.events, &recipient, WaitClearKind::Answered);
+    check_wait_end_kinds(&answered.events, actor_id(&owner)?)?;
     assert!(matches!(
         store.reactivate_wait(&local, item, Some(wait), pre).await,
         Err(StoreError::Conflict(ConflictReason::WaitCleared))

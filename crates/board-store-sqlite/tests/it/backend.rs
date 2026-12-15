@@ -21266,6 +21266,7 @@ async fn hosted_keyed_retry_checks_expiry_at_the_store_clock() -> TestResult {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn item_waits_upgrade_preserves_waits_store_id_and_history() -> TestResult {
+    use board_core::WaitClearKind::{Commented, Unknown, Withdrawn};
     use board_store::write_scope::{Target, run};
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("waits-upgrade.db");
@@ -21584,9 +21585,10 @@ async fn item_waits_upgrade_preserves_waits_store_id_and_history() -> TestResult
     assert_eq!(found.items[1].wait_id, plain);
 
     assert_eq!(ranked()?, 3);
+    let second = ctx(second_asker, 40);
     let added = upgraded
         .set_waiting_with_replace(
-            &ctx(second_asker, 40),
+            &second,
             task_struct.id,
             wait_in("Second asker question", None)?,
             None,
@@ -21658,6 +21660,77 @@ async fn item_waits_upgrade_preserves_waits_store_id_and_history() -> TestResult
             .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?,
         45
     );
+    for (actor, expected) in [
+        (target.actor.id(), Commented),
+        (writer.actor.id(), Withdrawn),
+        (None, Unknown),
+    ] {
+        let sample = dir.path().join(format!("{}.db", expected.as_str()));
+        std::fs::copy(&compatible, &sample)?;
+        let count = Connection::open(&sample)?.execute(
+            "UPDATE events SET actor=?1,data=json_remove(\
+             CASE WHEN ?2 THEN json_remove(data,'$.changes[0].comment') ELSE data END,\
+             '$.changes[0].clear_kind','$.changes[0].answers') \
+             WHERE item_id=?3 AND json_extract(data,'$.changes[0].answers') IS NOT NULL",
+            params![
+                actor.map(|id| id.to_string()),
+                expected == Withdrawn,
+                structured.to_string()
+            ],
+        )?;
+        assert_eq!(count, 1);
+        let history = SqliteStore::open(&sample)?;
+        let read = history
+            .get_wait(structured)
+            .await?
+            .wait
+            .ok_or("wait history")?;
+        assert_eq!(read.clear_kind, Some(expected), "wait history kind");
+        let copy = sample.with_extension("check.db");
+        history.backup(&copy).await?;
+        let pre = Precondition::default();
+        if expected == Commented {
+            run_in_sqlite3_shell(&copy, &runbook_46_to_45()?)?;
+            history
+                .answer_wait(&target, structured, answer(w_struct.wait_id), pre)
+                .await?;
+        } else {
+            assert_wait_refusal(&copy, "schema 45 must reproduce each ended wait", 46)?;
+            let results = [
+                history
+                    .answer_wait(&target, structured, answer(w_struct.wait_id), pre)
+                    .await
+                    .err(),
+                history
+                    .reactivate_wait(&second, structured, w_struct.wait_id, pre)
+                    .await
+                    .err(),
+            ];
+            for result in results {
+                assert!(matches!(
+                    result,
+                    Some(StoreError::Conflict(
+                        board_core::ConflictReason::WaitCleared
+                    ))
+                ));
+            }
+            assert_eq!(history.head().await?, cursor);
+            let result = history
+                .reactivate_wait(&writer, structured, w_struct.wait_id, pre)
+                .await;
+            if expected == Withdrawn {
+                assert_eq!(result?.value.wait_id, w_struct.wait_id);
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(StoreError::Conflict(
+                        board_core::ConflictReason::WaitCleared
+                    ))
+                ));
+            }
+        }
+        history.close().await?;
+    }
     let reopened = SqliteStore::open(&compatible)?;
     assert_eq!(reopened.head().await?, cursor);
     let answered = reopened.get_wait(structured).await?.wait.ok_or("answer")?;

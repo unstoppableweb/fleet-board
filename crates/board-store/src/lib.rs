@@ -531,12 +531,36 @@ impl EndedWait {
         else {
             return None;
         };
+        let duplicate = matches!(
+            &event.body,
+            EventBody::ItemMoved {
+                reason: board_core::MoveReason::MarkedDuplicate,
+                ..
+            } | EventBody::ItemReleased {
+                reason: Some(board_core::HandOffReason::MarkedDuplicate),
+                ..
+            }
+        );
         let kind = match clear_kind {
             Some(kind) => *kind,
             None if answers.is_some() => WaitClearKind::Answered,
             None if *forced => WaitClearKind::Forced,
-            None if comment.is_some() => WaitClearKind::Commented,
-            None => WaitClearKind::Cleared,
+            None if duplicate => WaitClearKind::Duplicate,
+            None if event.actor == Some(snapshot.agent.id) => {
+                if comment.is_some() {
+                    WaitClearKind::Commented
+                } else {
+                    WaitClearKind::Cleared
+                }
+            }
+            None if snapshot
+                .asker
+                .as_ref()
+                .is_some_and(|asker| event.actor == Some(asker.id)) =>
+            {
+                WaitClearKind::Withdrawn
+            }
+            None => WaitClearKind::Unknown,
         };
         Some(Self {
             wait_id: snapshot.wait_id?,
