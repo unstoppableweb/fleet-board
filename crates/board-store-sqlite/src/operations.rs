@@ -9186,7 +9186,11 @@ fn answer_wait(
             (Some(row), None)
         }
         Some(_) => return Err(StoreError::Conflict(ConflictReason::WaitCleared)),
-        None => match queries::ended_wait(m.conn, id)? {
+        None => match queries::ended_wait(
+            m.conn,
+            id,
+            hosted.then_some(item.card.board_id).zip(m.ctx.actor.id()),
+        )? {
             Some(ended)
                 if ended.wait_id == expected_wait
                     && !ended.answered
@@ -9389,7 +9393,7 @@ fn reactivate_wait(
                 (Some(row), None)
             }
             Some(_) => return Err(StoreError::Conflict(ConflictReason::WaitCleared)),
-            None => match queries::ended_wait(m.conn, id)? {
+            None => match queries::ended_wait(m.conn, id, hosted_board.zip(m.ctx.actor.id()))? {
                 Some(ended) if !ended.answered && ended.wait_id == wid => (None, Some(ended)),
                 _ => return Err(StoreError::Conflict(ConflictReason::WaitCleared)),
             },
@@ -9411,7 +9415,7 @@ fn reactivate_wait(
         match crate::waits::latest_ended(m.conn, id, None, None, hosted_board)? {
             Some(row) if row.is_reactivable() => (Some(row), None),
             Some(_) => return Err(StoreError::Conflict(ConflictReason::WaitCleared)),
-            None => match queries::ended_wait(m.conn, id)? {
+            None => match queries::ended_wait(m.conn, id, hosted_board.zip(m.ctx.actor.id()))? {
                 Some(ended) if !ended.answered => (None, Some(ended)),
                 _ => return Err(StoreError::Conflict(ConflictReason::WaitCleared)),
             },

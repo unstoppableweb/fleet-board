@@ -2139,6 +2139,7 @@ fn wait_lookup_uses_the_item_event_index() -> TestResult {
     for sql in [
         board_store_sqlite::test_support::WAIT_BOUND_SQL,
         board_store_sqlite::test_support::ENDED_WAIT_SQL,
+        test_support::MARK_ENDED_SQL,
     ] {
         let mut stmt = connection.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
         let plan: Vec<String> = stmt
@@ -2151,6 +2152,11 @@ fn wait_lookup_uses_the_item_event_index() -> TestResult {
             )?
             .collect::<Result<_, _>>()?;
         let plan = plan.join(" | ");
+        if sql == test_support::MARK_ENDED_SQL {
+            assert!(plan.contains("item_waits_item_ended (item_id=?)"), "{plan}");
+            assert!(!plan.contains("SCAN item_waits"), "{plan}");
+            continue;
+        }
         assert!(plan.contains("SEARCH events"), "{sql}\n  -> {plan}");
         assert!(plan.contains("item_id=?"), "{sql}\n  -> {plan}");
         assert!(!plan.contains("SCAN events"), "{sql}\n  -> {plan}");
@@ -21006,6 +21012,7 @@ async fn hosted_keyed_retry_checks_expiry_at_the_store_clock() -> TestResult {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn item_waits_upgrade_preserves_waits_store_id_and_history() -> TestResult {
+    use board_store::write_scope::{Target, run};
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("waits-upgrade.db");
     let store = SqliteStore::open(&path)?;
@@ -21168,6 +21175,104 @@ async fn item_waits_upgrade_preserves_waits_store_id_and_history() -> TestResult
         .value;
     assert_eq!(added.waits.len(), 2);
     assert_eq!(added.wait_id, Some(struct_wait_id));
+    let writer = ctx(asker, 41);
+    let reader = named_actor(&upgraded, "destination-reader", 79).await?;
+    let viewer = reader.id().ok_or("reader")?;
+    let dest = upgraded
+        .create_board(&writer, board_input("wait-destination")?)
+        .await?
+        .value
+        .board
+        .id;
+    let reader = ctx(reader, 42);
+    let target = ctx(recipient, 43);
+    upgraded.join_board(&reader, dest).await?;
+    upgraded.join_board(&target, dest).await?;
+    let plain = Some(d_plain.card.waits[0].wait_id);
+    let structured = task_struct.id;
+    for (item, wait) in [
+        (task_plain.id, plain),
+        (structured, Some(added.waits[1].wait_id)),
+        (structured, w_struct.wait_id),
+    ] {
+        upgraded
+            .clear_waiting(&target, item, wait, Precondition::default())
+            .await?;
+    }
+    let events_only = Connection::open(&path)?.execute(
+        "DELETE FROM item_waits WHERE item_id=?",
+        [structured.to_string()],
+    )?;
+    assert_eq!(events_only, 2);
+    upgraded.set_admin_grants_only(true);
+    for (item, id) in [(task_plain.id, plain), (structured, w_struct.wait_id)] {
+        let reference = board_core::ItemRef::Id(item);
+        let scope = Target::Item(reference.clone(), None);
+        let same = upgraded
+            .get_wait_for_member(&reference, None, recipient_id)
+            .await?;
+        assert_eq!(same.wait.ok_or("ended wait")?.wait_id, id.ok_or("wait id")?);
+        upgraded
+            .move_item_board(
+                &ctx(ActorRef::LocalAdmin, 44),
+                item,
+                dest,
+                None,
+                None,
+                None,
+                Precondition::default(),
+                u64::MAX,
+            )
+            .await?;
+        let head = upgraded.head().await?;
+        let card = upgraded.get_item(item).await?.value.card;
+        for wait in [None, id] {
+            let filter = board_store::WaitFilter {
+                wait,
+                ..Default::default()
+            };
+            let read = upgraded
+                .get_wait_filtered_for_member(&reference, None, filter, viewer)
+                .await?;
+            let restore = run(
+                viewer,
+                "reactivate_wait",
+                scope.clone(),
+                upgraded.reactivate_wait(&reader, item, wait, Precondition::default()),
+            )
+            .await;
+            let hidden = read.wait.is_none() && read.waits.is_empty();
+            let refused = matches!(
+                restore,
+                Err(StoreError::Conflict(
+                    board_core::ConflictReason::WaitCleared
+                ))
+            );
+            assert_eq!((hidden, refused), (true, true));
+        }
+        let answer = board_core::AnswerWait {
+            wait: id,
+            answers: vec![board_core::WaitAnswer {
+                question_id: "q1".into(),
+                selected: vec![0],
+                freeform: None,
+            }],
+        };
+        assert!(matches!(
+            run(
+                recipient_id,
+                "answer_wait",
+                scope,
+                upgraded.answer_wait(&target, item, answer, Precondition::default())
+            )
+            .await,
+            Err(StoreError::Conflict(
+                board_core::ConflictReason::WaitCleared
+            ))
+        ));
+        assert_eq!(upgraded.head().await?, head);
+        assert_eq!(upgraded.get_item(item).await?.value.card, card);
+    }
     let copy = dir.path().join("waits-upgrade-clean.db");
     upgraded.backup(&copy).await?;
     upgraded.close().await?;
