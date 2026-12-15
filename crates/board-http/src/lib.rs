@@ -636,8 +636,18 @@ async fn guard(
                 if hosted && (api || mcp) && !sse && !released {
                     response = api_error(ApiError::internal("the reply has no release check"));
                 } else if let Some(check) = check {
-                    match last_check(&state, request_identity.as_ref(), check).await {
-                        Ok(guard) => _handoff = guard,
+                    let pending =
+                        mcp.then(|| response.extensions().get::<mcp::Pending>().is_some());
+                    match last_check(&state, request_identity.as_ref(), check, pending).await {
+                        Ok(guard) => {
+                            _handoff = guard;
+                            // No await since the decision: a hosted cancel
+                            // ends its call under the decision that sends
+                            // its 202.
+                            if let Some(cancel) = response.extensions().get::<mcp::CancelEffect>() {
+                                cancel.run();
+                            }
+                        }
                         Err(error) if mcp => response = mcp::refused(error),
                         Err(error) => response = api_error(error),
                     }
@@ -821,12 +831,6 @@ async fn mcp_route(State(state): State<Arc<HttpState>>, request: http::Request<B
         );
         return response;
     };
-    // A hosted caller is refused on `/mcp` before any read.
-    if state.board.hosted_read_member(&auth.actor()).is_some() {
-        return mcp::refused(ApiError::forbidden(
-            "/mcp is not available to hosted agents",
-        ));
-    }
     mcp::serve(
         Arc::clone(&state.board),
         limits.as_ref(),
@@ -961,19 +965,8 @@ enum LastCheck {
         kind: ReplyKind,
         deadline: Option<tokio::time::Instant>,
         noted: Option<u64>,
-        visibility: Option<Arc<board_store::ReadWatch>>,
+        visibility: Vec<Arc<board_store::ReadWatch>>,
         own: Option<board_core::Seq>,
-    },
-    /// A `/mcp` JSON reply, read after `generation` (a keyed replay when
-    /// `replay`; `None` for a reply that holds no stored data). It never
-    /// waits: a pending or unknown credential change is the retryable
-    /// pending-change answer at once, also when one of the request's own
-    /// checks met one (`pending`) and the change has ended since.
-    Mcp {
-        generation: Option<u64>,
-        membership: Option<Arc<board_store::ReadWatch>>,
-        replay: bool,
-        pending: bool,
     },
     /// A first-run mutation's reply (an RPC mutation or an upload):
     /// `expected` is the generation at the request's own commit. The write
@@ -1034,7 +1027,7 @@ impl LastCheck {
         if !hosted {
             return fallback;
         }
-        let visibility = visibility.cloned();
+        let visibility = visibility.into_iter().cloned().collect();
         Self::Hosted {
             kind,
             deadline: None,
@@ -1075,9 +1068,10 @@ async fn last_check<'a>(
     state: &HttpState,
     identity: Option<&'a Authenticated>,
     check: LastCheck,
+    mcp_pending: Option<bool>,
 ) -> Result<Handoff<'a>, ApiError> {
     if check.is_hosted() {
-        return hosted_last_check(state, identity, check).await;
+        return hosted_last_check(state, identity, check, mcp_pending).await;
     }
     let store = state.board.store();
     let generation = match check {
@@ -1103,10 +1097,6 @@ async fn last_check<'a>(
         }
         LastCheck::Reply(generation) | LastCheck::Replay(generation) => Some(generation),
         LastCheck::Credential | LastCheck::Hosted { .. } => None,
-        LastCheck::Mcp { generation, .. } => {
-            identity.ok_or_else(|| ApiError::unauthorized("an agent token is required"))?;
-            generation
-        }
         LastCheck::Committed { expected, method } => {
             if store.redaction_generation().started == expected {
                 return Ok(None);
@@ -1127,42 +1117,18 @@ async fn last_check<'a>(
     if let Some(gate) = &state.egress {
         gate.at_credential_read().await;
     }
-    // A pending grant end is waited for before the checks below, which read
-    // the credential and the redaction generation after its outcome.
-    if let LastCheck::Mcp {
-        membership: Some(membership),
-        ..
-    } = &check
-    {
-        let _ = membership.revoked().await;
-    }
-    let (refused, pending) = credential_answers(&check, identity);
+    let (refused, pending) = credential_answers(mcp_pending, identity);
     if let Some(refusal) = refused {
         return Err(refusal);
     }
     // A reply that holds no stored data needs no redaction compare.
     let overtaken =
         generation.is_some_and(|generation| store.redaction_generation().started != generation);
-    let replay = matches!(
-        check,
-        LastCheck::Replay(_) | LastCheck::Mcp { replay: true, .. }
-    );
-    if overtaken && replay {
+    if overtaken && matches!(check, LastCheck::Replay(_)) {
         return Err(board_daemon::board::stored_result_gone());
     }
     if let Some(pending) = pending {
         return Err(pending);
-    }
-    let event_membership = match check {
-        LastCheck::Mcp { membership, .. } => membership,
-        _ => None,
-    };
-    // No await from here: a grant end that began after the wait above
-    // counts as an end.
-    if event_membership.is_some_and(|watch| !watch.is_open()) {
-        return Err(ApiError::snapshot_required(
-            "board access changed; read a new snapshot",
-        ));
     }
     if overtaken {
         return Err(ApiError::unavailable(
@@ -1179,28 +1145,29 @@ async fn hosted_last_check<'a>(
     state: &HttpState,
     identity: Option<&'a Authenticated>,
     check: LastCheck,
+    mcp_pending: Option<bool>,
 ) -> Result<Handoff<'a>, ApiError> {
     let deadline = check.deadline().unwrap_or_else(release_deadline);
-    let (kind, noted, watches, own) = match &check {
+    let (kind, noted, watches, own) = match check {
         LastCheck::Hosted {
             kind,
             noted,
             visibility,
             own,
             ..
-        } => (*kind, *noted, visibility.iter().cloned().collect(), *own),
+        } => (kind, noted, visibility, own),
         LastCheck::Download {
             membership: Some(grant),
             ..
         } => {
             let auth =
                 identity.ok_or_else(|| ApiError::unauthorized("an agent token is required"))?;
-            let checked = check_download_grant(state, auth, grant, deadline);
+            let checked = check_download_grant(state, auth, &grant, deadline);
             let checked = tokio::time::timeout_at(deadline, checked).await;
             let watches = checked
                 .unwrap_or_else(|_| Err(download_grant_busy()))
                 .and_then(|()| grant.watches().ok_or_else(download_grant_busy))
-                .map_err(|error| credential_answers(&check, identity).0.unwrap_or(error))?;
+                .map_err(|error| credential_answers(None, identity).0.unwrap_or(error))?;
             (ReplyKind::Download, None, watches.to_vec(), None)
         }
         _ => return Ok(None),
@@ -1216,7 +1183,7 @@ async fn hosted_last_check<'a>(
     let store = state.board.store();
     let watches: Vec<&board_store::ReadWatch> = watches.iter().map(AsRef::as_ref).collect();
     let lock = identity.map(|auth| auth.credential.as_ref());
-    let answers = || credential_answers(&check, identity);
+    let answers = || credential_answers(mcp_pending, identity);
     let release = verify_before_release(
         store.as_ref(),
         (&watches, own),
@@ -1388,6 +1355,7 @@ async fn unredacted_since(
         if tokio::time::Instant::now() >= deadline {
             return None;
         }
+        let settled = store.redaction_settled();
         let generation = store.redaction_generation();
         if generation.started == noted {
             return Some(noted);
@@ -1399,7 +1367,7 @@ async fn unredacted_since(
             noted = generation.finished;
             continue;
         }
-        tokio::time::sleep(Duration::from_millis(1)).await;
+        tokio::time::timeout_at(deadline, settled).await.ok()?;
     }
 }
 
@@ -1409,21 +1377,21 @@ async fn unredacted_since(
 /// `/mcp` also when one of the request's own checks met a pending change
 /// that has ended since).
 fn credential_answers(
-    check: &LastCheck,
+    mcp_pending: Option<bool>,
     identity: Option<&Authenticated>,
 ) -> (Option<ApiError>, Option<ApiError>) {
     let Some(auth) = identity else {
         return (None, None);
     };
-    match check {
-        LastCheck::Mcp { pending, .. } => {
+    match mcp_pending {
+        Some(pending) => {
             let (refused, retryable) = mcp::credential_answers(auth);
             (
                 refused,
                 retryable.or_else(|| pending.then(board_daemon::board::credential_change_pending)),
             )
         }
-        _ => match auth.refusal() {
+        None => match auth.refusal() {
             Some(refusal) if refusal.code == board_protocol::ErrorCode::Unauthorized => {
                 (Some(refusal), None)
             }
@@ -1472,10 +1440,13 @@ async fn read_scope(
         _ => None,
     };
     let reference = match body {
+        Call::GetAgent(_) | Call::ListAgents(_) | Call::ListMembers(_) => {
+            let peers = ItemVisibility::PeerLeftSharedBoard;
+            return Some(VisibilityScope::hosted(agent, vec![], peers));
+        }
         Call::GetBoard(params) => &mut params.board,
         Call::ListStatuses(params) => &mut params.board,
         Call::ListLabels(params) => &mut params.board,
-        Call::ListMembers(params) => &mut params.board,
         Call::GetWait(params) => return item(&params.item),
         Call::GetDescriptionRevision(params) => return item(&params.item),
         Call::ListComments(params) => return item(&params.item),
@@ -1551,7 +1522,7 @@ async fn rpc(
     };
     let member = state.board.hosted_read_member(&identity.actor());
     let bounded = member.is_some() && !request.body.mutates();
-    let dispatch = dispatch_rpc(state, identity, headers, request, member);
+    let dispatch = dispatch_rpc(state, identity, headers, request);
     bounded_read(bounded, dispatch).await
 }
 
@@ -1559,8 +1530,7 @@ async fn dispatch_rpc(
     state: Arc<HttpState>,
     identity: Identity,
     headers: HeaderMap,
-    mut request: Request,
-    member: Option<AgentId>,
+    request: Request,
 ) -> Response {
     let shutdown = matches!(request.body, RequestBody::Shutdown(_));
     if matches!(request.body, RequestBody::Backup(_)) && matches!(state.policy, Policy::Tcp(_)) {
@@ -1569,6 +1539,52 @@ async fn dispatch_rpc(
     if shutdown && matches!(state.policy, Policy::Tcp(_)) {
         return api_error(ApiError::forbidden("shutdown requires the Unix socket"));
     }
+    let (result, last) = dispatch_checked(
+        &state.board,
+        &identity,
+        state.egress.as_ref(),
+        client_surface(&headers),
+        client_session(&headers).as_deref(),
+        request,
+    )
+    .await;
+    let mut response = match result {
+        Err(error) => api_error(error),
+        Ok(value) if shutdown => {
+            let Ok(bytes) = serde_json::to_vec(&RpcResponse::Ok(value)) else {
+                return api_error(ApiError::internal("response encoding failed"));
+            };
+            // Hyper consumes the acknowledgement before polling the terminal
+            // step. Graceful shutdown then drains this response to the socket.
+            let payload = stream::once(async move { Ok::<_, Infallible>(Bytes::from(bytes)) });
+            let end = stream::once(async move {
+                state.board.request_shutdown();
+                Ok::<_, Infallible>(Bytes::new())
+            });
+            (
+                [(header::CONTENT_TYPE, "application/json")],
+                Body::from_stream(payload.chain(end)),
+            )
+                .into_response()
+        }
+        Ok(value) => Json(RpcResponse::Ok(value)).into_response(),
+    };
+    if let Some(last) = last {
+        response.extensions_mut().insert(last);
+    }
+    response
+}
+
+async fn dispatch_checked(
+    board: &Board,
+    identity: &Identity,
+    egress: Option<&test_support::Hold>,
+    surface: board_core::Surface,
+    client_session: Option<&str>,
+    mut request: Request,
+) -> (Result<serde_json::Value, ApiError>, Option<LastCheck>) {
+    let member = board.hosted_read_member(&identity.actor());
+    let shutdown = matches!(request.body, RequestBody::Shutdown(_));
     // A probe waits on worker I/O and has no credential-bearing store write.
     // Recheck its caller as for reads before returning the outcome.
     let probe = matches!(request.body, RequestBody::TestDelivery(_));
@@ -1576,14 +1592,14 @@ async fn dispatch_rpc(
     // A probe outcome and a shutdown acknowledgement hold no stored text,
     // and running them again is not safe: they are never run again.
     let rerun = !shutdown && !probe;
-    let store = state.board.store();
+    let store = board.store();
     let mut runs = 0;
     // The first reply of a keyed replay: a run again only reads its stored
     // result (`replay_stored`), and never runs the mutation.
     let mut replayed: Option<serde_json::Value> = None;
     let hosted = member.is_some();
     let scope = match member.filter(|_| !mutates) {
-        Some(agent) => read_scope(&state.board, agent, &mut request.body).await,
+        Some(agent) => read_scope(board, agent, &mut request.body).await,
         None => None,
     };
     // A keyed write can replay a stored result: it is watched from before
@@ -1593,32 +1609,30 @@ async fn dispatch_rpc(
     let global = is_unscoped_global(&request.body) && !keyed_unchecked;
     let mut membership = None;
     let mut reload = None;
-    let (result, last) = loop {
+    let (result, mut last) = loop {
         let generation = store.redaction_generation().finished;
         let actor = identity.actor();
         if replayed.is_none() {
-            membership = match watch_hosted(&state.board, &actor, global, scope.as_ref()).await {
+            membership = match watch_hosted(board, &actor, global, scope.as_ref()).await {
                 Ok(watch) => watch,
-                Err(error) => return api_error(error),
+                Err(error) => return (Err(error), None),
             };
         }
         let check = |kind, noted, fallback| {
             LastCheck::hosted_or(hosted, membership.as_ref(), kind, noted, fallback)
         };
-        let surface = Some(client_surface(&headers));
-        let session = client_session(&headers);
+        let surface = Some(surface);
+        let session = client_session.map(str::to_owned);
         // The scope notes the generation at the request's own commits.
         let dispatch = board_store::commit_note::scope(async {
             match &replayed {
                 Some(first) => {
-                    state
-                        .board
+                    board
                         .replay_stored_session(request.clone(), &actor, surface, session, first)
                         .await
                 }
                 None => {
-                    state
-                        .board
+                    board
                         .dispatch_from_session(request.clone(), &actor, surface, session)
                         .await
                 }
@@ -1633,7 +1647,7 @@ async fn dispatch_rpc(
         } else {
             dispatch.await
         };
-        if let Some(gate) = &state.egress {
+        if let Some(gate) = egress {
             gate.dispatched_held().await;
         }
         let reread = needs_credential_recheck(mutates, &result);
@@ -1687,11 +1701,11 @@ async fn dispatch_rpc(
             _ => None,
         };
         if reread && let Some(auth) = &identity.0 {
-            if let Some(gate) = &state.egress {
+            if let Some(gate) = egress {
                 gate.reply_held().await;
             }
-            if !hosted && let Err(error) = state.board.still_valid(auth).await {
-                return api_error(error);
+            if !hosted && let Err(error) = board.still_valid(auth).await {
+                return (Err(error), None);
             }
         }
         // A read that a delete or purge followed runs again, and a hosted
@@ -1732,34 +1746,10 @@ async fn dispatch_rpc(
             settled.await;
         }
     };
-    let mut response = match result {
-        Err(error) => api_error(error),
-        Ok(value) if shutdown => {
-            let Ok(bytes) = serde_json::to_vec(&RpcResponse::Ok(value)) else {
-                return api_error(ApiError::internal("response encoding failed"));
-            };
-            // Hyper consumes the acknowledgement before polling the terminal
-            // step. Graceful shutdown then drains this response to the socket.
-            let payload = stream::once(async move { Ok::<_, Infallible>(Bytes::from(bytes)) });
-            let end = stream::once(async move {
-                state.board.request_shutdown();
-                Ok::<_, Infallible>(Bytes::new())
-            });
-            (
-                [(header::CONTENT_TYPE, "application/json")],
-                Body::from_stream(payload.chain(end)),
-            )
-                .into_response()
-        }
-        Ok(value) => Json(RpcResponse::Ok(value)).into_response(),
-    };
-    if let Some(mut last) = last {
-        if let LastCheck::Hosted { deadline, .. } = &mut last {
-            *deadline = reload;
-        }
-        response.extensions_mut().insert(last);
+    if let Some(LastCheck::Hosted { deadline, .. }) = &mut last {
+        *deadline = reload;
     }
-    response
+    (result, last)
 }
 
 /// Attachment uploads return HTTP 200 with the standard RPC result envelope.

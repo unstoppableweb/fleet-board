@@ -45,8 +45,8 @@ use tokio_util::sync::CancellationToken;
 use tower::ServiceExt as _;
 
 use super::{
-    LastCheck, api_error, needs_credential_recheck, percent_decode_utf8, wait_revoked,
-    wait_shutdown,
+    LastCheck, ReplyKind, api_error, needs_credential_recheck, percent_decode_utf8,
+    release_deadline, wait_revoked, wait_shutdown,
 };
 
 /// The `/mcp` request body cap (ADR 0002, "Limits"), refused before parsing.
@@ -206,9 +206,16 @@ impl McpLimits {
         Some((registration, token))
     }
 
+    /// The token of the agent's own call with this request id, if it runs.
+    fn token(&self, agent: AgentId, id: RequestId) -> Option<CancellationToken> {
+        self.calls()
+            .get(&(agent, id))
+            .map(|(_, token)| token.clone())
+    }
+
     /// Cancels the agent's own call with this request id, if it runs.
     fn cancel(&self, agent: AgentId, id: RequestId) {
-        if let Some((_, token)) = self.calls().get(&(agent, id)) {
+        if let Some(token) = self.token(agent, id) {
             token.cancel();
         }
     }
@@ -253,7 +260,21 @@ pub(crate) async fn serve(
     request: http::Request<Body>,
     hold: Option<crate::test_support::Hold>,
 ) -> Response {
-    redact_response(serve_request(board, limits, auth, request, hold).await).await
+    let hosted = board.hosted_read_member(&auth.actor()).is_some();
+    let calls = Arc::new(Calls::default());
+    let reply = serve_request(board, limits, auth, request, hold, Arc::clone(&calls)).await;
+    let mut response = redact_response(reply).await;
+    if hosted {
+        let check = calls.release();
+        response.extensions_mut().insert(LastCheck::Hosted {
+            kind: check.kind.unwrap_or(ReplyKind::Global),
+            deadline: Some(check.deadline.unwrap_or_else(release_deadline)),
+            noted: calls.generation(),
+            visibility: check.visibility.clone(),
+            own: check.own,
+        });
+    }
+    response
 }
 
 async fn serve_request(
@@ -262,6 +283,7 @@ async fn serve_request(
     auth: Authenticated,
     request: http::Request<Body>,
     hold: Option<crate::test_support::Hold>,
+    calls: Arc<Calls>,
 ) -> Response {
     let declared = request
         .headers()
@@ -374,7 +396,12 @@ async fn serve_request(
                     if let Some(hold) = &hold {
                         hold.at_store_check().await;
                     }
-                    if let Err(error) = board.still_valid(&auth).await {
+                    // A hosted cancel meets a pending change at the release
+                    // decision, which waits for the change.
+                    let hosted = board.hosted_read_member(&auth.actor()).is_some();
+                    if let Err(error) = board.still_valid(&auth).await
+                        && !(hosted && error == board_daemon::board::credential_change_pending())
+                    {
                         return refused_before_dispatch(&auth, error);
                     }
                     cancels = Some(id);
@@ -393,10 +420,8 @@ async fn serve_request(
     let agent = auth.agent.id;
     // The cancellation's credential, for its last check before its effect.
     let canceller = cancels.is_some().then(|| auth.clone());
-    // What the calls did, for the reply's last check (ARCHITECTURE §5, the
-    // `/mcp` JSON reply).
-    let calls = Arc::new(Calls::default());
-    let hosted_stream = events_stream && board.hosted_read_member(&auth.actor()).is_some();
+    let hosted = board.hosted_read_member(&auth.actor()).is_some();
+    let hosted_stream = events_stream && hosted;
     let shared = limits.for_agent(agent);
     let stream_timing = limits.stream_timing;
     let manifest = board.manifest();
@@ -420,6 +445,7 @@ async fn serve_request(
         credential_wait: limits.credential_wait,
         hold: hold.clone(),
         calls: Arc::clone(&calls),
+        hosted,
         hosted_stream,
         unread,
         client_session,
@@ -456,8 +482,14 @@ async fn serve_request(
         if let Some(hold) = &hold {
             hold.at_cancel().await;
         }
-        // The 202 confirms acceptance of the cancellation request.
-        if let Err(error) =
+        // The 202 confirms acceptance of the cancellation request. Hosted,
+        // the request guard runs the effect under the release decision that
+        // hands off the 202.
+        if hosted {
+            if let Some(token) = limits.token(agent, id) {
+                response.extensions_mut().insert(CancelEffect(token));
+            }
+        } else if let Err(error) =
             apply_cancel(canceller, hold.as_ref(), || limits.cancel(agent, id)).await
         {
             return refused(error);
@@ -468,15 +500,20 @@ async fn serve_request(
         .get(header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok())
         .is_some_and(|value| value.starts_with("application/json"));
-    // A first-run write's reply gets no last check: a committed write must
-    // not get a retryable error (ARCHITECTURE §5).
-    if response.status() == StatusCode::OK && json && !calls.wrote.load(Ordering::Relaxed) {
-        response.extensions_mut().insert(LastCheck::Mcp {
-            generation: calls.generation(),
-            membership: calls.event_grants.get().cloned(),
-            replay: calls.replayed.load(Ordering::Relaxed),
-            pending: calls.pending.load(Ordering::Relaxed),
-        });
+    if !hosted
+        && response.status() == StatusCode::OK
+        && json
+        && !calls.wrote.load(Ordering::Relaxed)
+    {
+        let check = match calls.generation() {
+            Some(before) if calls.replayed.load(Ordering::Relaxed) => LastCheck::Replay(before),
+            Some(before) => LastCheck::Reply(before),
+            None => LastCheck::Credential,
+        };
+        response.extensions_mut().insert(check);
+        if calls.pending.load(Ordering::Relaxed) {
+            response.extensions_mut().insert(Pending);
+        }
     }
     let streamed = response
         .headers()
@@ -590,12 +627,18 @@ pub(crate) fn credential_answers(auth: &Authenticated) -> (Option<ApiError>, Opt
     (refused, pending)
 }
 
-/// Event-log reads, which the `/mcp` handler watches for a grant end.
-const fn reads_board_events(body: &RequestBody) -> bool {
-    matches!(
-        body,
-        RequestBody::EventsAfter(_) | RequestBody::Activity(_) | RequestBody::ItemHistory(_)
-    )
+#[derive(Clone)]
+pub(super) struct Pending;
+
+/// The cancel of a hosted `notifications/cancelled`: the request guard ends
+/// the call when its release decision allows the 202.
+#[derive(Clone)]
+pub(super) struct CancelEffect(CancellationToken);
+
+impl CancelEffect {
+    pub(super) fn run(&self) {
+        self.0.cancel();
+    }
 }
 
 /// Ends when a credential that expires at `expires_at` has expired (never
@@ -1117,6 +1160,7 @@ struct HttpBackend {
     hold: Option<crate::test_support::Hold>,
     /// What this request's calls did, for its reply's last check.
     calls: Arc<Calls>,
+    hosted: bool,
     hosted_stream: bool,
     /// The reply's unread budget, shared with the guard (R1-D01).
     unread: crate::UnreadBudget,
@@ -1193,17 +1237,21 @@ impl WakeScan {
     }
 }
 
-/// What the calls of one `/mcp` request did: a keyed replay, a write (a
-/// first-run mutation, or a failed mutation, which can follow its commit)
-/// whose reply gets no last check, and the oldest redaction generation
-/// noted before a read of the reply's data.
+#[derive(Debug, Default)]
+struct Release {
+    kind: Option<ReplyKind>,
+    deadline: Option<tokio::time::Instant>,
+    visibility: Vec<Arc<board_store::ReadWatch>>,
+    own: Option<board_core::Seq>,
+}
+
 #[derive(Debug)]
 pub(crate) struct Calls {
     replayed: std::sync::atomic::AtomicBool,
     wrote: std::sync::atomic::AtomicBool,
     /// `u64::MAX` until a read of the reply's data notes its generation.
     floor: AtomicU64,
-    event_grants: OnceLock<Arc<board_store::ReadWatch>>,
+    release: Mutex<Release>,
     event_boards: OnceLock<Vec<BoardId>>,
     /// A credential check of this request answered the retryable
     /// pending-change error: the reply's last check answers the same, also
@@ -1217,7 +1265,7 @@ impl Default for Calls {
             replayed: std::sync::atomic::AtomicBool::default(),
             wrote: std::sync::atomic::AtomicBool::default(),
             floor: AtomicU64::new(u64::MAX),
-            event_grants: OnceLock::new(),
+            release: Mutex::default(),
             event_boards: OnceLock::new(),
             pending: std::sync::atomic::AtomicBool::default(),
         }
@@ -1225,6 +1273,38 @@ impl Default for Calls {
 }
 
 impl Calls {
+    fn release(&self) -> std::sync::MutexGuard<'_, Release> {
+        self.release
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn deadline(&self) -> tokio::time::Instant {
+        *self.release().deadline.get_or_insert_with(release_deadline)
+    }
+
+    fn include(&self, check: LastCheck) {
+        if let LastCheck::Hosted {
+            kind,
+            deadline,
+            noted,
+            visibility,
+            own,
+        } = check
+        {
+            let mut release = self.release();
+            if let Some(before) = noted {
+                self.note(before);
+            }
+            if kind != ReplyKind::Global {
+                release.kind = Some(kind);
+            }
+            release.deadline = release.deadline.or(deadline);
+            release.visibility.extend(visibility);
+            release.own = own;
+        }
+    }
+
     /// Notes a pending-change refusal of one of this request's checks.
     fn note_refusal(&self, error: &ApiError) {
         if *error == board_daemon::board::credential_change_pending() {
@@ -1239,9 +1319,13 @@ impl Calls {
 
     /// The reads from here on hold the reply's data: a wait's earlier
     /// reads are not in its result, so a delete during a long wait does
-    /// not refuse a result that it read after that delete.
+    /// not refuse a result that it read after that delete, and their
+    /// watches end no reply.
     fn restart(&self) {
         self.floor.store(u64::MAX, Ordering::Relaxed);
+        let mut release = self.release();
+        release.deadline = None;
+        release.visibility.clear();
     }
 
     /// The generation that the reply's last check compares; `None` for a
@@ -1281,6 +1365,18 @@ impl HttpBackend {
         self.wake_scan
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// A hosted watch for `scope`, within the reply's deadline.
+    async fn hosted_watch(
+        &self,
+        scope: &VisibilityScope,
+    ) -> Result<Option<Arc<board_store::ReadWatch>>, ApiError> {
+        let actor = self.auth.actor();
+        let watch = super::watch_hosted(&self.board, &actor, false, Some(scope));
+        tokio::time::timeout_at(self.calls.deadline(), watch)
+            .await
+            .map_err(|_| ApiError::unavailable("the read ran out of time", true))?
     }
 
     /// A typed read through [`Backend::call`].
@@ -1324,10 +1420,17 @@ impl HttpBackend {
             }
             result = wait => result,
         };
+        if self.hosted {
+            self.calls.deadline();
+        }
         if result.is_ok()
             && let Some(hold) = &self.hold
         {
             hold.at_wait_check().await;
+        }
+        if self.hosted {
+            reads.ended();
+            return result;
         }
         let result = recheck(&self.board, &self.auth, result).await;
         if let Err(error) = &result {
@@ -1451,7 +1554,7 @@ impl HttpBackend {
         &self,
         filters: &InboxFilters,
     ) -> Result<(Option<MessageSummary>, Cursor), ApiError> {
-        self.calls.restart();
+        self.calls.floor.store(u64::MAX, Ordering::Relaxed);
         let mut page = self.read::<ListInboxMethod>(filters.params(None)).await?;
         let cursor = page.cursor;
         loop {
@@ -2104,21 +2207,6 @@ impl Backend for HttpBackend {
         let body: RequestBody =
             serde_json::from_value(value).map_err(|_| ApiError::malformed_request(None))?;
         let mutates = body.mutates();
-        if !self.hosted_stream
-            && reads_board_events(&body)
-            && self.calls.event_grants.get().is_none()
-            && let Some(agent) = self.board.hosted_read_member(&self.auth.actor())
-        {
-            let watch = self
-                .board
-                .store()
-                .watch_visibility(VisibilityScope::grants(agent, &[]))
-                .await
-                .map_err(crate::map_store_error)?;
-            let _ = self.calls.event_grants.set(watch);
-        }
-        self.calls
-            .note(self.board.store().redaction_generation().finished);
         let request = Request {
             body,
             meta: RequestMeta {
@@ -2126,6 +2214,30 @@ impl Backend for HttpBackend {
                 on_behalf_of: None,
             },
         };
+        if self.hosted && !self.hosted_stream {
+            let identity = super::Identity(Some(self.auth.clone()));
+            let dispatch = Box::pin(super::dispatch_checked(
+                &self.board,
+                &identity,
+                self.hold.as_ref(),
+                board_core::Surface::Mcp,
+                self.client_session.as_deref(),
+                request,
+            ));
+            let (result, check) = if mutates {
+                dispatch.await
+            } else {
+                tokio::time::timeout_at(self.calls.deadline(), dispatch)
+                    .await
+                    .map_err(|_| ApiError::unavailable("the read ran out of time", true))?
+            };
+            if let Some(check) = check {
+                self.calls.include(check);
+            }
+            return result;
+        }
+        self.calls
+            .note(self.board.store().redaction_generation().finished);
         // `dispatch` is a large future: box it once here, not in every caller.
         // Every write records the client surface it came through
         // (ARCHITECTURE §5 "Client surface"): here, `mcp`.
@@ -2160,11 +2272,46 @@ impl Backend for HttpBackend {
     }
 
     async fn unread_count(&self) -> Option<u64> {
-        self.unread.read(&self.board, self.auth.agent.id).await
+        let read = self.unread.read(&self.board, self.auth.agent.id);
+        if !self.hosted {
+            return read.await;
+        }
+        let by = self.calls.deadline();
+        if tokio::time::Instant::now() >= by {
+            return None;
+        }
+        tokio::time::timeout_at(by, read).await.ok().flatten()
     }
 
     async fn inbox_wait(&self, filter: InboxWaitFilter) -> Result<InboxWaitMatch, ApiError> {
-        self.while_valid(self.inbox_match(filter)).await
+        let mut visibility = None;
+        if self.hosted {
+            // The agent and its grants for the wait's lifetime: a delete or
+            // a move of an unrelated item does not end the wait.
+            let scope = VisibilityScope::grants(self.auth.agent.id, &[]);
+            visibility = self.hosted_watch(&scope).await?;
+        }
+        let result = self.while_valid(self.inbox_match(filter)).await;
+        // The watch from before the wait opened guards a matched message. A
+        // timeout, a cancel or an error holds no board data: the wait drops
+        // the watches of its reads and keeps no watch.
+        if let (Some(watch), Ok(matched)) = (visibility, &result) {
+            let item = matched.message.reference.as_ref().and_then(|r| r.item);
+            // The matched message's item is watched until the release.
+            let item_watch = match item {
+                Some(item) => {
+                    let items = board_store::ItemVisibility::Items(vec![item]);
+                    let scope = VisibilityScope::hosted(self.auth.agent.id, vec![], items);
+                    self.hosted_watch(&scope).await?
+                }
+                None => None,
+            };
+            let mut release = self.calls.release();
+            release.kind = Some(ReplyKind::Read);
+            release.visibility.push(watch);
+            release.visibility.extend(item_watch);
+        }
+        result
     }
 
     async fn task_wait(

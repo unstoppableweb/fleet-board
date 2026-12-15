@@ -551,6 +551,7 @@ impl RedactionGeneration {
 pub enum ItemVisibility {
     /// No item change: only the agent and its board grants.
     BoardsOnly,
+    PeerLeftSharedBoard,
     /// A move off its board or a delete of one of these items.
     Items(Vec<ItemId>),
     /// A move off, or a delete on, one of the watched boards; with no
@@ -1074,6 +1075,11 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
     /// once the generation settles ([`RedactionGeneration::settled`]).
     fn redaction_generation(&self) -> RedactionGeneration {
         RedactionGeneration::default()
+    }
+
+    fn redaction_settled(&self) -> tokio::sync::futures::Notified<'_> {
+        static IDLE: tokio::sync::Notify = tokio::sync::Notify::const_new();
+        IDLE.notified()
     }
 
     /// Watches the access behind one hosted read or reply. Register before
