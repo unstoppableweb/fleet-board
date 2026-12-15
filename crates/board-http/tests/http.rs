@@ -8871,6 +8871,77 @@ async fn test_delivery_runs_in_worker_for_owner_and_local_administrator() -> Tes
     h.finish().await
 }
 
+async fn active_wait(h: &Harness) -> TestResult<(String, String, Value)> {
+    let item = create_item(h, "options").await?;
+    let (_, token) = h.fixture_agent("responder").await?;
+    let params = json!({"item":item,"agent":"responder","question":"Ready?"});
+    let set = h.fixture_rpc("set_waiting", params).await?;
+    let wait = &set["result"]["item"]["wait_id"];
+    assert!(wait.is_string());
+    Ok((item, token, wait.clone()))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wait_options_guard_the_target_and_record_a_forced_clear() -> TestResult {
+    let h = Harness::start().await?;
+    let (item, _, wait) = active_wait(&h).await?;
+    for params in [
+        json!({"item":item,"wait":wait,"agent":"test-agent"}),
+        json!({"item":item,"wait":wait,"asker":"responder"}),
+        json!({"item":item,"wait":board_core::WaitId::new(),"force":false}),
+    ] {
+        let request = json!({"method":"clear_waiting","params":params});
+        let (status, reply) = h.rpc(request).await?;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(reply["error"]["details"]["reason"], "wait_cleared");
+    }
+    let (closer, token) = h.fixture_agent("closer").await?;
+    h.fixture_membership("add_member", "options", &closer)
+        .await?;
+    let params = json!({"item":item,"wait":wait,"force":true,"reason":"Resolved"});
+    h.expect_rpc(Some(&token), StatusCode::OK, "clear_waiting", params)
+        .await?;
+    let read = h
+        .fixture_rpc("get_wait", json!({"item":item,"wait":wait}))
+        .await?;
+    assert_eq!(read["result"]["wait"]["clear_kind"], "forced");
+    assert_eq!(read["result"]["wait"]["reason"], "Resolved");
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wait_options_reject_a_stale_comment_target_without_a_write() -> TestResult {
+    let h = Harness::start().await?;
+    let (item, token, wait) = active_wait(&h).await?;
+    let params = json!({"item":item,"body":"Done","clear_wait":board_core::WaitId::new()});
+    let request = json!({"method":"add_comment","params":params});
+    let (status, reply) = h.rpc_as(true, Some(&token), request).await?;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(reply["error"]["details"]["reason"], "wait_cleared");
+    let read = h.fixture_rpc("get_item", json!({"item":item})).await?;
+    assert_eq!(read["result"]["item"]["wait_id"], wait);
+    assert_eq!(read["result"]["item"]["comment_count"], 0);
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wait_options_filter_reads_by_id_recipient_and_asker() -> TestResult {
+    let h = Harness::start().await?;
+    let (item, _, wait) = active_wait(&h).await?;
+    for params in [
+        json!({"item":item,"wait":board_core::WaitId::new()}),
+        json!({"item":item,"agent":"test-agent"}),
+        json!({"item":item,"asker":"responder"}),
+    ] {
+        let read = h.fixture_rpc("get_wait", params).await?;
+        assert!(read["result"]["wait"].is_null());
+    }
+    let params = json!({"item":item,"wait":wait,"agent":"responder","asker":"test-agent"});
+    let read = h.fixture_rpc("get_wait", params).await?;
+    assert_eq!(read["result"]["wait"]["wait_id"], wait);
+    h.finish().await
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn wait_rpc_rejects_a_mismatched_replacement_without_a_write() -> TestResult {
     let h = Harness::start().await?;
