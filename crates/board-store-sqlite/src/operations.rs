@@ -7224,17 +7224,7 @@ impl Store for SqliteStore {
                 .as_agent()
                 .cloned()
                 .ok_or_else(|| StoreError::Invalid("an agent is required".into()))?;
-            let cleared_wait = {
-                let mut mine: Vec<_> = crate::waits::active_for_item(m.conn, id)?
-                    .into_iter()
-                    .filter(|w| w.agent_id == author.id)
-                    .collect();
-                if mine.len() == 1 {
-                    mine.pop()
-                } else {
-                    None
-                }
-            };
+            let cleared_wait = crate::waits::active_for_key(m.conn, id, author.id)?;
             precondition(&t.card, pre)?;
             let quoted_root = if let Some(reply_to) = reply_to {
                 let target: Comment = db::one(m.conn, "comments", reply_to, "comment")?;
@@ -9077,7 +9067,7 @@ enum WaitMode {
     Multiple,
 }
 
-fn check_single_wait(blocking: Option<&crate::waits::WaitRow>) -> Result<()> {
+fn check_wait_slot(blocking: Option<&crate::waits::WaitRow>) -> Result<()> {
     if let Some(wait) = blocking {
         return Err(StoreError::Conflict(ConflictReason::WaitExists {
             wait_id: wait.wait_id,
@@ -9108,10 +9098,14 @@ fn set_waiting(
     }
     let asker_id = m.ctx.actor.id();
     let existing = match mode {
-        WaitMode::Multiple => crate::waits::active_for_key(m.conn, id, waiting.agent, asker_id)?,
+        WaitMode::Multiple => {
+            let current = crate::waits::active_for_key(m.conn, id, waiting.agent)?;
+            check_wait_slot(current.as_ref().filter(|row| row.asker_id != asker_id))?;
+            current
+        }
         WaitMode::Single => {
             let mut rows = crate::waits::active_for_item(m.conn, id)?;
-            check_single_wait(rows.iter().find(|row| row.asker_id != asker_id))?;
+            check_wait_slot(rows.iter().find(|row| row.asker_id != asker_id))?;
             if rows.len() > 1 {
                 return Err(StoreError::Conflict(ConflictReason::AmbiguousWait {
                     count: u64::try_from(rows.len()).map_err(db::invalid)?,
@@ -9475,16 +9469,10 @@ fn reactivate_wait(
         return Err(StoreError::Conflict(ConflictReason::WaitCleared));
     };
     let asker_id = snapshot.asker.as_deref().map(|a| a.id);
-    if matches!(mode, WaitMode::Single) {
-        check_single_wait(active.first())?;
-    }
-    if let Some(conflict) = crate::waits::active_for_key(m.conn, id, snapshot.agent.id, asker_id)? {
-        return Err(StoreError::Conflict(ConflictReason::WaitExists {
-            wait_id: conflict.wait_id,
-            agent: Box::new(conflict.data.agent),
-            asker: conflict.data.asker.map(Box::new),
-        }));
-    }
+    check_wait_slot(match mode {
+        WaitMode::Single => active.first(),
+        WaitMode::Multiple => active.iter().find(|row| row.agent_id == snapshot.agent.id),
+    })?;
     if active.len() >= board_core::limits::MAX_ACTIVE_WAITS_PER_ITEM {
         return Err(StoreError::Conflict(ConflictReason::TooManyWaits {
             limit: u64::try_from(board_core::limits::MAX_ACTIVE_WAITS_PER_ITEM)

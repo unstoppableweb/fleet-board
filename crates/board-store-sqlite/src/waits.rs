@@ -204,24 +204,18 @@ pub(crate) fn get_by_id(
         .transpose()
 }
 
-/// Looks up the active wait for `(item_id, agent_id, COALESCE(asker_id, ''))`.
 pub(crate) fn active_for_key(
     conn: &Connection,
     item_id: ItemId,
     agent_id: AgentId,
-    asker_id: Option<AgentId>,
 ) -> Result<Option<WaitRow>> {
-    let asker = asker_id.map_or_default(|id| id.to_string());
     let sql = format!(
         "SELECT {SELECT_COLS} FROM item_waits \
-         WHERE item_id=?1 AND agent_id=?2 AND COALESCE(asker_id,'')=?3 AND state='active'"
+         WHERE item_id=?1 AND agent_id=?2 AND state='active'"
     );
     conn.prepare_cached(&sql)
         .map_err(db::error)?
-        .query_row(
-            params![item_id.to_string(), agent_id.to_string(), asker],
-            read_row,
-        )
+        .query_row(params![item_id.to_string(), agent_id.to_string()], read_row)
         .optional()
         .map_err(db::error)?
         .transpose()

@@ -574,9 +574,10 @@ that duplicate's board.
     writer, so a re-activation and an answer in any order give a valid result;
     keyed retries use the existing idempotency. Protocol 4 keeps `reactivated` optional.
   - **Multiple waits** (SQLite `0046`, `wait.multi` not announced): a task or project
-    holds up to 32 active waits, one per recipient and asker pair. Single-wait fields
+    holds up to 32 active waits, one per recipient. Single-wait fields
     mirror the oldest by `(since, wait_id)`. `set_waiting_with_replace` replaces
-    only the caller's wait on that recipient. Members can use `clear_waiting`;
+    only the caller's wait on that recipient. A different asker or a competing
+    reactivation gets `conflict/wait_exists`. Members can use `clear_waiting`;
     an untargeted clear of several waits returns `conflict/ambiguous_wait`.
     A single-wait clear by the asker records `cleared`. The options path
     records `withdrawn` if the asker is not the recipient.
@@ -746,7 +747,7 @@ again by it (maintainer decision 6).
   pull-request selectors (§3 "Pull-request references") and the owner-liveness
   filters (`stale_for_secs`, `owner_state`); every criterion given must hold.
   `waiting_on` uses `item_waits_active_agent_since` and returns each item
-  once. Waiting order uses the recipient's earliest active wait and item id.
+  once. `find_items` rejects `sort: "waiting"`.
   The CLI's `task find --mine` is `find_items { owner: <caller> }` without a
   board (N2). Fields are
   indexed by `(key, value)` and links by `(kind, target)`, so each lookup
@@ -4234,7 +4235,7 @@ One database file `$BOARD_HOME/board.db`.
     The downgrade refuses when any event records a `client_session`.
   - `0046` (multi-wait items) adds `WITHOUT ROWID` table `item_waits` and
     six partial indexes (`item_waits_active_key` enforcing one active wait
-    per `(item_id, agent_id, COALESCE(asker_id, ''))`, `item_waits_active_item`,
+    per `(item_id, agent_id)`, `item_waits_active_item`,
     `item_waits_active_agent_since`, `item_waits_active_agent_rank`,
     `item_waits_item_ended` and the board-scoped `item_waits_board_ended`
     ordered by monotonic `ended_seq`). The rank index orders each recipient's

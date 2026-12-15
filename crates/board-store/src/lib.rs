@@ -1505,9 +1505,9 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         waiting: board_core::SetWaiting,
         pre: Precondition,
     ) -> Result<Written<ItemCard>, StoreError>;
-    /// Adds a wait or replaces the actor's own active wait for `(item, agent, actor)`.
-    /// When `replace_wait` is `Some(wid)`, refuses with `Conflict(WaitCleared)`
-    /// unless the actor's current active wait on `(item, agent)` has id `wid`.
+    /// Adds a wait or replaces the actor's own active wait for `(item, agent)`.
+    /// Another asker's wait returns `WaitExists`. Otherwise `replace_wait`
+    /// must match the active ID when supplied, or the result is `WaitCleared`.
     async fn set_waiting_with_replace(
         &self,
         ctx: &WriteCtx,

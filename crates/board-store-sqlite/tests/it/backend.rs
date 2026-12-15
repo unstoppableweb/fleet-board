@@ -21194,6 +21194,14 @@ async fn item_waits_upgrade_preserves_waits_store_id_and_history() -> TestResult
         3
     );
 
+    let key: String = fixture.query_row(
+        "SELECT group_concat(coalesce(name,'expression')) FROM (SELECT name FROM \
+         pragma_index_info('item_waits_active_key') ORDER BY seqno) WHERE EXISTS(SELECT 1 FROM \
+         pragma_index_list('item_waits') WHERE name='item_waits_active_key' AND [unique] AND partial)",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(key, "item_id,agent_id");
     let added = upgraded
         .set_waiting_with_replace(
             &ctx(second_asker, 40),
@@ -21202,10 +21210,11 @@ async fn item_waits_upgrade_preserves_waits_store_id_and_history() -> TestResult
             None,
             Precondition::default(),
         )
-        .await?
-        .value;
-    assert_eq!(added.waits.len(), 2);
-    assert_eq!(added.wait_id, Some(struct_wait_id));
+        .await;
+    assert!(
+        matches!(added, Err(StoreError::Conflict(board_core::ConflictReason::WaitExists { wait_id, .. })) if wait_id == struct_wait_id)
+    );
+    assert_eq!(upgraded.head().await?, head);
     let writer = ctx(asker, 41);
     let reader = named_actor(&upgraded, "destination-reader", 79).await?;
     let viewer = reader.id().ok_or("reader")?;
@@ -21220,11 +21229,7 @@ async fn item_waits_upgrade_preserves_waits_store_id_and_history() -> TestResult
     upgraded.join_board(&reader, dest).await?;
     upgraded.join_board(&target, dest).await?;
     let structured = task_struct.id;
-    for (item, wait) in [
-        (task_plain.id, plain),
-        (structured, Some(added.waits[1].wait_id)),
-        (structured, w_struct.wait_id),
-    ] {
+    for (item, wait) in [(task_plain.id, plain), (structured, w_struct.wait_id)] {
         upgraded
             .clear_waiting(&target, item, wait, Precondition::default())
             .await?;
@@ -21233,7 +21238,7 @@ async fn item_waits_upgrade_preserves_waits_store_id_and_history() -> TestResult
         "DELETE FROM item_waits WHERE item_id=?",
         [structured.to_string()],
     )?;
-    assert_eq!(events_only, 2);
+    assert_eq!(events_only, 1);
     upgraded.set_admin_grants_only(true);
     for (item, id) in [(task_plain.id, plain), (structured, w_struct.wait_id)] {
         let reference = board_core::ItemRef::Id(item);

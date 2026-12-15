@@ -1,4 +1,3 @@
--- Multi-wait support: one active wait per (item, recipient, asker).
 CREATE TABLE IF NOT EXISTS item_waits (
     wait_id TEXT PRIMARY KEY NOT NULL,
     item_id TEXT NOT NULL REFERENCES items(id) ON DELETE CASCADE,
@@ -18,7 +17,7 @@ CREATE TABLE IF NOT EXISTS item_waits (
 ) WITHOUT ROWID;
 
 CREATE UNIQUE INDEX IF NOT EXISTS item_waits_active_key
-    ON item_waits(item_id, agent_id, COALESCE(asker_id, ''))
+    ON item_waits(item_id, agent_id)
     WHERE state = 'active';
 
 CREATE INDEX IF NOT EXISTS item_waits_active_item

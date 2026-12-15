@@ -2800,39 +2800,31 @@ pub async fn waiting_on_contract(store: Arc<dyn Store>) -> CaseResult {
         now: Timestamp(time),
         ..ctx.clone()
     };
-    let request = |text: &str| -> CaseResult<board_core::SetWaiting> {
-        Ok(board_core::SetWaiting {
-            agent: target_id,
-            question: WaitingQuestion::parse(text)?,
-            questions: None,
-        })
+    let extra = board_core::SetWaiting {
+        agent: replacement_target_id,
+        ..ask.clone()
     };
     let w1 = store
-        .set_waiting(
-            &at(&asker, 1000),
-            item.id,
-            request("Asker 1 question")?,
-            pre,
-        )
+        .set_waiting(&at(&asker, 1000), item.id, ask.clone(), pre)
         .await?
         .value
         .wait_id
         .ok_or_else(|| StoreError::Internal("w1 id".into()))?;
+    let head = store.head().await?;
+    for expected in [None, Some(w1)] {
+        let result = store
+            .set_waiting_with_replace(&reasker, item.id, ask.clone(), expected, pre)
+            .await;
+        assert!(
+            matches!(result, Err(StoreError::Conflict(ConflictReason::WaitExists { wait_id, .. })) if wait_id == w1)
+        );
+    }
+    assert_eq!(store.head().await?, head);
     let w2_card = store
-        .set_waiting_with_replace(
-            &at(&reasker, 1010),
-            item.id,
-            request("Asker 2 question")?,
-            None,
-            pre,
-        )
+        .set_waiting_with_replace(&at(&reasker, 1010), item.id, extra.clone(), None, pre)
         .await?
         .value;
-    assert_eq!(
-        w2_card.waits.len(),
-        2,
-        "two askers on same recipient both stay active"
-    );
+    assert_eq!(w2_card.waits.len(), 2);
     assert_eq!(
         w2_card.wait_id,
         Some(w1),
@@ -2842,7 +2834,7 @@ pub async fn waiting_on_contract(store: Arc<dyn Store>) -> CaseResult {
 
     assert!(matches!(
         store
-            .set_waiting_with_replace(&asker, item.id, request("Replaced?")?, Some(w2), pre)
+            .set_waiting_with_replace(&asker, item.id, ask.clone(), Some(w2), pre)
             .await,
         Err(StoreError::Conflict(ConflictReason::WaitCleared))
     ));
@@ -2850,7 +2842,10 @@ pub async fn waiting_on_contract(store: Arc<dyn Store>) -> CaseResult {
         .set_waiting_with_replace(
             &at(&asker, 1020),
             item.id,
-            request("Asker 1 revised")?,
+            board_core::SetWaiting {
+                question: WaitingQuestion::parse("Revised question")?,
+                ..ask.clone()
+            },
             Some(w1),
             pre,
         )
@@ -2863,7 +2858,7 @@ pub async fn waiting_on_contract(store: Arc<dyn Store>) -> CaseResult {
 
     store
         .add_comment(
-            &target,
+            &replacement_target,
             item.id,
             CommentBody::parse("Clarifying the question")?,
             CommentKind::Comment,
@@ -2871,19 +2866,12 @@ pub async fn waiting_on_contract(store: Arc<dyn Store>) -> CaseResult {
             Precondition::default(),
         )
         .await?;
-    assert_eq!(store.get_item(item.id).await?.value.active_waits.len(), 2);
-    store.clear_waiting(&target, item.id, Some(w2), pre).await?;
     let after_targeted = store.get_item(item.id).await?.value;
     assert_eq!(after_targeted.active_waits.len(), 1);
     assert_eq!(after_targeted.active_waits[0].wait_id, w1_new);
 
     store
-        .set_waiting(
-            &at(&asker, 900),
-            project.id,
-            request("Earlier project wait")?,
-            pre,
-        )
+        .set_waiting(&asker, project.id, ask.clone(), pre)
         .await?;
 
     store
@@ -2909,10 +2897,6 @@ pub async fn waiting_on_contract(store: Arc<dyn Store>) -> CaseResult {
             .await?;
         assert_eq!(cleared.value.waits, []);
     }
-    let extra = board_core::SetWaiting {
-        agent: replacement_target_id,
-        ..ask.clone()
-    };
     store
         .set_waiting_with_replace(&asker, project.id, extra, None, pre)
         .await?;
@@ -4593,21 +4577,31 @@ pub async fn multi_wait_concurrency_contract(store: Arc<dyn Store>) -> CaseResul
         question: question.clone(),
         questions: None,
     };
-    let head = store.head().await?;
-    let (chosen, reason) = one_winner(tokio::join!(
-        store.set_waiting(&other, item.id, ask, pre),
-        store.reactivate_wait_single(&asker, item.id, Some(first), pre)
-    ))?;
-    assert_eq!(store.head().await?.seq.0, head.seq.0 + 1);
-    assert_eq!(chosen.waits.len(), 1);
-    assert_eq!(
-        store.get_item(item.id).await?.value.card.waits,
-        chosen.waits
-    );
-    let selected_id = chosen.waits[0].wait_id;
-    assert!(matches!(reason, ConflictReason::WaitExists { wait_id, .. } if wait_id == selected_id));
-    clear(selected_id).await?;
-    let second = set(recipient, None).await?.value.waits[0].wait_id;
+    let other_ask = || store.set_waiting_with_replace(&other, item.id, ask.clone(), None, pre);
+    for single in [true, false] {
+        let head = store.head().await?;
+        let attempts = if single {
+            tokio::join!(
+                store.set_waiting(&other, item.id, ask.clone(), pre),
+                store.reactivate_wait_single(&asker, item.id, Some(first), pre)
+            )
+        } else {
+            tokio::join!(other_ask(), set(recipient, None))
+        };
+        let (chosen, reason) = one_winner(attempts)?;
+        assert_eq!(store.head().await?.seq.0, head.seq.0 + 1);
+        assert_eq!(chosen.waits.len(), 1);
+        assert_eq!(
+            store.get_item(item.id).await?.value.card.waits,
+            chosen.waits
+        );
+        let selected_id = chosen.waits[0].wait_id;
+        assert!(
+            matches!(reason, ConflictReason::WaitExists { wait_id, .. } if wait_id == selected_id)
+        );
+        clear(selected_id).await?;
+    }
+    let second = other_ask().await?.value.waits[0].wait_id;
     clear(second).await?;
     let (winner, reason) = one_winner(tokio::join!(resume(first), resume(second)))?;
     assert_eq!(winner.waits.len(), 1);
