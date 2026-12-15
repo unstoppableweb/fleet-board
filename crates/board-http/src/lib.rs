@@ -43,7 +43,7 @@ use axum::{
 };
 use board_core::{
     ActorRef, AgentId, AgentLookup, AttachmentId, BoardId, BoardRef, CommentId, Cursor,
-    IdempotencyKey, ItemRef, limits::MAX_UNIFIED_BOARDS,
+    IdempotencyKey, ItemId, ItemRef, limits::MAX_UNIFIED_BOARDS,
 };
 use board_daemon::{Authenticated, Board, HubItem, map_store_error};
 use board_protocol::{
@@ -1312,6 +1312,19 @@ async fn verify_before_release<'a>(
                 return refused_or(ReleaseDecision::DeadlineExceeded);
             }
             if ended == Ok(true) {
+                // A credential change ends the watches of its agent at its
+                // commit, before its outcome is known: the outcome answers
+                // first, within the same deadline.
+                if let (Some(lock), Some(_)) = (lock, credential().1) {
+                    let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    if lock.decide(left).await.is_none() {
+                        return refused_or(ReleaseDecision::DeadlineExceeded);
+                    }
+                    let (refused, pending) = credential();
+                    if let Some(error) = refused.or(pending) {
+                        return ReleaseDecision::Refused(error);
+                    }
+                }
                 return refused_or(ReleaseDecision::VisibilityChanged);
             }
             continue;
@@ -1484,10 +1497,33 @@ async fn read_scope(
     Some(VisibilityScope::grants(agent, &[id]))
 }
 
+/// The board and the item that the references of a hosted write name before
+/// it runs. A reply that names them overrides these ids.
+async fn write_ids(
+    board: &Board,
+    agent: AgentId,
+    body: &RequestBody,
+) -> (Option<BoardId>, Option<ItemId>) {
+    use board_store::write_scope::Target;
+    let store = board.store();
+    match board_daemon::board::hosted_write_target(body) {
+        Target::Board(reference) | Target::AdminBoard(reference) => (
+            store.resolve_board_for_member(&reference, agent).await.ok(),
+            None,
+        ),
+        Target::Item(reference, _) => (
+            None,
+            store.resolve_item_for_member(&reference, agent).await.ok(),
+        ),
+        _ => (None, None),
+    }
+}
+
 fn scope_write(
     check: &mut LastCheck,
     body: &RequestBody,
     result: Option<&serde_json::Value>,
+    (named_board, named_item): (Option<BoardId>, Option<ItemId>),
 ) -> bool {
     use WriteDependency::{AllGrants, AllItems, Grant, Item};
     use board_store::write_scope::Target;
@@ -1525,7 +1561,8 @@ fn scope_write(
                 &card["board_id"],
             ]
             .into_iter()
-            .find_map(|value| value.as_str()?.parse().ok()),
+            .find_map(|value| value.as_str()?.parse().ok())
+            .or(named_board),
         };
         if let Some(board) = named
             && (!(claim || create) || reply["replayed"] == false)
@@ -1545,11 +1582,11 @@ fn scope_write(
     ]
     .into_iter()
     .find_map(|value| value.as_str()?.parse().ok())
-    .or(match target {
-        Target::Item(ItemRef::Id(id), _) => Some(id),
-        _ => None,
-    });
-    if !reply["cleared_relation"].is_null() {
+    .or(named_item);
+    // The counts of a card come from tasks on other boards, and the store
+    // names none: the watch covers every grant and item.
+    let counts = card["dep_count"].as_u64().is_some_and(|count| count > 0);
+    if !reply["cleared_relation"].is_null() || counts {
         scoped = false;
     } else if let Some(id) = item {
         keys.push(Item(id));
@@ -1715,6 +1752,10 @@ async fn dispatch_checked(
                 board_store::write_scope::Target::Global
                     | board_store::write_scope::Target::Relation(..)
             ));
+    let named = match member {
+        Some(agent) if write => write_ids(board, agent, &request.body).await,
+        _ => (None, None),
+    };
     let scope = match member {
         Some(agent) if write => Some(VisibilityScope::hosted(
             agent,
@@ -1819,9 +1860,9 @@ async fn dispatch_checked(
             _ => None,
         };
         let scoped = write
-            && last
-                .as_mut()
-                .is_some_and(|check| scope_write(check, &request.body, result.as_ref().ok()));
+            && last.as_mut().is_some_and(|check| {
+                scope_write(check, &request.body, result.as_ref().ok(), named)
+            });
         if reread && let Some(auth) = &identity.0 {
             if let Some(gate) = egress {
                 gate.reply_held().await;

@@ -2779,9 +2779,13 @@ generation right before they send:
   of other text. For a hosted write or replay that watches the items in
   its result, the watches cover item deletes. Its generation check uses
   the last commit excluding item deletes. Board deletes, comment deletes
-  and purges stay global. A hosted replay only spends a reload attempt
-  on a committed redaction. The answer is the read-first
-  `unavailable` (`retryable: false`, `details.read_first`), and its message
+  and purges stay global. A write that names its target by reference
+  watches the id that the reference names before the write runs; a card with
+  dependency counts gets the watches of every grant and item. A watch that a
+  credential change ends waits for the outcome of that change first, and the
+  answer is 401, the credential check refusal or an expired deadline. A
+  hosted replay only spends a reload attempt on a committed redaction. The
+  answer is the read-first `unavailable` (`retryable: false`, `details.read_first`), and its message
   says that the change committed: the client reads the current state and
   does not send the request again as it is. The mutation never runs again,
   for a keyed request too, because the delete can have removed what the
@@ -5718,16 +5722,18 @@ its 250 ms budget is left out of that reply).
   the RPC error envelope as `structuredContent`), except `unauthorized` (HTTP
   401 at the transport for a token that fails when the request arrives,
   and for a token revoked during a read, a keyed replay, a wait or a poll,
-  at the reply's last check; a change still pending at that check is HTTP
-  503, retryable, after an expiry or a confirmed revocation (401) and
+  at the reply's last check; a change pending at that local check is
+  HTTP 503, retryable, after an expiry or a confirmed revocation (401) and
   after the read-first answer of a keyed replay whose stored result a
   delete removed (§5); a local first-run write has no last check, so its
   transaction's refusal of a revoked token stays an `unauthorized` tool
   error at HTTP 200, an open path of §5; a hosted first-run write that
   returns board data gets the release decision of §5. A confirmed
   revocation or expiry is HTTP 401 first. Otherwise a decision that fails
-  is the read-first answer, and for `board_inbox_read` the retryable
-  `unavailable` with `details.reread_ids`), `unsupported` (`-32602` unknown tool) and `internal` (`-32603`). Agent tokens in an error's message or details are
+  is the read-first answer, and for a first run of `board_inbox_read` the
+  retryable `unavailable` with `details.reread_ids`. A hosted reply follows
+  the hosted retry rules of §5: `retryable` and the recovery details
+  decide, not the status code), `unsupported` (`-32602` unknown tool) and `internal` (`-32603`). Agent tokens in an error's message or details are
   redacted. A change sent without an `idempotency_key` whose response was
   lost or timed out is `unavailable` with `details.outcome: "unknown"` and
   `retryable: false`. `board mcp` retries a keyed change once with the same

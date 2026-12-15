@@ -268,7 +268,7 @@ pub(crate) async fn serve(
         let check = calls.release();
         response.extensions_mut().insert(LastCheck::Hosted {
             kind: check.kind.unwrap_or(ReplyKind::Global),
-            item_deletes_watched: false,
+            item_deletes_watched: check.item_deletes_watched == Some(true),
             deadline: Some(check.deadline.unwrap_or_else(release_deadline)),
             noted: calls.generation(),
             visibility: check.visibility.clone(),
@@ -319,17 +319,17 @@ async fn serve_request(
         hold.at_body_read().await;
     }
     let hosted = board.hosted_read_member(&auth.actor()).is_some();
-    // Hosted, a pending credential change does not end the body read: the
-    // reply's release decision waits for the change. A confirmed revocation
-    // does.
+    // Hosted, only a confirmed revocation ends the body read. A pending or
+    // unknown credential change does not: the reply's release decision
+    // answers it.
     let refusal = async {
         let revoked = "the agent token was revoked during the request";
         if hosted {
-            wait_refusal(&auth, revoked, limits.credential_wait).await
+            wait_confirmed_revocation(&auth).await;
         } else {
             wait_revoked(auth.revoked.clone()).await;
-            flag_refusal(&auth, revoked)
         }
+        flag_refusal(&auth, revoked)
     };
     let read = tokio::select! {
         biased;
@@ -1027,6 +1027,27 @@ fn flag_refusal(auth: &Authenticated, revoked: &'static str) -> ApiError {
     }
 }
 
+/// Waits for a confirmed revocation of `auth`, and never ends for a pending
+/// change, an unknown outcome or a closed signal.
+async fn wait_confirmed_revocation(auth: &Authenticated) {
+    let confirmed = || {
+        auth.refusal()
+            .is_some_and(|error| error.code == ErrorCode::Unauthorized)
+    };
+    let mut flag = auth.revoked.clone();
+    loop {
+        if *flag.borrow_and_update() && confirmed() {
+            return;
+        }
+        if flag.changed().await.is_err() {
+            if confirmed() {
+                return;
+            }
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
 /// Waits until a wait or a stream of `auth` must end, and returns why: a
 /// confirmed revocation (`unauthorized`), or the retryable pending-change
 /// answer when the outcome is unknown or a change stays pending past
@@ -1245,6 +1266,8 @@ impl WakeScan {
 #[derive(Debug, Default)]
 struct Release {
     kind: Option<ReplyKind>,
+    /// Whether every checked call of the request watches item deletes.
+    item_deletes_watched: Option<bool>,
     deadline: Option<tokio::time::Instant>,
     visibility: Vec<Arc<board_store::ReadWatch>>,
     own: Option<board_core::Seq>,
@@ -1295,10 +1318,12 @@ impl Calls {
             noted,
             visibility,
             own,
-            ..
+            item_deletes_watched,
         } = check
         {
             let mut release = self.release();
+            release.item_deletes_watched =
+                Some(release.item_deletes_watched.unwrap_or(true) && item_deletes_watched);
             if let Some(before) = noted {
                 self.note(before);
             }

@@ -51,8 +51,9 @@ hosted change that returns board data gets this check after it commits.
   `retryable: false`. The change committed. Read the current state.
 - A keyed replay that is not released in time gets `details.read_first`
   and `retryable: false`. Read the current state.
-- `board_inbox_read` gets `details.reread_ids`. Repeat the call with the
-  same ids.
+- A first run of `board_inbox_read` gets `details.reread_ids`. Repeat the
+  call with the same ids. A keyed `board_inbox_read` follows the keyed
+  replay rule.
 
 ## Toolsets
 
