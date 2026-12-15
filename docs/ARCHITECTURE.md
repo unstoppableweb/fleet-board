@@ -505,28 +505,25 @@ that duplicate's board.
     - No migration: the setting lives in the settings row, and a row
       without it reads as `all`.
   - `set_waiting { item, agent, question, questions? }` sets or replaces the
-    current wait; a non-member target is auto-joined with the board's
-    instructions. Structured groups are task-only, enforced by the store,
-    and are validated and rendered into the legacy `question` field so older
-    clients can still read the prompt. Question ids contain 1–64 printable
+    asker's sole wait. A non-member target joins with the board's
+    instructions. Tasks and projects accept structured groups. The store
+    validates them and renders them into `question` for clients that read
+    plain text. Question ids contain 1–64 printable
     ASCII characters without spaces or control characters. Context URLs
     reject control characters and are stored normalized; attachment contexts
     must name an attachment on the item's own board. Generated headers and
     option labels render as literal text; prompts and descriptions keep
     Markdown.
-    `clear_waiting` clears the wait. A comment by the waited-on agent clears
-    the wait in the same transaction and leaves structured answers absent.
-  - `answer_wait { item, wait, answers, if_version? }` is task-only. It records
+    A comment clears a wait only if exactly one wait on the item targets its author.
+  - `answer_wait { item, wait, answers, if_version? }` on a task or project records
     one structured answer comment and clears the wait in one transaction. It
     resolves option labels into the comment and the asker's `waiting_on` notice. `wait` must
-    be the `wait_id` from the task card; omission is `invalid_request`
+    be the `wait_id` of the selected wait; omission is `invalid_request`
     (the field remains optional in the wire shape for compatibility). It
     rejects submissions for a replaced wait; an unkeyed or differently keyed
     second submit returns `conflict/wait_cleared`, checked before `if_version`.
     A same-key retry returns the original comment, events and cursor.
-  - Structured waits are stored in the existing JSON item card, event,
-    comment and message payloads; the denormalized SQLite wait columns remain
-    unchanged, so no migration is needed. The optional `wait_id`, structured
+  - `item_waits` stores full groups. Cards list previews. Optional `wait_id`, structured
     questions, comment answers and notice `answers` fields keep protocol 4
     additive.
   - **Wait identity** (feature `wait.identity`): every new wait has a `wait_id`,
@@ -543,26 +540,18 @@ that duplicate's board.
     read). A client checks the feature first, because an older daemon
     ignores the field. The clear contract: A non-null `wait` turns on the
     identity check: another wait, or no wait, is `conflict/wait_cleared` and
-    writes nothing. A missing or null `wait` turns the check off and clears
-    any current wait; null never means "this wait has no `wait_id`".
+    writes nothing. A missing or null `wait` turns the check off.
     `if_version` works with or without `wait`, and a replacement wait
-    changes the version. Every wait set after the change has a `wait_id`,
-    and so does every structured wait, also one set before the change. Only
-    a plain wait set before the change (before the daemon announced
-    `wait.identity`) has none: for it, the guard is `if_version` (MCP and
-    RPC, and `--if-version` in the CLI). A plain wait set before the change
-    keeps no `wait_id` until it ends (no migration).
+    changes the version. Migration `0046` assigns IDs to active plain waits
+    without one. With a daemon that lacks `wait.identity`, use `if_version`.
   - **Wait re-activation** (feature `wait.reactivate`): the questions of a
     wait that a comment or `clear_waiting` ended stay answerable, and the wait
-    can come back. The card blanks the wait fields as before, but the event
-    that ended the wait keeps the whole wait in the `from` of its `waiting_on`
-    change, so the state is derived from the events and needs no new column or
-    migration. The latest ended wait of an item is the newest
-    `waiting_on` change in its last `limits::WAIT_LOOKUP_EVENTS` (500) events,
-    found through the `events(item_id, seq)` index; an older wait is not
-    found. `get_wait { item }` reads it with its state: `active` (the card
-    waits now), `cleared` (a comment or a clear ended it) or `answered` (an
-    answer ended it). `reactivate_wait { item, wait?, if_version?, if_owner? }`
+    can come back. `get_wait { item }` reads the oldest active row, else
+    the visible end with greatest `ended_seq`. Only items without rows
+    use the newest `waiting_on` change in the last `limits::WAIT_LOOKUP_EVENTS`
+    (500) item events. Hosted fallback requires a visible event on the
+    current board. Wire states are `active`, `cleared` and `answered`.
+    `reactivate_wait { item, wait?, if_version?, if_owner? }`
     makes a `cleared` wait the active wait again in one transaction: the same
     `wait_id`, questions and asker, `waiting_since` now, and one
     `item_updated` event whose `waiting_on` change has `from: null`, a `to` and
@@ -570,42 +559,32 @@ that duplicate's board.
     agent gets a "Waiting on you" notice, unless that agent re-activated the
     wait itself, and the "Waiting on you" view reads the card as before.
     Re-activating the wait that is active already writes
-    nothing. Another wait, an answered wait, a duplicate item or no wait is
+    nothing. An answered wait, a duplicate item or no wait is
     `conflict/wait_cleared` and writes nothing. `answer_wait` also accepts a
     `cleared` wait with the same `wait_id`: it records the answer comment and
     the `waiting_on` change (`from` is the ended wait) as for an active wait,
     and the wait is then `answered`. An answered wait stays answered when its
     answer comment is deleted. Writes to one item run on the single
     writer, so a re-activation and an answer in any order give a valid result;
-    keyed retries use the existing idempotency. No new event kind and no new
-    conflict reason: protocol 4 stays, and `reactivated` is an optional field.
-  - **Multiple waits** (SQLite migration `0046`; wire feature `wait.multi`,
-    not announced in this schema version): an item
-    (task or project) holds at most one active wait per
-    `(item_id, agent_id, COALESCE(asker_id, ''))` up to
-    `MAX_ACTIVE_WAITS_PER_ITEM` (32), for both plain and structured waits.
-    Two askers may hold concurrent active waits on the same recipient and item.
-    The single-wait fields on `items` and `ItemCard` always mirror the
-    oldest active wait ordered by `(since ASC, wait_id ASC)`, so a client
-    that reads only those fields keeps working. `set_waiting_with_replace`
-    replaces only the calling asker's wait on `(item, recipient)`.
-    Untargeted `clear_waiting` with two or more active waits returns
-    `conflict/ambiguous_wait`. Clearing another
-    user's wait (neither recipient nor asker nor local admin) requires
-    `force: true` (otherwise `forbidden/wait_clear_requires_force`) and
-    records `clear_kind: "forced"`, `forced: true`, and optional `reason`.
-    `reactivate_wait` accepts both `cleared` and `withdrawn` waits;
-    `answer_wait` accepts active and `cleared` waits and refuses `withdrawn`,
-    `answered`, `forced`, and `replaced` with `conflict/wait_cleared`.
+    keyed retries use the existing idempotency. Protocol 4 keeps `reactivated` optional.
+  - **Multiple waits** (SQLite `0046`, `wait.multi` not announced): a task or project
+    holds up to 32 active waits, one per recipient and asker pair. Single-wait fields
+    mirror the oldest by `(since, wait_id)`. `set_waiting_with_replace` replaces
+    only the caller's wait on that recipient. Members can use `clear_waiting`;
+    an untargeted clear of several waits returns `conflict/ambiguous_wait`.
+    `clear_waiting_with_options` requires `force: true` from anyone other than the
+    recipient, asker or local admin (`forbidden/wait_clear_requires_force`). It
+    records `clear_kind: "forced"`, `forced: true` and the optional reason.
+    `reactivate_wait` accepts cleared and withdrawn waits. `answer_wait` accepts
+    active and recipient-cleared waits only (`conflict/wait_cleared` otherwise).
   - **Expired wait targets** (feature `wait.target_expired`): the expiry sweep
     disables a non-human agent and, in the same write, records its active
-    waits. It finds every item with an active wait on the agent through the
-    `items_waiting_since` index and writes one `item_updated` event for each
-    item, in the order the waits began (`waiting_since`, then the item id).
+    waits. It reads `item_waits_active_agent_since` in `(since, item_id,
+    wait_id)` order and writes one `item_updated` event per active wait.
     The `waiting_on` change of that event has `from` and `to` equal to the
-    unchanged wait snapshot and `target_expired: true`. The card does not
-    change: no save, no version bump, and `waiting_on`, `wait_id` and the
-    question stay. The sweep reads the ids of the waits first and then one
+    unchanged wait snapshot and `target_expired: true`. The sweep saves
+    the flag on that wait row and its card entry without changing the
+    item version or `updated_at`. It reads the wait ids and then one
     stored card at a time. A wait whose card cannot be shown, or whose marker
     cannot be written, gets no marker and is counted in the log by class; the
     agent is still disabled. The notice rules send one `waiting_on` notice to
@@ -758,7 +737,8 @@ again by it (maintainer decision 6).
   `owner`, `subscriber`, `waiting_on` and `category`, together with the
   pull-request selectors (§3 "Pull-request references") and the owner-liveness
   filters (`stale_for_secs`, `owner_state`); every criterion given must hold.
-  `waiting_on` alone is a bounded search using the `items_waiting_on` index.
+  `waiting_on` uses `item_waits_active_agent_since` and returns each item
+  once. Waiting order uses the recipient's earliest active wait and item id.
   The CLI's `task find --mine` is `find_items { owner: <caller> }` without a
   board (N2). Fields are
   indexed by `(key, value)` and links by `(kind, target)`, so each lookup
@@ -983,7 +963,8 @@ search per end (the primary key `(kind, a, b)`, then the reverse index
   Mentions retain their existing routing. A blockquote line copied from the
   root does not issue a fresh mention notice. An explicit mention outside
   that copied quotation still does.
-  Waits are unchanged: any comment from the waited-on agent clears the wait.
+  A comment clears a wait automatically only for a single active wait
+  addressed to the commenter on the item.
 - **Comment edits** (`comment.edit`). Only the
   comment's author edits it, agents and humans alike. Nobody edits words in
   another author's name: a board admin and the local administrator get
@@ -2148,7 +2129,7 @@ One structure and one text grammar serve every list, filter bar, saved view, CLI
   - `rank`: one board only, status position then rank (the board's columns). It is the default for one board. A board named twice (or by slug and id) counts as one. Across boards it is `invalid_request`, because manual order exists only within one status column of one board. With a grouping other than `status` (or with a sub-grouping) it is `invalid_request` too.
   - `unified`: priority (urgent first, unknown last), board slug and id, status position and id, rank. It is the default for several boards or `all_boards`.
   - `priority`, `created`, `updated`, `status_changed`, `title` (ASCII letters compared without case, then bytewise), `completed` (cards that are not complete come last in both directions), `estimate` (points; cards with no estimate come last in both directions, read as a second index range like `completed`) and `due` (the due date; cards with no due date come last in both directions, read the same way over migration 0039's indexes), each ascending or `_desc`.
-  - `waiting` (feature `query.waiting_order`): when the current wait started (`waiting_since`), each ascending or `_desc`. `waiting_desc` with `waiting:@me` is the "Waiting on you" list, newest first. The filter must have a top-level `waiting:` condition that names agents (or an OR group of only such conditions), so every card of the page has a wait; any other filter is `invalid_request`. A few waits read through the small set (`items_waiting_on`). Above the small-set cap, the page seeks in `items_waiting_since (waiting_on, waiting_since, id)` (migration `0041`) and never sorts all the waits: a top-level `waiting:` condition with one agent reads that agent's waits in key order from its token; several agents or an OR group read at most limit + 1 matching waits of each agent, one read per agent from the same token, and merge each read into the page by `(waiting_since, id)` (the page keeps at most limit + 1 rows plus one read). A read also visits that agent's waits that the scope or another condition rejects, under the page deadline. The token is the same on every path, so a page can continue on another path. A page never reads every task. `docs/perf/query-items-bench.md` measures each shape at 10,000 waits.
+  - `waiting` (feature `query.waiting_order`): the earliest active wait among the selected recipients on each item, ascending or `_desc`. `waiting_desc` with `waiting:@me` is the "Waiting on you" list, newest first. The filter must have a top-level `waiting:` condition that names agents (or an OR group of only such conditions), so every card of the page has a wait; any other filter is `invalid_request`. The small set groups active rows by item and uses `MIN(since)`. The other path seeks in `item_waits_active_agent_since`, checks for earlier selected waits with `item_waits_active_item`, and merges at most limit + 1 matches per recipient by `(since, item_id)`. A read also visits that agent's waits that the scope or another condition rejects, under the page deadline. The token is the same on every path, so a page can continue on another path. A page never reads every task. `docs/perf/query-items-bench.md` measures each shape at 10,000 waits.
   - Every order breaks ties by item id, in the order's direction.
 - **Result:** `{items, next?, cursor}`, the shape of a page (`Page<ItemCard>`). Each card carries its `status_category`. Agent references carry `presence`, as on the board view and `get_unified_column` (an optional field). The `cursor` is the one the page's snapshot is consistent with.
 - **Grouping:** `group_by` takes `status`, `status_category`, `owner`, `priority`, `label_group:NAME`, `project`, `parent` or `board`. `sub_group_by` takes another of them.
@@ -2213,7 +2194,7 @@ One structure and one text grammar serve every list, filter bar, saved view, CLI
   - A stop in the wait for a query permit or a read connection is `QueryBusy`. A stop after the page started, a lock wait included, is `QueryBudget`.
   - The page removes the handlers and puts the usual busy timeout (5 s) back when it ends, also after an error.
   - **The small set** (PR G). A selective filter, for example a rare owner, matches few cards. But the walk and the keyed range read each row that the filter rejects. So the page first does a probe:
-    - Some conditions of the top-level AND have an index: `owner`, `creator`, `waiting`, `parent` and `project` with a list of ids (`items_owner`, `items_created_by`, `items_waiting_on`, `items_parent`, `items_project`), and `label` with `includes_any` or `includes_all` (`item_labels_label`). A condition in an OR group, a negated condition and `empty` are not candidates.
+    - Some conditions of the top-level AND have an index: `owner`, `creator`, `waiting`, `parent` and `project` with a list of ids (`items_owner`, `items_created_by`, `item_waits_active_agent_since`, `items_parent`, `items_project`), and `label` with `includes_any` or `includes_all` (`item_labels_label`). A condition in an OR group, a negated condition and `empty` are not candidates.
     - Each condition gives one candidate, but `label` with `includes_all` gives one candidate for each of its values. The probe uses one order: the filter's terms in order, and inside an `includes_all` condition its label groups in order. For each candidate, the page counts the index entries, but reads at most `limits::QUERY_SMALL_SET_CAP + 1` (1,001) of them. The page counts at most `limits::QUERY_SMALL_SET_PROBES` (8) candidates, so the probe reads at most about 8,008 index entries. The order of the terms gives no selectivity guarantee: the store does not reorder them. So put the most selective term first. A candidate that the bound-value check skips is not a count, because it reads nothing. When no counted candidate fits, the page uses the walk or the keyed range, with no error. The first candidate with 1,000 entries or fewer selects the page's rows. The count includes every board and kind, because the read reads each entry of the index.
     - At or below the cap, one statement reads only the counted range of that index. Its `FROM` clause is a subquery that holds only the counted values, as the outer loop (`CROSS JOIN`). So another condition on the same column never becomes the index range. It applies the full filter. It sorts the rows with the order's full key and the same keyset predicate. `unified` sorts by `(-priority, board slug BINARY, board id, status position, status id, rank, id)` and `rank` by `(status position, status id, rank, id)`. The keyed orders, `completed` too, use their usual statements.
     - Above the cap, the page uses the walk or the keyed range. A filter that matches many rows fills a page fast there.

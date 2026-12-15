@@ -1566,8 +1566,8 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         expected: Option<board_core::WaitId>,
         pre: Precondition,
     ) -> Result<Written<ItemCard>, StoreError>;
-    /// Reads the latest wait of an item and its state, from one snapshot. A
-    /// cleared wait is read from the newest events of the item
+    /// Reads the oldest active wait or the latest visible end by `ended_seq`.
+    /// Only items without wait rows use the bounded event lookup
     /// ([`board_core::limits::WAIT_LOOKUP_EVENTS`]).
     async fn get_wait(&self, item: ItemId) -> Result<board_core::WaitRead, StoreError>;
     /// Reads wait state for an item with optional `wait`, `agent`, or `asker` filters.
