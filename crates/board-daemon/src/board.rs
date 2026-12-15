@@ -45,7 +45,7 @@ use board_store::{
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::attachments::{AttachmentLimits, AttachmentService, ErasePassError};
+use crate::attachments::{AttachmentLimits, AttachmentService, EraseGuard, ErasePassError};
 use crate::hub::EventHub;
 use crate::presence::{PresenceRegistry, PresenceStreamGuard};
 use board_blob::{BlobLock, BlobObject, BlobStore};
@@ -1691,6 +1691,7 @@ impl Board {
             return Ok(());
         };
         let permit = self.delete_permit()?;
+        let tracked = attachments.track_erase();
         let service = Arc::clone(attachments);
         let store = Arc::clone(&self.store);
         #[cfg(feature = "test-support")]
@@ -1702,6 +1703,7 @@ impl Board {
                 #[cfg(feature = "test-support")]
                 &hooks,
                 &service,
+                tracked,
                 store.as_ref(),
                 source,
                 &owned,
@@ -1742,6 +1744,9 @@ impl Board {
     {
         let permit = self.delete_permit()?;
         let attachments = self.attachments.clone();
+        let tracked = attachments
+            .as_ref()
+            .and_then(|service| service.track_erase());
         let store = Arc::clone(&self.store);
         #[cfg(feature = "test-support")]
         let hook = self.delete_committed_hook.clone();
@@ -1782,6 +1787,7 @@ impl Board {
                             #[cfg(feature = "test-support")]
                             &hooks,
                             &service,
+                            tracked,
                             store.as_ref(),
                             source,
                             what,
@@ -6255,7 +6261,7 @@ fn unfinished_erase(what: &str, keyed: bool) -> ApiError {
 fn erase_retry(what: &str, keyed: bool) -> (bool, String) {
     if !keyed && what == "attachment" {
         (
-            true,
+            false,
             "the daemon tries again at its next collector pass".to_owned(),
         )
     } else if keyed || !matches!(what, "item" | "board") {
@@ -6280,12 +6286,12 @@ fn erase_retry(what: &str, keyed: bool) -> (bool, String) {
 async fn erase_for_delete(
     #[cfg(feature = "test-support")] hooks: &crate::test_support::Hooks,
     service: &AttachmentService,
+    tracked: Option<EraseGuard>,
     store: &dyn Store,
     source: Option<board_store::ErasureSource>,
     what: &str,
     keyed: bool,
 ) -> Result<(), ApiError> {
-    let tracked = service.track_erase();
     let pass = if tracked.is_some() {
         #[cfg(feature = "test-support")]
         if let Some((entered, release)) = hooks.take_erase_start_hold() {

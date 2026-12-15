@@ -561,13 +561,14 @@ impl AttachmentService {
                     "attachment.erase.record_failed"
                 );
             }
+            let cleanup = result.as_ref().err().and_then(|_| service.track_erase());
             // Release the shared lock before the erase takes the exclusive lock.
             drop(blob_guard);
             drop(quota_permit);
             drop(upload_permit);
             drop(agent_permit);
             drop(space_reservation);
-            if result.is_err() {
+            if let Some(_guard) = cleanup {
                 // Erase the published file unless another attachment uses it.
                 match service.erase_pending_blobs().await {
                     Ok(report) if report.failed == 0 => {}

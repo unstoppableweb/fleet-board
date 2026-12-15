@@ -2565,6 +2565,8 @@ of every deleted item (below, "What an item or board delete clears").
   committed: a second delete would resolve its number, key or slug again,
   which can now name another item or board. The daemon tries the pending
   erase again at its next start and at each collector pass.
+  An unkeyed attachment delete also answers `retryable: false` after commit.
+  A repeat answers `not_found`.
   If a delete has committed and the owner of the blob root refuses the file
   erase, the answer is a non-retryable `unavailable`.
   The file and its pending record stay until the operator resolves the owner
@@ -4947,8 +4949,11 @@ under the lock.
 - **Shutdown drain.** At shutdown, after HTTP serving and the background tasks
   stop, `AttachmentService::drain` closes request-triggered erase admission,
   waits for every in-flight erase task, and takes the exclusive blob lock so
-  every detached guarded unlink and erasure update ends. A delete that arrives
-  after admission closes starts no unlink. When erasure rows remain, it returns
+  every detached guarded unlink and erasure update ends. A delete registers
+  at admission. Failed uploads register cleanup under the shared blob lock.
+  If admission is closed, cleanup leaves the record for startup.
+  A delete that arrives after admission closes starts no unlink.
+  When erasure rows remain, it returns
   a pending-erasure `unavailable` error and leaves its erasure record for the
   collector pass at the next start. When no erasure row remains, it succeeds.
   The daemon holds the home lock (`RunDir`) until the drain and store close
