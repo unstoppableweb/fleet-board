@@ -2907,10 +2907,11 @@ generation right before they send:
   does not drop a hosted cancel: the release decision waits for the change.
   Only a confirmed revocation ends the body read. A write that runs while
   a credential change is pending at its body read gets HTTP 401 when that
-  change commits, with no `read_first` detail. The write committed too. A
-  client does not read the 401 of a write as "not committed". A decision
-  that fails (a pending change at the deadline, a revocation or an
-  expiry) leaves the call open and answers 503 or 401.
+  change commits, with no `read_first` detail. The write may have
+  committed before its reply got the 401, and the status does not tell the
+  client whether it did. A decision that fails (a pending change at the
+  deadline, a revocation or an expiry) leaves the call open and answers
+  503 or 401.
 - **Attachment download.** The handler notes `finished` before it opens
   the file, and opens it again when `started` changed after its credential
   check (at most three times, then a retryable `unavailable`). The request

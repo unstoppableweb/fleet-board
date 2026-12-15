@@ -7989,15 +7989,14 @@ async fn hosted_mcp_inbox_wait_unread_match_ignores_an_unrelated_item_move() -> 
 async fn hosted_mcp_inbox_wait_unread_match_refuses_a_move_of_its_item_before_the_item_watch()
 -> TestResult {
     let (h, gate, token) = start_hosted_guard().await?;
+    // The caller has no grant on this board.
+    h.create_fixture_board("hidden").await?;
     let about = json!({"recipients":["event-reader"],"body":"about","about":"granted#1"});
     h.fixture_rpc("send_message", about).await?;
     let moved =
-        json!({"method":"move_item_board","params":{"item":"granted#1","to_board":"other"}});
-    let wait = mcp_call(
-        1,
-        "board_inbox_wait",
-        &json!({"about":"granted#1","timeout_secs":5}),
-    );
+        json!({"method":"move_item_board","params":{"item":"granted#1","to_board":"hidden"}});
+    // No filter: only the scan of unread messages watches the item moves.
+    let wait = mcp_call(1, "board_inbox_wait", &json!({"timeout_secs":5}));
     // The scan matched; the item moves off the caller's boards before the
     // watch of that item registers.
     let (registering, release) = gate.hold_next_item_watch();
@@ -8009,12 +8008,14 @@ async fn hosted_mcp_inbox_wait_unread_match_refuses_a_move_of_its_item_before_th
     };
     let (reply, status) = tokio::try_join!(h.mcp(true, Some(&token), &wait), moving)?;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(
-        reply.status,
-        StatusCode::SERVICE_UNAVAILABLE,
-        "{}",
-        reply.body
-    );
+    let body = &reply.body;
+    assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(body["error"]["code"], "unavailable", "{body}");
+    assert_eq!(body["error"]["retryable"], true, "{body}");
+    let message = body["error"]["message"].to_string();
+    assert!(message.contains("board access changed"), "{body}");
+    assert!(body.get("result").is_none(), "{body}");
+    assert!(!body.to_string().contains("matched"), "{body}");
     h.finish().await
 }
 
@@ -8547,6 +8548,16 @@ async fn hosted_board_write_replies_end_with_the_grant() -> TestResult {
         json!({"method":"update_board","params":{"board":"granted","description":"Changed"}}),
     ];
     for request in requests {
+        // The end of the grant on another board leaves the reply as it is.
+        let other = json!({"board":"other","agent":"event-reader"});
+        let call = h.rpc_as(true, Some(&token), request.clone());
+        let leave = json!({"method":"remove_member","params":other});
+        let ((status, reply), changed) = at_guard(&h, &gate, call, leave).await?;
+        let case = format!("{}: {reply}", request["method"]);
+        assert_eq!(changed, StatusCode::OK, "{case}");
+        assert_eq!(status, StatusCode::OK, "{case}");
+        assert_eq!(reply["ok"], true, "{case}");
+        h.fixture_rpc("add_member", other).await?;
         let call = h.rpc_as(true, Some(&token), request.clone());
         let remove = reader_grant("remove_member");
         let ((status, reply), changed) = at_guard(&h, &gate, call, remove).await?;
@@ -8576,51 +8587,107 @@ async fn hosted_write_replies_end_with_the_items_that_they_name() -> TestResult 
     let update = |item: &Value| json!({"method":"update_item","params":{"item":item,"title":"T"}});
     let move_off = |item: &Value| json!({"method":"move_item_board","params":{"item":item,"to_board":"other"}});
     let delete = |item: &Value, detach| json!({"method":"delete_item","params":{"item":item,"detach":detach}});
-    let mut cases = Vec::new();
-    // The related items of a card: the project and the canonical task. A
-    // delete of a project ends its watch alone: the reply's redaction check
-    // leaves item deletes to the item watches. A parent with a child cannot
-    // move or be deleted without that child.
-    let project = make("project", None).await?;
-    let task = make("task", Some(("project", &project))).await?;
-    cases.push(("project", update(&task), delete(&project, true)));
-    let canonical = make("task", None).await?;
-    let copy = make("task", None).await?;
-    let marked = json!({"item":copy,"of":canonical});
-    h.fixture_rpc("mark_duplicate", marked).await?;
-    cases.push(("duplicate_of", update(&copy), move_off(&canonical)));
-    // The relations that a board move clears.
-    let project = make("project", None).await?;
-    let task = make("task", Some(("project", &project))).await?;
-    cases.push(("cleared project", move_off(&task), delete(&project, false)));
-    let parent = make("task", None).await?;
-    let child = make("task", Some(("parent", &parent))).await?;
-    cases.push(("cleared parent", move_off(&child), delete(&parent, false)));
-    // The item of a comment, of the root of a thread and of an attachment.
-    let noted = make("task", None).await?;
-    let comment = json!({"method":"add_comment","params":{"item":noted,"body":"Mine"}});
-    let id = send(comment.clone()).await?.1["result"]["comment"]["id"].clone();
-    let edit = json!({"method":"edit_comment","params":{"comment":id,"body":"Edited"}});
-    cases.push(("comment item", edit, move_off(&noted)));
-    let noted = make("task", None).await?;
-    let comment = json!({"method":"add_comment","params":{"item":noted,"body":"Root"}});
-    let root = send(comment).await?.1["result"]["comment"]["id"].clone();
-    let resolve = json!({"method":"resolve_thread","params":{"root":root}});
-    cases.push(("root item", resolve, move_off(&noted)));
-    let filed = make("task", None).await?;
-    let uploaded = h
-        .fixture_upload(&token, filed.as_str().ok_or("id")?, "a.txt")
-        .await?;
-    let uploaded: Value =
-        serde_json::from_slice(&uploaded.into_body().collect().await?.to_bytes())?;
-    let attachment = uploaded["result"]["attachment"]["id"].clone();
-    let remove = json!({"method":"delete_attachment","params":{"attachment":attachment}});
-    cases.push(("attachment item", remove, move_off(&filed)));
-    for (name, request, change) in cases {
-        let ((status, reply), changed) = at_guard(&h, &gate, send(request), change).await?;
-        assert_eq!(changed, StatusCode::OK, "{name}: {reply}");
-        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{name}: {reply}");
-        assert_eq!(reply["error"]["details"]["read_first"], true, "{name}");
+    // Each case runs with a change of an unrelated item, which leaves the
+    // reply as it is, and with a change of the item that the reply names.
+    for related in [false, true] {
+        let spare = async |deleted: bool| -> TestResult<Value> {
+            let item = make("task", None).await?;
+            Ok(if deleted {
+                delete(&item, false)
+            } else {
+                move_off(&item)
+            })
+        };
+        let mut cases = Vec::new();
+        // The related items of a card: the project and the canonical task.
+        // A delete of a project ends its watch alone: the reply's redaction
+        // check leaves item deletes to the item watches. A parent with a
+        // child cannot move or be deleted without that child.
+        let project = make("project", None).await?;
+        let task = make("task", Some(("project", &project))).await?;
+        let change = if related {
+            delete(&project, true)
+        } else {
+            spare(true).await?
+        };
+        cases.push(("project", update(&task), change));
+        let canonical = make("task", None).await?;
+        let copy = make("task", None).await?;
+        let marked = json!({"item":copy,"of":canonical});
+        h.fixture_rpc("mark_duplicate", marked).await?;
+        let change = if related {
+            move_off(&canonical)
+        } else {
+            spare(false).await?
+        };
+        cases.push(("duplicate_of", update(&copy), change));
+        // The relations that a board move clears.
+        let project = make("project", None).await?;
+        let task = make("task", Some(("project", &project))).await?;
+        let change = if related {
+            delete(&project, false)
+        } else {
+            spare(true).await?
+        };
+        cases.push(("cleared project", move_off(&task), change));
+        let parent = make("task", None).await?;
+        let child = make("task", Some(("parent", &parent))).await?;
+        let change = if related {
+            delete(&parent, false)
+        } else {
+            spare(true).await?
+        };
+        cases.push(("cleared parent", move_off(&child), change));
+        // The item of a comment, of the root of a thread and of an
+        // attachment.
+        let noted = make("task", None).await?;
+        let comment = json!({"method":"add_comment","params":{"item":noted,"body":"Mine"}});
+        let id = send(comment).await?.1["result"]["comment"]["id"].clone();
+        let edit = json!({"method":"edit_comment","params":{"comment":id,"body":"Edited"}});
+        let change = if related {
+            move_off(&noted)
+        } else {
+            spare(false).await?
+        };
+        cases.push(("comment item", edit, change));
+        let noted = make("task", None).await?;
+        let comment = json!({"method":"add_comment","params":{"item":noted,"body":"Root"}});
+        let root = send(comment).await?.1["result"]["comment"]["id"].clone();
+        let resolve = json!({"method":"resolve_thread","params":{"root":root}});
+        let change = if related {
+            move_off(&noted)
+        } else {
+            spare(false).await?
+        };
+        cases.push(("root item", resolve, change));
+        let filed = make("task", None).await?;
+        let uploaded = h
+            .fixture_upload(&token, filed.as_str().ok_or("id")?, "a.txt")
+            .await?;
+        let uploaded: Value =
+            serde_json::from_slice(&uploaded.into_body().collect().await?.to_bytes())?;
+        let attachment = uploaded["result"]["attachment"]["id"].clone();
+        let remove = json!({"method":"delete_attachment","params":{"attachment":attachment}});
+        let change = if related {
+            move_off(&filed)
+        } else {
+            spare(false).await?
+        };
+        cases.push(("attachment item", remove, change));
+        for (name, request, change) in cases {
+            let ((status, reply), changed) = at_guard(&h, &gate, send(request), change).await?;
+            let case = format!("related={related} {name}: {reply}");
+            assert_eq!(changed, StatusCode::OK, "{case}");
+            if !related {
+                assert_eq!(status, StatusCode::OK, "{case}");
+                assert_eq!(reply["ok"], true, "{case}");
+                continue;
+            }
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{case}");
+            assert_eq!(reply["error"]["details"]["read_first"], true, "{case}");
+            let message = reply["error"]["message"].to_string();
+            assert!(message.contains("board access changed"), "{case}");
+        }
     }
     h.finish().await
 }

@@ -49,10 +49,11 @@ hosted change that returns board data gets this check after it commits.
   retryable 503 took no effect. Send it again only while the original call
   is outstanding. Do not give a new call the request id of a call whose
   cancel has no 202.
-- A hosted HTTP 401 on a write does not mean that the change did not
-  commit. A credential change that was pending at the body read can commit
-  after the write runs. Read the current state before you send a write
-  again that has no `idempotency_key`.
+- A hosted HTTP 401 on a write does not tell you whether the change
+  committed. A credential change that was pending at the body read can
+  commit after the write runs, and the write may have committed before its
+  reply got the 401. Read the current state before you send a write again
+  that has no `idempotency_key`.
 - A first-run write that returns board data gets `details.read_first` and
   `retryable: false`. The change committed. Read the current state.
 - A keyed replay that is not released in time gets `details.read_first`
