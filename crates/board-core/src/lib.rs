@@ -72,8 +72,10 @@ pub use inbox::{
     InboxSettingsPatch, Message, MessageBody, MessageKind, MessageRef, MessageRemovalReason,
     MessageSubject, MessageSummary, Notification, NotificationChange, NotificationItemState,
     OverflowItemCount, Settings, SettingsPatch, SubscriptionSettings, SubscriptionSettingsPatch,
-    Topic, notifications, overflow_digest, overflow_digest_top,
+    Topic, notifications, overflow_digest, overflow_digest_counts, overflow_digest_top,
+    quoted_items,
 };
+pub use inbox::{HIDDEN_NOTICE_BODY, OVERFLOW_ITEMS_HEADING};
 pub use input::{
     AddSubscribers, AnswerWait, ClaimItem, ClaimNext, ClaimNextOwner, ItemPatch, ItemQuery,
     ItemSort, LabelPatch, LabelQuery, MarkDuplicate, MoveTo, NewItem, NewLabel, NewStatus,

@@ -8224,6 +8224,8 @@ async fn hosted_read_messages_and_inbox_after_hide_a_task_after_a_move_or_a_gran
                 "{moved}: {reply}"
             );
             assert_eq!(direct["subject"], "Hand written", "{moved}");
+            assert_eq!(notice["body"], board_core::HIDDEN_NOTICE_BODY, "{moved}");
+            assert_eq!(direct["body"], "about", "{moved}");
         }
         let after = json!({"method":"inbox_after","params":{"after":before}});
         let batch = h.rpc_as(true, Some(&token), after).await?.1;
@@ -8268,6 +8270,67 @@ async fn hosted_inbox_hook_hides_a_task_after_a_move_or_a_grant_end() -> TestRes
         );
         assert!(notice.get("subject").is_none(), "{moved}: {notice}");
         assert_eq!(direct["subject"], "Hand written", "{moved}");
+        h.finish().await?;
+    }
+    Ok(())
+}
+
+/// A wait-answer notice keeps its copied answers while the caller reads the
+/// task and loses them, in a list and in a keyed replay, after a move or a
+/// grant end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_wait_answers_drop_after_a_move_or_a_grant_end() -> TestResult {
+    for moved in [true, false] {
+        let (h, _gate, token) = start_hosted_guard().await?;
+        let (item, _) = hosted_inbox_about_task(&h, &token).await?;
+        let (questions, rendered) =
+            board_core::render_wait_questions(vec![board_core::WaitQuestion {
+                id: "q".to_owned(),
+                header: "Q".to_owned(),
+                question: "Choose one".to_owned(),
+                options: vec![board_core::WaitOption {
+                    label: "A".to_owned(),
+                    description: None,
+                }],
+                multi_select: false,
+                recommended: None,
+                context: None,
+            }])?;
+        let ask = json!({"method":"set_waiting","params":{"item":item,"agent":"test-agent",
+            "question":rendered,"questions":questions}});
+        let (status, asked) = h.rpc_as(true, Some(&token), ask).await?;
+        assert_eq!(status, StatusCode::OK, "{asked}");
+        let answer = json!({"item":item,"wait":asked["result"]["item"]["wait_id"],"answers":[
+            {"question_id":"q","selected":[0],"freeform":"copied answer"}]});
+        h.fixture_rpc("answer_wait", answer).await?;
+        let answered = |reply: &Value, key: &str| {
+            let rows = reply["result"][key].as_array();
+            rows.map(|rows| {
+                rows.iter()
+                    .filter(|row| row.get("answers").is_some())
+                    .count()
+            })
+        };
+        let list = json!({"method":"list_inbox","params":{}});
+        let listed = h.rpc_as(true, Some(&token), list.clone()).await?.1;
+        assert_eq!(answered(&listed, "items"), Some(1), "{listed}");
+        let ids: Vec<Value> = listed["result"]["items"]
+            .as_array()
+            .ok_or("items")?
+            .iter()
+            .map(|row| row["id"].clone())
+            .collect();
+        let mut keyed = json!({"method":"read_messages","params":{"ids":ids}});
+        keyed["meta"] = json!({"idempotency_key":"answers-read"});
+        let first = h.rpc_as(true, Some(&token), keyed.clone()).await?.1;
+        assert_eq!(answered(&first, "messages"), Some(1), "{first}");
+        end_hosted_inbox_access(&h, &item, moved).await?;
+        let listed = h.rpc_as(true, Some(&token), list).await?.1;
+        assert_eq!(answered(&listed, "items"), Some(0), "{moved}: {listed}");
+        let replay = h.rpc_as(true, Some(&token), keyed).await?.1;
+        assert_eq!(replay["result"]["replayed"], true, "{moved}: {replay}");
+        assert_eq!(answered(&replay, "messages"), Some(0), "{moved}: {replay}");
+        assert!(!replay.to_string().contains("copied answer"), "{replay}");
         h.finish().await?;
     }
     Ok(())

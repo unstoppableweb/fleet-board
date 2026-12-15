@@ -296,7 +296,13 @@ messages and enforces ownership.
   on a board where the caller holds a grant keeps its item and board
   reference and its subject. Otherwise the message has no item and board
   reference, a board-generated notice has no subject, and a direct message
-  keeps its subject. A deleted item counts as a board without a grant. The
+  keeps its subject. A deleted item counts as a board without a grant. A
+  duplicate notice or a move notice is also hidden when the task or the
+  source board that its event names is unreadable (the store reads the
+  event at `ref.seq`; a missing event hides the notice). A hidden notice has
+  no `answers`, and the daemon replaces the `body` of a full message with a
+  fixed line and drops its `instructions`. A hosted overflow digest keeps its
+  topic counts and has no per-item entries. The
   `board` and `about` filters and the page keys read the stored message, and
   a page keeps every row it matched. A local daemon gives messages as
   stored. The PostgreSQL store refuses a hosted inbox read. A hosted delivery

@@ -900,6 +900,8 @@ pub async fn hosted_inbox_scope_contract(store: Arc<dyn Store>) -> CaseResult {
         urgent: false,
     };
     s.send_message(&reader, plain).await?;
+    let quoted = hosted_inbox_quoted_task_setup(s, &owner, reader_id).await?;
+    let moving = hosted_inbox_moved_board_setup(s, &owner).await?;
     store.set_admin_grants_only(true);
 
     let listed = || async {
@@ -954,6 +956,27 @@ pub async fn hosted_inbox_scope_contract(store: Arc<dyn Store>) -> CaseResult {
     let plain = stored.iter().find(|row| row.reference.is_none());
     assert!(plain.is_some_and(|row| row.subject.is_some()));
 
+    // Copied answers stay only on a notice about a readable item.
+    let answer = board_core::ResolvedWaitAnswer {
+        question_id: "q".to_owned(),
+        selected: vec![],
+        freeform: Some("copied answer".to_owned()),
+    };
+    let mut answered = listed().await?;
+    for row in &mut answered {
+        row.answers = Some(vec![answer.clone()]);
+    }
+    let scoped = s.scope_inbox_items(reader_id, answered.clone()).await?;
+    let mut dropped = 0;
+    for (before, after) in answered.iter().zip(&scoped) {
+        let item = |row: &board_core::MessageSummary| row.reference.as_ref().and_then(|r| r.item);
+        let cleared = item(before).is_some() && item(after).is_none();
+        let notice = before.kind != board_core::MessageKind::Direct;
+        assert_eq!(after.answers.is_none(), cleared && notice, "{after:?}");
+        dropped += usize::from(after.answers.is_none());
+    }
+    assert!(dropped >= 2, "{dropped}");
+
     grant(s, closed, reader_id).await?;
     let stored = listed().await?;
     let scoped = s.scope_inbox_items(reader_id, stored.clone()).await?;
@@ -963,5 +986,133 @@ pub async fn hosted_inbox_scope_contract(store: Arc<dyn Store>) -> CaseResult {
             assert_eq!(after, before, "the names return with the grant");
         }
     }
+    hosted_inbox_quoted_task_scope(s, reader_id, quoted).await?;
+    hosted_inbox_moved_board_scope(s, moving).await
+}
+
+/// A reader with a grant on one board gets a message about a task on a board
+/// without a grant; the task then moves to the board with the grant. Returns
+/// the reader, the task and the board it moved to.
+async fn hosted_inbox_moved_board_setup(
+    s: &dyn Store,
+    owner: &WriteCtx,
+) -> CaseResult<(AgentId, ItemId, BoardId)> {
+    let reader = id_of(&context_as(s, "inbox-moved-reader", 1).await?)?;
+    let old = board(s, owner, "hm-old").await?;
+    let new = board(s, owner, "hm-new").await?;
+    grant(s, new, reader).await?;
+    let item = task(s, owner, old, "Moving task", vec![]).await?;
+    let direct = SendMessage {
+        recipients: vec![reader],
+        subject: Some(MessageSubject::parse("About the moving task")?),
+        body: MessageBody::parse("about")?,
+        reference: Some(MessageRef {
+            board: Some(old),
+            item: Some(item),
+            ..MessageRef::default()
+        }),
+        urgent: false,
+    };
+    s.send_message(owner, direct).await?;
+    move_to(s, item, new).await?;
+    Ok((reader, item, new))
+}
+
+/// After the move, the message shows the task and the task's current board,
+/// never the board that the message stored.
+async fn hosted_inbox_moved_board_scope(
+    s: &dyn Store,
+    (reader, item, new): (AgentId, ItemId, BoardId),
+) -> CaseResult {
+    let page = s
+        .list_inbox(reader, InboxFilter::default(), PageRequest::first())
+        .await?;
+    let stored: Vec<_> = page
+        .items
+        .iter()
+        .map(board_core::MessageSummary::from)
+        .filter(|row| row.reference.as_ref().and_then(|r| r.item) == Some(item))
+        .collect();
+    assert_eq!(stored.len(), 1, "{stored:?}");
+    let scoped = s.scope_inbox_items(reader, stored).await?;
+    let reference = scoped[0].reference.as_ref();
+    assert_eq!(reference.and_then(|r| r.item), Some(item), "{scoped:?}");
+    assert_eq!(reference.and_then(|r| r.board), Some(new), "{scoped:?}");
+    Ok(())
+}
+
+/// Marks a task on a granted board as a duplicate of a task on another
+/// granted board, which the reader follows. Returns the follower's task and
+/// the other board.
+async fn hosted_inbox_quoted_task_setup(
+    s: &dyn Store,
+    owner: &WriteCtx,
+    reader: AgentId,
+) -> CaseResult<(ItemId, BoardId)> {
+    let own = board(s, owner, "hq-own").await?;
+    let gone = board(s, owner, "hq-gone").await?;
+    for board in [own, gone] {
+        grant(s, board, reader).await?;
+    }
+    let duplicate = task(s, owner, own, "Own duplicate", vec![reader]).await?;
+    let canonical = task(s, owner, gone, "Other canonical", vec![]).await?;
+    s.mark_duplicate(owner, duplicate, canonical, mark())
+        .await?;
+    Ok((duplicate, gone))
+}
+
+/// The duplicate notice about the task on the granted board hides that task
+/// too when the other task of its event is on a board without a grant, and
+/// when the event row is missing.
+async fn hosted_inbox_quoted_task_scope(
+    s: &dyn Store,
+    reader_id: AgentId,
+    (duplicate, gone): (ItemId, BoardId),
+) -> CaseResult {
+    let notices = || async {
+        let filter = InboxFilter {
+            topic: Some(Topic::Duplicate),
+            ..InboxFilter::default()
+        };
+        let page = s
+            .list_inbox(reader_id, filter, PageRequest::first())
+            .await?;
+        let rows: Vec<_> = page
+            .items
+            .iter()
+            .map(board_core::MessageSummary::from)
+            .filter(|row| row.reference.as_ref().and_then(|r| r.item) == Some(duplicate))
+            .collect();
+        CaseResult::Ok(rows)
+    };
+    let stored = notices().await?;
+    assert_eq!(stored.len(), 1, "{stored:?}");
+    let scoped = s.scope_inbox_items(reader_id, stored.clone()).await?;
+    assert_eq!(scoped, stored, "both grants hold");
+
+    s.remove_member(&admin(), gone, AgentLookup::Id(reader_id), false)
+        .await?;
+    let scoped = s.scope_inbox_items(reader_id, stored.clone()).await?;
+    let hidden = |row: &board_core::MessageSummary| {
+        row.reference
+            .as_ref()
+            .is_none_or(|r| r.item.is_none() && r.board.is_none())
+            && row.subject.is_none()
+    };
+    assert!(hidden(&scoped[0]), "{scoped:?}");
+
+    grant(s, gone, reader_id).await?;
+    let mut missing = stored.clone();
+    if let Some(reference) = missing[0].reference.as_mut() {
+        reference.seq = Some(board_core::Seq(9_000_000_000));
+    }
+    let scoped = s.scope_inbox_items(reader_id, missing.clone()).await?;
+    assert!(hidden(&scoped[0]), "{scoped:?}");
+
+    if let Some(reference) = missing[0].reference.as_mut() {
+        reference.seq = None;
+    }
+    let scoped = s.scope_inbox_items(reader_id, missing).await?;
+    assert!(hidden(&scoped[0]), "{scoped:?}");
     Ok(())
 }
