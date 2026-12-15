@@ -540,7 +540,8 @@ that duplicate's board.
     read). A client checks the feature first, because an older daemon
     ignores the field. The clear contract: A non-null `wait` turns on the
     identity check: another wait, or no wait, is `conflict/wait_cleared` and
-    writes nothing. A missing or null `wait` turns the check off.
+    writes nothing. A missing or null `wait` turns the check off. A clear
+    without a target requires at most one active wait on the item.
     `if_version` works with or without `wait`, and a replacement wait
     changes the version. Migration `0046` assigns IDs to active plain waits
     without one. With a daemon that lacks `wait.identity`, use `if_version`.
@@ -574,11 +575,13 @@ that duplicate's board.
     `set_waiting_with_replace` and `clear_waiting_with_options` even when clients
     omit the options. An untargeted clear of several waits returns
     `conflict/ambiguous_wait`.
+    A single-wait clear by the asker records `cleared`. The options path
+    records `withdrawn` if the asker is not the recipient.
     `clear_waiting_with_options` requires `force: true` from anyone other than the
     recipient, asker or local admin (`forbidden/wait_clear_requires_force`). It
     records `clear_kind: "forced"`, `forced: true` and the optional reason.
     `reactivate_wait` accepts cleared and withdrawn waits. `answer_wait` accepts
-    active and recipient-cleared waits only (`conflict/wait_cleared` otherwise).
+    active and cleared waits only (`conflict/wait_cleared` otherwise).
   - **Expired wait targets** (feature `wait.target_expired`): the expiry sweep
     disables a non-human agent and, in the same write, records its active
     waits. It reads `item_waits_active_agent_since` in `(since, item_id,
@@ -914,8 +917,8 @@ search per end (the primary key `(kind, a, b)`, then the reverse index
   comment and on the asker's clear notice in the same transaction. The comment
   is compact: each answer shows its escaped header, selected option labels and
   optional freeform response, without repeating the prompt. A combined comment
-  over 16 KiB is rejected with its excess byte count. A plain comment from the
-  target still clears either kind of wait without fabricated answers.
+  over 16 KiB is rejected with its excess byte count. A plain comment clears
+  a wait only if exactly one active wait on the item targets the commenter.
   Asker-supplied headers and labels in both generated renderings escape every
   ASCII punctuation character, including backslashes and `@`, so they remain
   literal text without links or mentions. Authored freeform text keeps Markdown
@@ -4227,10 +4230,13 @@ One database file `$BOARD_HOME/board.db`.
     `store_id` and cursors, and its upgrade test starts at version 44.
     The downgrade refuses when any event records a `client_session`.
   - `0046` (multi-wait items) adds `WITHOUT ROWID` table `item_waits` and
-    four partial indexes (`item_waits_active_key` enforcing one active wait
+    five partial indexes (`item_waits_active_key` enforcing one active wait
     per `(item_id, agent_id, COALESCE(asker_id, ''))`, `item_waits_active_item`,
-    `item_waits_active_agent_since`, and `item_waits_item_ended` ordered by
-    monotonic `ended_seq`). Backfill copies active waits from `items` into
+    `item_waits_active_agent_since`, `item_waits_item_ended` and the board-scoped
+    `item_waits_board_ended` ordered by monotonic `ended_seq`). The unconditional
+    `item_waits_item` index covers cascading deletes. Backfill reads one item
+    per step, takes the expiry flag from the latest matching `waiting_on`
+    change and copies active waits from `items` into
     `item_waits` and `card.waits`, preserving data, `store_id`, item versions,
     events, and cursors; its upgrade test starts at version 45
     (`item_waits_upgrade_preserves_waits_store_id_and_history`). All ten text

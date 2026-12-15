@@ -31,3 +31,9 @@ CREATE INDEX IF NOT EXISTS item_waits_active_agent_since
 CREATE INDEX IF NOT EXISTS item_waits_item_ended
     ON item_waits(item_id, ended_seq, wait_id)
     WHERE state != 'active';
+
+CREATE INDEX IF NOT EXISTS item_waits_board_ended
+    ON item_waits(item_id, board_id, ended_seq, wait_id)
+    WHERE state != 'active';
+
+CREATE INDEX IF NOT EXISTS item_waits_item ON item_waits(item_id);

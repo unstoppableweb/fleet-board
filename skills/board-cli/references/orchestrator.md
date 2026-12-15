@@ -371,7 +371,7 @@ board task history "web/$RUN/api" --since "$CURSOR"
 
 A delegate asks with `board task ask "web/$RUN/api" orch "Which schema?"`.
 You get a `waiting_on` notice, and the wait shows on the card. Find every
-plain wait addressed to you, then answer by comment, which clears it:
+plain wait addressed to you, then answer by comment:
 
 ```bash
 board task find --waiting-on me
@@ -389,8 +389,8 @@ board task ask "web/$RUN/api" orch --questions questions.json
 board task answer "web/$RUN/api" --answers answers.json --json
 ```
 
-Keep the positional question form for a plain wait. A plain comment from the
-waited-on agent remains a quick reply and clears either kind of wait.
+Keep the positional question form for a plain wait. A comment clears a plain
+or structured wait only if exactly one active wait on the item targets its author.
 
 To pass a decision to the human, ask it again as a structured wait with them
 as the target. Ask one question for each decision. Each choice is an option
@@ -449,8 +449,8 @@ The asker's `waiting_on` inbox notice carries the same `answers` array:
 ```
 
 Use a plain wait (`board task ask "web/$RUN/api" alice "..."`) only for a
-question that has no options. Their comment clears it. `board task ask
-"web/$RUN/api" --clear` removes a wait that is no longer needed.
+question that has no options. `board task ask "web/$RUN/api" --clear`
+clears a sole wait. For multiple waits, specify `--wait WAIT_ID`.
 
 ### An owner has gone quiet
 

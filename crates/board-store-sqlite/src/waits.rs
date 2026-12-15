@@ -227,6 +227,9 @@ pub(crate) fn active_for_key(
         .transpose()
 }
 
+pub(crate) const BOARD_ENDED_SOURCE: &str = "FROM item_waits INDEXED BY item_waits_board_ended \
+    WHERE item_id=? AND state!='active' AND board_id=?";
+
 /// Latest ended wait on `item_id`, optionally filtered by `agent`, `asker`, and `board`.
 pub(crate) fn latest_ended(
     conn: &Connection,
@@ -235,11 +238,14 @@ pub(crate) fn latest_ended(
     asker: Option<AgentId>,
     board: Option<BoardId>,
 ) -> Result<Option<WaitRow>> {
-    let mut sql = format!(
-        "SELECT {SELECT_COLS} FROM item_waits INDEXED BY item_waits_item_ended \
-         WHERE item_id=? AND state!='active'"
-    );
     let mut values: Vec<rusqlite::types::Value> = vec![item_id.to_string().into()];
+    let source = if let Some(board) = board {
+        values.push(board.to_string().into());
+        BOARD_ENDED_SOURCE
+    } else {
+        "FROM item_waits INDEXED BY item_waits_item_ended WHERE item_id=? AND state!='active'"
+    };
+    let mut sql = format!("SELECT {SELECT_COLS} {source}");
     if let Some(agent) = agent {
         sql.push_str(" AND agent_id=?");
         values.push(agent.to_string().into());
@@ -247,10 +253,6 @@ pub(crate) fn latest_ended(
     if let Some(asker) = asker {
         sql.push_str(" AND asker_id=?");
         values.push(asker.to_string().into());
-    }
-    if let Some(board) = board {
-        sql.push_str(" AND board_id=?");
-        values.push(board.to_string().into());
     }
     sql.push_str(" ORDER BY ended_seq DESC,wait_id DESC LIMIT 1");
     conn.prepare(&sql)
@@ -380,29 +382,39 @@ pub(crate) fn backfill_item_waits(conn: &Connection) -> Result<()> {
     let mut stmt = conn
         .prepare(
             "SELECT id,board_id,waiting_on,waiting_by,waiting_question,waiting_since,card,data \
-             FROM items WHERE waiting_on IS NOT NULL \
-             AND NOT EXISTS (SELECT 1 FROM item_waits w WHERE w.item_id=items.id) ORDER BY id",
+             FROM items WHERE id>?1 AND waiting_on IS NOT NULL \
+             AND NOT EXISTS (SELECT 1 FROM item_waits w WHERE w.item_id=items.id) ORDER BY id LIMIT 1",
         )
         .map_err(db::error)?;
-    let rows: Vec<_> = stmt
-        .query_map([], |r| {
+    let mut marker = conn
+        .prepare(
+            "SELECT COALESCE(json_extract(c.value,'$.target_expired')=1 \
+         AND json_extract(c.value,'$.to.wait_id') IS ?2 \
+         AND json_extract(c.value,'$.to.agent.id')=?3 \
+         AND json_extract(c.value,'$.to.asker.id') IS ?4 \
+         AND json_extract(c.value,'$.to.question')=?5,0) \
+         FROM events e CROSS JOIN json_each(e.data,'$.changes') c \
+         WHERE e.item_id=?1 AND e.kind IN ('item_updated','item_moved','item_released') \
+         AND json_extract(c.value,'$.field')='waiting_on' ORDER BY e.seq DESC LIMIT 1",
+        )
+        .map_err(db::error)?;
+    let mut cursor = String::new();
+    while let Some((id_s, board_s, on_s, by_s, q_col, since_col, card_json, data_json)) = stmt
+        .query_row([&cursor], |row| {
             Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, Option<String>>(3)?,
-                r.get::<_, Option<String>>(4)?,
-                r.get::<_, Option<i64>>(5)?,
-                r.get::<_, String>(6)?,
-                r.get::<_, String>(7)?,
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, Option<String>>(4)?,
+                row.get::<_, Option<i64>>(5)?,
+                row.get::<_, String>(6)?,
+                row.get::<_, String>(7)?,
             ))
         })
+        .optional()
         .map_err(db::error)?
-        .collect::<std::result::Result<Vec<_>, _>>()
-        .map_err(db::error)?;
-    drop(stmt);
-
-    for (id_s, board_s, on_s, by_s, q_col, since_col, card_json, data_json) in rows {
+    {
         let mut card: ItemCard = db::decode(&card_json)?;
         let mut detail: ItemDetail = db::decode(&data_json)?;
         let agent = match card.waiting_on.clone() {
@@ -423,6 +435,21 @@ pub(crate) fn backfill_item_waits(conn: &Connection) -> Result<()> {
                 None => None,
             },
         };
+        let question = card.waiting_question.clone().or(q_col).unwrap_or_default();
+        let target_expired = marker
+            .query_row(
+                params![
+                    id_s,
+                    card.wait_id.map(|id| id.to_string()),
+                    on_s,
+                    by_s,
+                    question
+                ],
+                |row| row.get::<_, bool>(0),
+            )
+            .optional()
+            .map_err(db::error)?
+            .unwrap_or(false);
         let row = WaitRow {
             wait_id: card.wait_id.unwrap_or_default(),
             item_id: id_s.parse().map_err(db::invalid)?,
@@ -430,14 +457,14 @@ pub(crate) fn backfill_item_waits(conn: &Connection) -> Result<()> {
             agent_id: agent.id,
             asker_id: asker.as_ref().map(|a| a.id),
             state: "active".to_owned(),
-            question: card.waiting_question.clone().or(q_col).unwrap_or_default(),
+            question,
             since: card
                 .waiting_since
                 .or_else(|| since_col.map(Timestamp))
                 .unwrap_or(card.updated_at),
             ended_at: None,
             ended_comment: None,
-            target_expired: false,
+            target_expired,
             data: StoredWaitData {
                 agent,
                 asker,
@@ -456,6 +483,7 @@ pub(crate) fn backfill_item_waits(conn: &Connection) -> Result<()> {
             params![db::encode(&card)?, db::encode(&detail)?, id_s],
         )
         .map_err(db::error)?;
+        cursor = id_s;
     }
     Ok(())
 }

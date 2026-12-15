@@ -2136,10 +2136,18 @@ fn wait_lookup_uses_the_item_event_index() -> TestResult {
     let path = dir.path().join("wait-plan.db");
     let store = SqliteStore::open(&path)?;
     let connection = Connection::open(&path)?;
+    let scoped = format!(
+        "SELECT wait_id {} ORDER BY ended_seq DESC,wait_id DESC LIMIT 1",
+        test_support::BOARD_ENDED_SOURCE
+    );
+    let cascade = "SELECT wait_id FROM item_waits WHERE item_id=?";
+    let mut plans = Vec::new();
     for sql in [
         board_store_sqlite::test_support::WAIT_BOUND_SQL,
         board_store_sqlite::test_support::ENDED_WAIT_SQL,
         test_support::MARK_ENDED_SQL,
+        &scoped,
+        cascade,
     ] {
         let mut stmt = connection.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
         let plan: Vec<String> = stmt
@@ -2152,6 +2160,10 @@ fn wait_lookup_uses_the_item_event_index() -> TestResult {
             )?
             .collect::<Result<_, _>>()?;
         let plan = plan.join(" | ");
+        if sql == scoped || sql == cascade {
+            plans.push(plan);
+            continue;
+        }
         if sql == test_support::MARK_ENDED_SQL {
             assert!(plan.contains("item_waits_item_ended (item_id=?)"), "{plan}");
             assert!(!plan.contains("SCAN item_waits"), "{plan}");
@@ -2162,6 +2174,12 @@ fn wait_lookup_uses_the_item_event_index() -> TestResult {
         assert!(!plan.contains("SCAN events"), "{sql}\n  -> {plan}");
         assert!(!plan.contains("USE TEMP B-TREE"), "{sql}\n  -> {plan}");
     }
+    assert!(
+        plans[0].contains("item_waits_board_ended (item_id=? AND board_id=?)")
+            && !plans[0].contains("TEMP B-TREE")
+            && plans[1].contains("item_waits_item (item_id=?)"),
+        "{plans:?}"
+    );
     drop(store);
     Ok(())
 }
@@ -21119,6 +21137,14 @@ async fn item_waits_upgrade_preserves_waits_store_id_and_history() -> TestResult
         "UPDATE items SET card=json_remove(card,'$.wait_id'), data=json_remove(data,'$.wait_id') WHERE id=?1",
         [task_plain.id.to_string()],
     )?;
+    let fixture = Connection::open(&path)?;
+    let markers = fixture.execute(
+        "UPDATE events SET data=json_set(data,'$.changes[0].target_expired',json('true'),\
+         '$.changes[0].from',json_extract(data,'$.changes[0].to')) \
+         WHERE item_id=? AND json_extract(data,'$.changes[0].field')='waiting_on'",
+        [proj.id.to_string()],
+    )?;
+    assert_eq!(markers, 1);
 
     let upgraded = SqliteStore::open(&path)?;
     assert_eq!(upgraded.store_id(), store_id);
@@ -21148,6 +21174,14 @@ async fn item_waits_upgrade_preserves_waits_store_id_and_history() -> TestResult
     let d_proj = upgraded.get_item(proj.id).await?.value;
     assert_eq!(d_proj.card.version, w_proj.version);
     assert_eq!(d_proj.active_waits.len(), 1);
+    assert!(d_proj.card.waits[0].target_expired);
+    assert!(d_proj.active_waits[0].target_expired);
+    assert!(!d_struct.active_waits[0].target_expired);
+    assert_eq!(
+        fixture.query_row("SELECT count(*) FROM item_waits", [], |row| row
+            .get::<_, i64>(0))?,
+        3
+    );
 
     let found = upgraded
         .find_items(
@@ -21165,10 +21199,11 @@ async fn item_waits_upgrade_preserves_waits_store_id_and_history() -> TestResult
     assert_eq!(found_ids, vec![task_struct.id, task_plain.id, proj.id]);
 
     let added = upgraded
-        .set_waiting(
+        .set_waiting_with_replace(
             &ctx(second_asker, 40),
             task_struct.id,
             wait_in("Second asker question", None)?,
+            None,
             Precondition::default(),
         )
         .await?

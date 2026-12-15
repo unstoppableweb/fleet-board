@@ -5818,8 +5818,22 @@ impl Store for SqliteStore {
         expected: Option<WaitId>,
         pre: Precondition,
     ) -> Result<Written<ItemCard>> {
-        self.write(ctx, move |m| reactivate_wait(m, id, expected, pre))
-            .await
+        self.write(ctx, move |m| {
+            reactivate_wait(m, id, expected, WaitMode::Multiple, pre)
+        })
+        .await
+    }
+    async fn reactivate_wait_single(
+        &self,
+        ctx: &WriteCtx,
+        id: ItemId,
+        expected: Option<WaitId>,
+        pre: Precondition,
+    ) -> Result<Written<ItemCard>> {
+        self.write(ctx, move |m| {
+            reactivate_wait(m, id, expected, WaitMode::Single, pre)
+        })
+        .await
     }
     async fn get_wait(&self, id: ItemId) -> Result<board_core::WaitRead> {
         self.get_wait_filtered(id, board_store::WaitFilter::default())
@@ -9072,6 +9086,17 @@ enum WaitMode {
     Multiple,
 }
 
+fn check_single_wait(blocking: Option<&crate::waits::WaitRow>) -> Result<()> {
+    if let Some(wait) = blocking {
+        return Err(StoreError::Conflict(ConflictReason::WaitExists {
+            wait_id: wait.wait_id,
+            agent: Box::new(wait.data.agent.clone()),
+            asker: wait.data.asker.clone().map(Box::new),
+        }));
+    }
+    Ok(())
+}
+
 fn set_waiting(
     m: &mut Mutation<'_>,
     id: ItemId,
@@ -9095,7 +9120,7 @@ fn set_waiting(
         WaitMode::Multiple => crate::waits::active_for_key(m.conn, id, waiting.agent, asker_id)?,
         WaitMode::Single => {
             let mut rows = crate::waits::active_for_item(m.conn, id)?;
-            rows.retain(|row| row.asker_id == asker_id);
+            check_single_wait(rows.iter().find(|row| row.asker_id != asker_id))?;
             if rows.len() > 1 {
                 return Err(StoreError::Conflict(ConflictReason::AmbiguousWait {
                     count: u64::try_from(rows.len()).map_err(db::invalid)?,
@@ -9395,6 +9420,7 @@ fn reactivate_wait(
     m: &mut Mutation<'_>,
     id: ItemId,
     expected: Option<WaitId>,
+    mode: WaitMode,
     pre: Precondition,
 ) -> Result<ItemCard> {
     let mut item: ItemDetail = db::one(m.conn, "items", id, "item")?;
@@ -9458,6 +9484,9 @@ fn reactivate_wait(
         return Err(StoreError::Conflict(ConflictReason::WaitCleared));
     };
     let asker_id = snapshot.asker.as_deref().map(|a| a.id);
+    if matches!(mode, WaitMode::Single) {
+        check_single_wait(active.first())?;
+    }
     if let Some(conflict) = crate::waits::active_for_key(m.conn, id, snapshot.agent.id, asker_id)? {
         return Err(StoreError::Conflict(ConflictReason::WaitExists {
             wait_id: conflict.wait_id,
@@ -9625,9 +9654,7 @@ fn clear_waiting(
 
     let (state, clear_kind, forced, stored_reason) = if clear.force && !is_recipient && !is_asker {
         ("forced", board_core::WaitClearKind::Forced, true, reason)
-    } else if is_recipient {
-        ("cleared", board_core::WaitClearKind::Cleared, false, None)
-    } else if is_asker {
+    } else if matches!(mode, WaitMode::Multiple) && is_asker && !is_recipient {
         (
             "withdrawn",
             board_core::WaitClearKind::Withdrawn,
