@@ -865,6 +865,7 @@ pub async fn attachment_permissions_contract(store: Arc<dyn Store>) -> CaseResul
         now: Timestamp(16),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     assert!(matches!(
         store

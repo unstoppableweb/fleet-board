@@ -303,17 +303,21 @@ messages and enforces ownership.
   hands off no frame past it. Every hosted RPC request registers a watch
   before it runs (reads, keyed replays, first-run writes, uploads): on the
   agent, its grants and item moves or deletes on readable boards. Board
-  metadata and member lists watch only the named board. Reads confined to
+  metadata reads watch only the named board. Reads confined to
   one stable item id watch only that item's moves and deletes, plus all
-  grants. The request's own commit alone does not end its watch. Only
-  the requests that hold no
+  grants. `get_agent`, `list_agents` and `list_members` also watch for a
+  member leaving or changing role on any board the caller reads. A shared
+  board can permit the caller to see a peer's delivery health. A departure,
+  role change or deletion of that board ends the watch even if access
+  returns before release. The request's own commit alone does not end its
+  watch. Only the requests that hold no
   board data register none: `whoami`, `get_presence`, `daemon_status`,
   `get_settings`, `inbox_counts`, `shutdown`, `test_delivery` and the
   eight unchecked first-run writes without an idempotency key (§5).
   Hosted wiki requests watch the grant of their board, and a hosted
   download the grant on its attachment's board from before its content
   opens. A read whose watch ends while it runs runs again with a new
-  watch. `/mcp` is refused to hosted agents (403).
+  watch. Hosted HTTP MCP tools use the same checks as RPC (§5).
   A hosted download reads the watch of its own
   attachment, which a delete of the attachment, its comment, item or board,
   or an end of the caller's grant ends; a delete elsewhere does not end it.
@@ -2647,7 +2651,10 @@ commits (such a job runs alone, §6), sets `committed` to that `started`
 value when the commit succeeds, and then sets `finished`. A rolled-back
 batch moves `started` and `finished` and leaves `committed`, so
 `committed_since(noted)` (a noted `finished`) tells whether a delete that
-began after the note committed. The rule for
+began after the note committed. A hosted release registers for
+`Store::redaction_settled` before it checks these counters. The writer
+wakes all readers after it sets `finished` on commit or rollback. Each
+reader checks the counters again within the same deadline. The rule for
 every send path: a frame, reply, chunk or payload that was decided before
 a redaction or credential commit may still be delivered only when no await
 separates its last redaction check (and its last credential check) from
@@ -2764,7 +2771,7 @@ generation right before they send:
   below gives what each class of method does when `started` changed.
 - **Hosted release decision.** The request guard holds every hosted reply
   of an API route (not an SSE stream) to one decision within 5 s.
-  RPC and wiki reads share that deadline across attempts and release.
+  RPC, HTTP MCP and wiki reads share that deadline across attempts and release.
   A reply without a hosted check fails closed
   with `internal`. It waits for a pending end of the reply's watch, a
   delete that began after its noted generation and the caller's
@@ -2816,8 +2823,7 @@ generation right before they send:
   `register_agent` and `rotate_agent_token` (a withheld new token would
   lock the agent out), `update_agent`, `disable_agent`,
   `repoint_fleet_channel`, `set_settings`, `mark_read` and
-  `ack_inbox_hook`. A first-run `/mcp` tool reply has no such check yet
-  (below).
+  `ack_inbox_hook`. Local first-run `/mcp` tool replies are also exempt.
 - **`/mcp` JSON reply.** Each backend read notes `finished` before it runs,
   and the reply keeps the oldest note of the reads that hold its data. A
   reply that holds no stored data (a wait's timeout result, `tools/list`, a
@@ -2828,8 +2834,20 @@ generation right before they send:
   noted before the read of that event and checked at its hand-off); the
   reads before each of its waits for an event hold none of its data. So a
   delete during a long wait does not refuse a result that it read after
-  that delete, nor its timeout result. Every JSON reply (a `tools/call` or `events/poll` result, a
-  tool error, `tools/list`) gets the last check `LastCheck::Mcp`, except a
+  that delete, nor its timeout result.
+  Hosted tools and polls use RPC dispatch and its release decision, including
+  scoped errors, replays and first-run writes. A poll keeps the watches of
+  all its reads. An inbox wait watches the agent and its grants before it
+  opens, not item moves. A delete or a move of an unrelated item does
+  not end it. A matched result keeps that watch, and adds a watch on the
+  item that the message names. A timeout or cancel answer holds no board data
+  and keeps no watch of a read: a delete or a move that commits while the
+  wait is open does not refuse it. Time spent waiting for a message does
+  not count against the result's release budget.
+  Discovery and early errors need only the credential decision. HTTP 401
+  includes the bearer challenge.
+  Locally, every JSON reply (a `tools/call` or `events/poll` result, a
+  tool error, `tools/list`) gets the last check, except a
   reply whose call ran a first-run mutation or a mutation that failed (a
   failed mutation can follow its commit), which gets no last check: a
   committed write does not get a retryable error (the open paths below).
@@ -2848,7 +2866,7 @@ generation right before they send:
   replay whose stored result a delete removed; then the retryable
   pending-change answer; then the retryable `unavailable` of a read that a
   delete overtook. A cancel's checks use the same order for its
-  credential answers. A `/mcp` read does not run again: the client sends it
+  credential answers. A local `/mcp` read does not run again: the client sends it
   again. A wait that its tool deadline or a cancel drops leaves no read of
   the reply's data: its timeout or cancel answer is not compared with
   `started`. A reply whose own credential check met a pending change stays
@@ -2866,7 +2884,13 @@ generation right before they send:
   `crates/board-http/src/mcp.rs`) and then takes effect; at that bound it
   answers the retryable `unavailable` (HTTP 503). A cancel that answers
   503 took no effect, and the client sends it again after a short
-  backoff. A cancel reply holds no data and gets no last check.
+  backoff. A cancel reply holds no data and gets no last check. These are
+  the local rules. A hosted cancel takes no lock of its own: its reply gets
+  the hosted release decision, and the request guard ends the call under
+  that decision, with no await between the decision and the hand-off of the
+  202. A pending change at the first credential check does not drop a hosted
+  cancel: the release decision waits for the change. A decision that fails (a pending change at the deadline, a
+  revocation or an expiry) leaves the call open and answers 503 or 401.
 - **Attachment download.** The handler notes `finished` before it opens
   the file, and opens it again when `started` changed after its credential
   check (at most three times, then a retryable `unavailable`). The request
@@ -2939,7 +2963,7 @@ starts after a delete commits holds no removed text. Each write or frame
 starts only after a passing check; the next check applies to the later
 bytes. A follow-up change closes these open paths:
 
-- **First-run `/mcp` mutation replies.** The reply of an `/mcp`
+- **First-run local `/mcp` mutation replies.** The reply of a local `/mcp`
   `tools/call` whose call ran a first-run mutation has no last check (the
   RPC and upload replies have one, above).
 - **An open local download after a revocation.** A local download body that already
@@ -5736,9 +5760,13 @@ its 250 ms budget is left out of that reply).
   at the reply's last check; a change still pending at that check is HTTP
   503, retryable, after an expiry or a confirmed revocation (401) and
   after the read-first answer of a keyed replay whose stored result a
-  delete removed (§5); a first-run write has no last check, so its
+  delete removed (§5); a local first-run write has no last check, so its
   transaction's refusal of a revoked token stays an `unauthorized` tool
-  error at HTTP 200, an open path of §5), `unsupported` (`-32602` unknown tool) and `internal` (`-32603`). Agent tokens in an error's message or details are
+  error at HTTP 200, an open path of §5; a hosted first-run write that
+  returns board data gets the release decision of §5. A confirmed
+  revocation or expiry is HTTP 401 first. Otherwise a decision that fails
+  is the read-first answer, and for `board_inbox_read` the retryable
+  `unavailable` with `details.reread_ids`), `unsupported` (`-32602` unknown tool) and `internal` (`-32603`). Agent tokens in an error's message or details are
   redacted. A change sent without an `idempotency_key` whose response was
   lost or timed out is `unavailable` with `details.outcome: "unknown"` and
   `retryable: false`. `board mcp` retries a keyed change once with the same
@@ -5778,8 +5806,10 @@ its 250 ms budget is left out of that reply).
   may have reached and left the status in that gap. A timeout without the
   flag says that the wait saw no match. After a `reset` the CLI and stdio
   wait reopen their stream from the new snapshot's cursor.
-  On HTTP, a wait whose result meets a pending credential change answers
-  the retryable pending-change `unavailable` at once, never the result.
+  On a local HTTP server, a wait whose result meets a pending credential
+  change answers the retryable pending-change `unavailable` at once, never
+  the result. On a hosted server, the result waits for the change within the
+  5 s release budget and goes out when the change rolls back (§5).
   Durable waits are M3's operations.
 - **stdio, `board mcp` (Phase 13).** An rmcp server in the `board` binary
   over `board-client` and the Unix socket. It always acts as a registered
@@ -5801,7 +5831,8 @@ its 250 ms budget is left out of that reply).
   256 in all, in-flight calls at 16 per agent, and ends long
   responses on revocation and shutdown (a pending credential change holds
   them for its outcome, for at most the 10 s bound, then ends them
-  retryable: see §5, "Comment deletes", the HTTP RPC reply). A read is
+  retryable: see §5, "Comment deletes", the HTTP RPC reply). Hosted
+  replies use the bounded decision in §5. Locally, a read is
   re-checked with `still_valid` before it is answered, as RPC reads are,
   and every JSON reply that ran no first-run write gets the request
   guard's last check, which never waits for a credential change (§5, the
@@ -5811,7 +5842,9 @@ its 250 ms budget is left out of that reply).
   waits at most 100 ms
   (`CANCEL_DECISION_RETRY`) for another cancel or stream frame of the same
   agent, never for a credential change, then answers the same retryable
-  503 (§5).
+  503 (§5). These are the local rules. A hosted cancel waits for a pending
+  change within the 5 s release budget, and takes effect under the
+  decision that hands off its 202 (§5).
   Each request gets its own MCP server bound to the authenticated agent;
   the call and wait caps are per agent across both listeners. Without the
   flag, `/mcp` is 404 and the manifest has no `mcp.http`.

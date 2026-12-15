@@ -1556,6 +1556,7 @@ async fn a_comment_delete_erases_its_exclusive_attachment_files() -> TestResult 
                 now: Timestamp::now(),
                 idempotency: None,
                 surface: None,
+                client_session: None,
             },
             third.parse()?,
         )
@@ -1819,6 +1820,7 @@ async fn a_failed_unlink_task_ends_the_erase_pass_without_bookkeeping() -> TestR
                 now: Timestamp::now(),
                 idempotency: None,
                 surface: None,
+                client_session: None,
             },
             comment.parse()?,
         )
@@ -1893,6 +1895,7 @@ async fn a_failed_unlink_task_in_the_erase_pass_ends_the_collection() -> TestRes
                 now: Timestamp::now(),
                 idempotency: None,
                 surface: None,
+                client_session: None,
             },
             comment.parse()?,
         )
@@ -2760,6 +2763,7 @@ async fn failed_upload_cleanup(close_admission: bool) -> TestResult {
                 now: Timestamp::now(),
                 idempotency: None,
                 surface: None,
+                client_session: None,
             },
             comment.parse()?,
         )
@@ -3860,6 +3864,7 @@ async fn a_standalone_attachment_delete_erases_its_exclusive_file() -> TestResul
                 now: Timestamp::now(),
                 idempotency: None,
                 surface: None,
+                client_session: None,
             },
             later.attachment.id,
             None,
@@ -4037,6 +4042,7 @@ async fn a_parent_delete_during_the_erase_wait_redacts_the_attachment_answer() -
                 now: Timestamp::now(),
                 idempotency: None,
                 surface: None,
+                client_session: None,
             },
             item,
             false,
@@ -4629,6 +4635,7 @@ async fn a_replay_read_again_after_its_key_is_reused_reads_first() -> TestResult
                     fingerprint: other.fingerprint(),
                 }),
                 surface: None,
+                client_session: None,
             },
             item,
             board_core::CommentBody::parse("other")?,

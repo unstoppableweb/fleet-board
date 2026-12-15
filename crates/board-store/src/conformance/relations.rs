@@ -167,6 +167,7 @@ pub async fn duplicate_mark_and_reopen_contract(store: Arc<dyn Store>) -> CaseRe
                 now: actor.now,
                 idempotency: None,
                 surface: None,
+                client_session: None,
             },
             inactive_id,
         )

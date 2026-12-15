@@ -240,6 +240,7 @@ async fn reopen_preserves_store_and_data() -> TestResult {
                 now: Timestamp(42),
                 idempotency: None,
                 surface: None,
+                client_session: None,
             },
             NewBoard {
                 instructions: board_core::Instructions::empty(),
@@ -279,6 +280,7 @@ async fn a_restart_reclaims_an_in_flight_batch_with_the_notice() -> TestResult {
                 now: Timestamp(1),
                 idempotency: None,
                 surface: None,
+                client_session: None,
             },
             agent,
             board_core::AgentPatch {
@@ -301,6 +303,7 @@ async fn a_restart_reclaims_an_in_flight_batch_with_the_notice() -> TestResult {
                 now: Timestamp(2),
                 idempotency: None,
                 surface: None,
+                client_session: None,
             },
             SendMessage {
                 recipients: vec![agent],
@@ -396,6 +399,7 @@ async fn a_lease_claimed_at_time_zero_is_not_reclaimed_early() -> TestResult {
                 now: Timestamp(0),
                 idempotency: None,
                 surface: None,
+                client_session: None,
             },
             agent,
             board_core::AgentPatch {
@@ -418,6 +422,7 @@ async fn a_lease_claimed_at_time_zero_is_not_reclaimed_early() -> TestResult {
                 now: Timestamp(0),
                 idempotency: None,
                 surface: None,
+                client_session: None,
             },
             SendMessage {
                 recipients: vec![agent],
@@ -511,6 +516,7 @@ async fn queued_agent_with(
                 now: Timestamp(1),
                 idempotency: None,
                 surface: None,
+                client_session: None,
             },
             agent,
             board_core::AgentPatch {
@@ -534,6 +540,7 @@ async fn queued_agent_with(
                     now: Timestamp(2),
                     idempotency: None,
                     surface: None,
+                    client_session: None,
                 },
                 SendMessage {
                     recipients: vec![agent],
@@ -1384,6 +1391,7 @@ async fn a_claim_skips_a_damaged_head_channel_and_keeps_the_order_of_the_others(
                 now: Timestamp(11),
                 idempotency: None,
                 surface: None,
+                client_session: None,
             };
             let board = scoped_fixture_board(&store, &admin, "scope").await?;
             let item = store
@@ -1905,6 +1913,7 @@ async fn presence_is_stripped_from_store_events_and_idempotency_results() -> Tes
                     fingerprint: board_core::Fingerprint::from_bytes([21; 32]),
                 }),
                 surface: None,
+                client_session: None,
             },
             NewBoard {
                 instructions: board_core::Instructions::empty(),
@@ -1927,6 +1936,7 @@ async fn presence_is_stripped_from_store_events_and_idempotency_results() -> Tes
                     fingerprint: board_core::Fingerprint::from_bytes([22; 32]),
                 }),
                 surface: None,
+                client_session: None,
             },
             NewItem {
                 estimate: None,
@@ -2314,6 +2324,7 @@ async fn item_searches_use_their_lookup_indexes() -> TestResult {
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = scoped_fixture_board(&store, &admin, "title-visible").await?;
     scoped_fixture_board(&store, &admin, "title-private").await?;
@@ -2352,6 +2363,7 @@ async fn keyed_update_replays_a_result_stored_before_mentions() -> TestResult {
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(
@@ -2447,6 +2459,7 @@ async fn v13_upgrade_backfills_searchable_link_columns() -> TestResult {
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(
@@ -2551,6 +2564,7 @@ async fn v18_upgrade_does_not_backfill_existing_mentions() -> TestResult {
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let target = store
         .register_agent(
@@ -2559,6 +2573,7 @@ async fn v18_upgrade_does_not_backfill_existing_mentions() -> TestResult {
                 now: Timestamp(10),
                 idempotency: None,
                 surface: None,
+                client_session: None,
             },
             NewAgent {
                 name: AgentName::parse("legacy-target")?,
@@ -2791,6 +2806,7 @@ async fn v19_upgrade_records_who_saved_each_mention_source() -> TestResult {
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let target = fixture_actor(&store, "saver-target", 31, 10).await?;
     let target_id = target.id().ok_or("target agent")?;
@@ -2846,6 +2862,7 @@ async fn v19_upgrade_records_who_saved_each_mention_source() -> TestResult {
         now: Timestamp(20),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     store.join_board(&commenter_ctx, board.id).await?;
     store
@@ -2915,6 +2932,7 @@ async fn v20_upgrade_adds_task_relations_without_seeding_statuses() -> TestResul
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(
@@ -3152,6 +3170,7 @@ async fn v21_upgrade_preserves_data_through_watch_unified_and_attribution_migrat
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(
@@ -3338,6 +3357,7 @@ async fn v24_upgrade_adds_board_aliases_preserving_data_and_store_id() -> TestRe
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(
@@ -3569,6 +3589,7 @@ impl ScopedReadFixture {
             now: Timestamp(10),
             idempotency: None,
             surface: None,
+            client_session: None,
         };
         Ok(Self { dir, store, admin })
     }
@@ -3657,6 +3678,7 @@ async fn a_revoking_commit_holds_its_read_watches_until_they_settle() -> TestRes
             now: Timestamp(11),
             idempotency: None,
             surface: None,
+            client_session: None,
         };
         async move { store.disable_agent(&admin, agent).await }
     });
@@ -3694,6 +3716,7 @@ async fn a_read_watch_ends_only_after_a_committed_end() -> TestResult {
         now: Timestamp(11),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let short = std::time::Duration::from_millis(100);
     tokio::time::sleep(short).await;
@@ -3878,8 +3901,10 @@ async fn a_rolled_back_redaction_is_not_committed() -> TestResult {
     let item = store.create_item(&admin, input, None).await?.value.item.id;
     let delete = || store.delete_item(&admin, item, false, false, Precondition::default());
     let noted = store.redaction_generation();
+    let reader = store.redaction_settled();
     test_support::fail_next_revoking_commit(&store);
     assert!(delete().await.is_err(), "the commit rolls back");
+    tokio::time::timeout(std::time::Duration::from_secs(1), reader).await?;
     let failed = store.redaction_generation();
     assert!(failed.started > noted.started && failed.finished > noted.finished);
     assert_eq!(failed.committed, noted.committed);
@@ -4103,6 +4128,7 @@ async fn alias_triggers_refuse_direct_writes_that_bypass_the_store() -> TestResu
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(&ctx, board_input("trig-a")?)
@@ -4201,6 +4227,7 @@ async fn item_key_alias_triggers_refuse_direct_writes_that_bypass_the_store() ->
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let source = store
         .create_board(&ctx, board_input("key-trig-source")?)
@@ -4384,6 +4411,7 @@ async fn item_key_alias_trigger_conflict_maps_to_key_exists_and_rolls_back() -> 
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let source = store
         .create_board(&ctx, board_input("adapter-key-source")?)
@@ -4509,6 +4537,7 @@ async fn move_alias_trigger_conflict_maps_to_key_exists_and_rolls_back() -> Test
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let source = store
         .create_board(&ctx, board_input("drift-source")?)
@@ -4631,6 +4660,7 @@ async fn v25_upgrade_adds_alias_triggers_preserving_data_and_store_id() -> TestR
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(&ctx, board_input("v25-a")?)
@@ -4749,6 +4779,7 @@ async fn v23_upgrade_adds_event_attribution_preserving_data_and_store_id() -> Te
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(
@@ -4836,6 +4867,7 @@ async fn v26_upgrade_adds_item_aliases_preserving_data_and_store_id() -> TestRes
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(
@@ -5007,6 +5039,7 @@ async fn v27_upgrade_adds_item_key_alias_triggers_preserving_data_and_store_id()
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let source = store
         .create_board(&ctx, board_input("v27-key-source")?)
@@ -5192,6 +5225,7 @@ async fn v28_upgrade_adds_item_key_alias_guard_triggers_preserving_data_and_stor
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let source = store
         .create_board(&ctx, board_input("v28-key-source")?)
@@ -5420,6 +5454,7 @@ async fn v29_upgrade_adds_query_items_indexes_preserving_data_and_store_id() -> 
                 now: Timestamp(10),
                 idempotency: None,
                 surface: None,
+                client_session: None,
             },
             board_input("v29-query")?,
         )
@@ -5439,6 +5474,7 @@ async fn v29_upgrade_adds_query_items_indexes_preserving_data_and_store_id() -> 
                     now: Timestamp(now),
                     idempotency: None,
                     surface: None,
+                    client_session: None,
                 },
                 NewItem {
                     estimate: None,
@@ -5553,6 +5589,7 @@ async fn v30_upgrade_adds_query_items_order_indexes_preserving_data_and_store_id
         now: Timestamp(now),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(&ctx(10), board_input("v30-orders")?)
@@ -5718,6 +5755,7 @@ async fn budget_fixture(
         now: Timestamp(now),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(&ctx(10), board_input(slug)?)
@@ -6127,6 +6165,7 @@ async fn the_probe_counts_at_most_eight_candidates() -> TestResult {
         now: Timestamp(now),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let rare = fixture_actor(&store, "probe-rare", 50, 11).await?;
     let rare_id = rare.id().ok_or("an agent actor")?;
@@ -6340,6 +6379,7 @@ async fn a_small_set_reads_only_the_counted_range() -> TestResult {
         now: Timestamp(now),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(&ctx(&actor, 10), board_input("counted-range")?)
@@ -6546,6 +6586,7 @@ async fn query_small_set_cap_boundary_gives_the_same_pages() -> TestResult {
         now: Timestamp(now),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     // Created out of slug order, so creation order is not the board order.
     let mut boards = Vec::new();
@@ -7473,6 +7514,7 @@ async fn v31_upgrade_adds_comment_thread_fields_preserving_data_and_store_id() -
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(&ctx, board_input("v31-comment-threads")?)
@@ -7607,6 +7649,7 @@ async fn v34_upgrade_backfills_thread_participants_preserving_data_and_store_id(
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(&ctx, board_input("v34-participants")?)
@@ -7651,6 +7694,7 @@ async fn v34_upgrade_backfills_thread_participants_preserving_data_and_store_id(
         now: Timestamp(11),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     store.join_board(&reply_ctx, board.id).await?;
     let comment = store
@@ -7778,6 +7822,7 @@ async fn v36_upgrade_adds_query_groups_index_preserving_data_and_store_id() -> T
                 now: Timestamp(10),
                 idempotency: None,
                 surface: None,
+                client_session: None,
             },
             board_input("v32-groups")?,
         )
@@ -7797,6 +7842,7 @@ async fn v36_upgrade_adds_query_groups_index_preserving_data_and_store_id() -> T
                     now: Timestamp(now),
                     idempotency: None,
                     surface: None,
+                    client_session: None,
                 },
                 NewItem {
                     estimate: None,
@@ -7925,6 +7971,7 @@ async fn failed_first_duplicate_mark_rolls_back_lazy_status_seed() -> TestResult
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(
@@ -8046,6 +8093,7 @@ async fn v14_upgrade_adds_waiting_fields_and_keeps_history() -> TestResult {
         now: Timestamp(77),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(
@@ -8237,6 +8285,7 @@ async fn v10_owner_activity_migration_backfills_claimed_and_unclaimed_owners() -
         now: Timestamp(now),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(
@@ -8442,6 +8491,7 @@ async fn failed_jobs_do_not_abort_other_jobs_or_leave_sequence_gaps() -> TestRes
         now: Timestamp(1),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let mut jobs = vec![];
     for i in 0..32 {
@@ -8519,6 +8569,7 @@ async fn retention_uses_write_time_and_prunes_at_most_hourly() -> TestResult {
             fingerprint: board_core::Fingerprint::from_bytes([1; 32]),
         }),
         surface: None,
+        client_session: None,
     };
     let result = store
         .create_board(
@@ -8585,6 +8636,7 @@ async fn commit_failure_publishes_nothing_and_writer_recovers() -> TestResult {
         now: Timestamp(1),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let baseline = store.head().await?;
     let mut feed = store.feed();
@@ -8647,6 +8699,7 @@ async fn close_drains_accepted_commands_after_caller_cancellation() -> TestResul
         now: Timestamp(1),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let mut command = store.create_board(
         &ctx,
@@ -8690,6 +8743,7 @@ pub(crate) async fn test_actor(
         now: Timestamp(0),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let agent = store
         .register_agent(
@@ -8732,6 +8786,7 @@ async fn fixture_actor(
                 now: Timestamp(now),
                 idempotency: None,
                 surface: None,
+                client_session: None,
             },
             NewAgent {
                 name: AgentName::parse(name)?,
@@ -8779,6 +8834,7 @@ async fn v11_board_roles_upgrade_backfills_creator_and_longest_standing_admin() 
         now: Timestamp(now),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let active_board = store
         .create_board(&create(&active_creator, 30), board("active-creator")?)
@@ -8986,6 +9042,7 @@ async fn status_transitions_record_display_changes_on_primary_events() -> TestRe
         now: Timestamp(now),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(
@@ -9402,6 +9459,7 @@ async fn v3_upgrade_keeps_data_timeline_and_backfills_instruction_revision() -> 
         now: Timestamp(42),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(
@@ -9426,6 +9484,7 @@ async fn v3_upgrade_keeps_data_timeline_and_backfills_instruction_revision() -> 
                 now: Timestamp(42),
                 idempotency: None,
                 surface: None,
+                client_session: None,
             },
             NewAgent {
                 name: AgentName::parse("revision-editor")?,
@@ -9449,6 +9508,7 @@ async fn v3_upgrade_keeps_data_timeline_and_backfills_instruction_revision() -> 
         now: Timestamp(43),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     store.join_board(&editor_ctx, board.id).await?;
     store
@@ -9587,6 +9647,7 @@ async fn v4_delivery_upgrade_preserves_unread_messages_after_private_event_expir
         now: Timestamp(100),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let sent = store
         .send_message(
@@ -9632,6 +9693,7 @@ async fn v4_delivery_upgrade_preserves_unread_messages_after_private_event_expir
         now: Timestamp(200),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let registration: board_core::DeliveryChannelRegistration =
         serde_json::from_value(serde_json::json!({"kind":"exec","argv":["/unused/relay"]}))?;
@@ -9817,6 +9879,7 @@ async fn v5_upgrade_renames_watchers_to_subscribers_and_keeps_every_cursor() -> 
         now: Timestamp(50),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let actor = ctx.actor.id().ok_or("agent id")?;
     let subscriber = store
@@ -9826,6 +9889,7 @@ async fn v5_upgrade_renames_watchers_to_subscribers_and_keeps_every_cursor() -> 
                 now: Timestamp(50),
                 idempotency: None,
                 surface: None,
+                client_session: None,
             },
             NewAgent {
                 name: AgentName::parse("upgrade-subscriber")?,
@@ -10159,6 +10223,7 @@ async fn v6_upgrade_adds_pull_requests_and_keeps_data_and_timeline() -> TestResu
         now: Timestamp(42),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(
@@ -10269,6 +10334,7 @@ async fn v8_upgrade_adds_dependencies_and_keeps_data_and_timeline() -> TestResul
         now: Timestamp(42),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(
@@ -10386,6 +10452,7 @@ async fn v12_upgrade_adds_default_subscription_levels_and_keeps_history() -> Tes
         now: Timestamp(77),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(
@@ -10527,6 +10594,7 @@ async fn v7_history_migration_backfills_historical_project_activity() -> TestRes
         now: Timestamp(now),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(
@@ -10841,6 +10909,7 @@ async fn v16_attachment_upgrade_preserves_rows_and_initializes_counters() -> Tes
         now: Timestamp(1),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(
@@ -10962,6 +11031,7 @@ async fn v32_upgrade_backfills_open_child_count() -> TestResult {
         now: Timestamp(10),
         idempotency: None,
         surface: Some(board_core::Surface::Web),
+        client_session: None,
     };
     let board = store
         .create_board(&ctx, board_input("v32-children")?)
@@ -11284,6 +11354,7 @@ async fn v33_upgrade_adds_event_surface_preserving_data_and_store_id() -> TestRe
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(&ctx, board_input("v33-surface")?)
@@ -11371,6 +11442,7 @@ async fn v35_upgrade_adds_item_estimate_preserving_data_and_store_id() -> TestRe
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(&ctx, board_input("v35-estimate")?)
@@ -11538,6 +11610,7 @@ async fn v38_upgrade_adds_item_due_preserving_data_and_store_id() -> TestResult 
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(&ctx, board_input("v38-due")?)
@@ -11832,6 +11905,7 @@ async fn estimate_column_follows_the_card_through_every_write() -> TestResult {
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let scale = |board, scale| {
         (
@@ -11987,6 +12061,7 @@ async fn legacy_attachment_blob_key_survives_store_operations() -> TestResult {
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(&ctx, board_input("legacy")?)
@@ -12074,6 +12149,7 @@ async fn named_actor(
                 now: Timestamp(0),
                 idempotency: None,
                 surface: None,
+                client_session: None,
             },
             NewAgent {
                 name: AgentName::parse(name)?,
@@ -12141,6 +12217,7 @@ async fn v37_upgrade_adds_comment_edits_preserving_data_and_store_id() -> TestRe
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let store_id = store.store_id();
     let board = store
@@ -12311,6 +12388,7 @@ async fn deleted_comment_text_is_in_no_table_or_file_byte() -> TestResult {
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let watcher = WriteCtx {
         actor: named_actor(&store, "delete-watcher", 21).await?,
@@ -12342,6 +12420,7 @@ async fn deleted_comment_text_is_in_no_table_or_file_byte() -> TestResult {
                 now: Timestamp(10),
                 idempotency: None,
                 surface: None,
+                client_session: None,
             },
             watcher_id,
             board_core::AgentPatch {
@@ -12574,6 +12653,7 @@ async fn deleted_comment_text_is_in_no_table_or_file_byte() -> TestResult {
                 now: Timestamp(13),
                 idempotency: None,
                 surface: None,
+                client_session: None,
             },
             board_core::SettingsPatch {
                 inbox: board_core::InboxSettingsPatch {
@@ -12937,6 +13017,7 @@ async fn deleted_item_and_board_text_is_in_no_table_or_file_byte() -> TestResult
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let watcher = WriteCtx {
         actor: named_actor(&store, "item-delete-watcher", 21).await?,
@@ -12986,6 +13067,7 @@ async fn deleted_item_and_board_text_is_in_no_table_or_file_byte() -> TestResult
                 now: Timestamp(10),
                 idempotency: None,
                 surface: None,
+                client_session: None,
             },
             watcher_id,
             board_core::AgentPatch {
@@ -13331,6 +13413,7 @@ async fn a_clipped_delivery_summary_keeps_no_deleted_title_fragment() -> TestRes
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let member = WriteCtx {
         actor: named_actor(&store, "clip-member", 31).await?,
@@ -13469,6 +13552,7 @@ async fn delivery_claim_cleanup_leaves_excluded_stale_rows() -> TestResult {
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let mut channels = Vec::new();
     for (name, digest) in [("stale-excluded", 41), ("stale-admitted", 42)] {
@@ -13545,6 +13629,7 @@ async fn a_comment_delete_never_shares_a_writer_batch_with_an_edit() -> TestResu
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(&ctx, board_input("comment-batch")?)
@@ -13783,6 +13868,7 @@ async fn a_busy_wal_truncate_after_a_delete_is_retried() -> TestResult {
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(&ctx, board_input("wal-retry")?)
@@ -13919,6 +14005,7 @@ async fn a_wal_truncate_due_at_close_finishes_after_the_next_open() -> TestResul
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(&ctx, board_input("reopen")?)
@@ -14000,6 +14087,7 @@ async fn a_busy_truncate_after_the_upgrade_vacuum_finishes_with_the_store_open()
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     store
         .create_board(&ctx, board_input("busy-vacuum")?)
@@ -14070,6 +14158,7 @@ async fn the_upgrade_to_38_vacuums_text_freed_before_secure_delete() -> TestResu
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     store.create_board(&ctx, board_input("free-pages")?).await?;
     store.close().await?;
@@ -14159,6 +14248,7 @@ async fn v39_upgrade_replaces_the_owner_count_index_preserving_data_and_store_id
         now: Timestamp(now),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(&ctx(10), board_input("v39-owner-rank")?)
@@ -14297,6 +14387,7 @@ async fn v40_upgrade_adds_the_waiting_order_index_preserving_data_and_store_id()
         now: Timestamp(now),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(&ctx(10), board_input("v40-waiting-order")?)
@@ -14311,6 +14402,7 @@ async fn v40_upgrade_adds_the_waiting_order_index_preserving_data_and_store_id()
                 now: Timestamp(11),
                 idempotency: None,
                 surface: None,
+                client_session: None,
             },
             NewAgent {
                 name: AgentName::parse("v40-waiter")?,
@@ -14504,6 +14596,7 @@ async fn v42_upgrade_adds_delivery_lanes_preserving_data_and_store_id() -> TestR
                 now: Timestamp(10),
                 idempotency: None,
                 surface: None,
+                client_session: None,
             },
             agent,
             board_core::AgentPatch {
@@ -14529,6 +14622,7 @@ async fn v42_upgrade_adds_delivery_lanes_preserving_data_and_store_id() -> TestR
                         now: Timestamp(now),
                         idempotency: None,
                         surface: None,
+                        client_session: None,
                     },
                     board_store::SendMessage {
                         recipients: vec![agent],
@@ -14685,6 +14779,7 @@ async fn v42_upgrade_adds_delivery_lanes_preserving_data_and_store_id() -> TestR
                 now: Timestamp(36),
                 idempotency: None,
                 surface: None,
+                client_session: None,
             },
             Some(vec![sent[0]]),
         )
@@ -14719,6 +14814,7 @@ async fn v42_upgrade_adds_delivery_lanes_preserving_data_and_store_id() -> TestR
                 now: Timestamp(36),
                 idempotency: None,
                 surface: None,
+                client_session: None,
             };
             store
                 .update_agent(&ctx, agent, prefs(digest_topics))
@@ -14766,6 +14862,7 @@ async fn v42_upgrade_adds_delivery_lanes_preserving_data_and_store_id() -> TestR
                     now: Timestamp(37),
                     idempotency: None,
                     surface: None,
+                    client_session: None,
                 },
                 board_store::SendMessage {
                     recipients: vec![agent],
@@ -14939,6 +15036,7 @@ async fn digest_prefs_change_moves_only_movable_rows() -> TestResult {
         now: Timestamp(now),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     store
         .update_agent(
@@ -15141,6 +15239,7 @@ async fn wiki_v43_upgrade_preserves_board_and_cursor() -> TestResult {
         now: Timestamp(1),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(
@@ -15232,6 +15331,7 @@ async fn wiki_v44_downgrade_refuses_data_events_and_keys() -> TestResult {
         now: Timestamp(1),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(
@@ -15350,6 +15450,7 @@ async fn stored_legacy_channels_remain_readable() -> TestResult {
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let sent = store
         .send_message(
@@ -15449,6 +15550,7 @@ async fn v41_upgrade_raises_the_version_for_inbox_kinds_preserving_data_and_stor
                 now: Timestamp(10),
                 idempotency: None,
                 surface: None,
+                client_session: None,
             },
             board_store::SendMessage {
                 recipients: vec![agent],
@@ -15645,6 +15747,7 @@ async fn the_38_to_37_downgrade_refuses_lvp08_data() -> TestResult {
             now: Timestamp(10),
             idempotency: None,
             surface: None,
+            client_session: None,
         };
         let board = store
             .create_board(&ctx, board_input("downgrade-guard")?)
@@ -16067,6 +16170,7 @@ async fn redaction_sweep_steps(seed: u64) -> TestResult {
         now: Timestamp(now.load(Relaxed)),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let watcher = WriteCtx {
         actor: named_actor(&store, "sweep-watcher", 31).await?,
@@ -16867,6 +16971,7 @@ async fn every_delete_kind_records_the_vacuum_marker() -> TestResult {
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(&ctx, board_input("marker")?)
@@ -16950,6 +17055,7 @@ async fn the_idle_compaction_runs_at_most_once_per_interval() -> TestResult {
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(&ctx, board_input("interval")?)
@@ -17036,6 +17142,7 @@ async fn a_compaction_on_low_disk_skips_and_keeps_the_marker() -> TestResult {
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(&ctx, board_input("low-disk")?)
@@ -17238,6 +17345,7 @@ async fn renumbered_rowids_break_no_reference() -> TestResult {
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let admin = WriteCtx {
         actor: test_actor(&store).await?,
@@ -17513,6 +17621,7 @@ async fn a_compaction_needs_twice_the_database_free() -> TestResult {
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(&ctx, board_input("headroom")?)
@@ -17590,6 +17699,7 @@ async fn no_compaction_starts_while_its_truncate_is_pending() -> TestResult {
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(&ctx, board_input("pinned")?)
@@ -17663,6 +17773,7 @@ async fn the_truncate_after_the_marker_removal_does_not_stall_the_writer() -> Te
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(&ctx, board_input("short-truncate")?)
@@ -17738,6 +17849,7 @@ async fn a_delete_is_pending_compaction_before_it_returns() -> TestResult {
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(&ctx, board_input("pending-first")?)
@@ -17806,6 +17918,7 @@ async fn a_delete_during_a_pending_truncate_keeps_its_marker() -> TestResult {
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(&ctx, board_input("busy-compaction")?)
@@ -17939,6 +18052,7 @@ async fn a_failed_compaction_truncates_keeps_the_marker_and_backs_off() -> TestR
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(&ctx, board_input("failed-vacuum")?)
@@ -18115,6 +18229,7 @@ async fn a_writer_compaction_over_its_budget_stops_and_backs_off() -> TestResult
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(&ctx, board_input("writer-budget")?)
@@ -18459,6 +18574,7 @@ async fn the_token_count_finds_stored_tokens_by_place_and_a_clean_store_has_none
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let mut input = board_input("count-clean")?;
     input.description = "a board with no token".into();
@@ -18788,6 +18904,7 @@ async fn the_token_count_makes_no_sidecar_file_and_counts_a_copy_twice() -> Test
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     store
         .create_item(
@@ -19009,6 +19126,7 @@ async fn replayed_answer_wait_checks_stored_result_on_both_replay_paths() -> Tes
         now: Timestamp(1),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let asker_agent = store
         .register_agent(
@@ -19053,6 +19171,7 @@ async fn replayed_answer_wait_checks_stored_result_on_both_replay_paths() -> Tes
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let target_ctx = WriteCtx {
         actor: ActorRef::Agent {
@@ -19062,6 +19181,7 @@ async fn replayed_answer_wait_checks_stored_result_on_both_replay_paths() -> Tes
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(
@@ -19153,6 +19273,7 @@ async fn replayed_answer_wait_checks_stored_result_on_both_replay_paths() -> Tes
             fingerprint: clean_fp.clone(),
         }),
         surface: None,
+        client_session: None,
     };
     let clean_answer = board_core::AnswerWait {
         wait: clean_wait,
@@ -19327,6 +19448,7 @@ async fn replayed_answer_wait_checks_stored_result_on_both_replay_paths() -> Tes
                 fingerprint: fp,
             }),
             surface: None,
+            client_session: None,
         };
         match reopened
             .answer_wait(
@@ -19411,6 +19533,7 @@ async fn queued_writes_check_expiry_at_the_writer_clock() -> TestResult {
         now: Timestamp(10_000),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let mut ctxs = Vec::new();
     for (name, ttl, byte) in [
@@ -19624,6 +19747,7 @@ async fn wait_pick_check_uses_writer_clock() -> TestResult {
         now: Timestamp(10_000),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let asker = store
         .register_agent(
@@ -19668,6 +19792,7 @@ async fn wait_pick_check_uses_writer_clock() -> TestResult {
         now: Timestamp(20_000),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let target_ctx = WriteCtx {
         actor: ActorRef::Agent {
@@ -19677,6 +19802,7 @@ async fn wait_pick_check_uses_writer_clock() -> TestResult {
         now: Timestamp(20_000),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(
@@ -19855,6 +19981,7 @@ async fn wait_marker_notice_is_frozen_without_the_item_title() -> TestResult {
         now: Timestamp(base_now),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let register = |name: &'static str, ttl: Option<u64>, byte: u8| {
         let admin = admin.clone();
@@ -19889,6 +20016,7 @@ async fn wait_marker_notice_is_frozen_without_the_item_title() -> TestResult {
         now: Timestamp(base_now),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let target_ctx = WriteCtx {
         actor: ActorRef::Agent {
@@ -19962,6 +20090,7 @@ async fn wait_marker_notice_is_frozen_without_the_item_title() -> TestResult {
         now: Timestamp(base_now + 60_000),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     store.expire_agents(&sweep, 10).await?;
 
@@ -20028,6 +20157,7 @@ fn marker_context(agent: &board_core::Agent, byte: u8, now: i64) -> WriteCtx {
         now: Timestamp(now),
         idempotency: None,
         surface: None,
+        client_session: None,
     }
 }
 
@@ -20043,6 +20173,7 @@ async fn marker_agent(
         now: Timestamp(now),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     Ok(store
         .register_agent(
@@ -20253,6 +20384,7 @@ async fn wait_marker_reads_only_card_and_asker() -> TestResult {
         now: Timestamp(base_now + offset),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let first = store
         .expire_agents(&sweep_at(61_000), 10)
@@ -20467,6 +20599,7 @@ async fn wait_marker_never_fails_the_sweep() -> TestResult {
         now: Timestamp(base_now + 61_000),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let swept = store
         .expire_agents(&sweep, 10)
@@ -20729,6 +20862,7 @@ async fn wait_marker_checks_each_wait_row() -> TestResult {
         now: Timestamp(base_now + 61_000),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let swept = store
         .expire_agents(&sweep, 10)

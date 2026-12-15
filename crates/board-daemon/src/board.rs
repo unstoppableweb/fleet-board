@@ -1282,6 +1282,7 @@ impl Board {
             now,
             idempotency: None,
             surface: None,
+            client_session: None,
         };
         let mut raised = HashSet::new();
         let mut guards = Vec::new();
@@ -1582,6 +1583,7 @@ impl Board {
             now: Timestamp::now(),
             idempotency,
             surface,
+            client_session: None,
         };
 
         if let Some(stored) = self.lookup(&ctx, again.is_some()).await? {
@@ -7022,6 +7024,7 @@ mod tests {
             now: Timestamp(0),
             idempotency: None,
             surface: None,
+            client_session: None,
         };
         store
             .register_agent(
@@ -7085,6 +7088,7 @@ mod tests {
             now: Timestamp(0),
             idempotency: None,
             surface: None,
+            client_session: None,
         };
         let digest = |token: &str| TokenDigest::new(Sha256::digest(token.as_bytes()).into());
         let mut ids = Vec::new();
@@ -7145,6 +7149,7 @@ mod tests {
             now: Timestamp(0),
             idempotency: None,
             surface: None,
+            client_session: None,
         };
         let digest = |token: &str| TokenDigest::new(Sha256::digest(token.as_bytes()).into());
         let agent = store
@@ -7200,6 +7205,7 @@ mod tests {
                     now: Timestamp(0),
                     idempotency: None,
                     surface: None,
+                    client_session: None,
                 },
                 NewAgent {
                     name: board_core::AgentName::parse("telemetry").unwrap(),
