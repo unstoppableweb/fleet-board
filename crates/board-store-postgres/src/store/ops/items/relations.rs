@@ -678,9 +678,14 @@ pub(in crate::store) fn mark_duplicate(
         });
     }
     for wait in &old_waits {
+        let mut from = wait.to_snapshot();
+        if old_waits.len() > 1 {
+            from.question = board_core::wait_question_preview(&from.question).0;
+            from.questions = None;
+        }
         #[rustfmt::skip]
         changes.push(ItemChange::WaitingOn {
-            from: Some(wait.to_snapshot()), to: None, comment: None, answers: None,
+            from: Some(from), to: None, comment: None, answers: None,
             reactivated: false, target_expired: false,
             clear_kind: Some(board_core::WaitClearKind::Duplicate), forced: false, reason: None,
         });
