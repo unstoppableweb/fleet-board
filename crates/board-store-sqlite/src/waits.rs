@@ -475,6 +475,8 @@ pub(crate) fn backfill_item_waits(conn: &Connection) -> Result<()> {
         };
         insert_active(conn, &row)?;
         let entry = row.to_card_entry();
+        card.wait_id = Some(row.wait_id);
+        detail.card.wait_id = card.wait_id;
         card.waits = vec![entry.clone()];
         detail.card.waits = vec![entry];
         detail.active_waits.clear();

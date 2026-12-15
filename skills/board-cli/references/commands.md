@@ -259,7 +259,7 @@ board project unsubscribe <p> [--agent A]... [--if-version V] [--if-owner A|--if
 ```
 
 `board project ask` accepts a positional plain question, `--clear [--wait WAIT_ID]` or `--reactivate [--wait WAIT_ID]`;
-the CLI limits `--questions` to tasks. The daemon also accepts structured project waits and answers. Use `board task ask` for a structured wait
+the CLI limits `--questions` to tasks. The daemon accepts structured project waits and answers only with SQLite. Use `board task ask` for a structured wait
 and `board task answer` to submit structured answers. The CLI always sends a
 wait id; direct `answer_wait` RPC calls require `wait` from the item
 (omission is `invalid_request`).

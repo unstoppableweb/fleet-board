@@ -2032,7 +2032,7 @@ fn mark_duplicate(
         crate::waits::mark_ended(
             m.conn,
             wait,
-            "forced",
+            "cleared",
             m.ctx.now,
             m.ctx.actor.id(),
             None,
@@ -9555,6 +9555,7 @@ fn clear_waiting(
         item_member(m, item.card.board_id)?;
     }
     let active = crate::waits::active_for_item(m.conn, id)?;
+    let require_force = matches!(mode, WaitMode::Multiple) || active.len() > 1;
 
     let target = if let Some(wid) = clear.wait {
         let matched = active.into_iter().find(|w| {
@@ -9607,12 +9608,7 @@ fn clear_waiting(
     let actor_id = m.ctx.actor.id();
     let is_recipient = actor_id == Some(target.agent_id);
     let is_asker = target.asker_id.is_some() && actor_id == target.asker_id;
-    if matches!(mode, WaitMode::Multiple)
-        && !is_recipient
-        && !is_asker
-        && !is_local_admin
-        && !clear.force
-    {
+    if require_force && !is_recipient && !is_asker && !is_local_admin && !clear.force {
         return Err(StoreError::Forbidden(
             board_store::ForbiddenReason::WaitClearRequiresForce {
                 wait_id: target.wait_id,

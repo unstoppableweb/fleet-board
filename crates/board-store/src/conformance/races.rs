@@ -2317,6 +2317,41 @@ pub async fn wait_identity_contract(store: Arc<dyn Store>) -> Result {
         wait_change(&second.events),
         Some((Some(first_wait), Some(second_wait), Some(asker_id)))
     );
+    let event = second
+        .events
+        .iter()
+        .find(|event| matches!(event.body, EventBody::ItemUpdated { .. }))
+        .ok_or_else(|| StoreError::Internal("missing replacement".into()))?;
+    let mut recipients = [target, other];
+    recipients.sort_unstable();
+    let notices = board_core::notifications(board_core::NotificationChange {
+        event: &event.body,
+        board: &store.get_board(board).await?.value.board.summary(),
+        related_board_slug: None,
+        duplicate_canonical: None,
+        duplicate_canonical_owner: None,
+        before: None,
+        after: None,
+        members: &[],
+        active_agents: &recipients,
+        thread_participants: &[],
+        reaction_recipient: None,
+        actor: event.actor,
+        actor_name: &event.actor_name,
+        notify_self: false,
+        seq: event.seq,
+        counterpart_hidden: false,
+    });
+    assert_eq!(notices.len(), 2);
+    for (agent, wait, subject) in [
+        (target, first_wait, "No longer waiting on you"),
+        (other, second_wait, "Waiting on you"),
+    ] {
+        assert!(notices.iter().any(|notice| notice.recipient == agent
+            && notice.reference.wait == Some(wait)
+            && notice.topic == board_core::Topic::WaitingOn
+            && notice.subject.as_str().ends_with(subject)));
+    }
     // A clear of the replaced wait is refused and writes nothing.
     let head = store.head().await?;
     assert!(

@@ -21160,11 +21160,12 @@ async fn item_waits_upgrade_preserves_waits_store_id_and_history() -> TestResult
 
     let d_plain = upgraded.get_item(task_plain.id).await?.value;
     assert_eq!(d_plain.card.version, w_plain.version);
-    assert_eq!(
-        d_plain.card.wait_id, None,
-        "pre-identity card.wait_id stays absent"
-    );
     assert_eq!(d_plain.card.waits.len(), 1);
+    let plain = Some(d_plain.card.waits[0].wait_id);
+    let read = upgraded.get_wait(task_plain.id).await?;
+    assert_eq!(read.cursor, head);
+    assert_eq!(read.wait.map(|view| view.wait_id), plain);
+    assert_eq!(d_plain.card.wait_id, plain);
     assert_eq!(d_plain.active_waits.len(), 1);
     assert_eq!(
         d_plain.card.waits[0].wait_id,
@@ -21197,6 +21198,7 @@ async fn item_waits_upgrade_preserves_waits_store_id_and_history() -> TestResult
         .await?;
     let found_ids: Vec<_> = found.items.iter().map(|c| c.id).collect();
     assert_eq!(found_ids, vec![task_struct.id, task_plain.id, proj.id]);
+    assert_eq!(found.items[1].wait_id, plain);
 
     let added = upgraded
         .set_waiting_with_replace(
@@ -21223,7 +21225,6 @@ async fn item_waits_upgrade_preserves_waits_store_id_and_history() -> TestResult
     let target = ctx(recipient, 43);
     upgraded.join_board(&reader, dest).await?;
     upgraded.join_board(&target, dest).await?;
-    let plain = Some(d_plain.card.waits[0].wait_id);
     let structured = task_struct.id;
     for (item, wait) in [
         (task_plain.id, plain),
