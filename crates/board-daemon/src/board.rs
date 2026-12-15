@@ -3560,9 +3560,6 @@ impl Board {
                 value(&page)
             }
             RequestBody::FindItems(params) => {
-                if params.sort == board_core::ItemSort::Waiting {
-                    return Err(ApiError::invalid_request("sort waiting is not supported"));
-                }
                 let member = self.hosted_read_member(&ctx.actor);
                 let active_before = stale_cutoff(ctx.now, params.stale_for_secs)?;
                 let selector = match (params.pull_request.as_deref(), params.repo.as_deref()) {
@@ -4307,6 +4304,7 @@ impl Board {
                                 if_owner: params.if_owner.map(|owner| owner.map(|owner| owner.id)),
                             },
                             mentions_members_only: params.mentions_members_only,
+                            clear_wait: None,
                         },
                     )
                     .await

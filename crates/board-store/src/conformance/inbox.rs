@@ -2856,14 +2856,35 @@ pub async fn waiting_on_contract(store: Arc<dyn Store>) -> CaseResult {
     let w1_new = replaced.waits[1].wait_id;
     assert_ne!(w1_new, w1);
 
+    let head = store.head().await?;
+    let targeted = |wait| crate::CommentOptions {
+        clear_wait: Some(wait),
+        ..crate::CommentOptions::default()
+    };
+    for (wait, expected) in [
+        (w1, StoreError::Conflict(ConflictReason::WaitCleared)),
+        (
+            w2,
+            StoreError::Forbidden(crate::ForbiddenReason::WaitTargetOnly),
+        ),
+    ] {
+        let result = store
+            .add_comment_with_options(
+                &target,
+                item.id,
+                CommentBody::parse("Question reference")?,
+                targeted(wait),
+            )
+            .await;
+        assert_eq!(result.err(), Some(expected));
+        assert_eq!(store.head().await?, head);
+    }
     store
-        .add_comment(
+        .add_comment_with_options(
             &replacement_target,
             item.id,
             CommentBody::parse("Clarifying the question")?,
-            CommentKind::Comment,
-            None,
-            Precondition::default(),
+            targeted(w2),
         )
         .await?;
     let after_targeted = store.get_item(item.id).await?.value;
@@ -2871,8 +2892,34 @@ pub async fn waiting_on_contract(store: Arc<dyn Store>) -> CaseResult {
     assert_eq!(after_targeted.active_waits[0].wait_id, w1_new);
 
     store
-        .set_waiting(&asker, project.id, ask.clone(), pre)
+        .set_waiting(&at(&asker, 900), project.id, ask.clone(), pre)
         .await?;
+    let mut query = crate::FindItemsQuery::from_search(crate::ItemSearch {
+        waiting_on: Some(target_id),
+        ..crate::ItemSearch::default()
+    });
+    query.sort = board_core::ItemSort::Waiting;
+    let ordered = store
+        .find_items(query.clone(), PageRequest::new(Some(1), None)?)
+        .await?;
+    assert_eq!(ordered.items.len(), 1);
+    assert_eq!(ordered.items[0].id, project.id);
+    let page2 = store
+        .find_items(query.clone(), PageRequest::new(Some(1), ordered.next)?)
+        .await?;
+    assert_eq!(page2.items.len(), 1);
+    assert_eq!(page2.items[0].id, item.id);
+    let activity = page2.items[0]
+        .owner_active_at
+        .ok_or_else(|| StoreError::Internal("missing activity".into()))?;
+    let page = PageRequest::new(None, None)?;
+    query.active_before = Some(activity);
+    assert_eq!(
+        store.find_items(query.clone(), page.clone()).await?.items,
+        []
+    );
+    query.active_before = Some(Timestamp(activity.0 + 1));
+    assert_eq!(store.find_items(query, page).await?.items, page2.items);
 
     store
         .clear_waiting(&owner, item.id, Some(w1_new), pre)

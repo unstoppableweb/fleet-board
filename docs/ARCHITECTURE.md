@@ -747,7 +747,8 @@ again by it (maintainer decision 6).
   pull-request selectors (§3 "Pull-request references") and the owner-liveness
   filters (`stale_for_secs`, `owner_state`); every criterion given must hold.
   `waiting_on` uses `item_waits_active_agent_since` and returns each item
-  once. `find_items` rejects `sort: "waiting"`.
+  once. On SQLite, `find_items` with `sort: "waiting"` requires `waiting_on`
+  and pages by the recipient's active wait start time and item ID.
   The CLI's `task find --mine` is `find_items { owner: <caller> }` without a
   board (N2). Fields are
   indexed by `(key, value)` and links by `(kind, target)`, so each lookup
@@ -973,7 +974,8 @@ search per end (the primary key `(kind, a, b)`, then the reverse index
   root does not issue a fresh mention notice. An explicit mention outside
   that copied quotation still does.
   A comment clears a wait automatically only for a single active wait
-  addressed to the commenter on the item.
+  addressed to the commenter on the item. On SQLite, the store option
+  `clear_wait` requires that exact active wait ID in the same transaction.
 - **Comment edits** (`comment.edit`). Only the
   comment's author edits it, agents and humans alike. Nobody edits words in
   another author's name: a board admin and the local administrator get
