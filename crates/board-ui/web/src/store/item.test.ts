@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { createRoot } from "solid-js";
 import type { Attachment, Comment, Cursor, EventEnvelope, ItemCard, ItemDetail, MethodName, Paged, Rpc, UploadMeta } from "../api/types";
 import { ApiError } from "../api/client";
 import { ItemStore, MAX_EARLY } from "./item";
@@ -266,6 +267,36 @@ describe("task reference access and ordering", () => {
     expect(mount(true).count).toBe(200);
     initial();
     refs.dispose();
+  });
+
+  it("checks project tab visibility without checkVisibility", async () => {
+    const { render } = await import("../views/TaskRefChips");
+    let visible = false;
+    class Paragraph {
+      isConnected = true;
+      append() {}
+      getClientRects() { return visible ? [{}] : []; }
+    }
+    vi.stubGlobal("Element", Paragraph);
+    vi.stubGlobal("HTMLAnchorElement", class {});
+    vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} });
+    vi.stubGlobal("document", { createElement: () => new Paragraph(), createTextNode: String });
+    vi.mocked(requestAnimationFrame).mockImplementation((check) => { check(0); return 1; });
+    const subscribe = vi.fn(() => vi.fn());
+    const scope = {
+      controller: { store: { card: { kind: "project" }, subscribe } },
+      props: { membershipFailed: true, onReload: () => vi.fn() },
+      blocked: () => true,
+    } as unknown as Parameters<typeof render>[0];
+    createRoot((dispose) => {
+      const initial = render(scope, current, undefined, undefined);
+      const hidden = render(scope, current, undefined, initial);
+      expect(subscribe).not.toHaveBeenCalled();
+      visible = true;
+      render(scope, current, undefined, hidden);
+      expect(subscribe).toHaveBeenCalledTimes(1);
+      dispose();
+    });
   });
 
   it("updates a mounted comment when the description returns link slots", async () => {

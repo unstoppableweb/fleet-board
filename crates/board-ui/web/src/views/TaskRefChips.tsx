@@ -100,10 +100,14 @@ function keepFocus(previous: Node[] | undefined, nodes: Node[]): void {
   });
 }
 
+function isVisible(element: Element): boolean {
+  return element.checkVisibility?.() ?? !!element.getClientRects().length;
+}
+
 export function render(scope: TaskRefScope, text: string, mentions: MarkdownMentions | undefined, previous: Node[] | undefined): Node[] {
   const blocks = parseMarkdown(text, mentions?.spans, mentions?.label);
   const project = scope.controller.store.card?.kind === "project";
-  const visible = !project || (previous?.[0] instanceof Element && previous[0].checkVisibility());
+  const visible = !project || (previous?.[0] instanceof Element && isVisible(previous[0]));
   const pass = taskRefPass(blocks, (chip) => {
     const { item, ref, title, text } = chip;
     const board = item.board_id === scope.props.boardId && !scope.props.addressBoard ? item.board_slug : item.board_id;
@@ -131,7 +135,7 @@ export function render(scope: TaskRefScope, text: string, mentions: MarkdownMent
   const first = nodes[0];
   if (project && first instanceof Element) {
     const check = () => {
-      if (first.isConnected && first.checkVisibility() !== visible) refresh();
+      if (first.isConnected && isVisible(first) !== visible) refresh();
     };
     const observer = new ResizeObserver(() => requestAnimationFrame(check));
     observer.observe(first);
