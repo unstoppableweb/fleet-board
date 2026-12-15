@@ -3414,6 +3414,7 @@ async fn a_standalone_attachment_delete_erases_its_exclusive_file() -> TestResul
                 now: Timestamp::now(),
                 idempotency: None,
                 surface: None,
+                client_session: None,
             },
             later.attachment.id,
             None,
