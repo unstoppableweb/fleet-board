@@ -28,6 +28,7 @@ import { MentionField, type MentionDirectory } from "./MentionField";
 import { countEdits, registerDraft } from "../navGuard";
 import { labelColor } from "./properties/model";
 import "./panelStyles";
+import "./sidePanelStyles";
 import "../styles/properties.css";
 
 export interface CreateItemFormProps {

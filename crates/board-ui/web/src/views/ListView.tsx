@@ -60,13 +60,7 @@ export default function ListView(props: {
   });
 
   const groups = mapArray(props.statuses, (status) => {
-    const rowOrder = createMemo((): RowOrder => {
-      ctx.view.column(status.id);
-      if (ctx.filtering() || ctx.sortedByActivity()) {
-        for (const id of ctx.store.columnIds(status.id)) ctx.view.card(id);
-      }
-      return { rows: ctx.ids(status.id) };
-    });
+    const rowOrder = createMemo((): RowOrder => ({ rows: ctx.ids(status.id) }));
     return {
       id: status.id,
       name: status.name,
