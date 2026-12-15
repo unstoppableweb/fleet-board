@@ -4364,6 +4364,12 @@ One database file `$BOARD_HOME/board.db`.
   forced closure or replacement, or recover expiry on an ended wait. The
   step refuses those ends. It also refuses active or cleared structured
   project waits because schema 45 cannot answer them after reactivation.
+
+  The card, item detail and item columns must agree with the active wait.
+  Schema 45 keeps the events, not the expiry flag. The next upgrade must
+  recover that flag from the newest `waiting_on` change. An expiry marker
+  without the assigned wait ID or a later change for another recipient
+  can prevent recovery. In that case the step refuses the downgrade.
   A refusal changes nothing. Rehearse the procedure on a copy.
 
   ```sql
@@ -4418,11 +4424,40 @@ One database file `$BOARD_HOME/board.db`.
           OR outcome IS NOT coalesce(json_extract(w.data,'$.clear_kind'),CASE
             WHEN w.state='answered' THEN 'answered' WHEN w.ended_comment IS NOT NULL THEN 'commented' ELSE 'cleared' END)
           OR (outcome='answered')<>(w.state='answered')));
+  CREATE TEMP TABLE downgrade_active_guard (
+    projected INTEGER NOT NULL CONSTRAINT "active wait projections must match" CHECK (projected=1),
+    expiry INTEGER NOT NULL CONSTRAINT "the upgrade must reproduce active wait expiry" CHECK (expiry=1));
+  WITH copies AS (SELECT id,card AS body FROM items UNION ALL SELECT id,data FROM items)
+  INSERT INTO downgrade_active_guard SELECT
+    NOT EXISTS (SELECT 1 FROM item_waits w WHERE w.state='active' AND NOT EXISTS (
+      SELECT 1 FROM items i WHERE i.id=w.item_id AND i.board_id=w.board_id AND i.number=w.item_number))
+    AND NOT EXISTS (SELECT 1 FROM items i LEFT JOIN item_waits w ON w.item_id=i.id AND w.state='active'
+      WHERE i.waiting_on IS NOT w.agent_id OR i.waiting_by IS NOT w.asker_id
+        OR i.waiting_question IS NOT w.question OR i.waiting_since IS NOT w.since)
+    AND NOT EXISTS (SELECT 1 FROM copies p LEFT JOIN item_waits w ON w.item_id=p.id AND w.state='active'
+      WHERE json_extract(body,'$.wait_id') IS NOT w.wait_id
+        OR json_extract(body,'$.waiting_on') IS NOT json_extract(w.data,'$.agent')
+        OR json_extract(body,'$.waiting_by') IS NOT json_extract(w.data,'$.asker')
+        OR json_extract(body,'$.waiting_on.id') IS NOT w.agent_id
+        OR json_extract(body,'$.waiting_by.id') IS NOT w.asker_id
+        OR json_extract(body,'$.waiting_question') IS NOT w.question
+        OR json_extract(body,'$.waiting_questions') IS NOT json_extract(w.data,'$.questions')
+        OR json_extract(body,'$.waiting_since') IS NOT w.since
+        OR (w.wait_id IS NOT NULL AND (json_extract(body,'$.id') IS NOT w.item_id
+          OR json_extract(body,'$.board_id') IS NOT w.board_id OR json_extract(body,'$.number') IS NOT w.item_number))),
+    NOT EXISTS (SELECT 1 FROM item_waits w WHERE w.state='active' AND w.target_expired IS NOT coalesce((
+      SELECT json_extract(c.value,'$.target_expired')=1 AND json_extract(c.value,'$.to.wait_id') IS w.wait_id
+        AND json_extract(c.value,'$.to.agent.id')=w.agent_id AND json_extract(c.value,'$.to.asker.id') IS w.asker_id
+        AND json_extract(c.value,'$.to.question')=w.question
+      FROM events e CROSS JOIN json_each(e.data,'$.changes') c
+      WHERE e.item_id=w.item_id AND e.kind IN ('item_updated','item_moved','item_released')
+        AND json_extract(c.value,'$.field')='waiting_on' ORDER BY e.seq DESC,c.key LIMIT 1),0));
   DELETE FROM item_waits WHERE state!='active';
   UPDATE items SET card=json_remove(card,'$.waits'), data=json_remove(data,'$.waits')
     WHERE json_extract(card,'$.waits') IS NOT NULL OR json_extract(data,'$.waits') IS NOT NULL;
   DROP TABLE item_waits;
   PRAGMA user_version=45;
+  DROP TABLE downgrade_active_guard;
   DROP TABLE downgrade_waits_guard;
   DROP TABLE downgrade_version_guard;
   COMMIT;

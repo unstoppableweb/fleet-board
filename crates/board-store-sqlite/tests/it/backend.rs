@@ -15253,6 +15253,45 @@ fn assert_wait_refusal(path: &std::path::Path, guard: &str, version: i64) -> Tes
     Ok(())
 }
 
+fn check_active_wait_guards(source: &std::path::Path) -> TestResult {
+    let projected = "active wait projections must match";
+    let expiry = "the upgrade must reproduce active wait expiry";
+    let original = Connection::open(source)?;
+    for (index, (setup, guard)) in [
+        ("UPDATE items SET card=json_remove(card,'$.wait_id')", projected),
+        ("UPDATE items SET data=json_remove(data,'$.waiting_questions')", projected),
+        ("UPDATE items SET data=json_set(data,'$.wait_id','other')", projected),
+        ("UPDATE items SET card=json_remove(card,'$.waiting_on')", projected),
+        ("UPDATE items SET data=json_remove(data,'$.waiting_by')", projected),
+        ("UPDATE items SET card=json_set(card,'$.waiting_question','other')", projected),
+        ("UPDATE items SET data=json_set(data,'$.waiting_since',0)", projected),
+        ("UPDATE items SET waiting_on=waiting_by", projected),
+        ("UPDATE items SET waiting_by=NULL", projected),
+        ("UPDATE items SET waiting_question=NULL", projected),
+        ("UPDATE items SET waiting_since=0", projected),
+        ("DELETE FROM item_waits WHERE target_expired=0", projected),
+        ("UPDATE item_waits SET target_expired=0 WHERE target_expired=1", expiry),
+        (
+            "INSERT INTO events(tag,at,board_id,item_id,actor_name,kind,data) \
+             SELECT tag,at+1,board_id,item_id,actor_name,kind,json_set(\
+             json_remove(data,'$.changes[0].target_expired','$.changes[0].from'),\
+             '$.changes[0].to.agent.id',json_extract(data,'$.changes[0].to.asker.id'),\
+             '$.changes[0].to.wait_id',(SELECT wait_id FROM item_waits WHERE target_expired=0 LIMIT 1)) \
+             FROM events WHERE json_extract(data,'$.changes[0].target_expired')=1",
+            expiry,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let path = source.with_extension(format!("active-{index}.db"));
+        original.execute("VACUUM INTO ?", [path.to_str().ok_or("fixture path")?])?;
+        assert!(Connection::open(&path)?.execute(setup, [])? > 0);
+        assert_wait_refusal(&path, guard, 46)?;
+    }
+    Ok(())
+}
+
 fn check_wait_downgrade_guards(source: &std::path::Path) -> TestResult {
     let ended = "schema 45 must reproduce each ended wait";
     let single = "items must have at most one wait";
@@ -21252,6 +21291,29 @@ async fn item_waits_upgrade_preserves_waits_store_id_and_history() -> TestResult
     )?;
     assert_eq!(markers, 1);
 
+    let legacy = dir.path().join("expiry-without-id.db");
+    fixture.execute("VACUUM INTO ?", [legacy.to_str().ok_or("fixture path")?])?;
+    Connection::open(&legacy)?.execute_batch(
+        "UPDATE items SET card=json_remove(card,'$.wait_id'),data=json_remove(data,'$.wait_id') WHERE kind='project';
+         UPDATE events SET data=json_remove(data,'$.changes[0].from.wait_id','$.changes[0].to.wait_id')
+         WHERE json_extract(data,'$.changes[0].target_expired')=1",
+    )?;
+    let migrated = SqliteStore::open(&legacy)?;
+    let expired = migrated
+        .get_wait(proj.id)
+        .await?
+        .wait
+        .ok_or("expired project wait")?;
+    assert!(expired.target_expired);
+    let expiry_copy = dir.path().join("expiry-copy.db");
+    migrated.backup(&expiry_copy).await?;
+    migrated.close().await?;
+    assert_wait_refusal(
+        &expiry_copy,
+        "the upgrade must reproduce active wait expiry",
+        46,
+    )?;
+
     let mut sources = Vec::new();
     for card in [&w_struct, &w_plain, &w_proj] {
         let json: String = fixture.query_row(
@@ -21401,6 +21463,7 @@ async fn item_waits_upgrade_preserves_waits_store_id_and_history() -> TestResult
     };
     let answer_path = dir.path().join("answer.db");
     upgraded.backup(&answer_path).await?;
+    check_active_wait_guards(&answer_path)?;
     let answers = SqliteStore::open(&answer_path)?;
     let written = answers
         .answer_wait(
@@ -21486,8 +21549,10 @@ async fn item_waits_upgrade_preserves_waits_store_id_and_history() -> TestResult
             Precondition::default(),
         )
         .await?;
+    let project_copy = dir.path().join("project-copy.db");
+    projects.backup(&project_copy).await?;
     projects.close().await?;
-    assert_wait_refusal(&answer_path, "structured project waits must be absent", 46)?;
+    assert_wait_refusal(&project_copy, "structured project waits must be absent", 46)?;
     for (item, wait) in [(task_plain.id, plain), (structured, w_struct.wait_id)] {
         upgraded
             .clear_waiting(&target, item, wait, Precondition::default())
