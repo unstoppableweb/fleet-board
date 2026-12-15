@@ -205,6 +205,15 @@ describe("task reference redaction", () => {
     }
   });
 
+  it("keeps a link after 44000 bytes of escaped hashes", () => {
+    const source = "\\#".repeat(22_000) + " web\\#4 [end](https://example.org)";
+    for (const nodes of [render(source).nodes, resolved(source, "Title").nodes]) {
+      expect(find(nodes, "a").length, "keep the final Markdown link").toBe(1);
+      expect(textOf(nodes)).toBe("#".repeat(22_000) + " web#4 end");
+      expect(nodes[0]?.children).toHaveLength(2);
+    }
+  });
+
   it("keeps one text leaf for 11000 unresolved references", () => {
     const source = "web#4 ".repeat(11_000) + "last words";
     const blocks = parseMarkdown(source);

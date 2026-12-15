@@ -113,6 +113,24 @@ describe("task reference access and ordering", () => {
   const alias = "old#2";
   const row = { ref: current, item: { ...card(1), board_slug: "web", status_category: "active" } };
 
+  it("keeps the hosted link during a routine refresh", async () => {
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    const { rpc } = fakeRpc({ resolve_items: (_, call) => page([row], call) });
+    const refs = new TaskRefs(rpc, store, vi.fn());
+    const changed = vi.fn();
+    refs.watch([current], changed);
+    await refs.flush();
+    await vi.advanceTimersByTimeAsync(30_000);
+    refs.refresh();
+    await vi.advanceTimersByTimeAsync(50);
+    expect(refs.get(current), "keep the link until the second answer").toBeDefined();
+    await refs.flush();
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(refs.get(current)).toBeDefined();
+    expect(changed).toHaveBeenCalledTimes(1);
+    refs.dispose();
+  });
+
   it("expires a hosted link while its refresh waits for another batch", async () => {
     vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
     let finish!: (value: unknown) => void;
@@ -125,7 +143,7 @@ describe("task reference access and ordering", () => {
     local.watch([current], vi.fn());
     await refs.flush();
     await local.flush();
-    await vi.advanceTimersByTimeAsync(29_999);
+    await vi.advanceTimersByTimeAsync(44_999);
     expect(refs.get(current)).toBeDefined();
     const other = vi.fn();
     refs.watch([alias], other);
@@ -192,6 +210,45 @@ describe("task reference access and ordering", () => {
     expect(calls).toHaveLength(1);
     refs.applyEvent(event(12, "board_updated", { fields: ["name", "aliases"] }, { item: undefined }));
     expect(refs.get(current)).toBeUndefined();
+    refs.dispose();
+  });
+
+  it("updates a mounted comment when the description returns link slots", async () => {
+    const { rpc } = fakeRpc({ resolve_items: () => page([row], 10) });
+    const refs = new TaskRefs(rpc, store, vi.fn());
+    const description = refs.watch([current], vi.fn(), 200);
+    await refs.flush();
+    const comment = vi.fn();
+    const pass = taskRefPass(parseMarkdown(current));
+    const chips = pass.compose((ref) => refs.get(ref), undefined, 0);
+    const close = refs.watch(pass.refs, comment, chips.size, pass.limited);
+    const other = vi.fn();
+    refs.watch([current], other);
+    description();
+    await settle();
+    expect(comment, "notify the comment about free slots").toHaveBeenCalledTimes(1);
+    expect(other).not.toHaveBeenCalled();
+    expect(refs.available).toBe(200);
+    const updated = taskRefPass(parseMarkdown(current));
+    expect(updated.compose((ref) => refs.get(ref), undefined, refs.available).size).toBe(1);
+    close();
+    refs.dispose();
+  });
+
+  it("admits a mounted reference after 4000 earlier references leave", async () => {
+    const { rpc, calls } = fakeRpc({ resolve_items: () => page([row], 10) });
+    const refs = new TaskRefs(rpc, store, vi.fn());
+    const first = refs.watch(Array.from({ length: 2000 }, (_, index) => `one#${index + 1}`), vi.fn());
+    const second = refs.watch(Array.from({ length: 2000 }, (_, index) => `two#${index + 1}`), vi.fn());
+    const changed = vi.fn();
+    refs.watch([current], changed);
+    second();
+    first();
+    await settle();
+    await refs.flush();
+    expect(calls[0]?.params.refs, "read the last mounted reference").toEqual([current]);
+    expect(refs.get(current)).toBeDefined();
+    expect(changed).toHaveBeenCalledTimes(1);
     refs.dispose();
   });
 

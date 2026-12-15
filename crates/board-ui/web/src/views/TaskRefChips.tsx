@@ -3,9 +3,9 @@ import { allowsBoardSelfJoin } from "../features";
 import { parseMarkdown, redactText } from "../markdown";
 import { blocksDom, MAX_RENDER_NODES, type MarkdownMentions } from "../markdownDom";
 import { itemHash } from "../route";
-import { TaskRefs } from "../store/taskRefs";
+import { REFRESH_MS, TaskRefs } from "../store/taskRefs";
 import { CHIP_NODES, taskRefPass } from "../taskRefPass";
-import { Chip } from "../ui/Chip";
+import { StaticChip } from "../ui/StaticChip";
 import { StatusGlyph } from "../ui/StatusGlyph";
 import type { TaskRefScope } from "./ItemPanel";
 import "../styles/task-refs.css";
@@ -42,7 +42,7 @@ function bind(scope: TaskRefScope): Binding {
         if (document.visibilityState !== "hidden") refs.refresh();
       };
       onCleanup(props.tap((event) => refs.applyEvent(event, props.self)));
-      const timer = setInterval(refresh, 30_000);
+      const timer = setInterval(refresh, REFRESH_MS);
       window.addEventListener("focus", refresh);
       document.addEventListener("visibilitychange", refresh);
       onCleanup(() => {
@@ -57,16 +57,11 @@ function bind(scope: TaskRefScope): Binding {
   }, null);
 }
 
-function watch(scope: TaskRefScope, refs: string[]): TaskRefs | undefined {
+function panel(scope: TaskRefScope): TaskRefs | undefined {
   const binding = panels.get(scope) ?? bind(scope);
   panels.set(scope, binding);
   binding.documents++;
-  const store = binding.current();
-  const [revision, update] = createSignal(0, { equals: false });
-  const release = store?.watch(refs, () => update(0));
-  revision();
   onCleanup(() => {
-    release?.();
     if (--binding.documents === 0) queueMicrotask(() => {
       if (binding.documents === 0) {
         panels.delete(scope);
@@ -74,31 +69,41 @@ function watch(scope: TaskRefScope, refs: string[]): TaskRefs | undefined {
       }
     });
   });
-  return store;
+  return binding.current();
 }
 
 function links(nodes: Node[]): HTMLAnchorElement[] {
   return nodes.flatMap((node) => node instanceof Element ? [...node.querySelectorAll("a")] : []);
 }
 
+const resume = new WeakMap<Node[], { key: string; index: number; row: HTMLElement | null }>();
+const keyOf = (link: HTMLAnchorElement) => keys.get(link) ?? link.href;
+
 function keepFocus(previous: Node[] | undefined, nodes: Node[]): void {
+  if (!previous) return;
   const active = document.activeElement;
-  if (!(active instanceof HTMLAnchorElement) || !previous?.some((node) => node.contains(active))) return;
-  const key = keys.get(active);
-  const same = (link: HTMLAnchorElement) => key ? keys.get(link) === key : link.href === active.href;
-  const before = links(previous);
-  const after = links(nodes);
-  const next = after.filter(same)[before.filter(same).indexOf(active)] ?? after[Math.min(before.indexOf(active), after.length - 1)];
-  const row = active.closest<HTMLElement>("[tabindex]");
+  let saved = resume.get(previous);
+  if (active instanceof HTMLAnchorElement && previous.some((node) => node.contains(active))) {
+    const key = keyOf(active);
+    const index = links(previous).filter((link) => keyOf(link) === key).indexOf(active);
+    saved = { key, index, row: active.closest<HTMLElement>("[tabindex]") };
+  } else if (!saved || active !== saved.row) return;
+  const { key, index, row } = saved;
+  const next = links(nodes).filter((link) => keyOf(link) === key)[index];
+  if (!next && row) {
+    const bookmark = saved;
+    resume.set(nodes, bookmark);
+    if (active !== row) row.addEventListener("blur", () => { bookmark.row = null; }, { once: true });
+  }
   queueMicrotask(() => {
-    if (!active.isConnected && document.activeElement === document.body) (next ?? row)?.focus({ preventScroll: true });
+    if (document.activeElement === (active === row ? row : document.body)) (next ?? row)?.focus({ preventScroll: true });
   });
 }
 
 export function render(scope: TaskRefScope, text: string, mentions: MarkdownMentions | undefined, previous: Node[] | undefined): Node[] {
   const blocks = parseMarkdown(text, mentions?.spans, mentions?.label);
   const pass = taskRefPass(blocks);
-  const store = pass.refs.length ? watch(scope, pass.refs) : undefined;
+  const store = pass.refs.length ? panel(scope) : undefined;
   const chips = store && pass.compose((ref) => store.get(ref), mentions?.label, store.available);
   let used = 0;
   const nodes = blocksDom<Node>(blocks, document, mentions, {
@@ -115,18 +120,19 @@ export function render(scope: TaskRefScope, text: string, mentions: MarkdownMent
         ? category.charAt(0).toUpperCase() + category.slice(1) : "Unknown status";
       const link = (
         <a class="md-ref-chip" href={itemHash(board, item.kind, item.number)} aria-label={redactText(`${ref}, ${status}: ${title}`)}>
-          <Chip label={chip.text} icon={() => <StatusGlyph category={category} />}>
+          <StaticChip label={chip.text} icon={() => <StatusGlyph category={category} />}>
             <span class="md-ref-id">{ref}</span>{" "}<span>{title}</span>
-          </Chip>
+          </StaticChip>
         </a>
       ) as HTMLAnchorElement;
       keys.set(link, chip.key);
       return link;
     },
   });
-  if (store && used) {
-    store.available -= used;
-    onCleanup(() => { store.available += used; });
+  if (store) {
+    const [revision, update] = createSignal(0, { equals: false });
+    onCleanup(store.watch(pass.refs, () => update(0), used, pass.limited && used === chips?.size));
+    revision();
   }
   keepFocus(previous, nodes);
   return nodes;

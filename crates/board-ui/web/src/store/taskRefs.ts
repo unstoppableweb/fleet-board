@@ -4,8 +4,10 @@ import { cursorSeq, cursorStoreId, kindOfId, type EventEnvelope, type ResolvedRe
 type Item = ResolvedRef["item"];
 type Listener = () => void;
 const READ_MS = 10_000;
-const HOSTED_FRESH_MS = 30_000;
+export const REFRESH_MS = 30_000;
+const HOSTED_FRESH_MS = 45_000;
 const MAX_ENTRIES = 2000;
+const MAX_WAITING_DOCUMENTS = 4000;
 const MAX_PANEL_CHIPS = 200;
 
 interface Entry {
@@ -29,7 +31,8 @@ function valid(item: Item): boolean {
 export class TaskRefs {
   available = MAX_PANEL_CHIPS;
   private entries = new Map<string, Entry>();
-  private waiting = new Map<string, Entry>();
+  private waiting = new Set<Listener>();
+  private limited = new Set<Listener>();
   private byId = new Map<string, Set<Entry>>();
   private pending = new Set<Entry>();
   private frame?: number;
@@ -44,34 +47,50 @@ export class TaskRefs {
     if (entry?.item && entry.until > Date.now()) return entry.item;
   }
 
-  private find(ref: string): Entry | undefined {
-    return this.entries.get(ref) ?? this.waiting.get(ref);
-  }
-
-  watch(refs: string[], changed: Listener): Listener {
+  watch(refs: string[], changed: Listener, used = 0, limited = false): Listener {
+    this.available -= used;
+    if (limited) this.limited.add(changed);
     const active: Entry[] = [];
-    for (const ref of refs) {
-      let entry = this.find(ref);
-      if (!entry) {
-        if (this.entries.size + this.waiting.size >= 2 * MAX_ENTRIES) continue;
-        entry = { ref, listeners: new Set(), seq: -1, minimum: 0, until: Infinity };
-        this.waiting.set(ref, entry);
-      }
-      entry.listeners.add(changed);
-      active.push(entry);
-    }
+    const admit = () => {
+      refs = refs.filter((ref) => {
+        let entry = this.entries.get(ref);
+        if (!entry) {
+          if (this.entries.size >= MAX_ENTRIES) return true;
+          entry = { ref, listeners: new Set(), seq: -1, minimum: 0, until: Infinity };
+          this.entries.set(ref, entry);
+          this.pending.add(entry);
+        }
+        entry.listeners.add(changed);
+        active.push(entry);
+        return false;
+      });
+      if (!refs.length) this.waiting.delete(admit);
+    };
+    admit();
+    if (refs.length && this.waiting.size < MAX_WAITING_DOCUMENTS) this.waiting.add(admit);
     this.schedule();
     return () => {
+      this.available += used;
+      this.limited.delete(changed);
+      this.waiting.delete(admit);
       for (const entry of active) entry.listeners.delete(changed);
       queueMicrotask(() => {
+        let freed = false;
         for (const entry of active) {
-          if (entry.listeners.size || this.find(entry.ref) !== entry) continue;
-          this.waiting.delete(entry.ref);
+          if (entry.listeners.size || this.entries.get(entry.ref) !== entry) continue;
           this.entries.delete(entry.ref);
           this.pending.delete(entry);
           this.set(entry, undefined, new Set());
+          freed = true;
         }
+        if (freed) this.waiting.forEach((retry) => retry());
         this.schedule();
+        if (used && this.available) {
+          for (const notify of [...this.limited]) {
+            if (!this.available) break;
+            notify();
+          }
+        }
       });
     };
   }
@@ -150,12 +169,6 @@ export class TaskRefs {
   }
 
   private schedule(): void {
-    for (const [ref, entry] of this.waiting) {
-      if (this.entries.size >= MAX_ENTRIES) break;
-      this.waiting.delete(ref);
-      this.entries.set(ref, entry);
-      this.pending.add(entry);
-    }
     if (!this.flight && this.pending.size && this.frame === undefined) {
       this.frame = requestAnimationFrame(() => void this.flush());
     }
@@ -227,6 +240,7 @@ export class TaskRefs {
     this.flight = undefined;
     this.entries.clear();
     this.waiting.clear();
+    this.limited.clear();
     this.pending.clear();
     this.byId.clear();
   }

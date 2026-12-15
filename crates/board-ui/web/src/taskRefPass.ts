@@ -77,19 +77,20 @@ function scan(run: Inline[], accept: (part: Leaf, match: RegExpExecArray) => voi
 }
 
 export function taskRefPass(blocks: Block[]) {
-  const refs = new Map<string, number>();
+  const refs = new Set<string>();
   const matches = new Map<Inline, RegExpExecArray[]>();
   let remaining = MAX_RENDER_NODES;
   runs(blocks, (run) => scan(run, (part, match) => {
     if (!remaining || (refs.size >= 50 && !refs.has(match[0]))) return;
     remaining--;
-    refs.set(match[0], 0);
+    refs.add(match[0]);
     let list = matches.get(part);
     if (!list) matches.set(part, list = []);
     list.push(match);
   }));
   return {
-    refs: [...refs.keys()],
+    refs: [...refs],
+    limited: false,
     compose(get: (ref: string) => Item | undefined, label?: (agent: AgentRef) => string, available = MAX_RENDER_NODES / CHIP_NODES) {
       const chips = new Map<Inline, Chip>();
       const restore = new Map<Inline, Inline[]>();
@@ -100,14 +101,15 @@ export function taskRefPass(blocks: Block[]) {
         const result: Leaf[] = [];
         let from = 0;
         for (const match of list) {
-          if (pending.length >= available) break;
           const key = match[0];
           const item = get(key);
           if (!item) continue;
+          if (pending.length >= available) {
+            this.limited = true;
+            break;
+          }
           if (from < match.index) result.push(leaf(part.v.slice(from, match.index)));
           from = match.index + key.length;
-          const count = (refs.get(key) ?? 0) + 1;
-          refs.set(key, count);
           const source = leaf(key);
           const ref = leaf(`${item.board_slug}#${item.number}`);
           const space = leaf(" ");
@@ -119,7 +121,7 @@ export function taskRefPass(blocks: Block[]) {
           pending.push(() => {
             const safeTitle = redactText(title.v);
             const text = redactText(ref.v + space.v + safeTitle);
-            chips.set(source, { item, ref: ref.v, title: safeTitle, text, key: `${key}:${count}` });
+            chips.set(source, { item, ref: ref.v, title: safeTitle, text, key });
           });
         }
         if (!from) return [part];
