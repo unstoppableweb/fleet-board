@@ -2380,13 +2380,30 @@ pub async fn waiting_on_contract(store: Arc<dyn Store>) -> CaseResult {
         question: next_question.clone(),
         questions: None,
     };
-    let head = store.head().await?;
-    let activate = || store.reactivate_wait_single(&asker, item.id, Some(first_wait_id), pre);
-    let blocked = [activate().await, store.set_waiting(&asker, item.id, ask.clone(), pre).await]
-        .map(|result| matches!(result, Err(StoreError::Conflict(ConflictReason::WaitExists { wait_id, .. })) if wait_id == second_wait_id));
-    assert_eq!(blocked, [true, true]);
-    assert_eq!(store.head().await?, head);
-    assert_eq!(store.get_item(item.id).await?.value.card, withdrawn.value);
+    let activate = || store.reactivate_wait(&asker, item.id, Some(first_wait_id), pre);
+    let mut accepted = Vec::new();
+    for reactivate in [false, true] {
+        let result = if reactivate {
+            activate().await
+        } else {
+            store.set_waiting(&asker, item.id, ask.clone(), pre).await
+        };
+        accepted.push(result.is_ok());
+        if let Ok(written) = result {
+            let waits = written.value.waits;
+            assert_eq!(waits.len(), 2);
+            let added = waits
+                .iter()
+                .find(|entry| entry.agent.id == target_id)
+                .ok_or_else(|| StoreError::Internal("asker wait missing".into()))?;
+            assert_eq!(added.wait_id == first_wait_id, reactivate);
+            let remaining = store
+                .clear_waiting(&asker, item.id, Some(added.wait_id), pre)
+                .await?;
+            assert_eq!(remaining.value.waits, withdrawn.value.waits);
+        }
+    }
+    assert_eq!(accepted, [true, true]);
     assert!(matches!(
         store
             .clear_waiting_with_options(

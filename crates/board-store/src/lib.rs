@@ -1566,15 +1566,6 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         expected: Option<board_core::WaitId>,
         pre: Precondition,
     ) -> Result<Written<ItemCard>, StoreError>;
-    async fn reactivate_wait_single(
-        &self,
-        ctx: &WriteCtx,
-        item: ItemId,
-        expected: Option<board_core::WaitId>,
-        pre: Precondition,
-    ) -> Result<Written<ItemCard>, StoreError> {
-        self.reactivate_wait(ctx, item, expected, pre).await
-    }
     /// Reads the oldest active wait or the latest visible end by `ended_seq`.
     /// Only items without wait rows use the bounded event lookup
     /// ([`board_core::limits::WAIT_LOOKUP_EVENTS`]).

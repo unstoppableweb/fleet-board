@@ -2957,7 +2957,7 @@ impl Board {
                 let item = self.item_of_kind(&params.item, params.kind).await?;
                 item_written(
                     self.store
-                        .reactivate_wait_single(
+                        .reactivate_wait(
                             ctx,
                             item,
                             params.wait,
