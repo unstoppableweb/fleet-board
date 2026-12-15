@@ -3597,6 +3597,7 @@ impl Store for SqliteStore {
                 now,
                 idempotency: None,
                 surface: None,
+                client_session: None,
             },
             move |m| crate::delivery::claim(m, &excluded),
         )
@@ -3617,6 +3618,7 @@ impl Store for SqliteStore {
                 now,
                 idempotency: None,
                 surface: None,
+                client_session: None,
             },
             move |m| crate::delivery::finish(m, &batch, outcome, failure),
         )
@@ -3635,6 +3637,7 @@ impl Store for SqliteStore {
                 now,
                 idempotency: None,
                 surface: None,
+                client_session: None,
             },
             move |m| crate::delivery::renew(m, &batch),
         )
@@ -3674,6 +3677,7 @@ impl Store for SqliteStore {
                 now,
                 idempotency: None,
                 surface: None,
+                client_session: None,
             },
             crate::delivery::maintain,
         )
@@ -3692,6 +3696,7 @@ impl Store for SqliteStore {
                 now,
                 idempotency: None,
                 surface: None,
+                client_session: None,
             },
             move |m| crate::delivery::claim_probes(m, agent, limit),
         )
@@ -3721,6 +3726,7 @@ impl Store for SqliteStore {
                 now,
                 idempotency: None,
                 surface: None,
+                client_session: None,
             },
             move |m| crate::delivery::probe_success(m, agent, &channel),
         )
@@ -3741,6 +3747,7 @@ impl Store for SqliteStore {
                 now,
                 idempotency: None,
                 surface: None,
+                client_session: None,
             },
             move |m| crate::delivery::probe_failed(m, agent, &channel, failure),
         )
@@ -4306,6 +4313,7 @@ impl Store for SqliteStore {
                 now,
                 idempotency: None,
                 surface: None,
+                client_session: None,
             },
             move |m| crate::delivery::settle_repoint(m, agent, &channel, &pending_session, None),
         )
@@ -4326,6 +4334,7 @@ impl Store for SqliteStore {
                 now,
                 idempotency: None,
                 surface: None,
+                client_session: None,
             },
             move |m| {
                 crate::delivery::settle_repoint(m, agent, &channel, &pending_session, Some(reason))
@@ -4340,6 +4349,7 @@ impl Store for SqliteStore {
             now,
             idempotency: None,
             surface: None,
+            client_session: None,
         };
         self.write(&ctx, move |m| {
             let mut agent: board_core::Agent = db::one(m.conn, "agents", id, "agent")?;
@@ -4360,6 +4370,10 @@ impl Store for SqliteStore {
     }
     fn redaction_generation(&self) -> board_store::RedactionGeneration {
         self.redaction.read()
+    }
+
+    fn redaction_settled(&self) -> tokio::sync::futures::Notified<'_> {
+        self.redaction.settled.notified()
     }
 
     async fn watch_visibility(
@@ -7695,6 +7709,7 @@ impl Store for SqliteStore {
             now: board_core::Timestamp::now(),
             idempotency: None,
             surface: None,
+            client_session: None,
         };
         self.write(&ctx, move |m| {
             for erasure in &done {
@@ -7823,6 +7838,7 @@ impl Store for SqliteStore {
             now: board_core::Timestamp::now(),
             idempotency: None,
             surface: None,
+            client_session: None,
         };
         self.write(&ctx, move |m| {
             m.conn

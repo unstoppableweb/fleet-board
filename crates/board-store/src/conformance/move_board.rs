@@ -1505,6 +1505,7 @@ pub async fn move_board_people_notifications_contract(store: Arc<dyn Store>) -> 
         now: Timestamp(73),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     store
         .disable_agent(&local_admin, actor_id(&inactive)?)
@@ -1557,6 +1558,7 @@ async fn register_expiring_agent(
         now: Timestamp(50),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     Ok(store
         .register_agent(
@@ -1856,6 +1858,7 @@ pub async fn move_board_permissions_contract(store: Arc<dyn Store>) -> CaseResul
         now: Timestamp(83),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let local_move = move_task(
         store.as_ref(),

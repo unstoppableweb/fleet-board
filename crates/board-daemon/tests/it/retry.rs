@@ -1546,6 +1546,7 @@ async fn every_mutation_decodes_its_stored_result_after_the_board_is_deleted() -
                 now: Timestamp(2),
                 idempotency: None,
                 surface: None,
+                client_session: None,
             },
             board_core::NewAgent {
                 name: board_core::AgentName::parse("retry-other")?,
@@ -1573,6 +1574,7 @@ async fn every_mutation_decodes_its_stored_result_after_the_board_is_deleted() -
                 now: Timestamp(2),
                 idempotency: None,
                 surface: None,
+                client_session: None,
             },
             board_core::NewAgent {
                 name: board_core::AgentName::parse("retry-removable")?,
@@ -1597,6 +1599,7 @@ async fn every_mutation_decodes_its_stored_result_after_the_board_is_deleted() -
                 now: Timestamp(3),
                 idempotency: None,
                 surface: None,
+                client_session: None,
             },
             board_id,
         )
@@ -1610,6 +1613,7 @@ async fn every_mutation_decodes_its_stored_result_after_the_board_is_deleted() -
                 now: Timestamp::now(),
                 idempotency: None,
                 surface: None,
+                client_session: None,
             },
             agent_id,
             board_core::AgentPatch {
@@ -1835,6 +1839,7 @@ async fn test_actor(store: &dyn Store) -> TestResult<ActorRef> {
         now: Timestamp(0),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let agent = store
         .register_agent(
@@ -1911,6 +1916,7 @@ async fn rotation_between_token_lookup_and_revocation_subscription_refuses_old_t
                 now: Timestamp(now.0 - 59_000),
                 idempotency: None,
                 surface: None,
+                client_session: None,
             },
             board_core::NewAgent {
                 name: "expiry-race".parse()?,
@@ -1954,6 +1960,7 @@ async fn rotation_between_token_lookup_and_revocation_subscription_refuses_old_t
         now: expires_at,
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let (write_result, sweep_result) = tokio::join!(
         board.dispatch(write, &actor),
@@ -2324,6 +2331,7 @@ async fn named_actor(
         now: Timestamp(0),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let agent = store
         .register_agent(

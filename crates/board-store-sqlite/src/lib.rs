@@ -262,6 +262,7 @@ pub(crate) struct RedactionCounters {
     started: AtomicU64,
     finished: AtomicU64,
     committed: AtomicU64,
+    pub(crate) settled: tokio::sync::Notify,
 }
 
 impl RedactionCounters {
@@ -309,6 +310,19 @@ type ReadWatches = tokio::sync::Mutex<ReadWatchLists>;
 struct ReadWatchLists(Vec<(board_store::VisibilityScope, Weak<board_store::ReadWatch>)>);
 
 impl ReadWatchLists {
+    fn reads_peers(&self) -> bool {
+        self.0.iter().any(|(scope, watch)| {
+            watch.strong_count() > 0
+                && matches!(
+                    scope,
+                    board_store::VisibilityScope::Hosted {
+                        items: board_store::ItemVisibility::PeerLeftSharedBoard,
+                        ..
+                    }
+                )
+        })
+    }
+
     /// Whether a live watch follows item changes on every board its agent
     /// reads: only such a watch needs the readers of an item change.
     fn reads_item_moves(&self) -> bool {
@@ -331,6 +345,10 @@ enum ReadRevocation {
     Agent(AgentId),
     /// The end of an agent's grant on a board, or of its role there.
     Grant(AgentId, BoardId),
+    PeerBoard {
+        board: BoardId,
+        readers: Option<std::collections::HashSet<AgentId>>,
+    },
     Board(BoardId),
     /// A move of `item` off `board`, or its delete on it.
     Item {
@@ -352,6 +370,30 @@ enum ReadRevocation {
 type Revocation = (Option<board_core::Seq>, ReadRevocation);
 
 impl ReadRevocation {
+    fn peer_boards(changes: &[Revocation]) -> Vec<Revocation> {
+        let mut boards: Vec<_> = changes
+            .iter()
+            .filter_map(|(seq, change)| match change {
+                Self::Grant(_, board) => Some((*seq, *board)),
+                _ => None,
+            })
+            .collect();
+        boards.sort_unstable();
+        boards.dedup();
+        boards
+            .into_iter()
+            .map(|(seq, board)| {
+                (
+                    seq,
+                    Self::PeerBoard {
+                        board,
+                        readers: None,
+                    },
+                )
+            })
+            .collect()
+    }
+
     /// Adds one `ItemBoard` for each source board of the item changes of
     /// each write.
     fn add_item_boards(changes: &mut Vec<Revocation>) {
@@ -380,7 +422,8 @@ impl ReadRevocation {
             if let Self::ItemBoard {
                 board: Some(board),
                 readers,
-            } = change
+            }
+            | Self::PeerBoard { board, readers } = change
             {
                 let read = (|| {
                     let mut statement = conn.prepare_cached(sql).map_err(|_| "prepare")?;
@@ -408,6 +451,19 @@ impl ReadRevocation {
                 id == agent && (boards.is_empty() || boards.contains(board))
             }
             (Self::Board(id), Scope::Hosted { boards, .. }) => boards.contains(id),
+            (
+                Self::PeerBoard { board, readers },
+                Scope::Hosted {
+                    agent,
+                    boards,
+                    items: Items::PeerLeftSharedBoard,
+                },
+            ) => {
+                (boards.is_empty() || boards.contains(board))
+                    && readers
+                        .as_ref()
+                        .is_none_or(|members| members.contains(agent))
+            }
             (Self::Item { item, .. }, Scope::Hosted { items, .. }) => {
                 matches!(items, Items::Items(ids) if ids.contains(item))
             }
@@ -432,7 +488,8 @@ impl ReadRevocation {
                 watched.is_none_or(|watched| watched == *item)
             }
             (Self::Attachment(id), Scope::Attachment { attachment, .. }) => id == attachment,
-            (Self::ItemBoard { .. }, _) | (Self::Attachment(_), Scope::Hosted { .. }) => false,
+            (Self::PeerBoard { .. } | Self::ItemBoard { .. }, _)
+            | (Self::Attachment(_), Scope::Hosted { .. }) => false,
         }
     }
 }
@@ -1168,11 +1225,22 @@ fn writer_loop(
         // while the writer reads them is in the list at the second lock,
         // which matches it against the same member sets.
         let mut readers_read = false;
+        let mut peer_changes = revocations
+            .iter()
+            .any(|(_, change)| matches!(change, ReadRevocation::Grant(..)));
+        let mut peers = Vec::new();
         let fence = loop {
             if revocations.is_empty() {
                 break None;
             }
             let watches = read_watches.blocking_lock();
+            if peer_changes && watches.reads_peers() {
+                drop(watches);
+                peers = ReadRevocation::peer_boards(&revocations);
+                ReadRevocation::read_readers(&mut peers, conn, commit_probe);
+                peer_changes = false;
+                continue;
+            }
             if readers_read || !watches.reads_item_moves() {
                 break Some(watches);
             }
@@ -1188,6 +1256,7 @@ fn writer_loop(
             for (scope, watch) in &watches.0 {
                 let mut seqs: Vec<_> = revocations
                     .iter()
+                    .chain(&peers)
                     .filter(|(_, change)| {
                         if matches!(change, ReadRevocation::ItemBoard { .. })
                             && follows_item_moves(scope)
@@ -1223,6 +1292,7 @@ fn writer_loop(
             redaction
                 .finished
                 .store(started, std::sync::atomic::Ordering::SeqCst);
+            redaction.settled.notify_waiters();
         }
         if !pending.is_empty() {
             commit_probe.hold_after_revoking_commit();
@@ -1969,6 +2039,7 @@ pub mod test_support {
             .redaction
             .finished
             .store(started, std::sync::atomic::Ordering::SeqCst);
+        store.redaction.settled.notify_waiters();
     }
 
     /// Holds the writer after the commit of the next batch that ends a read

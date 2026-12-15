@@ -152,6 +152,7 @@ mod fixtures {
             now: Timestamp::now(),
             idempotency: None,
             surface: None,
+            client_session: None,
         };
         let token_digest = TokenDigest::new([byte; 32]);
         let new = input(json!({ "name": name, "kind": "agent" }))?;

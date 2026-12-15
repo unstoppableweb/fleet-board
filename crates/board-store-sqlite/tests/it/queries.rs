@@ -97,12 +97,14 @@ async fn waiting_order_pages_read_the_waiting_index()
         now: Timestamp(now),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let admin = WriteCtx {
         actor: ActorRef::LocalAdmin,
         now: Timestamp(1),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(&ctx(2), crate::backend::board_input("waiting-plans")?)
@@ -304,12 +306,14 @@ async fn waiting_order_merge_lists_what_the_sorted_read_lists()
         now: Timestamp(now),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let admin = WriteCtx {
         actor: ActorRef::LocalAdmin,
         now: Timestamp(1),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(&ctx(2), crate::backend::board_input("waiting-merge")?)

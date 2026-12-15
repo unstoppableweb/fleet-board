@@ -159,6 +159,7 @@ fn agent_ctx(agent: &board_core::Agent, now: i64, digest: TokenDigest) -> WriteC
         now: Timestamp(now),
         idempotency: None,
         surface: None,
+        client_session: None,
     }
 }
 
@@ -197,6 +198,7 @@ async fn build(store: &Arc<dyn Store>, settings: Settings) -> BenchResult<Fixtur
         now: Timestamp(1),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let mut agents = Vec::new();
     for n in 0..=OWNERS {

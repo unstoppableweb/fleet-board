@@ -1516,6 +1516,7 @@ async fn a_comment_delete_erases_its_exclusive_attachment_files() -> TestResult 
                 now: Timestamp::now(),
                 idempotency: None,
                 surface: None,
+                client_session: None,
             },
             third.parse()?,
         )
@@ -2567,6 +2568,7 @@ async fn failed_upload_cleanup(close_admission: bool) -> TestResult {
                 now: Timestamp::now(),
                 idempotency: None,
                 surface: None,
+                client_session: None,
             },
             comment.parse()?,
         )
@@ -3819,6 +3821,7 @@ async fn a_replay_read_again_after_its_key_is_reused_reads_first() -> TestResult
                     fingerprint: other.fingerprint(),
                 }),
                 surface: None,
+                client_session: None,
             },
             item,
             board_core::CommentBody::parse("other")?,

@@ -4,7 +4,7 @@
 use super::{CaseResult, board_input, context_as, item_input};
 use crate::{
     InboxFilter,
-    ItemVisibility::{AllItemMoves, Items},
+    ItemVisibility::{AllItemMoves, Items, PeerLeftSharedBoard},
     MarkDuplicate, SendMessage, Store, StoreError, VisibilityScope, WriteCtx,
     write_scope::{Target, run},
 };
@@ -21,6 +21,7 @@ fn admin() -> WriteCtx {
         now: Timestamp(2),
         idempotency: None,
         surface: None,
+        client_session: None,
     }
 }
 
@@ -439,14 +440,38 @@ pub async fn hosted_delivery_watch_contract(store: Arc<dyn Store>) -> CaseResult
         return Err(StoreError::Internal("three tasks expected".into()));
     };
     let items = |ids| VisibilityScope::hosted(reader, vec![], Items(ids));
+    let peers = || s.watch_visibility(VisibilityScope::hosted(reader, vec![], PeerLeftSharedBoard));
+    let shared = peers().await?;
     let watch = s.watch_visibility(items(vec![watched])).await?;
     assert!(watch.is_open());
     move_to(s, unwatched, second).await?;
+    let hidden = board(s, &owner, "hw-hidden").await?;
+    grant(s, hidden, other).await?;
+    s.remove_member(&admin(), hidden, AgentLookup::Id(other), false)
+        .await?;
+    s.delete_board(&admin(), hidden).await?;
+    assert!(shared.is_open());
+    s.set_member_role(
+        &admin(),
+        first,
+        AgentLookup::Id(other),
+        board_core::BoardRole::Admin,
+    )
+    .await?;
+    assert!(shared.revoked().await);
+    let shared = peers().await?;
     s.remove_member(&admin(), first, AgentLookup::Id(other), false)
         .await?;
+    assert!(shared.revoked().await);
     assert!(watch.is_open());
     move_to(s, watched, second).await?;
     assert!(watch.revoked().await);
+
+    let shared = peers().await?;
+    let temporary = board(s, &owner, "hw-temporary").await?;
+    grant(s, temporary, reader).await?;
+    s.delete_board(&admin(), temporary).await?;
+    assert!(shared.revoked().await);
 
     let watch = s.watch_visibility(items(vec![deleted])).await?;
     let precondition = Precondition::default();
