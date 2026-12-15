@@ -85,7 +85,12 @@ struct CommitProbeSlot(
     Arc<AtomicBool>,
     Arc<AtomicBool>,
     Arc<Mutex<Option<RevokingCommitHold>>>,
-    Arc<(AtomicU64, AtomicBool, AtomicU64)>,
+    Arc<(
+        AtomicU64,
+        AtomicBool,
+        AtomicU64,
+        Mutex<Vec<board_core::ItemRef>>,
+    )>,
     Arc<Mutex<Option<RevokingCommitHold>>>,
 );
 
@@ -153,6 +158,14 @@ impl CommitProbeSlot {
     /// Counts one board member check of a watch over every read board.
     fn roster_check(&self) {
         self.4.2.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Records one item reference that `resolve_item` or
+    /// `resolve_item_for_member` resolves.
+    fn item_resolution(&self, reference: &board_core::ItemRef) {
+        if let Ok(mut resolved) = self.4.3.lock() {
+            resolved.push(reference.clone());
+        }
     }
 }
 
@@ -2026,6 +2039,14 @@ pub mod test_support {
             .4
             .2
             .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// How many times `resolve_item` and `resolve_item_for_member`
+    /// resolved `reference`.
+    pub fn item_resolutions(store: &crate::SqliteStore, reference: &board_core::ItemRef) -> usize {
+        store.commit_probe.4.3.lock().map_or(0, |resolved| {
+            resolved.iter().filter(|r| *r == reference).count()
+        })
     }
 
     /// Fails the next board member read of the writer for item watches.

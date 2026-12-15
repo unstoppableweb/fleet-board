@@ -2851,12 +2851,20 @@ generation right before they send:
   item that the message names. The scan of unread messages keeps its read
   watches through the registration of the item watch. They end with the
   scan when none of them ended before that registration; when one ended,
-  the reply is refused as a read that lost access. Both registrations are
+  the reply is refused as a read that lost access. The wait on the inbox
+  stream keeps a watch on item moves from before each hand-off of a
+  message to the registration of the item watch, and applies the same
+  rule. That watch registers within its own bound of 5 s, before the
+  stream opens. While no message has matched, a committed end of that
+  watch comes first: the wait opens a new watch and a new stream from
+  the cursor of the last event that it read. After a message has matched,
+  the watch stays, and its end refuses the reply. Both registrations are
   inside the wait: a tool deadline or a cancel during a registration drops
   the reads of the wait. A timeout or cancel answer holds no board data
   and keeps no watch of a read: a delete or a move that commits while the
-  wait is open does not refuse it. Time spent waiting for a message does
-  not count against the result's release budget.
+  wait is open does not refuse it. The release budget of the result
+  starts at the match, before the registration of the item watch. Time
+  spent waiting for a message does not count against it.
   Discovery and early errors need only the credential decision. HTTP 401
   includes the bearer challenge.
   Locally, every JSON reply (a `tools/call` or `events/poll` result, a
