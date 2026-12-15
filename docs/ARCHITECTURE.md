@@ -745,8 +745,12 @@ again by it (maintainer decision 6).
   `owner`, `subscriber`, `waiting_on` and `category`, together with the
   pull-request selectors (§3 "Pull-request references") and the owner-liveness
   filters (`stale_for_secs`, `owner_state`); every criterion given must hold.
-  `waiting_on` uses `item_waits_active_agent_since` and returns each item
-  once. Waiting order uses the recipient's earliest active wait and item id.
+  `waiting_on` returns each item once. In rank order SQLite seeks in
+  `item_waits_active_agent_rank` by recipient, board and item number.
+  Only the first wait ID for each such key contributes a card, even if
+  several askers wait on that recipient. Waiting order uses
+  `item_waits_active_agent_since` and the recipient's earliest active
+  wait and item ID.
   The CLI's `task find --mine` is `find_items { owner: <caller> }` without a
   board (N2). Fields are
   indexed by `(key, value)` and links by `(kind, target)`, so each lookup

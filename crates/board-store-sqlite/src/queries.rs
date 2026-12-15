@@ -2545,6 +2545,30 @@ enum FindPass {
     After,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum FindRank {
+    Item,
+    Member,
+    Recipient,
+}
+
+impl FindRank {
+    pub(crate) fn after(self) -> &'static str {
+        match self {
+            Self::Recipient => " AND (w.board_id,w.item_number)>(?,?)",
+            Self::Item | Self::Member => " AND (i.board_id,i.number)>(?,?)",
+        }
+    }
+
+    pub(crate) fn order(self) -> &'static str {
+        match self {
+            Self::Item => " ORDER BY i.board_id,i.number LIMIT ?",
+            Self::Member => " ORDER BY bm.board_id,i.number LIMIT ?",
+            Self::Recipient => " ORDER BY w.board_id,w.item_number LIMIT ?",
+        }
+    }
+}
+
 /// Finds items across boards (`find_items`).
 ///
 /// A driving source (an indexed criterion, the pull-request selector, or every
@@ -2563,7 +2587,11 @@ pub(crate) fn find_items(
     member: Option<AgentId>,
 ) -> Result<Page<ItemCard>> {
     query.validate()?;
-    let (base, base_values, rank_order) = find_source(query, member)?;
+    let (base, base_values, rank) = find_source(query, member)?;
+    let (board_key, number_key) = match rank {
+        FindRank::Recipient => (" AND w.board_id", " AND w.item_number>?"),
+        FindRank::Item | FindRank::Member => (" AND i.board_id", " AND i.number>?"),
+    };
     if let Some((board, member)) = query.prefer_board.zip(member) {
         db::require_board_member(conn, board, member)?;
     }
@@ -2622,28 +2650,31 @@ pub(crate) fn find_items(
                 values.extend([since.into(), id.into()]);
             }
             (Some((FindPass::Preferred, board)), resume) => {
-                sql.push_str(" AND i.board_id=?");
+                sql.push_str(board_key);
+                sql.push_str("=?");
                 values.push(board.to_string().into());
                 if let Some(FindKey::Rank(_, number)) = resume {
-                    sql.push_str(" AND i.number>?");
+                    sql.push_str(number_key);
                     values.push(db::integer(number)?.into());
                 }
             }
             (Some((FindPass::Before, board)), resume) => {
                 if let Some(FindKey::Rank(after, number)) = resume {
-                    sql.push_str(" AND (i.board_id,i.number)>(?,?)");
+                    sql.push_str(rank.after());
                     values.extend([after.to_string().into(), db::integer(number)?.into()]);
                 }
-                sql.push_str(" AND i.board_id<?");
+                sql.push_str(board_key);
+                sql.push_str("<?");
                 values.push(board.to_string().into());
             }
             // Resuming after the preferred board, the token's board is past it.
             (Some((FindPass::After, board)), None) => {
-                sql.push_str(" AND i.board_id>?");
+                sql.push_str(board_key);
+                sql.push_str(">?");
                 values.push(board.to_string().into());
             }
             (_, Some(FindKey::Rank(board, number))) => {
-                sql.push_str(" AND (i.board_id,i.number)>(?,?)");
+                sql.push_str(rank.after());
                 values.extend([board.to_string().into(), db::integer(number)?.into()]);
             }
             (None, None) => {}
@@ -2653,7 +2684,7 @@ pub(crate) fn find_items(
         } else if waiting_sort {
             sql.push_str(" ORDER BY w.since,w.item_id LIMIT ?");
         } else {
-            sql.push_str(rank_order);
+            sql.push_str(rank.order());
         }
         // Without a title every row matches, so a pass reads only what the
         // page still needs; a title search reads up to the rest of its budget.
@@ -2748,7 +2779,8 @@ pub(crate) fn find_items(
 
 /// The `find_items` driving source and every SQL criterion, without the
 /// keyset, order or limit. A title with no indexed criterion reads every
-/// item in `(board, number)` order; otherwise a stale cutoff walks the
+/// item in `(board, number)` order. Recipient searches in rank or waiting
+/// order use the matching wait index. Otherwise the cutoff uses the
 /// activity index (it only matches owned tasks), then an indexed search
 /// criterion, then the activity order or the owner-state index, then the
 /// pull-request selector. The ninth column says whether a row passes the
@@ -2756,8 +2788,8 @@ pub(crate) fn find_items(
 pub(crate) fn find_source(
     query: &FindItemsQuery,
     member: Option<AgentId>,
-) -> Result<(String, Vec<Value>, &'static str)> {
-    let rank = " ORDER BY i.board_id,i.number LIMIT ?";
+) -> Result<(String, Vec<Value>, FindRank)> {
+    let mut rank = FindRank::Item;
     let stale = query.active_before;
     let activity_sort = query.sort == ItemSort::Activity;
     let search = &query.search;
@@ -2765,7 +2797,7 @@ pub(crate) fn find_source(
     let mut values: Vec<Value> = Vec::new();
     let mut owner_state_index = false;
     // A title alone drives nothing: it is matched on the rows another source reads.
-    let indexed_search = ItemSearch {
+    let mut indexed_search = ItemSearch {
         title: None,
         ..search.clone()
     };
@@ -2798,7 +2830,7 @@ pub(crate) fn find_source(
             let sql = format!(
                 "{card},({filter}) FROM board_members bm INDEXED BY board_members_agent CROSS JOIN items i ON i.board_id=bm.board_id WHERE bm.agent_id=?"
             );
-            return Ok((sql, values, " ORDER BY bm.board_id,i.number LIMIT ?"));
+            return Ok((sql, values, FindRank::Member));
         }
         return Ok((
             format!("{card},({filter}) FROM items i WHERE 1=1"),
@@ -2821,6 +2853,19 @@ pub(crate) fn find_source(
          WHERE w2.item_id=w.item_id AND w2.agent_id=w.agent_id AND w2.state='active' \
          AND (w2.since<w.since OR (w2.since=w.since AND w2.wait_id<w.wait_id)))"
             .to_owned()
+    } else if query.sort == ItemSort::Rank
+        && let Some(agent) = indexed_search.waiting_on.take()
+    {
+        rank = FindRank::Recipient;
+        values.push(agent.to_string().into());
+        format!(
+            "{card} FROM item_waits w INDEXED BY item_waits_active_agent_rank \
+             CROSS JOIN items i ON i.id=w.item_id \
+             WHERE w.agent_id=? AND w.state='active' \
+             AND w.wait_id=(SELECT w2.wait_id FROM item_waits w2 INDEXED BY item_waits_active_agent_rank \
+             WHERE w2.agent_id=w.agent_id AND w2.board_id=w.board_id AND w2.item_number=w.item_number \
+             AND w2.state='active' ORDER BY w2.wait_id LIMIT 1)"
+        )
     } else if let Some(stale) = stale {
         values.push(stale.0.into());
         format!(
@@ -2842,7 +2887,7 @@ pub(crate) fn find_source(
     } else {
         format!("{card} FROM items i WHERE 1=1")
     };
-    if query.sort == ItemSort::Waiting
+    if (query.sort == ItemSort::Waiting || matches!(rank, FindRank::Recipient))
         && let Some(cutoff) = stale
     {
         sql.push_str(" AND i.kind='task' AND i.owner IS NOT NULL AND i.owner_active_at<?");
@@ -2857,7 +2902,7 @@ pub(crate) fn find_source(
         }
         values.push(db::enum_text(&owner_state)?.into());
     }
-    append_search_filters(search, &mut sql, &mut values)?;
+    append_search_filters(&indexed_search, &mut sql, &mut values)?;
     if let Some(kind) = query.kind {
         sql.push_str(" AND i.kind=?");
         values.push(db::enum_text(&kind)?.into());
