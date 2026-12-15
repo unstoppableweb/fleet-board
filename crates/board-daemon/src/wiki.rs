@@ -143,13 +143,7 @@ impl Board {
             error => map_store_error(error),
         })?;
         if !written.replayed {
-            crate::board::check_session_mismatch(
-                store.as_ref(),
-                &context.actor,
-                method,
-                context.stored_client_session(),
-            )
-            .await;
+            auth.check_session_mismatch(method, context.stored_client_session());
         }
         Ok(WikiWriteResult {
             id: written.value.id,

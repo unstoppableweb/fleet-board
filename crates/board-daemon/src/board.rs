@@ -365,6 +365,21 @@ impl Drop for CredentialChangeGuard {
 }
 
 impl Authenticated {
+    /// Compares a reported session with this request's registration.
+    pub fn check_session_mismatch(&self, method: &str, client_session: Option<&str>) {
+        if let Some(session) =
+            client_session.filter(|value| board_core::is_valid_client_session(value))
+            && let Some(expected) = self.agent.harness_ref.as_deref()
+        {
+            log_session_mismatch(
+                &board_core::AgentRef::from(&self.agent),
+                method,
+                session,
+                expected,
+            );
+        }
+    }
+
     /// Carries the exact authenticated credential into transactional writes.
     pub fn actor(&self) -> ActorRef {
         ActorRef::Agent {
@@ -6516,30 +6531,6 @@ fn refuse_token_text(method: &str, body: &RequestBody) -> Result<(), ApiError> {
 pub(crate) fn token_refused(method: &str, field: &str) -> ApiError {
     tracing::warn!(method, field, "write.token_refused");
     ApiError::token_in_text(field)
-}
-
-/// Emits a structured warning when a mutating request carries a caller
-/// session that differs from the acting agent's registered `harness_ref`.
-pub(crate) async fn check_session_mismatch(
-    store: &dyn Store,
-    actor: &ActorRef,
-    method: &str,
-    client_session: Option<&str>,
-) {
-    let Some(session) = client_session.filter(|value| board_core::is_valid_client_session(value))
-    else {
-        return;
-    };
-    let ActorRef::Agent { agent, .. } = actor else {
-        return;
-    };
-    let Ok(record) = store.get_agent(&AgentLookup::Id(agent.id)).await else {
-        return;
-    };
-    let Some(expected) = record.harness_ref.as_deref() else {
-        return;
-    };
-    log_session_mismatch(agent, method, session, expected);
 }
 
 fn log_session_mismatch(agent: &board_core::AgentRef, method: &str, session: &str, expected: &str) {

@@ -1329,12 +1329,13 @@ async fn upload_attachment(
     let mut reader = StreamReader::new(stream);
     let store = state.board.store();
     let generation = store.redaction_generation().finished;
+    let session = client_session(&headers);
     let (uploaded, note) = Box::pin(board_store::commit_note::scope(
         attachments.upload_with_session(
             request,
             &actor,
             Some(client_surface(&headers)),
-            client_session(&headers),
+            session.clone(),
             &mut reader,
         ),
     ))
@@ -1357,6 +1358,7 @@ async fn upload_attachment(
                 Some(LastCheck::Replay(generation))
             } else {
                 // A first-run upload is a first-run mutation.
+                authentication.check_session_mismatch("attachment.add", session.as_deref());
                 Some(LastCheck::Committed {
                     expected: note.expected().unwrap_or(generation),
                     method: "upload_attachment",

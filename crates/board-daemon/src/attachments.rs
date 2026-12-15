@@ -461,7 +461,7 @@ impl AttachmentService {
             now,
             idempotency: idempotency.clone(),
             surface,
-            client_session: sanitized_session.clone(),
+            client_session: sanitized_session,
         };
         let quota_permit = Arc::clone(&self.quota_admission)
             .acquire_owned()
@@ -607,15 +607,6 @@ impl AttachmentService {
                 return Err(map_store_error(error));
             }
         };
-        if !written.replayed {
-            crate::board::check_session_mismatch(
-                self.store.as_ref(),
-                actor,
-                "attachment.add",
-                sanitized_session.as_deref(),
-            )
-            .await;
-        }
         Ok(AttachmentUploaded {
             attachment: written.value,
             cursor: written.cursor,
