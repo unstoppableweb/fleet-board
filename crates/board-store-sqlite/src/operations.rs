@@ -3095,8 +3095,12 @@ fn move_item_board(
 
     m.conn
         .execute(
-            "UPDATE item_waits SET board_id=?1 WHERE item_id=?2 AND state='active'",
-            params![target_board.to_string(), id.to_string()],
+            "UPDATE item_waits SET board_id=?1,item_number=?2 WHERE item_id=?3 AND state='active'",
+            params![
+                target_board.to_string(),
+                db::integer(new_number)?,
+                id.to_string()
+            ],
         )
         .map_err(db::error)?;
 
@@ -9185,7 +9189,7 @@ fn set_waiting(
             clear_reason: None,
         },
     };
-    crate::waits::insert_active(m.conn, &new_row)?;
+    crate::waits::insert_active(m.conn, &new_row, item.card.number)?;
     let to = Some(new_row.to_snapshot());
     crate::waits::sync_projection(m.conn, &mut item)?;
     changed(m, &mut item)?;
@@ -9518,7 +9522,7 @@ fn reactivate_wait(
         asker: snapshot.asker.clone(),
     };
     if let Some(row) = &stored_row {
-        crate::waits::reactivate_row(m.conn, row, item.card.board_id, agent, m.ctx.now)?;
+        crate::waits::reactivate_row(m.conn, row, &item.card, agent, m.ctx.now)?;
     } else {
         let new_row = crate::waits::WaitRow {
             wait_id,
@@ -9540,7 +9544,7 @@ fn reactivate_wait(
                 clear_reason: None,
             },
         };
-        crate::waits::insert_active(m.conn, &new_row)?;
+        crate::waits::insert_active(m.conn, &new_row, item.card.number)?;
     }
     crate::waits::sync_projection(m.conn, &mut item)?;
     changed(m, &mut item)?;

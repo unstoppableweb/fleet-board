@@ -4233,10 +4233,13 @@ One database file `$BOARD_HOME/board.db`.
     `store_id` and cursors, and its upgrade test starts at version 44.
     The downgrade refuses when any event records a `client_session`.
   - `0046` (multi-wait items) adds `WITHOUT ROWID` table `item_waits` and
-    five partial indexes (`item_waits_active_key` enforcing one active wait
+    six partial indexes (`item_waits_active_key` enforcing one active wait
     per `(item_id, agent_id, COALESCE(asker_id, ''))`, `item_waits_active_item`,
-    `item_waits_active_agent_since`, `item_waits_item_ended` and the board-scoped
-    `item_waits_board_ended` ordered by monotonic `ended_seq`). The unconditional
+    `item_waits_active_agent_since`, `item_waits_active_agent_rank`,
+    `item_waits_item_ended` and the board-scoped `item_waits_board_ended`
+    ordered by monotonic `ended_seq`). The rank index orders each recipient's
+    active waits by `(board_id, item_number)`. Inserts, backfill, reactivation
+    and board moves copy both values from the item. The unconditional
     `item_waits_item` index covers cascading deletes. Backfill reads one item
     per step, takes the expiry flag from the latest matching `waiting_on`
     change and copies active waits from `items` into

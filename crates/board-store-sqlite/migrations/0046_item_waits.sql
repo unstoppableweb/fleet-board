@@ -3,6 +3,7 @@ CREATE TABLE IF NOT EXISTS item_waits (
     wait_id TEXT PRIMARY KEY NOT NULL,
     item_id TEXT NOT NULL REFERENCES items(id) ON DELETE CASCADE,
     board_id TEXT NOT NULL,
+    item_number INTEGER NOT NULL,
     agent_id TEXT NOT NULL,
     asker_id TEXT,
     state TEXT NOT NULL CHECK (state IN ('active','cleared','answered','withdrawn','forced','replaced')),
@@ -26,6 +27,10 @@ CREATE INDEX IF NOT EXISTS item_waits_active_item
 
 CREATE INDEX IF NOT EXISTS item_waits_active_agent_since
     ON item_waits(agent_id, since, item_id, wait_id)
+    WHERE state = 'active';
+
+CREATE INDEX IF NOT EXISTS item_waits_active_agent_rank
+    ON item_waits(agent_id, board_id, item_number, wait_id, item_id)
     WHERE state = 'active';
 
 CREATE INDEX IF NOT EXISTS item_waits_item_ended
