@@ -15242,9 +15242,20 @@ fn runbook_46_to_45() -> Result<String, Box<dyn std::error::Error>> {
     runbook_step("  -- 46 → 45: remove item_waits and card.waits when single-wait compatible.")
 }
 
+fn assert_wait_refusal(path: &std::path::Path, guard: &str, version: i64) -> TestResult {
+    let before = std::fs::read(path)?;
+    refused_44_to_43(path, &runbook_46_to_45()?, guard, version)?;
+    assert!(
+        before == std::fs::read(path)?,
+        "downgrade fixture {}",
+        path.display()
+    );
+    Ok(())
+}
+
 fn check_wait_downgrade_guards(source: &std::path::Path) -> TestResult {
-    let step = runbook_46_to_45()?;
-    let ended = "schema 45 must reproduce the latest ended wait";
+    let ended = "schema 45 must reproduce each ended wait";
+    let single = "items must have at most one wait";
     let cases = [
         (
             "PRAGMA user_version=45",
@@ -15254,7 +15265,7 @@ fn check_wait_downgrade_guards(source: &std::path::Path) -> TestResult {
         (
             "UPDATE item_waits SET state='active',agent_id=asker_id,\
           item_id=(SELECT item_id FROM item_waits WHERE state='active') WHERE state='cleared'",
-            "items must have at most one active wait",
+            single,
             46,
         ),
         (
@@ -15270,6 +15281,24 @@ fn check_wait_downgrade_guards(source: &std::path::Path) -> TestResult {
         ),
         (
             "UPDATE item_waits SET state='withdrawn' WHERE state='cleared'",
+            ended,
+            46,
+        ),
+        (
+            "UPDATE item_waits SET target_expired=1 WHERE state='cleared'",
+            ended,
+            46,
+        ),
+        (
+            "UPDATE item_waits SET data=json_set(data,'$.clear_kind','commented') WHERE state='cleared'",
+            ended,
+            46,
+        ),
+        (
+            "UPDATE events SET data=json_set(data,'$.changes[0].clear_kind','withdrawn') \
+             WHERE item_id=(SELECT item_id FROM item_waits WHERE state='cleared') \
+             AND json_extract(data,'$.changes[0].clear_kind')='cleared'; \
+             DELETE FROM item_waits WHERE state='cleared'",
             ended,
             46,
         ),
@@ -15294,13 +15323,27 @@ fn check_wait_downgrade_guards(source: &std::path::Path) -> TestResult {
         ),
     ];
     let original = Connection::open(source)?;
+    for (newer, older) in [
+        ("active", "cleared"),
+        ("answered", "cleared"),
+        ("answered", "forced"),
+        ("answered", "withdrawn"),
+    ] {
+        let path = source.with_extension(format!("{newer}-{older}.db"));
+        original.execute("VACUUM INTO ?", [path.to_str().ok_or("fixture path")?])?;
+        let changed = Connection::open(&path)?.execute(
+            "UPDATE item_waits SET item_id=(SELECT item_id FROM item_waits WHERE state=?1),\
+             ended_seq=0,state=?2,data=json_set(data,'$.clear_kind',?2) WHERE state='cleared'",
+            [newer, older],
+        )?;
+        assert_eq!(changed, 1);
+        assert_wait_refusal(&path, single, 46)?;
+    }
     for (index, (setup, guard, version)) in cases.into_iter().enumerate() {
         let path = source.with_extension(format!("{index}.db"));
         original.execute("VACUUM INTO ?", [path.to_str().ok_or("fixture path")?])?;
         Connection::open(&path)?.execute_batch(setup)?;
-        let before = std::fs::read(&path)?;
-        refused_44_to_43(&path, &step, guard, version)?;
-        assert!(before == std::fs::read(&path)?, "downgrade fixture {index}");
+        assert_wait_refusal(&path, guard, version)?;
     }
     Ok(())
 }
@@ -21417,6 +21460,34 @@ async fn item_waits_upgrade_preserves_waits_store_id_and_history() -> TestResult
     );
     reopened.close().await?;
     check_wait_downgrade_guards(&answer_path)?;
+    let projects = SqliteStore::open(&answer_path)?;
+    let mut project = task_input(board.id, "Structured project")?;
+    project.kind = ItemKind::Project;
+    let project_id = projects
+        .create_item(&writer, project, None)
+        .await?
+        .value
+        .item
+        .id;
+    let project_wait = projects
+        .set_waiting(
+            &writer,
+            project_id,
+            wait_in("Choice", w_struct.waiting_questions.clone())?,
+            Precondition::default(),
+        )
+        .await?
+        .value;
+    projects
+        .clear_waiting(
+            &target,
+            project_id,
+            project_wait.wait_id,
+            Precondition::default(),
+        )
+        .await?;
+    projects.close().await?;
+    assert_wait_refusal(&answer_path, "structured project waits must be absent", 46)?;
     for (item, wait) in [(task_plain.id, plain), (structured, w_struct.wait_id)] {
         upgraded
             .clear_waiting(&target, item, wait, Precondition::default())
@@ -21487,6 +21558,11 @@ async fn item_waits_upgrade_preserves_waits_store_id_and_history() -> TestResult
         ));
         assert_eq!(upgraded.head().await?, head);
         assert_eq!(upgraded.get_item(item).await?.value.card, card);
+        if item == task_plain.id {
+            let moved = dir.path().join("moved-end.db");
+            upgraded.backup(&moved).await?;
+            assert_wait_refusal(&moved, "ended waits must match the current board", 46)?;
+        }
     }
     assert_eq!(ranked()?, 1);
     let admin = ctx(
@@ -21515,6 +21591,7 @@ async fn item_waits_upgrade_preserves_waits_store_id_and_history() -> TestResult
     let copy = dir.path().join("waits-upgrade-clean.db");
     upgraded.backup(&copy).await?;
     upgraded.close().await?;
+    assert_wait_refusal(&copy, "ended waits must match the current board", 46)?;
     assert_eq!(
         board_store_sqlite::token_pass::count(&copy, &std::fs::metadata(&copy)?)?.schema_version,
         SCHEMA_VERSION
