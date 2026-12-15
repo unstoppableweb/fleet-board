@@ -35,7 +35,7 @@ import { work } from "./workMeter";
 export { accessLink, redactText, safeHref, shownTarget, UNLINKED_TITLE } from "./safeLinks";
 
 export type Inline =
-  | { t: "text"; v: string }
+  | { t: "text"; v: string; literal?: true }
   | { t: "code"; v: string }
   /**
    * `v` is the source text (`@name`); the renderer shows the agent's current
@@ -362,7 +362,7 @@ export function parseMarkdown(raw: string, mentions?: readonly MentionSpan[], la
  * A line break inside a run is part of it, so a token wrapped across lines
  * is whole in the joined text; a run never spans two blocks.
  */
-function redactParsed(parsed: Block[], label: ((agent: AgentRef) => string) | undefined): Block[] {
+export function redactParsed(parsed: Block[], label: ((agent: AgentRef) => string) | undefined): Block[] {
   for (const block of parsed) redactBlock(block, label);
   return parsed;
 }
@@ -991,7 +991,11 @@ export function parseInline(s: string, marks?: readonly MentionSpan[]): Inline[]
     switch (c) {
       case "\\": {
         const next = s[pos + 1];
-        if (next !== undefined && ESCAPABLE.test(next)) {
+        if (next === "#") {
+          flush();
+          append(entry({ t: "text", v: next, literal: true }));
+          pos += 2;
+        } else if (next !== undefined && ESCAPABLE.test(next)) {
           buffer.push(next);
           pos += 2;
         } else if (next === "\n") {
@@ -1113,7 +1117,7 @@ export function parseInline(s: string, marks?: readonly MentionSpan[]): Inline[]
           opener.inline = { t: "unlinked", c: label };
           opener.depth = label === children ? depth : 1;
         } else if (href === null || depth > MAX_INLINE_DEPTH) {
-          opener.inline = { t: "text", v: s.slice(opener.src ?? pos, target.end) };
+          opener.inline = { t: "text", v: s.slice(opener.src ?? pos, target.end), literal: true };
           opener.depth = 0;
         } else {
           opener.inline = { t: "link", href, c: children.length > 0 ? children : [{ t: "text", v: href }] };
@@ -1143,7 +1147,8 @@ export function parseInline(s: string, marks?: readonly MentionSpan[]): Inline[]
           flush();
           append(entry({ t: "unlinked", c: [{ t: "text", v: shownTarget(text) }] }, 1));
         } else if (href === null) {
-          buffer.push(match[0]);
+          flush();
+          append(entry({ t: "text", v: match[0], literal: true }));
         } else {
           flush();
           append(entry({ t: "link", href, c: [{ t: "text", v: text }] }, 1));
@@ -1209,36 +1214,11 @@ export function parseInline(s: string, marks?: readonly MentionSpan[]): Inline[]
 
 function pushInline(into: Inline[], inline: Inline): void {
   const last = into[into.length - 1];
-  if (inline.t === "text" && last?.t === "text") {
+  if (inline.t === "text" && last?.t === "text" && !inline.literal && !last.literal) {
     into[into.length - 1] = { t: "text", v: last.v + inline.v };
   } else {
     into.push(inline);
   }
-}
-
-/**
- * The text `raw` shows once rendered: each block's text,
- * redacted as `parseMarkdown` redacts it, one block to a line, with no
- * Markdown syntax. For plain-text excerpts of Markdown (the board activity's
- * comments and questions), so an excerpt shows what the rendered text shows,
- * and a token the renderer hides (wrapped onto a quote's next line, split by
- * markup) is hidden there too.
- */
-export function markdownText(raw: string): string {
-  const lines: string[] = [];
-  const walk = (list: readonly Block[]): void => {
-    for (const block of list) {
-      if (block.t === "p" || block.t === "h") lines.push(inlineText(block.c));
-      else if (block.t === "pre") lines.push(block.v);
-      else if (block.t === "quote") walk(block.c);
-      else if (block.t === "list") for (const item of block.items) walk(item);
-      else if (block.t === "table") for (const row of [block.head, ...block.rows]) lines.push(row.map(inlineText).join(" "));
-    }
-  };
-  walk(parseMarkdown(raw));
-  // The text as it is put together, scanned once more: two blocks join with
-  // one line break, which a token can cross (G2-5).
-  return redactText(lines.join("\n"));
 }
 
 /** The plain text of inlines (link text, code), for labels and tests. */
