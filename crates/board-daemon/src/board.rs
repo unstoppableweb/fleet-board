@@ -45,7 +45,7 @@ use board_store::{
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::attachments::{AttachmentLimits, AttachmentService, ErasePassError};
+use crate::attachments::{AttachmentLimits, AttachmentService, EraseGuard, ErasePassError};
 use crate::hub::EventHub;
 use crate::presence::{PresenceRegistry, PresenceStreamGuard};
 use board_blob::{BlobLock, BlobObject, BlobStore};
@@ -1814,17 +1814,19 @@ impl Board {
                 Ok(true) => {}
             }
         }
-        self.erase_for_delete(service, source, what, true).await
+        self.erase_for_delete(service, service.track_erase(), source, what, true)
+            .await
     }
 
     async fn erase_for_delete(
         &self,
         service: &Arc<AttachmentService>,
+        tracked: Option<EraseGuard>,
         source: Option<board_store::ErasureSource>,
         what: &str,
         keyed: bool,
     ) -> Result<(), ApiError> {
-        let Some(tracked) = service.track_erase() else {
+        let Some(tracked) = tracked else {
             return check_erase(self.store.as_ref(), source, what, keyed, None).await;
         };
         #[cfg(feature = "test-support")]
@@ -1870,6 +1872,9 @@ impl Board {
         S: FnOnce(&Written<T>) -> board_store::ErasureSource + Send + 'static,
     {
         let attachments = &self.attachments;
+        let tracked = attachments
+            .as_ref()
+            .and_then(|service| service.track_erase());
         if let Some(service) = attachments {
             service.check_blob_root_owner().await?;
         }
@@ -1891,7 +1896,10 @@ impl Board {
             (None, None) => Ok(Some(source(&written))),
         };
         let erased = match source {
-            Ok(source) => self.erase_for_delete(service, source, what, keyed).await,
+            Ok(source) => {
+                self.erase_for_delete(service, tracked, source, what, keyed)
+                    .await
+            }
             Err(error) => Err(error),
         };
         Ok((written, erased))

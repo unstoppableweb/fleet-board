@@ -4969,8 +4969,11 @@ under the lock.
 - **Shutdown drain.** At shutdown, after HTTP serving and the background tasks
   stop, `AttachmentService::drain_and_lock` closes request-triggered erase admission,
   waits for every in-flight erase task, and takes the exclusive blob lock so
-  every detached guarded unlink and erasure update ends. A delete that arrives
-  after admission closes starts no unlink. When erasure rows remain, it returns
+  every detached guarded unlink and erasure update ends. A delete registers
+  at admission. Failed uploads register cleanup under the shared blob lock.
+  If admission is closed, cleanup leaves the record for startup.
+  A delete that arrives after admission closes starts no unlink.
+  When erasure rows remain, it returns
   a pending-erasure `unavailable` error and leaves its erasure record for the
   collector pass at the next start. When no erasure row remains, it succeeds.
   The daemon holds the home lock (`RunDir`) until the drain and store close

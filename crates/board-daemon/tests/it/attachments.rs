@@ -2726,6 +2726,15 @@ async fn an_upload_admitted_before_a_delete_cannot_publish_the_erased_file_again
 /// The gate pauses the upload after publication so the test can delete its comment.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_file_published_before_a_failed_attachment_commit_is_erased() -> TestResult {
+    failed_upload_cleanup(false).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn attachment_erase_defers_failed_upload_cleanup_when_admission_closes() -> TestResult {
+    failed_upload_cleanup(true).await
+}
+
+async fn failed_upload_cleanup(close_admission: bool) -> TestResult {
     const ORPHAN: &[u8] = b"ghp_LVP08OrphanSecret0123456789";
     let temp = tempfile::tempdir()?;
     let local = Arc::new(LocalBlobStore::open(temp.path().join("attachments")).await?);
@@ -2755,9 +2764,25 @@ async fn a_file_published_before_a_failed_attachment_commit_is_erased() -> TestR
             comment.parse()?,
         )
         .await?;
+    let service = board.attachments().ok_or("attachments were not enabled")?;
+    let mut drain = std::pin::pin!(service.drain());
+    if close_admission {
+        assert!(futures::poll!(&mut drain).is_pending());
+    }
     gate.release.notify_one();
+    if close_admission {
+        timeout(Duration::from_secs(10), drain).await?;
+    }
     let result = timeout(Duration::from_secs(10), upload).await??;
     assert!(result.is_err(), "the attachment commit failed: {result:?}");
+    if close_admission {
+        assert!(
+            holds_file(&local, ORPHAN).await?,
+            "cleanup must wait for startup"
+        );
+        assert_eq!(board.store().pending_blob_erasures().await?.len(), 1);
+        return Ok(());
+    }
     assert!(
         !holds_file(&local, ORPHAN).await?,
         "the published file of the failed commit stayed"
@@ -3688,6 +3713,64 @@ fn armed_hook(gate: &Arc<Gate>, armed: &Arc<AtomicBool>) -> board_daemon::attach
             }
         })
     })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn attachment_erase_drain_waits_for_an_admitted_delete_at_commit() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let local = Arc::new(LocalBlobStore::open(temp.path().join("attachments")).await?);
+    let gate = Arc::new(Gate::default());
+    let hook = armed_hook(&gate, &Arc::new(AtomicBool::new(true)));
+    let (_home, board, actor, item) = Box::pin(setup_with(local.clone(), None, Some(hook))).await?;
+    let comment = erase_case_comment(&board, &actor, item).await?;
+    let bytes = b"admitted attachment delete";
+    let upload = erase_case_upload(&board, &actor, item, &comment, bytes).await?;
+    let request =
+        json!({"method":"delete_attachment","params":{"attachment":upload.attachment.id}});
+    let delete = tokio::spawn({
+        let board = Arc::clone(&board);
+        async move { dispatch(&board, &actor, request).await }
+    });
+    let wait = Duration::from_secs(10);
+    timeout(wait, gate.entered.notified()).await?;
+    let service = board.attachments().ok_or("attachments were not enabled")?;
+    let mut drain = std::pin::pin!(service.drain());
+    let pending = futures::poll!(&mut drain).is_pending();
+    gate.release.notify_one();
+    assert!(pending, "the drain must count the admitted delete");
+    timeout(wait, drain).await?;
+    assert!(!holds_file(&local, bytes).await?);
+    assert_eq!(board.store().pending_blob_erasures().await?.len(), 0);
+    timeout(wait, delete).await???;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn attachment_erase_failure_rejects_an_unkeyed_retry() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let local = Arc::new(LocalBlobStore::open(temp.path().join("attachments")).await?);
+    let controlled = ControlledBlobStore::plain(local);
+    let failing = Arc::clone(&controlled.failing_deletes);
+    let (_home, board, actor, item) = Box::pin(setup(Arc::new(controlled))).await?;
+    let comment = erase_case_comment(&board, &actor, item).await?;
+    let upload = erase_case_upload(&board, &actor, item, &comment, b"unkeyed delete").await?;
+    let request =
+        json!({"method":"delete_attachment","params":{"attachment":upload.attachment.id}});
+    failing.store(1, Ordering::Release);
+    let error = dispatch(&board, &actor, request.clone())
+        .await
+        .err()
+        .ok_or("expected an erase failure")?;
+    assert_eq!(error.code, ErrorCode::Unavailable);
+    assert!(!error.retryable, "a repeat cannot erase the file");
+    assert!(error.message.contains("collector"));
+    assert_eq!(board.store().pending_blob_erasures().await?.len(), 1);
+    let repeat = dispatch(&board, &actor, request)
+        .await
+        .err()
+        .ok_or("expected a missing attachment")?;
+    assert_eq!(repeat.code, ErrorCode::NotFound);
+    Ok(())
 }
 
 /// A standalone delete erases an unused file before it answers.

@@ -326,7 +326,7 @@ impl AttachmentService {
     }
 
     async fn upload_inner(
-        &self,
+        self: &Arc<Self>,
         request: UploadRequest,
         actor: &board_core::ActorRef,
         surface: Option<board_core::Surface>,
@@ -568,11 +568,12 @@ impl AttachmentService {
         // Keep the publication lock through the write and any attempt to record
         // an erasure, even if the client drops the request.
         let key = blob.key.to_string();
+        let service = Arc::clone(self);
         // A spawned task is outside the caller's commit note scope: the
         // write records its commit in a scope of its own, which goes back
         // with the result.
         let scope = board_store::write_scope::capture();
-        let (written, note) = tokio::spawn(async move {
+        let (written, note, cleanup) = tokio::spawn(async move {
             let write = board_store::write_scope::resume(scope, store.add_attachment(&ctx, new));
             let (result, note) = board_store::commit_note::scope(write).await;
             if result.is_err()
@@ -584,13 +585,14 @@ impl AttachmentService {
                     "attachment.erase.record_failed"
                 );
             }
+            let cleanup = result.as_ref().err().and_then(|_| service.track_erase());
             // Release the shared lock before the erase takes the exclusive lock.
             drop(blob_guard);
             drop(quota_permit);
             drop(upload_permit);
             drop(agent_permit);
             drop(space_reservation);
-            (result, note)
+            (result, note, cleanup)
         })
         .await
         .map_err(|_| ApiError::internal("attachment commit task failed"))?;
@@ -598,20 +600,16 @@ impl AttachmentService {
         if let Some(generation) = note.expected() {
             board_store::commit_note::record(generation, false);
         }
-        let written = match written {
-            Ok(written) => written,
-            Err(error) => {
-                // Erase the published file unless another attachment uses it.
-                match self.erase_pending_blobs().await {
-                    Ok(report) if report.failed == 0 => {}
-                    Ok(_) => tracing::warn!("attachment.erase.incomplete"),
-                    Err(error) => {
-                        tracing::warn!(error_class = ?error.code, "attachment.erase.failed");
-                    }
+        if let Some(_guard) = cleanup {
+            match self.erase_pending_blobs().await {
+                Ok(report) if report.failed == 0 => {}
+                Ok(_) => tracing::warn!("attachment.erase.incomplete"),
+                Err(error) => {
+                    tracing::warn!(error_class = ?error.code, "attachment.erase.failed");
                 }
-                return Err(map_store_error(error));
             }
-        };
+        }
+        let written = written.map_err(map_store_error)?;
         Ok(AttachmentUploaded {
             attachment: written.value,
             cursor: written.cursor,
