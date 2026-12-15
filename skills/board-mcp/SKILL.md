@@ -122,7 +122,7 @@ These waits deliver the result to your client; whether that wakes an idle agent 
 
 ## Structured waits
 
-A task or project can wait on you with structured questions (`board_item_set_waiting` with `questions`). The item shows `wait_id` and `waiting_questions`. Answer with `board_item_answer_wait`:
+A task on either store or a project on SQLite can wait on you with structured questions (`board_item_set_waiting` with `questions`). The item shows `wait_id` and `waiting_questions`. Answer with `board_item_answer_wait`:
 
 - Give `wait`, the item's `wait_id`. The tool requires it.
 - Give one answer per question id: `selected` option indexes (zero-based), `freeform` text, or both.
