@@ -207,6 +207,8 @@ lists these methods:
   `board_filter_parse` in `items`.)
 - `stats`. The Statistics page's day series; a later change names its
   toolset.
+- `resolve_items` (resolve a batch of item references for the web UI's
+  task-reference chips). A later change can add it as a read tool.
 
 ### Results
 

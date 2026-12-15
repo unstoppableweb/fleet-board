@@ -3597,6 +3597,10 @@ impl Store for SqliteStore {
         self.admin_grants_only.load(Ordering::Relaxed)
     }
 
+    fn supports_resolve_items(&self) -> bool {
+        true
+    }
+
     fn set_admin_grants_only(&self, enabled: bool) {
         self.admin_grants_only.store(enabled, Ordering::Relaxed);
     }
@@ -3613,6 +3617,7 @@ impl Store for SqliteStore {
                 now,
                 idempotency: None,
                 surface: None,
+                client_session: None,
             },
             move |m| crate::delivery::claim(m, &excluded),
         )
@@ -3633,6 +3638,7 @@ impl Store for SqliteStore {
                 now,
                 idempotency: None,
                 surface: None,
+                client_session: None,
             },
             move |m| crate::delivery::finish(m, &batch, outcome, failure),
         )
@@ -3651,6 +3657,7 @@ impl Store for SqliteStore {
                 now,
                 idempotency: None,
                 surface: None,
+                client_session: None,
             },
             move |m| crate::delivery::renew(m, &batch),
         )
@@ -3690,6 +3697,7 @@ impl Store for SqliteStore {
                 now,
                 idempotency: None,
                 surface: None,
+                client_session: None,
             },
             crate::delivery::maintain,
         )
@@ -3708,6 +3716,7 @@ impl Store for SqliteStore {
                 now,
                 idempotency: None,
                 surface: None,
+                client_session: None,
             },
             move |m| crate::delivery::claim_probes(m, agent, limit),
         )
@@ -3737,6 +3746,7 @@ impl Store for SqliteStore {
                 now,
                 idempotency: None,
                 surface: None,
+                client_session: None,
             },
             move |m| crate::delivery::probe_success(m, agent, &channel),
         )
@@ -3757,6 +3767,7 @@ impl Store for SqliteStore {
                 now,
                 idempotency: None,
                 surface: None,
+                client_session: None,
             },
             move |m| crate::delivery::probe_failed(m, agent, &channel, failure),
         )
@@ -4322,6 +4333,7 @@ impl Store for SqliteStore {
                 now,
                 idempotency: None,
                 surface: None,
+                client_session: None,
             },
             move |m| crate::delivery::settle_repoint(m, agent, &channel, &pending_session, None),
         )
@@ -4342,6 +4354,7 @@ impl Store for SqliteStore {
                 now,
                 idempotency: None,
                 surface: None,
+                client_session: None,
             },
             move |m| {
                 crate::delivery::settle_repoint(m, agent, &channel, &pending_session, Some(reason))
@@ -4356,6 +4369,7 @@ impl Store for SqliteStore {
             now,
             idempotency: None,
             surface: None,
+            client_session: None,
         };
         self.write(&ctx, move |m| {
             let mut agent: board_core::Agent = db::one(m.conn, "agents", id, "agent")?;
@@ -4376,6 +4390,10 @@ impl Store for SqliteStore {
     }
     fn redaction_generation(&self) -> board_store::RedactionGeneration {
         self.redaction.read()
+    }
+
+    fn redaction_settled(&self) -> tokio::sync::futures::Notified<'_> {
+        self.redaction.settled.notified()
     }
 
     async fn watch_visibility(
@@ -4541,6 +4559,34 @@ impl Store for SqliteStore {
         let r = r.clone();
         self.read(move |conn, _| queries::hosted_item(conn, &r, member))
             .await
+    }
+    async fn resolve_items(
+        &self,
+        refs: &[String],
+        member: Option<AgentId>,
+    ) -> Result<Snapshot<Vec<board_core::ResolvedRef>>> {
+        if refs.is_empty() || refs.len() > board_core::limits::MAX_RESOLVE_REFS {
+            return Err(StoreError::Invalid(format!(
+                "resolve_items takes 1 to {} references",
+                board_core::limits::MAX_RESOLVE_REFS
+            )));
+        }
+        let refs = refs.to_vec();
+        #[cfg(feature = "test-support")]
+        let probe = crate::test_support::MEMBER_READ_PROBE
+            .try_with(Arc::clone)
+            .ok();
+        self.read(move |conn, store| {
+            queries::resolve_items(
+                conn,
+                store,
+                &refs,
+                member,
+                #[cfg(feature = "test-support")]
+                probe,
+            )
+        })
+        .await
     }
     async fn get_board(&self, id: BoardId) -> Result<Snapshot<BoardWithStatuses>> {
         self.read(move |conn, store| queries::board_snapshot(conn, store, id, None))
@@ -7241,6 +7287,7 @@ impl Store for SqliteStore {
                 attachments: Vec::new(),
                 structured: None,
                 surface: m.ctx.stored_surface(),
+                client_session: m.ctx.stored_client_session().map(str::to_owned),
                 revision: 0,
                 edited_at: None,
                 deleted_at: None,
@@ -7719,6 +7766,7 @@ impl Store for SqliteStore {
             now: board_core::Timestamp::now(),
             idempotency: None,
             surface: None,
+            client_session: None,
         };
         self.write(&ctx, move |m| {
             for erasure in &done {
@@ -7838,6 +7886,7 @@ impl Store for SqliteStore {
             now: board_core::Timestamp::now(),
             idempotency: None,
             surface: None,
+            client_session: None,
         };
         self.write(&ctx, move |m| {
             m.conn
@@ -9209,6 +9258,7 @@ fn answer_wait(
         attachments: Vec::new(),
         structured: Some(structured),
         surface: m.ctx.stored_surface(),
+        client_session: m.ctx.stored_client_session().map(str::to_owned),
         revision: 0,
         edited_at: None,
         deleted_at: None,

@@ -1042,6 +1042,7 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
       "actor_parent": "agt_00000000000000000000000004",
       "at": 1800000000123,
       "board": "brd_00000000000000000000000000",
+      "client_session": "ses_fixture1",
       "cursor": "dbs_00000000000000000000000000.23.00000017",
       "data": {
         "comment": {
@@ -1067,6 +1068,7 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
             "name": "protocol-agent"
           },
           "body": "@protocol-agent",
+          "client_session": "ses_fixture1",
           "created_at": 1800000000123,
           "id": "cmt_0000000000000000000000000o",
           "item_id": "tsk_0000000000000000000000000g",
@@ -1144,6 +1146,7 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
             "name": "protocol-agent"
           },
           "body": "@protocol-agent",
+          "client_session": "ses_fixture1",
           "created_at": 1800000000123,
           "edited_at": 1800000000123,
           "id": "cmt_0000000000000000000000000o",
@@ -2550,6 +2553,7 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
             "name": "protocol-agent"
           },
           "body": "@protocol-agent",
+          "client_session": "ses_fixture1",
           "created_at": 1800000000123,
           "id": "cmt_0000000000000000000000000o",
           "item_id": "tsk_0000000000000000000000000g",
@@ -2602,6 +2606,7 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
             "name": "protocol-agent"
           },
           "body": "@protocol-agent",
+          "client_session": "ses_fixture1",
           "created_at": 1800000000123,
           "id": "cmt_0000000000000000000000000o",
           "item_id": "tsk_0000000000000000000000000g",
@@ -3906,6 +3911,20 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
         "session": "session-123"
       }
     },
+    "resolve_items": {
+      "meta": {
+        "idempotency_key": "wire-contract-1"
+      },
+      "method": "resolve_items",
+      "params": {
+        "refs": [
+          "web#42",
+          "prj_00000000000000000000000000",
+          "old-web#7",
+          "not a ref"
+        ]
+      }
+    },
     "resolve_thread": {
       "meta": {
         "idempotency_key": "wire-contract-1"
@@ -4321,6 +4340,7 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
             "name": "protocol-agent"
           },
           "body": "@protocol-agent",
+          "client_session": "ses_fixture1",
           "created_at": 1800000000123,
           "id": "cmt_0000000000000000000000000o",
           "item_id": "tsk_0000000000000000000000000g",
@@ -4436,6 +4456,7 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
             "name": "protocol-agent"
           },
           "body": "### API shape\n\nWhich response API should we use?\n\nSelected: REST\n\nResponse: Keep the existing endpoints.",
+          "client_session": "ses_fixture1",
           "created_at": 1800000000123,
           "id": "cmt_0000000000000000000000000o",
           "item_id": "tsk_0000000000000000000000000g",
@@ -5004,6 +5025,7 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
             "name": "protocol-agent"
           },
           "body": "(deleted comment)",
+          "client_session": "ses_fixture1",
           "created_at": 1800000000123,
           "deleted_at": 1800000000123,
           "deleted_by": {
@@ -5122,6 +5144,7 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
             "name": "protocol-agent"
           },
           "body": "@protocol-agent",
+          "client_session": "ses_fixture1",
           "created_at": 1800000000123,
           "edited_at": 1800000000123,
           "id": "cmt_0000000000000000000000000o",
@@ -5497,6 +5520,7 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
           "name": "protocol-agent"
         },
         "body": "@protocol-agent",
+        "client_session": "ses_fixture1",
         "created_at": 1800000000123,
         "id": "cmt_0000000000000000000000000o",
         "item_id": "tsk_0000000000000000000000000g",
@@ -6357,6 +6381,7 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
               "name": "protocol-agent"
             },
             "body": "@protocol-agent",
+            "client_session": "ses_fixture1",
             "created_at": 1800000000123,
             "id": "cmt_0000000000000000000000000o",
             "item_id": "tsk_0000000000000000000000000g",
@@ -6396,6 +6421,7 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
               "name": "protocol-agent"
             },
             "body": "@protocol-agent",
+            "client_session": "ses_fixture1",
             "created_at": 1800000000123,
             "id": "cmt_00000000000000000000000004",
             "item_id": "tsk_0000000000000000000000000g",
@@ -6610,6 +6636,7 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
               "name": "protocol-agent"
             },
             "body": "@protocol-agent",
+            "client_session": "ses_fixture1",
             "created_at": 1800000000123,
             "id": "cmt_00000000000000000000000004",
             "item_id": "tsk_0000000000000000000000000g",
@@ -7523,6 +7550,7 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
             "name": "protocol-agent"
           },
           "body": "@protocol-agent",
+          "client_session": "ses_fixture1",
           "created_at": 1800000000123,
           "id": "cmt_0000000000000000000000000o",
           "item_id": "tsk_0000000000000000000000000g",
@@ -7582,6 +7610,50 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
         "replayed": false
       }
     },
+    "resolve_items": {
+      "ok": true,
+      "result": {
+        "cursor": "dbs_00000000000000000000000000.7.0a0b0c0d",
+        "items": [
+          {
+            "item": {
+              "board_id": "brd_00000000000000000000000000",
+              "board_slug": "web",
+              "id": "tsk_0000000000000000000000000g",
+              "kind": "task",
+              "number": 42,
+              "status_category": "active",
+              "title": "Referenced task"
+            },
+            "ref": "web#42"
+          },
+          {
+            "item": {
+              "board_id": "brd_00000000000000000000000000",
+              "board_slug": "web",
+              "id": "prj_00000000000000000000000000",
+              "kind": "project",
+              "number": 3,
+              "status_category": "queued",
+              "title": "Referenced project"
+            },
+            "ref": "prj_00000000000000000000000000"
+          },
+          {
+            "item": {
+              "board_id": "brd_00000000000000000000000000",
+              "board_slug": "web",
+              "id": "tsk_00000000000000000000000008",
+              "kind": "task",
+              "number": 9,
+              "status_category": "done",
+              "title": "Moved task"
+            },
+            "ref": "old-web#7"
+          }
+        ]
+      }
+    },
     "resolve_thread": {
       "ok": true,
       "result": {
@@ -7611,6 +7683,7 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
             "name": "protocol-agent"
           },
           "body": "@protocol-agent",
+          "client_session": "ses_fixture1",
           "created_at": 1800000000123,
           "id": "cmt_0000000000000000000000000o",
           "item_id": "tsk_0000000000000000000000000g",
@@ -8371,6 +8444,7 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
         "query",
         "comment.threads",
         "event.surface",
+        "event.client_session",
         "item.estimate",
         "comment.edit",
         "comment.delete",
@@ -8393,6 +8467,7 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
         "delivery.lanes",
         "list.newest_first",
         "wait.target_expired",
+        "item.resolve_refs",
         "wait.multi"
       ],
       "limits": {
@@ -8457,6 +8532,7 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
         "delete_label",
         "create_item",
         "get_item",
+        "resolve_items",
         "list_items",
         "find_items",
         "mentions_of",
@@ -8542,7 +8618,6 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
         "overflow",
         "deps_cleared",
         "waiting_on",
-        "wait_requested",
         "delivery_degraded",
         "delivery_recovered",
         "delivery_repointed",

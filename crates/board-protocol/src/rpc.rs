@@ -73,7 +73,7 @@ pub trait Method {
 }
 
 /// RPC method names supported by this crate, in manifest order.
-pub const METHOD_NAMES: [&str; 101] = [
+pub const METHOD_NAMES: [&str; 102] = [
     "daemon_status",
     "shutdown",
     "register_agent",
@@ -111,6 +111,7 @@ pub const METHOD_NAMES: [&str; 101] = [
     "delete_label",
     "create_item",
     "get_item",
+    "resolve_items",
     "list_items",
     "find_items",
     "mentions_of",
@@ -809,6 +810,17 @@ pub struct CreateItemParams {
 pub struct GetItemParams {
     /// Item id, board-local number or key.
     pub item: ItemRef,
+}
+
+/// Parameters for `resolve_items` (feature `item.resolve_refs`).
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolveItemsParams {
+    /// 1 to 100 item references, each in a form that `get_item` takes (an
+    /// item id, `<board>#<number>` or `<board>/<key>`). A reference stays
+    /// text here: one that does not parse or is too long is left out of the
+    /// result, not refused.
+    pub refs: Vec<String>,
 }
 
 /// Parameters for `list_items`.
@@ -2606,6 +2618,18 @@ pub struct ItemInfo {
     pub cursor: Cursor,
 }
 
+/// The items that a `resolve_items` batch names, read from one snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolveItemsResult {
+    /// One entry for each reference that names a live readable item, in
+    /// request order. A reference that does not resolve (it does not parse,
+    /// names no item, names a deleted item, or names an unreadable board)
+    /// and a repeated reference are left out, with no reason.
+    pub items: Vec<board_core::ResolvedRef>,
+    /// Cursor of the snapshot.
+    pub cursor: Cursor,
+}
+
 /// A status column in a board-view snapshot.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BoardColumn {
@@ -3068,6 +3092,13 @@ method!(
     ItemWritten
 );
 method!(GetItemMethod, "get_item", false, GetItemParams, ItemInfo);
+method!(
+    ResolveItemsMethod,
+    "resolve_items",
+    false,
+    ResolveItemsParams,
+    ResolveItemsResult
+);
 method!(
     ListItemsMethod,
     "list_items",
@@ -3572,6 +3603,8 @@ pub enum RequestBody {
     CreateItem(CreateItemParams),
     /// Read one item in full.
     GetItem(GetItemParams),
+    /// Resolve a batch of item references to their current display data.
+    ResolveItems(ResolveItemsParams),
     /// List item cards with server-side filters.
     ListItems(ListItemsParams),
     /// Find item cards by pull request or repository across every board.
@@ -3743,6 +3776,7 @@ impl RequestBody {
             Self::DeleteLabel(_) => "delete_label",
             Self::CreateItem(_) => "create_item",
             Self::GetItem(_) => "get_item",
+            Self::ResolveItems(_) => "resolve_items",
             Self::ListItems(_) => "list_items",
             Self::FindItems(_) => "find_items",
             Self::MentionsOf(_) => "mentions_of",

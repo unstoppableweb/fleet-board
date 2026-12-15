@@ -240,6 +240,7 @@ async fn reopen_preserves_store_and_data() -> TestResult {
                 now: Timestamp(42),
                 idempotency: None,
                 surface: None,
+                client_session: None,
             },
             NewBoard {
                 instructions: board_core::Instructions::empty(),
@@ -279,6 +280,7 @@ async fn a_restart_reclaims_an_in_flight_batch_with_the_notice() -> TestResult {
                 now: Timestamp(1),
                 idempotency: None,
                 surface: None,
+                client_session: None,
             },
             agent,
             board_core::AgentPatch {
@@ -301,6 +303,7 @@ async fn a_restart_reclaims_an_in_flight_batch_with_the_notice() -> TestResult {
                 now: Timestamp(2),
                 idempotency: None,
                 surface: None,
+                client_session: None,
             },
             SendMessage {
                 recipients: vec![agent],
@@ -396,6 +399,7 @@ async fn a_lease_claimed_at_time_zero_is_not_reclaimed_early() -> TestResult {
                 now: Timestamp(0),
                 idempotency: None,
                 surface: None,
+                client_session: None,
             },
             agent,
             board_core::AgentPatch {
@@ -418,6 +422,7 @@ async fn a_lease_claimed_at_time_zero_is_not_reclaimed_early() -> TestResult {
                 now: Timestamp(0),
                 idempotency: None,
                 surface: None,
+                client_session: None,
             },
             SendMessage {
                 recipients: vec![agent],
@@ -511,6 +516,7 @@ async fn queued_agent_with(
                 now: Timestamp(1),
                 idempotency: None,
                 surface: None,
+                client_session: None,
             },
             agent,
             board_core::AgentPatch {
@@ -534,6 +540,7 @@ async fn queued_agent_with(
                     now: Timestamp(2),
                     idempotency: None,
                     surface: None,
+                    client_session: None,
                 },
                 SendMessage {
                     recipients: vec![agent],
@@ -1384,6 +1391,7 @@ async fn a_claim_skips_a_damaged_head_channel_and_keeps_the_order_of_the_others(
                 now: Timestamp(11),
                 idempotency: None,
                 surface: None,
+                client_session: None,
             };
             let board = scoped_fixture_board(&store, &admin, "scope").await?;
             let item = store
@@ -1905,6 +1913,7 @@ async fn presence_is_stripped_from_store_events_and_idempotency_results() -> Tes
                     fingerprint: board_core::Fingerprint::from_bytes([21; 32]),
                 }),
                 surface: None,
+                client_session: None,
             },
             NewBoard {
                 instructions: board_core::Instructions::empty(),
@@ -1927,6 +1936,7 @@ async fn presence_is_stripped_from_store_events_and_idempotency_results() -> Tes
                     fingerprint: board_core::Fingerprint::from_bytes([22; 32]),
                 }),
                 surface: None,
+                client_session: None,
             },
             NewItem {
                 estimate: None,
@@ -2314,6 +2324,7 @@ async fn item_searches_use_their_lookup_indexes() -> TestResult {
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = scoped_fixture_board(&store, &admin, "title-visible").await?;
     scoped_fixture_board(&store, &admin, "title-private").await?;
@@ -2352,6 +2363,7 @@ async fn keyed_update_replays_a_result_stored_before_mentions() -> TestResult {
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(
@@ -2447,6 +2459,7 @@ async fn v13_upgrade_backfills_searchable_link_columns() -> TestResult {
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(
@@ -2551,6 +2564,7 @@ async fn v18_upgrade_does_not_backfill_existing_mentions() -> TestResult {
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let target = store
         .register_agent(
@@ -2559,6 +2573,7 @@ async fn v18_upgrade_does_not_backfill_existing_mentions() -> TestResult {
                 now: Timestamp(10),
                 idempotency: None,
                 surface: None,
+                client_session: None,
             },
             NewAgent {
                 name: AgentName::parse("legacy-target")?,
@@ -2791,6 +2806,7 @@ async fn v19_upgrade_records_who_saved_each_mention_source() -> TestResult {
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let target = fixture_actor(&store, "saver-target", 31, 10).await?;
     let target_id = target.id().ok_or("target agent")?;
@@ -2846,6 +2862,7 @@ async fn v19_upgrade_records_who_saved_each_mention_source() -> TestResult {
         now: Timestamp(20),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     store.join_board(&commenter_ctx, board.id).await?;
     store
@@ -2915,6 +2932,7 @@ async fn v20_upgrade_adds_task_relations_without_seeding_statuses() -> TestResul
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(
@@ -3152,6 +3170,7 @@ async fn v21_upgrade_preserves_data_through_watch_unified_and_attribution_migrat
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(
@@ -3338,6 +3357,7 @@ async fn v24_upgrade_adds_board_aliases_preserving_data_and_store_id() -> TestRe
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(
@@ -3569,6 +3589,7 @@ impl ScopedReadFixture {
             now: Timestamp(10),
             idempotency: None,
             surface: None,
+            client_session: None,
         };
         Ok(Self { dir, store, admin })
     }
@@ -3657,6 +3678,7 @@ async fn a_revoking_commit_holds_its_read_watches_until_they_settle() -> TestRes
             now: Timestamp(11),
             idempotency: None,
             surface: None,
+            client_session: None,
         };
         async move { store.disable_agent(&admin, agent).await }
     });
@@ -3679,7 +3701,8 @@ async fn a_revoking_commit_holds_its_read_watches_until_they_settle() -> TestRes
 /// rolled-back end, and returns after a committed end.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_read_watch_ends_only_after_a_committed_end() -> TestResult {
-    let store = ScopedReadFixture::new().await?.store;
+    let fixture = ScopedReadFixture::new().await?;
+    let ScopedReadFixture { store, .. } = fixture;
     let agent = fixture_actor(&store, "ended-reader", 31, 10).await?;
     let agent = agent.id().ok_or("missing agent")?;
     let scope = board_store::VisibilityScope::grants(agent, &[]);
@@ -3693,6 +3716,7 @@ async fn a_read_watch_ends_only_after_a_committed_end() -> TestResult {
         now: Timestamp(11),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let short = std::time::Duration::from_millis(100);
     tokio::time::sleep(short).await;
@@ -3712,7 +3736,8 @@ async fn a_read_watch_ends_only_after_a_committed_end() -> TestResult {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_redacting_commit_publishes_its_generation_before_its_watches_settle() -> TestResult {
     use board_store::{ItemVisibility::Items, VisibilityScope};
-    let ScopedReadFixture { store, admin, .. } = ScopedReadFixture::new().await?;
+    let fixture = ScopedReadFixture::new().await?;
+    let ScopedReadFixture { store, admin, .. } = fixture;
     let store = Arc::new(store);
     let reader = fixture_actor(&store, "redaction-reader", 12, 10).await?;
     let reader = reader.id().ok_or("missing reader")?;
@@ -3749,11 +3774,12 @@ async fn a_redacting_commit_publishes_its_generation_before_its_watches_settle()
 
 /// An item change reads the members of its board only while a watch
 /// follows item changes on every board its agent reads, once per board in
-/// a batch, and a failed read ends every such watch.
+/// a batch, and a failed read ends every such watch, of every agent.
 #[tokio::test]
 async fn item_watches_read_board_members_once_per_board() -> TestResult {
     use board_store::{ItemVisibility::AllItemMoves, VisibilityScope};
-    let ScopedReadFixture { store, admin, .. } = ScopedReadFixture::new().await?;
+    let fixture = ScopedReadFixture::new().await?;
+    let ScopedReadFixture { store, admin, .. } = fixture;
     let reader = fixture_actor(&store, "member-reader", 12, 10).await?;
     let reader = reader.id().ok_or("missing reader")?;
     let hidden = scoped_fixture_board(&store, &admin, "hidden").await?;
@@ -3776,23 +3802,119 @@ async fn item_watches_read_board_members_once_per_board() -> TestResult {
         let precondition = Precondition::default();
         store.delete_item(&admin, item, cascade, false, precondition)
     };
-    let all = || store.watch_visibility(VisibilityScope::hosted(reader, vec![], AllItemMoves));
+    let other = fixture_actor(&store, "member-other", 13, 10).await?;
+    let other = other.id().ok_or("missing other")?;
+    let all = |agent| store.watch_visibility(VisibilityScope::hosted(agent, vec![], AllItemMoves));
 
     let grants = store
         .watch_visibility(VisibilityScope::grants(reader, &[]))
         .await?;
     delete(ids[0], false).await?;
     assert_eq!(test_support::reader_queries(&store), 0, "a grant watch");
-    let watch = all().await?;
+    let watch = all(reader).await?;
     delete(ids[2], true).await?;
     let reads = test_support::reader_queries(&store);
     assert_eq!(reads, 1, "one read per board");
     let checks = test_support::roster_checks(&store);
     assert_eq!(checks, 1, "one check per board");
     assert!(watch.is_open() && grants.is_open(), "an unread board");
+    let other_watch = all(other).await?;
     test_support::fail_next_reader_query(&store);
     delete(ids[1], false).await?;
     assert!(watch.revoked().await, "a failed read ends the watch");
+    assert!(other_watch.revoked().await, "another agent's watch");
+    Ok(())
+}
+
+/// A watch that registers while the writer reads board members, with no
+/// watch lock held, ends with the item change of that batch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_watch_registered_during_the_member_read_ends_with_the_batch() -> TestResult {
+    use board_store::{ItemVisibility::AllItemMoves, VisibilityScope};
+    let fixture = ScopedReadFixture::new().await?;
+    let ScopedReadFixture { store, admin, .. } = fixture;
+    let store = Arc::new(store);
+    let actor = fixture_actor(&store, "gap-reader", 12, 10).await?;
+    let reader = actor.id().ok_or("missing reader")?;
+    let board = scoped_fixture_board(&store, &admin, "gap").await?;
+    let member = WriteCtx {
+        actor,
+        ..admin.clone()
+    };
+    store.join_board(&member, board).await?;
+    let input = task_input(board, "Deleted")?;
+    let item = store.create_item(&admin, input, None).await?.value.item.id;
+    let all = || store.watch_visibility(VisibilityScope::hosted(reader, vec![], AllItemMoves));
+    let first = all().await?;
+    let (at_hold, release) = test_support::hold_next_member_read(&store);
+    let delete = tokio::spawn({
+        let store = Arc::clone(&store);
+        let precondition = Precondition::default();
+        async move {
+            store
+                .delete_item(&admin, item, false, false, precondition)
+                .await
+        }
+    });
+    let wait = std::time::Duration::from_secs(10);
+    tokio::task::spawn_blocking(move || at_hold.recv_timeout(wait)).await??;
+    let registration = tokio::time::timeout(wait, all()).await;
+    release.send(())?;
+    tokio::time::timeout(wait, delete).await???;
+    let late = registration??;
+    assert!(first.revoked().await, "a watch from before the batch");
+    assert!(late.revoked().await, "a watch from the member read");
+    Ok(())
+}
+
+/// An item change on an unknown board ends every watch over item moves,
+/// on named boards or not, and an attachment watch on an unknown item
+/// ends with every item change.
+#[test]
+fn item_changes_on_unknown_boards_or_items_end_the_watch() {
+    use board_store::{ItemVisibility::AllItemMoves, VisibilityScope};
+    let agent = board_core::AgentId::new();
+    let (named, other) = (BoardId::new(), BoardId::new());
+    let item = board_core::ItemId::Task(board_core::TaskId::new());
+    let on_named = VisibilityScope::hosted(agent, vec![named], AllItemMoves);
+    let on_all = VisibilityScope::hosted(agent, vec![], AllItemMoves);
+    let ends = test_support::item_change_ends;
+    assert!(ends(&on_named, None, item), "a named watch, unknown board");
+    assert!(ends(&on_all, None, item), "a watch on all boards");
+    assert!(!ends(&on_named, Some(other), item), "another board");
+    let any_item = VisibilityScope::Attachment {
+        agent,
+        board: named,
+        item: None,
+        attachment: board_core::AttachmentId::new(),
+    };
+    assert!(ends(&any_item, Some(other), item), "an unknown item");
+}
+
+/// A rolled-back redacting delete advances `started` and `finished`, and
+/// leaves `committed` as it was until a retry commits.
+#[tokio::test]
+async fn a_rolled_back_redaction_is_not_committed() -> TestResult {
+    let fixture = ScopedReadFixture::new().await?;
+    let ScopedReadFixture { store, admin, .. } = fixture;
+    let board = scoped_fixture_board(&store, &admin, "rolled-back").await?;
+    let input = task_input(board, "Deleted")?;
+    let item = store.create_item(&admin, input, None).await?.value.item.id;
+    let delete = || store.delete_item(&admin, item, false, false, Precondition::default());
+    let noted = store.redaction_generation();
+    let reader = store.redaction_settled();
+    test_support::fail_next_revoking_commit(&store);
+    assert!(delete().await.is_err(), "the commit rolls back");
+    tokio::time::timeout(std::time::Duration::from_secs(1), reader).await?;
+    let failed = store.redaction_generation();
+    assert!(failed.started > noted.started && failed.finished > noted.finished);
+    assert_eq!(failed.committed, noted.committed);
+    assert!(!failed.committed_since(noted.finished));
+    delete().await?;
+    let done = store.redaction_generation();
+    assert!(done.started > failed.started && done.settled());
+    assert_eq!(done.committed, done.started);
+    assert!(done.committed_since(noted.finished));
     Ok(())
 }
 
@@ -4007,6 +4129,7 @@ async fn alias_triggers_refuse_direct_writes_that_bypass_the_store() -> TestResu
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(&ctx, board_input("trig-a")?)
@@ -4105,6 +4228,7 @@ async fn item_key_alias_triggers_refuse_direct_writes_that_bypass_the_store() ->
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let source = store
         .create_board(&ctx, board_input("key-trig-source")?)
@@ -4288,6 +4412,7 @@ async fn item_key_alias_trigger_conflict_maps_to_key_exists_and_rolls_back() -> 
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let source = store
         .create_board(&ctx, board_input("adapter-key-source")?)
@@ -4413,6 +4538,7 @@ async fn move_alias_trigger_conflict_maps_to_key_exists_and_rolls_back() -> Test
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let source = store
         .create_board(&ctx, board_input("drift-source")?)
@@ -4535,6 +4661,7 @@ async fn v25_upgrade_adds_alias_triggers_preserving_data_and_store_id() -> TestR
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(&ctx, board_input("v25-a")?)
@@ -4653,6 +4780,7 @@ async fn v23_upgrade_adds_event_attribution_preserving_data_and_store_id() -> Te
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(
@@ -4740,6 +4868,7 @@ async fn v26_upgrade_adds_item_aliases_preserving_data_and_store_id() -> TestRes
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(
@@ -4911,6 +5040,7 @@ async fn v27_upgrade_adds_item_key_alias_triggers_preserving_data_and_store_id()
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let source = store
         .create_board(&ctx, board_input("v27-key-source")?)
@@ -5096,6 +5226,7 @@ async fn v28_upgrade_adds_item_key_alias_guard_triggers_preserving_data_and_stor
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let source = store
         .create_board(&ctx, board_input("v28-key-source")?)
@@ -5324,6 +5455,7 @@ async fn v29_upgrade_adds_query_items_indexes_preserving_data_and_store_id() -> 
                 now: Timestamp(10),
                 idempotency: None,
                 surface: None,
+                client_session: None,
             },
             board_input("v29-query")?,
         )
@@ -5343,6 +5475,7 @@ async fn v29_upgrade_adds_query_items_indexes_preserving_data_and_store_id() -> 
                     now: Timestamp(now),
                     idempotency: None,
                     surface: None,
+                    client_session: None,
                 },
                 NewItem {
                     estimate: None,
@@ -5457,6 +5590,7 @@ async fn v30_upgrade_adds_query_items_order_indexes_preserving_data_and_store_id
         now: Timestamp(now),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(&ctx(10), board_input("v30-orders")?)
@@ -5622,6 +5756,7 @@ async fn budget_fixture(
         now: Timestamp(now),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(&ctx(10), board_input(slug)?)
@@ -6031,6 +6166,7 @@ async fn the_probe_counts_at_most_eight_candidates() -> TestResult {
         now: Timestamp(now),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let rare = fixture_actor(&store, "probe-rare", 50, 11).await?;
     let rare_id = rare.id().ok_or("an agent actor")?;
@@ -6244,6 +6380,7 @@ async fn a_small_set_reads_only_the_counted_range() -> TestResult {
         now: Timestamp(now),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(&ctx(&actor, 10), board_input("counted-range")?)
@@ -6450,6 +6587,7 @@ async fn query_small_set_cap_boundary_gives_the_same_pages() -> TestResult {
         now: Timestamp(now),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     // Created out of slug order, so creation order is not the board order.
     let mut boards = Vec::new();
@@ -7377,6 +7515,7 @@ async fn v31_upgrade_adds_comment_thread_fields_preserving_data_and_store_id() -
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(&ctx, board_input("v31-comment-threads")?)
@@ -7511,6 +7650,7 @@ async fn v34_upgrade_backfills_thread_participants_preserving_data_and_store_id(
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(&ctx, board_input("v34-participants")?)
@@ -7555,6 +7695,7 @@ async fn v34_upgrade_backfills_thread_participants_preserving_data_and_store_id(
         now: Timestamp(11),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     store.join_board(&reply_ctx, board.id).await?;
     let comment = store
@@ -7682,6 +7823,7 @@ async fn v36_upgrade_adds_query_groups_index_preserving_data_and_store_id() -> T
                 now: Timestamp(10),
                 idempotency: None,
                 surface: None,
+                client_session: None,
             },
             board_input("v32-groups")?,
         )
@@ -7701,6 +7843,7 @@ async fn v36_upgrade_adds_query_groups_index_preserving_data_and_store_id() -> T
                     now: Timestamp(now),
                     idempotency: None,
                     surface: None,
+                    client_session: None,
                 },
                 NewItem {
                     estimate: None,
@@ -7829,6 +7972,7 @@ async fn failed_first_duplicate_mark_rolls_back_lazy_status_seed() -> TestResult
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(
@@ -7950,6 +8094,7 @@ async fn v14_upgrade_adds_waiting_fields_and_keeps_history() -> TestResult {
         now: Timestamp(77),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(
@@ -8141,6 +8286,7 @@ async fn v10_owner_activity_migration_backfills_claimed_and_unclaimed_owners() -
         now: Timestamp(now),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(
@@ -8346,6 +8492,7 @@ async fn failed_jobs_do_not_abort_other_jobs_or_leave_sequence_gaps() -> TestRes
         now: Timestamp(1),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let mut jobs = vec![];
     for i in 0..32 {
@@ -8423,6 +8570,7 @@ async fn retention_uses_write_time_and_prunes_at_most_hourly() -> TestResult {
             fingerprint: board_core::Fingerprint::from_bytes([1; 32]),
         }),
         surface: None,
+        client_session: None,
     };
     let result = store
         .create_board(
@@ -8489,6 +8637,7 @@ async fn commit_failure_publishes_nothing_and_writer_recovers() -> TestResult {
         now: Timestamp(1),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let baseline = store.head().await?;
     let mut feed = store.feed();
@@ -8551,6 +8700,7 @@ async fn close_drains_accepted_commands_after_caller_cancellation() -> TestResul
         now: Timestamp(1),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let mut command = store.create_board(
         &ctx,
@@ -8594,6 +8744,7 @@ pub(crate) async fn test_actor(
         now: Timestamp(0),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let agent = store
         .register_agent(
@@ -8636,6 +8787,7 @@ async fn fixture_actor(
                 now: Timestamp(now),
                 idempotency: None,
                 surface: None,
+                client_session: None,
             },
             NewAgent {
                 name: AgentName::parse(name)?,
@@ -8683,6 +8835,7 @@ async fn v11_board_roles_upgrade_backfills_creator_and_longest_standing_admin() 
         now: Timestamp(now),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let active_board = store
         .create_board(&create(&active_creator, 30), board("active-creator")?)
@@ -8890,6 +9043,7 @@ async fn status_transitions_record_display_changes_on_primary_events() -> TestRe
         now: Timestamp(now),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(
@@ -9306,6 +9460,7 @@ async fn v3_upgrade_keeps_data_timeline_and_backfills_instruction_revision() -> 
         now: Timestamp(42),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(
@@ -9330,6 +9485,7 @@ async fn v3_upgrade_keeps_data_timeline_and_backfills_instruction_revision() -> 
                 now: Timestamp(42),
                 idempotency: None,
                 surface: None,
+                client_session: None,
             },
             NewAgent {
                 name: AgentName::parse("revision-editor")?,
@@ -9353,6 +9509,7 @@ async fn v3_upgrade_keeps_data_timeline_and_backfills_instruction_revision() -> 
         now: Timestamp(43),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     store.join_board(&editor_ctx, board.id).await?;
     store
@@ -9491,6 +9648,7 @@ async fn v4_delivery_upgrade_preserves_unread_messages_after_private_event_expir
         now: Timestamp(100),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let sent = store
         .send_message(
@@ -9536,6 +9694,7 @@ async fn v4_delivery_upgrade_preserves_unread_messages_after_private_event_expir
         now: Timestamp(200),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let registration: board_core::DeliveryChannelRegistration =
         serde_json::from_value(serde_json::json!({"kind":"exec","argv":["/unused/relay"]}))?;
@@ -9721,6 +9880,7 @@ async fn v5_upgrade_renames_watchers_to_subscribers_and_keeps_every_cursor() -> 
         now: Timestamp(50),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let actor = ctx.actor.id().ok_or("agent id")?;
     let subscriber = store
@@ -9730,6 +9890,7 @@ async fn v5_upgrade_renames_watchers_to_subscribers_and_keeps_every_cursor() -> 
                 now: Timestamp(50),
                 idempotency: None,
                 surface: None,
+                client_session: None,
             },
             NewAgent {
                 name: AgentName::parse("upgrade-subscriber")?,
@@ -10063,6 +10224,7 @@ async fn v6_upgrade_adds_pull_requests_and_keeps_data_and_timeline() -> TestResu
         now: Timestamp(42),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(
@@ -10173,6 +10335,7 @@ async fn v8_upgrade_adds_dependencies_and_keeps_data_and_timeline() -> TestResul
         now: Timestamp(42),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(
@@ -10290,6 +10453,7 @@ async fn v12_upgrade_adds_default_subscription_levels_and_keeps_history() -> Tes
         now: Timestamp(77),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(
@@ -10431,6 +10595,7 @@ async fn v7_history_migration_backfills_historical_project_activity() -> TestRes
         now: Timestamp(now),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(
@@ -10745,6 +10910,7 @@ async fn v16_attachment_upgrade_preserves_rows_and_initializes_counters() -> Tes
         now: Timestamp(1),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(
@@ -10866,6 +11032,7 @@ async fn v32_upgrade_backfills_open_child_count() -> TestResult {
         now: Timestamp(10),
         idempotency: None,
         surface: Some(board_core::Surface::Web),
+        client_session: None,
     };
     let board = store
         .create_board(&ctx, board_input("v32-children")?)
@@ -11188,6 +11355,7 @@ async fn v33_upgrade_adds_event_surface_preserving_data_and_store_id() -> TestRe
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(&ctx, board_input("v33-surface")?)
@@ -11275,6 +11443,7 @@ async fn v35_upgrade_adds_item_estimate_preserving_data_and_store_id() -> TestRe
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(&ctx, board_input("v35-estimate")?)
@@ -11442,6 +11611,7 @@ async fn v38_upgrade_adds_item_due_preserving_data_and_store_id() -> TestResult 
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(&ctx, board_input("v38-due")?)
@@ -11736,6 +11906,7 @@ async fn estimate_column_follows_the_card_through_every_write() -> TestResult {
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let scale = |board, scale| {
         (
@@ -11891,6 +12062,7 @@ async fn legacy_attachment_blob_key_survives_store_operations() -> TestResult {
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(&ctx, board_input("legacy")?)
@@ -11978,6 +12150,7 @@ async fn named_actor(
                 now: Timestamp(0),
                 idempotency: None,
                 surface: None,
+                client_session: None,
             },
             NewAgent {
                 name: AgentName::parse(name)?,
@@ -12045,6 +12218,7 @@ async fn v37_upgrade_adds_comment_edits_preserving_data_and_store_id() -> TestRe
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let store_id = store.store_id();
     let board = store
@@ -12215,6 +12389,7 @@ async fn deleted_comment_text_is_in_no_table_or_file_byte() -> TestResult {
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let watcher = WriteCtx {
         actor: named_actor(&store, "delete-watcher", 21).await?,
@@ -12246,6 +12421,7 @@ async fn deleted_comment_text_is_in_no_table_or_file_byte() -> TestResult {
                 now: Timestamp(10),
                 idempotency: None,
                 surface: None,
+                client_session: None,
             },
             watcher_id,
             board_core::AgentPatch {
@@ -12478,6 +12654,7 @@ async fn deleted_comment_text_is_in_no_table_or_file_byte() -> TestResult {
                 now: Timestamp(13),
                 idempotency: None,
                 surface: None,
+                client_session: None,
             },
             board_core::SettingsPatch {
                 inbox: board_core::InboxSettingsPatch {
@@ -12841,6 +13018,7 @@ async fn deleted_item_and_board_text_is_in_no_table_or_file_byte() -> TestResult
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let watcher = WriteCtx {
         actor: named_actor(&store, "item-delete-watcher", 21).await?,
@@ -12890,6 +13068,7 @@ async fn deleted_item_and_board_text_is_in_no_table_or_file_byte() -> TestResult
                 now: Timestamp(10),
                 idempotency: None,
                 surface: None,
+                client_session: None,
             },
             watcher_id,
             board_core::AgentPatch {
@@ -13235,6 +13414,7 @@ async fn a_clipped_delivery_summary_keeps_no_deleted_title_fragment() -> TestRes
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let member = WriteCtx {
         actor: named_actor(&store, "clip-member", 31).await?,
@@ -13373,6 +13553,7 @@ async fn delivery_claim_cleanup_leaves_excluded_stale_rows() -> TestResult {
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let mut channels = Vec::new();
     for (name, digest) in [("stale-excluded", 41), ("stale-admitted", 42)] {
@@ -13449,6 +13630,7 @@ async fn a_comment_delete_never_shares_a_writer_batch_with_an_edit() -> TestResu
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(&ctx, board_input("comment-batch")?)
@@ -13687,6 +13869,7 @@ async fn a_busy_wal_truncate_after_a_delete_is_retried() -> TestResult {
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(&ctx, board_input("wal-retry")?)
@@ -13823,6 +14006,7 @@ async fn a_wal_truncate_due_at_close_finishes_after_the_next_open() -> TestResul
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(&ctx, board_input("reopen")?)
@@ -13904,6 +14088,7 @@ async fn a_busy_truncate_after_the_upgrade_vacuum_finishes_with_the_store_open()
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     store
         .create_board(&ctx, board_input("busy-vacuum")?)
@@ -13974,6 +14159,7 @@ async fn the_upgrade_to_38_vacuums_text_freed_before_secure_delete() -> TestResu
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     store.create_board(&ctx, board_input("free-pages")?).await?;
     store.close().await?;
@@ -14063,6 +14249,7 @@ async fn v39_upgrade_replaces_the_owner_count_index_preserving_data_and_store_id
         now: Timestamp(now),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(&ctx(10), board_input("v39-owner-rank")?)
@@ -14201,6 +14388,7 @@ async fn v40_upgrade_adds_the_waiting_order_index_preserving_data_and_store_id()
         now: Timestamp(now),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(&ctx(10), board_input("v40-waiting-order")?)
@@ -14215,6 +14403,7 @@ async fn v40_upgrade_adds_the_waiting_order_index_preserving_data_and_store_id()
                 now: Timestamp(11),
                 idempotency: None,
                 surface: None,
+                client_session: None,
             },
             NewAgent {
                 name: AgentName::parse("v40-waiter")?,
@@ -14408,6 +14597,7 @@ async fn v42_upgrade_adds_delivery_lanes_preserving_data_and_store_id() -> TestR
                 now: Timestamp(10),
                 idempotency: None,
                 surface: None,
+                client_session: None,
             },
             agent,
             board_core::AgentPatch {
@@ -14433,6 +14623,7 @@ async fn v42_upgrade_adds_delivery_lanes_preserving_data_and_store_id() -> TestR
                         now: Timestamp(now),
                         idempotency: None,
                         surface: None,
+                        client_session: None,
                     },
                     board_store::SendMessage {
                         recipients: vec![agent],
@@ -14589,6 +14780,7 @@ async fn v42_upgrade_adds_delivery_lanes_preserving_data_and_store_id() -> TestR
                 now: Timestamp(36),
                 idempotency: None,
                 surface: None,
+                client_session: None,
             },
             Some(vec![sent[0]]),
         )
@@ -14623,6 +14815,7 @@ async fn v42_upgrade_adds_delivery_lanes_preserving_data_and_store_id() -> TestR
                 now: Timestamp(36),
                 idempotency: None,
                 surface: None,
+                client_session: None,
             };
             store
                 .update_agent(&ctx, agent, prefs(digest_topics))
@@ -14670,6 +14863,7 @@ async fn v42_upgrade_adds_delivery_lanes_preserving_data_and_store_id() -> TestR
                     now: Timestamp(37),
                     idempotency: None,
                     surface: None,
+                    client_session: None,
                 },
                 board_store::SendMessage {
                     recipients: vec![agent],
@@ -14843,6 +15037,7 @@ async fn digest_prefs_change_moves_only_movable_rows() -> TestResult {
         now: Timestamp(now),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     store
         .update_agent(
@@ -15019,22 +15214,27 @@ fn runbook_40_to_39() -> Result<String, Box<dyn std::error::Error>> {
     runbook_step("  -- 40 → 39: put back the 0037 count index.")
 }
 
-const ITEM_WAITS_PREV_VERSION: u32 = 44;
+fn runbook_46_to_45() -> Result<String, Box<dyn std::error::Error>> {
+    runbook_step("  -- 46 → 45: remove item_waits and card.waits when single-wait compatible.")
+}
 
-fn fixture_at_prev_item_waits(path: &std::path::Path) -> TestResult {
+fn fixture_at_v44(path: &std::path::Path) -> TestResult {
+    run_in_sqlite3_shell(path, &runbook_46_to_45()?)?;
     let connection = Connection::open(path)?;
-    connection.execute_batch(&format!(
-        "BEGIN;
-         UPDATE items SET card=json_remove(card,'$.waits'), data=json_remove(data,'$.waits');
-         DROP TABLE IF EXISTS item_waits;
-         PRAGMA user_version={ITEM_WAITS_PREV_VERSION};
-         COMMIT;"
-    ))?;
+    let count: i64 = connection.query_row(
+        "SELECT count(*) FROM events WHERE client_session IS NOT NULL",
+        [],
+        |row| row.get(0),
+    )?;
+    assert_eq!(count, 0, "historical fixture contains client_session data");
+    connection.execute_batch(
+        "BEGIN; ALTER TABLE events DROP COLUMN client_session; PRAGMA user_version=44; COMMIT;",
+    )?;
     Ok(())
 }
 
 fn fixture_at_v43(path: &std::path::Path) -> TestResult {
-    fixture_at_prev_item_waits(path)?;
+    fixture_at_v44(path)?;
     let connection = Connection::open(path)?;
     for table in ["wiki_revisions", "wiki_pages", "wiki_vault_usage"] {
         let count: i64 =
@@ -15060,6 +15260,7 @@ async fn wiki_v43_upgrade_preserves_board_and_cursor() -> TestResult {
         now: Timestamp(1),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(
@@ -15078,7 +15279,8 @@ async fn wiki_v43_upgrade_preserves_board_and_cursor() -> TestResult {
         .board;
     let head = store.head().await?;
     store.close().await?;
-    fixture_at_prev_item_waits(&path)?;
+    run_in_sqlite3_shell(&path, &runbook_46_to_45()?)?;
+    run_in_sqlite3_shell(&path, &runbook_45_to_44()?)?;
     let downgrade = runbook_44_to_43()?;
     run_in_sqlite3_shell(&path, &downgrade)?;
     refused_44_to_43(&path, &downgrade, "this step needs user_version 44", 43)?;
@@ -15112,6 +15314,181 @@ async fn wiki_v43_upgrade_preserves_board_and_cursor() -> TestResult {
             .join("wiki-upgrade.db.pre-44.bak")
             .is_file()
     );
+    Ok(())
+}
+
+fn runbook_45_to_44() -> Result<String, Box<dyn std::error::Error>> {
+    runbook_step("  -- 45 → 44: remove the events.client_session column.")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn client_session_v44_upgrade_preserves_store_and_records_session() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("client-session-upgrade.db");
+    let store = SqliteStore::open(&path)?;
+    let actor = test_actor(&store).await?;
+    let ctx = WriteCtx {
+        actor: actor.clone(),
+        now: Timestamp(1),
+        idempotency: None,
+        surface: Some(board_core::Surface::Cli),
+        client_session: None,
+    };
+    let board = store
+        .create_board(
+            &ctx,
+            NewBoard {
+                slug: BoardSlug::parse("session-upgrade")?,
+                name: "Session upgrade fixture".into(),
+                description: String::new(),
+                instructions: board_core::Instructions::empty(),
+                task_statuses: None,
+                project_statuses: None,
+            },
+        )
+        .await?
+        .value
+        .board;
+    let task = store
+        .create_item(
+            &ctx,
+            NewItem {
+                estimate: None,
+                due: None,
+                creator_level: None,
+                kind: ItemKind::Task,
+                board: board.id,
+                title: ItemTitle::parse("Before upgrade")?,
+                description: Description::empty(),
+                status: None,
+                position: board_core::input::Position::Bottom,
+                owner: None,
+                subscribers: Vec::new(),
+                priority: Priority::None,
+                labels: Vec::new(),
+                create_missing: false,
+                links: Vec::new(),
+                project: None,
+                parent: None,
+                key: None,
+                pull_requests: Vec::new(),
+                dependencies: Vec::new(),
+                fields: board_core::ItemFields::default(),
+            },
+            None,
+        )
+        .await?
+        .value
+        .item;
+    let head = store.head().await?;
+    store.close().await?;
+
+    run_in_sqlite3_shell(&path, &runbook_46_to_45()?)?;
+    let downgrade = runbook_45_to_44()?;
+    run_in_sqlite3_shell(&path, &downgrade)?;
+    refused_44_to_43(&path, &downgrade, "this step needs user_version 45", 44)?;
+    let count = board_store_sqlite::token_pass::count(&path, &std::fs::metadata(&path)?)?;
+    assert_eq!(count.schema_version, 44);
+
+    let upgraded = SqliteStore::open(&path)?;
+    assert_eq!(upgraded.store_id(), head.store_id);
+    assert_eq!(upgraded.head().await?, head);
+    upgraded.check_cursor(&head).await?;
+
+    let before_history = upgraded.item_history(task.id, PageRequest::first()).await?;
+    assert_ne!(before_history.items.len(), 0);
+    assert!(
+        before_history
+            .items
+            .iter()
+            .all(|event| event.client_session.is_none())
+    );
+
+    let session_ctx = WriteCtx {
+        actor: actor.clone(),
+        now: Timestamp(2),
+        idempotency: None,
+        surface: Some(board_core::Surface::Cli),
+        client_session: Some("ses_upgrade_45".into()),
+    };
+    let comment_written = upgraded
+        .add_comment(
+            &session_ctx,
+            task.id,
+            CommentBody::parse("after upgrade")?,
+            CommentKind::Comment,
+            None,
+            Precondition::default(),
+        )
+        .await?;
+    assert_eq!(
+        comment_written.value.comment.client_session.as_deref(),
+        Some("ses_upgrade_45")
+    );
+    assert!(
+        comment_written
+            .events
+            .iter()
+            .all(|event| event.client_session.as_deref() == Some("ses_upgrade_45"))
+    );
+
+    // A token-shaped client_session is rejected by WriteCtx::stored_client_session.
+    let token_ctx = WriteCtx {
+        actor,
+        now: Timestamp(3),
+        idempotency: None,
+        surface: Some(board_core::Surface::Cli),
+        client_session: Some(format!("bat_{}", "a".repeat(52))),
+    };
+    let token_written = upgraded
+        .add_comment(
+            &token_ctx,
+            task.id,
+            CommentBody::parse("token session filtered")?,
+            CommentKind::Comment,
+            None,
+            Precondition::default(),
+        )
+        .await?;
+    assert_eq!(token_written.value.comment.client_session, None);
+    assert!(
+        token_written
+            .events
+            .iter()
+            .all(|event| event.client_session.is_none())
+    );
+
+    let after_comments = upgraded
+        .list_comments(task.id, PageRequest::first())
+        .await?;
+    assert_eq!(
+        after_comments.items[0].client_session.as_deref(),
+        Some("ses_upgrade_45")
+    );
+    assert_eq!(after_comments.items[1].client_session, None);
+
+    let after_history = upgraded.item_history(task.id, PageRequest::first()).await?;
+    assert!(
+        after_history
+            .items
+            .iter()
+            .any(|event| event.client_session.as_deref() == Some("ses_upgrade_45"))
+    );
+    upgraded.close().await?;
+
+    let connection = Connection::open(&path)?;
+    assert_eq!(
+        connection.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))?,
+        SCHEMA_VERSION
+    );
+    assert!(
+        directory
+            .path()
+            .join("client-session-upgrade.db.pre-45.bak")
+            .is_file()
+    );
+    run_in_sqlite3_shell(&path, &runbook_46_to_45()?)?;
+    refused_44_to_43(&path, &downgrade, "client_session data must be absent", 45)?;
     Ok(())
 }
 
@@ -15152,6 +15529,7 @@ async fn wiki_v44_downgrade_refuses_data_events_and_keys() -> TestResult {
         now: Timestamp(1),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(
@@ -15189,7 +15567,8 @@ async fn wiki_v44_downgrade_refuses_data_events_and_keys() -> TestResult {
         .update_wiki_page(&ctx, board, page.id, 1, "replacement".into(), limits)
         .await?;
     store.close().await?;
-    fixture_at_prev_item_waits(&path)?;
+    run_in_sqlite3_shell(&path, &runbook_46_to_45()?)?;
+    run_in_sqlite3_shell(&path, &runbook_45_to_44()?)?;
 
     let step = runbook_44_to_43()?;
     let connection = Connection::open(&path)?;
@@ -15271,6 +15650,7 @@ async fn stored_plain_channels_remain_readable() -> TestResult {
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let sent = store
         .send_message(
@@ -15370,6 +15750,7 @@ async fn v41_upgrade_raises_the_version_for_inbox_kinds_preserving_data_and_stor
                 now: Timestamp(10),
                 idempotency: None,
                 surface: None,
+                client_session: None,
             },
             board_store::SendMessage {
                 recipients: vec![agent],
@@ -15565,6 +15946,7 @@ async fn the_38_to_37_downgrade_refuses_lvp08_data() -> TestResult {
             now: Timestamp(10),
             idempotency: None,
             surface: None,
+            client_session: None,
         };
         let board = store
             .create_board(&ctx, board_input("downgrade-guard")?)
@@ -15915,6 +16297,7 @@ async fn redaction_sweep_steps(seed: u64) -> TestResult {
         now: Timestamp(now.load(Relaxed)),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let watcher = WriteCtx {
         actor: named_actor(&store, "sweep-watcher", 31).await?,
@@ -16715,6 +17098,7 @@ async fn every_delete_kind_records_the_vacuum_marker() -> TestResult {
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(&ctx, board_input("marker")?)
@@ -16798,6 +17182,7 @@ async fn the_idle_compaction_runs_at_most_once_per_interval() -> TestResult {
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(&ctx, board_input("interval")?)
@@ -16884,6 +17269,7 @@ async fn a_compaction_on_low_disk_skips_and_keeps_the_marker() -> TestResult {
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(&ctx, board_input("low-disk")?)
@@ -17086,6 +17472,7 @@ async fn renumbered_rowids_break_no_reference() -> TestResult {
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let admin = WriteCtx {
         actor: test_actor(&store).await?,
@@ -17361,6 +17748,7 @@ async fn a_compaction_needs_twice_the_database_free() -> TestResult {
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(&ctx, board_input("headroom")?)
@@ -17438,6 +17826,7 @@ async fn no_compaction_starts_while_its_truncate_is_pending() -> TestResult {
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(&ctx, board_input("pinned")?)
@@ -17511,6 +17900,7 @@ async fn the_truncate_after_the_marker_removal_does_not_stall_the_writer() -> Te
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(&ctx, board_input("short-truncate")?)
@@ -17586,6 +17976,7 @@ async fn a_delete_is_pending_compaction_before_it_returns() -> TestResult {
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(&ctx, board_input("pending-first")?)
@@ -17654,6 +18045,7 @@ async fn a_delete_during_a_pending_truncate_keeps_its_marker() -> TestResult {
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(&ctx, board_input("busy-compaction")?)
@@ -17787,6 +18179,7 @@ async fn a_failed_compaction_truncates_keeps_the_marker_and_backs_off() -> TestR
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(&ctx, board_input("failed-vacuum")?)
@@ -17963,6 +18356,7 @@ async fn a_writer_compaction_over_its_budget_stops_and_backs_off() -> TestResult
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(&ctx, board_input("writer-budget")?)
@@ -18307,6 +18701,7 @@ async fn the_token_count_finds_stored_tokens_by_place_and_a_clean_store_has_none
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let mut input = board_input("count-clean")?;
     input.description = "a board with no token".into();
@@ -18636,6 +19031,7 @@ async fn the_token_count_makes_no_sidecar_file_and_counts_a_copy_twice() -> Test
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     store
         .create_item(
@@ -18796,6 +19192,7 @@ async fn replayed_answer_wait_checks_stored_result_on_both_replay_paths() -> Tes
         now: Timestamp(1),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let asker_agent = store
         .register_agent(
@@ -18840,6 +19237,7 @@ async fn replayed_answer_wait_checks_stored_result_on_both_replay_paths() -> Tes
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let target_ctx = WriteCtx {
         actor: ActorRef::Agent {
@@ -18849,6 +19247,7 @@ async fn replayed_answer_wait_checks_stored_result_on_both_replay_paths() -> Tes
         now: Timestamp(10),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(
@@ -18940,6 +19339,7 @@ async fn replayed_answer_wait_checks_stored_result_on_both_replay_paths() -> Tes
             fingerprint: clean_fp.clone(),
         }),
         surface: None,
+        client_session: None,
     };
     let clean_answer = board_core::AnswerWait {
         wait: clean_wait,
@@ -19114,6 +19514,7 @@ async fn replayed_answer_wait_checks_stored_result_on_both_replay_paths() -> Tes
                 fingerprint: fp,
             }),
             surface: None,
+            client_session: None,
         };
         match reopened
             .answer_wait(
@@ -19198,6 +19599,7 @@ async fn queued_writes_check_expiry_at_the_writer_clock() -> TestResult {
         now: Timestamp(10_000),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let mut ctxs = Vec::new();
     for (name, ttl, byte) in [
@@ -19411,6 +19813,7 @@ async fn wait_pick_check_uses_writer_clock() -> TestResult {
         now: Timestamp(10_000),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let asker = store
         .register_agent(
@@ -19455,6 +19858,7 @@ async fn wait_pick_check_uses_writer_clock() -> TestResult {
         now: Timestamp(20_000),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let target_ctx = WriteCtx {
         actor: ActorRef::Agent {
@@ -19464,6 +19868,7 @@ async fn wait_pick_check_uses_writer_clock() -> TestResult {
         now: Timestamp(20_000),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(
@@ -19642,6 +20047,7 @@ async fn wait_marker_notice_is_frozen_without_the_item_title() -> TestResult {
         now: Timestamp(base_now),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let register = |name: &'static str, ttl: Option<u64>, byte: u8| {
         let admin = admin.clone();
@@ -19676,6 +20082,7 @@ async fn wait_marker_notice_is_frozen_without_the_item_title() -> TestResult {
         now: Timestamp(base_now),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let target_ctx = WriteCtx {
         actor: ActorRef::Agent {
@@ -19749,6 +20156,7 @@ async fn wait_marker_notice_is_frozen_without_the_item_title() -> TestResult {
         now: Timestamp(base_now + 60_000),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     store.expire_agents(&sweep, 10).await?;
 
@@ -19815,6 +20223,7 @@ fn marker_context(agent: &board_core::Agent, byte: u8, now: i64) -> WriteCtx {
         now: Timestamp(now),
         idempotency: None,
         surface: None,
+        client_session: None,
     }
 }
 
@@ -19830,6 +20239,7 @@ async fn marker_agent(
         now: Timestamp(now),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     Ok(store
         .register_agent(
@@ -20040,6 +20450,7 @@ async fn wait_marker_reads_only_card_and_asker() -> TestResult {
         now: Timestamp(base_now + offset),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let first = store
         .expire_agents(&sweep_at(61_000), 10)
@@ -20254,6 +20665,7 @@ async fn wait_marker_never_fails_the_sweep() -> TestResult {
         now: Timestamp(base_now + 61_000),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let swept = store
         .expire_agents(&sweep, 10)
@@ -20516,6 +20928,7 @@ async fn wait_marker_checks_each_wait_row() -> TestResult {
         now: Timestamp(base_now + 61_000),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let swept = store
         .expire_agents(&sweep, 10)
@@ -20605,6 +21018,7 @@ async fn item_waits_upgrade_preserves_waits_store_id_and_history() -> TestResult
         now: Timestamp(now),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let board = store
         .create_board(&ctx(asker.clone(), 2), board_input("waits-upgrade")?)
@@ -20689,7 +21103,11 @@ async fn item_waits_upgrade_preserves_waits_store_id_and_history() -> TestResult
     let struct_wait_id = w_struct.wait_id.ok_or("missing structured wait_id")?;
     store.close().await?;
 
-    fixture_at_prev_item_waits(&path)?;
+    run_in_sqlite3_shell(&path, &runbook_46_to_45()?)?;
+    assert_eq!(
+        board_store_sqlite::token_pass::count(&path, &std::fs::metadata(&path)?)?.schema_version,
+        45
+    );
     Connection::open(&path)?.execute(
         "UPDATE items SET card=json_remove(card,'$.wait_id'), data=json_remove(data,'$.wait_id') WHERE id=?1",
         [task_plain.id.to_string()],
@@ -20757,5 +21175,199 @@ async fn item_waits_upgrade_preserves_waits_store_id_and_history() -> TestResult
         board_store_sqlite::token_pass::count(&copy, &std::fs::metadata(&copy)?)?.schema_version,
         SCHEMA_VERSION
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_unreadable_item_is_omitted_like_a_missing_one() -> TestResult {
+    let ScopedReadFixture { dir, store, admin } = ScopedReadFixture::new().await?;
+    let vis_b = scoped_fixture_board(&store, &admin, "visible").await?;
+    let hid_b = scoped_fixture_board(&store, &admin, "hidden").await?;
+    let viewer = fixture_actor(&store, "scoped-viewer", 20, 10)
+        .await?
+        .id()
+        .ok_or("viewer")?;
+    store
+        .add_member(&admin, vis_b, board_core::AgentLookup::Id(viewer), None)
+        .await?;
+    let vis = store
+        .create_item(&admin, task_input(vis_b, "V")?, None)
+        .await?
+        .value
+        .item;
+    let hid = store
+        .create_item(&admin, task_input(hid_b, "H")?, None)
+        .await?
+        .value
+        .item;
+    // Stored JSON on the ungranted board and item does not decode; the batch
+    // omits the item.
+    Connection::open(dir.path().join("board.db"))?.execute_batch(&format!(
+        "UPDATE items SET card='{{bad' WHERE id='{}';\
+         UPDATE boards SET data='{{bad' WHERE id='{hid_b}';",
+        hid.id
+    ))?;
+    let vis_ref = format!("visible#{}", vis.number);
+    let refs = [
+        hid.id.to_string(),
+        format!("hidden#{}", hid.number),
+        format!("{hid_b}#{}", hid.number),
+        vis_ref.clone(),
+    ];
+    let out = store.resolve_items(&refs, Some(viewer)).await?.value;
+    assert_eq!(out.len(), 1);
+    assert_eq!(
+        (out[0].reference.as_str(), out[0].item.id),
+        (vis_ref.as_str(), vis.id)
+    );
+    store.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_moved_item_alias_is_unreadable_without_destination_membership() -> TestResult {
+    use rusqlite::trace::{TraceEvent, TraceEventCodes};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let ScopedReadFixture {
+        dir: _dir,
+        store,
+        admin,
+    } = ScopedReadFixture::new().await?;
+    let source = scoped_fixture_board(&store, &admin, "alias-source").await?;
+    let target = scoped_fixture_board(&store, &admin, "alias-target").await?;
+    let viewer = fixture_actor(&store, "alias-viewer", 20, 10)
+        .await?
+        .id()
+        .ok_or("viewer")?;
+    store
+        .add_member(&admin, source, board_core::AgentLookup::Id(viewer), None)
+        .await?;
+    let mut input = task_input(source, "Moved task")?;
+    input.key = Some(ItemKey::parse("moved-key")?);
+    let item = store
+        .create_item(
+            &admin,
+            input,
+            Some(board_core::Fingerprint::from_bytes([1; 32])),
+        )
+        .await?
+        .value
+        .item;
+    store
+        .move_item_board(
+            &admin,
+            item.id,
+            target,
+            None,
+            None,
+            None,
+            Precondition::default(),
+            u64::MAX,
+        )
+        .await?;
+
+    let statements = Arc::new(AtomicUsize::new(0));
+    let trace_count = Arc::clone(&statements);
+    test_support::on_every_reader(&store, move |connection| {
+        let count = Arc::clone(&trace_count);
+        connection
+            .trace_v2(
+                TraceEventCodes::SQLITE_TRACE_STMT,
+                Some(move |_: TraceEvent<'_>| {
+                    count.fetch_add(1, Ordering::Relaxed);
+                }),
+            )
+            .map_err(|error| StoreError::Internal(error.to_string()))
+    })
+    .await?;
+    for (alias, missing) in [
+        (format!("alias-source#{}", item.number), "alias-source#999"),
+        ("alias-source/moved-key".to_owned(), "alias-source/absent"),
+    ] {
+        let mut counts = [0; 2];
+        for (reference, count) in [alias, missing.to_owned()].into_iter().zip(&mut counts) {
+            let batch = store.resolve_items(&[reference], Some(viewer)).await?;
+            assert_eq!(batch.value, [] as [board_core::ResolvedRef; 0]);
+            *count = statements.swap(0, Ordering::Relaxed);
+        }
+        assert!(counts[0] > 0);
+        assert_eq!(counts[0], counts[1]);
+    }
+    store.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_empty_or_oversized_batch_is_refused() -> TestResult {
+    use std::task::{Context, Poll, Waker};
+
+    let ScopedReadFixture {
+        dir: _dir, store, ..
+    } = ScopedReadFixture::new().await?;
+    let permits = test_support::hold_read_permits(&store).await?;
+    let mut context = Context::from_waker(Waker::noop());
+    let over = vec!["ops#1".to_owned(); board_core::limits::MAX_RESOLVE_REFS + 1];
+    for batch in [&[][..], &over[..]] {
+        let mut read = store.resolve_items(batch, None);
+        assert!(matches!(
+            read.as_mut().poll(&mut context),
+            Poll::Ready(Err(StoreError::Invalid(_)))
+        ));
+    }
+    drop(permits);
+    store.close().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_move_between_two_lookups_keeps_one_snapshot() -> TestResult {
+    use std::time::Duration;
+    let ScopedReadFixture {
+        dir: _dir,
+        store,
+        admin,
+    } = ScopedReadFixture::new().await?;
+    let src = scoped_fixture_board(&store, &admin, "snap-source").await?;
+    let dst = scoped_fixture_board(&store, &admin, "snap-target").await?;
+    let item = store
+        .create_item(&admin, task_input(src, "Snap")?, None)
+        .await?
+        .value
+        .item;
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+    let (go_tx, go_rx) = std::sync::mpsc::channel();
+    let hold = std::sync::Mutex::new(Some((ready_tx, go_rx)));
+    let probe: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        if let Ok(mut slot) = hold.lock()
+            && let Some((ready, go)) = slot.take()
+        {
+            let _ = ready.send(());
+            let _ = go.recv_timeout(Duration::from_secs(10));
+        }
+    });
+    let refs = [format!("snap-source#{}", item.number), item.id.to_string()];
+    let batch = test_support::interleave_member_read(probe, store.resolve_items(&refs, None));
+    let writer = async {
+        tokio::time::timeout(Duration::from_secs(2), ready_rx)
+            .await
+            .map_err(|_| "snapshot probe did not run")??;
+        let pre = Precondition::default();
+        let moved = store
+            .move_item_board(&admin, item.id, dst, None, None, None, pre, u64::MAX)
+            .await?;
+        go_tx.send(())?;
+        Ok::<_, Box<dyn std::error::Error>>(moved.cursor)
+    };
+    let (resolved, move_cursor) = tokio::join!(batch, writer);
+    let (resolved, move_cursor) = (resolved?, move_cursor?);
+    assert_eq!(resolved.value.len(), 2);
+    for e in &resolved.value {
+        assert_eq!(e.item.board_id, src);
+        assert_eq!(e.item.board_slug.as_str(), "snap-source");
+        assert_eq!(e.item.number, item.number);
+    }
+    assert!(resolved.cursor.seq < move_cursor.seq);
+    store.close().await?;
     Ok(())
 }

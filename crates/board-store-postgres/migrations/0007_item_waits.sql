@@ -1,4 +1,4 @@
--- PostgreSQL migration 0006: SQLite 45 multi-wait table (`item_waits`).
+-- PostgreSQL migration 0007: SQLite 46 multi-wait table (`item_waits`).
 
 SELECT "__workspace__".acquire_workspace_write_lock();
 
@@ -49,4 +49,4 @@ CREATE INDEX item_waits_item_ended
     ON "__workspace__".item_waits (item_id, ended_seq NULLS FIRST, wait_id)
     WHERE state OPERATOR(pg_catalog.<>) 'active';
 
-UPDATE "__workspace__".meta SET value = '45' WHERE key OPERATOR(pg_catalog.=) 'sqlite_schema';
+UPDATE "__workspace__".meta SET value = '46' WHERE key OPERATOR(pg_catalog.=) 'sqlite_schema';

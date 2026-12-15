@@ -520,6 +520,7 @@ pub async fn inbox_direct_contract(store: Arc<dyn Store>) -> CaseResult {
         now: Timestamp(300),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     store.disable_agent(&admin, actor_id(&c)?).await?;
     let before = store.unread_count(actor_id(&b)?).await?;
@@ -653,6 +654,7 @@ pub async fn comment_threads_contract(store: Arc<dyn Store>) -> CaseResult {
         now: Timestamp(106),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     assert!(matches!(
         store.resolve_thread(&admin, root.id, None).await,
@@ -1606,6 +1608,7 @@ pub async fn inbox_notifications_contract(store: Arc<dyn Store>) -> CaseResult {
         now: Timestamp(200),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let changed_settings = store.set_settings(&admin, (&settings).into()).await?;
     assert!(changed_settings.events.iter().any(|event|matches!(&event.body,EventBody::SettingsChanged{key,value} if key=="inbox.notify_self" && value==&serde_json::Value::Bool(true))));
@@ -2082,6 +2085,7 @@ pub(super) async fn human_context(store: &dyn Store, name: &str, now: i64) -> Ca
         now: Timestamp(now),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let agent = store
         .register_agent(
@@ -2112,6 +2116,7 @@ pub(super) async fn human_context(store: &dyn Store, name: &str, now: i64) -> Ca
         now: Timestamp(now),
         idempotency: None,
         surface: None,
+        client_session: None,
     })
 }
 
@@ -2289,11 +2294,12 @@ pub async fn waiting_on_contract(store: Arc<dyn Store>) -> CaseResult {
         Some("waiting-on#1 Waiting task: Waiting on you (from @wait-asker)")
     );
     assert_eq!(target_notice.items[0].body.as_str(), question.as_str());
+    assert!(first.value.wait_id.is_some());
     assert_eq!(
         target_notice.items[0]
             .reference
             .as_ref()
-            .and_then(|r| r.wait),
+            .and_then(|notice| notice.wait),
         first.value.wait_id
     );
 
@@ -4291,6 +4297,7 @@ pub async fn wait_reactivate_contract(store: Arc<dyn Store>) -> CaseResult {
         now: Timestamp(550),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let mut settings = store.get_settings().await?.value;
     settings.inbox.notify_self = true;
@@ -5281,6 +5288,7 @@ async fn expiring_context(
         now: Timestamp(now),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let agent = store
         .register_agent(
@@ -5311,6 +5319,7 @@ async fn expiring_context(
         now: Timestamp(now),
         idempotency: None,
         surface: None,
+        client_session: None,
     })
 }
 
@@ -5549,6 +5558,7 @@ pub async fn wait_target_expired_contract(store: Arc<dyn Store>) -> CaseResult {
         now: expires_at,
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let swept = store.expire_agents(&admin_sweep, 10).await?;
     assert!(swept.value.contains(&sweep_target_id));
@@ -5750,6 +5760,7 @@ pub async fn wait_target_expired_contract(store: Arc<dyn Store>) -> CaseResult {
         now: human_expires_at,
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let swept_human = store.expire_agents(&admin_human_sweep, 10).await?;
     assert!(swept_human.value.contains(&human_target_id));
@@ -5866,6 +5877,7 @@ pub async fn wait_target_expired_stored_text_contract(store: Arc<dyn Store>) -> 
         now: expires_at,
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let swept = store.expire_agents(&admin_sweep, 10).await?;
     assert!(swept.value.contains(&target_id));
@@ -5993,6 +6005,7 @@ pub async fn wait_target_expired_concurrency_contract(store: Arc<dyn Store>) -> 
         now: expires_at,
         idempotency: None,
         surface: None,
+        client_session: None,
     };
 
     // Pinned order 1: clear by the target's comment, then sweep.
@@ -6675,6 +6688,7 @@ pub async fn inbox_retention_horizon_contract(store: Arc<dyn Store>) -> CaseResu
         now: Timestamp(100),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     store.set_settings(&admin, (&settings).into()).await?;
     store.send_message(&a, direct(actor_id(&b)?)?).await?;
@@ -6932,6 +6946,7 @@ pub async fn inbox_races_contract(store: Arc<dyn Store>) -> CaseResult {
         now: Timestamp(20),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     for i in 0..12 {
         let b = context_as(store.as_ref(), &format!("joining-{i}"), 20).await?;
@@ -7123,6 +7138,7 @@ async fn exercise_settings_patch(store: &dyn Store) -> CaseResult {
         now: Timestamp(100),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let retention = board_core::SettingsPatch {
         inbox: board_core::InboxSettingsPatch {
@@ -7259,6 +7275,7 @@ pub async fn wait_target_expired_delivery_contract(store: Arc<dyn Store>) -> Cas
         now: Timestamp(now),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     for agent in [asker_id, target_id] {
         store

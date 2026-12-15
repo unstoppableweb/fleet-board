@@ -1533,6 +1533,9 @@ pub(crate) enum Agent {
         /// Print the secret token explicitly for use in another environment.
         #[arg(long)]
         print_token: bool,
+        /// Do not write a credential file; print the token once.
+        #[arg(long)]
+        no_save: bool,
     },
     /// List a page of registered agents.
     List {
@@ -1599,6 +1602,9 @@ pub(crate) enum Agent {
         /// Print the new secret token; required when no local credential exists.
         #[arg(long)]
         print_token: bool,
+        /// Print the new token once and remove any saved copy of the replaced token.
+        #[arg(long)]
+        no_save: bool,
     },
     /// Disable an agent as local administrator, preserving its history.
     Disable {
@@ -1733,7 +1739,7 @@ pub(crate) enum Settings {
 /// protocol announces.
 fn parse_topic(raw: &str) -> Result<board_core::Topic, String> {
     match serde_json::from_value::<board_core::Topic>(serde_json::Value::String(raw.to_owned())) {
-        Ok(board_core::Topic::Unknown) | Err(_) => Err(format!(
+        Ok(board_core::Topic::Unknown | board_core::Topic::WaitRequested) | Err(_) => Err(format!(
             "expected {}",
             board_protocol::handshake::TOPICS.join(", ")
         )),

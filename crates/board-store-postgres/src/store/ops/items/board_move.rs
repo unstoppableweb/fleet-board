@@ -14,7 +14,7 @@ use board_core::{
 use board_store::{ForbiddenReason, StoreError};
 
 use super::{
-    changed, counter, emit, emit_in, guard_duplicate, is_open, label_snapshot, load, member,
+    changed, counter, deps, emit, emit_in, guard_duplicate, is_open, label_snapshot, load, member,
     precondition, rank, relations::transition_changes, snapshot, status, status_change,
     uses_board_admin, write::project_check,
 };
@@ -199,7 +199,6 @@ pub(in crate::store) fn move_item_board(
             count: unsigned(children)?,
         }));
     }
-    super::require_unlinked(&mut m.c, id)?;
     project_check(&mut m.c, to_board, to_project)?;
     let source_status = status(&mut m.c, detail.card.status_id)?;
     let to_status = target_status(m, to_board, &source_status, requested, &detail.card)?;
@@ -329,6 +328,9 @@ pub(in crate::store) fn move_item_board(
         None
     };
     changed(m, &mut detail, true)?;
+    if old_open != new_open {
+        deps::refresh(m, &[source.id, to_board], &[(id, unlinked.as_ref())])?;
+    }
     let to = ItemBoardPosition {
         board_id: to_board,
         slug: target.slug.clone(),

@@ -24,10 +24,11 @@ const V2_SQL: &str = include_str!("../migrations/0002_operational_tables.sql");
 const V3_SQL: &str = include_str!("../migrations/0003_boards_and_catalog.sql");
 const V4_SQL: &str = include_str!("../migrations/0004_board_slug_triggers.sql");
 const V5_SQL: &str = include_str!("../migrations/0005_items_comments_attachments_wiki.sql");
-const V6_SQL: &str = include_str!("../migrations/0006_item_waits.sql");
+const V6_SQL: &str = include_str!("../migrations/0006_client_session.sql");
+const V7_SQL: &str = include_str!("../migrations/0007_item_waits.sql");
 
-/// Schema version introducing `item_waits` (SQLite 45 parity).
-const ITEM_WAITS_VERSION: i64 = 6;
+/// Schema version introducing `item_waits` (SQLite 46 parity).
+const ITEM_WAITS_VERSION: i64 = 7;
 
 /// The schema version this code writes and reads.
 pub const CURRENT_VERSION: i64 = ITEM_WAITS_VERSION;
@@ -188,7 +189,7 @@ const V5_CATALOG_FACTS: &str = catalog_facts!(
      'wiki_pages', 'wiki_revisions', 'wiki_vault_usage'"
 );
 
-const V6_CATALOG_FACTS: &str = catalog_facts!("'item_waits'");
+const V7_CATALOG_FACTS: &str = catalog_facts!("'item_waits'");
 
 const V5_GUARD_FACTS: &str = r#"
 WITH workspace AS (
@@ -1418,7 +1419,11 @@ function|guard_wiki_path|plpgsql|true
 function|lock_workspace_write|plpgsql|true
 "#;
 
-const V6_FACTS: &str = r"
+const V6_FACTS: &str = "\
+column|events|16|client_session|text|false||||pg_catalog.C
+";
+
+const V7_FACTS: &str = r"
 column|item_waits|1|wait_id|text|true||||pg_catalog.C
 column|item_waits|2|item_id|text|true||||pg_catalog.C
 column|item_waits|3|board_id|text|true||||pg_catalog.C
@@ -1460,8 +1465,9 @@ index key|item_waits|item_waits_pkey|1|pg_catalog.C|pg_catalog|text_ops
 table|item_waits|r|p|false|false
 ";
 
-pub(crate) const SCHEMA_FACTS: [&str; 6] =
-    [V1_FACTS, V2_FACTS, V3_FACTS, V4_FACTS, V5_FACTS, V6_FACTS];
+pub(crate) const SCHEMA_FACTS: [&str; 7] = [
+    V1_FACTS, V2_FACTS, V3_FACTS, V4_FACTS, V5_FACTS, V6_FACTS, V7_FACTS,
+];
 
 /// An error returned by the migrator. Errors before commit leave the schema
 /// unchanged. A commit error has an unknown outcome. Reconnect and retry the
@@ -1685,8 +1691,11 @@ where
         if version < 5 {
             transaction.batch_execute(&workspace_sql(V5_SQL, schema))?;
         }
-        if version < ITEM_WAITS_VERSION {
+        if version < 6 {
             transaction.batch_execute(&workspace_sql(V6_SQL, schema))?;
+        }
+        if version < ITEM_WAITS_VERSION {
+            transaction.batch_execute(&workspace_sql(V7_SQL, schema))?;
             backfill_item_waits(&mut transaction, schema)?;
         }
         transaction.batch_execute("SET LOCAL search_path TO pg_catalog, pg_temp")?;
@@ -1951,11 +1960,12 @@ pub(crate) fn verify_schema(
         "3" => (V3_CATALOG_FACTS, &SCHEMA_FACTS[..3]),
         "4" => (V4_CATALOG_FACTS, &SCHEMA_FACTS[..4]),
         "5" => (V4_CATALOG_FACTS, &SCHEMA_FACTS[..5]),
+        "6" => (V4_CATALOG_FACTS, &SCHEMA_FACTS[..6]),
         v if v == item_waits => (V4_CATALOG_FACTS, &SCHEMA_FACTS[..]),
         _ => return Err(MigrateError::SchemaCorrupt),
     };
     let mut rows = transaction.query(query, &[&schema])?;
-    if matches!(version, "4" | "5") || version == item_waits {
+    if matches!(version, "4" | "5" | "6") || version == item_waits {
         let body = V4_SQL
             .split("$guard$")
             .nth(1)
@@ -1963,7 +1973,7 @@ pub(crate) fn verify_schema(
         let body = workspace_sql(body, schema);
         rows.extend(transaction.query(V4_GUARD_FACTS, &[&schema, &body])?);
     }
-    if version == "5" || version == item_waits {
+    if matches!(version, "5" | "6") || version == item_waits {
         rows.extend(transaction.query(V5_CATALOG_FACTS, &[&schema])?);
         let body = |tag| {
             V5_SQL
@@ -1985,7 +1995,7 @@ pub(crate) fn verify_schema(
         )?);
     }
     if version == item_waits {
-        rows.extend(transaction.query(V6_CATALOG_FACTS, &[&schema])?);
+        rows.extend(transaction.query(V7_CATALOG_FACTS, &[&schema])?);
     }
     let mut actual = rows
         .iter()
@@ -2014,12 +2024,11 @@ pub(crate) fn verify_schema(
         ),
         &[&VERSION_KEY, &meta_oid],
     )?;
-    let sqlite_schema = if version == item_waits {
-        "45"
-    } else if version == "5" {
-        "44"
-    } else {
-        "43"
+    let sqlite_schema = match version {
+        v if v == item_waits => "46",
+        "6" => "45",
+        "5" => "44",
+        _ => "43",
     };
     let (mut store_id, mut sqlite_schema_valid, mut postgres_schema_valid) = (None, false, false);
     for row in &rows {

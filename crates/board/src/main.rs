@@ -132,6 +132,7 @@ impl App {
             idempotency_key: self.idempotency_key.clone(),
             unread: self.unread.clone(),
             surface: Some(board_core::Surface::Cli),
+            client_session: identity::env_client_session(),
             ..ConnectOptions::new(self.home.clone())
         };
         if let Some(request_timeout) = self.request_timeout {
@@ -157,7 +158,9 @@ impl App {
 
     async fn authenticated(&self) -> Result<Client> {
         let credential = identity::resolve(&self.home, self.agent.as_ref()).await?;
-        Ok(Client::connect(self.options(true, credential)).await?)
+        let client = Client::connect(self.options(true, credential)).await?;
+        identity::verify_selected_identity(&client, self.agent.as_ref())?;
+        Ok(client)
     }
 
     async fn board_membership_client(&self) -> Result<Client> {
@@ -175,10 +178,11 @@ impl App {
         idempotency_key: Option<board_core::IdempotencyKey>,
     ) -> Result<Client> {
         let credential = identity::resolve(&self.home, self.agent.as_ref()).await?;
-        Ok(
+        let client =
             Client::connect(self.options_with_idempotency_key(true, credential, idempotency_key))
-                .await?,
-        )
+                .await?;
+        identity::verify_selected_identity(&client, self.agent.as_ref())?;
+        Ok(client)
     }
 }
 
@@ -277,7 +281,12 @@ async fn main() -> ExitCode {
                 ClientError::ResponseLost { method, .. } => Some(*method),
                 _ => None,
             });
-            let unauthenticated = error.downcast_ref::<identity::MissingIdentity>().is_some()
+            let local_auth_error = error.downcast_ref::<identity::MissingIdentity>().is_some()
+                || error
+                    .downcast_ref::<identity::TokenFileDisabled>()
+                    .is_some()
+                || error.downcast_ref::<identity::IdentityMismatch>().is_some();
+            let unauthenticated = local_auth_error
                 || error
                     .downcast_ref::<ClientError>()
                     .is_some_and(|e| matches!(e, ClientError::Unauthorized));
@@ -289,9 +298,7 @@ async fn main() -> ExitCode {
                         .and_then(|details| details.get("reason"))
                         == Some(&Value::String("admin_required".to_owned()))
             });
-            let message = if unauthenticated
-                && error.downcast_ref::<identity::MissingIdentity>().is_none()
-            {
+            let message = if unauthenticated && !local_auth_error {
                 format!(
                     "{error:#}; run `board agent register <name>` then `export BOARD_AGENT=<name>`"
                 )
@@ -384,6 +391,10 @@ fn error_exit_code(
         .conflict_reason()
         .is_some_and(|reason| matches!(reason, ConflictReason::TooManyAliases { .. }));
     let unauthenticated = error.downcast_ref::<identity::MissingIdentity>().is_some()
+        || error
+            .downcast_ref::<identity::TokenFileDisabled>()
+            .is_some()
+        || error.downcast_ref::<identity::IdentityMismatch>().is_some()
         || error
             .downcast_ref::<ClientError>()
             .is_some_and(|client| matches!(client, ClientError::Unauthorized));
@@ -3360,7 +3371,10 @@ async fn attribution_agent_id(app: &App) -> Result<Option<board_core::AgentId>> 
         Err(error) => return Err(error),
     };
     match Client::connect(app.options(true, credential)).await {
-        Ok(client) => Ok(client.welcome().agent.as_ref().map(|agent| agent.id)),
+        Ok(client) => {
+            identity::verify_selected_identity(&client, app.agent.as_ref())?;
+            Ok(client.welcome().agent.as_ref().map(|agent| agent.id))
+        }
         Err(ClientError::Unauthorized) => Ok(None),
         Err(error) => Err(error.into()),
     }
@@ -3415,6 +3429,27 @@ async fn management_client(
         return Err(admin_required_error().into());
     }
     Ok((client, target))
+}
+
+async fn saved_rotation_token(app: &App, name: &AgentName) -> Result<Option<String>> {
+    let Some(token) = identity::saved_token(&app.home, name).await? else {
+        return Ok(None);
+    };
+    let mut options = app.options(false, Credential::Agent(token.clone()));
+    options.unread = board_client::UnreadCount::default();
+    match Client::connect(options).await {
+        Ok(client)
+            if client
+                .welcome()
+                .agent
+                .as_ref()
+                .is_some_and(|a| &a.name == name) =>
+        {
+            Ok(Some(token))
+        }
+        Ok(_) | Err(ClientError::Unauthorized) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
 }
 
 fn agent_lifetime(agent: &board_core::Agent) -> String {
@@ -3582,12 +3617,18 @@ async fn agent_command(app: &App, command: Agent) -> Result<u8> {
             harness,
             harness_ref,
             print_token,
+            no_save,
             deliver,
             yes,
         } => {
             require_admin_selection(app, admin)?;
             let deliver = delivery::confirm(deliver, false, yes).await?;
             let client = admin_client(app, admin).await?;
+            let lock = if no_save {
+                None
+            } else {
+                Some(identity::lock(&app.home).await?)
+            };
             let registered = client
                 .call::<RegisterAgentMethod>(RegisterAgentParams {
                     name,
@@ -3600,25 +3641,45 @@ async fn agent_command(app: &App, command: Agent) -> Result<u8> {
                     delivery_channels: deliver,
                 })
                 .await?;
-            let credential_file =
-                identity::save(&app.home, &registered.agent.name, registered.token.clone()).await?;
-            if app.json {
-                let mut result = json!({"agent": registered.agent, "cursor": registered.cursor, "credential_file": credential_file});
-                if print_token {
-                    result["token"] = json!(registered.token);
-                }
-                println!("{result}");
-            } else {
-                println!(
-                    "registered {} ({})",
-                    registered.agent.name,
-                    credential_file.display()
-                );
-                if print_token {
+            if no_save {
+                if app.json {
+                    let result = json!({
+                        "agent": registered.agent,
+                        "cursor": registered.cursor,
+                        "token": registered.token,
+                    });
+                    println!("{result}");
+                } else {
+                    println!("registered {} (not saved)", registered.agent.name);
                     println!("{}", registered.token);
                 }
+                eprintln!("board: token not saved; pass BOARD_AGENT_TOKEN to the target session");
+            } else {
+                let credential_file = identity::save(
+                    lock.context("missing registration lock")?,
+                    &app.home,
+                    &registered.agent.name,
+                    registered.token.clone(),
+                )
+                .await?;
+                if app.json {
+                    let mut result = json!({"agent": registered.agent, "cursor": registered.cursor, "credential_file": credential_file});
+                    if print_token {
+                        result["token"] = json!(registered.token);
+                    }
+                    println!("{result}");
+                } else {
+                    println!(
+                        "registered {} ({})",
+                        registered.agent.name,
+                        credential_file.display()
+                    );
+                    if print_token {
+                        println!("{}", registered.token);
+                    }
+                }
+                eprintln!("export BOARD_AGENT={}", registered.agent.name);
             }
-            eprintln!("export BOARD_AGENT={}", registered.agent.name);
             return Ok(0);
         }
         Agent::List {
@@ -3958,7 +4019,9 @@ async fn agent_command(app: &App, command: Agent) -> Result<u8> {
             agent,
             admin,
             print_token,
+            no_save,
         } => {
+            let lock = identity::lock(&app.home).await?;
             let (client, agent) = management_client(app, agent, admin).await?;
             let name = match agent.as_ref() {
                 Some(AgentLookup::Name(name)) => Some(name.clone()),
@@ -3988,44 +4051,95 @@ async fn agent_command(app: &App, command: Agent) -> Result<u8> {
                     }
                 }
             };
-            let local = if let Some(name) = &name {
+            let local = if !no_save && let Some(name) = &name {
                 identity::exists(&app.home, name).await?
             } else {
                 false
             };
-            if !local && !print_token {
+            if !no_save && !local && !print_token {
                 return Err(ApiError::invalid_request(
                     "no local credential file to rewrite; re-run with --print-token and store the new token immediately"
                 )
                 .into());
             }
+            let replaced = if no_save
+                && !identity::require_token_env()
+                && let Some(name) = &name
+            {
+                match client.credential() {
+                    Credential::Agent(token) => Ok(Some(token.clone())),
+                    Credential::LocalAdmin => saved_rotation_token(app, name).await,
+                }
+            } else {
+                Ok(None)
+            };
             let result = client
                 .call::<RotateAgentTokenMethod>(RotateAgentTokenParams { agent })
                 .await?;
-            let local = local || identity::exists(&app.home, &result.agent.name).await?;
-            let credential_file = if local {
-                Some(identity::save(&app.home, &result.agent.name, result.token.clone()).await?)
-            } else {
-                eprintln!(
-                    "board: the new token is not saved; store it now before leaving this session"
-                );
-                None
-            };
-            if app.json {
-                let mut output = json!({"agent": result.agent, "cursor": result.cursor, "credential_file": credential_file});
-                if print_token {
-                    output["token"] = json!(result.token);
-                }
-                println!("{output}");
-            } else {
-                let profile = serde_json::to_value(&result.agent)?;
-                println!(
-                    "{} {}",
-                    result.agent.name,
-                    profile["state"].as_str().unwrap_or("")
-                );
-                if print_token {
+            if no_save {
+                if app.json {
+                    let output = json!({
+                        "agent": result.agent,
+                        "cursor": result.cursor,
+                        "token": result.token,
+                    });
+                    println!("{output}");
+                } else {
+                    let profile = serde_json::to_value(&result.agent)?;
+                    println!(
+                        "{} {}",
+                        result.agent.name,
+                        profile["state"].as_str().unwrap_or("")
+                    );
                     println!("{}", result.token);
+                }
+                let _ = std::io::Write::flush(&mut std::io::stdout());
+                eprintln!(
+                    "board: the new token is not saved; pass BOARD_AGENT_TOKEN to the target session"
+                );
+                let cleanup = match replaced {
+                    Ok(Some(token)) => {
+                        identity::remove_matching(lock, &app.home, &result.agent.name, token).await
+                    }
+                    Err(error) => Err(error),
+                    Ok(None) => Ok(()),
+                };
+                if let Err(error) = cleanup {
+                    let file = identity::path(&app.home, &result.agent.name);
+                    eprintln!(
+                        "board: warning: could not check or remove {}: {error:#}. A dead token may remain",
+                        file.display()
+                    );
+                }
+            } else {
+                let local = local || identity::exists(&app.home, &result.agent.name).await?;
+                let credential_file = if local {
+                    Some(
+                        identity::save(lock, &app.home, &result.agent.name, result.token.clone())
+                            .await?,
+                    )
+                } else {
+                    eprintln!(
+                        "board: the new token is not saved; store it now before leaving this session"
+                    );
+                    None
+                };
+                if app.json {
+                    let mut output = json!({"agent": result.agent, "cursor": result.cursor, "credential_file": credential_file});
+                    if print_token {
+                        output["token"] = json!(result.token);
+                    }
+                    println!("{output}");
+                } else {
+                    let profile = serde_json::to_value(&result.agent)?;
+                    println!(
+                        "{} {}",
+                        result.agent.name,
+                        profile["state"].as_str().unwrap_or("")
+                    );
+                    if print_token {
+                        println!("{}", result.token);
+                    }
                 }
             }
             return Ok(0);
@@ -4068,18 +4182,15 @@ async fn web(app: &App) -> Result<u8> {
         ))
         .into());
     }
-    let token = tokio::fs::read_to_string(identity::path(&app.home, &agent.name))
-        .await
-        .map_err(|_| identity::MissingIdentity)?;
-    // Validate the credential that the browser will receive as well. A direct
-    // environment token can select an identity whose local file became stale.
-    Client::connect(app.options(true, Credential::Agent(token.trim().to_owned()))).await?;
+    let Credential::Agent(token) = client.credential() else {
+        return Err(identity::MissingIdentity.into());
+    };
     let base = client
         .daemon_info()
         .http_url
         .as_ref()
         .context("daemon has no HTTP URL")?;
-    let url = format!("{}/#token={}", base.trim_end_matches('/'), token.trim());
+    let url = format!("{}/#token={token}", base.trim_end_matches('/'));
     if app.json {
         println!("{}", json!({"url": url}));
     } else {

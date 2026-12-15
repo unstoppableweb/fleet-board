@@ -56,8 +56,8 @@ pub use error::CoreError;
 pub use event::{
     ActivityKind, ActivityQuery, ActivityScope, ActivitySince, DescriptionRevision, Event,
     EventBody, EventKind, EventVia, HandOffReason, ItemBoardPosition, ItemChange, ItemSnapshot,
-    LabelSnapshot, MoveReason, RelationChangeReason, ReleaseDetail, StatusSnapshot, Surface,
-    WaitingSnapshot,
+    LabelSnapshot, MAX_CLIENT_SESSION_BYTES, MoveReason, RelationChangeReason, ReleaseDetail,
+    StatusSnapshot, Surface, WaitingSnapshot, is_valid_client_session, parse_client_session,
 };
 pub use field::{
     FieldFilter, FieldKey, FieldValue, FieldValueChange, ItemFields, LinkFilter,
@@ -85,9 +85,9 @@ pub use item::{
     Description, DueDate, DueMark, DuplicateOf, Estimate, ItemBoard, ItemBoardMoved,
     ItemBoardSource, ItemCard, ItemDetail, ItemId, ItemKey, ItemKind, ItemRelations, ItemTitle,
     Link, LinkKind, LinkTarget, NotRepointed, NotSubscribedRelation, OwnerFilter, Priority,
-    RelatedItem, Relation, RelationKind, RelationRecord, RelationRecordKind,
-    RelationSubscriberReason, RepointReason, SubscriptionLevel, SubscriptionRef, TitleQuery,
-    WaitingQuestion,
+    RefItem, RelatedItem, Relation, RelationKind, RelationRecord, RelationRecordKind,
+    RelationSubscriberReason, RepointReason, ResolvedRef, SubscriptionLevel, SubscriptionRef,
+    TitleQuery, WaitingQuestion,
 };
 pub use label::{Label, LabelAppliesTo, LabelCatalogEntry, LabelName, LabelRef};
 pub use mention::{

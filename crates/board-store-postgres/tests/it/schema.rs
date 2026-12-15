@@ -20,7 +20,7 @@ use crate::{
 };
 
 /// The SQLite schema version that [`CURRENT_VERSION`] matches.
-const EXPECTED_SQLITE_SCHEMA: &str = "45";
+const EXPECTED_SQLITE_SCHEMA: &str = "46";
 
 /// The SQLite tables this workspace ports, plus the hosted blob state.
 const PORTED: [&str; 46] = [
@@ -685,7 +685,7 @@ fn a_fresh_workspace_migrates_once_and_keeps_its_store_id() -> TestResult {
     assert!(non_superuser, "the test migrator must not be a superuser");
     migrate(&workspace.migrator_config(), NoTls, &workspace.schema)?;
     let first = meta(&mut migrator, &workspace.schema)?;
-    assert_eq!(CURRENT_VERSION, 6);
+    assert_eq!(CURRENT_VERSION, 7);
     assert!(
         first.get("postgres_schema").map(String::as_str)
             == Some(CURRENT_VERSION.to_string().as_str()),
@@ -756,7 +756,7 @@ fn a_version_one_workspace_upgrades_and_preserves_existing_rows() -> TestResult 
             .query_one(
                 &format!(
                     "SELECT ARRAY[(SELECT to_jsonb(agent)::text FROM {schema}.agents agent), \
-                                  (SELECT to_jsonb(event)::text FROM {schema}.events event), \
+                                  (SELECT (to_jsonb(event) - 'client_session')::text FROM {schema}.events event), \
                                   (SELECT to_jsonb(message)::text FROM {schema}.messages message), \
                                   (SELECT to_jsonb(inbox)::text FROM {schema}.inbox_events inbox)]"
                 ),
@@ -775,12 +775,21 @@ fn a_version_one_workspace_upgrades_and_preserves_existing_rows() -> TestResult 
         migrate(&workspace.migrator_config(), NoTls, schema)?;
         assert!(
             meta(&mut migrator, schema)? == expected_meta,
-            "migration did not update only the PostgreSQL schema version to 5"
+            "migration did not update only the PostgreSQL schema version to 6"
         );
         assert!(
             replica_rows(&mut migrator)? == before,
             "migration changed existing replica rows"
         );
+        let session_null: bool = migrator
+            .query_one(
+                &format!("SELECT client_session IS NULL FROM {schema}.events"),
+                &[],
+            )
+            .map_err(safe("query client_session after v1 upgrade"))?
+            .try_get(0)
+            .map_err(safe("read client_session after v1 upgrade"))?;
+        assert!(session_null, "existing event client_session must be NULL");
         assert!(
             tables(&mut migrator, schema)? == PORTED,
             "the upgraded workspace does not hold exactly the ported tables"
@@ -852,7 +861,7 @@ fn a_version_two_workspace_upgrades_and_preserves_existing_rows() -> TestResult 
         migrate(&workspace.migrator_config(), NoTls, schema)?;
         assert!(
             meta(&mut migrator, schema)? == expected_meta,
-            "the version 2 migration did not update only the PostgreSQL version to 4"
+            "the version 2 migration did not update only the PostgreSQL version to 6"
         );
         assert!(
             existing_rows(&mut migrator)? == before,
@@ -956,23 +965,23 @@ fn version_four_workspace() -> Result<Workspace, Box<dyn Error>> {
     Ok(workspace)
 }
 
-fn version_five_workspace() -> Result<Workspace, Box<dyn Error>> {
-    let workspace = version_four_workspace()?;
+fn version_six_workspace() -> Result<Workspace, Box<dyn Error>> {
+    let workspace = version_five_workspace()?;
     let schema = &workspace.schema;
     workspace
         .migrator()?
         .batch_execute(&format!(
-            "{}\nUPDATE {schema}.meta SET value = '5' WHERE key = 'postgres_schema';",
-            include_str!("../../migrations/0005_items_comments_attachments_wiki.sql")
+            "{}\nUPDATE {schema}.meta SET value = '6' WHERE key = 'postgres_schema';",
+            include_str!("../../migrations/0006_client_session.sql")
                 .replace("\"__workspace__\"", &format!("\"{schema}\""))
         ))
-        .map_err(safe("apply migration 0005"))?;
+        .map_err(safe("apply migration 0006"))?;
     Ok(workspace)
 }
 
 #[test]
-fn a_version_five_workspace_upgrades_and_backfills_item_waits() -> TestResult {
-    let workspace = version_five_workspace()?;
+fn a_version_six_workspace_upgrades_and_backfills_item_waits() -> TestResult {
+    let workspace = version_six_workspace()?;
     let schema = &workspace.schema;
     let mut migrator = workspace.migrator()?;
     let asker_id = AgentId::new();
@@ -1042,18 +1051,18 @@ fn a_version_five_workspace_upgrades_and_backfills_item_waits() -> TestResult {
                 &target_json.to_string(),
             ],
         )
-        .map_err(safe("seed v5 agents"))?;
+        .map_err(safe("seed v6 agents"))?;
     migrator
         .execute(
             &format!(
                 "INSERT INTO {schema}.boards \
                  (id, slug, name, description, instructions, instructions_version, version, \
                   created_by, created_at, updated_at, data) \
-                 VALUES ($1, 'v5', 'V5', '', '', 1, 1, $2, 1, 1, '{{}}')"
+                 VALUES ($1, 'v6', 'V6', '', '', 1, 1, $2, 1, 1, '{{}}')"
             ),
             &[&board_id.to_string(), &asker_id.to_string()],
         )
-        .map_err(safe("seed v5 board"))?;
+        .map_err(safe("seed v6 board"))?;
     migrator
         .execute(
             &format!(
@@ -1062,16 +1071,16 @@ fn a_version_five_workspace_upgrades_and_backfills_item_waits() -> TestResult {
             ),
             &[&status_id.to_string(), &board_id.to_string()],
         )
-        .map_err(safe("seed v5 status"))?;
+        .map_err(safe("seed v6 status"))?;
     migrator
         .execute(
             &format!(
-                "INSERT INTO {schema}.events (seq, tag, at, actor, actor_name, kind, data) \
-                 VALUES (7, 1, 10, $1, 'asker', 'board_created', '{{}}')"
+                "INSERT INTO {schema}.events (seq, tag, at, actor, actor_name, kind, data, client_session) \
+                 VALUES (7, 1, 10, $1, 'asker', 'board_created', '{{}}', 'ses_pg_v6')"
             ),
             &[&asker_id.to_string()],
         )
-        .map_err(safe("seed v5 event"))?;
+        .map_err(safe("seed v6 event"))?;
     let insert_item = format!(
         "INSERT INTO {schema}.items \
          (id, board_id, kind, status_id, number, title, description, priority, rank, version, \
@@ -1102,7 +1111,7 @@ fn a_version_five_workspace_upgrades_and_backfills_item_waits() -> TestResult {
                 &detail_with_id.to_string(),
             ],
         )
-        .map_err(safe("seed v5 item with wait_id"))?;
+        .map_err(safe("seed v6 item with wait_id"))?;
     migrator
         .execute(
             &insert_item,
@@ -1125,7 +1134,7 @@ fn a_version_five_workspace_upgrades_and_backfills_item_waits() -> TestResult {
                 &detail_plain.to_string(),
             ],
         )
-        .map_err(safe("seed v5 plain item"))?;
+        .map_err(safe("seed v6 plain item"))?;
 
     let mut expected_meta = meta(&mut migrator, schema)?;
     expected_meta.insert("postgres_schema".into(), CURRENT_VERSION.to_string());
@@ -1137,12 +1146,12 @@ fn a_version_five_workspace_upgrades_and_backfills_item_waits() -> TestResult {
         assert_eq!(tables(&mut migrator, schema)?, PORTED);
     }
 
-    let event_count: i64 = migrator
-        .query_one(&format!("SELECT count(*) FROM {schema}.events"), &[])
-        .map_err(safe("count events"))?
+    let session: Option<String> = migrator
+        .query_one(&format!("SELECT client_session FROM {schema}.events"), &[])
+        .map_err(safe("read the single event"))?
         .try_get(0)
-        .map_err(safe("read event count"))?;
-    assert_eq!(event_count, 1, "upgrade must not emit synthetic events");
+        .map_err(safe("read the event session"))?;
+    assert_eq!(session.as_deref(), Some("ses_pg_v6"));
 
     let rows = migrator
         .query(
@@ -1213,7 +1222,7 @@ fn a_version_four_workspace_upgrades_and_preserves_existing_rows() -> TestResult
                     "SELECT ARRAY[(SELECT to_jsonb(b)::text FROM {schema}.boards b),
                                    (SELECT to_jsonb(a)::text FROM {schema}.agents a),
                                    (SELECT to_jsonb(s)::text FROM {schema}.statuses s),
-                                   (SELECT to_jsonb(e)::text FROM {schema}.events e),
+                                   (SELECT (to_jsonb(e) - 'client_session')::text FROM {schema}.events e),
                                    (SELECT to_jsonb(l)::text FROM {schema}.settings l)]"
                 ),
                 &[],
@@ -1236,7 +1245,98 @@ fn a_version_four_workspace_upgrades_and_preserves_existing_rows() -> TestResult
             snapshot(&mut migrator)? == before,
             "migration changed version 4 data"
         );
+        let session_null: bool = migrator
+            .query_one(
+                &format!("SELECT client_session IS NULL FROM {schema}.events"),
+                &[],
+            )
+            .map_err(safe("query client_session after v4 upgrade"))?
+            .try_get(0)
+            .map_err(safe("read client_session after v4 upgrade"))?;
+        assert!(session_null, "existing event client_session must be NULL");
     }
+    Ok(())
+}
+
+fn version_five_workspace() -> Result<Workspace, Box<dyn Error>> {
+    let workspace = version_four_workspace()?;
+    let schema = &workspace.schema;
+    workspace
+        .migrator()?
+        .batch_execute(&format!(
+            "{}\nUPDATE {schema}.meta SET value = '5' WHERE key = 'postgres_schema';",
+            include_str!("../../migrations/0005_items_comments_attachments_wiki.sql")
+                .replace("\"__workspace__\"", &format!("\"{schema}\""))
+        ))
+        .map_err(safe("apply migration 0005"))?;
+    Ok(workspace)
+}
+
+#[test]
+fn a_version_five_workspace_upgrades_and_preserves_existing_rows() -> TestResult {
+    let workspace = version_five_workspace()?;
+    let schema = &workspace.schema;
+    let mut migrator = workspace.migrator()?;
+    seed_slug_owner(&mut migrator, schema)?;
+    migrator
+        .batch_execute(&format!(
+            "INSERT INTO {schema}.events (seq, tag, at, actor, actor_name, kind, data)
+                 VALUES (12, 13, 14, 'agent_a', 'Alice', 'board_created', '{{}}');"
+        ))
+        .map_err(safe("seed the version 5 event"))?;
+    let snapshot = |client: &mut Client| -> Result<Vec<String>, String> {
+        client
+            .query_one(
+                &format!(
+                    "SELECT ARRAY[(SELECT to_jsonb(b)::text FROM {schema}.boards b),
+                                   (SELECT to_jsonb(a)::text FROM {schema}.agents a),
+                                   (SELECT (to_jsonb(e) - 'client_session')::text FROM {schema}.events e)]"
+                ),
+                &[],
+            )
+            .map_err(safe("query the version 5 rows"))?
+            .try_get(0)
+            .map_err(safe("read the version 5 rows"))
+    };
+    let before = snapshot(&mut migrator)?;
+    let mut expected_meta = meta(&mut migrator, schema)?;
+    expected_meta.insert("postgres_schema".into(), CURRENT_VERSION.to_string());
+    expected_meta.insert("sqlite_schema".into(), EXPECTED_SQLITE_SCHEMA.into());
+    for _ in 0..2 {
+        migrate(&workspace.migrator_config(), NoTls, schema)?;
+        assert!(
+            meta(&mut migrator, schema)? == expected_meta,
+            "expected only the schema versions to change"
+        );
+        assert!(
+            snapshot(&mut migrator)? == before,
+            "migration changed version 5 data"
+        );
+        let session_null: bool = migrator
+            .query_one(
+                &format!("SELECT client_session IS NULL FROM {schema}.events WHERE seq = 12"),
+                &[],
+            )
+            .map_err(safe("query client_session after v5 upgrade"))?
+            .try_get(0)
+            .map_err(safe("read client_session after v5 upgrade"))?;
+        assert!(session_null, "existing event client_session must be NULL");
+    }
+    migrator
+        .batch_execute(&format!(
+            "INSERT INTO {schema}.events (seq, tag, at, actor, actor_name, client_session, kind, data)
+                 VALUES (13, 14, 15, 'agent_a', 'Alice', 'ses_pg_v6', 'board_updated', '{{}}');"
+        ))
+        .map_err(safe("insert event with client_session"))?;
+    let recorded: Option<String> = migrator
+        .query_one(
+            &format!("SELECT client_session FROM {schema}.events WHERE seq = 13"),
+            &[],
+        )
+        .map_err(safe("query recorded client_session"))?
+        .try_get(0)
+        .map_err(safe("read recorded client_session"))?;
+    assert_eq!(recorded.as_deref(), Some("ses_pg_v6"));
     Ok(())
 }
 
@@ -2516,6 +2616,7 @@ fn runtime_open_refuses_older_workspaces_without_changes() -> TestResult {
         (version_three_workspace()?, 3),
         (version_four_workspace()?, 4),
         (version_five_workspace()?, 5),
+        (version_six_workspace()?, 6),
     ] {
         let schema = &workspace.schema;
         let mut migrator = workspace.migrator()?;

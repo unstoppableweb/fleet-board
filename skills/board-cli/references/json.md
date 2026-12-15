@@ -219,6 +219,8 @@ labels and optional freeform response, without repeating the prompt. The
 structured payload retains the question ids and resolved selections.
 The asker's `waiting_on` inbox notice carries the same resolved `answers`
 array; plain-comment quick replies have no fabricated structured answers.
+On a wait notice, optional `ref.wait` gives the `wait_id` of the affected
+wait. A notice without this field does not identify a specific wait.
 When a non-human wait target expires, the wait stays on the card, the expiry
 sweep records a `waiting_on` change with `target_expired: true` (`from` and
 `to` hold the same snapshot), and only the asker gets one `waiting_on` notice
@@ -508,7 +510,7 @@ A keyed retry (the same `--idempotency-key`, or a `task create --key`) whose sto
 {"error":{"code":"unavailable","message":"a delete committed while the reply was prepared, and the stored result is gone; read the current state before you send this request again","details":{"read_first":true},"retryable":false}}
 ```
 
-The same error comes for a first run, keyed or not, when a delete committed after your change and before its reply was sent. Your change committed (the message says so), but the reply is not sent, because it can hold the deleted text. Do not send the same command again as it is: read the current state first, then decide.
+For a first run, keyed or not, `details.read_first` means your change committed but the daemon withheld the reply. The message gives the reason. A delete can remove text from the reply. On a hosted board, access can also change or the release check can run out of time. Read the current state before you decide what to do. Do not repeat the change as it is.
 
 `rate_limited` is an error with `retryable: true`; it exits 1 so callers can inspect JSON and retry. `conflict/inbox_full` is exit 4. A forbidden `settings set` by an agent-kind identity exits 7. `board inbox wait` and `board task wait` have no JSON success result: they exit 2 when their condition is met, and 0 when the timeout expires or Ctrl-C is pressed. One exception: a `task wait` that skipped events (its event stream reset) and then times out prints `{"matched":false,"reason":"timeout","may_have_missed":true}` on stdout with `--json`, still with exit 0, because the task may have reached and left the condition meanwhile. Check the task before you rely on it. A task wait follows the task to a new board, evaluating `--status` and `--category` against the destination's task statuses; if the move reaches the condition it exits 2, otherwise it keeps waiting there. `task wait` exits 5 if the task is deleted. A stale `inbox wait --after` cursor is `snapshot_required` and exits 1.
 

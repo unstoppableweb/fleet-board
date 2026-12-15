@@ -99,6 +99,7 @@ fn admin(now: i64) -> WriteCtx {
         now: Timestamp(now),
         idempotency: None,
         surface: None,
+        client_session: None,
     }
 }
 
@@ -124,6 +125,7 @@ async fn agent(store: &dyn Store, name: &str) -> Result<WriteCtx, Box<dyn Error>
         now: Timestamp(2),
         idempotency: None,
         surface: None,
+        client_session: None,
     })
 }
 
@@ -704,6 +706,7 @@ pub fn queued_removal_keeps_expired_sole_admin(new: NewFixture<'_>) -> TestResul
             now: CLOCK_START,
             idempotency: None,
             surface: None,
+            client_session: None,
         };
         let board = store_board(&store, &delegate_ctx, "queued-sole-admin").await?;
         store.join_board(&member, board).await?;
@@ -2400,7 +2403,7 @@ pub fn membership_and_watches_across_pools(new: NewFixture<'_>) -> TestResult {
 /// a refused text and a failed marker, and the fourth wait is marked.
 #[rustfmt::skip]
 pub fn hosted_scans_resume_past_hidden_events(new: NewFixture<'_>) -> TestResult {
-    use super::ops::items::{Scan, Scans, history, mark_expired_waits, visible};
+    use super::ops::items::{Finish, Scan, Scans, history, mark_expired_waits, visible};
     let (workspace, store) = workspace(new)?;
     let (expiring, waits) = run(async {
         let (owner, reader) = (agent(&store, "scan-owner").await?, agent(&store, "scan-reader-x").await?);
@@ -2438,22 +2441,29 @@ pub fn hosted_scans_resume_past_hidden_events(new: NewFixture<'_>) -> TestResult
         let events = store.item_history_newest_first(item, None, PageRequest { limit: 100, after: None }).await?.items;
         let (batch, last, cursor) = (events[..2].to_vec(), events[1].seq.0, store.head().await?);
         // Past progress, a statement canceled at the stop time and a call
-        // that outlasts the read's budget both deliver the page so far.
-        for outlasts in [false, true] {
+        // that outlasts the read's budget deliver the page so far; a read
+        // whose transaction outlasts the budget delivers its last page.
+        for mode in 0..3 {
             let batch = batch.clone();
             let page = store.scanned(rid, move |c, _, scan| {
-                let finish = |items, at: Option<u64>| Ok(board_core::Page { items, next: at.map(|at| board_core::PageToken(at.to_string())), cursor });
-                let (kept, at) = visible(c, (Some(&scan), 1), |c, bound| match (bound, outlasts) {
+                let finish: Finish = Arc::new(move |items, at: Option<u64>| Ok(board_core::Page { items, next: at.map(|at| board_core::PageToken(at.to_string())), cursor }));
+                scan.done.lock().map_err(|e| StoreError::Internal(e.to_string()))?.finish = Some(Arc::clone(&finish));
+                let (kept, at) = visible(c, (Some(&scan), 1), |c, bound| match (bound, mode) {
                     (None, _) => Ok(batch.clone()),
-                    (Some(_), false) => c.exec("SELECT pg_sleep(5)", &[]).map(|_| Vec::new()),
-                    (Some(_), true) => {
+                    (Some(_), 0) => c.exec("SELECT pg_sleep(5)", &[]).map(|_| Vec::new()),
+                    (Some(_), 1) => {
                         thread::sleep(Duration::from_secs(1));
                         Ok(Vec::new())
                     }
-                }, &finish)?;
+                    (Some(_), _) => Ok(Vec::new()),
+                })?;
+                if mode == 2 {
+                    thread::sleep(Duration::from_secs(1));
+                }
                 finish(kept, at)
             }).await?;
-            assert!(page.items.is_empty() && page.next == Some(board_core::PageToken(last.to_string())), "{page:?}");
+            let next = (mode < 2).then(|| board_core::PageToken(last.to_string()));
+            assert!(page.items.is_empty() && page.next == next, "{mode} {page:?}");
         }
         let (scans, position) = (Scans::default(), |n: u64| board_core::PageToken(n.to_string()));
         let token = scans.issue(rid, "read".into(), position(0))?;
@@ -2461,6 +2471,19 @@ pub fn hosted_scans_resume_past_hidden_events(new: NewFixture<'_>) -> TestResult
         (0..200).try_for_each(|n| scans.issue(oid, "read".into(), position(n)).map(drop))?;
         let resumed = scans.resolve(rid, "read", &PageRequest { limit: 1, after: Some(token) })?;
         assert_eq!(resumed.after, Some(position(0)));
+        // A scan past 40 batches of hidden events keeps the member's other
+        // tokens: it makes a token for the page that it returns only.
+        let held = store.scans.issue(rid, "other".into(), position(1))?;
+        let hidden = store.create_board(&owner, board("scan-h")?).await?.value.board.id;
+        let far = store.create_item(&owner, task(hidden)?, None).await?.value.item.id;
+        for _ in 0..40 {
+            store.relate_items(&owner, item, far).await?;
+            store.unrelate_items(&owner, item, far).await?;
+        }
+        let scan = Scan { member: rid, scans: Arc::clone(&store.scans), stop: Instant::now() + Duration::from_secs(60), done: Arc::default() };
+        let all = store.read(move |c, s| history(c, s, (item, None, true, Some(scan)), &PageRequest { limit: 1, after: None })).await?;
+        assert!(all.items.len() == 1 && all.next.is_none(), "{all:?}");
+        store.scans.resolve(rid, "other", &PageRequest { limit: 1, after: Some(held) })?;
         let mut waits = Vec::new();
         for _ in 0..4 {
             let item = store.create_item(&owner, task(a)?, None).await?.value.item.id;

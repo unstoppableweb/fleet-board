@@ -28,6 +28,7 @@ async fn agent(store: &dyn Store, name: &str, digest: u8) -> TestResult<WriteCtx
                 now: Timestamp(1),
                 idempotency: None,
                 surface: None,
+                client_session: None,
             },
             NewAgent {
                 name: AgentName::parse(name)?,
@@ -51,6 +52,7 @@ async fn agent(store: &dyn Store, name: &str, digest: u8) -> TestResult<WriteCtx
         now: Timestamp(2),
         idempotency: None,
         surface: None,
+        client_session: None,
     })
 }
 

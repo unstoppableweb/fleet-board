@@ -481,7 +481,7 @@ impl Store for PgStore {
     #[rustfmt::skip]    async fn list_items_for_member(&self, query: ItemQuery, refs: board_store::ItemListRefs, page: PageRequest, member: AgentId) -> Result<Page<ItemCard>> { self.read(move |c, store| items::member_list(c, store, (query, refs, member), &page)).await }
     #[rustfmt::skip]    async fn get_board_view_for_member(&self, board: BoardId, kind: ItemKind, per_status: u32, member: AgentId) -> Result<BoardView> { self.read(move |c, store| items::member_board_view(c, store, (board, kind, per_status), member)).await }
     #[rustfmt::skip]    async fn get_description_revision_for_member(&self, item: &ItemRef, revision: u64, member: AgentId) -> Result<Snapshot<DescriptionRevision>> { let item = item.clone(); self.read(move |c, store| { let id = items::member_item(c, &item, member)?; items::description_revision(c, store, id, revision) }).await }
-    #[rustfmt::skip]    async fn list_items(&self, query: ItemQuery, page: PageRequest) -> Result<Page<ItemCard>> { self.read(move |c, store| items::list_items(c, store, &query, &page)).await }
+    #[rustfmt::skip]    async fn list_items(&self, query: ItemQuery, page: PageRequest) -> Result<Page<ItemCard>> { self.read(move |c, store| items::list_items(c, store, (&query, None), &page)).await }
     #[rustfmt::skip]    async fn get_board_view(&self, board: BoardId, kind: ItemKind, per_status: u32) -> Result<BoardView> { self.read(move |c, store| items::board_view(c, store, board, kind, per_status)).await }
     #[rustfmt::skip]    async fn get_description_revision(&self, item: ItemId, revision: u64) -> Result<Snapshot<DescriptionRevision>> { self.read(move |c, store| items::description_revision(c, store, item, revision)).await }
     #[rustfmt::skip]
@@ -591,6 +591,7 @@ impl Store for PgStore {
     #[rustfmt::skip]    async fn mark_duplicate(&self, ctx: &WriteCtx, item: ItemId, of: ItemId, options: MarkDuplicate) -> Result<Written<MarkDuplicateResult>> { self.write(ctx, (item, of, options), items::mark_duplicate).await }
     #[rustfmt::skip]    async fn relate_items(&self, ctx: &WriteCtx, a: ItemId, b: ItemId) -> Result<Written<RelationRecord>> { self.write(ctx, (a, b), items::relate_items).await }
     #[rustfmt::skip]    async fn unrelate_items(&self, ctx: &WriteCtx, a: ItemId, b: ItemId) -> Result<Written<Option<RelationRecord>>> { self.write(ctx, (a, b), items::unrelate_items).await }
+    #[rustfmt::skip]    async fn resolve_items(&self, _refs: &[String], _member: Option<AgentId>) -> Result<Snapshot<Vec<board_core::ResolvedRef>>> { Err(deferred("resolve_items")) }
     #[rustfmt::skip]    async fn find_items(&self, _query: FindItemsQuery, _page: PageRequest) -> Result<Page<ItemCard>> { Err(deferred("find_items")) }
     #[rustfmt::skip]    async fn query_items(&self, _query: FilterQuery, _page: PageRequest) -> Result<Page<ItemCard>> { Err(deferred("query_items")) }
     #[rustfmt::skip]    async fn query_groups(&self, _query: GroupQuery, _page: PageRequest) -> Result<board_core::filter::GroupedPage> { Err(deferred("query_groups")) }
@@ -648,9 +649,10 @@ fn touch_once(
 
 impl PgStore {
     /// A hosted event read with the page budget. Its scan returns what it
-    /// has at half of the budget, and publishes its page so far before each
-    /// further statement: when the budget ends during one, the read returns
-    /// that page, and the worker ends the statement on its own.
+    /// has at half of the budget, and publishes its progress before each
+    /// further statement and when it returns: when the budget ends during a
+    /// statement or the end of the transaction, the read returns the page of
+    /// that progress, and the worker ends the statement on its own.
     pub(super) async fn scanned(
         &self,
         member: board_core::AgentId,
@@ -659,7 +661,7 @@ impl PgStore {
         + 'static,
     ) -> Result<Page<Event>> {
         let budget = Duration::from_millis(board_core::limits::QUERY_PAGE_BUDGET_MS);
-        let done: Arc<std::sync::Mutex<Option<Page<Event>>>> = Arc::default();
+        let done: Arc<std::sync::Mutex<items::Progress>> = Arc::default();
         let (scans, stop) = (
             Arc::clone(&self.scans),
             std::time::Instant::now() + budget / 2,
@@ -678,8 +680,8 @@ impl PgStore {
                 let page = done
                     .lock()
                     .map_err(|e| StoreError::Internal(e.to_string()))?
-                    .take();
-                page.ok_or(StoreError::QueryBudget(text))
+                    .page();
+                page.unwrap_or(Err(StoreError::QueryBudget(text)))
             }
             result => result,
         }

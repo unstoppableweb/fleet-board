@@ -98,6 +98,9 @@ pub struct Comment {
     /// The client surface it was written through; absent on older comments.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub surface: Option<crate::event::Surface>,
+    /// Caller session reported through `Board-Session`; absent when not sent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_session: Option<String>,
     /// Number of edits; absent (0) for a comment never edited.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub revision: u64,

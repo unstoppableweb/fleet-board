@@ -1038,8 +1038,9 @@ pub(in crate::store) fn answer_wait(
 }
 
 /// Writes one `target_expired` event for each active wait on an expired
-/// agent, in the order the waits began: item versions and `updated_at` do
-/// not change. Each wait is updated and emitted in its own savepoint.
+/// agent in start order. The card must match the item, board, projected
+/// wait fields and selected wait ID and target. Each wait has a separate
+/// savepoint. Item versions and `updated_at` do not change.
 /// Returns skip counts `[refused, unreadable, emit_failed]`.
 pub(in crate::store) fn mark_expired_waits(
     m: &mut Mutation<'_, '_>,

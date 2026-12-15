@@ -153,6 +153,7 @@ pub const COLUMNS: &[(&str, &str, Handling)] = &[
     ("events", "actor_parent", ID),
     ("events", "via", ENUM),
     ("events", "surface", ENUM),
+    ("events", "client_session", Special(25)),
     ("hook_cursors", "agent", ID),
     ("hook_cursors", "session", Special(25)),
     ("idempotency", "agent", ID),

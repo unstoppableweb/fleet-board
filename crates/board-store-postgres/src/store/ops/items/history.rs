@@ -12,7 +12,7 @@ use board_store::StoreError;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     collections::{HashMap, VecDeque},
-    sync::Mutex,
+    sync::{Arc, Mutex},
     time::Instant,
 };
 
@@ -129,8 +129,30 @@ pub(in crate::store) struct Scan {
     pub(in crate::store) member: AgentId,
     pub(in crate::store) scans: std::sync::Arc<Scans>,
     pub(in crate::store) stop: Instant,
-    /// The page so far, which the scan publishes before each next batch.
-    pub(in crate::store) done: std::sync::Arc<Mutex<Option<Page<Event>>>>,
+    /// The progress of the scan, which it publishes before each next batch
+    /// and when it returns.
+    pub(in crate::store) done: Arc<Mutex<Progress>>,
+}
+
+/// The page of a scan from the events that it kept and the seq of the last
+/// event that it read, when it stopped.
+pub(in crate::store) type Finish =
+    Arc<dyn Fn(Vec<Event>, Option<u64>) -> Result<Page<Event>> + Send + Sync>;
+
+/// A scan's page builder and its latest kept events with the seq where it
+/// stopped. A scan token is made only for the page that a read returns.
+#[derive(Default)]
+pub(in crate::store) struct Progress {
+    pub(in crate::store) finish: Option<Finish>,
+    found: Option<(Vec<Event>, Option<u64>)>,
+}
+
+impl Progress {
+    /// The page so far, when the scan read one batch.
+    pub(in crate::store) fn page(&mut self) -> Option<Result<Page<Event>>> {
+        let (finish, (kept, at)) = (self.finish.take()?, self.found.take()?);
+        Some(finish(kept, at))
+    }
 }
 
 /// One member's scan tokens, each with its read and position, and when
@@ -207,16 +229,39 @@ impl Scans {
     }
 }
 
+/// The member and the scan positions of a hosted read.
+type Issuer = Option<(AgentId, Arc<Scans>)>;
+
 /// The scan token of a page that stopped at `position`, when it did.
 fn resume(
     page: &mut Page<Event>,
-    scan: Option<&Scan>,
-    (read, position): (String, Option<PageToken>),
+    scan: &Issuer,
+    (read, position): (&str, Option<PageToken>),
 ) -> Result<()> {
-    if let (Some(scan), Some(position)) = (scan, position) {
-        page.next = Some(scan.scans.issue(scan.member, read, position)?);
+    if let (Some((member, scans)), Some(position)) = (scan, position) {
+        page.next = Some(scans.issue(*member, read.to_owned(), position)?);
     }
     Ok(())
+}
+
+/// The issuer of a hosted read's tokens.
+fn issuer(scan: Option<&Scan>) -> Issuer {
+    scan.map(|scan| (scan.member, Arc::clone(&scan.scans)))
+}
+
+/// Reads with `visible` and builds the page; a hosted read keeps its page
+/// builder with its progress first.
+fn scanned(
+    c: &mut Conn<'_, '_>,
+    (scan, limit): (Option<&Scan>, u32),
+    read: impl FnMut(&mut Conn<'_, '_>, Option<u64>) -> Result<Vec<Event>>,
+    finish: &Finish,
+) -> Result<Page<Event>> {
+    if let Some(scan) = scan {
+        scan.done.lock().map_err(invalid)?.finish = Some(Arc::clone(finish));
+    }
+    let (found, stopped) = visible(c, (scan, limit), read)?;
+    finish(found, stopped)
 }
 
 /// Whether a statement ended at its time limit.
@@ -232,12 +277,12 @@ fn ended(error: &StoreError) -> bool {
 /// of its boards in one statement. After the first event, the scan ends
 /// each statement by its stop time; at that time, or when a statement
 /// ends at its limit, it returns what it has and the seq of the last
-/// event that it read.
+/// event that it read. Its progress, the result too, is in `scan.done`
+/// before the transaction ends.
 pub(in crate::store) fn visible(
     c: &mut Conn<'_, '_>,
     (scan, limit): (Option<&Scan>, u32),
     mut read: impl FnMut(&mut Conn<'_, '_>, Option<u64>) -> Result<Vec<Event>>,
-    finish: &dyn Fn(Vec<Event>, Option<u64>) -> Result<Page<Event>>,
 ) -> Result<(Vec<Event>, Option<u64>)> {
     let Some(scan) = scan else {
         return Ok((read(c, None)?, None));
@@ -245,16 +290,20 @@ pub(in crate::store) fn visible(
     let want = usize::try_from(limit).map_err(invalid)? + 1;
     let mut grants = super::relations::Grants::new(scan.member);
     let (mut kept, mut examined) = (Vec::new(), None);
-    loop {
+    let publish = |found: (Vec<Event>, Option<u64>)| -> Result<()> {
+        scan.done.lock().map_err(invalid)?.found = Some(found);
+        Ok(())
+    };
+    let stopped = loop {
         let left = scan
             .stop
             .saturating_duration_since(Instant::now())
             .as_millis();
         if examined.is_some() {
             if left == 0 {
-                return Ok((kept, examined));
+                break examined;
             }
-            *scan.done.lock().map_err(invalid)? = Some(finish(kept.clone(), examined)?);
+            publish((kept.clone(), examined))?;
         }
         let limit = format!("SET LOCAL statement_timeout = {left}");
         let limited = examined.map_or(Ok(0), |_| c.exec(&limit, &[]));
@@ -263,26 +312,32 @@ pub(in crate::store) fn visible(
             grants.load(c, &boards).map(|()| batch)
         });
         let batch = match batch {
-            Err(error) if examined.is_some() && ended(&error) => return Ok((kept, examined)),
+            Err(error) if examined.is_some() && ended(&error) => break examined,
             batch => batch?,
         };
-        let more = batch.len() >= want;
+        let (more, mut done) = (batch.len() >= want, None);
         for event in batch {
             if examined.is_some() && Instant::now() >= scan.stop {
-                return Ok((kept, examined));
+                done = Some(examined);
+                break;
             }
             examined = Some(event.seq.0);
             if grants.all(c, &event.board_scope())? {
                 kept.push(event);
                 if kept.len() >= want {
-                    return Ok((kept, None));
+                    done = Some(None);
+                    break;
                 }
             }
         }
-        if !more {
-            return Ok((kept, None));
+        match done {
+            Some(stopped) => break stopped,
+            None if !more => break None,
+            None => {}
         }
-    }
+    };
+    publish((kept.clone(), stopped))?;
+    Ok((kept, stopped))
 }
 
 /// An item's events in sequence order, or newest first (`since` is then
@@ -340,7 +395,9 @@ pub(in crate::store) fn history(
         query.bind(" LIMIT ?", i64::from(request.limit) + 1);
         events(c, &query)
     };
-    let finish = |found: Vec<Event>, stopped: Option<u64>| {
+    let (owned, issuer) = (request.clone(), issuer(scan.as_ref()));
+    let finish: Finish = Arc::new(move |found: Vec<Event>, stopped: Option<u64>| {
+        let request = &owned;
         let mut found = if newest_first {
             page(found, request, cursor, |e: &Event| {
                 newest(e.seq.0, NewestRead::History, item, mark)
@@ -357,11 +414,10 @@ pub(in crate::store) fn history(
             }
         };
         let position = stopped.map(position).transpose()?.map(PageToken);
-        resume(&mut found, scan.as_ref(), (key.clone(), position))?;
+        resume(&mut found, &issuer, (&key, position))?;
         Ok(found)
-    };
-    let (found, stopped) = visible(c, (scan.as_ref(), request.limit), read, &finish)?;
-    finish(found, stopped)
+    });
+    scanned(c, (scan.as_ref(), request.limit), read, &finish)
 }
 
 /// The event kinds and change filters of an activity query.
@@ -506,14 +562,14 @@ pub(in crate::store) fn activity(
             &activity_query(&query.scope, &filters, member, request.limit)?,
         )
     };
-    let finish = |found: Vec<Event>, stopped: Option<u64>| {
-        let mut found = page(found, request, cursor, |e: &Event| e.seq.0)?;
+    let (owned, issuer) = (request.clone(), issuer(scan.as_ref()));
+    let finish: Finish = Arc::new(move |found: Vec<Event>, stopped: Option<u64>| {
+        let mut found = page(found, &owned, cursor, |e: &Event| e.seq.0)?;
         let position = stopped.map(|at| encode(&at)).transpose()?.map(PageToken);
-        resume(&mut found, scan.as_ref(), (key.clone(), position))?;
+        resume(&mut found, &issuer, (&key, position))?;
         Ok(found)
-    };
-    let (found, stopped) = visible(c, (scan.as_ref(), request.limit), read, &finish)?;
-    finish(found, stopped)
+    });
+    scanned(c, (scan.as_ref(), request.limit), read, &finish)
 }
 
 /// The statement of one activity batch.

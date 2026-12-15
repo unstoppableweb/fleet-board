@@ -176,9 +176,10 @@ mod updates;
 pub use updates::item_patch_and_timestamps_contract;
 mod dependencies;
 pub use dependencies::{
-    claim_next_dependencies_contract, cross_board_dependency_contract, dependencies_contract,
+    claim_next_dependencies_contract, cross_board_dependency_contract,
+    cross_board_dependency_recount_contract, dependencies_contract,
     dependency_counter_maintenance_contract, dependency_cycle_race_contract,
-    dependency_notifications_contract,
+    dependency_notifications_contract, duplicate_repoint_large_closure_contract,
 };
 mod ownership;
 pub use ownership::{
@@ -198,6 +199,8 @@ pub use relations::{
     duplicate_permission_and_races_contract, duplicate_replacement_and_deletion_contract,
     duplicate_status_role_contract, related_items_contract,
 };
+mod resolve_refs;
+pub use resolve_refs::resolve_items_contract;
 mod wiki;
 pub use wiki::{
     wiki_append_contract, wiki_board_delete_contract, wiki_board_delete_expiry_contract,
@@ -247,6 +250,7 @@ async fn context_as(store: &dyn Store, name: &str, now: i64) -> CaseResult<Write
                 now: Timestamp(now),
                 idempotency: None,
                 surface: None,
+                client_session: None,
             };
             match store
                 .register_agent(
@@ -286,6 +290,7 @@ async fn context_as(store: &dyn Store, name: &str, now: i64) -> CaseResult<Write
         now: Timestamp(now),
         idempotency: None,
         surface: None,
+        client_session: None,
     })
 }
 
@@ -1509,6 +1514,79 @@ pub async fn pagination_board_contract(store: Arc<dyn Store>) -> CaseResult {
     Ok(())
 }
 
+/// Checks caller sessions on events and comments.
+#[doc(hidden)]
+pub async fn client_session_contract(store: Arc<dyn Store>) -> CaseResult {
+    let board = make_board(&store, "session-contract", 700).await?.board.id;
+    let item = make_item(&store, board, None, "Session item", 701)
+        .await?
+        .item
+        .id;
+    let recipient_name = "session-recipient";
+    let recipient = context_as(store.as_ref(), recipient_name, 702).await?;
+    store.join_board(&recipient, board).await?;
+
+    let start = store.head().await?;
+    let mut ctx = context(store.as_ref(), 703).await?;
+    ctx.client_session = Some("ses_contract_single".into());
+    let single = store
+        .update_board(
+            &ctx,
+            board,
+            BoardPatch {
+                name: Some("Session board".into()),
+                ..BoardPatch::default()
+            },
+        )
+        .await?;
+    assert_eq!(single.events.len(), 1);
+    assert_eq!(
+        single.events[0].client_session.as_deref(),
+        Some("ses_contract_single")
+    );
+
+    ctx.now = Timestamp(704);
+    ctx.client_session = Some("ses_contract_batch".into());
+    let comment = store
+        .add_comment(
+            &ctx,
+            item,
+            CommentBody::parse(&format!("Review with @{recipient_name}"))?,
+            CommentKind::Comment,
+            None,
+            Precondition::default(),
+        )
+        .await?;
+    assert_eq!(
+        comment.value.comment.client_session.as_deref(),
+        Some("ses_contract_batch")
+    );
+    for kind in [EventKind::CommentAdded, EventKind::SubscribersChanged] {
+        assert!(comment.events.iter().any(|event| event.body.kind() == kind));
+    }
+    assert_eq!(
+        comment
+            .events
+            .iter()
+            .map(|event| event.client_session.as_deref())
+            .collect::<Vec<_>>(),
+        vec![Some("ses_contract_batch"); comment.events.len()]
+    );
+    let comments = store.list_comments(item, PageRequest::first()).await?;
+    assert_eq!(comments.items, vec![comment.value.comment]);
+
+    let events = store
+        .events_after(&start, &EventFilter::default(), 20)
+        .await?;
+    let written = [single.events, comment.events].concat();
+    assert_eq!(events.len(), written.len());
+    for (event, written) in events.iter().zip(&written) {
+        assert_eq!(event.seq, written.seq);
+        assert_eq!(event.client_session, written.client_session);
+    }
+    Ok(())
+}
+
 /// Checks immutable comments, parent reparent/delete counters, and board
 /// deletion counts.
 #[doc(hidden)]
@@ -2527,6 +2605,7 @@ pub async fn token_rotation_contract(store: Arc<dyn Store>) -> CaseResult {
         now: Timestamp(2),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     store.rotate_agent_token(&admin, agent.id, digest).await?;
     assert!(store.agent_by_token(&token_digest).await?.is_none());
@@ -3100,6 +3179,7 @@ fn test_event(seq: u64) -> Event {
             board_id: BoardId::new(),
         },
         surface: None,
+        client_session: None,
         redacted: false,
     }
 }
@@ -3227,8 +3307,11 @@ where
     dependency_notifications_contract(factory().await).await?;
     claim_next_dependencies_contract(factory().await).await?;
     dependency_cycle_race_contract(factory().await).await?;
+    cross_board_dependency_recount_contract(factory().await).await?;
+    duplicate_repoint_large_closure_contract(factory().await).await?;
     status_delete_rank_contract(factory().await).await?;
     pagination_board_contract(factory().await).await?;
+    client_session_contract(factory().await).await?;
     comments_counters_contract(factory().await).await?;
     commit_generation_contract(factory().await).await?;
     Box::pin(mentions_side_effects_and_current_search_contract(
@@ -3244,6 +3327,7 @@ where
     Box::pin(duplicate_mark_and_reopen_contract(factory().await)).await?;
     Box::pin(duplicate_status_role_contract(factory().await)).await?;
     related_items_contract(factory().await).await?;
+    resolve_items_contract(factory().await).await?;
     Box::pin(duplicate_dependency_repoint_contract(factory().await)).await?;
     Box::pin(duplicate_permission_and_races_contract(factory().await)).await?;
     Box::pin(duplicate_replacement_and_deletion_contract(factory().await)).await?;
@@ -3528,6 +3612,20 @@ macro_rules! __conformance_tests {
                 let factory = $factory;
                 let $pattern = factory().await;
                 $crate::conformance::claim_next_dependencies_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn cross_board_dependency_recount_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::cross_board_dependency_recount_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn duplicate_repoint_large_closure_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::duplicate_repoint_large_closure_contract($store).await
             }
 
             #[tokio::test(flavor = "multi_thread")]
@@ -4551,6 +4649,13 @@ macro_rules! __conformance_tests {
             }
 
             #[tokio::test(flavor = "multi_thread")]
+            async fn client_session_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::client_session_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
             async fn comments_counters_contract() -> Result<(), $crate::StoreError> {
                 let factory = $factory;
                 let $pattern = factory().await;
@@ -4631,6 +4736,13 @@ macro_rules! __conformance_tests {
                 let factory = $factory;
                 let $pattern = factory().await;
                 $crate::conformance::related_items_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn resolve_items_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::resolve_items_contract($store).await
             }
 
             #[tokio::test(flavor = "multi_thread")]

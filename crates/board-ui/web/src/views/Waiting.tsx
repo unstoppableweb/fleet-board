@@ -14,6 +14,7 @@ import { ago, type InboxUi } from "./Inbox";
 import { lazyPanel } from "./lazy";
 import { dismissOutside } from "../ui/dismiss";
 import { ChevronDownIcon, WaitingIcon } from "../ui/icons";
+import { Count } from "../ui/Marker";
 
 export function hasWaiting(manifest: Manifest | null): boolean {
   return manifest?.features.includes(WAITING_FEATURE) ?? false;
@@ -100,10 +101,8 @@ export function WaitingButton(props: { waiting: WaitingUi }): JSX.Element {
           <WaitingIcon />
         </span>
         <span class="topbar-label">Waiting on you</span>
-        <Show when={count() !== ""}>
-          <span class="badge" data-testid="waiting-count">
-            {count()}
-          </span>
+        <Show when={feed().items.length > 0}>
+          <Count variant="capsule" tone="neutral" value={feed().items.length} partial={feed().more} testid="waiting-count" />
         </Show>
     </>
   );
