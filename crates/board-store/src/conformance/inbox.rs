@@ -4670,19 +4670,29 @@ pub async fn multi_wait_concurrency_contract(store: Arc<dyn Store>) -> CaseResul
         questions: None,
     };
     let head = store.head().await?;
-    let (chosen, reason) = one_winner(tokio::join!(
-        store.set_waiting(&other, item.id, ask, pre),
-        resume(first)
-    ))?;
-    assert_eq!(store.head().await?.seq.0, head.seq.0 + 1);
-    assert_eq!(chosen.waits.len(), 1);
-    assert_eq!(
-        store.get_item(item.id).await?.value.card.waits,
-        chosen.waits
-    );
-    let selected_id = chosen.waits[0].wait_id;
-    assert!(matches!(reason, ConflictReason::WaitExists { wait_id, .. } if wait_id == selected_id));
-    clear(selected_id).await?;
+    let (created, resumed) =
+        tokio::join!(store.set_waiting(&other, item.id, ask, pre), resume(first));
+    let created = created?;
+    assert_eq!(created.events.len(), 1);
+    assert_eq!(resumed?.events.len(), 1);
+    assert_eq!(store.head().await?.seq.0, head.seq.0 + 2);
+    let active = store.get_item(item.id).await?.value.card.waits;
+    assert_eq!(active.len(), 2);
+    let other_id = actor_id(&other)?;
+    let new_id = created
+        .value
+        .waits
+        .iter()
+        .find(|entry| entry.asker.as_ref().map(|agent| agent.id) == Some(other_id))
+        .ok_or_else(|| StoreError::Internal("missing second pair".into()))?
+        .wait_id;
+    assert_ne!(new_id, first);
+    for (id, by) in [(first, actor_id(&asker)?), (new_id, other_id)] {
+        assert!(active.iter().any(|entry| entry.wait_id == id
+            && entry.agent.id == recipient
+            && entry.asker.as_ref().map(|agent| agent.id) == Some(by)));
+        clear(id).await?;
+    }
     let second = set(recipient, None).await?.value.waits[0].wait_id;
     clear(second).await?;
     let (winner, reason) = one_winner(tokio::join!(resume(first), resume(second)))?;
