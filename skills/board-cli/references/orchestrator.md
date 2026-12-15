@@ -392,9 +392,11 @@ board task answer "web/$RUN/api" --answers answers.json --json
 Keep the positional question form for a plain wait. A comment clears a plain
 or structured wait only if exactly one active wait on the item targets its author.
 
-To pass a decision to the human, ask it again as a structured wait with them
-as the target. Ask one question for each decision. Each choice is an option
-with a label and a description. `recommended` is the zero-based index of the
+Answer or clear the delegate's wait before you ask the human. To clear it,
+set `WAIT_ID` to the delegate's wait ID and run
+`board task ask "web/$RUN/api" --clear --wait "$WAIT_ID"`.
+Then send the human a structured wait. Ask one question for each decision.
+Label and describe each option. `recommended` is the zero-based index of the
 option that you recommend, and `context` is the PR or document link. They see
 it under "Waiting on you" in the web UI and answer it there, or with `board
 task answer`. `decision.json`:
