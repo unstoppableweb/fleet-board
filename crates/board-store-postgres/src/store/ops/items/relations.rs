@@ -626,7 +626,7 @@ pub(in crate::store) fn mark_duplicate(
         super::waits::mark_ended(
             &mut m.c,
             wait,
-            "forced",
+            "cleared",
             m.ctx.now,
             m.ctx.actor.id(),
             None,
