@@ -3008,7 +3008,7 @@ expression: listed
       "openWorldHint": false,
       "readOnlyHint": false
     },
-    "description": "Mark an item as waiting on an agent or a question.",
+    "description": "Ask an agent a question on an item. SQLite replaces your own wait, but another asker's active wait returns `conflict/wait_exists`. PostgreSQL replaces the active wait regardless of asker.",
     "inputSchema": {
       "additionalProperties": false,
       "description": "Parameters for `set_waiting`.",
@@ -3357,7 +3357,7 @@ expression: listed
       "openWorldHint": false,
       "readOnlyHint": false
     },
-    "description": "Bring an item's latest cleared wait back as its active wait, with the same questions and asker (no repost). A comment by the waited-on agent clears a wait; use this to ask again. `wait` (the `wait_id` from `board_item_get_wait`) re-activates only that wait: another wait or an answered wait is `conflict` with `wait_cleared`. When that wait is active already, nothing changes.",
+    "description": "Reactivate a cleared wait with the same questions and asker. `wait` selects a `wait_id` from `board_item_get_wait`. Selecting the active ID changes nothing. With another wait active, SQLite returns `conflict/wait_exists` for an eligible cleared wait. PostgreSQL returns `conflict/wait_cleared` for a different ID while a wait is active. An answered or replaced wait or no wait returns `conflict/wait_cleared`.",
     "inputSchema": {
       "additionalProperties": false,
       "description": "Parameters for `reactivate_wait` (feature `wait.reactivate`): bring the\nlatest cleared wait of an item back as its active wait.",
