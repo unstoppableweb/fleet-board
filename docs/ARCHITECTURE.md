@@ -2796,8 +2796,11 @@ generation right before they send:
   that delete, nor its timeout result.
   Hosted tools and polls use RPC dispatch and its release decision, including
   scoped errors, replays and first-run writes. A poll keeps the watches of
-  all its reads. An inbox wait watches access before it opens. Time spent
-  waiting for a message does not count against the result's release budget.
+  all its reads. An inbox wait watches access before it opens. A matched
+  result keeps that watch. A timeout or cancel answer holds no board data
+  and keeps no watch of a read: a delete or a move that commits while the
+  wait is open does not refuse it. Time spent waiting for a message does
+  not count against the result's release budget.
   Discovery and early errors need only the credential decision. HTTP 401
   includes the bearer challenge.
   Locally, every JSON reply (a `tools/call` or `events/poll` result, a
@@ -2838,7 +2841,12 @@ generation right before they send:
   `crates/board-http/src/mcp.rs`) and then takes effect; at that bound it
   answers the retryable `unavailable` (HTTP 503). A cancel that answers
   503 took no effect, and the client sends it again after a short
-  backoff. A cancel reply holds no data and gets no last check.
+  backoff. A cancel reply holds no data and gets no last check. These are
+  the local rules. A hosted cancel takes no lock of its own: its reply gets
+  the hosted release decision, and the request guard ends the call under
+  that decision, with no await between the decision and the hand-off of the
+  202. A decision that fails (a pending change at the deadline, a
+  revocation or an expiry) leaves the call open and answers 503 or 401.
 - **Attachment download.** The handler notes `finished` before it opens
   the file, and opens it again when `started` changed after its credential
   check (at most three times, then a retryable `unavailable`). The request
@@ -5676,9 +5684,11 @@ its 250 ms budget is left out of that reply).
   at the reply's last check; a change still pending at that check is HTTP
   503, retryable, after an expiry or a confirmed revocation (401) and
   after the read-first answer of a keyed replay whose stored result a
-  delete removed (§5); a first-run write has no last check, so its
+  delete removed (§5); a local first-run write has no last check, so its
   transaction's refusal of a revoked token stays an `unauthorized` tool
-  error at HTTP 200, an open path of §5), `unsupported` (`-32602` unknown tool) and `internal` (`-32603`). Agent tokens in an error's message or details are
+  error at HTTP 200, an open path of §5; a hosted first-run write that
+  returns board data gets the release decision of §5, and a decision that
+  fails is the read-first answer), `unsupported` (`-32602` unknown tool) and `internal` (`-32603`). Agent tokens in an error's message or details are
   redacted. A change sent without an `idempotency_key` whose response was
   lost or timed out is `unavailable` with `details.outcome: "unknown"` and
   `retryable: false`. `board mcp` retries a keyed change once with the same
@@ -5718,8 +5728,10 @@ its 250 ms budget is left out of that reply).
   may have reached and left the status in that gap. A timeout without the
   flag says that the wait saw no match. After a `reset` the CLI and stdio
   wait reopen their stream from the new snapshot's cursor.
-  On HTTP, a wait whose result meets a pending credential change answers
-  the retryable pending-change `unavailable` at once, never the result.
+  On a local HTTP server, a wait whose result meets a pending credential
+  change answers the retryable pending-change `unavailable` at once, never
+  the result. On a hosted server, the result waits for the change within the
+  5 s release budget and goes out when the change rolls back (§5).
   Durable waits are M3's operations.
 - **stdio, `board mcp` (Phase 13).** An rmcp server in the `board` binary
   over `board-client` and the Unix socket. It always acts as a registered
@@ -5752,7 +5764,9 @@ its 250 ms budget is left out of that reply).
   waits at most 100 ms
   (`CANCEL_DECISION_RETRY`) for another cancel or stream frame of the same
   agent, never for a credential change, then answers the same retryable
-  503 (§5).
+  503 (§5). These are the local rules. A hosted cancel waits for a pending
+  change within the 5 s release budget, and takes effect under the
+  decision that hands off its 202 (§5).
   Each request gets its own MCP server bound to the authenticated agent;
   the call and wait caps are per agent across both listeners. Without the
   flag, `/mcp` is 404 and the manifest has no `mcp.http`.

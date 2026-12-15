@@ -206,9 +206,16 @@ impl McpLimits {
         Some((registration, token))
     }
 
+    /// The token of the agent's own call with this request id, if it runs.
+    fn token(&self, agent: AgentId, id: RequestId) -> Option<CancellationToken> {
+        self.calls()
+            .get(&(agent, id))
+            .map(|(_, token)| token.clone())
+    }
+
     /// Cancels the agent's own call with this request id, if it runs.
     fn cancel(&self, agent: AgentId, id: RequestId) {
-        if let Some((_, token)) = self.calls().get(&(agent, id)) {
+        if let Some(token) = self.token(agent, id) {
             token.cancel();
         }
     }
@@ -468,8 +475,14 @@ async fn serve_request(
         if let Some(hold) = &hold {
             hold.at_cancel().await;
         }
-        // The 202 confirms acceptance of the cancellation request.
-        if let Err(error) =
+        // The 202 confirms acceptance of the cancellation request. Hosted,
+        // the request guard runs the effect under the release decision that
+        // hands off the 202.
+        if hosted {
+            if let Some(token) = limits.token(agent, id) {
+                response.extensions_mut().insert(CancelEffect(token));
+            }
+        } else if let Err(error) =
             apply_cancel(canceller, hold.as_ref(), || limits.cancel(agent, id)).await
         {
             return refused(error);
@@ -609,6 +622,17 @@ pub(crate) fn credential_answers(auth: &Authenticated) -> (Option<ApiError>, Opt
 
 #[derive(Clone)]
 pub(super) struct Pending;
+
+/// The cancel of a hosted `notifications/cancelled`: the request guard ends
+/// the call when its release decision allows the 202.
+#[derive(Clone)]
+pub(super) struct CancelEffect(CancellationToken);
+
+impl CancelEffect {
+    pub(super) fn run(&self) {
+        self.0.cancel();
+    }
+}
 
 /// Ends when a credential that expires at `expires_at` has expired (never
 /// without an expiry).
@@ -1286,10 +1310,13 @@ impl Calls {
 
     /// The reads from here on hold the reply's data: a wait's earlier
     /// reads are not in its result, so a delete during a long wait does
-    /// not refuse a result that it read after that delete.
+    /// not refuse a result that it read after that delete, and their
+    /// watches end no reply.
     fn restart(&self) {
         self.floor.store(u64::MAX, Ordering::Relaxed);
-        self.release().deadline = None;
+        let mut release = self.release();
+        release.deadline = None;
+        release.visibility.clear();
     }
 
     /// The generation that the reply's last check compares; `None` for a
@@ -2234,17 +2261,24 @@ impl Backend for HttpBackend {
     }
 
     async fn inbox_wait(&self, filter: InboxWaitFilter) -> Result<InboxWaitMatch, ApiError> {
+        let mut visibility = None;
         if self.hosted {
             let actor = self.auth.actor();
             let watch = super::watch_hosted(&self.board, &actor, false, None);
-            let visibility = tokio::time::timeout_at(self.calls.deadline(), watch)
+            visibility = tokio::time::timeout_at(self.calls.deadline(), watch)
                 .await
                 .map_err(|_| ApiError::unavailable("the read ran out of time", true))??;
+        }
+        let result = self.while_valid(self.inbox_match(filter)).await;
+        // The watch from before the wait opened guards a matched message. A
+        // timeout, a cancel or an error holds no board data: the wait drops
+        // the watches of its reads and keeps no watch.
+        if let (Some(watch), Ok(_)) = (visibility, &result) {
             let mut release = self.calls.release();
             release.kind = Some(ReplyKind::Read);
-            release.visibility.extend(visibility);
+            release.visibility.push(watch);
         }
-        self.while_valid(self.inbox_match(filter)).await
+        result
     }
 
     async fn task_wait(

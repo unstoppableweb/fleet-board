@@ -639,7 +639,15 @@ async fn guard(
                     let pending =
                         mcp.then(|| response.extensions().get::<mcp::Pending>().is_some());
                     match last_check(&state, request_identity.as_ref(), check, pending).await {
-                        Ok(guard) => _handoff = guard,
+                        Ok(guard) => {
+                            _handoff = guard;
+                            // No await since the decision: a hosted cancel
+                            // ends its call under the decision that sends
+                            // its 202.
+                            if let Some(cancel) = response.extensions().get::<mcp::CancelEffect>() {
+                                cancel.run();
+                            }
+                        }
                         Err(error) if mcp => response = mcp::refused(error),
                         Err(error) => response = api_error(error),
                     }

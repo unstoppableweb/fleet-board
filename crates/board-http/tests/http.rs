@@ -7535,12 +7535,97 @@ async fn hosted_agent_delivery_when_a_peer_leaves_the_last_shared_board() -> Tes
     h.finish().await
 }
 
+#[tokio::test]
+async fn hosted_mcp_cancel_refused_during_rotation_leaves_the_wait_open() -> TestResult {
+    let (h, gate, token) = start_hosted_guard().await?;
+    let agent = h.board.authenticate(&token).await?.agent.id;
+    let list = json!({"method":"list_inbox","params":{}});
+    let after = h.rpc_as(true, Some(&token), list).await?.1["result"]["cursor"].clone();
+    let wait = mcp_call(
+        1,
+        "board_inbox_wait",
+        &json!({"after":after,"timeout_secs":30}),
+    );
+    let cancel = json!({"jsonrpc":"2.0","method":"notifications/cancelled",
+        "params":{"requestId":1}});
+    let cancel_wait = async {
+        until("the hosted wait is open", || async {
+            Ok(board_http::test_support::mcp_open_waits(agent) == 1)
+        })
+        .await?;
+        let call = h.mcp(true, Some(&token), &cancel);
+        let reply = at_rotation(&h, gate.hold_next_guard(), call, 5500, true).await?;
+        assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(board_http::test_support::mcp_open_waits(agent), 1);
+        let accepted = h.mcp(true, Some(&token), &cancel).await?;
+        assert_eq!(accepted.status, StatusCode::ACCEPTED);
+        TestResult::Ok(())
+    };
+    let (reply, ()) = tokio::try_join!(h.mcp(true, Some(&token), &wait), cancel_wait)?;
+    assert_eq!(reply.tool_error_code(), "unavailable");
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_mcp_wait_timeout_and_cancel_replies_ignore_an_unrelated_delete() -> TestResult {
+    let (h, gate, token) = start_hosted_guard().await?;
+    let agent = h.board.authenticate(&token).await?.agent.id;
+    let list = json!({"method":"list_inbox","params":{}});
+    let after = h.rpc_as(true, Some(&token), list).await?.1["result"]["cursor"].clone();
+    let unrelated = async || -> TestResult<Value> {
+        let task = json!({"kind":"task","board":"granted","title":"Unrelated"});
+        let item = h.fixture_rpc("create_item", task).await?["result"]["item"]["id"].clone();
+        Ok(json!({"method":"delete_item","params":{"item":item}}))
+    };
+    // A timeout reply holds no board data: a delete between the wait and the
+    // release does not refuse it.
+    let wait = mcp_call(
+        1,
+        "board_inbox_wait",
+        &json!({"after":after,"timeout_secs":1}),
+    );
+    let delete = unrelated().await?;
+    let call = h.mcp(true, Some(&token), &wait);
+    let (reply, deleted) = at_guard(&h, &gate, call, delete).await?;
+    assert_eq!(deleted, StatusCode::OK);
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    assert_eq!(reply.tool_ok()["matched"], false);
+    assert_eq!(reply.tool_ok()["reason"], "timeout");
+    // A cancel reply holds none either: the delete commits while the wait is
+    // open.
+    let wait = mcp_call(
+        2,
+        "board_inbox_wait",
+        &json!({"after":after,"timeout_secs":30}),
+    );
+    let cancel = json!({"jsonrpc":"2.0","method":"notifications/cancelled",
+        "params":{"requestId":2}});
+    let cancel_wait = async {
+        until("the hosted wait is open", || async {
+            Ok(board_http::test_support::mcp_open_waits(agent) == 1)
+        })
+        .await?;
+        h.fixture_ok(None, unrelated().await?).await?;
+        let accepted = h.mcp(true, Some(&token), &cancel).await?;
+        assert_eq!(accepted.status, StatusCode::ACCEPTED);
+        TestResult::Ok(())
+    };
+    let (reply, ()) = tokio::try_join!(h.mcp(true, Some(&token), &wait), cancel_wait)?;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    assert_eq!(reply.tool_error_code(), "unavailable");
+    h.finish().await
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hosted_mcp_replies_lose_access_before_release() -> TestResult {
     let (h, gate, token) = start_hosted_guard().await?;
     let get = mcp_call(1, "board_item_get", &json!({"item":"granted#1"}));
     h.mcp(true, Some(&token), &get).await?.tool_ok();
     let after = h.board.store().head().await?;
+    // The wait follows the reader's own inbox log: its cursor comes from the
+    // inbox, before the message arrives.
+    let list = json!({"method":"list_inbox","params":{}});
+    let inbox = h.rpc_as(true, Some(&token), list).await?.1["result"]["cursor"].clone();
     let sent = json!({"recipients":["event-reader"],"body":"guarded"});
     let ids = h.fixture_rpc("send_message", sent).await?["result"]["ids"].clone();
     let read = mcp_call(2, "board_inbox_read", &json!({"ids":ids}));
@@ -7548,8 +7633,11 @@ async fn hosted_mcp_replies_lose_access_before_release() -> TestResult {
     let wait = mcp_call(
         4,
         "board_inbox_wait",
-        &json!({"after":after,"timeout_secs":2}),
+        &json!({"after":inbox,"timeout_secs":2}),
     );
+    let matched = h.mcp(true, Some(&token), &wait).await?;
+    assert_eq!(matched.tool_ok()["matched"], true, "{}", matched.body);
+    assert_eq!(matched.tool_ok()["message"]["id"], ids[0]);
     let create = mcp_call(
         5,
         "board_item_create",
@@ -7604,16 +7692,44 @@ async fn hosted_mcp_replies_lose_access_before_release() -> TestResult {
 async fn hosted_mcp_grant_is_pending_past_the_read_deadline() -> TestResult {
     let (h, gate, token) = start_hosted_guard().await?;
     let get = mcp_call(1, "board_item_get", &json!({"item":"granted#1"}));
-    let hold = board_store_sqlite::test_support::hold_next_revoking_commit(&h.sqlite);
-    let writer = Some((hold, Duration::from_secs(6)));
-    let call = h.mcp(true, Some(&token), &get);
-    let remove = reader_grant("remove_member");
-    let (reply, _) = at_hold(&h, gate.hold_next_guard(), call, remove, writer).await?;
+    let (held, release) = gate.hold_next_guard();
+    let (at_commit, commit) =
+        board_store_sqlite::test_support::hold_next_revoking_commit(&h.sqlite);
+    let call = async {
+        let reply = h.mcp(true, Some(&token), &get).await?;
+        TestResult::Ok((reply, std::time::Instant::now()))
+    };
+    // The reply spends 3 s of its 5 s budget before the hand-off. The grant
+    // change stays pending past the original deadline (at 3 s + 3.5 s after
+    // the guard) and ends before a deadline that starts at the hand-off
+    // would (at 3 s + 5 s).
+    let change = async {
+        tokio::time::timeout(Duration::from_secs(10), held).await??;
+        let remove = h.rpc(reader_grant("remove_member"));
+        let settle = async {
+            let wait = Duration::from_secs(10);
+            tokio::task::spawn_blocking(move || at_commit.recv_timeout(wait)).await??;
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            let _ = release.send(());
+            tokio::time::sleep(Duration::from_millis(3500)).await;
+            let settled = std::time::Instant::now();
+            commit.send(())?;
+            TestResult::Ok(settled)
+        };
+        let (removed, settled) = tokio::join!(remove, settle);
+        assert_eq!(removed?.0, StatusCode::OK);
+        settled
+    };
+    let (reply, settled) = tokio::join!(call, change);
+    let (reply, replied) = reply?;
+    assert!(replied < settled?, "the reply waited past its deadline");
     assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE);
     assert!(
         reply.body["error"]["message"]
             .to_string()
-            .contains("in time")
+            .contains("in time"),
+        "{}",
+        reply.body
     );
     h.finish().await
 }
