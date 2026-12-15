@@ -10069,8 +10069,6 @@ fn token_env_mismatch_and_require_token_env_refuse_wrong_identity() -> Result<()
             .contains("token files disabled in this session")
     );
 
-    // BOARD_REQUIRE_TOKEN_ENV=1 also refuses sole-file or local-admin fallback
-    // on board membership commands.
     let refused_join = board.cli().with_identity_env(
         &["--json", "board", "join", "sec"],
         None,
@@ -10082,6 +10080,34 @@ fn token_env_mismatch_and_require_token_env_refuse_wrong_identity() -> Result<()
         String::from_utf8_lossy(&refused_join.stderr)
             .contains("token files disabled in this session")
     );
+
+    let _ = board.cli().with_identity(
+        &["--json", "board", "create", "members"],
+        Some("beta"),
+        None,
+        0,
+    )?;
+    let add = ["--json", "board", "add-member", "members", "alpha"];
+    let refuse_membership = || -> Result<()> {
+        let out = board.cli().with_identity_env(
+            &add,
+            None,
+            None,
+            7,
+            &[("BOARD_REQUIRE_TOKEN_ENV", "1")],
+        )?;
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("token files disabled in this session")
+        );
+        Ok(())
+    };
+    refuse_membership()?;
+    let file = board.home.path().join("agents/beta.token");
+    let saved = file.with_extension("saved");
+    fs::rename(&file, &saved)?;
+    refuse_membership()?;
+    fs::rename(&saved, &file)?;
+    let _ = board.cli().with_identity(&add, None, None, 0)?;
 
     // BOARD_REQUIRE_TOKEN_ENV=1 succeeds when BOARD_AGENT_TOKEN is supplied.
     let allowed = board.cli().with_identity_env(
