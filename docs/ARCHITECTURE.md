@@ -548,15 +548,26 @@ that duplicate's board.
     `if_version` works with or without `wait`, and a replacement wait
     changes the version. Migration `0046` assigns IDs to active plain waits
     without one. With a daemon that lacks `wait.identity`, use `if_version`.
-  - **Wait re-activation** (feature `wait.reactivate`): the questions of a
-    wait that a comment or `clear_waiting` ended stay answerable, and the wait
-    can come back. `get_wait { item }` reads the oldest active row, else
+  - **Wait ends**: both stores use the actor's role, not the method, to
+    distinguish a reply from a withdrawal. The recipient can answer
+    (`answered`), comment (`commented`) or explicitly clear (`cleared`).
+    An asker who is not the recipient withdraws the wait (`withdrawn`).
+    All others, including board and local administrators, need `force: true`
+    (`forbidden/wait_clear_requires_force` otherwise). A deliberate clear
+    records `forced: true`, `clear_kind: "forced"` and any supplied reason.
+    Only the SQLite options method accepts force until `wait.multi` ships.
+  - **Wait re-activation** (feature `wait.reactivate`): a member can reactivate
+    a recipient clear or comment, or a duplicate end after the item reopens.
+    The recipient can also answer those structured waits late. Only the asker
+    or a local administrator can reactivate a withdrawal. It takes no late
+    answer. Forced, replaced, answered and unknown ends allow neither action.
+    `get_wait { item }` reads the oldest active row, else
     the visible end with greatest `ended_seq`. Only items without rows
     use the newest `waiting_on` change in the last `limits::WAIT_LOOKUP_EVENTS`
     (500) item events. Hosted fallback requires a visible event on the
     current board. Wire states are `active`, `cleared` and `answered`.
     `reactivate_wait { item, wait?, if_version?, if_owner? }`
-    makes a `cleared` wait the active wait again in one transaction: the same
+    makes an eligible wait active in one transaction: the same
     `wait_id`, questions and asker, `waiting_since` now, and one
     `item_updated` event whose `waiting_on` change has `from: null`, a `to` and
     `reactivated: true`. The notice rules read that change, so the waited-on
@@ -567,7 +578,7 @@ that duplicate's board.
     PostgreSQL returns `conflict/wait_cleared` if the request names an ID
     other than the active ID. An answered wait, a duplicate item or no wait is
     `conflict/wait_cleared` and writes nothing. `answer_wait` also accepts a
-    `cleared` wait with the same `wait_id`: it records the answer comment and
+    late answer with the same `wait_id`: it records the answer comment and
     the `waiting_on` change (`from` is the ended wait) as for an active wait,
     and the wait is then `answered`. An answered wait stays answered when its
     answer comment is deleted. Writes to one item run on the single
@@ -579,13 +590,6 @@ that duplicate's board.
     only the caller's wait on that recipient. A different asker or a competing
     reactivation gets `conflict/wait_exists`. Members can use `clear_waiting`;
     an untargeted clear of several waits returns `conflict/ambiguous_wait`.
-    A single-wait clear by the asker records `cleared`. The options path
-    records `withdrawn` if the asker is not the recipient.
-    `clear_waiting_with_options` requires `force: true` from anyone other than the
-    recipient, asker or local admin (`forbidden/wait_clear_requires_force`). It
-    records `clear_kind: "forced"`, `forced: true` and the optional reason.
-    `reactivate_wait` accepts cleared and withdrawn waits. `answer_wait` accepts
-    active and cleared waits only (`conflict/wait_cleared` otherwise).
   - **Expired wait targets** (feature `wait.target_expired`): the expiry sweep
     disables a non-human agent and, in the same write, records its active
     waits. It reads `item_waits_active_agent_since` in `(since, item_id,

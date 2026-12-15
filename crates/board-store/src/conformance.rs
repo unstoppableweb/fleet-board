@@ -94,7 +94,9 @@ pub use inbox::{
     wait_target_expired_contract, wait_target_expired_delivery_contract,
     wait_target_expired_stored_text_contract, waiting_on_contract,
 };
-pub use inbox::{multi_wait_concurrency_contract, multi_wait_duplicate_contract};
+pub use inbox::{
+    multi_wait_concurrency_contract, multi_wait_contract, multi_wait_duplicate_contract,
+};
 mod history;
 pub use history::{
     activity_paging_filters_and_scope_contract, description_revisions_contract,
@@ -3272,6 +3274,7 @@ where
     delivery_repoint_contract(factory().await).await?;
     owner_activity_queries_contract(factory().await).await?;
     inbox_board_access_local_contract(factory().await).await?;
+    Box::pin(multi_wait_contract(factory().await)).await?;
     Box::pin(waiting_on_contract(factory().await)).await?;
     Box::pin(structured_wait_contract(factory().await)).await?;
     structured_wait_answer_race_contract(factory().await).await?;
@@ -3904,6 +3907,13 @@ macro_rules! __conformance_tests {
                 let factory = $factory;
                 let $pattern = factory().await;
                 $crate::conformance::admin_on_behalf_of_event_and_self_notice_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn multi_wait_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::multi_wait_contract($store).await
             }
 
             #[tokio::test(flavor = "multi_thread")]

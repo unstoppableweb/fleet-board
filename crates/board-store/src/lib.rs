@@ -470,6 +470,108 @@ pub struct ClearWaiting {
     pub reason: Option<String>,
 }
 
+pub fn wait_clear_kind(
+    actor: &ActorRef,
+    wait_id: Option<board_core::WaitId>,
+    recipient: &AgentRef,
+    asker: Option<&AgentRef>,
+    force: bool,
+) -> Result<board_core::WaitClearKind, StoreError> {
+    use board_core::WaitClearKind;
+    let id = actor.id();
+    if id == Some(recipient.id) {
+        Ok(WaitClearKind::Cleared)
+    } else if asker.is_some_and(|agent| id == Some(agent.id)) {
+        Ok(WaitClearKind::Withdrawn)
+    } else if force {
+        Ok(WaitClearKind::Forced)
+    } else {
+        Err(StoreError::Forbidden(
+            ForbiddenReason::WaitClearRequiresForce {
+                wait_id: wait_id.ok_or(StoreError::Conflict(ConflictReason::WaitCleared))?,
+                agent: Box::new(recipient.clone()),
+                asker: asker.cloned().map(Box::new),
+            },
+        ))
+    }
+}
+
+#[derive(Debug)]
+pub struct EndedWait {
+    pub snapshot: board_core::WaitingSnapshot,
+    pub wait_id: board_core::WaitId,
+    pub kind: board_core::WaitClearKind,
+    pub reason: Option<String>,
+    pub at: Timestamp,
+    pub comment: Option<CommentId>,
+    pub origin: Option<BoardId>,
+}
+
+impl EndedWait {
+    pub fn from_event(event: &Event) -> Option<Self> {
+        use board_core::{EventBody, ItemChange, WaitClearKind};
+        let changes = match &event.body {
+            EventBody::ItemUpdated { changes, .. }
+            | EventBody::ItemMoved { changes, .. }
+            | EventBody::ItemReleased { changes, .. } => changes.as_deref()?,
+            _ => return None,
+        };
+        let ItemChange::WaitingOn {
+            from: Some(snapshot),
+            to: None,
+            comment,
+            answers,
+            clear_kind,
+            forced,
+            reason,
+            ..
+        } = changes
+            .iter()
+            .find(|change| matches!(change, ItemChange::WaitingOn { .. }))?
+        else {
+            return None;
+        };
+        let kind = match clear_kind {
+            Some(kind) => *kind,
+            None if answers.is_some() => WaitClearKind::Answered,
+            None if *forced => WaitClearKind::Forced,
+            None if comment.is_some() => WaitClearKind::Commented,
+            None => WaitClearKind::Cleared,
+        };
+        Some(Self {
+            wait_id: snapshot.wait_id?,
+            snapshot: snapshot.clone(),
+            kind,
+            reason: reason.clone(),
+            at: event.at,
+            comment: *comment,
+            origin: event.board,
+        })
+    }
+
+    pub fn into_view(self) -> board_core::WaitView {
+        use board_core::{WaitClearKind, WaitState, WaitView};
+        WaitView {
+            state: if self.kind == WaitClearKind::Answered {
+                WaitState::Answered
+            } else {
+                WaitState::Cleared
+            },
+            wait_id: self.wait_id,
+            agent: self.snapshot.agent,
+            asker: self.snapshot.asker.map(|asker| *asker),
+            question: self.snapshot.question,
+            questions: self.snapshot.questions.map(Vec::from),
+            since: None,
+            ended_at: Some(self.at),
+            comment: self.comment,
+            clear_kind: Some(self.kind),
+            reason: self.reason,
+            target_expired: false,
+        }
+    }
+}
+
 /// Optional filter for [`Store::get_wait_filtered`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct WaitFilter {
@@ -1526,7 +1628,8 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         }
         self.set_waiting(ctx, item, waiting, pre).await
     }
-    /// Clears an item's waiting state; clearing an unset wait is a no-op.
+    /// A recipient clears a wait; an asker withdraws it. Other actors need
+    /// `force` through `clear_waiting_with_options`. Clearing an unset wait is a no-op.
     /// With `expected`, it clears only that wait (its `wait_id`): another
     /// wait, or no wait, is `Conflict(WaitCleared)` and writes nothing.
     async fn clear_waiting(
@@ -1557,7 +1660,8 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
     /// and `waiting_since` is now. One `item_updated` event records it.
     /// An item that already has that wait active is a no-op that returns the
     /// card and writes nothing. With `expected`, only that wait is
-    /// re-activated. Any other case (another wait, an answered wait, no
+    /// re-activated. Only the asker or a local administrator can reactivate
+    /// a withdrawal. Any other case (another wait, an answered wait, no
     /// wait, a duplicate item) is `Conflict(WaitCleared)` and writes nothing.
     async fn reactivate_wait(
         &self,
@@ -1616,8 +1720,8 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         ))
     }
     /// Stores one structured answer comment and clears its wait atomically.
-    /// A cleared wait that [`Store::get_wait`] reads as cleared can still be
-    /// answered: the comment and the answers are recorded the same way.
+    /// The recipient may answer after a comment, a recipient clear or
+    /// reopening a duplicate. Other ends do not accept a late answer.
     async fn answer_wait(
         &self,
         ctx: &WriteCtx,

@@ -12,9 +12,7 @@ use board_core::{
     RelatedItem, ResolvedRef, Seq, StatusCategory, StatusId, StatusRef, StoreId, Timestamp,
     input::ItemQuery,
 };
-use board_core::{
-    ItemChange, ItemSort, OwnerFilter, WaitId, WaitRead, WaitState, WaitView, WaitingSnapshot,
-};
+use board_core::{ItemSort, OwnerFilter, WaitRead, WaitState, WaitView};
 use board_store::{
     BoardColumn, BoardView, BoardWithStatuses, EventFilter, EventScan, FindItemsQuery,
     FindItemsSelector, ItemSearch, Snapshot, StoreError,
@@ -1407,17 +1405,6 @@ pub(crate) fn events(
     })
 }
 
-/// The latest wait of an item that is not active: the wait and the event
-/// that ended it.
-pub(crate) struct EndedWait {
-    pub snapshot: WaitingSnapshot,
-    pub wait_id: WaitId,
-    /// The ending event holds the structured answers.
-    pub answered: bool,
-    pub at: Timestamp,
-    pub comment: Option<CommentId>,
-}
-
 /// Finds the latest wait of an item that is not active, in the newest
 /// [`board_core::limits::WAIT_LOOKUP_EVENTS`] events of the item. Two
 /// statements on `events(item_id, seq)`: the sequence of the bound event
@@ -1429,7 +1416,7 @@ pub(crate) fn ended_wait(
     conn: &Connection,
     item: ItemId,
     scope: Option<(BoardId, AgentId)>,
-) -> Result<Option<EndedWait>> {
+) -> Result<Option<board_store::EndedWait>> {
     let has_rows: bool = conn
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM item_waits WHERE item_id=?1 AND state='active') \
@@ -1467,42 +1454,7 @@ pub(crate) fn ended_wait(
     {
         return Ok(None);
     }
-    let changes = match &found.body {
-        EventBody::ItemUpdated { changes, .. }
-        | EventBody::ItemMoved { changes, .. }
-        | EventBody::ItemReleased { changes, .. } => changes.as_deref(),
-        _ => None,
-    };
-    let Some((from, to, comment, answers)) =
-        changes
-            .unwrap_or_default()
-            .iter()
-            .find_map(|change| match change {
-                ItemChange::WaitingOn {
-                    from,
-                    to,
-                    comment,
-                    answers,
-                    ..
-                } => Some((from, to, comment, answers)),
-                _ => None,
-            })
-    else {
-        return Ok(None);
-    };
-    let Some(snapshot) = from.as_ref().filter(|_| to.is_none()) else {
-        return Ok(None);
-    };
-    let Some(wait_id) = snapshot.wait_id else {
-        return Ok(None);
-    };
-    Ok(Some(EndedWait {
-        snapshot: snapshot.clone(),
-        wait_id,
-        answered: answers.is_some(),
-        at: found.at,
-        comment: *comment,
-    }))
+    Ok(board_store::EndedWait::from_event(&found))
 }
 
 /// The statement of [`ended_wait`] that finds the oldest event inside the
@@ -1536,24 +1488,7 @@ pub(crate) fn wait_read(
     let fallback = || -> Result<Option<WaitView>> {
         Ok(ended_wait(conn, item, hosted_board.zip(member))?
             .filter(|ended| filter.wait.is_none_or(|id| id == ended.wait_id))
-            .map(|ended| WaitView {
-                state: if ended.answered {
-                    WaitState::Answered
-                } else {
-                    WaitState::Cleared
-                },
-                wait_id: ended.wait_id,
-                agent: ended.snapshot.agent,
-                asker: ended.snapshot.asker.map(|asker| *asker),
-                question: ended.snapshot.question,
-                questions: ended.snapshot.questions.map(Vec::from),
-                since: None,
-                ended_at: Some(ended.at),
-                comment: ended.comment,
-                clear_kind: None,
-                reason: None,
-                target_expired: false,
-            })
+            .map(board_store::EndedWait::into_view)
             .filter(matches_filter))
     };
 

@@ -116,6 +116,20 @@ pub enum WaitClearKind {
 }
 
 impl WaitClearKind {
+    pub const fn allows_late_answer(self) -> bool {
+        matches!(self, Self::Cleared | Self::Commented | Self::Duplicate)
+    }
+
+    pub fn allows_reactivation(
+        self,
+        actor: &crate::ActorRef,
+        asker: Option<crate::AgentId>,
+    ) -> bool {
+        self.allows_late_answer()
+            || (self == Self::Withdrawn
+                && (actor.is_local_admin() || asker.is_some_and(|id| actor.id() == Some(id))))
+    }
+
     /// Stable wire spelling.
     pub const fn as_str(self) -> &'static str {
         match self {

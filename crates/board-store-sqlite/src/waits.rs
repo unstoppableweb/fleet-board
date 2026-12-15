@@ -48,12 +48,9 @@ impl WaitRow {
         self.state == "active"
     }
 
-    pub(crate) fn is_reactivable(&self) -> bool {
-        matches!(self.state.as_str(), "cleared" | "withdrawn")
-    }
-
     pub(crate) fn is_late_answerable(&self) -> bool {
-        self.state == "cleared"
+        self.effective_clear_kind()
+            .is_some_and(WaitClearKind::allows_late_answer)
     }
 
     pub(crate) fn wire_state(&self) -> WaitState {
