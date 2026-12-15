@@ -8067,8 +8067,7 @@ async fn hosted_mcp_inbox_wait_stream_match_ignores_an_unrelated_move_that_commi
         h.fixture_rpc("send_message", about).await?;
         let _ = release.send(());
         // An unrelated move commits after the wait read the first message
-        // and before it checks its watch, while the second message is
-        // buffered.
+        // and before it reads the second one, which is buffered.
         tokio::time::timeout(Duration::from_secs(10), buffered).await??;
         let task = json!({"kind":"task","board":"granted","title":"Unrelated"});
         let other = h.fixture_rpc("create_item", task).await?["result"]["item"]["id"].clone();
@@ -8094,6 +8093,110 @@ async fn hosted_mcp_inbox_wait_stream_match_ignores_an_unrelated_move_that_commi
         "{}",
         reply.body
     );
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_mcp_inbox_wait_stream_reopens_from_the_last_cursor_when_a_move_is_pending()
+-> TestResult {
+    let (h, gate, token) = start_hosted_guard().await?;
+    let list = json!({"method":"list_inbox","params":{}});
+    let after = h.rpc_as(true, Some(&token), list).await?.1["result"]["cursor"].clone();
+    let item = h
+        .fixture_rpc("get_item", json!({"item":"granted#1"}))
+        .await?["result"]["item"]["id"]
+        .clone();
+    let task = json!({"kind":"task","board":"granted","title":"Unrelated"});
+    let other = h.fixture_rpc("create_item", task).await?["result"]["item"]["id"].clone();
+    let wait = mcp_call(
+        1,
+        "board_inbox_wait",
+        &json!({"after":after,"about":"granted#1","timeout_secs":5}),
+    );
+    let (first, release_first) = gate.hold_next_stream_read();
+    let changing = async {
+        tokio::time::timeout(Duration::from_secs(10), first).await??;
+        let plain = json!({"recipients":["event-reader"],"body":"plain"});
+        h.fixture_rpc("send_message", plain).await?;
+        let about = json!({"recipients":["event-reader"],"body":"about","about":"granted#1"});
+        h.fixture_rpc("send_message", about).await?;
+        // The wait takes the first message (no match), checks its watch and
+        // stops before it reads the second one, which is ready.
+        let (second, release_second) = gate.hold_next_stream_read();
+        let _ = release_first.send(());
+        tokio::time::timeout(Duration::from_secs(10), second).await??;
+        // An unrelated move commits but is still pending: the watch is not
+        // open, and its end has not reached the wait.
+        let (at_commit, commit) =
+            board_store_sqlite::test_support::hold_next_revoking_commit(&h.sqlite);
+        let (reopened, release_reopened) = gate.hold_next_stream_read();
+        let (matched, release_match) = gate.hold_next_item_watch();
+        let moving = h.fixture_rpc("move_item_board", json!({"item":other,"to_board":"other"}));
+        let settling = async {
+            let wait = Duration::from_secs(10);
+            tokio::task::spawn_blocking(move || at_commit.recv_timeout(wait)).await??;
+            let _ = release_second.send(());
+            // While the move is pending, a wait that takes the message
+            // reaches the watch of its item; a wait that reopens its stream
+            // stops at the registration of the new watch. The pause only
+            // gives the first kind time to get there.
+            let took = tokio::time::timeout(Duration::from_secs(1), matched)
+                .await
+                .is_ok();
+            drop(release_match);
+            commit.send(())?;
+            TestResult::Ok(took)
+        };
+        let (moved, took) = tokio::join!(moving, settling);
+        moved?;
+        assert!(!took?, "the wait holds the message while a move is pending");
+        // The wait drops the second message, which the ended watch did not
+        // cover, and reads it again on a new stream that starts after the
+        // first message. A start at the original cursor reads the first
+        // message again and stops at this hold.
+        tokio::time::timeout(Duration::from_secs(10), reopened)
+            .await
+            .map_err(|_| "the wait reopens its stream")??;
+        let (again, _release_again) = gate.hold_next_stream_read();
+        let _ = release_reopened.send(());
+        TestResult::Ok(again)
+    };
+    let (reply, mut again) = tokio::try_join!(h.mcp(true, Some(&token), &wait), changing)?;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    assert_eq!(reply.tool_ok()["matched"], true, "{}", reply.body);
+    assert_eq!(
+        reply.tool_ok()["message"]["ref"]["item"],
+        item,
+        "{}",
+        reply.body
+    );
+    assert!(again.try_recv().is_err(), "the first message is read once");
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_mcp_inbox_wait_snapshot_required_reply_ignores_an_unrelated_move() -> TestResult {
+    let (h, gate, token) = start_hosted_guard().await?;
+    let list = json!({"method":"list_inbox","params":{}});
+    let after = h.rpc_as(true, Some(&token), list).await?.1["result"]["cursor"].clone();
+    // A cursor of this store at a position that the inbox never had.
+    let store = after.as_str().and_then(|text| text.split('.').next());
+    let stale = format!("{}.999999.00000000", store.ok_or("cursor")?);
+    let task = json!({"kind":"task","board":"granted","title":"Unrelated"});
+    let other = h.fixture_rpc("create_item", task).await?["result"]["item"]["id"].clone();
+    let moved = json!({"method":"move_item_board","params":{"item":other,"to_board":"other"}});
+    let wait = mcp_call(
+        1,
+        "board_inbox_wait",
+        &json!({"after":stale,"timeout_secs":5}),
+    );
+    let call = h.mcp(true, Some(&token), &wait);
+    let (reply, status) = at_guard(&h, &gate, call, moved).await?;
+    assert_eq!(status, StatusCode::OK);
+    let body = reply.body.to_string();
+    assert!(!body.contains("board access changed"), "{body}");
+    assert!(body.contains("no longer available"), "{body}");
+    assert_eq!(reply.tool_error_code(), "snapshot_required");
     h.finish().await
 }
 
