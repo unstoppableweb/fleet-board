@@ -97,6 +97,15 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
       "message": "already owned by @protocol-agent",
       "retryable": false
     },
+    "ambiguous_wait": {
+      "code": "conflict",
+      "details": {
+        "count": 2,
+        "reason": "ambiguous_wait"
+      },
+      "message": "2 active waits match; specify wait, agent or asker",
+      "retryable": false
+    },
     "comment_deleted": {
       "code": "conflict",
       "details": {
@@ -341,6 +350,15 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
       "message": "task relations are limited to 64 items",
       "retryable": false
     },
+    "too_many_waits": {
+      "code": "conflict",
+      "details": {
+        "limit": 32,
+        "reason": "too_many_waits"
+      },
+      "message": "an item may have at most 32 active waits",
+      "retryable": false
+    },
     "unknown": {
       "code": "conflict",
       "details": {
@@ -364,6 +382,23 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
         "reason": "wait_cleared"
       },
       "message": "the wait was already answered, cleared or replaced",
+      "retryable": false
+    },
+    "wait_exists": {
+      "code": "conflict",
+      "details": {
+        "agent": {
+          "id": "agt_00000000000000000000000000",
+          "name": "protocol-agent"
+        },
+        "asker": {
+          "id": "agt_00000000000000000000000004",
+          "name": "parent-agent"
+        },
+        "reason": "wait_exists",
+        "wait_id": "wqt_00000000000000000000000000"
+      },
+      "message": "an active wait already exists on @protocol-agent (wqt_00000000000000000000000000)",
       "retryable": false
     },
     "wiki_revision_mismatch": {
@@ -1895,6 +1930,25 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
               ],
               "wait_id": "wqt_00000000000000000000000000"
             }
+          },
+          {
+            "clear_kind": "forced",
+            "field": "waiting_on",
+            "forced": true,
+            "from": {
+              "agent": {
+                "id": "agt_00000000000000000000000004",
+                "name": "waiting-agent"
+              },
+              "asker": {
+                "id": "agt_00000000000000000000000000",
+                "name": "protocol-agent"
+              },
+              "question": "Which response API should we use?",
+              "wait_id": "wqt_00000000000000000000000000"
+            },
+            "reason": "Handled out of band.",
+            "to": null
           }
         ],
         "fields": [
@@ -2742,6 +2796,18 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
         "reply_to": "cmt_0000000000000000000000000o"
       }
     },
+    "add_comment_clear_wait": {
+      "meta": {
+        "idempotency_key": "wire-contract-1"
+      },
+      "method": "add_comment",
+      "params": {
+        "body": "Answering this exact wait.",
+        "clear_wait": "wqt_00000000000000000000000000",
+        "if_version": 4,
+        "item": "web#42"
+      }
+    },
     "add_member": {
       "meta": {
         "idempotency_key": "wire-contract-1"
@@ -2864,6 +2930,21 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
         "if_owner": null,
         "if_version": 13,
         "item": "web#42",
+        "wait": "wqt_00000000000000000000000000"
+      }
+    },
+    "clear_waiting_forced": {
+      "meta": {
+        "idempotency_key": "wire-contract-1"
+      },
+      "method": "clear_waiting",
+      "params": {
+        "agent": "@waiting-agent",
+        "asker": "@protocol-agent",
+        "force": true,
+        "if_version": 13,
+        "item": "web#42",
+        "reason": "Handled out of band.",
         "wait": "wqt_00000000000000000000000000"
       }
     },
@@ -3132,6 +3213,17 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
         "waiting_on": "@waiting-agent"
       }
     },
+    "find_items_waiting_sort": {
+      "meta": {
+        "idempotency_key": "wire-contract-1"
+      },
+      "method": "find_items",
+      "params": {
+        "limit": 50,
+        "sort": "waiting",
+        "waiting_on": "@waiting-agent"
+      }
+    },
     "get_agent": {
       "meta": {
         "idempotency_key": "wire-contract-1"
@@ -3239,6 +3331,19 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
       "params": {
         "item": "web#42",
         "kind": "task"
+      }
+    },
+    "get_wait_filtered": {
+      "meta": {
+        "idempotency_key": "wire-contract-1"
+      },
+      "method": "get_wait",
+      "params": {
+        "agent": "@waiting-agent",
+        "asker": "@protocol-agent",
+        "item": "web#42",
+        "kind": "project",
+        "wait": "wqt_00000000000000000000000000"
       }
     },
     "heartbeat_item": {
@@ -3948,6 +4053,20 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
             "recommended": 0
           }
         ]
+      }
+    },
+    "set_waiting_replace": {
+      "meta": {
+        "idempotency_key": "wire-contract-1"
+      },
+      "method": "set_waiting",
+      "params": {
+        "agent": "@waiting-agent",
+        "if_version": 12,
+        "item": "web#42",
+        "kind": "project",
+        "question": "Updated question?",
+        "replace_wait": "wqt_00000000000000000000000000"
       }
     },
     "shutdown": {
@@ -5524,6 +5643,170 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
         }
       }
     },
+    "get_item_multi_wait": {
+      "ok": true,
+      "result": {
+        "cursor": "dbs_00000000000000000000000000.7.0a0b0c0d",
+        "item": {
+          "active_waits": [
+            {
+              "agent": {
+                "id": "agt_00000000000000000000000004",
+                "name": "waiting-agent"
+              },
+              "asker": {
+                "id": "agt_00000000000000000000000000",
+                "name": "protocol-agent"
+              },
+              "question": "Which response API should we use?",
+              "questions": [
+                {
+                  "context": "https://example.invalid/decision",
+                  "header": "API shape",
+                  "id": "api-shape",
+                  "options": [
+                    {
+                      "description": "Use the existing endpoints",
+                      "label": "REST"
+                    }
+                  ],
+                  "question": "Which response API should we use?",
+                  "recommended": 0
+                }
+              ],
+              "since": 1799999975000,
+              "state": "active",
+              "wait_id": "wqt_00000000000000000000000000"
+            }
+          ],
+          "attachment_count": 2,
+          "board_id": "brd_00000000000000000000000000",
+          "child_count": 1,
+          "claimed_at": 1799999950000,
+          "comment_count": 2,
+          "created_at": 1799999900000,
+          "created_by": {
+            "id": "agt_00000000000000000000000000",
+            "name": "protocol-agent"
+          },
+          "dependencies": [
+            {
+              "done": false,
+              "id": "tsk_00000000000000000000000008",
+              "number": 8,
+              "status_id": "sts_00000000000000000000000008",
+              "title": "Parent task"
+            }
+          ],
+          "description": "@protocol-agent",
+          "due": "2026-11-20",
+          "estimate": 3,
+          "fields": {
+            "brief": "docs/brief.md",
+            "fleet.session": "ses_abc123"
+          },
+          "id": "tsk_0000000000000000000000000g",
+          "key": "release/42",
+          "kind": "task",
+          "labels": [
+            "lbl_00000000000000000000000000"
+          ],
+          "links": [
+            {
+              "kind": "url",
+              "target": "https://example.invalid/board/42",
+              "title": "Spec"
+            }
+          ],
+          "mentions": [
+            {
+              "agent": {
+                "id": "agt_00000000000000000000000000",
+                "name": "protocol-agent"
+              },
+              "len": 15,
+              "source": {
+                "kind": "description"
+              },
+              "start": 0
+            }
+          ],
+          "number": 42,
+          "open_child_count": 1,
+          "owner": {
+            "id": "agt_00000000000000000000000000",
+            "name": "protocol-agent"
+          },
+          "owner_active_at": 1799999950000,
+          "parent_id": "tsk_00000000000000000000000008",
+          "priority": "high",
+          "project_id": "prj_00000000000000000000000000",
+          "rank": "a0",
+          "relations": {},
+          "status_category": "active",
+          "status_changed_at": 1800000000000,
+          "status_id": "sts_00000000000000000000000008",
+          "subscriber_count": 1,
+          "subscriber_ids": [
+            "agt_00000000000000000000000004"
+          ],
+          "subscribers": [
+            {
+              "agent": {
+                "id": "agt_00000000000000000000000000",
+                "name": "protocol-agent"
+              },
+              "level": "all"
+            }
+          ],
+          "title": "Ship the protocol",
+          "updated_at": 1800000000123,
+          "version": 5,
+          "wait_id": "wqt_00000000000000000000000000",
+          "waiting_by": {
+            "id": "agt_00000000000000000000000000",
+            "name": "protocol-agent"
+          },
+          "waiting_on": {
+            "id": "agt_00000000000000000000000004",
+            "name": "waiting-agent"
+          },
+          "waiting_question": "### API shape\n\nWhich response API should we use?\n1. REST (recommended) — Use the existing endpoints\nContext: https://example.invalid/decision",
+          "waiting_questions": [
+            {
+              "context": "https://example.invalid/decision",
+              "header": "API shape",
+              "id": "api-shape",
+              "options": [
+                {
+                  "description": "Use the existing endpoints",
+                  "label": "REST"
+                }
+              ],
+              "question": "Which response API should we use?",
+              "recommended": 0
+            }
+          ],
+          "waiting_since": 1799999975000,
+          "waits": [
+            {
+              "agent": {
+                "id": "agt_00000000000000000000000004",
+                "name": "waiting-agent"
+              },
+              "asker": {
+                "id": "agt_00000000000000000000000000",
+                "name": "protocol-agent"
+              },
+              "question_count": 1,
+              "question_preview": "Which response API should we use?",
+              "since": 1799999975000,
+              "wait_id": "wqt_00000000000000000000000000"
+            }
+          ]
+        }
+      }
+    },
     "get_presence": {
       "ok": true,
       "result": {
@@ -5648,6 +5931,72 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
           "state": "cleared",
           "wait_id": "wqt_00000000000000000000000000"
         }
+      }
+    },
+    "get_wait_multi": {
+      "ok": true,
+      "result": {
+        "cursor": "dbs_00000000000000000000000000.7.0a0b0c0d",
+        "wait": {
+          "agent": {
+            "id": "agt_00000000000000000000000004",
+            "name": "waiting-agent"
+          },
+          "asker": {
+            "id": "agt_00000000000000000000000000",
+            "name": "protocol-agent"
+          },
+          "question": "Which response API should we use?",
+          "questions": [
+            {
+              "context": "https://example.invalid/decision",
+              "header": "API shape",
+              "id": "api-shape",
+              "options": [
+                {
+                  "description": "Use the existing endpoints",
+                  "label": "REST"
+                }
+              ],
+              "question": "Which response API should we use?",
+              "recommended": 0
+            }
+          ],
+          "since": 1799999975000,
+          "state": "active",
+          "wait_id": "wqt_00000000000000000000000000"
+        },
+        "waits": [
+          {
+            "agent": {
+              "id": "agt_00000000000000000000000004",
+              "name": "waiting-agent"
+            },
+            "asker": {
+              "id": "agt_00000000000000000000000000",
+              "name": "protocol-agent"
+            },
+            "question": "Which response API should we use?",
+            "questions": [
+              {
+                "context": "https://example.invalid/decision",
+                "header": "API shape",
+                "id": "api-shape",
+                "options": [
+                  {
+                    "description": "Use the existing endpoints",
+                    "label": "REST"
+                  }
+                ],
+                "question": "Which response API should we use?",
+                "recommended": 0
+              }
+            ],
+            "since": 1799999975000,
+            "state": "active",
+            "wait_id": "wqt_00000000000000000000000000"
+          }
+        ]
       }
     },
     "heartbeat_item": {
@@ -7989,6 +8338,9 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
         "last_admin",
         "storage_full",
         "wait_cleared",
+        "wait_exists",
+        "ambiguous_wait",
+        "too_many_waits",
         "comment_deleted",
         "revision_mismatch",
         "wiki_revision_mismatch",

@@ -735,6 +735,15 @@ impl Client {
             .await?;
             validate_handshake(&self.daemon, &welcome)?;
             let encoded = encode(&welcome.manifest)?;
+            if !welcome
+                .manifest
+                .has_feature(board_protocol::feature::WAIT_MULTI)
+                && requires_multi_wait(method, &encoded)?
+            {
+                return Err(ClientError::Unsupported(
+                    "daemon does not support the `wait.multi` feature".to_owned(),
+                ));
+            }
             // The same connection (HTTP/1 keep-alive), so the same daemon.
             connection.sender.ready().await.map_err(hyper_io_error)?;
             Ok::<_, ClientError>((connection, encoded))
@@ -816,6 +825,9 @@ impl Client {
         method: &'static str,
         body: Vec<u8>,
     ) -> Result<serde_json::Value, ClientError> {
+        if requires_multi_wait(method, &body)? {
+            return self.rpc_checked(method, |_| Ok(body)).await;
+        }
         let body = Bytes::from(body);
         if !BUSY_RETRY_METHODS.contains(&method) {
             return self.rpc_once(method, body).await;
@@ -1995,6 +2007,25 @@ fn encode_body(
         .map_err(|error| ClientError::Protocol(format!("could not encode RPC request: {error}")))
 }
 
+fn requires_multi_wait(method: &str, encoded: &[u8]) -> Result<bool, ClientError> {
+    if !matches!(method, "set_waiting" | "clear_waiting" | "add_comment") {
+        return Ok(false);
+    }
+    let body = serde_json::from_slice::<RequestBody>(encoded)
+        .map_err(|_| ClientError::Protocol("invalid wait request".to_owned()))?;
+    Ok(match body {
+        RequestBody::SetWaiting(params) => params.replace_wait.is_some(),
+        RequestBody::ClearWaiting(params) => {
+            params.agent.is_some()
+                || params.asker.is_some()
+                || params.force
+                || params.reason.is_some()
+        }
+        RequestBody::AddComment(params) => params.clear_wait.is_some(),
+        _ => false,
+    })
+}
+
 fn rpc_request() -> OutgoingRequest<'static> {
     OutgoingRequest {
         method: HttpMethod::POST,
@@ -2802,6 +2833,104 @@ mod tests {
                 manifest: board_protocol::Manifest::current(),
                 cursor: Cursor::start(store_id),
             },
+        }
+    }
+
+    #[tokio::test]
+    async fn multi_wait_feature_checks_the_connection_that_carries_the_write() {
+        use board_protocol::{feature::WAIT_MULTI, rpc::ClearWaitingMethod};
+        use serde_json::json;
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let home = tempfile::tempdir().unwrap();
+        let limit = Duration::from_secs(2);
+        let mut client = test_client(home.path(), home.path().join("boardd.sock"), limit);
+        let listener = tokio::net::UnixListener::bind(&client.daemon.socket).unwrap();
+        let item = ItemId::from(board_core::TaskId::new());
+        let wait = board_core::WaitId::new();
+        for supported in [false, true] {
+            client
+                .welcome
+                .manifest
+                .features
+                .retain(|name| name != WAIT_MULTI);
+            let mut live = client.welcome.clone();
+            if supported {
+                live.manifest.features.push(WAIT_MULTI.into());
+            } else {
+                client.welcome.manifest.features.push(WAIT_MULTI.into());
+            }
+            let welcome = serde_json::to_string(&live).unwrap();
+            for (method, params) in [
+                ("clear_waiting", json!({"item":item,"agent":"alice"})),
+                ("clear_waiting", json!({"item":item,"asker":"bob"})),
+                ("clear_waiting", json!({"item":item,"force":true})),
+                ("clear_waiting", json!({"item":item,"reason":"Done"})),
+                (
+                    "set_waiting",
+                    json!({"item":item,"agent":"alice","question":"Ready?","replace_wait":wait}),
+                ),
+                (
+                    "add_comment",
+                    json!({"item":item,"body":"Done","clear_wait":wait}),
+                ),
+            ] {
+                let request = json!({"method":method,"params":params});
+                let body: RequestBody = serde_json::from_value(request).unwrap();
+                for checked in [false, true] {
+                    let send = async {
+                        match body.clone() {
+                            RequestBody::ClearWaiting(params) if checked => client
+                                .call_checked::<ClearWaitingMethod>(params, |_| Ok(()))
+                                .await
+                                .unwrap_err(),
+                            RequestBody::ClearWaiting(params) => {
+                                client.call::<ClearWaitingMethod>(params).await.unwrap_err()
+                            }
+                            body if checked => client
+                                .call_body_checked(body, None, |_| Ok(()))
+                                .await
+                                .unwrap_err(),
+                            body => client.call_body(body, None).await.unwrap_err(),
+                        }
+                    };
+                    let serve = async {
+                        let (mut socket, _) = listener.accept().await.unwrap();
+                        assert!(request_headers(&mut socket).await.starts_with(b"GET "));
+                        let reply = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{welcome}",
+                            welcome.len()
+                        );
+                        socket.write_all(reply.as_bytes()).await.unwrap();
+                        if supported {
+                            let (headers, bytes) = request_with_body(&mut socket).await;
+                            assert!(headers.starts_with(b"POST "));
+                            assert!(
+                                serde_json::from_slice::<RequestBody>(&bytes)
+                                    .is_ok_and(|request| request == body)
+                            );
+                            let error = Response::Err(ApiError::invalid_request("received"));
+                            write_response(
+                                &mut socket,
+                                "400 Bad Request",
+                                &serde_json::to_vec(&error).unwrap(),
+                            )
+                            .await;
+                        } else {
+                            assert_eq!(socket.read(&mut [0]).await.unwrap(), 0);
+                        }
+                    };
+                    let (error, served) = tokio::join!(send, tokio::time::timeout(limit, serve));
+                    served.unwrap();
+                    if supported {
+                        assert!(matches!(error, ClientError::Api(_)));
+                    } else {
+                        assert!(
+                            matches!(error, ClientError::Unsupported(text) if text.contains(WAIT_MULTI))
+                        );
+                    }
+                }
+            }
         }
     }
 

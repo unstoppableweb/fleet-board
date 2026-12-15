@@ -448,6 +448,7 @@ fn item_card() -> ItemCard {
         waiting_questions: None,
         wait_id: None,
         waiting_since: None,
+        waits: Vec::new(),
         status_category: Some(board_core::StatusCategory::Active),
         rank: Rank::first(),
         owner: Some(agent_ref()),
@@ -537,6 +538,7 @@ fn item_detail() -> ItemDetail {
         }],
         dependents: Vec::new(),
         relations: board_core::ItemRelations::default(),
+        active_waits: Vec::new(),
     }
 }
 
@@ -1111,6 +1113,7 @@ fn requests() -> Vec<Request> {
             agent: "waiting-agent".parse().unwrap(),
             question: WaitingQuestion::parse("### API shape\n\nWhich response API should we use?\n1. REST (recommended) — Use the existing endpoints\nContext: https://example.invalid/decision").unwrap(),
             questions: Some(wait_questions()),
+            replace_wait: None,
             if_version: Some(12),
             if_owner: Some(Some(agent_ref())),
         })),
@@ -1118,6 +1121,10 @@ fn requests() -> Vec<Request> {
             item: item_ref(),
             kind: None,
             wait: Some(wait_id()),
+            agent: None,
+            asker: None,
+            force: false,
+            reason: None,
             if_version: Some(13),
             if_owner: Some(None),
         })),
@@ -1131,6 +1138,9 @@ fn requests() -> Vec<Request> {
         request(RequestBody::GetWait(GetWaitParams {
             item: item_ref(),
             kind: Some(ItemKind::Task),
+            wait: None,
+            agent: None,
+            asker: None,
         })),
         request(RequestBody::AnswerWait(AnswerWaitParams {
             item: item_ref(),
@@ -1261,6 +1271,7 @@ fn requests() -> Vec<Request> {
             if_version: Some(4),
             if_owner: Some(Some(agent_ref())),
             mentions_members_only: true,
+            clear_wait: None,
         })),
         request(RequestBody::ListComments(ListCommentsParams {
             item: item_ref(),
@@ -1637,6 +1648,9 @@ fn event_envelopes() -> Vec<EventEnvelope> {
                     answers: Some(resolved_wait_answers().into_boxed_slice()),
                     reactivated: false,
                     target_expired: false,
+                    clear_kind: None,
+                    forced: false,
+                    reason: None,
                 },
                 ItemChange::WaitingOn {
                     from: None,
@@ -1655,6 +1669,9 @@ fn event_envelopes() -> Vec<EventEnvelope> {
                     answers: None,
                     reactivated: true,
                     target_expired: false,
+                    clear_kind: None,
+                    forced: false,
+                    reason: None,
                 },
                 ItemChange::Dependents {
                     added: vec![cross_board_snapshot.clone()],
@@ -1687,6 +1704,30 @@ fn event_envelopes() -> Vec<EventEnvelope> {
                     answers: None,
                     reactivated: false,
                     target_expired: true,
+                    clear_kind: None,
+                    forced: false,
+                    reason: None,
+                },
+                ItemChange::WaitingOn {
+                    from: Some(WaitingSnapshot {
+                        agent: AgentRef {
+                            id: subscriber_agent_id(),
+                            name: "waiting-agent".parse().unwrap(),
+                            presence: None,
+                        },
+                        question: "Which response API should we use?".to_owned(),
+                        wait_id: Some(wait_id()),
+                        questions: None,
+                        asker: Some(Box::new(agent_ref())),
+                    }),
+                    to: None,
+                    comment: None,
+                    answers: None,
+                    reactivated: false,
+                    target_expired: false,
+                    clear_kind: Some(board_core::WaitClearKind::Forced),
+                    forced: true,
+                    reason: Some("Handled out of band.".to_owned()),
                 },
             ]),
             dependency_recount_boards: Vec::new(),
@@ -2736,7 +2777,11 @@ fn results() -> Vec<(String, Value)> {
                     since: None,
                     ended_at: Some(Timestamp(1_700_000_000_000)),
                     comment: Some(comment_id()),
+                    clear_kind: None,
+                    reason: None,
+                    target_expired: false,
                 }),
+                waits: Vec::new(),
                 cursor: cursor(),
             })
             .unwrap(),
@@ -3308,6 +3353,16 @@ fn conflicts() -> Vec<(&'static str, ConflictReason)> {
             },
         ),
         ("wait_cleared", ConflictReason::WaitCleared),
+        (
+            "wait_exists",
+            ConflictReason::WaitExists {
+                wait_id: wait_id(),
+                agent: Box::new(agent_ref()),
+                asker: Some(Box::new(parent_agent_ref())),
+            },
+        ),
+        ("ambiguous_wait", ConflictReason::AmbiguousWait { count: 2 }),
+        ("too_many_waits", ConflictReason::TooManyWaits { limit: 32 }),
         ("comment_deleted", ConflictReason::CommentDeleted),
         (
             "revision_mismatch",
@@ -3588,6 +3643,66 @@ fn wire_contract_golden_snapshots_and_round_trips() {
             today: Some(board_core::DueDate::parse("2026-11-16").unwrap()),
         }))),
     );
+    // Multi-wait additive request shapes (feature `wait.multi`).
+    request_values.insert(
+        "set_waiting_replace".to_owned(),
+        round_trip(&request(RequestBody::SetWaiting(SetWaitingParams {
+            item: item_ref(),
+            kind: Some(ItemKind::Project),
+            agent: "waiting-agent".parse().unwrap(),
+            question: WaitingQuestion::parse("Updated question?").unwrap(),
+            questions: None,
+            replace_wait: Some(wait_id()),
+            if_version: Some(12),
+            if_owner: None,
+        }))),
+    );
+    request_values.insert(
+        "clear_waiting_forced".to_owned(),
+        round_trip(&request(RequestBody::ClearWaiting(ClearWaitingParams {
+            item: item_ref(),
+            kind: None,
+            wait: Some(wait_id()),
+            agent: Some("waiting-agent".parse().unwrap()),
+            asker: Some("protocol-agent".parse().unwrap()),
+            force: true,
+            reason: Some("Handled out of band.".to_owned()),
+            if_version: Some(13),
+            if_owner: None,
+        }))),
+    );
+    request_values.insert(
+        "get_wait_filtered".to_owned(),
+        round_trip(&request(RequestBody::GetWait(GetWaitParams {
+            item: item_ref(),
+            kind: Some(ItemKind::Project),
+            wait: Some(wait_id()),
+            agent: Some("waiting-agent".parse().unwrap()),
+            asker: Some("protocol-agent".parse().unwrap()),
+        }))),
+    );
+    request_values.insert(
+        "add_comment_clear_wait".to_owned(),
+        round_trip(&request(RequestBody::AddComment(AddCommentParams {
+            item: item_ref(),
+            body: CommentBody::parse("Answering this exact wait.").unwrap(),
+            kind: None,
+            reply_to: None,
+            if_version: Some(4),
+            if_owner: None,
+            mentions_members_only: false,
+            clear_wait: Some(wait_id()),
+        }))),
+    );
+    request_values.insert(
+        "find_items_waiting_sort".to_owned(),
+        round_trip(&request(RequestBody::FindItems(FindItemsParams {
+            waiting_on: Some("waiting-agent".parse().unwrap()),
+            sort: board_core::ItemSort::Waiting,
+            limit: Some(50),
+            ..FindItemsParams::default()
+        }))),
+    );
 
     let mut result_values = results().into_iter().collect::<BTreeMap<_, _>>();
     assert_eq!(result_values.len(), METHOD_NAMES.len());
@@ -3623,6 +3738,93 @@ fn wire_contract_golden_snapshots_and_round_trips() {
             cursor: cursor(),
         }))
         .unwrap(),
+    );
+    result_values.insert(
+        "get_wait_multi".to_owned(),
+        serde_json::to_value(GetWaitResult {
+            wait: Some(board_core::WaitView {
+                state: board_core::WaitState::Active,
+                wait_id: wait_id(),
+                agent: AgentRef {
+                    id: subscriber_agent_id(),
+                    name: "waiting-agent".parse().unwrap(),
+                    presence: None,
+                },
+                asker: Some(agent_ref()),
+                question: "Which response API should we use?".to_owned(),
+                questions: Some(wait_questions()),
+                since: Some(Timestamp(1_799_999_975_000)),
+                ended_at: None,
+                comment: None,
+                clear_kind: None,
+                reason: None,
+                target_expired: false,
+            }),
+            waits: vec![board_core::WaitView {
+                state: board_core::WaitState::Active,
+                wait_id: wait_id(),
+                agent: AgentRef {
+                    id: subscriber_agent_id(),
+                    name: "waiting-agent".parse().unwrap(),
+                    presence: None,
+                },
+                asker: Some(agent_ref()),
+                question: "Which response API should we use?".to_owned(),
+                questions: Some(wait_questions()),
+                since: Some(Timestamp(1_799_999_975_000)),
+                ended_at: None,
+                comment: None,
+                clear_kind: None,
+                reason: None,
+                target_expired: false,
+            }],
+            cursor: cursor(),
+        })
+        .unwrap(),
+    );
+    result_values.insert(
+        "get_item_multi_wait".to_owned(),
+        round_trip(&ItemInfo {
+            item: ItemDetail {
+                card: ItemCard {
+                    waits: vec![board_core::WaitCardEntry {
+                        wait_id: wait_id(),
+                        agent: AgentRef {
+                            id: subscriber_agent_id(),
+                            name: "waiting-agent".parse().unwrap(),
+                            presence: None,
+                        },
+                        asker: Some(agent_ref()),
+                        since: Timestamp(1_799_999_975_000),
+                        question_preview: "Which response API should we use?".to_owned(),
+                        question_truncated: false,
+                        question_count: Some(1),
+                        target_expired: false,
+                    }],
+                    ..waiting_item_card()
+                },
+                active_waits: vec![board_core::WaitView {
+                    state: board_core::WaitState::Active,
+                    wait_id: wait_id(),
+                    agent: AgentRef {
+                        id: subscriber_agent_id(),
+                        name: "waiting-agent".parse().unwrap(),
+                        presence: None,
+                    },
+                    asker: Some(agent_ref()),
+                    question: "Which response API should we use?".to_owned(),
+                    questions: Some(wait_questions()),
+                    since: Some(Timestamp(1_799_999_975_000)),
+                    ended_at: None,
+                    comment: None,
+                    clear_kind: None,
+                    reason: None,
+                    target_expired: false,
+                }],
+                ..item_detail()
+            },
+            cursor: cursor(),
+        }),
     );
     let responses = result_values
         .iter()
@@ -4722,4 +4924,52 @@ fn older_delivery_payload_parses_without_the_urgency_fields() {
     assert_eq!(older.message_ids.len(), 2);
     assert_eq!(older.messages[0].id, message_id());
     assert_eq!(older.messages[1].kind, board_core::MessageKind::Direct);
+}
+
+#[test]
+fn clear_waiting_reason_is_checked_by_stored_text_guard() {
+    let mut body = RequestBody::ClearWaiting(ClearWaitingParams {
+        item: item_ref(),
+        kind: None,
+        wait: Some(wait_id()),
+        agent: None,
+        asker: None,
+        force: true,
+        reason: Some("Handled out of band.".to_owned()),
+        if_version: None,
+        if_owner: None,
+    });
+    assert!(body.check_stored_text_limits().is_ok());
+    let mut visited = Vec::new();
+    body.visit_stored_text(&mut |path, text| visited.push((path.to_string(), text.to_owned())));
+    assert_eq!(
+        visited,
+        vec![("reason".to_owned(), "Handled out of band.".to_owned())]
+    );
+
+    let mut too_long = RequestBody::ClearWaiting(ClearWaitingParams {
+        item: item_ref(),
+        kind: None,
+        wait: Some(wait_id()),
+        agent: None,
+        asker: None,
+        force: true,
+        reason: Some("r".repeat(board_core::limits::MAX_WAIT_CLEAR_REASON_CHARS + 1)),
+        if_version: None,
+        if_owner: None,
+    });
+    assert!(too_long.check_stored_text_limits().is_err());
+
+    let mut wait_requested = inbox_message();
+    wait_requested.topic = Some(board_core::Topic::WaitRequested);
+    wait_requested.reference = Some(board_core::MessageRef {
+        board: Some(board_id()),
+        item: Some(ItemId::Task(task_id())),
+        wait: Some(wait_id()),
+        seq: Some(Seq(9)),
+        ..board_core::MessageRef::default()
+    });
+    let encoded = round_trip(&wait_requested);
+    assert_eq!(encoded["topic"], json!("wait_requested"));
+    assert_eq!(encoded["ref"]["wait"], json!(wait_id()));
 }

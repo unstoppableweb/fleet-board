@@ -4099,6 +4099,20 @@ fn missing_ambiguous_and_invalid_identity_exit_seven() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn multi_wait_feature_reserves_the_cli_topic() -> Result<()> {
+    let board = Board::new()?;
+    board.board()?;
+    for args in [
+        ["inbox", "list", "--topic", "wait_requested"],
+        ["agent", "update", "--immediate", "wait_requested"],
+        ["agent", "update", "--digest-topics", "wait_requested"],
+    ] {
+        board.output(&args, 64)?;
+    }
+    Ok(())
+}
+
 #[cfg(unix)]
 #[test]
 fn request_timeout_and_usage_errors_have_distinct_exit_codes() -> Result<()> {

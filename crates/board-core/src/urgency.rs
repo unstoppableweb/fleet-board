@@ -216,7 +216,8 @@ const fn notice_urgency(
             | R::Escalation
             | R::Direct => Urgency::Digest,
         },
-        Topic::DepsCleared
+        Topic::WaitRequested
+        | Topic::DepsCleared
         | Topic::Mentioned
         | Topic::MemberRemoved
         | Topic::DeliveryDegraded
@@ -409,7 +410,7 @@ impl DeliveryPrefs {
             if topics.len() > PREF_TOPICS_MAX {
                 return Err(CoreError::invalid(field, "at most 32 topics"));
             }
-            if topics.contains(&Topic::Unknown) {
+            if topics.contains(&Topic::Unknown) || topics.contains(&Topic::WaitRequested) {
                 return Err(CoreError::invalid(field, "must name known topics"));
             }
         }
@@ -496,12 +497,13 @@ mod tests {
     ];
 
     /// Every topic. `topic_list_is_complete` fails when one is missing.
-    const TOPICS: [Topic; 21] = [
+    const TOPICS: [Topic; 22] = [
         Topic::Comment,
         Topic::Status,
         Topic::Owner,
         Topic::DepsCleared,
         Topic::WaitingOn,
+        Topic::WaitRequested,
         Topic::Subscribe,
         Topic::BoardJoined,
         Topic::InstructionsChanged,
@@ -643,6 +645,22 @@ mod tests {
                 Digest,
             ),
             // Always immediate.
+            (
+                Some(Topic::WaitRequested),
+                Notification,
+                R::WaitedOn,
+                false,
+                false,
+                Immediate,
+            ),
+            (
+                Some(Topic::WaitRequested),
+                Notification,
+                R::Subscriber,
+                false,
+                false,
+                Immediate,
+            ),
             (
                 Some(Topic::DepsCleared),
                 Notification,
@@ -1104,10 +1122,23 @@ mod tests {
     }
 
     #[test]
+    fn multi_wait_feature_reserves_the_delivery_topic() {
+        for immediate in [false, true] {
+            let mut prefs = DeliveryPrefs::default();
+            if immediate {
+                prefs.immediate_topics.push(Topic::WaitRequested);
+            } else {
+                prefs.digest_topics.push(Topic::WaitRequested);
+            }
+            assert!(prefs.validate().is_err());
+        }
+    }
+
+    #[test]
     fn delivery_prefs_patch_limits_supplied_topic_lists() {
         let known: Vec<_> = TOPICS
             .into_iter()
-            .filter(|topic| *topic != Topic::Unknown)
+            .filter(|topic| !matches!(topic, Topic::Unknown | Topic::WaitRequested))
             .collect();
         let defaults = DeliveryPrefs::default();
         let accepted = DeliveryPrefsPatch {

@@ -372,6 +372,9 @@ A database-only copy does not guarantee that attachment blobs remain available.
 
 ## Inbox and settings
 
+The CLI rejects the reserved topic `wait_requested` in `--topic`,
+`--immediate` and `--digest-topics` (exit 64).
+
 ```bash
 board inbox [--unread|--all] [--topic TOPIC] [--board B] [--from AGENT] [--limit N] [--after TOKEN]
 board inbox list [--unread|--all] [--topic TOPIC] [--board B] [--from AGENT] [--limit N] [--after TOKEN]

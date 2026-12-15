@@ -2101,6 +2101,9 @@ fn mark_duplicate(
             answers: None,
             reactivated: false,
             target_expired: false,
+            clear_kind: None,
+            forced: false,
+            reason: None,
         });
     }
 
@@ -7252,6 +7255,9 @@ impl Store for SqliteStore {
                     answers: None,
                     reactivated: false,
                     target_expired: false,
+                    clear_kind: None,
+                    forced: false,
+                    reason: None,
                 })
             } else if subscriber_changes.is_empty() {
                 db::save_item(m.conn, &t, None)?;
@@ -8793,6 +8799,9 @@ fn mark_wait(
                 answers: None,
                 reactivated: false,
                 target_expired: true,
+                clear_kind: None,
+                forced: false,
+                reason: None,
             }]),
             dependency_recount_boards: Vec::new(),
         },
@@ -8977,6 +8986,9 @@ fn set_waiting(
                 answers: None,
                 reactivated: false,
                 target_expired: false,
+                clear_kind: None,
+                forced: false,
+                reason: None,
             }]),
             dependency_recount_boards: Vec::new(),
         },
@@ -9186,6 +9198,9 @@ fn answer_wait(
                 answers: Some(resolved_answers.clone().into_boxed_slice()),
                 reactivated: false,
                 target_expired: false,
+                clear_kind: None,
+                forced: false,
+                reason: None,
             }]),
             dependency_recount_boards: Vec::new(),
         },
@@ -9264,6 +9279,9 @@ fn reactivate_wait(
                 answers: None,
                 reactivated: true,
                 target_expired: false,
+                clear_kind: None,
+                forced: false,
+                reason: None,
             }]),
             dependency_recount_boards: Vec::new(),
         },
@@ -9317,6 +9335,9 @@ fn clear_waiting(
                 answers: None,
                 reactivated: false,
                 target_expired: false,
+                clear_kind: None,
+                forced: false,
+                reason: None,
             }]),
             dependency_recount_boards: Vec::new(),
         },
@@ -9659,6 +9680,7 @@ fn create_item(
         waiting_questions: None,
         wait_id: None,
         waiting_since: None,
+        waits: Vec::new(),
         status_category: Some(status.category),
         rank,
         owner,
@@ -9699,6 +9721,7 @@ fn create_item(
         dependencies: Vec::new(),
         dependents: Vec::new(),
         relations: board_core::ItemRelations::default(),
+        active_waits: Vec::new(),
     };
     db::save_item(m.conn, &detail, key_fingerprint)?;
     for dependency in &dependencies {

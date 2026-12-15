@@ -2294,6 +2294,14 @@ pub async fn waiting_on_contract(store: Arc<dyn Store>) -> CaseResult {
         Some("waiting-on#1 Waiting task: Waiting on you")
     );
     assert_eq!(target_notice.items[0].body.as_str(), question.as_str());
+    assert!(first.value.wait_id.is_some());
+    assert_eq!(
+        target_notice.items[0]
+            .reference
+            .as_ref()
+            .and_then(|notice| notice.wait),
+        first.value.wait_id
+    );
 
     store
         .add_subscribers(
@@ -3067,6 +3075,7 @@ pub async fn structured_wait_contract(store: Arc<dyn Store>) -> CaseResult {
                     answers: Some(answers),
                     reactivated: false,
                     target_expired: false,
+                    ..
                 } if snapshot.wait_id == Some(wait_id)
                     && *comment == written.comment.id
                     && answers.as_ref() == structured.answers.as_slice()
@@ -3659,6 +3668,7 @@ pub async fn structured_wait_contract(store: Arc<dyn Store>) -> CaseResult {
                     answers: None,
                     reactivated: false,
                     target_expired: false,
+                    ..
                 } if snapshot.wait_id == next.value.wait_id && *id == legacy_answer.value.comment.id
             ))
     )));
@@ -3933,6 +3943,7 @@ pub async fn wait_reactivate_contract(store: Arc<dyn Store>) -> CaseResult {
                         answers: None,
                         reactivated: true,
                         target_expired: false,
+                        ..
                     } if to.wait_id == Some(wait) && to.agent.id == target_id
                 ))
     ));
@@ -5413,6 +5424,7 @@ pub async fn wait_target_expired_contract(store: Arc<dyn Store>) -> CaseResult {
                     answers: None,
                     reactivated: false,
                     target_expired: true,
+                    ..
                 } if from == to
                     && to.agent.id == sweep_target_id
                     && to.wait_id == before_card.wait_id

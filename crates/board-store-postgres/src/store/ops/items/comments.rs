@@ -564,7 +564,7 @@ fn post_reply(
         #[rustfmt::skip]
         return ItemChange::WaitingOn {
             from: ending.from, to: None, comment: Some(comment.id), answers: ending.answers,
-            reactivated: false, target_expired: false,
+            reactivated: false, target_expired: false, clear_kind: None, forced: false, reason: None,
         };
     });
     if changes.is_empty() && waiting.is_none() {

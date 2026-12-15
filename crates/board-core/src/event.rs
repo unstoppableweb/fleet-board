@@ -521,6 +521,16 @@ pub enum ItemChange {
         /// and `to` hold the same snapshot (feature `wait.target_expired`).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         target_expired: bool,
+        /// How this wait ended (feature `wait.multi`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        clear_kind: Option<crate::wait::WaitClearKind>,
+        /// True when a third party deliberately cleared this wait with
+        /// `force: true` (feature `wait.multi`).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        forced: bool,
+        /// Optional reason recorded on a deliberate clear (feature `wait.multi`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
     },
     /// Free-form fields were set (with their previous value, absent for a
     /// new key) or unset (with the value they had).
@@ -1473,6 +1483,7 @@ mod tests {
             waiting_questions: None,
             wait_id: None,
             waiting_since: None,
+            waits: Vec::new(),
             status_category: None,
             rank: Rank::first(),
             owner: None,
@@ -1625,6 +1636,9 @@ mod tests {
                 answers: None,
                 reactivated: false,
                 target_expired: false,
+                clear_kind: None,
+                forced: false,
+                reason: None,
             },
         ];
 
@@ -1810,6 +1824,9 @@ mod tests {
             answers: None,
             reactivated: false,
             target_expired: true,
+            clear_kind: None,
+            forced: false,
+            reason: None,
         };
         let encoded = serde_json::to_value(&expired).unwrap();
         assert_eq!(
@@ -1829,6 +1846,9 @@ mod tests {
             answers: None,
             reactivated: false,
             target_expired: false,
+            clear_kind: None,
+            forced: false,
+            reason: None,
         };
         let encoded_active = serde_json::to_value(&active).unwrap();
         assert!(encoded_active.get("target_expired").is_none());

@@ -828,6 +828,7 @@ pub(crate) async fn comment_add(app: &App, client: &Client, command: Comment) ->
             if_version,
             if_owner,
             mentions_members_only,
+            clear_wait: None,
         };
         let comment = crate::add_comment(client, params).await?;
         let batch = UploadBatch {

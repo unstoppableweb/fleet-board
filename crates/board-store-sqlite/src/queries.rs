@@ -1513,6 +1513,9 @@ pub(crate) fn wait_read(
         since: None,
         ended_at: None,
         comment: None,
+        clear_kind: None,
+        reason: None,
+        target_expired: false,
     };
     let wait = if card.waiting_on.is_some() {
         match (card.wait_id, crate::operations::waiting_snapshot(&card)) {
@@ -1539,6 +1542,7 @@ pub(crate) fn wait_read(
     };
     Ok(WaitRead {
         wait,
+        waits: Vec::new(),
         cursor: db::head(conn, timeline)?,
     })
 }

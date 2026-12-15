@@ -2892,6 +2892,9 @@ impl Board {
                 )
             }
             RequestBody::SetWaiting(params) => {
+                if params.replace_wait.is_some() {
+                    return Err(ApiError::invalid_request("replace_wait is not supported"));
+                }
                 let item = self.item_of_kind(&params.item, params.kind).await?;
                 let agent = self.target_agent(Some(&params.agent), &ctx.actor).await?.id;
                 item_written(
@@ -2916,6 +2919,15 @@ impl Board {
                 )
             }
             RequestBody::ClearWaiting(params) => {
+                if params.agent.is_some()
+                    || params.asker.is_some()
+                    || params.force
+                    || params.reason.is_some()
+                {
+                    return Err(ApiError::invalid_request(
+                        "clear_waiting does not support agent, asker, force or reason",
+                    ));
+                }
                 let item = self.item_of_kind(&params.item, params.kind).await?;
                 item_written(
                     self.store
@@ -2954,6 +2966,11 @@ impl Board {
                 )
             }
             RequestBody::GetWait(params) => {
+                if params.wait.is_some() || params.agent.is_some() || params.asker.is_some() {
+                    return Err(ApiError::invalid_request(
+                        "get_wait does not support wait, agent or asker",
+                    ));
+                }
                 let member = self.hosted_read_member(&ctx.actor);
                 let read = if let Some(member) = member {
                     self.store
@@ -3543,6 +3560,9 @@ impl Board {
                 value(&page)
             }
             RequestBody::FindItems(params) => {
+                if params.sort == board_core::ItemSort::Waiting {
+                    return Err(ApiError::invalid_request("sort waiting is not supported"));
+                }
                 let member = self.hosted_read_member(&ctx.actor);
                 let active_before = stale_cutoff(ctx.now, params.stale_for_secs)?;
                 let selector = match (params.pull_request.as_deref(), params.repo.as_deref()) {
@@ -4262,6 +4282,11 @@ impl Board {
                 })
             }
             RequestBody::AddComment(params) => {
+                if params.clear_wait.is_some() {
+                    return Err(ApiError::invalid_request(
+                        "add_comment does not support clear_wait",
+                    ));
+                }
                 let item = self
                     .store
                     .resolve_item(&params.item)

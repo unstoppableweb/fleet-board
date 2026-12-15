@@ -51,6 +51,9 @@ pub const CONFLICT_REASONS: &[&str] = &[
     "last_admin",
     "storage_full",
     "wait_cleared",
+    "wait_exists",
+    "ambiguous_wait",
+    "too_many_waits",
     "comment_deleted",
     "revision_mismatch",
     "wiki_revision_mismatch",
@@ -247,6 +250,12 @@ pub mod feature {
     /// snapshots, and sends one `waiting_on` notice to its asker.
     /// `set_waiting` and `reactivate_wait` refuse an expired target.
     pub const WAIT_TARGET_EXPIRED: &str = "wait.target_expired";
+    /// Items hold up to one active wait per `(recipient, asker)` pair on both
+    /// tasks and projects, with structured waits on projects, `ItemCard.waits`,
+    /// `ItemDetail.active_waits`, `WaitRead.waits`, `Topic::WaitRequested`,
+    /// `ItemSort::Waiting`, deliberate third-party clear with `force: true`,
+    /// and `AddCommentParams.clear_wait`.
+    pub const WAIT_MULTI: &str = "wait.multi";
     /// `list_comments` and `item_history` take `newest_first`: the page
     /// lists the newest items first, and its `next` token pages to older ones.
     pub const LIST_NEWEST_FIRST: &str = "list.newest_first";
