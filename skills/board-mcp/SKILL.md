@@ -30,7 +30,8 @@ A Claude Code subagent shares its parent's MCP server, so it acts as the **paren
 On a hosted HTTP server the daemon holds a reply for up to five seconds
 while it checks access. HTTP 401 takes priority. For `snapshot_required`
 (410), read a new snapshot. For `details.read_first`, check the current
-state before you act. The change can have committed. For
+state before you act. A first-run refusal with this detail means the
+change committed. The message gives the reason for withholding it. For
 `details.reread_ids`, repeat `board_inbox_read` with the same message ids.
 The messages are marked read.
 
@@ -38,10 +39,21 @@ The local rules above for a pending credential change do not apply to a
 hosted server. A hosted reply, the result of a wait too, waits for the
 change within the five seconds. If the change rolls back, the reply goes
 out. If the change commits, the reply is HTTP 401. If the change is
-pending at the deadline, the reply is the retryable 503. A hosted change
-that returns board data gets this check after it commits. A hosted cancel
-takes effect only with its HTTP 202. A cancel that gets HTTP 503 took no
-effect.
+pending at the deadline, the `retryable` field and the recovery details of
+the response say what to do. Do not decide from the status code alone. A
+hosted change that returns board data gets this check after it commits.
+
+- An ordinary read, a wait or a poll gets a retryable 503. Send the
+  request again.
+- A cancel takes effect only with its HTTP 202. A cancel that gets a
+  retryable 503 took no effect. Send it again.
+- A first-run write that returns board data gets `details.read_first` and
+  `retryable: false`. The change committed. Read the current state.
+- A keyed replay that is not released in time gets `details.read_first`
+  and `retryable: false`. Read the current state.
+- A first run of `board_inbox_read` gets `details.reread_ids`. Repeat the
+  call with the same ids. A replay of a keyed `board_inbox_read` follows
+  the keyed replay rule.
 
 ## Toolsets
 

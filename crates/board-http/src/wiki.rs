@@ -126,7 +126,7 @@ pub(super) async fn write(
     let last = if replayed {
         Some(check(ReplyKind::KeyedReplay, LastCheck::Credential))
     } else {
-        hosted.then(|| check(ReplyKind::FirstRunData, LastCheck::Credential))
+        hosted.then(|| check(ReplyKind::FirstRunData("wiki_write"), LastCheck::Credential))
     };
     if let Some(last) = last {
         response.extensions_mut().insert(last);

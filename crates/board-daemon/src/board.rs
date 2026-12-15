@@ -5634,7 +5634,7 @@ fn check_item_kind(item: ItemId, expected: Option<ItemKind>) -> Result<ItemId, A
     Ok(item)
 }
 
-fn hosted_write_target(body: &RequestBody) -> board_store::write_scope::Target {
+pub fn hosted_write_target(body: &RequestBody) -> board_store::write_scope::Target {
     use board_store::write_scope::Target;
     let item = match body {
         RequestBody::AddMember(params) => return Target::AdminBoard(params.board.clone()),

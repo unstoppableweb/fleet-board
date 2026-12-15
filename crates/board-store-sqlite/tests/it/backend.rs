@@ -3858,9 +3858,10 @@ async fn a_watch_registered_during_the_member_read_ends_with_the_batch() -> Test
     });
     let wait = std::time::Duration::from_secs(10);
     tokio::task::spawn_blocking(move || at_hold.recv_timeout(wait)).await??;
-    let late = all().await?;
+    let registration = tokio::time::timeout(wait, all()).await;
     release.send(())?;
     tokio::time::timeout(wait, delete).await???;
+    let late = registration??;
     assert!(first.revoked().await, "a watch from before the batch");
     assert!(late.revoked().await, "a watch from the member read");
     Ok(())

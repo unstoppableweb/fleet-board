@@ -268,6 +268,7 @@ pub(crate) async fn serve(
         let check = calls.release();
         response.extensions_mut().insert(LastCheck::Hosted {
             kind: check.kind.unwrap_or(ReplyKind::Global),
+            item_deletes_watched: check.item_deletes_watched == Some(true),
             deadline: Some(check.deadline.unwrap_or_else(release_deadline)),
             noted: calls.generation(),
             visibility: check.visibility.clone(),
@@ -318,13 +319,23 @@ async fn serve_request(
     if let Some(hold) = &hold {
         hold.at_body_read().await;
     }
+    let hosted = board.hosted_read_member(&auth.actor()).is_some();
+    // Hosted, only a confirmed revocation ends the body read. A pending or
+    // unknown credential change does not: the reply's release decision
+    // answers it.
+    let refusal = async {
+        let revoked = "the agent token was revoked during the request";
+        if hosted {
+            wait_confirmed_revocation(&auth).await;
+        } else {
+            wait_revoked(auth.revoked.clone()).await;
+        }
+        flag_refusal(&auth, revoked)
+    };
     let read = tokio::select! {
         biased;
-        () = wait_revoked(auth.revoked.clone()) => {
-            return refused_before_dispatch(
-                &auth,
-                flag_refusal(&auth, "the agent token was revoked during the request"),
-            );
+        error = refusal => {
+            return refused_before_dispatch(&auth, error);
         }
         () = wait_shutdown(board.shutdown_receiver()) => {
             return api_error(ApiError::unavailable("the board daemon is shutting down", true));
@@ -398,7 +409,6 @@ async fn serve_request(
                     }
                     // A hosted cancel meets a pending change at the release
                     // decision, which waits for the change.
-                    let hosted = board.hosted_read_member(&auth.actor()).is_some();
                     if let Err(error) = board.still_valid(&auth).await
                         && !(hosted && error == board_daemon::board::credential_change_pending())
                     {
@@ -420,7 +430,6 @@ async fn serve_request(
     let agent = auth.agent.id;
     // The cancellation's credential, for its last check before its effect.
     let canceller = cancels.is_some().then(|| auth.clone());
-    let hosted = board.hosted_read_member(&auth.actor()).is_some();
     let hosted_stream = events_stream && hosted;
     let shared = limits.for_agent(agent);
     let stream_timing = limits.stream_timing;
@@ -1020,6 +1029,27 @@ fn flag_refusal(auth: &Authenticated, revoked: &'static str) -> ApiError {
     }
 }
 
+/// Waits for a confirmed revocation of `auth`, and never ends for a pending
+/// change, an unknown outcome or a closed signal.
+async fn wait_confirmed_revocation(auth: &Authenticated) {
+    let confirmed = || {
+        auth.refusal()
+            .is_some_and(|error| error.code == ErrorCode::Unauthorized)
+    };
+    let mut flag = auth.revoked.clone();
+    loop {
+        if *flag.borrow_and_update() && confirmed() {
+            return;
+        }
+        if flag.changed().await.is_err() {
+            if confirmed() {
+                return;
+            }
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
 /// Waits until a wait or a stream of `auth` must end, and returns why: a
 /// confirmed revocation (`unauthorized`), or the retryable pending-change
 /// answer when the outcome is unknown or a change stays pending past
@@ -1240,6 +1270,8 @@ impl WakeScan {
 #[derive(Debug, Default)]
 struct Release {
     kind: Option<ReplyKind>,
+    /// Whether every checked call of the request watches item deletes.
+    item_deletes_watched: Option<bool>,
     deadline: Option<tokio::time::Instant>,
     visibility: Vec<Arc<board_store::ReadWatch>>,
     own: Option<board_core::Seq>,
@@ -1290,9 +1322,12 @@ impl Calls {
             noted,
             visibility,
             own,
+            item_deletes_watched,
         } = check
         {
             let mut release = self.release();
+            release.item_deletes_watched =
+                Some(release.item_deletes_watched.unwrap_or(true) && item_deletes_watched);
             if let Some(before) = noted {
                 self.note(before);
             }
@@ -1563,6 +1598,9 @@ impl HttpBackend {
                 .into_iter()
                 .find(|message| filters.matches(message))
             {
+                // The scan's watches end with the scan. The result keeps the
+                // generation of its reads and gets its own watches.
+                self.calls.release().visibility.clear();
                 return Ok((Some(message), cursor));
             }
             let Some(next) = page.next else {
@@ -2291,27 +2329,38 @@ impl Backend for HttpBackend {
             let scope = VisibilityScope::grants(self.auth.agent.id, &[]);
             visibility = self.hosted_watch(&scope).await?;
         }
-        let result = self.while_valid(self.inbox_match(filter)).await;
+        let watching = visibility.is_some();
+        // The release decision watches the matched message's item. The
+        // registration is part of the wait, so a deadline or a cancel before
+        // it ends drops the reads of the wait.
+        let matching = async {
+            let matched = self.inbox_match(filter).await?;
+            let item = matched.message.reference.as_ref().and_then(|r| r.item);
+            let mut item_watch = None;
+            if let Some(item) = item.filter(|_| watching) {
+                if let Some(hold) = &self.hold {
+                    hold.at_item_watch().await;
+                }
+                let items = board_store::ItemVisibility::Items(vec![item]);
+                let scope = VisibilityScope::hosted(self.auth.agent.id, vec![], items);
+                item_watch = self.hosted_watch(&scope).await?;
+            }
+            Ok((matched, item_watch))
+        };
+        let result = self.while_valid(matching).await;
         // The watch from before the wait opened guards a matched message. A
         // timeout, a cancel or an error holds no board data: the wait drops
         // the watches of its reads and keeps no watch.
-        if let (Some(watch), Ok(matched)) = (visibility, &result) {
-            let item = matched.message.reference.as_ref().and_then(|r| r.item);
-            // The matched message's item is watched until the release.
-            let item_watch = match item {
-                Some(item) => {
-                    let items = board_store::ItemVisibility::Items(vec![item]);
-                    let scope = VisibilityScope::hosted(self.auth.agent.id, vec![], items);
-                    self.hosted_watch(&scope).await?
-                }
-                None => None,
-            };
-            let mut release = self.calls.release();
-            release.kind = Some(ReplyKind::Read);
-            release.visibility.push(watch);
-            release.visibility.extend(item_watch);
+        match (visibility, result) {
+            (Some(watch), Ok((matched, item_watch))) => {
+                let mut release = self.calls.release();
+                release.kind = Some(ReplyKind::Read);
+                release.visibility.push(watch);
+                release.visibility.extend(item_watch);
+                Ok(matched)
+            }
+            (_, result) => result.map(|(matched, _)| matched),
         }
-        result
     }
 
     async fn task_wait(

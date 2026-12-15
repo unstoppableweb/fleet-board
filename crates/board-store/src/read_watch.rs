@@ -2,7 +2,17 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 
-use board_core::Seq;
+use board_core::{BoardId, ItemId, Seq};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum WriteDependency {
+    Grant(BoardId),
+    AllGrants,
+    Item(ItemId),
+    AllItems,
+}
 
 const OPEN: u8 = 0;
 const PENDING: u8 = 1;
@@ -25,9 +35,31 @@ pub struct ReadWatch {
     last_end: AtomicU64,
     unconditional: AtomicBool,
     settled: tokio::sync::Notify,
+    dependencies: OnceLock<Mutex<HashMap<WriteDependency, Arc<ReadWatch>>>>,
 }
 
 impl ReadWatch {
+    pub fn dependency(&self, key: WriteDependency) -> Arc<Self> {
+        use WriteDependency::{AllGrants, AllItems, Grant};
+        const LIMIT: usize = 64;
+        let mut watches = self
+            .dependencies
+            .get_or_init(Mutex::default)
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(watch) = watches.get(&key) {
+            return Arc::clone(watch);
+        }
+        let key = if watches.len() < LIMIT {
+            key
+        } else if matches!(key, Grant(_) | AllGrants) {
+            AllGrants
+        } else {
+            AllItems
+        };
+        Arc::clone(watches.entry(key).or_default())
+    }
+
     /// Whether the access is open with no ending write pending. No wait: a
     /// pending write counts as the end of the access.
     #[must_use]
