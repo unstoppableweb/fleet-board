@@ -18,6 +18,7 @@ mod queries;
 mod query;
 mod stats;
 pub mod token_pass;
+mod waits;
 mod wiki;
 
 use board_core::{
@@ -1955,6 +1956,8 @@ pub mod test_support {
     pub const WAIT_BOUND_SQL: &str = crate::queries::WAIT_BOUND_SQL;
     /// The wait lookup statement used by the plan test.
     pub const ENDED_WAIT_SQL: &str = crate::queries::ENDED_WAIT_SQL;
+    pub const MARK_ENDED_SQL: &str = crate::waits::MARK_ENDED_SQL;
+    pub const BOARD_ENDED_SOURCE: &str = crate::waits::BOARD_ENDED_SOURCE;
 
     /// Replaces a non-empty `answers` list on a waiting-on event change with
     /// an empty list, for the redaction idempotency test.

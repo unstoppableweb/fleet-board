@@ -94,6 +94,7 @@ pub use inbox::{
     wait_target_expired_contract, wait_target_expired_delivery_contract,
     wait_target_expired_stored_text_contract, waiting_on_contract,
 };
+pub use inbox::{multi_wait_concurrency_contract, multi_wait_duplicate_contract};
 mod history;
 pub use history::{
     activity_paging_filters_and_scope_contract, description_revisions_contract,
