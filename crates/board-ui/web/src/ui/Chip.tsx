@@ -7,13 +7,10 @@
 // truncates; its full text is the native title (plain text cut off).
 import { For, Show, type JSX } from "solid-js";
 import { CloseIcon } from "./icons";
+import { ChipBody, type StaticChipProps } from "./StaticChip";
 import "./chip.css";
 
-export interface ChipProps {
-  children: JSX.Element;
-  /** The text for `Remove <label>` and the title (the chip's own text). */
-  label: string;
-  icon?: () => JSX.Element;
+export interface ChipProps extends StaticChipProps {
   onClick?: () => void;
   onRemove?: () => void;
   testid?: string;
@@ -22,15 +19,7 @@ export interface ChipProps {
 export function Chip(props: ChipProps): JSX.Element {
   return (
     <span class="ui-chip" data-testid={props.testid}>
-      <Show
-        when={props.onClick}
-        fallback={
-          <span class="ui-chip-body" title={props.label}>
-            <Show when={props.icon}>{(icon) => icon()()}</Show>
-            <span class="ui-chip-text">{props.children}</span>
-          </span>
-        }
-      >
+      <Show when={props.onClick} fallback={<ChipBody {...props} />}>
         {(onClick) => (
           <button type="button" class="ui-chip-body" title={props.label} onClick={() => onClick()()}>
             <Show when={props.icon}>{(icon) => icon()()}</Show>

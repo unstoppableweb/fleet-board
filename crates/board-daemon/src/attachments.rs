@@ -284,11 +284,13 @@ impl AttachmentService {
         surface: Option<board_core::Surface>,
         body: &mut (dyn AsyncRead + Send + Unpin),
     ) -> Result<AttachmentUploaded, ApiError> {
-        self.upload_with_session(request, actor, surface, None, body)
+        self.upload_with_session(request, actor, surface, None, body, |_| ())
             .await
     }
 
-    /// [`Self::upload`] with the request's reported caller session.
+    /// [`Self::upload`] with the request's reported caller session. It calls
+    /// `reserve` with the item that the request's reference resolves to,
+    /// before it reads a body byte. The upload goes to that item.
     pub async fn upload_with_session(
         &self,
         request: UploadRequest,
@@ -296,6 +298,7 @@ impl AttachmentService {
         surface: Option<board_core::Surface>,
         client_session: Option<String>,
         body: &mut (dyn AsyncRead + Send + Unpin),
+        reserve: impl FnOnce(ItemId) + Send,
     ) -> Result<AttachmentUploaded, ApiError> {
         if let board_core::ActorRef::Agent { agent, .. } = actor
             && self.store.admin_grants_only()
@@ -306,11 +309,11 @@ impl AttachmentService {
                 agent.id,
                 "attachment.add",
                 target,
-                self.upload_inner(request, actor, surface, client_session, body),
+                self.upload_inner(request, actor, surface, client_session, body, reserve),
             )
             .await
         } else {
-            self.upload_inner(request, actor, surface, client_session, body)
+            self.upload_inner(request, actor, surface, client_session, body, reserve)
                 .await
         }
     }
@@ -322,6 +325,7 @@ impl AttachmentService {
         surface: Option<board_core::Surface>,
         client_session: Option<String>,
         body: &mut (dyn AsyncRead + Send + Unpin),
+        reserve: impl FnOnce(ItemId) + Send,
     ) -> Result<AttachmentUploaded, ApiError> {
         let uploader = actor
             .id()
@@ -359,6 +363,7 @@ impl AttachmentService {
             .resolve_item(&request.item)
             .await
             .map_err(map_store_error)?;
+        reserve(item);
         // A keyed retry of an upload that already committed must replay even
         // where admission would now refuse it: the quota already counts its
         // own bytes, or the owner changed, or the uploader left the board.

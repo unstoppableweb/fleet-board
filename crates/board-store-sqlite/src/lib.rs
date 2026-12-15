@@ -86,7 +86,12 @@ struct CommitProbeSlot(
     Arc<AtomicBool>,
     Arc<AtomicBool>,
     Arc<Mutex<Option<RevokingCommitHold>>>,
-    Arc<(AtomicU64, AtomicBool, AtomicU64)>,
+    Arc<(
+        AtomicU64,
+        AtomicBool,
+        AtomicU64,
+        Mutex<Vec<board_core::ItemRef>>,
+    )>,
     Arc<Mutex<Option<RevokingCommitHold>>>,
 );
 
@@ -154,6 +159,14 @@ impl CommitProbeSlot {
     /// Counts one board member check of a watch over every read board.
     fn roster_check(&self) {
         self.4.2.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Records one item reference that `resolve_item` or
+    /// `resolve_item_for_member` resolves.
+    fn item_resolution(&self, reference: &board_core::ItemRef) {
+        if let Ok(mut resolved) = self.4.3.lock() {
+            resolved.push(reference.clone());
+        }
     }
 }
 
@@ -326,12 +339,22 @@ impl ReadWatchLists {
         })
     }
 
-    /// Whether a live watch follows item changes on every board its agent
-    /// reads: only such a watch needs the readers of an item change.
+    /// Whether a live watch needs the readers of an item change: one that
+    /// follows item changes on every board its agent reads, and a write
+    /// reply watch, which skips the item changes of boards that its agent
+    /// does not read.
     fn reads_item_moves(&self) -> bool {
-        self.0
-            .iter()
-            .any(|(scope, watch)| watch.strong_count() > 0 && follows_item_moves(scope))
+        self.0.iter().any(|(scope, watch)| {
+            watch.strong_count() > 0
+                && (follows_item_moves(scope)
+                    || matches!(
+                        scope,
+                        board_store::VisibilityScope::Hosted {
+                            items: board_store::ItemVisibility::WriteReply,
+                            ..
+                        }
+                    ))
+        })
     }
 }
 
@@ -1274,6 +1297,21 @@ fn writer_loop(
         // that end it: one that ended already is marked as ending again.
         let mut pending = Vec::new();
         if let Some(watches) = &fence {
+            // The members of a board, or `None` when any member read of
+            // that board in this batch failed.
+            let mut item_readers = std::collections::HashMap::new();
+            for (_, change) in &revocations {
+                if let ReadRevocation::ItemBoard { board, readers } = change {
+                    item_readers
+                        .entry(*board)
+                        .and_modify(|known| {
+                            if readers.is_none() {
+                                *known = None;
+                            }
+                        })
+                        .or_insert(readers.as_ref());
+                }
+            }
             for (scope, watch) in &watches.0 {
                 if let board_store::VisibilityScope::Hosted {
                     agent,
@@ -1284,6 +1322,17 @@ fn writer_loop(
                 {
                     let mut children = std::collections::HashMap::new();
                     for (seq, change) in &revocations {
+                        // A change on a board that the agent does not read
+                        // adds no key to the watch.
+                        if let ReadRevocation::Item { board, .. } = change
+                            && item_readers
+                                .get(board)
+                                .copied()
+                                .flatten()
+                                .is_some_and(|readers| !readers.contains(agent))
+                        {
+                            continue;
+                        }
                         change.write_dependencies(*agent, |key| {
                             let child = parent.dependency(key);
                             let (_, seqs) = children
@@ -1993,6 +2042,14 @@ pub mod test_support {
             .4
             .2
             .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// How many times `resolve_item` and `resolve_item_for_member`
+    /// resolved `reference`.
+    pub fn item_resolutions(store: &crate::SqliteStore, reference: &board_core::ItemRef) -> usize {
+        store.commit_probe.4.3.lock().map_or(0, |resolved| {
+            resolved.iter().filter(|r| *r == reference).count()
+        })
     }
 
     /// Fails the next board member read of the writer for item watches.

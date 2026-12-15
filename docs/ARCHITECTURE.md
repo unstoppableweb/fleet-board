@@ -312,11 +312,14 @@ messages and enforces ownership.
   Board writes watch the named grant. Claims and creates also watch the
   returned item. Their replays watch all grants as the item can move.
   A single-item write or upload watches its item and all grants. The
-  upload reserves the item's watch before the body transfer and checks
-  the returned item id. A card also watches its parent, project and
-  duplicate target. An ambiguous scope keeps the wider check. Each
+  upload reserves the item's watch before the body transfer, from the item
+  that its own admission resolves (the request resolves its reference one
+  time), and checks the returned item id. A card also watches its parent,
+  project and duplicate target. A related id that does not parse gives the
+  wider check. An ambiguous scope keeps the wider check. Each
   request holds up to 64 distinct keys plus two fallback watches for
-  all grants and all items. Keys beyond that bound use the fallback.
+  all grants and all items. Keys beyond that bound use the fallback. An
+  item move or delete on a board that the agent does not read adds no key.
   `get_agent`, `list_agents` and `list_members` also watch for a
   member leaving or changing role on any board the caller reads. A shared
   board can permit the caller to see a peer's delivery health. A departure,
@@ -1723,8 +1726,12 @@ optional `stale_for_secs`, `owner_state` and `sort` (`rank` or `activity`)
 parameters of `list_items` and `find_items` (§7 "Owner liveness").
 
 The manifest feature `item.resolve_refs` announces `resolve_items` when the
-store implements it. The method is meant for inline task-reference chips in
-the web UI. No client calls it. Params `{ refs }`: 1 to 100 strings in the
+store implements it. The web item panel calls it for `slug#number` in saved
+descriptions, comments and thread replies. Each document contributes at most
+50 distinct strings. The panel batches reads across documents. It displays
+only the row for the exact requested spelling. It leaves an omitted reference
+as text. Events invalidate results but never supply display data. The panel
+does not write the rendered text back. Params `{ refs }`: 1 to 100 strings in the
 forms `get_item` takes (item id, `<board>#<number>`, `<board>/<key>`, former
 board slugs, a moved item's former number or key). Zero refs or over 100 is
 `invalid_request`. The result `{ items: [{ ref, item }], cursor }` comes from
@@ -2868,12 +2875,22 @@ generation right before they send:
   opens, not item moves. A delete or a move of an unrelated item does
   not end it. A matched result keeps that watch, and adds a watch on the
   item that the message names. The scan of unread messages keeps its read
-  watches only while it runs, and the item watch registers inside the wait:
-  a tool deadline or a cancel during the registration drops the reads of
-  the wait. A timeout or cancel answer holds no board data
+  watches through the registration of the item watch. They end with the
+  scan when none of them ended before that registration; when one ended,
+  the reply is refused as a read that lost access. The wait on the inbox
+  stream keeps a watch on item moves from before each hand-off of a
+  message to the registration of the item watch, and applies the same
+  rule. That watch registers within its own bound of 5 s, before the
+  stream opens. While no message has matched, a committed end of that
+  watch comes first: the wait opens a new watch and a new stream from
+  the cursor of the last event that it read. After a message has matched,
+  the watch stays, and its end refuses the reply. Both registrations are
+  inside the wait: a tool deadline or a cancel during a registration drops
+  the reads of the wait. A timeout or cancel answer holds no board data
   and keeps no watch of a read: a delete or a move that commits while the
-  wait is open does not refuse it. Time spent waiting for a message does
-  not count against the result's release budget.
+  wait is open does not refuse it. The release budget of the result
+  starts at the match, before the registration of the item watch. Time
+  spent waiting for a message does not count against it.
   Discovery and early errors need only the credential decision. HTTP 401
   includes the bearer challenge.
   Locally, every JSON reply (a `tools/call` or `events/poll` result, a
@@ -2913,15 +2930,23 @@ generation right before they send:
   cancel waits for it at most 100 ms (`CANCEL_DECISION_RETRY`,
   `crates/board-http/src/mcp.rs`) and then takes effect; at that bound it
   answers the retryable `unavailable` (HTTP 503). A cancel that answers
-  503 took no effect, and the client sends it again after a short
-  backoff. A cancel reply holds no data and gets no last check. These are
-  the local rules. A hosted cancel takes no lock of its own: its reply gets
+  503 took no effect. A client retries a cancelled or timed-out call only
+  while the original call is outstanding, and sends a new request id for
+  any later call; it never reuses the id of a finished call. A cancel reply
+  holds no data and gets no last check. These are the local rules. A hosted cancel takes no lock of its own: its reply gets
   the hosted release decision, and the request guard ends the call under
   that decision, with no await between the decision and the hand-off of the
   202. A pending change at the body read or at the first credential check
   does not drop a hosted cancel: the release decision waits for the change.
-  Only a confirmed revocation ends the body read. A decision that fails (a pending change at the deadline, a
-  revocation or an expiry) leaves the call open and answers 503 or 401.
+  Only a confirmed revocation ends the body read. A write that runs while
+  a credential change is pending at its body read gets HTTP 401 when that
+  change commits, with no `read_first` detail. This applies to a reply
+  that gets the credential check. A successful first-run write with no
+  board data skips that check and is not withheld. The write may have
+  committed before its reply got the 401, and the status does not tell the
+  client whether it did. A decision that fails (a pending change at the
+  deadline, a revocation or an expiry) leaves the call open and answers
+  503 or 401.
 - **Attachment download.** The handler notes `finished` before it opens
   the file, and opens it again when `started` changed after its credential
   check (at most three times, then a retryable `unavailable`). The request
@@ -5831,7 +5856,7 @@ Decision record: `docs/decisions/0001-web-ui-stack.md`.
   typical task open (160 KB: the first load, the board view, the task panel,
   its lazy sections and the comment box, measured by a Playwright case in
   CI, never listed). Two more guard growth: each lazy chunk stays ≤ 40 KB,
-  and the total JS and CSS stays at or below 316,393 B (about 309.0 KB)
+  and the total JS and CSS stays at or below 321,595 B (about 314.1 KB)
   (`scripts/check-ui-budget.sh`). The total is only a growth alarm: it
   counts code no session loads at once and the overhead of splitting (the
   same code as one bundle measured 205,674 B against 230,954 B split), so it
@@ -6976,9 +7001,11 @@ default is a later step.
   `X-Content-Type-Options: nosniff`). `img-src` adds `blob:` for one reason:
   attachment previews (§8.2) are raster images fetched with the bearer header
   and shown through object URLs, which no other origin can name. No script,
-  style, frame or connection source changes. Links become clickable only
+  style, frame or connection source changes. Markdown destinations become clickable only
   for `http`, `https` and `mailto` targets; anything else (`javascript:`,
-  `data:`, fleet ids) is shown as text. A link that would hand an access
+  `data:`, fleet ids) is shown as text. A resolved item reference is a separate
+  internal link. The client builds its route from validated `resolve_items`
+  fields, not from a Markdown destination. A link that would hand an access
   token to this daemon (this page's origin, or `http:` with a host on the
   daemon's Host allowlist, `127.0.0.1`, `localhost` or `[::1]`, on its
   port, with a `token=` parameter in the fragment or the query in a

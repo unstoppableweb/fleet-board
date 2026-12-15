@@ -46,7 +46,16 @@ hosted change that returns board data gets this check after it commits.
 - An ordinary read, a wait or a poll gets a retryable 503. Send the
   request again.
 - A cancel takes effect only with its HTTP 202. A cancel that gets a
-  retryable 503 took no effect. Send it again.
+  retryable 503 took no effect. A client retries a cancelled or timed-out
+  call only while the original call is outstanding, and sends a new
+  request id for any later call; it never reuses the id of a finished
+  call.
+- A hosted HTTP 401 on a write does not tell you whether the change
+  committed. A credential change that was pending at the body read can
+  commit after the write runs, and the write may have committed before its
+  reply got the 401. A successful first-run write with no board data skips
+  this check and gets its reply. Read the current state before you send a
+  write again that has no `idempotency_key`.
 - A first-run write that returns board data gets `details.read_first` and
   `retryable: false`. The change committed. Read the current state.
 - A keyed replay that is not released in time gets `details.read_first`
