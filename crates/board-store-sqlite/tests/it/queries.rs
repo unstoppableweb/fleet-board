@@ -31,6 +31,7 @@ fn project_activity_uses_bounded_indexed_sequence_ranges()
             actor_parent TEXT,
             via TEXT,
             surface TEXT,
+            client_session TEXT,
             redacted INTEGER NOT NULL DEFAULT 0,
             kind TEXT NOT NULL,
             data TEXT NOT NULL,

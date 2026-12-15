@@ -2308,6 +2308,22 @@ recorded on board events and comments only. Private inbox events
 (`message_received`, `hook_acknowledged` and the other inbox kinds) have no
 surface, so the acknowledgement that `board inbox hook` writes carries none;
 adding one needs an `inbox_events` migration and is not planned.
+
+**Client session** (feature `event.client_session`).
+`client_session` records the caller session reported through the
+`Board-Session` request header (sent by `board-client` when
+`FLEET_SESSION_ID` is set). The HTTP layer and store accept a single
+header of 1 to 256 ASCII bytes from `[A-Za-z0-9_.-]` that passes the
+agent token detector (`board_core::is_valid_client_session`); absent,
+duplicate, malformed or token-shaped values are dropped and never enter
+storage or logs. Like `surface`, `client_session` is a descriptive
+client claim and never an access-control boundary. The store stamps it
+in the write transaction on every emitted event (`events.client_session`,
+SQLite migration `0045` and PostgreSQL migration `0006`) and on comments
+(`Comment.client_session`). When an authenticated agent mutation carries
+a `client_session` that differs from the agent's registered
+`harness_ref`, the daemon emits a structured `actor.session_mismatch`
+warning log without blocking the request.
 The web feed shows each actor with an `ActorTag` (`views/ActorTag.tsx`): a
 person or agent badge from the agent's `kind`, "delegate of @parent" from the
 event's `actor_parent` (else the agent's own parent), "via web" from
@@ -4165,7 +4181,12 @@ One database file `$BOARD_HOME/board.db`.
     The Store binds the fingerprint to the operation and its page arguments.
     It checks the credential and board access in the same transaction before
     replay. The downgrade refuses any wiki data, events or retry results.
-    `CURRENT_SCHEMA_VERSION = 44` (exported as
+  - `0045` (client session) adds nullable `events.client_session` (text)
+    to record the caller session from `Board-Session` (§5 "Client session").
+    Existing events keep `NULL`. The migration preserves data, the
+    `store_id` and cursors, and its upgrade test starts at version 44.
+    The downgrade refuses when any event records a `client_session`.
+    `CURRENT_SCHEMA_VERSION = 45` (exported as
     `board_store_sqlite::SCHEMA_VERSION`). A committed guard requires the
     migration files to be exactly `0001` through that version, so two
     branches that each add the next number cannot both land unrenumbered.
@@ -4253,6 +4274,32 @@ One database file `$BOARD_HOME/board.db`.
   ALTER TABLE comments DROP COLUMN reply_to;
   PRAGMA user_version=31;
   DROP TABLE downgrade_guard;
+  COMMIT;
+  ```
+
+  **45 → 44 downgrade (client session).** Stop the daemon and every agent
+  that can start it. Keep the backup from before the upgrade. Use the
+  file-based procedure above. This step refuses if `user_version` is not
+  45 or if any event row stores a `client_session`. A refusal changes
+  nothing. Rehearse the procedure on a copy.
+
+  ```sql
+  -- 45 → 44: remove the events.client_session column.
+  .bail on
+  PRAGMA foreign_keys=ON;
+  PRAGMA ignore_check_constraints=OFF;
+  BEGIN IMMEDIATE;
+  CREATE TEMP TABLE downgrade_version_guard (
+    v INTEGER NOT NULL CONSTRAINT "this step needs user_version 45" CHECK (v=45));
+  INSERT INTO downgrade_version_guard SELECT user_version FROM pragma_user_version;
+  CREATE TEMP TABLE downgrade_session_guard (
+    sessions_empty INTEGER NOT NULL CONSTRAINT "client_session data must be absent" CHECK (sessions_empty=1));
+  INSERT INTO downgrade_session_guard SELECT
+    NOT EXISTS (SELECT 1 FROM events WHERE client_session IS NOT NULL);
+  ALTER TABLE events DROP COLUMN client_session;
+  PRAGMA user_version=44;
+  DROP TABLE downgrade_session_guard;
+  DROP TABLE downgrade_version_guard;
   COMMIT;
   ```
 
@@ -4581,7 +4628,7 @@ One database file `$BOARD_HOME/board.db`.
   every older `board.db.pre-<N>.bak` and for `board backup` output.
 
   Stop the daemon and every agent that can start it, in the launchd order
-  above. To return to the schema-37 binary, run 44 → 43, 43 → 42, 42 → 41,
+  above. To return to the schema-37 binary, run 45 → 44, 44 → 43, 43 → 42, 42 → 41,
   41 → 40, 40 → 39 and 39 → 38 (above), then 38 → 37. For an older
   binary, run it first, then the 37 → 36 step below, the 36 → 35 step
   (the `0036` estimate note above) and the older steps, newest first. Use
@@ -5307,9 +5354,15 @@ board admin backup <dir>                                # local administrator: a
 - **Global options:**
   - `--json`;
   - `--home DIR` (`$BOARD_HOME`);
-  - `--as NAME` (`$BOARD_AGENT`): the registered agent to act as; its token is
-    read from `$BOARD_HOME/agents/<name>.token`;
-  - `$BOARD_AGENT_TOKEN`: a token given directly, which takes precedence;
+  - `--as NAME` (`$BOARD_AGENT`) selects the registered agent. The CLI can
+    read its token from `$BOARD_HOME/agents/<name>.token`.
+  - `$BOARD_AGENT_TOKEN` supplies the token directly. The authenticated
+    `hello` identifies the token owner. If the selected name differs from
+    the token owner's name, the CLI exits 7 and skips the command RPC.
+  - `BOARD_REQUIRE_TOKEN_ENV=1` disables reading token files, including for
+    `board web`. Commands that need an agent credential exit 7 if
+    `BOARD_AGENT_TOKEN` is absent or empty. On either credential error,
+    `board inbox hook` exits 0 silently without fetching messages.
   - `-b/--board B` (`$BOARD_SLUG`), so an agent sets its board once;
   - `--idempotency-key K` (`$BOARD_IDEMPOTENCY_KEY`);
   - `$BOARD_REQUEST_TIMEOUT`, the per-request client timeout (30 s by
@@ -6643,6 +6696,7 @@ default is a later step.
 - **The web UI is a human agent.**
   - `board web --as <name>` prints `http://127.0.0.1:<port>/#token=<that
     agent's token>`, for an agent registered with `--kind human`.
+    It uses the token that authenticated the CLI.
   - The token travels in the fragment and is kept in `localStorage`, as
     before. The UI strips every token parameter from the address at once
     (fragment and query, in the spellings `linkToken.ts` recognises: any

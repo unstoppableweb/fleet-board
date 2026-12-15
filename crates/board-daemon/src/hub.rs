@@ -574,6 +574,7 @@ mod tests {
                 item,
                 body: EventBody::BoardDeleted { board_id },
                 surface: None,
+                client_session: None,
                 redacted: false,
             });
             events.push(Arc::clone(&event));

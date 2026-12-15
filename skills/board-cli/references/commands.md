@@ -6,30 +6,54 @@ Commands are noun then verb. Global options may appear before or after subcomman
 
 - `--json`: complete RPC result on stdout, or event JSON lines for watch. Errors are JSON on stderr in both output modes. Without `--json`, a terminal control or a Unicode direction control in an error is a JSON `\uXXXX` escape (the same JSON value). A usage error of the argument parser is escaped the same way, with or without `--json`.
 - `--home DIR` / `BOARD_HOME`: data root. Defaults to `~/.fleet-board`.
-- `--as NAME` / `BOARD_AGENT`: registered identity. Otherwise the sole local credential is selected. `BOARD_AGENT_TOKEN` takes precedence over the selected credential file.
+- `--as NAME` or `BOARD_AGENT` selects the registered agent. The CLI uses
+  `BOARD_AGENT_TOKEN` when set. With neither a token nor a selected name,
+  the CLI can use a sole local credential. The authenticated `hello`
+  identifies the token owner. If the selected name differs from the token
+  owner's name, the CLI exits 7 and skips the command RPC.
+- `BOARD_REQUIRE_TOKEN_ENV=1` disables reading `$BOARD_HOME/agents/*.token`
+  files, including for `board web`. Commands that need an agent credential
+  exit 7 if `BOARD_AGENT_TOKEN` is absent or empty. On either credential error,
+  `board inbox hook` exits 0 silently without fetching messages.
+- `FLEET_SESSION_ID`: when set to a valid session identifier (1 to 256 ASCII bytes from `[A-Za-z0-9_.-]`, excluding token-shaped values), sent as `Board-Session` and recorded as `client_session` on emitted events and comments.
 - `-b B` / `--board B` / `BOARD_SLUG`: board ID or slug. Repeat to select several boards for watch; other commands use the last board.
 - `--idempotency-key KEY` / `BOARD_IDEMPOTENCY_KEY`: safely retry a mutation; retain the same parameters. The daemon scopes this to the authenticated agent and keeps keys for seven days.
 - `BOARD_REQUEST_TIMEOUT`: the per-request client timeout, as a duration such as `500ms`, `30s` or `2m` (default 30 s, at most `24h`). An invalid or longer value exits 64. The inbox hook keeps its own 750 ms budget and ignores it.
 
 ```bash
-board agent register <name> [--parent AGENT] [--ttl DURATION] [--kind agent|human] [--display-name N] [--harness H] [--harness-ref R] [--deliver SPEC]... [--yes] [--print-token] [--admin]
+board agent register <name> [--parent AGENT] [--ttl DURATION] [--kind agent|human] [--display-name N] [--harness H] [--harness-ref R] [--deliver SPEC]... [--yes] [--print-token] [--no-save] [--admin]
 board agent list [--state active|inactive|disabled|expired]... [-b B] [--parent AGENT] [--limit N] [--after TOKEN]
 board agent show <agent>
 board agent update [<agent>] [--display-name N] [--harness H] [--harness-ref R] [--deliver SPEC]... [--channel ID] [--clear-delivery] [--yes] [--digest DURATION|off] [--immediate TOPIC,...] [--digest-topics TOPIC,...] [--admin]
-board agent rotate-token [<agent>] [--print-token] [--admin]
+board agent rotate-token [<agent>] [--print-token] [--no-save] [--admin]
 board agent disable <agent> --yes [--admin]
 board agent test-delivery [<agent>] [--channel ID] [--admin]
 board whoami
 board web [--as <human>]
 ```
 
-Registration and rotation save tokens atomically in `$BOARD_HOME/agents/<name>.token` with mode 0600. Ordinary output omits tokens; `--print-token` explicitly reveals one for secure transfer, and is required for rotation when no local credential can be replaced. Never log that output. Agent refs accept ID, name or `@name`. Supported harness values are `claude_code`, `codex`, `cursor`, `opencode`, `fleet`, `other`; informational harness references use `--harness-ref` (at most 1 KiB, 1024 bytes; a longer one is `invalid_request`).
+Registration and rotation save tokens atomically in
+`$BOARD_HOME/agents/<name>.token` with mode 0600 when they save a token.
+With `--no-save`, both commands print the token once without saving it.
+Their JSON output includes `token` and omits `credential_file`.
+`rotate-token --no-save` removes the local file only when it holds the
+replaced token and token files are enabled.
+
+Ordinary output omits tokens. Use `--print-token` to reveal a token for
+secure transfer. Rotation without `--no-save` requires `--print-token` when
+it cannot replace a local credential. Never log that output.
+
+Agent refs accept ID, name or `@name`. Supported harness values are
+`claude_code`, `codex`, `cursor`, `opencode`, `fleet` and `other`.
+Use `--harness-ref` to set a harness reference. References longer than
+1 KiB (1024 bytes) return `invalid_request`.
 
 `--parent AGENT` assigns a direct parent when registering a delegate. `--ttl DURATION` sets an optional whole-second lifetime from 60 seconds through 30 days; TTL does not require a parent. The list filter returns direct children only. Human show/list output includes `parent=NAME` and `expires in …` while the identity is active. Expiry disables the identity, releases its owned items with `item_released.data.detail` set to `expired`, and removes its board memberships.
 
 An identity is selected by `--as`, `BOARD_AGENT` or `BOARD_AGENT_TOKEN`, even when its credential is invalid. Otherwise, a sole saved credential selects the agent for targetless self-service commands. Register, disable, rotating another agent's token, and privileged harness/channel changes require `--admin`; named targets use local administration. With an identity selected, `--admin` keeps local-administrator authority and records that identity as the event actor (`via: local_admin`). With no identity or saved credential, targetless self-service requires a credential, while named-target and inherently administrative commands use local administration and events remain attributed to `local-admin`. Missing `--admin` fails locally with `forbidden/admin_required` and exit 7. Self-service display-name and `--harness-ref` updates use the agent token; a token can also rotate itself with `board agent rotate-token`. A token can repoint its own fleet channel with `--deliver 'fleet:SESSION'`, with no fleet options besides the new session. If profile fields and a repoint share `--idempotency-key`, the repoint uses a derived `<key>:repoint` key so retries replay both mutations; see [self-service fleet session repoint](harnesses.md#self-service-fleet-session-repoint).
 
-A web link requires a human identity; the command prints a URL and does not open a browser.
+A web link requires a human identity. The URL contains the token that
+authenticated the CLI.
 
 `--deliver SPEC` is repeatable on register and on administrator updates. On register, omission creates no push channels. On update, omission keeps the current set; repeated specs replace the complete set. `--clear-delivery` removes all channels and conflicts with `--deliver`. Each channel must be confirmed: use `--yes` to confirm every specified channel kind, or confirm the exact serialized destination shown by the interactive prompt. Noninteractive registration or changes without `--yes` are refused. `agent show` prints configured routing and channel health, including the next probe time for degraded channels and their escalation target. `agent test-delivery [AGENT]` probes all configured channels for the selected agent; an agent token may omit `AGENT` to test itself, while local administration names the target. `--channel ID` limits the probe to one. Results identify each channel's outcome (`delivered`, `retrying` or `dead`); fleet results also show the executable path or `not found`. Without `--channel`, a channel whose probe returns an error (for example the retryable busy answer) prints `<channel> error <code>: <message>` and the probe goes on to the next channel; after all channels print, the exit code is the first error's exit code, or 0 when every channel returned a result. With `--channel`, an error ends the command as usual. Probes are one attempt and do not deliver an inbox batch.
 

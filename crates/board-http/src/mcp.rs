@@ -306,6 +306,7 @@ async fn serve_request(
     // Read the body (within the cap, also when chunked) to route a
     // cancellation to the call it names, then hand it to rmcp unchanged.
     let (parts, body) = request.into_parts();
+    let client_session = crate::client_session(&parts.headers);
     // Uploads are admitted within caps, read within a deadline, and end at
     // once on a revoked token or a daemon shutdown, so a stalled upload can
     // neither exhaust the daemon nor hold its shutdown.
@@ -447,6 +448,7 @@ async fn serve_request(
         hosted,
         hosted_stream,
         unread,
+        client_session,
         wake_scan: Mutex::new(None),
     };
     // Built per request: the server is bound to this request's agent.
@@ -1162,6 +1164,8 @@ struct HttpBackend {
     hosted_stream: bool,
     /// The reply's unread budget, shared with the guard (R1-D01).
     unread: crate::UnreadBudget,
+    /// Caller session reported through `Board-Session` on this `/mcp` request.
+    client_session: Option<String>,
     /// The last private position of this stream's wake scan, with the watch,
     /// the grant snapshot and the grant watch it scans for.
     wake_scan: Mutex<Option<WakeScan>>,
@@ -2217,6 +2221,7 @@ impl Backend for HttpBackend {
                 &identity,
                 self.hold.as_ref(),
                 board_core::Surface::Mcp,
+                self.client_session.as_deref(),
                 request,
             ));
             let (result, check) = if mutates {
@@ -2236,10 +2241,11 @@ impl Backend for HttpBackend {
         // `dispatch` is a large future: box it once here, not in every caller.
         // Every write records the client surface it came through
         // (ARCHITECTURE §5 "Client surface"): here, `mcp`.
-        let result = Box::pin(self.board.dispatch_from(
+        let result = Box::pin(self.board.dispatch_from_session(
             request,
             &self.auth.actor(),
             Some(board_core::Surface::Mcp),
+            self.client_session.clone(),
         ))
         .await;
         let reread = needs_credential_recheck(mutates, &result);

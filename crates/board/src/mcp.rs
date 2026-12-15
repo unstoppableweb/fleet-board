@@ -153,6 +153,7 @@ impl StdioBackend {
         let unread = UnreadCount::default();
         let client =
             Client::connect(options(&home, credential.clone(), &unread, request_timeout)).await?;
+        identity::verify_selected_identity(&client, agent.as_ref())?;
         let whoami = client.call::<WhoamiMethod>(WhoamiParams {}).await?;
         Ok(Self {
             manifest: client.welcome().manifest.clone(),
@@ -881,6 +882,7 @@ fn options(
         credential,
         unread: unread.clone(),
         surface: Some(board_core::Surface::Mcp),
+        client_session: identity::env_client_session(),
         ..ConnectOptions::new(home.to_path_buf())
     };
     if let Some(timeout) = request_timeout {

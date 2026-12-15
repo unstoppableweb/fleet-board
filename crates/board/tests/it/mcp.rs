@@ -66,6 +66,8 @@ impl Home {
             .env("TOKIO_WORKER_THREADS", "2")
             .env_remove("BOARD_AGENT")
             .env_remove("BOARD_AGENT_TOKEN")
+            .env_remove("BOARD_REQUIRE_TOKEN_ENV")
+            .env_remove("FLEET_SESSION_ID")
             .env_remove("BOARD_SLUG")
             .env_remove("BOARD_IDEMPOTENCY_KEY")
             .env_remove("BOARD_NOTICE");
