@@ -1,8 +1,11 @@
-import { errorCode } from "../api/client";
+import { errorCode, isApiError } from "../api/client";
 import { cursorSeq, cursorStoreId, kindOfId, type EventEnvelope, type ResolvedRef, type Rpc } from "../api/types";
 
 type Item = ResolvedRef["item"];
 type Listener = () => void;
+const READ_MS = 10_000;
+const MAX_PANEL_CHIPS = 200;
+
 interface Entry {
   ref: string;
   listeners: Set<Listener>;
@@ -21,12 +24,13 @@ function valid(item: Item): boolean {
 }
 
 export class TaskRefs {
+  available = MAX_PANEL_CHIPS;
   private entries = new Map<string, Entry>();
   private byId = new Map<string, Set<Entry>>();
   private pending = new Set<Entry>();
   private frame?: number;
   private flight?: { batch: Map<string, Entry>; events: Map<string, number>; overflow: boolean; abort: AbortController };
-  private generation = 0;
+  private timer?: ReturnType<typeof setTimeout>;
 
   constructor(private rpc: Rpc, private store: string, private unauthorized: Listener) {}
 
@@ -89,12 +93,12 @@ export class TaskRefs {
     this.schedule();
   }
 
-  applyEvent(event: EventEnvelope): void {
+  applyEvent(event: EventEnvelope, viewer?: string | null): void {
     if (cursorStoreId(event.cursor) !== this.store) return;
     const { kind, seq } = event;
-    const reset = /^(board_updated|board_deleted|member_joined|member_left|member_role_changed)$/.test(kind);
+    const data = event.data as { agent?: { id: string }; item_id?: string; item?: { id?: string; number?: number } } | null;
+    const reset = /^(board_updated|board_deleted)$/.test(kind) || (kind.startsWith("member_") && data?.agent?.id === viewer);
     if (!reset && !/^item_(created|updated|moved|claimed|released|deleted|board_changed)$/.test(kind)) return;
-    const data = event.data as { item_id?: string; item?: { id?: string; number?: number } } | null;
     const id = event.item ?? data?.item_id ?? data?.item?.id;
     const flight = this.flight;
     if (id && flight) {
@@ -134,14 +138,21 @@ export class TaskRefs {
       if (batch.size === 100) break;
     }
     if (!batch.size) return;
-    const generation = this.generation;
     const flight = { batch, events: new Map<string, number>(), overflow: false, abort: new AbortController() };
     this.flight = flight;
+    const timeout = new Promise<never>((_, reject) => {
+      this.timer = setTimeout(() => {
+        reject();
+        flight.abort.abort();
+      }, READ_MS);
+    });
     const answers = new Map<string, Item>();
     let seq = -1;
+    let affected = batch;
+    let unauthorized = false;
     try {
-      const result = await this.rpc("resolve_items", { refs: [...batch.keys()] }, flight.abort.signal);
-      if (generation !== this.generation) return;
+      const result = await Promise.race([this.rpc("resolve_items", { refs: [...batch.keys()] }, flight.abort.signal), timeout]);
+      if (flight !== this.flight) return;
       if (cursorStoreId(result.cursor) === this.store && cursorSeq(result.cursor) > 0 && Array.isArray(result.items)) {
         seq = cursorSeq(result.cursor);
         for (const row of result.items) {
@@ -149,12 +160,16 @@ export class TaskRefs {
         }
       }
     } catch (error) {
-      if (generation !== this.generation) return;
-      if (errorCode(error) === "unauthorized") this.unauthorized();
+      if (flight !== this.flight) return;
+      const status = isApiError(error) ? error.status : undefined;
+      const code = errorCode(error);
+      unauthorized = status === 401 || code === "unauthorized";
+      if (unauthorized || status === 403 || code === "forbidden" || code === "not_found") affected = this.entries;
     }
+    clearTimeout(this.timer);
     this.flight = undefined;
     const changed = new Set<Listener>();
-    for (const [ref, entry] of batch) {
+    for (const [ref, entry] of affected) {
       if (this.entries.get(ref) !== entry) continue;
       const item = answers.get(ref);
       const latest = item ? flight.events.get(item.id) ?? 0 : 0;
@@ -168,10 +183,11 @@ export class TaskRefs {
     }
     this.schedule();
     changed.forEach((notify) => notify());
+    if (unauthorized) this.unauthorized();
   }
 
   dispose(): void {
-    this.generation++;
+    clearTimeout(this.timer);
     if (this.frame !== undefined) cancelAnimationFrame(this.frame);
     this.flight?.abort.abort();
     this.flight = undefined;

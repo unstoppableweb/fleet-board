@@ -156,13 +156,13 @@ const inline = (s: string): Inline[] => parseInline(s);
 // ---- URL rule ------------------------------------------------------------------
 
 describe("task reference redaction", () => {
-  function resolved(source: string, title: string, mentions?: MarkdownMentions) {
+  function resolved(source: string, title: string, mentions?: MarkdownMentions, available?: number) {
     const blocks = parseMarkdown(source, mentions?.spans, mentions?.label);
     const pass = taskRefPass(blocks);
     const { doc, created } = fakeDocument();
     const chips = pass.compose(() => ({
       id: "tsk_one", board_id: "brd_board", board_slug: "web", number: 4, kind: "task", title, status_category: "done",
-    }), mentions?.label);
+    }), mentions?.label, available);
     const nodes = blocksDom(blocks, doc, mentions, {
       left: MAX_RENDER_NODES,
       replace(inline, budget) {
@@ -209,6 +209,12 @@ describe("task reference redaction", () => {
     const { created, nodes } = resolved("web#4 ".repeat(12_000), "Title");
     expect(created.length).toBeLessThan(MAX_RENDER_NODES);
     expect(textOf(nodes).trimEnd().endsWith("web#4")).toBe(true);
+  });
+
+  it("uses only the links available to this document", () => {
+    const { nodes } = resolved("web#4 web#4 web#4", "Title", undefined, 1);
+    expect(find(nodes, "a"), "respect the panel limit").toHaveLength(1);
+    expect(textOf(nodes)).toBe("web#4 Title web#4 web#4");
   });
 });
 

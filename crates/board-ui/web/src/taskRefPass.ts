@@ -99,14 +99,14 @@ export function taskRefPass(blocks: Block[]) {
   }));
   return {
     refs: [...refs],
-    compose(get: (ref: string) => Item | undefined, label?: (agent: AgentRef) => string) {
+    compose(get: (ref: string) => Item | undefined, label?: (agent: AgentRef) => string, available = MAX_RENDER_NODES / CHIP_NODES) {
       const chips = new Map<Inline, Chip>();
       const pieces = new Map<Inline, Inline[]>();
       const occurrences = new Map<string, number>();
       const restore = new Map<Inline, Inline[]>();
       const pending: Array<() => void> = [];
       for (const source of matches) {
-        if (pieces.size * CHIP_NODES >= MAX_RENDER_NODES) break;
+        if (pieces.size >= available) break;
         const item = get(source.v);
         if (!item) continue;
         const count = (occurrences.get(source.v) ?? 0) + 1;

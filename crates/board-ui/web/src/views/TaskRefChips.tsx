@@ -34,12 +34,13 @@ function bind(scope: TaskRefScope): Binding {
       const board = props.boardId;
       if (scope.blocked() || controller.reloading || controller.isDisposed || !store || !props.self
           || !props.features?.includes("item.resolve_refs")) return;
-      const refs = new TaskRefs(props.rpc, store, props.onUnauthorized);
       const local = allowsBoardSelfJoin(props.features) ? board : undefined;
+      if (!local && (props.membershipFailed || !props.member())) return;
+      const refs = new TaskRefs(props.rpc, store, props.onUnauthorized);
       const refresh = () => {
         if (document.visibilityState !== "hidden") refs.refresh(local);
       };
-      onCleanup(props.tap((event) => refs.applyEvent(event)));
+      onCleanup(props.tap((event) => refs.applyEvent(event, props.self)));
       const timer = setInterval(refresh, 30_000);
       window.addEventListener("focus", refresh);
       document.addEventListener("visibilitychange", refresh);
@@ -97,12 +98,14 @@ export function render(scope: TaskRefScope, text: string, mentions: MarkdownMent
   const blocks = parseMarkdown(text, mentions?.spans, mentions?.label);
   const pass = taskRefPass(blocks);
   const store = pass.refs.length ? watch(scope, pass.refs) : undefined;
-  const chips = store && pass.compose((ref) => store.get(ref), mentions?.label);
+  const chips = store && pass.compose((ref) => store.get(ref), mentions?.label, store.available);
+  let used = 0;
   const nodes = blocksDom<Node>(blocks, document, mentions, {
     left: MAX_RENDER_NODES,
     replace(inline, budget) {
       const chip = chips?.get(inline);
       if (!chip || budget.left < CHIP_NODES) return;
+      used++;
       budget.left -= CHIP_NODES;
       const { item, ref, title } = chip;
       const board = item.board_id === scope.props.boardId && !scope.props.addressBoard ? item.board_slug : item.board_id;
@@ -120,6 +123,10 @@ export function render(scope: TaskRefScope, text: string, mentions: MarkdownMent
       return link;
     },
   });
+  if (store && used) {
+    store.available -= used;
+    onCleanup(() => { store.available += used; });
+  }
   keepFocus(previous, nodes);
   return nodes;
 }

@@ -3,6 +3,8 @@ import type { Attachment, Comment, Cursor, EventEnvelope, ItemCard, ItemDetail, 
 import { ApiError } from "../api/client";
 import { ItemStore, MAX_EARLY } from "./item";
 import { TaskRefs } from "./taskRefs";
+import { inlineText, parseMarkdown } from "../markdown";
+import { taskRefPass } from "../taskRefPass";
 import { COMMENT_PAGE, HISTORY_PAGE, ItemController, MAX_PENDING, PROJECT_COMMENT_PAGE, PROJECT_HISTORY_PAGE, ReloadPendingError, type AttachmentTransport } from "./itemController";
 import { DraftKey } from "../draftKey";
 import { blankAfterSave, editReplyDraft, saveReplyDraft, sendQuickReply, waitIdentity } from "./quickReply";
@@ -103,7 +105,10 @@ describe("task reference access and ordering", () => {
     vi.stubGlobal("requestAnimationFrame", vi.fn(() => 1));
     vi.stubGlobal("cancelAnimationFrame", vi.fn());
   });
-  afterEach(() => { vi.unstubAllGlobals(); });
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
   const current = "web#4";
   const alias = "old#2";
   const row = { ref: current, item: { ...card(1), board_slug: "web", status_category: "active" } };
@@ -132,7 +137,7 @@ describe("task reference access and ordering", () => {
     refs.dispose();
   });
 
-  it("drops a late result on disposal and hides a revoked alias without consulting the destination", async () => {
+  it("shows plain text for an alias that lost access, without reading the destination", async () => {
     const { rpc } = fakeRpc({ resolve_items: (_, call) => page(call === 1 ? [row, { ...row, ref: alias }] : [row], 10 + call) });
     const refs = new TaskRefs(rpc, store, vi.fn());
     refs.watch([current, alias], vi.fn());
@@ -142,11 +147,74 @@ describe("task reference access and ordering", () => {
     await refs.flush();
     expect(refs.get(alias)).toBeUndefined();
     expect(refs.get(current)).toBeDefined();
+    refs.dispose();
+  });
+
+  it("ignores an authorization error after disposal", async () => {
+    let fail!: (error: ApiError) => void;
+    const response = new Promise<never>((_, reject) => { fail = reject; });
+    const { rpc } = fakeRpc({ resolve_items: (_, call) => call === 1 ? page([row], 10) : response });
+    const onUnauthorized = vi.fn();
+    const refs = new TaskRefs(rpc, store, onUnauthorized);
+    refs.watch([current], vi.fn());
+    await refs.flush();
+    expect(refs.get(current)).toBeDefined();
     refs.refresh();
     const pending = refs.flush();
     refs.dispose();
+    fail(new ApiError({ code: "unauthorized", message: "Sign in", retryable: false }, 401));
     await pending;
+    expect(onUnauthorized).not.toHaveBeenCalled();
     expect(refs.get(current)).toBeUndefined();
+  });
+
+  it.each([
+    { status: 401, code: "unknown" },
+    { status: 403, code: "forbidden" },
+    { status: 404, code: "not_found" },
+  ] as const)("shows the original text on access loss ($status)", async ({ status, code }) => {
+    const { rpc } = fakeRpc({ resolve_items: (_, call) => {
+      if (call === 1) return page([row], 10);
+      throw new ApiError({ code, message: "No access", retryable: false }, status);
+    } });
+    const refs = new TaskRefs(rpc, store, vi.fn());
+    const changed = vi.fn();
+    refs.watch([current], changed);
+    await refs.flush();
+    expect(refs.get(current)).toBeDefined();
+    changed.mockClear();
+    refs.watch(["web#5"], vi.fn());
+    await refs.flush();
+    expect(refs.get(current), "remove the previous link").toBeUndefined();
+    expect(changed).toHaveBeenCalledTimes(1);
+    const blocks = parseMarkdown(`See ${current}`);
+    expect(taskRefPass(blocks).compose((ref) => refs.get(ref)).size).toBe(0);
+    const paragraph = blocks[0];
+    expect(paragraph?.t === "p" && inlineText(paragraph.c)).toBe(`See ${current}`);
+    refs.dispose();
+  });
+
+  it("ends a pending batch at the deadline and accepts the next refresh", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    let finish!: (value: unknown) => void;
+    const response = new Promise((resolve) => { finish = resolve; });
+    const { rpc } = fakeRpc({ resolve_items: (_, call) => call === 2 ? response : page([row], 10 + call) });
+    const refs = new TaskRefs(rpc, store, vi.fn());
+    refs.watch([current], vi.fn());
+    await refs.flush();
+    expect(refs.get(current)).toBeDefined();
+    refs.refresh();
+    const pending = refs.flush();
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(refs.get(current), "remove the link at the deadline").toBeUndefined();
+    await pending;
+    refs.refresh();
+    await refs.flush();
+    expect(refs.get(current)).toBeDefined();
+    finish(page([], 12));
+    await settle();
+    expect(refs.get(current)).toBeDefined();
+    refs.dispose();
   });
 });
 
