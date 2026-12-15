@@ -10891,6 +10891,18 @@ async fn wait_options_guard_the_target_and_record_a_forced_clear() -> TestResult
     let (closer, token) = h.fixture_agent("closer").await?;
     h.fixture_membership("add_member", "options", &closer)
         .await?;
+    let denied = h
+        .expect_rpc(
+            Some(&token),
+            StatusCode::FORBIDDEN,
+            "clear_waiting",
+            json!({"item":item}),
+        )
+        .await?;
+    assert_eq!(
+        denied["error"]["details"]["reason"],
+        "wait_clear_requires_force"
+    );
     let params = json!({"item":item,"wait":wait,"force":true,"reason":"Resolved"});
     h.expect_rpc(Some(&token), StatusCode::OK, "clear_waiting", params)
         .await?;
@@ -10954,6 +10966,18 @@ async fn wait_rpc_rejects_a_mismatched_replacement_without_a_write() -> TestResu
     let read = h.fixture_rpc("get_item", json!({"item":item})).await?;
     assert_eq!(read["result"]["item"]["wait_id"], active["wait_id"]);
     assert_eq!(read["result"]["item"]["version"], active["version"]);
+    h.fixture_agent("second-responder").await?;
+    let next = json!({"item":item,"agent":"second-responder","question":"Ready?"});
+    let added = h.fixture_rpc("set_waiting", next).await?;
+    let waits = added["result"]["item"]["waits"]
+        .as_array()
+        .ok_or("missing waits")?;
+    assert_eq!(waits.len(), 2);
+    assert!(
+        waits
+            .iter()
+            .any(|entry| entry["wait_id"] == active["wait_id"])
+    );
     h.finish().await
 }
 

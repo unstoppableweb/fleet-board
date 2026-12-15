@@ -488,9 +488,14 @@ fn hosted(m: &Mutation<'_, '_>) -> Option<AgentId> {
         .filter(|_| m.admin_grants_only && !m.ctx.actor.is_local_admin())
 }
 
-fn item(m: &mut Mutation<'_, '_>, id: ItemId) -> Result<ItemDetail> {
+fn load_item(m: &mut Mutation<'_, '_>, id: ItemId) -> Result<ItemDetail> {
     let mut t = load(&mut m.c, id, "item")?;
     t.subscribers = subscribers(&mut m.c, id)?;
+    Ok(t)
+}
+
+fn item(m: &mut Mutation<'_, '_>, id: ItemId) -> Result<ItemDetail> {
+    let t = load_item(m, id)?;
     member(m, t.card.board_id, "item")?;
     Ok(t)
 }
@@ -646,10 +651,21 @@ pub(in crate::store) fn wait_read(
     })
 }
 
-/// Adds or replaces the caller's wait on `(item, recipient, asker)` for tasks or projects.
+#[derive(Clone, Copy)]
+pub(in crate::store) enum WaitMode {
+    Single,
+    Multiple,
+}
+
 pub(in crate::store) fn set_waiting(
     m: &mut Mutation<'_, '_>,
-    (id, waiting, replace_wait, pre): (ItemId, SetWaiting, Option<WaitId>, Precondition),
+    (id, waiting, mode, replace_wait, pre): (
+        ItemId,
+        SetWaiting,
+        WaitMode,
+        Option<WaitId>,
+        Precondition,
+    ),
 ) -> Result<ItemCard> {
     let waiting = waiting.validate()?;
     let mut t = item(m, id)?;
@@ -660,7 +676,19 @@ pub(in crate::store) fn set_waiting(
         return Err(invalid("cannot wait on yourself"));
     }
     let asker_id = m.ctx.actor.id();
-    let existing = active_for_key(&mut m.c, id, waiting.agent, asker_id)?;
+    let existing = match mode {
+        WaitMode::Multiple => active_for_key(&mut m.c, id, waiting.agent, asker_id)?,
+        WaitMode::Single => {
+            let mut rows = active_for_item(&mut m.c, id)?;
+            rows.retain(|row| row.asker_id == asker_id);
+            if rows.len() > 1 {
+                return Err(StoreError::Conflict(ConflictReason::AmbiguousWait {
+                    count: u64::try_from(rows.len()).map_err(invalid)?,
+                }));
+            }
+            rows.pop()
+        }
+    };
     if let Some(expected_wid) = replace_wait
         && existing
             .as_ref()
@@ -732,11 +760,15 @@ pub(in crate::store) fn set_waiting(
 /// Clears one targeted active wait of an item.
 pub(in crate::store) fn clear_waiting(
     m: &mut Mutation<'_, '_>,
-    (id, clear, pre): (ItemId, ClearWaiting, Precondition),
+    (id, clear, mode, pre): (ItemId, ClearWaiting, WaitMode, Precondition),
 ) -> Result<ItemCard> {
     let reason =
         board_core::normalize_wait_clear_reason(clear.reason.as_deref()).map_err(invalid)?;
-    let mut t = item(m, id)?;
+    let mut t = load_item(m, id)?;
+    let is_local_admin = m.ctx.actor.is_local_admin();
+    if !is_local_admin {
+        member(m, t.card.board_id, "item")?;
+    }
     let active_rows = active_for_item(&mut m.c, id)?;
 
     let target = if let Some(wid) = clear.wait {
@@ -785,10 +817,14 @@ pub(in crate::store) fn clear_waiting(
     };
 
     let actor_id = m.ctx.actor.id();
-    let is_local_admin = m.ctx.actor.is_local_admin() && actor_id.is_none();
     let is_recipient = actor_id == Some(target.agent_id);
     let is_asker = target.asker_id.is_some() && actor_id == target.asker_id;
-    if !is_recipient && !is_asker && !is_local_admin && !clear.force {
+    if matches!(mode, WaitMode::Multiple)
+        && !is_recipient
+        && !is_asker
+        && !is_local_admin
+        && !clear.force
+    {
         return Err(StoreError::Forbidden(
             ForbiddenReason::WaitClearRequiresForce {
                 wait_id: target.wait_id,

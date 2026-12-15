@@ -504,8 +504,8 @@ that duplicate's board.
       mentions do.
     - No migration: the setting lives in the settings row, and a row
       without it reads as `all`.
-  - `set_waiting { item, agent, question, questions? }` sets or replaces the
-    asker's sole wait. A non-member target joins with the board's
+  - `set_waiting { item, agent, question, questions?, replace_wait? }` sets
+    or replaces the asker's wait on that recipient. A non-member target joins with the board's
     instructions. Tasks and projects accept structured groups. The store
     validates them and renders them into `question` for clients that read
     plain text. Question ids contain 1–64 printable
@@ -569,9 +569,11 @@ that duplicate's board.
     keyed retries use the existing idempotency. Protocol 4 keeps `reactivated` optional.
   - **Multiple waits** (SQLite `0046`, PostgreSQL `0007`, `wait.multi`): a task or project
     holds up to 32 active waits, one per recipient and asker pair. Single-wait fields
-    mirror the oldest by `(since, wait_id)`. `set_waiting_with_replace` replaces
-    only the caller's wait on that recipient. Members can use `clear_waiting`;
-    an untargeted clear of several waits returns `conflict/ambiguous_wait`.
+    mirror the oldest by `(since, wait_id)`. The single-wait store methods
+    replace the asker's sole wait and permit member clears. The daemon uses
+    `set_waiting_with_replace` and `clear_waiting_with_options` even when clients
+    omit the options. An untargeted clear of several waits returns
+    `conflict/ambiguous_wait`.
     `clear_waiting_with_options` requires `force: true` from anyone other than the
     recipient, asker or local admin (`forbidden/wait_clear_requires_force`). It
     records `clear_kind: "forced"`, `forced: true` and the optional reason.

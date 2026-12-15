@@ -2475,6 +2475,7 @@ pub async fn multi_wait_contract(store: Arc<dyn Store>) -> Result {
         .id;
     let mut project_input = item(board, "Multi-wait project")?;
     project_input.kind = ItemKind::Project;
+    project_input.owner = bystander.actor.id();
     let project_id = store
         .create_item(&asker_a, project_input, None)
         .await?
@@ -2798,5 +2799,55 @@ pub async fn multi_wait_contract(store: Arc<dyn Store>) -> Result {
         .ok_or_else(|| StoreError::Internal("answered project wait missing".into()))?;
     assert_eq!(done_view.state, WaitState::Answered);
     assert_eq!(done_view.clear_kind, Some(WaitClearKind::Answered));
+
+    let pre = Precondition::default();
+    let ask = SetWaiting {
+        agent: target_id,
+        question: q("Ready?")?,
+        questions: None,
+    };
+    let owner = at(&bystander, 350);
+    store
+        .set_waiting(&asker_a, project_id, ask.clone(), pre)
+        .await?;
+    let cleared = store.clear_waiting(&owner, project_id, None, pre).await?;
+    assert_eq!(cleared.value.waits, []);
+    for actor in [
+        board_core::ActorRef::LocalAdmin,
+        board_core::ActorRef::LocalAdminOnBehalfOf {
+            agent: owner
+                .actor
+                .as_agent()
+                .cloned()
+                .ok_or(StoreError::Unauthorized)?,
+        },
+    ] {
+        store
+            .set_waiting(&asker_a, project_id, ask.clone(), pre)
+            .await?;
+        let admin = WriteCtx {
+            actor,
+            ..owner.clone()
+        };
+        let cleared = store
+            .clear_waiting_with_options(&admin, project_id, ClearWaiting::default(), pre)
+            .await?;
+        assert_eq!(cleared.value.waits, []);
+    }
+    for agent in [target_id, asker_b_id] {
+        let next = SetWaiting {
+            agent,
+            ..ask.clone()
+        };
+        store
+            .set_waiting_with_replace(&asker_a, task_id, next, None, pre)
+            .await?;
+    }
+    assert!(matches!(
+        store.set_waiting(&asker_a, task_id, ask, pre).await,
+        Err(StoreError::Conflict(ConflictReason::AmbiguousWait {
+            count: 2
+        }))
+    ));
     Ok(())
 }
