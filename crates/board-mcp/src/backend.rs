@@ -107,6 +107,27 @@ pub trait Backend: Send + Sync + 'static {
         }
     }
 
+    /// Runs a read so that its inbox messages are the stored ones, for a
+    /// caller that matches filters on them. A backend that scopes inbox
+    /// messages by the caller's current grants (hosted) must pair this with
+    /// [`Backend::scope_inbox_message`] on every message that leaves. The
+    /// default (messages are never scoped) runs the read as it is.
+    fn stored_inbox<T: Send>(
+        &self,
+        read: impl Future<Output = T> + Send,
+    ) -> impl Future<Output = T> + Send {
+        read
+    }
+
+    /// Scopes the item names of one stored inbox message by the caller's
+    /// current grants. The default returns the message as it is.
+    fn scope_inbox_message(
+        &self,
+        message: MessageSummary,
+    ) -> impl Future<Output = Result<MessageSummary, ApiError>> + Send {
+        std::future::ready(Ok(message))
+    }
+
     /// Brings the unread count up to date after an inline wait that ended by
     /// itself (a match or an error): waits read streams, which need not
     /// carry the count. The server bounds it by the wait's deadline and

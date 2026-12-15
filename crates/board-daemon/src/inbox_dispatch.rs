@@ -111,7 +111,20 @@ fn message_rows<'a>(method: &str, result: &'a mut Value) -> Vec<&'a mut Value> {
         .collect()
 }
 
+tokio::task_local! {
+    /// Set while a read returns inbox messages as stored, for a caller that
+    /// matches filters on them and scopes each message that it sends on.
+    static STORED_INBOX: ();
+}
+
 impl Board {
+    /// Runs `read` so that hosted `list_inbox` and `inbox_after` results
+    /// keep the stored item names. The caller scopes every message that
+    /// leaves with [`Self::scope_inbox_summary`].
+    pub async fn with_stored_inbox<T>(read: impl Future<Output = T>) -> T {
+        STORED_INBOX.scope((), read).await
+    }
+
     /// Scopes the item names of hosted inbox messages by the caller's
     /// current grants (`Store::scope_inbox_items`). A local caller's
     /// messages and a message without an item reference stay as they are.
@@ -172,7 +185,7 @@ impl Board {
         method: &str,
         result: &mut Value,
     ) -> Result<(), ApiError> {
-        if self.hosted_read_member(actor).is_none() {
+        if self.hosted_read_member(actor).is_none() || STORED_INBOX.try_with(|()| ()).is_ok() {
             return Ok(());
         }
         let mut rows = message_rows(method, result);

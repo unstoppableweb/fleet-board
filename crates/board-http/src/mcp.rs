@@ -1713,7 +1713,11 @@ impl HttpBackend {
         filters: &InboxFilters,
     ) -> Result<(Option<MessageSummary>, Cursor), ApiError> {
         self.calls.floor.store(u64::MAX, Ordering::Relaxed);
-        let mut page = self.read::<ListInboxMethod>(filters.params(None)).await?;
+        // The filters match the stored messages: the caller scopes the one
+        // that it returns.
+        let mut page = self
+            .stored_inbox(self.read::<ListInboxMethod>(filters.params(None)))
+            .await?;
         let cursor = page.cursor;
         loop {
             if let Some(message) = page
@@ -1727,7 +1731,7 @@ impl HttpBackend {
                 return Ok((None, cursor));
             };
             page = self
-                .read::<ListInboxMethod>(filters.params(Some(next)))
+                .stored_inbox(self.read::<ListInboxMethod>(filters.params(Some(next))))
                 .await?;
         }
     }
@@ -2341,6 +2345,22 @@ impl Backend for HttpBackend {
             let _ = self.calls.event_boards.set(filter.boards);
         }
         Ok(())
+    }
+
+    fn stored_inbox<T: Send>(
+        &self,
+        read: impl Future<Output = T> + Send,
+    ) -> impl Future<Output = T> + Send {
+        Board::with_stored_inbox(read)
+    }
+
+    async fn scope_inbox_message(
+        &self,
+        message: MessageSummary,
+    ) -> Result<MessageSummary, ApiError> {
+        self.board
+            .scope_inbox_summary(&self.auth.actor(), message)
+            .await
     }
 
     async fn call(

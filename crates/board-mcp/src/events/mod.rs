@@ -582,15 +582,18 @@ pub(crate) async fn read_page<B: Backend>(
             let agent = opened
                 .agent
                 .ok_or_else(|| ApiError::internal("an inbox subscription has no caller"))?;
-            let batch = read_as::<_, InboxAfterMethod>(
-                backend,
-                InboxAfterParams {
-                    after: cursor.pos,
-                    limit: Some(limit),
-                },
-                bound,
-            )
-            .await;
+            // The filters match the stored messages; each match is scoped
+            // below.
+            let batch = backend
+                .stored_inbox(read_as::<_, InboxAfterMethod>(
+                    backend,
+                    InboxAfterParams {
+                        after: cursor.pos,
+                        limit: Some(limit),
+                    },
+                    bound,
+                ))
+                .await;
             let batch: InboxEventBatch = match batch {
                 Ok(batch) => batch,
                 Err(error) if error.code == ApiCode::SnapshotRequired => {
@@ -605,6 +608,7 @@ pub(crate) async fn read_page<B: Backend>(
                     continue;
                 }
                 if let Some(message) = inbox_match(filter, &cursor.targets, envelope) {
+                    let message = backend.scope_inbox_message(message).await?;
                     let after = cursor.at(envelope.cursor).encode();
                     page.push(
                         inbox_occurrence(name, agent, envelope, &message, &after),
