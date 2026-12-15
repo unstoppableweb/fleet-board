@@ -21330,28 +21330,95 @@ async fn item_waits_upgrade_preserves_waits_store_id_and_history() -> TestResult
         [],
         |row| row.get(0),
     )?;
+    let projections = || {
+        fixture.query_row(
+            "SELECT group_concat(hex(card)||':'||hex(data),',') FROM (SELECT card,data FROM items ORDER BY id)",
+            [],
+            |row| row.get::<_, String>(0),
+        )
+    };
+    let mut diagnostics = Vec::new();
     for column in ["card", "data"] {
         let original: String = fixture.query_row(
             &format!("SELECT {column} FROM items WHERE id=?"),
             [&last],
             |row| row.get(0),
         )?;
-        let update = format!("UPDATE items SET {column}=? WHERE id=?");
-        fixture.execute(&update, [r#""fixture payload""#, &last])?;
         let expected =
             format!("cannot decode items.{column} for item {last} during wait migration");
-        assert!(
-            matches!(SqliteStore::open(&path), Err(StoreError::Internal(message)) if message == expected)
-        );
-        let rolled_back: bool = fixture.query_row(
-            "SELECT user_version=45 AND NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='item_waits') \
-             AND NOT EXISTS(SELECT 1 FROM items WHERE json_extract(card,'$.waits') IS NOT NULL \
-             OR json_extract(data,'$.waits') IS NOT NULL) FROM pragma_user_version",
-            [], |row| row.get(0),
-        )?;
-        assert!(rolled_back);
-        fixture.execute(&update, [&original, &last])?;
+        for (shape, value) in [
+            ("shape", "'[]'"),
+            ("blob", "X'7B7D'"),
+            ("utf8", "CAST(X'FF' AS TEXT)"),
+        ] {
+            fixture.execute(
+                &format!("UPDATE items SET {column}={value} WHERE id=?"),
+                [&last],
+            )?;
+            let before = projections()?;
+            if !matches!(SqliteStore::open(&path), Err(StoreError::Internal(message)) if message == expected)
+            {
+                diagnostics.push((column, shape));
+            }
+            let rolled_back: bool = fixture.query_row(
+                "SELECT user_version=45 AND NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='item_waits') \
+                 FROM pragma_user_version",
+                [], |row| row.get(0),
+            )?;
+            assert!(rolled_back && projections()? == before);
+            fixture.execute(
+                &format!("UPDATE items SET {column}=? WHERE id=?"),
+                [&original, &last],
+            )?;
+        }
     }
+    assert!(
+        diagnostics.is_empty(),
+        "migration diagnostics: {diagnostics:?}"
+    );
+
+    let columns = dir.path().join("wait-from-columns.db");
+    fixture.execute("VACUUM INTO ?", [columns.to_str().ok_or("fixture path")?])?;
+    let changed = Connection::open(&columns)?.execute(
+        "UPDATE items SET waiting_by=NULL,\
+         card=json_remove(card,'$.waiting_on','$.waiting_by','$.waiting_question','$.waiting_since','$.wait_id'),\
+         data=json_remove(data,'$.waiting_on','$.waiting_by','$.waiting_question','$.waiting_since','$.wait_id') \
+         WHERE id=?",
+        [task_plain.id.to_string()],
+    )?;
+    assert_eq!(changed, 1);
+    let column_store = SqliteStore::open(&columns)?;
+    let detail = column_store.get_item(task_plain.id).await?.value;
+    let wait = column_store
+        .get_wait(task_plain.id)
+        .await?
+        .wait
+        .ok_or("wait from columns")?;
+    assert_eq!(column_store.store_id(), store_id);
+    assert_eq!(column_store.head().await?, head);
+    assert_eq!(detail.card.version, w_plain.version);
+    assert_eq!(wait.agent.id, recipient_id);
+    assert_eq!(wait.asker, None);
+    assert_eq!(Some(&wait.question), w_plain.waiting_question.as_ref());
+    assert_eq!(wait.since, w_plain.waiting_since);
+    assert_eq!(
+        detail.card.waiting_on.as_ref(),
+        Some(&wait.agent),
+        "recipient from item column"
+    );
+    assert_eq!(detail.card.waiting_by, None);
+    assert_eq!(detail.card.waiting_question, w_plain.waiting_question);
+    assert_eq!(detail.card.waiting_since, wait.since);
+    assert_eq!(detail.card.wait_id, Some(wait.wait_id));
+    assert_eq!(detail.card.waits[0].wait_id, wait.wait_id);
+    let column_copy = dir.path().join("column-copy.db");
+    column_store.backup(&column_copy).await?;
+    column_store.close().await?;
+    run_in_sqlite3_shell(&column_copy, &runbook_46_to_45()?)?;
+    let again = SqliteStore::open(&column_copy)?;
+    assert_eq!(again.get_wait(task_plain.id).await?.wait, Some(wait));
+    again.close().await?;
+
     let upgraded = SqliteStore::open(&path)?;
     assert_eq!(upgraded.store_id(), store_id);
     assert_eq!(upgraded.head().await?, head);

@@ -337,26 +337,28 @@ pub(crate) fn reactivate_row(
 /// Syncs `item.card` (single-wait fields + `waits`) and `item.active_waits` from `item_waits`.
 pub(crate) fn sync_projection(conn: &Connection, item: &mut ItemDetail) -> Result<()> {
     let active = active_for_item(conn, item.card.id)?;
-    item.card.waits = active.iter().map(WaitRow::to_card_entry).collect();
-    if let Some(oldest) = active.first() {
-        item.card.waiting_on = Some(oldest.data.agent.clone());
-        item.card.waiting_by.clone_from(&oldest.data.asker);
-        item.card.waiting_question = Some(oldest.question.clone());
-        item.card
-            .waiting_questions
-            .clone_from(&oldest.data.questions);
-        item.card.wait_id = Some(oldest.wait_id);
-        item.card.waiting_since = Some(oldest.since);
-    } else {
-        item.card.waiting_on = None;
-        item.card.waiting_by = None;
-        item.card.waiting_question = None;
-        item.card.waiting_questions = None;
-        item.card.wait_id = None;
-        item.card.waiting_since = None;
-    }
+    project_card(&mut item.card, &active);
     item.active_waits = active.iter().map(WaitRow::to_view).collect();
     Ok(())
+}
+
+fn project_card(card: &mut ItemCard, active: &[WaitRow]) {
+    card.waits = active.iter().map(WaitRow::to_card_entry).collect();
+    if let Some(oldest) = active.first() {
+        card.waiting_on = Some(oldest.data.agent.clone());
+        card.waiting_by.clone_from(&oldest.data.asker);
+        card.waiting_question = Some(oldest.question.clone());
+        card.waiting_questions.clone_from(&oldest.data.questions);
+        card.wait_id = Some(oldest.wait_id);
+        card.waiting_since = Some(oldest.since);
+    } else {
+        card.waiting_on = None;
+        card.waiting_by = None;
+        card.waiting_question = None;
+        card.waiting_questions = None;
+        card.wait_id = None;
+        card.waiting_since = None;
+    }
 }
 
 fn agent_ref_by_id(conn: &Connection, id: &str) -> Result<Option<AgentRef>> {
@@ -366,6 +368,20 @@ fn agent_ref_by_id(conn: &Connection, id: &str) -> Result<Option<AgentRef>> {
         .map_err(db::error)?;
     raw.map(|json| Ok(AgentRef::from(&db::decode::<board_core::Agent>(&json)?)))
         .transpose()
+}
+
+fn decode_wait_item<T: serde::de::DeserializeOwned>(
+    value: rusqlite::Result<String>,
+    item_id: ItemId,
+    column: &str,
+) -> Result<T> {
+    let invalid = || {
+        board_store::StoreError::Internal(format!(
+            "cannot decode items.{column} for item {item_id} during wait migration"
+        ))
+    };
+    let text = value.map_err(|_| invalid())?;
+    db::decode(&text).map_err(|_| invalid())
 }
 
 /// Backfills `item_waits` and `card.waits` from active single-wait columns on
@@ -400,21 +416,16 @@ pub(crate) fn backfill_item_waits(conn: &Connection) -> Result<()> {
                 row.get::<_, Option<String>>(3)?,
                 row.get::<_, Option<String>>(4)?,
                 row.get::<_, Option<i64>>(5)?,
-                row.get::<_, String>(6)?,
-                row.get::<_, String>(7)?,
+                row.get::<_, String>(6),
+                row.get::<_, String>(7),
             ))
         })
         .optional()
         .map_err(db::error)?
     {
         let item_id: ItemId = id_s.parse().map_err(db::invalid)?;
-        let invalid = |column: &str| {
-            board_store::StoreError::Internal(format!(
-                "cannot decode items.{column} for item {item_id} during wait migration"
-            ))
-        };
-        let mut card: ItemCard = db::decode(&card_json).map_err(|_| invalid("card"))?;
-        let mut detail: ItemDetail = db::decode(&data_json).map_err(|_| invalid("data"))?;
+        let mut card: ItemCard = decode_wait_item(card_json, item_id, "card")?;
+        let mut detail: ItemDetail = decode_wait_item(data_json, item_id, "data")?;
         let agent = match card.waiting_on.clone() {
             Some(a) => a,
             None => match agent_ref_by_id(conn, &on_s)? {
@@ -472,11 +483,9 @@ pub(crate) fn backfill_item_waits(conn: &Connection) -> Result<()> {
             },
         };
         insert_active(conn, &row, card.number)?;
-        let entry = row.to_card_entry();
-        card.wait_id = Some(row.wait_id);
-        detail.card.wait_id = card.wait_id;
-        card.waits = vec![entry.clone()];
-        detail.card.waits = vec![entry];
+        let active = std::slice::from_ref(&row);
+        project_card(&mut card, active);
+        project_card(&mut detail.card, active);
         detail.active_waits.clear();
         conn.execute(
             "UPDATE items SET card=?1,data=?2 WHERE id=?3",
