@@ -1001,8 +1001,8 @@ pub(crate) fn create_status(
     Ok(status)
 }
 
-/// A category change of a status that holds items moves their counters and
-/// times, which comes with a later change of this backend: it is refused.
+/// A category change of a status that holds items moves their counters,
+/// times, duplicate relations and dependent counts, as in the SQLite store.
 pub(crate) fn update_status(
     m: &mut Mutation<'_, '_>,
     (id, patch): (StatusId, StatusPatch),
@@ -1029,18 +1029,23 @@ pub(crate) fn update_status(
     if let Some(v) = patch.color {
         s.color = v;
     }
-    if s.category != old.category && has_items(&mut m.c, id)? {
-        return Err(deferred("status category changes with items"));
-    }
     if s != old {
         if s.name != old.name {
             check_status_name(&mut m.c, &s)?;
+        }
+        let done = |category| category == StatusCategory::Done;
+        if done(s.category) != done(old.category) {
+            let open = if done(s.category) { -1 } else { 1 };
+            items::status_counters(m, id, open)?;
         }
         save_status(&mut m.c, &s)?;
         m.emit(
             Some(s.board_id),
             EventBody::StatusUpdated { status: s.clone() },
         )?;
+        if s.category != old.category {
+            items::recategorized(m, &s, old.category)?;
+        }
     }
     Ok(s)
 }
@@ -1085,15 +1090,8 @@ pub(crate) fn reorder_statuses(
     Ok(result)
 }
 
-fn has_items(c: &mut Conn<'_, '_>, status: StatusId) -> Result<bool> {
-    c.flag(
-        "SELECT EXISTS(SELECT 1 FROM @.items WHERE status_id=$1)",
-        &[&status.to_string()],
-    )
-}
-
-/// A status that holds items is refused: moving them comes with a later
-/// change of this backend.
+/// Deletes a status; its items move to `move_to`, which a status that
+/// holds items needs.
 pub(crate) fn delete_status(
     m: &mut Mutation<'_, '_>,
     (id, move_to): (StatusId, Option<StatusId>),
@@ -1107,24 +1105,33 @@ pub(crate) fn delete_status(
     if all.iter().filter(|status| status.role.is_none()).count() == 1 {
         return Err(StoreError::Conflict(ConflictReason::LastStatus));
     }
-    if let Some(to) = move_to {
-        if !all.iter().any(|status| status.id == to) {
-            return Err(StoreError::Invalid(
-                "status must belong to the board".into(),
-            ));
-        }
-        if to == id {
-            return Err(StoreError::Invalid("move_to must be another status".into()));
-        }
+    let to = move_to
+        .map(|to| all.iter().find(|status| status.id == to).cloned())
+        .map(|to| to.ok_or_else(|| invalid("status must belong to the board")))
+        .transpose()?;
+    if to.as_ref().is_some_and(|to| to.id == id) {
+        return Err(StoreError::Invalid("move_to must be another status".into()));
     }
-    if has_items(&mut m.c, id)? {
-        return Err(deferred("status deletes with items"));
-    }
-    m.c.exec("DELETE FROM @.statuses WHERE id=$1", &[&id.to_string()])?;
-    let mut remaining = statuses(&mut m.c, s.board_id, s.kind)?;
-    for (i, status) in remaining.iter_mut().enumerate() {
-        status.position = u32::try_from(i).map_err(invalid)?;
-        save_status(&mut m.c, status)?;
+    let row = m.c.row(
+        "SELECT count(*) FROM @.items WHERE status_id=$1",
+        &[&id.to_string()],
+    )?;
+    let count = crate::store::db::unsigned(col(&row, 0)?)?;
+    let remove = |m: &mut Mutation<'_, '_>| -> Result<()> {
+        m.c.exec("DELETE FROM @.statuses WHERE id=$1", &[&id.to_string()])?;
+        let mut remaining = statuses(&mut m.c, s.board_id, s.kind)?;
+        for (i, status) in remaining.iter_mut().enumerate() {
+            status.position = u32::try_from(i).map_err(invalid)?;
+            save_status(&mut m.c, status)?;
+        }
+        Ok(())
+    };
+    match &to {
+        Some(to) if count > 0 => {
+            items::evacuate(m, (&s, to), remove)?;
+        }
+        None if count > 0 => return Err(StoreError::Conflict(ConflictReason::NotEmpty { count })),
+        _ => remove(m)?,
     }
     m.emit(
         Some(s.board_id),
@@ -1132,10 +1139,10 @@ pub(crate) fn delete_status(
             status_id: id,
             kind: s.kind,
             moved_to: move_to,
-            moved: 0,
+            moved: count,
         },
     )?;
-    Ok(0)
+    Ok(count)
 }
 
 // --- Idempotency reads ------------------------------------------------------

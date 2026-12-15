@@ -23,8 +23,8 @@ use board_core::{
     Fingerprint, IdempotencyKey, ItemBoardMoved, ItemCard, ItemDetail, ItemId, ItemKind, ItemRef,
     ItemSort, Label, LabelId, LabelRef, MentionListItem, MentionOutcome, NewAgent, NotRepointed,
     NotSubscribedRelation, Page, PageRequest, PageToken, PresenceState, ProjectId, PullRequestRef,
-    ReactionName, ReactionSummary, RelatedItem, RelationRecord, RepoRef, Sha256Hex, Status,
-    StatusId, StatusMessage, StatusRef, Timestamp, TokenDigest, WikiLimits, WikiPath,
+    ReactionName, ReactionSummary, RelatedItem, RelationRecord, RepoRef, ResolvedRef, Sha256Hex,
+    Status, StatusId, StatusMessage, StatusRef, Timestamp, TokenDigest, WikiLimits, WikiPath,
     filter::{QueryOrder, ResolvedFilter},
     id::WikiPageId,
     input::{
@@ -63,8 +63,8 @@ pub struct WriteCtx {
     /// The client surface the request came through, stamped on the
     /// events and comments it writes; `None` for internal writes.
     pub surface: Option<board_core::Surface>,
-    /// Caller session reported through `Board-Session`, stamped on the
-    /// events and comments it writes; `None` when absent or internal.
+    /// Optional client-reported claim (`Board-Session`): 1 to 256 ASCII bytes
+    /// from `[A-Za-z0-9_.-]`. The caller sets the value; no access decision reads it.
     pub client_session: Option<String>,
 }
 
@@ -766,6 +766,11 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         false
     }
 
+    /// Reports whether this store implements [`Store::resolve_items`].
+    fn supports_resolve_items(&self) -> bool {
+        false
+    }
+
     /// Configures the policy for this store before serving requests.
     /// The store must check the caller's role in the write transaction.
     ///
@@ -1195,6 +1200,35 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         let _ = (item, member);
         Err(hosted_read_unavailable())
     }
+
+    /// Resolves a batch of item references from one consistent snapshot
+    /// (`resolve_items`, feature `item.resolve_refs`).
+    ///
+    /// Each reference is the text of an [`ItemRef`], in every form
+    /// [`Store::resolve_item`] takes: an item id, `<board>#<number>` or
+    /// `<board>/<key>`, with former board slugs and a moved item's former
+    /// number or key. The result holds, in request order, one entry for
+    /// each reference that names a live readable item, with the reference
+    /// exactly as sent and the item's current board, number, title and
+    /// status category. A reference that does not parse, that names an
+    /// unknown board, number or key, that names a deleted item, or that
+    /// names a board the caller cannot read is left out, with no error and
+    /// no reason. A repeat of an earlier reference (the same text) is left
+    /// out too.
+    ///
+    /// Access: when `member` is `Some`, both the referenced board (for
+    /// `<board>#<number>`, `<board>/<key>`, former slugs and moved-item
+    /// aliases) and the item's current board must grant membership to
+    /// `member`, matching [`Store::get_item_for_member`]. Unreadable items
+    /// and aliases are left out exactly like unknown ones.
+    ///
+    /// An empty slice or more than [`board_core::limits::MAX_RESOLVE_REFS`]
+    /// references is `Invalid`.
+    async fn resolve_items(
+        &self,
+        refs: &[String],
+        member: Option<AgentId>,
+    ) -> Result<Snapshot<Vec<ResolvedRef>>, StoreError>;
 
     /// Reads a board and its statuses from one consistent snapshot.
     async fn get_board(&self, board: BoardId) -> Result<Snapshot<BoardWithStatuses>, StoreError>;

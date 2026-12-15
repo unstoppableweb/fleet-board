@@ -590,6 +590,14 @@ pub(crate) fn credential_answers(auth: &Authenticated) -> (Option<ApiError>, Opt
     (refused, pending)
 }
 
+/// Event-log reads, which the `/mcp` handler watches for a grant end.
+const fn reads_board_events(body: &RequestBody) -> bool {
+    matches!(
+        body,
+        RequestBody::EventsAfter(_) | RequestBody::Activity(_) | RequestBody::ItemHistory(_)
+    )
+}
+
 /// Ends when a credential that expires at `expires_at` has expired (never
 /// without an expiry).
 async fn wait_expiry(expires_at: Option<board_core::Timestamp>) {
@@ -2097,7 +2105,7 @@ impl Backend for HttpBackend {
             serde_json::from_value(value).map_err(|_| ApiError::malformed_request(None))?;
         let mutates = body.mutates();
         if !self.hosted_stream
-            && crate::reads_board_events(&body)
+            && reads_board_events(&body)
             && self.calls.event_grants.get().is_none()
             && let Some(agent) = self.board.hosted_read_member(&self.auth.actor())
         {

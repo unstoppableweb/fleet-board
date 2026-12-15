@@ -920,6 +920,14 @@ fn requests() -> Vec<Request> {
             creator_level: Some(board_core::CreatorLevel::Status),
         })),
         request(RequestBody::GetItem(GetItemParams { item: item_ref() })),
+        request(RequestBody::ResolveItems(ResolveItemsParams {
+            refs: vec![
+                "web#42".to_owned(),
+                "prj_00000000000000000000000000".to_owned(),
+                "old-web#7".to_owned(),
+                "not a ref".to_owned(),
+            ],
+        })),
         request(RequestBody::ListItems(ListItemsParams {
             board: board_ref(),
             kind: ItemKind::Task,
@@ -2377,6 +2385,51 @@ fn results() -> Vec<(String, Value)> {
             "get_item",
             serde_json::to_value(ItemInfo {
                 item: item_detail(),
+                cursor: cursor(),
+            })
+            .unwrap(),
+        ),
+        (
+            "resolve_items",
+            serde_json::to_value(ResolveItemsResult {
+                items: vec![
+                    board_core::ResolvedRef {
+                        reference: "web#42".to_owned(),
+                        item: board_core::RefItem {
+                            id: ItemId::Task(task_id()),
+                            board_id: board_id(),
+                            board_slug: BoardSlug::parse("web").unwrap(),
+                            number: 42,
+                            kind: ItemKind::Task,
+                            title: board_core::ItemTitle::parse("Referenced task").unwrap(),
+                            status_category: StatusCategory::Active,
+                        },
+                    },
+                    board_core::ResolvedRef {
+                        reference: "prj_00000000000000000000000000".to_owned(),
+                        item: board_core::RefItem {
+                            id: ItemId::Project(project_id()),
+                            board_id: board_id(),
+                            board_slug: BoardSlug::parse("web").unwrap(),
+                            number: 3,
+                            kind: ItemKind::Project,
+                            title: board_core::ItemTitle::parse("Referenced project").unwrap(),
+                            status_category: StatusCategory::Queued,
+                        },
+                    },
+                    board_core::ResolvedRef {
+                        reference: "old-web#7".to_owned(),
+                        item: board_core::RefItem {
+                            id: ItemId::Task(parent_task_id()),
+                            board_id: board_id(),
+                            board_slug: BoardSlug::parse("web").unwrap(),
+                            number: 9,
+                            kind: ItemKind::Task,
+                            title: board_core::ItemTitle::parse("Moved task").unwrap(),
+                            status_category: StatusCategory::Done,
+                        },
+                    },
+                ],
                 cursor: cursor(),
             })
             .unwrap(),
@@ -3972,6 +4025,7 @@ fn manifest_lists_exact_methods_events_and_features() {
         feature::QUERY_WAITING_ORDER,
         feature::WAIT_IDENTITY,
         feature::TASK_WAIT_MISSED,
+        feature::ITEM_RESOLVE_REFS,
     ] {
         assert!(manifest.has_feature(value));
     }

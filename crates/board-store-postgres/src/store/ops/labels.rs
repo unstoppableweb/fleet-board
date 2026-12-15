@@ -6,7 +6,7 @@ use board_core::{
 use board_store::StoreError;
 
 use super::{Conn, Mutation, Result, member, page, token};
-use crate::store::db::{col, deferred, encode, enum_text, head, integer, invalid};
+use crate::store::db::{col, encode, enum_text, head, integer, invalid};
 
 pub(in crate::store) fn resolve_label(
     c: &mut Conn<'_, '_>,
@@ -202,12 +202,7 @@ pub(in crate::store) fn delete_label(m: &mut Mutation<'_, '_>, id: LabelId) -> R
     let label: Label = m.c.data("labels", id, "label")?;
     member(m, label.board_id)?;
     let id_text = id.to_string();
-    if m.c.flag(
-        "SELECT EXISTS(SELECT 1 FROM @.item_labels WHERE label_id=$1)",
-        &[&id_text],
-    )? {
-        return Err(deferred("remove label from items"));
-    }
+    super::items::remove_label(m, (id, label.board_id))?;
     let children: Vec<Label> = m.c.datas(
         "SELECT data FROM @.labels WHERE group_id=$1 ORDER BY id",
         &[&id_text],

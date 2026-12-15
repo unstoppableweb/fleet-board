@@ -1,16 +1,15 @@
 /* ---- Cards --------------------------------------------------------------- */
 
 .card {
-  /* Fixed, so columns can window their cards: ROW in context.ts is this plus the 8 px gap.
-     It holds the ref row, a two-line title and the meta row (chips included) at the
-     type scale's real sizes (a 16 px root), on the 4 px spacing token. */
-  --card-h: 100px;
+  /* Scales with root font size (`6.25rem` = 100 px at 16 px root, 200 px at
+     32 px root); `rowHeight()` in context.ts adds the 8 px gap for windowing. */
+  --card-h: 6.25rem;
   position: absolute;
   left: 0;
   right: 0;
   top: 0;
   height: var(--card-h);
-  padding: var(--space-inline) var(--space-inline);
+  padding: var(--space-tight) var(--space-inline);
   display: flex;
   flex-direction: column;
   gap: var(--space-tight);
@@ -63,12 +62,12 @@
 
 .card-top,
 .card-meta {
-  overflow: hidden;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: var(--space-tight);
   min-width: 0;
-  white-space: nowrap;
+  line-height: var(--text-3xs--line-height);
 }
 
 .card-ref {
@@ -77,6 +76,7 @@
   color: var(--fg-secondary);
   display: inline-flex;
   min-width: 0;
+  max-width: 100%;
   white-space: nowrap;
 }
 
@@ -86,10 +86,18 @@
   text-overflow: ellipsis;
 }
 
+.ref-num {
+  flex: none;
+}
+
 .card-parent {
   font-size: var(--text-2xs);
   color: var(--fg-quaternary);
-  flex: none;
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .card-meta .count {
@@ -105,20 +113,24 @@
   -webkit-box-orient: vertical;
   overflow: hidden;
   overflow-wrap: anywhere;
-  flex: 1 1 auto;
+  flex: 1 1 0;
+  min-height: 1.333em;
 }
 
 .card-meta {
   font-size: var(--text-2xs);
   color: var(--fg-secondary);
-  overflow: hidden;
 }
 
 /* Priority: P1b's PriorityIcon in a button that opens the quick picker. */
 /* The due date: plain text, like the estimate. Overdue reads in the
    destructive ink and due soon (7 days) in the warning ink, as in Linear. */
 .due-text {
-  flex: none;
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   font-size: var(--text-2xs);
   color: var(--fg-tertiary);
   font-variant-numeric: tabular-nums;
@@ -132,7 +144,11 @@
 
 /* The estimate: its label as plain text, no pill (docs/design/markers.md). */
 .estimate-text {
-  flex: none;
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   font-size: var(--text-2xs);
   color: var(--fg-tertiary);
   font-variant-numeric: tabular-nums;
@@ -140,6 +156,7 @@
 
 .prio-btn {
   flex: none;
+  margin-left: auto;
   display: inline-flex;
   /* Wider than the glyph to hit, never taller: the ref row keeps its height. */
   padding: 0 var(--space-tight);
@@ -163,10 +180,12 @@
 }
 
 .owner {
-  flex: none;
-  max-width: 110px;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 84px;
   overflow: hidden;
   text-overflow: ellipsis;
+  white-space: nowrap;
   font-weight: var(--font-weight-bold);
   color: var(--fg-primary);
 }
@@ -174,23 +193,32 @@
 /* "active 3h ago" next to the owner (cards and the item panel). */
 .owner-active {
   flex: 0 1 auto;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  max-width: 100%;
+  overflow-wrap: anywhere;
   font-size: var(--text-2xs);
   color: var(--fg-quaternary);
 }
 
+.card-meta .blocked-badge,
+.card-meta .waiting-chip {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .labels {
+  flex: 0 1 auto;
   display: inline-flex;
+  align-items: center;
   gap: var(--space-tight);
   min-width: 0;
-  overflow: hidden;
+  max-width: 100%;
 }
 
 .label {
   --label: var(--fg-quaternary);
-  /* Chips keep their size; the label row clips whole chips, never squeezes them to dots. */
   flex: none;
   display: inline-flex;
   align-items: center;
@@ -199,9 +227,20 @@
   color: var(--chip-fg);
   padding: 0 var(--space-tight);
   border-radius: var(--radius-sm);
+  min-width: 0;
+  max-width: 120px;
+}
+
+.label-text {
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
-  max-width: 90px;
+  white-space: nowrap;
+}
+
+.card-meta .label:not(.more) {
+  flex: 0 1 auto;
+  max-width: 96px;
 }
 
 /* Linear's label chip: neutral, the label's color in its dot. */
@@ -226,6 +265,7 @@
   align-items: center;
   gap: var(--space-tight);
   font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 
 .progress-bar {
@@ -242,6 +282,7 @@
   align-items: center;
   gap: var(--space-tight);
   font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 
 .count svg {

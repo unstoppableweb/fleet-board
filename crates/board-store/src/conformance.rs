@@ -176,9 +176,10 @@ mod updates;
 pub use updates::item_patch_and_timestamps_contract;
 mod dependencies;
 pub use dependencies::{
-    claim_next_dependencies_contract, cross_board_dependency_contract, dependencies_contract,
+    claim_next_dependencies_contract, cross_board_dependency_contract,
+    cross_board_dependency_recount_contract, dependencies_contract,
     dependency_counter_maintenance_contract, dependency_cycle_race_contract,
-    dependency_notifications_contract,
+    dependency_notifications_contract, duplicate_repoint_large_closure_contract,
 };
 mod ownership;
 pub use ownership::{
@@ -198,6 +199,8 @@ pub use relations::{
     duplicate_permission_and_races_contract, duplicate_replacement_and_deletion_contract,
     duplicate_status_role_contract, related_items_contract,
 };
+mod resolve_refs;
+pub use resolve_refs::resolve_items_contract;
 mod wiki;
 pub use wiki::{
     wiki_append_contract, wiki_board_delete_contract, wiki_board_delete_expiry_contract,
@@ -3303,6 +3306,8 @@ where
     dependency_notifications_contract(factory().await).await?;
     claim_next_dependencies_contract(factory().await).await?;
     dependency_cycle_race_contract(factory().await).await?;
+    cross_board_dependency_recount_contract(factory().await).await?;
+    duplicate_repoint_large_closure_contract(factory().await).await?;
     status_delete_rank_contract(factory().await).await?;
     pagination_board_contract(factory().await).await?;
     client_session_contract(factory().await).await?;
@@ -3321,6 +3326,7 @@ where
     Box::pin(duplicate_mark_and_reopen_contract(factory().await)).await?;
     Box::pin(duplicate_status_role_contract(factory().await)).await?;
     related_items_contract(factory().await).await?;
+    resolve_items_contract(factory().await).await?;
     Box::pin(duplicate_dependency_repoint_contract(factory().await)).await?;
     Box::pin(duplicate_permission_and_races_contract(factory().await)).await?;
     Box::pin(duplicate_replacement_and_deletion_contract(factory().await)).await?;
@@ -3605,6 +3611,20 @@ macro_rules! __conformance_tests {
                 let factory = $factory;
                 let $pattern = factory().await;
                 $crate::conformance::claim_next_dependencies_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn cross_board_dependency_recount_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::cross_board_dependency_recount_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn duplicate_repoint_large_closure_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::duplicate_repoint_large_closure_contract($store).await
             }
 
             #[tokio::test(flavor = "multi_thread")]
@@ -4708,6 +4728,13 @@ macro_rules! __conformance_tests {
                 let factory = $factory;
                 let $pattern = factory().await;
                 $crate::conformance::related_items_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn resolve_items_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::resolve_items_contract($store).await
             }
 
             #[tokio::test(flavor = "multi_thread")]

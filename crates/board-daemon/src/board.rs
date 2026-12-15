@@ -894,6 +894,12 @@ impl Board {
                 .features
                 .push(feature::BOARD_JOIN_REQUIRES_GRANT.to_owned());
         }
+        if !self.store.supports_resolve_items() {
+            manifest
+                .features
+                .retain(|name| *name != feature::ITEM_RESOLVE_REFS);
+            manifest.methods.retain(|name| name != "resolve_items");
+        }
         manifest
     }
 
@@ -1989,6 +1995,7 @@ impl Board {
                         | RequestBody::ListBoards(_)
                         | RequestBody::GetBoard(_)
                         | RequestBody::GetItem(_)
+                        | RequestBody::ResolveItems(_)
                         | RequestBody::ListComments(_)
                 )
             {
@@ -3414,6 +3421,32 @@ impl Board {
                 };
                 value(&ItemInfo {
                     item: snapshot.value,
+                    cursor: snapshot.cursor,
+                })
+            }
+            // A read with `get_item`'s access rule: it writes no event,
+            // enforces hosted board membership when scoped, and the transport
+            // re-checks the credential before it answers.
+            RequestBody::ResolveItems(params) => {
+                if !self.store.supports_resolve_items() {
+                    return Err(ApiError::unsupported(
+                        "resolve_items is not supported by this store",
+                    ));
+                }
+                if params.refs.is_empty() || params.refs.len() > limits::MAX_RESOLVE_REFS {
+                    return Err(ApiError::invalid_request(format!(
+                        "resolve_items takes 1 to {} references",
+                        limits::MAX_RESOLVE_REFS
+                    )));
+                }
+                let member = self.hosted_read_member(&ctx.actor);
+                let snapshot = self
+                    .store
+                    .resolve_items(&params.refs, member)
+                    .await
+                    .map_err(map_store_error)?;
+                value(&rpc::ResolveItemsResult {
+                    items: snapshot.value,
                     cursor: snapshot.cursor,
                 })
             }
@@ -5675,6 +5708,7 @@ fn hosted_write_target(body: &RequestBody) -> board_store::write_scope::Target {
         | RequestBody::ListBoards(_)
         | RequestBody::GetBoard(_)
         | RequestBody::GetItem(_)
+        | RequestBody::ResolveItems(_)
         | RequestBody::ListComments(_)
         | RequestBody::GetComment(_)
         | RequestBody::ListBoardWatches(_)

@@ -8,8 +8,9 @@ use board_core::{
     ActivityKind, ActivityQuery, ActivityScope, ActivitySince, AgentId, AgentRef, Board, BoardId,
     BoardRef, BoardSlug, Comment, CommentId, Cursor, DescriptionRevision, Event, EventBody,
     EventTag, ItemBoard, ItemCard, ItemDetail, ItemId, ItemKind, ItemRef, ItemRelations, Label,
-    LabelId, LabelRef, MentionListItem, MentionSource, Page, PageRequest, PageToken, RelatedItem,
-    Seq, StatusCategory, StatusId, StatusRef, StoreId, Timestamp, input::ItemQuery,
+    LabelId, LabelRef, MentionListItem, MentionSource, Page, PageRequest, PageToken, RefItem,
+    RelatedItem, ResolvedRef, Seq, StatusCategory, StatusId, StatusRef, StoreId, Timestamp,
+    input::ItemQuery,
 };
 use board_core::{
     ItemChange, ItemSort, OwnerFilter, WaitId, WaitRead, WaitState, WaitView, WaitingSnapshot,
@@ -21,7 +22,7 @@ use board_store::{
 use rusqlite::{Connection, OptionalExtension, types::Value};
 use serde::{Serialize, de::DeserializeOwned};
 use std::{
-    collections::{BTreeSet, HashMap, hash_map::Entry},
+    collections::{BTreeSet, HashMap, HashSet, hash_map::Entry},
     sync::Arc,
 };
 
@@ -129,11 +130,32 @@ fn item_reference_board(
     reference: &BoardRef,
     member: Option<AgentId>,
 ) -> Result<BoardId> {
-    let board = resolve_board(conn, reference)?;
-    if let Some(member) = member {
-        db::require_board_member(conn, board, member)?;
-    }
-    Ok(board)
+    let Some(member) = member else {
+        return resolve_board(conn, reference);
+    };
+    let (sql, key) = match reference {
+        BoardRef::Id(id) => (
+            "SELECT b.id FROM boards b JOIN board_members m ON m.board_id=b.id AND m.agent_id=?2 WHERE b.id=?1",
+            id.to_string(),
+        ),
+        BoardRef::Slug(slug) => (
+            "SELECT COALESCE(\
+             (SELECT b.id FROM boards b JOIN board_members m ON m.board_id=b.id AND m.agent_id=?2 WHERE b.slug=?1),\
+             (SELECT a.board_id FROM board_aliases a JOIN board_members m ON m.board_id=a.board_id AND m.agent_id=?2 WHERE a.slug=?1))",
+            slug.to_string(),
+        ),
+    };
+    let value: Option<String> = conn
+        .query_row(sql, rusqlite::params![key, member.to_string()], |r| {
+            r.get(0)
+        })
+        .optional()
+        .map_err(db::error)?
+        .flatten();
+    value
+        .ok_or(StoreError::NotFound { what: "board" })?
+        .parse()
+        .map_err(db::invalid)
 }
 
 fn item_lookup(conn: &Connection, reference: &ItemRef, member: Option<AgentId>) -> Result<ItemId> {
@@ -151,10 +173,25 @@ fn item_lookup(conn: &Connection, reference: &ItemRef, member: Option<AgentId>) 
         let number = i64::try_from(*number).map_err(db::invalid)?;
         let id: Option<String> = conn
             .query_row(
-                "SELECT COALESCE(\
+                match member {
+                    Some(_) => {
+                        "SELECT COALESCE(\
                  (SELECT id FROM items WHERE board_id=?1 AND number=?2),\
-                 (SELECT item_id FROM item_aliases WHERE board_id=?1 AND number=?2))",
-                rusqlite::params![board.to_string(), number],
+                 (SELECT a.item_id FROM item_aliases a WHERE a.board_id=?1 AND a.number=?2 \
+                  AND (?3 IS NULL OR EXISTS(\
+                    SELECT 1 FROM items i JOIN board_members m ON m.board_id=i.board_id \
+                    WHERE i.id=a.item_id AND m.agent_id=?3))))"
+                    }
+                    None => {
+                        "SELECT COALESCE((SELECT id FROM items WHERE board_id=?1 AND number=?2),\
+                 (SELECT item_id FROM item_aliases WHERE board_id=?1 AND number=?2))"
+                    }
+                },
+                &rusqlite::params![
+                    board.to_string(),
+                    number,
+                    member.as_ref().map(ToString::to_string)
+                ][..2 + usize::from(member.is_some())],
                 |row| row.get(0),
             )
             .map_err(db::error)?;
@@ -167,10 +204,25 @@ fn item_lookup(conn: &Connection, reference: &ItemRef, member: Option<AgentId>) 
         let board = item_reference_board(conn, board, member)?;
         let id: Option<String> = conn
             .query_row(
-                "SELECT COALESCE(\
+                match member {
+                    Some(_) => {
+                        "SELECT COALESCE(\
                  (SELECT id FROM items WHERE board_id=?1 AND key=?2),\
-                 (SELECT item_id FROM item_key_aliases WHERE board_id=?1 AND key=?2))",
-                rusqlite::params![board.to_string(), key.as_str()],
+                 (SELECT a.item_id FROM item_key_aliases a WHERE a.board_id=?1 AND a.key=?2 \
+                  AND (?3 IS NULL OR EXISTS(\
+                    SELECT 1 FROM items i JOIN board_members m ON m.board_id=i.board_id \
+                    WHERE i.id=a.item_id AND m.agent_id=?3))))"
+                    }
+                    None => {
+                        "SELECT COALESCE((SELECT id FROM items WHERE board_id=?1 AND key=?2),\
+                 (SELECT item_id FROM item_key_aliases WHERE board_id=?1 AND key=?2))"
+                    }
+                },
+                &rusqlite::params![
+                    board.to_string(),
+                    key.as_str(),
+                    member.as_ref().map(ToString::to_string)
+                ][..2 + usize::from(member.is_some())],
                 |row| row.get(0),
             )
             .map_err(db::error)?;
@@ -182,6 +234,112 @@ fn item_lookup(conn: &Connection, reference: &ItemRef, member: Option<AgentId>) 
     Err(StoreError::Internal(
         "item reference resolution was skipped".into(),
     ))
+}
+
+/// `Store::resolve_items`: every reference resolves in the caller's one read
+/// transaction, so the batch reads one snapshot. When `member` is `Some`,
+/// both the referenced board (for `<board>#<number>`, `<board>/<key>`, former
+/// slugs and moved-item aliases) and the item's current board must grant
+/// membership to `member`. Unreadable, missing, deleted and unparsable
+/// references are left out with no error.
+pub(crate) fn resolve_items(
+    conn: &Connection,
+    store: StoreId,
+    refs: &[String],
+    member: Option<AgentId>,
+    #[cfg(feature = "test-support")] mut probe: Option<Arc<dyn Fn() + Send + Sync>>,
+) -> Result<Snapshot<Vec<ResolvedRef>>> {
+    if refs.is_empty() || refs.len() > board_core::limits::MAX_RESOLVE_REFS {
+        return Err(StoreError::Invalid(format!(
+            "resolve_items takes 1 to {} references",
+            board_core::limits::MAX_RESOLVE_REFS
+        )));
+    }
+    let mut seen = HashSet::with_capacity(refs.len());
+    let mut items = Vec::with_capacity(refs.len());
+    for raw in refs {
+        #[cfg(feature = "test-support")]
+        if !seen.is_empty()
+            && let Some(fire) = probe.take()
+        {
+            fire();
+        }
+        if !seen.insert(raw.as_str()) {
+            continue;
+        }
+        // An unparsable reference, or one whose number no row can hold, is
+        // left out like an unknown one.
+        let reference = match raw.parse::<ItemRef>() {
+            Ok(ItemRef::Number(_, number)) if i64::try_from(number).is_err() => continue,
+            Ok(reference) => reference,
+            Err(_) => continue,
+        };
+        let id = match reference {
+            ItemRef::Id(id) => id,
+            other => {
+                let resolved = match member {
+                    Some(member) => item_for_member(conn, &other, member),
+                    None => item(conn, &other),
+                };
+                match resolved {
+                    Ok(id) => id,
+                    Err(StoreError::NotFound { .. }) => continue,
+                    Err(error) => return Err(error),
+                }
+            }
+        };
+        if let Some(found) = ref_item(conn, id, member)? {
+            items.push(ResolvedRef {
+                reference: raw.clone(),
+                item: found,
+            });
+        }
+    }
+    Ok(Snapshot {
+        value: items,
+        cursor: db::head(conn, store)?,
+    })
+}
+
+/// The display data of a live item, or `None` when no item has `id` or
+/// `member` does not belong to the item's current board.
+fn ref_item(conn: &Connection, id: ItemId, member: Option<AgentId>) -> Result<Option<RefItem>> {
+    let row = conn
+        .query_row(
+            "SELECT i.board_id,b.slug,i.number,i.kind,i.title,s.category \
+             FROM items i \
+             JOIN statuses s ON s.id=i.status_id \
+             JOIN boards b ON b.id=i.board_id \
+             WHERE i.id=?1 \
+               AND (?2 IS NULL OR EXISTS(\
+                 SELECT 1 FROM board_members m WHERE m.board_id=i.board_id AND m.agent_id=?2))",
+            rusqlite::params![id.to_string(), member.as_ref().map(ToString::to_string)],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                ))
+            },
+        )
+        .optional()
+        .map_err(db::error)?;
+    let Some((board_id, slug, number, kind, title, category)) = row else {
+        return Ok(None);
+    };
+    Ok(Some(RefItem {
+        id,
+        board_id: board_id.parse().map_err(db::invalid)?,
+        board_slug: slug.parse::<BoardSlug>().map_err(db::invalid)?,
+        number: u64::try_from(number).map_err(db::invalid)?,
+        kind: serde_json::from_value(serde_json::Value::String(kind)).map_err(db::json_error)?,
+        title: board_core::ItemTitle::parse(&title).map_err(db::invalid)?,
+        status_category: serde_json::from_value(serde_json::Value::String(category))
+            .map_err(db::json_error)?,
+    }))
 }
 pub(crate) fn board_snapshot(
     conn: &Connection,

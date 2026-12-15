@@ -37,7 +37,7 @@ PNGs written by `scripts/ui-screenshots.sh`.
 | `crates/board-ui/web/src/settings.ts` | per-viewer preferences in `localStorage` (`board.settings`), every access wrapped, defaults when unavailable |
 | `crates/board-ui/web/src/views/` | Solid components (`Topbar` (the shared top bar's brand and its ⋯ "More actions" menu, the lazy `TopbarMoreMenu`; the bar's widths: docs/design/layout.md, "The top bar"), `BoardPicker`, `BoardView` with the Tasks/Projects toggle, filters, settings menu, join prompt, instructions panel and editor, drop-message prompt, `Column`, `Card`, `ItemPanel` (the item detail panel), `PullRequests` (PR chips, the panel's PR section, the header's Find PR), `Dependencies` (the panel's dependency section, a lazy chunk; its light heading and Add, `DependenciesShell`, are part of the item panel's chunk), `ItemFields` (the panel's free-form fields, a lazy chunk; its light heading and "Add field", `ItemFieldsShell`, are part of the item panel's chunk), `lazySection` (a light section shell and its lazy full section: the full section takes over only once its chunk has settled, so no "Loading …" line replaces the heading, and a focused shell button hands the focus to the full section's), `Waiting` (the header's "Waiting on you"), `WaitingShell` (the panel's light "Waiting on" section: the heading and "Ask…" of a task that waits on no one, part of the item panel's chunk) and `WaitingSection` (the full section: the wait, its quick reply, the question forms and the Ask form, a lazy chunk loaded when the task waits, when a form or reply draft of it was left open (`waitingState.ts`), or on "Ask…"; pointing at or focusing "Ask…" starts the load), `threadRoot` (a thread's feed entry: a root without replies as a light row with Reply and Resolve thread, the threads' view state, kept for the page's life with each reply draft, and `R`'s composer opening, part of the item panel's chunk) and `Threads` (the feed's comment thread cards and their composer, a lazy chunk loaded when a thread needs its card, with `threadExcerpt.ts`, the resolved line's redacted excerpt), `Activity` (history entry rows shared by the item panel and the board activity panel, and the lazy entry point of the revision diff), `Attachments` (the comment chips and the comment form's attach control, downloads and previews; the panel's section is the lazy `AttachmentsSection`), `Markdown`, `Inbox` with the header button and the inbox panel, `BoardSettings` with `SettingsCatalog` and `settingsKit` (the board settings page; see "Board settings")); `bridge.ts` turns store change notices into per-column, per-card, label-catalog and project-list signals; the lazily loaded panels are `ItemPanel` (with `TitleEditor`, `DescriptionEditor`, `AttachmentsSection`, the rich comment input `RichInput` and the `@` list `MentionMenu` inside it), `BoardActivity`, `RevisionDiff`, `WaitingList`, `Members`, `BoardSettings` and the Markdown renderer for board instructions (through `lazy.tsx`, see "Bundle budget"); `clock.ts` is the page's one minute clock (`minuteNow`, started on first read) and the owner-activity texts (`activeAgo`, `absoluteTime`) |
 | `crates/board-ui/web/src/dnd/` | pointer, touch and keyboard drag-and-drop |
-| `crates/board-ui/web/src/views/ListView.tsx` | lazy board list layout; `GroupedRows` renders rows shared with the project page |
+| `crates/board-ui/web/src/views/ListView.tsx` | lazy board and unified list layout (`GroupedList` and single-board `ListView`); `GroupedRows` renders rows shared with the project page |
 | `crates/board-ui/web/public/` | the icons, copied as is into `dist/`: `favicon.ico` (16, 32 and 48 px PNG frames), `favicon-32x32.png`, `apple-touch-icon.png` (180 px); see "Icons" under "Bundle budget" |
 | `crates/board-ui/build.rs` | embeds `web/dist` (or a fallback page) into the binary |
 | `e2e/` | Playwright tests against a real `boardd` on a temporary `BOARD_HOME`; `rpc.ts` calls it as the local administrator (Unix socket) or as an agent (TCP) |
@@ -156,19 +156,22 @@ user-facing guards. Two growth guards follow:
 
 - **Each lazy chunk ≤ 40 KB** (`UI_CHUNK_BUDGET_KB`): every JS or CSS file
   `index.html` doesn't reference, so no one surface grows too big.
-- **Total at most 311,674 B** (about 304.4 KB) covers all JS and CSS in
+- **Total at most 316,393 B** (about 309.0 KB) covers all JS and CSS in
   `dist/`, lazy chunks included. `UI_TOTAL_BUDGET_KB` overrides it in whole
   KB. Lazy chunks are also listed on their own.
   It is only a growth alarm, not a measure of what a user loads: it counts
   code that no session loads at once, and the overhead of splitting (each
   chunk compresses alone and carries import glue: the same code as one
   bundle measured 205,674 B against 230,954 B split on 2026-11-15). The
-  current cap is main's CI-measured total after the Task Activity focus
-  change (311,450 B), plus 124 B for the Jump to newest slot, plus 100 B of
-  room. The cap before it (311,631 B) was main's CI-measured total after
-  Quick open boards (311,370 B), plus 161 B for the Unified View page bound,
-  plus 100 B of room. The one before that (311,470 B) was main's CI-measured
-  total after the sub-task
+  current cap is main's CI-measured total after the description editor font
+  change (311,610 B), plus 1,106 B for the board view changes (312,716 B),
+  plus 100 B of room. The cap before it (311,674 B) was main's CI-measured
+  total after the Task Activity focus change (311,450 B), plus 124 B for the
+  Jump to newest slot, plus 100 B of room. The one before that (311,631 B) was
+  main's
+  CI-measured total after Quick open boards (311,370 B), plus 161 B for the
+  Unified View page bound, plus 100 B of room. The one before that
+  (311,470 B) was main's CI-measured total after the sub-task
   breadcrumb change (310,491 B), plus 879 B for the Boards group in Quick
   open, plus 100 B of room. The one before that (310,591 B) was main's
   CI-measured total after the
@@ -346,27 +349,29 @@ the board activity panel both use (`Activity`: the history rows and
 `modulePreload: { polyfill: false }`, and per-chunk CSS (`cssCodeSplit:
 true`): the entry stylesheet carries what the first screen draws (the
 `styles.css` index and the entry's kit rules), and each lazy chunk brings
-the stylesheets its modules import. The lazy panels' surface rules
-(`activity.css`, `attachments.css`, `inbox-panel.css`,
-`board-settings-page.css`, and the item panel's pull-request and
-dependency rules, `item-prs.css`) come in through `views/panelStyles.ts`, which
-every lazy panel that draws them imports, so the bundler emits them once,
-as a shared `panelStyles` stylesheet. Vite's preload fetches a chunk's CSS
-with its JS and waits for it, so a panel never renders unstyled; the CSS is
-a same-origin `<link>` under `default-src 'self'`. The Find PR menu's rules load with it (`find-pr-menu.css`, imported by
-`FindPrMenu.tsx`). A lazy panel that draws
-these surfaces must import `./panelStyles` (the "lazy panels" smoke in
-`board.spec.ts` checks that a rule from each arrives). Vite's preload skips a
-stylesheet that is already linked, a failed link included, so every dynamic
-import goes through `withStyles` (`src/lazyStyles.ts`; `lazyPanel` does),
-which first links each failed stylesheet again, once for all callers, and
-waits for it; otherwise a retried chunk would render unstyled. Only lint-clean rules
-move between stylesheets (the ratchet counts per file); `markdown.css`
-stays in the entry stylesheet while the instructions panel renders
-Markdown there, its `.md` rules after `toolbar.css`'s
-`.instructions-text`. `dist/index.html` references only the entry script
-and the entry stylesheet: nothing is preloaded, and the lazy chunks are
-never preloaded.
+the stylesheets its modules import. The lazy panels' surface rules split
+across two shared style modules so each surface loads only its own CSS:
+`views/panelStyles.ts` carries `activity.css`, `attachments.css`,
+`markdown.css`, `mentions.css`, `item-prs.css`, and `item-detail.css` for
+the item panel, board activity, markdown, and mention editors;
+`views/sidePanelStyles.ts` carries `board-settings-page.css`,
+`inbox-panel.css`, and `create-form.css` for `BoardSettings.tsx`,
+`InboxPanel.tsx`, and `CreateItemForm.tsx`, keeping those rules out of the
+task panel load. Vite's preload fetches a chunk's CSS with its JS and waits
+for it, so a panel never renders unstyled; the CSS is a same-origin `<link>`
+under `default-src 'self'`. The Find PR menu's rules load with it
+(`find-pr-menu.css`, imported by `FindPrMenu.tsx`), and the board empty-filter
+summary (`NoMatches.tsx`) loads lazily via `lazyPanel`. A lazy panel that
+draws these surfaces must import `./panelStyles` or `./sidePanelStyles` (the
+"lazy panels" smoke in `board.spec.ts` checks that a rule from each arrives).
+Vite's preload skips a stylesheet that is already linked, a failed link
+included, so every dynamic import goes through `withStyles`
+(`src/lazyStyles.ts`; `lazyPanel` does), which first links each failed
+stylesheet again, once for all callers, and waits for it; otherwise a retried
+chunk would render unstyled. Only lint-clean rules move between stylesheets
+(the ratchet counts per file). `dist/index.html` references only the entry
+script and the entry stylesheet: nothing is preloaded, and the lazy chunks
+are never preloaded.
 
 Figures (`scripts/build-ui.sh`, Node's zlib at level 9, main after the
 board settings gate fixes, plus the primitives kit): first
@@ -3023,10 +3028,27 @@ decisions:
   A deliberate departure: no manual ordering within a unified column, since
   rank is per board, so the order is fixed (priority, then board, then
   rank).
+- **Board and List layouts:** a Board / List toggle in the toolbar and the
+  `v` shortcut switch between the six category columns and the lazy
+  `GroupedList` (`ListView.tsx`, shared with per-board list view without
+  faking a single `BoardCtx`). List requires server-ordered paging
+  (`board.unified_column`): when that feature is absent, the toggle and `v`
+  shortcut are not offered and Unified stays in Board layout. The layout and
+  collapsed category groups are saved separately in `localStorage`
+  (`board.view.unified`). Route, filters, server paging (`Load more` / `Retry`
+  per category group) and the item opener stay outside the layout switch; an
+  open peek stays open across layout switches, and closing a peek reveals or
+  restores focus to the matching row or to the active layout control. List rows
+  show the board chip, owning-board labels and owning status note when it
+  differs from the category title (kept visible and truncated below 768 px),
+  filter their links through `egressText`, and disable drag.
 - **Tests:** `store/unified.test.ts` (category mapping, the cross-board merge
   and order, an event on one board updating only its card, the drop targets,
   and the server order: held cards up to `through`, merged by version, live
-  changes across it), and `board.spec.ts` ("unified: …": two boards, the
+  changes across it), `list-view.spec.ts` (per-board list and unified
+  board/list switch with filter preservation, open peek and focus return),
+  `security.spec.ts` (unified list row links redact a token-shaped search
+  query), and `board.spec.ts` ("unified: …": two boards, the
   Board filter, a drag that moves a card to its board's status, a refused
   drop, the panel; and the daemon's order with an urgent card past a
   board's first page). The daemon side is the store conformance case
@@ -3048,8 +3070,8 @@ Its fields are the kit's (docs/design/forms.md): `TextField` and `TextArea`
 for Status (with its glyph), Project and Owner, and `SelectMany` (checkbox
 rows that stay open while picking) for Labels (led by their dot) and
 Subscribers. The optional fields say so in their labels. Cancel shows `Esc`
-and Create shows `Ctrl/⌘ Enter` (the `shortcut` prop). Its own rules are
-in `styles/create-form.css`, loaded with it through `views/panelStyles.ts`.
+and Create shows `Ctrl/⌘ Enter` (the `shortcut` prop). Its own rules are in
+`styles/create-form.css`, loaded through `views/sidePanelStyles.ts`.
 One idempotency key covers a draft: a double submit or a retry after a lost
 answer replays the first item, and a draft edited after a failure gets a new
 key. The answer's card is merged by version and the `item_created` event

@@ -8,8 +8,9 @@
 }
 
 .gear {
-  font-size: var(--text-s);
-  line-height: 1;
+  justify-content: center;
+  width: 28px;
+  padding: 0;
   text-decoration: none;
 }
 

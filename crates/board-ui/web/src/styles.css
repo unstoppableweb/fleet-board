@@ -13,12 +13,10 @@
 @import "./styles/card.css";
 @import "./styles/toolbar.css";
 @import "./styles/inbox.css";
-@import "./styles/markdown.css";
 @import "./styles/item-panel.css";
 @import "./styles/settings.css";
 @import "./styles/pull-requests.css";
 @import "./styles/presence.css";
-@import "./styles/mentions.css";
 @import "./styles/rich-input.css";
 @import "./styles/relations.css";
 @import "./styles/board-settings.css";

@@ -3701,7 +3701,8 @@ async fn a_revoking_commit_holds_its_read_watches_until_they_settle() -> TestRes
 /// rolled-back end, and returns after a committed end.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_read_watch_ends_only_after_a_committed_end() -> TestResult {
-    let store = ScopedReadFixture::new().await?.store;
+    let fixture = ScopedReadFixture::new().await?;
+    let ScopedReadFixture { store, .. } = fixture;
     let agent = fixture_actor(&store, "ended-reader", 31, 10).await?;
     let agent = agent.id().ok_or("missing agent")?;
     let scope = board_store::VisibilityScope::grants(agent, &[]);
@@ -3735,7 +3736,8 @@ async fn a_read_watch_ends_only_after_a_committed_end() -> TestResult {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_redacting_commit_publishes_its_generation_before_its_watches_settle() -> TestResult {
     use board_store::{ItemVisibility::Items, VisibilityScope};
-    let ScopedReadFixture { store, admin, .. } = ScopedReadFixture::new().await?;
+    let fixture = ScopedReadFixture::new().await?;
+    let ScopedReadFixture { store, admin, .. } = fixture;
     let store = Arc::new(store);
     let reader = fixture_actor(&store, "redaction-reader", 12, 10).await?;
     let reader = reader.id().ok_or("missing reader")?;
@@ -3772,11 +3774,12 @@ async fn a_redacting_commit_publishes_its_generation_before_its_watches_settle()
 
 /// An item change reads the members of its board only while a watch
 /// follows item changes on every board its agent reads, once per board in
-/// a batch, and a failed read ends every such watch.
+/// a batch, and a failed read ends every such watch, of every agent.
 #[tokio::test]
 async fn item_watches_read_board_members_once_per_board() -> TestResult {
     use board_store::{ItemVisibility::AllItemMoves, VisibilityScope};
-    let ScopedReadFixture { store, admin, .. } = ScopedReadFixture::new().await?;
+    let fixture = ScopedReadFixture::new().await?;
+    let ScopedReadFixture { store, admin, .. } = fixture;
     let reader = fixture_actor(&store, "member-reader", 12, 10).await?;
     let reader = reader.id().ok_or("missing reader")?;
     let hidden = scoped_fixture_board(&store, &admin, "hidden").await?;
@@ -3799,23 +3802,116 @@ async fn item_watches_read_board_members_once_per_board() -> TestResult {
         let precondition = Precondition::default();
         store.delete_item(&admin, item, cascade, false, precondition)
     };
-    let all = || store.watch_visibility(VisibilityScope::hosted(reader, vec![], AllItemMoves));
+    let other = fixture_actor(&store, "member-other", 13, 10).await?;
+    let other = other.id().ok_or("missing other")?;
+    let all = |agent| store.watch_visibility(VisibilityScope::hosted(agent, vec![], AllItemMoves));
 
     let grants = store
         .watch_visibility(VisibilityScope::grants(reader, &[]))
         .await?;
     delete(ids[0], false).await?;
     assert_eq!(test_support::reader_queries(&store), 0, "a grant watch");
-    let watch = all().await?;
+    let watch = all(reader).await?;
     delete(ids[2], true).await?;
     let reads = test_support::reader_queries(&store);
     assert_eq!(reads, 1, "one read per board");
     let checks = test_support::roster_checks(&store);
     assert_eq!(checks, 1, "one check per board");
     assert!(watch.is_open() && grants.is_open(), "an unread board");
+    let other_watch = all(other).await?;
     test_support::fail_next_reader_query(&store);
     delete(ids[1], false).await?;
     assert!(watch.revoked().await, "a failed read ends the watch");
+    assert!(other_watch.revoked().await, "another agent's watch");
+    Ok(())
+}
+
+/// A watch that registers while the writer reads board members, with no
+/// watch lock held, ends with the item change of that batch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_watch_registered_during_the_member_read_ends_with_the_batch() -> TestResult {
+    use board_store::{ItemVisibility::AllItemMoves, VisibilityScope};
+    let fixture = ScopedReadFixture::new().await?;
+    let ScopedReadFixture { store, admin, .. } = fixture;
+    let store = Arc::new(store);
+    let actor = fixture_actor(&store, "gap-reader", 12, 10).await?;
+    let reader = actor.id().ok_or("missing reader")?;
+    let board = scoped_fixture_board(&store, &admin, "gap").await?;
+    let member = WriteCtx {
+        actor,
+        ..admin.clone()
+    };
+    store.join_board(&member, board).await?;
+    let input = task_input(board, "Deleted")?;
+    let item = store.create_item(&admin, input, None).await?.value.item.id;
+    let all = || store.watch_visibility(VisibilityScope::hosted(reader, vec![], AllItemMoves));
+    let first = all().await?;
+    let (at_hold, release) = test_support::hold_next_member_read(&store);
+    let delete = tokio::spawn({
+        let store = Arc::clone(&store);
+        let precondition = Precondition::default();
+        async move {
+            store
+                .delete_item(&admin, item, false, false, precondition)
+                .await
+        }
+    });
+    let wait = std::time::Duration::from_secs(10);
+    tokio::task::spawn_blocking(move || at_hold.recv_timeout(wait)).await??;
+    let late = all().await?;
+    release.send(())?;
+    tokio::time::timeout(wait, delete).await???;
+    assert!(first.revoked().await, "a watch from before the batch");
+    assert!(late.revoked().await, "a watch from the member read");
+    Ok(())
+}
+
+/// An item change on an unknown board ends every watch over item moves,
+/// on named boards or not, and an attachment watch on an unknown item
+/// ends with every item change.
+#[test]
+fn item_changes_on_unknown_boards_or_items_end_the_watch() {
+    use board_store::{ItemVisibility::AllItemMoves, VisibilityScope};
+    let agent = board_core::AgentId::new();
+    let (named, other) = (BoardId::new(), BoardId::new());
+    let item = board_core::ItemId::Task(board_core::TaskId::new());
+    let on_named = VisibilityScope::hosted(agent, vec![named], AllItemMoves);
+    let on_all = VisibilityScope::hosted(agent, vec![], AllItemMoves);
+    let ends = test_support::item_change_ends;
+    assert!(ends(&on_named, None, item), "a named watch, unknown board");
+    assert!(ends(&on_all, None, item), "a watch on all boards");
+    assert!(!ends(&on_named, Some(other), item), "another board");
+    let any_item = VisibilityScope::Attachment {
+        agent,
+        board: named,
+        item: None,
+        attachment: board_core::AttachmentId::new(),
+    };
+    assert!(ends(&any_item, Some(other), item), "an unknown item");
+}
+
+/// A rolled-back redacting delete advances `started` and `finished`, and
+/// leaves `committed` as it was until a retry commits.
+#[tokio::test]
+async fn a_rolled_back_redaction_is_not_committed() -> TestResult {
+    let fixture = ScopedReadFixture::new().await?;
+    let ScopedReadFixture { store, admin, .. } = fixture;
+    let board = scoped_fixture_board(&store, &admin, "rolled-back").await?;
+    let input = task_input(board, "Deleted")?;
+    let item = store.create_item(&admin, input, None).await?.value.item.id;
+    let delete = || store.delete_item(&admin, item, false, false, Precondition::default());
+    let noted = store.redaction_generation();
+    test_support::fail_next_revoking_commit(&store);
+    assert!(delete().await.is_err(), "the commit rolls back");
+    let failed = store.redaction_generation();
+    assert!(failed.started > noted.started && failed.finished > noted.finished);
+    assert_eq!(failed.committed, noted.committed);
+    assert!(!failed.committed_since(noted.finished));
+    delete().await?;
+    let done = store.redaction_generation();
+    assert!(done.started > failed.started && done.settled());
+    assert_eq!(done.committed, done.started);
+    assert!(done.committed_since(noted.finished));
     Ok(())
 }
 
@@ -20893,5 +20989,199 @@ async fn hosted_keyed_retry_checks_expiry_at_the_store_clock() -> TestResult {
     );
     let store: Arc<dyn Store> = store;
     board_store::conformance::write_time_expiry_contract((store, clock)).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_unreadable_item_is_omitted_like_a_missing_one() -> TestResult {
+    let ScopedReadFixture { dir, store, admin } = ScopedReadFixture::new().await?;
+    let vis_b = scoped_fixture_board(&store, &admin, "visible").await?;
+    let hid_b = scoped_fixture_board(&store, &admin, "hidden").await?;
+    let viewer = fixture_actor(&store, "scoped-viewer", 20, 10)
+        .await?
+        .id()
+        .ok_or("viewer")?;
+    store
+        .add_member(&admin, vis_b, board_core::AgentLookup::Id(viewer), None)
+        .await?;
+    let vis = store
+        .create_item(&admin, task_input(vis_b, "V")?, None)
+        .await?
+        .value
+        .item;
+    let hid = store
+        .create_item(&admin, task_input(hid_b, "H")?, None)
+        .await?
+        .value
+        .item;
+    // Stored JSON on the ungranted board and item does not decode; the batch
+    // omits the item.
+    Connection::open(dir.path().join("board.db"))?.execute_batch(&format!(
+        "UPDATE items SET card='{{bad' WHERE id='{}';\
+         UPDATE boards SET data='{{bad' WHERE id='{hid_b}';",
+        hid.id
+    ))?;
+    let vis_ref = format!("visible#{}", vis.number);
+    let refs = [
+        hid.id.to_string(),
+        format!("hidden#{}", hid.number),
+        format!("{hid_b}#{}", hid.number),
+        vis_ref.clone(),
+    ];
+    let out = store.resolve_items(&refs, Some(viewer)).await?.value;
+    assert_eq!(out.len(), 1);
+    assert_eq!(
+        (out[0].reference.as_str(), out[0].item.id),
+        (vis_ref.as_str(), vis.id)
+    );
+    store.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_moved_item_alias_is_unreadable_without_destination_membership() -> TestResult {
+    use rusqlite::trace::{TraceEvent, TraceEventCodes};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let ScopedReadFixture {
+        dir: _dir,
+        store,
+        admin,
+    } = ScopedReadFixture::new().await?;
+    let source = scoped_fixture_board(&store, &admin, "alias-source").await?;
+    let target = scoped_fixture_board(&store, &admin, "alias-target").await?;
+    let viewer = fixture_actor(&store, "alias-viewer", 20, 10)
+        .await?
+        .id()
+        .ok_or("viewer")?;
+    store
+        .add_member(&admin, source, board_core::AgentLookup::Id(viewer), None)
+        .await?;
+    let mut input = task_input(source, "Moved task")?;
+    input.key = Some(ItemKey::parse("moved-key")?);
+    let item = store
+        .create_item(
+            &admin,
+            input,
+            Some(board_core::Fingerprint::from_bytes([1; 32])),
+        )
+        .await?
+        .value
+        .item;
+    store
+        .move_item_board(
+            &admin,
+            item.id,
+            target,
+            None,
+            None,
+            None,
+            Precondition::default(),
+            u64::MAX,
+        )
+        .await?;
+
+    let statements = Arc::new(AtomicUsize::new(0));
+    let trace_count = Arc::clone(&statements);
+    test_support::on_every_reader(&store, move |connection| {
+        let count = Arc::clone(&trace_count);
+        connection
+            .trace_v2(
+                TraceEventCodes::SQLITE_TRACE_STMT,
+                Some(move |_: TraceEvent<'_>| {
+                    count.fetch_add(1, Ordering::Relaxed);
+                }),
+            )
+            .map_err(|error| StoreError::Internal(error.to_string()))
+    })
+    .await?;
+    for (alias, missing) in [
+        (format!("alias-source#{}", item.number), "alias-source#999"),
+        ("alias-source/moved-key".to_owned(), "alias-source/absent"),
+    ] {
+        let mut counts = [0; 2];
+        for (reference, count) in [alias, missing.to_owned()].into_iter().zip(&mut counts) {
+            let batch = store.resolve_items(&[reference], Some(viewer)).await?;
+            assert_eq!(batch.value, [] as [board_core::ResolvedRef; 0]);
+            *count = statements.swap(0, Ordering::Relaxed);
+        }
+        assert!(counts[0] > 0);
+        assert_eq!(counts[0], counts[1]);
+    }
+    store.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_empty_or_oversized_batch_is_refused() -> TestResult {
+    use std::task::{Context, Poll, Waker};
+
+    let ScopedReadFixture {
+        dir: _dir, store, ..
+    } = ScopedReadFixture::new().await?;
+    let permits = test_support::hold_read_permits(&store).await?;
+    let mut context = Context::from_waker(Waker::noop());
+    let over = vec!["ops#1".to_owned(); board_core::limits::MAX_RESOLVE_REFS + 1];
+    for batch in [&[][..], &over[..]] {
+        let mut read = store.resolve_items(batch, None);
+        assert!(matches!(
+            read.as_mut().poll(&mut context),
+            Poll::Ready(Err(StoreError::Invalid(_)))
+        ));
+    }
+    drop(permits);
+    store.close().await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_move_between_two_lookups_keeps_one_snapshot() -> TestResult {
+    use std::time::Duration;
+    let ScopedReadFixture {
+        dir: _dir,
+        store,
+        admin,
+    } = ScopedReadFixture::new().await?;
+    let src = scoped_fixture_board(&store, &admin, "snap-source").await?;
+    let dst = scoped_fixture_board(&store, &admin, "snap-target").await?;
+    let item = store
+        .create_item(&admin, task_input(src, "Snap")?, None)
+        .await?
+        .value
+        .item;
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+    let (go_tx, go_rx) = std::sync::mpsc::channel();
+    let hold = std::sync::Mutex::new(Some((ready_tx, go_rx)));
+    let probe: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        if let Ok(mut slot) = hold.lock()
+            && let Some((ready, go)) = slot.take()
+        {
+            let _ = ready.send(());
+            let _ = go.recv_timeout(Duration::from_secs(10));
+        }
+    });
+    let refs = [format!("snap-source#{}", item.number), item.id.to_string()];
+    let batch = test_support::interleave_member_read(probe, store.resolve_items(&refs, None));
+    let writer = async {
+        tokio::time::timeout(Duration::from_secs(2), ready_rx)
+            .await
+            .map_err(|_| "snapshot probe did not run")??;
+        let pre = Precondition::default();
+        let moved = store
+            .move_item_board(&admin, item.id, dst, None, None, None, pre, u64::MAX)
+            .await?;
+        go_tx.send(())?;
+        Ok::<_, Box<dyn std::error::Error>>(moved.cursor)
+    };
+    let (resolved, move_cursor) = tokio::join!(batch, writer);
+    let (resolved, move_cursor) = (resolved?, move_cursor?);
+    assert_eq!(resolved.value.len(), 2);
+    for e in &resolved.value {
+        assert_eq!(e.item.board_id, src);
+        assert_eq!(e.item.board_slug.as_str(), "snap-source");
+        assert_eq!(e.item.number, item.number);
+    }
+    assert!(resolved.cursor.seq < move_cursor.seq);
+    store.close().await?;
     Ok(())
 }

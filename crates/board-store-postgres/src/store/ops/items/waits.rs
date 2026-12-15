@@ -476,7 +476,8 @@ pub(in crate::store) fn answer_wait(
 /// Writes one `target_expired` event for each active wait on an expired
 /// agent, in the order the waits began: the cards, their versions and
 /// their waits do not change. One statement reads the item ids, and one
-/// the stored card of each wait. A wait whose card does not read, whose
+/// the stored card of each wait. A wait whose card does not read or is not
+/// the card of its row (its item, board, asker, start and question), whose
 /// text a new wait refuses or whose marker cannot be written (in its own
 /// savepoint) is skipped. The result counts those three classes.
 pub(in crate::store) fn mark_expired_waits(
@@ -489,10 +490,30 @@ pub(in crate::store) fn mark_expired_waits(
     );
     for row in m.c.rows(sql, &[&agent.to_string()])? {
         let row = m.c.row(
-            "SELECT i.card,b.slug FROM @.items i JOIN @.boards b ON b.id=i.board_id WHERE i.id=$1",
+            "SELECT i.card,b.slug,i.id,i.board_id,i.waiting_by,i.waiting_since,i.waiting_question \
+             FROM @.items i JOIN @.boards b ON b.id=i.board_id WHERE i.id=$1",
             &[&col::<&str>(&row, 0)?],
         )?;
         let card = crate::store::db::decode::<ItemCard>(col(&row, 0)?).ok();
+        let indexed = (
+            col::<&str>(&row, 2)?,
+            col::<&str>(&row, 3)?,
+            col::<Option<&str>>(&row, 4)?,
+            col::<Option<i64>>(&row, 5)?,
+            col::<Option<&str>>(&row, 6)?,
+        );
+        let card = card.filter(|c| {
+            let asker = c.waiting_by.as_ref().map(|a| a.id.to_string());
+            (
+                c.id.to_string().as_str(),
+                c.board_id.to_string().as_str(),
+                asker.as_deref(),
+            ) == (indexed.0, indexed.1, indexed.2)
+                && (
+                    c.waiting_since.map(|at| at.0),
+                    c.waiting_question.as_deref(),
+                ) == (indexed.3, indexed.4)
+        });
         let Some((wait, card)) =
             card.and_then(|c| Some((snapshot(&c).filter(|w| w.agent.id == agent)?, c)))
         else {
