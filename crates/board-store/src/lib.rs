@@ -1621,12 +1621,10 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         replace_wait: Option<board_core::WaitId>,
         pre: Precondition,
     ) -> Result<Written<ItemCard>, StoreError> {
-        if replace_wait.is_some() {
-            return Err(StoreError::Unavailable(
-                "wait replacement guard is not supported by this store".into(),
-            ));
-        }
-        self.set_waiting(ctx, item, waiting, pre).await
+        let _ = (ctx, item, waiting, replace_wait, pre);
+        Err(StoreError::Unavailable(
+            "multi-wait set is not supported by this store".into(),
+        ))
     }
     /// A recipient clears a wait; an asker withdraws it. Other actors need
     /// `force` through `clear_waiting_with_options`. Clearing an unset wait is a no-op.
@@ -1648,12 +1646,10 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         clear: ClearWaiting,
         pre: Precondition,
     ) -> Result<Written<ItemCard>, StoreError> {
-        if clear.agent.is_some() || clear.asker.is_some() || clear.force || clear.reason.is_some() {
-            return Err(StoreError::Unavailable(
-                "targeted multi-wait clear is not supported by this store".into(),
-            ));
-        }
-        self.clear_waiting(ctx, item, clear.wait, pre).await
+        let _ = (ctx, item, clear, pre);
+        Err(StoreError::Unavailable(
+            "multi-wait clear is not supported by this store".into(),
+        ))
     }
     /// Brings the latest cleared wait of an item back as its active wait
     /// (feature `wait.reactivate`): the same `wait_id`, questions and asker,

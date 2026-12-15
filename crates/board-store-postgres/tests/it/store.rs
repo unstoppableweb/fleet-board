@@ -1831,6 +1831,13 @@ mod graph {
             let ask = keyed(&editor, "hg-wait", "set_waiting", 1)?;
             let set = run(eid, "set_waiting", at(a1), store.set_waiting(&ask, a1, wait()?, NONE)).await?;
             let wait_id = set.value.wait_id.ok_or("wait id")?;
+            let head = store.head().await?;
+            let requests = [
+                run(eid, "set_waiting", at(a1), store.set_waiting_with_replace(&editor, a1, wait()?, None, NONE)).await,
+                run(tid, "clear_waiting", at(a1), store.clear_waiting_with_options(&target, a1, board_store::ClearWaiting::default(), NONE)).await,
+            ];
+            assert_eq!(requests.map(|result| matches!(result, Err(StoreError::Unavailable(_)))), [true, true], "multi-wait method support");
+            assert_eq!(store.head().await?, head);
             assert!(run(eid, "set_waiting", at(a1), store.set_waiting(&ask, a1, wait()?, NONE)).await?.replayed);
             let read = store.get_wait_for_member(&ItemRef::Id(a1), None, eid).await?.wait.ok_or("wait")?;
             assert!(read.state == WaitState::Active && read.wait_id == wait_id, "{read:?}");
