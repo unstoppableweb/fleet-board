@@ -131,6 +131,35 @@ describe("task reference access and ordering", () => {
     refs.dispose();
   });
 
+  it("keeps the last hosted link through a 50 second refresh", async () => {
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    const { rpc, calls } = fakeRpc({ resolve_items: ({ refs }, call) => {
+      const answer = page((refs as string[]).includes(current) ? [row] : [], call);
+      return call <= 10 ? answer : new Promise((resolve) => setTimeout(() => resolve(answer), 5000));
+    } });
+    const refs = new TaskRefs(rpc, store, vi.fn());
+    refs.watch(Array.from({ length: 999 }, (_, index) => `one#${index + 1}`), vi.fn());
+    const changed = vi.fn();
+    refs.watch([current], changed);
+    for (let index = 0; index < 10; index++) await refs.flush();
+    expect(refs.get(current)).toBeDefined();
+    await vi.advanceTimersByTimeAsync(30_000);
+    refs.refresh();
+    for (let index = 0; index < 10; index++) {
+      const read = refs.flush();
+      await vi.advanceTimersByTimeAsync(5000);
+      await read;
+      expect(refs.get(current), "keep the link in the last batch").toBeDefined();
+    }
+    expect(calls).toHaveLength(20);
+    expect(changed).toHaveBeenCalledTimes(1);
+    refs.refresh();
+    await vi.advanceTimersByTimeAsync(90_000);
+    expect(refs.get(current)).toBeUndefined();
+    expect(changed).toHaveBeenCalledTimes(2);
+    refs.dispose();
+  });
+
   it("expires a hosted link while its refresh waits for another batch", async () => {
     vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
     let finish!: (value: unknown) => void;
@@ -143,7 +172,7 @@ describe("task reference access and ordering", () => {
     local.watch([current], vi.fn());
     await refs.flush();
     await local.flush();
-    await vi.advanceTimersByTimeAsync(44_999);
+    await vi.advanceTimersByTimeAsync(89_999);
     expect(refs.get(current)).toBeDefined();
     const other = vi.fn();
     refs.watch([alias], other);
@@ -213,6 +242,29 @@ describe("task reference access and ordering", () => {
     refs.dispose();
   });
 
+  it("assigns the link slots to the visible project tab", async () => {
+    const { rpc } = fakeRpc({ resolve_items: () => page([row], 10) });
+    const refs = new TaskRefs(rpc, store, vi.fn());
+    const initial = refs.watch([current], vi.fn());
+    await refs.flush();
+    const mount = (visible: boolean) => {
+      const pass = taskRefPass(parseMarkdown(`${current} `.repeat(200)), undefined, visible);
+      const links = pass.compose((ref) => refs.get(ref), undefined, refs.available);
+      const close = refs.watch(pass.refs, vi.fn(), links.size, pass.limited);
+      return { count: links.size, close };
+    };
+    const overview = mount(false);
+    const activity = mount(true);
+    expect(activity.count, "give the visible tab all link slots").toBe(200);
+    expect(overview.count).toBe(0);
+    expect(refs.available).toBe(0);
+    overview.close();
+    activity.close();
+    expect(mount(true).count).toBe(200);
+    initial();
+    refs.dispose();
+  });
+
   it("updates a mounted comment when the description returns link slots", async () => {
     const { rpc } = fakeRpc({ resolve_items: () => page([row], 10) });
     const refs = new TaskRefs(rpc, store, vi.fn());
@@ -232,6 +284,25 @@ describe("task reference access and ordering", () => {
     const updated = taskRefPass(parseMarkdown(current));
     expect(updated.compose((ref) => refs.get(ref), undefined, refs.available).size).toBe(1);
     close();
+    refs.dispose();
+  });
+
+  it("admits the next document after more than 4000 documents wait", async () => {
+    const { rpc, calls } = fakeRpc({ resolve_items: () => page([row], 10) });
+    const refs = new TaskRefs(rpc, store, vi.fn());
+    const release = refs.watch(["one#2000"], vi.fn());
+    refs.watch(Array.from({ length: 1999 }, (_, index) => `one#${index + 1}`), vi.fn());
+    for (let index = 0; index < 20; index++) await refs.flush();
+    const earlier = Array.from({ length: 4001 }, (_, index) => refs.watch([`two#${index + 1}`], () => {}));
+    const changed = vi.fn();
+    refs.watch([current], changed);
+    refs.watch([alias], vi.fn());
+    earlier.forEach((close) => close());
+    release();
+    await settle();
+    await refs.flush();
+    expect(calls[20]?.params.refs, "admit the next document in order").toEqual([current]);
+    expect(changed).toHaveBeenCalledTimes(1);
     refs.dispose();
   });
 

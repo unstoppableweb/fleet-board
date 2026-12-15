@@ -38,24 +38,20 @@ function rewrite(run: Inline[], replace: (part: Inline) => Inline[]): void {
 }
 
 function scan(run: Inline[], accept: (part: Leaf, match: RegExpExecArray) => void): void {
-  const pieces: string[] = [];
+  let joined = "";
   const offsets = new Map<Leaf, number>();
-  let offset = 0;
-  function collect(list: Inline[], eligible: boolean): void {
+  function collect(list: Inline[]): void {
     for (const part of list) {
-      if ("c" in part) collect(part.c, eligible && part.t !== "link" && part.t !== "unlinked");
+      if (part.t === "code" || part.t === "link" || part.t === "unlinked") joined += " ";
+      else if ("c" in part) collect(part.c);
       else {
-        if (eligible && part.t === "text" && !part.literal && part.v.includes("#")) offsets.set(part, offset);
-        const value = part.t === "mention" ? part.label ?? part.v : part.v;
-        pieces.push(value);
-        offset += value.length;
+        if (part.t === "text" && !part.literal && part.v.includes("#")) offsets.set(part, joined.length);
+        joined += part.t === "mention" ? part.label ?? part.v : part.v;
       }
     }
   }
-  collect(run, true);
-  if (!offsets.size) return;
-  const joined = pieces.join("");
-  let tokenEnd = 0;
+  collect(run);
+  const tokens = /\S+/g;
   let url = false;
   for (const [part, base] of offsets) {
     for (const match of part.v.matchAll(/[a-z0-9][a-z0-9-]{0,39}#([1-9][0-9]{0,15})/g)) {
@@ -64,23 +60,22 @@ function scan(run: Inline[], accept: (part: Leaf, match: RegExpExecArray) => voi
       if (!Number.isSafeInteger(Number(match[1])) ||
           (start && !/[\s\p{Ps}\p{Pi}"',;*~]$/u.test(joined.slice(Math.max(0, start - 2), start))) ||
           /^[\p{L}\p{N}\p{M}_#@]/u.test(joined.slice(end, end + 2))) continue;
-      if (start >= tokenEnd) {
-        let left = start;
-        while (left > 0 && !/\s/.test(joined.charAt(left - 1))) left--;
-        tokenEnd = end;
-        while (tokenEnd < joined.length && !/\s/.test(joined.charAt(tokenEnd))) tokenEnd++;
-        url = /[\\/=&]|\?\S|:\S|#(?:[^0-9]|$)/.test(joined.slice(left, tokenEnd));
+      while (start >= tokens.lastIndex) {
+        const token = tokens.exec(joined);
+        if (!token) return;
+        url = /[\\/=&]|\?\S|:\S|#(?:[^0-9]|$)/.test(token[0]);
       }
       if (!url) accept(part, match);
     }
   }
 }
 
-export function taskRefPass(blocks: Block[]) {
+export function taskRefPass<NodeType>(blocks: Block[], draw?: (chip: Chip) => NodeType, visible = true) {
   const refs = new Set<string>();
   const matches = new Map<Inline, RegExpExecArray[]>();
+  const chips = new Map<Inline, Chip>();
   let remaining = MAX_RENDER_NODES;
-  runs(blocks, (run) => scan(run, (part, match) => {
+  if (visible) runs(blocks, (run) => scan(run, (part, match) => {
     if (!remaining || (refs.size >= 50 && !refs.has(match[0]))) return;
     remaining--;
     refs.add(match[0]);
@@ -91,8 +86,16 @@ export function taskRefPass(blocks: Block[]) {
   return {
     refs: [...refs],
     limited: false,
+    left: MAX_RENDER_NODES,
+    used: 0,
+    replace(part: Leaf) {
+      const chip = chips.get(part);
+      if (!chip || this.left < CHIP_NODES || !draw) return;
+      this.left -= CHIP_NODES;
+      this.used++;
+      return draw(chip);
+    },
     compose(get: (ref: string) => Item | undefined, label?: (agent: AgentRef) => string, available = MAX_RENDER_NODES / CHIP_NODES) {
-      const chips = new Map<Inline, Chip>();
       const restore = new Map<Inline, Inline[]>();
       const pending: Array<() => void> = [];
       runs(blocks, (run) => rewrite(run, (part) => {

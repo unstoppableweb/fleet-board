@@ -1,10 +1,10 @@
 import { createMemo, createRoot, createSignal, onCleanup, type Accessor } from "solid-js";
 import { allowsBoardSelfJoin } from "../features";
 import { parseMarkdown, redactText } from "../markdown";
-import { blocksDom, MAX_RENDER_NODES, type MarkdownMentions } from "../markdownDom";
+import { blocksDom, type MarkdownMentions } from "../markdownDom";
 import { itemHash } from "../route";
 import { REFRESH_MS, TaskRefs } from "../store/taskRefs";
-import { CHIP_NODES, taskRefPass } from "../taskRefPass";
+import { taskRefPass } from "../taskRefPass";
 import { StaticChip } from "../ui/StaticChip";
 import { StatusGlyph } from "../ui/StatusGlyph";
 import type { TaskRefScope } from "./ItemPanel";
@@ -102,38 +102,43 @@ function keepFocus(previous: Node[] | undefined, nodes: Node[]): void {
 
 export function render(scope: TaskRefScope, text: string, mentions: MarkdownMentions | undefined, previous: Node[] | undefined): Node[] {
   const blocks = parseMarkdown(text, mentions?.spans, mentions?.label);
-  const pass = taskRefPass(blocks);
+  const project = scope.controller.store.card?.kind === "project";
+  const visible = !project || (previous?.[0] instanceof Element && previous[0].checkVisibility());
+  const pass = taskRefPass(blocks, (chip) => {
+    const { item, ref, title, text } = chip;
+    const board = item.board_id === scope.props.boardId && !scope.props.addressBoard ? item.board_slug : item.board_id;
+    const category = item.status_category;
+    const status = /^(backlog|queued|active|review|blocked|done|duplicate)$/.test(category)
+      ? category.charAt(0).toUpperCase() + category.slice(1) : "Unknown status";
+    const href = itemHash(board, item.kind, item.number);
+    const name = redactText(`${ref}, ${status}: ${title}`);
+    const link = (
+      <a class="md-ref-chip" href={href} aria-label={name}>
+        <StaticChip label={text} icon={() => <StatusGlyph category={category} />}>
+          <span class="md-ref-id">{ref}</span>{" "}<span>{title}</span>
+        </StaticChip>
+      </a>
+    ) as HTMLAnchorElement;
+    keys.set(link, chip.key);
+    return link;
+  }, visible);
   const store = pass.refs.length ? panel(scope) : undefined;
   const chips = store && pass.compose((ref) => store.get(ref), mentions?.label, store.available);
-  let used = 0;
-  const nodes = blocksDom<Node>(blocks, document, mentions, {
-    left: MAX_RENDER_NODES,
-    replace(inline, budget) {
-      const chip = chips?.get(inline);
-      if (!chip || budget.left < CHIP_NODES) return;
-      used++;
-      budget.left -= CHIP_NODES;
-      const { item, ref, title } = chip;
-      const board = item.board_id === scope.props.boardId && !scope.props.addressBoard ? item.board_slug : item.board_id;
-      const category = item.status_category;
-      const status = /^(backlog|queued|active|review|blocked|done|duplicate)$/.test(category)
-        ? category.charAt(0).toUpperCase() + category.slice(1) : "Unknown status";
-      const link = (
-        <a class="md-ref-chip" href={itemHash(board, item.kind, item.number)} aria-label={redactText(`${ref}, ${status}: ${title}`)}>
-          <StaticChip label={chip.text} icon={() => <StatusGlyph category={category} />}>
-            <span class="md-ref-id">{ref}</span>{" "}<span>{title}</span>
-          </StaticChip>
-        </a>
-      ) as HTMLAnchorElement;
-      keys.set(link, chip.key);
-      return link;
-    },
-  });
-  if (store) {
-    const [revision, update] = createSignal(0, { equals: false });
-    onCleanup(store.watch(pass.refs, () => update(0), used, pass.limited && used === chips?.size));
-    revision();
+  const nodes = blocksDom<Node>(blocks, document, mentions, pass);
+  const [revision, update] = createSignal(0, { equals: false });
+  const refresh = () => update(0);
+  if (store) onCleanup(store.watch(pass.refs, refresh, pass.used, pass.limited && pass.used === chips?.size));
+  const first = nodes[0];
+  if (project && first instanceof Element) {
+    const check = () => {
+      if (first.isConnected && first.checkVisibility() !== visible) refresh();
+    };
+    const observer = new ResizeObserver(() => requestAnimationFrame(check));
+    observer.observe(first);
+    if (visible) requestAnimationFrame(check);
+    onCleanup(() => observer.disconnect());
   }
+  revision();
   keepFocus(previous, nodes);
   return nodes;
 }

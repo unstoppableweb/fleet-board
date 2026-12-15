@@ -5,9 +5,8 @@ type Item = ResolvedRef["item"];
 type Listener = () => void;
 const READ_MS = 10_000;
 export const REFRESH_MS = 30_000;
-const HOSTED_FRESH_MS = 45_000;
+const HOSTED_FRESH_MS = 3 * REFRESH_MS;
 const MAX_ENTRIES = 2000;
-const MAX_WAITING_DOCUMENTS = 4000;
 const MAX_PANEL_CHIPS = 200;
 
 interface Entry {
@@ -15,7 +14,6 @@ interface Entry {
   listeners: Set<Listener>;
   item?: Item;
   until: number;
-  seq: number;
   minimum: number;
 }
 
@@ -44,7 +42,7 @@ export class TaskRefs {
 
   get(ref: string): Item | undefined {
     const entry = this.entries.get(ref);
-    if (entry?.item && entry.until > Date.now()) return entry.item;
+    if (entry && entry.until > Date.now()) return entry.item;
   }
 
   watch(refs: string[], changed: Listener, used = 0, limited = false): Listener {
@@ -56,7 +54,7 @@ export class TaskRefs {
         let entry = this.entries.get(ref);
         if (!entry) {
           if (this.entries.size >= MAX_ENTRIES) return true;
-          entry = { ref, listeners: new Set(), seq: -1, minimum: 0, until: Infinity };
+          entry = { ref, listeners: new Set(), minimum: 0, until: Infinity };
           this.entries.set(ref, entry);
           this.pending.add(entry);
         }
@@ -67,7 +65,7 @@ export class TaskRefs {
       if (!refs.length) this.waiting.delete(admit);
     };
     admit();
-    if (refs.length && this.waiting.size < MAX_WAITING_DOCUMENTS) this.waiting.add(admit);
+    if (refs.length) this.waiting.add(admit);
     this.schedule();
     return () => {
       this.available += used;
@@ -75,15 +73,13 @@ export class TaskRefs {
       this.waiting.delete(admit);
       for (const entry of active) entry.listeners.delete(changed);
       queueMicrotask(() => {
-        let freed = false;
         for (const entry of active) {
           if (entry.listeners.size || this.entries.get(entry.ref) !== entry) continue;
           this.entries.delete(entry.ref);
           this.pending.delete(entry);
           this.set(entry, undefined, new Set());
-          freed = true;
         }
-        if (freed) this.waiting.forEach((retry) => retry());
+        if (this.entries.size < MAX_ENTRIES) this.waiting.forEach((retry) => retry());
         this.schedule();
         if (used && this.available) {
           for (const notify of [...this.limited]) {
@@ -156,7 +152,7 @@ export class TaskRefs {
     const changed = new Set<Listener>();
     const candidates = reset || !id || arrival ? this.entries.values() : this.byId.get(id) ?? [];
     for (const entry of candidates) {
-      if (seq <= entry.seq || seq <= entry.minimum) continue;
+      if (seq <= entry.minimum) continue;
       if (!reset && id && entry.item?.id !== id) {
         if (entry.item || !arrival || (data?.item?.number && !entry.ref.endsWith(`#${data.item.number}`))) continue;
       }
@@ -218,13 +214,14 @@ export class TaskRefs {
     for (const [ref, entry] of affected) {
       if (this.entries.get(ref) !== entry) continue;
       const item = answers.get(ref);
-      const latest = item ? flight.events.get(item.id) ?? 0 : 0;
-      if (seq >= 0 && (flight.overflow || seq < Math.max(entry.minimum, entry.seq, latest))) {
-        entry.minimum = Math.max(entry.minimum, latest);
-        this.pending.add(entry);
-        continue;
+      if (seq >= 0) {
+        if (item) entry.minimum = Math.max(entry.minimum, flight.events.get(item.id) ?? 0);
+        if (flight.overflow || seq < entry.minimum) {
+          this.pending.add(entry);
+          continue;
+        }
+        entry.minimum = seq;
       }
-      if (seq >= 0) entry.seq = seq;
       this.set(entry, item, changed);
     }
     this.schedule();

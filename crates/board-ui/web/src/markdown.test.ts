@@ -156,26 +156,28 @@ const inline = (s: string): Inline[] => parseInline(s);
 // ---- URL rule ------------------------------------------------------------------
 
 describe("task reference redaction", () => {
-  function resolved(source: string, title: string, mentions?: MarkdownMentions, available?: number) {
+  function resolved(source: string, title: string, mentions?: MarkdownMentions, available?: number, left = MAX_RENDER_NODES) {
     const blocks = parseMarkdown(source, mentions?.spans, mentions?.label);
-    const pass = taskRefPass(blocks);
     const { doc, created } = fakeDocument();
-    const chips = pass.compose(() => ({
-      id: "tsk_one", board_id: "brd_board", board_slug: "web", number: 4, kind: "task", title, status_category: "done",
-    }), mentions?.label, available);
-    const nodes = blocksDom(blocks, doc, mentions, {
-      left: MAX_RENDER_NODES,
-      replace(inline, budget) {
-        const chip = chips.get(inline);
-        if (!chip) return;
-        budget.left -= CHIP_NODES;
-        const link = doc.createElement("a");
-        link.append(doc.createTextNode(chip.text));
-        return link;
-      },
+    const pass = taskRefPass<FakeNode>(blocks, (chip) => {
+      const link = doc.createElement("a");
+      link.append(doc.createTextNode(chip.text));
+      return link;
     });
+    pass.left = left;
+    pass.compose((ref) => ({
+      id: "tsk_one", board_id: "brd_board", board_slug: "web", number: Number(ref.split("#")[1]), kind: "task", title, status_category: "done",
+    }), mentions?.label, available);
+    const nodes = blocksDom(blocks, doc, mentions, pass);
     return { nodes, created, refs: pass.refs };
   }
+
+  it("ends a prose token at code and link boundaries", () => {
+    const source = "see web#4`/path`web#5 [a/b](https://example.org)web#6 web#7/path";
+    const { nodes, refs } = resolved(source, "Title");
+    expect(refs, "stop the URL scan at code and links").toEqual(["web#4", "web#5", "web#6"]);
+    expect(find(nodes, "a").map((link) => textOf([link]))).toEqual(["web#4 Title", "web#5 Title", "a/b", "web#6 Title"]);
+  });
 
   it("keeps hostile titles as text and leaves source links, escapes and mentions alone", () => {
     const source = "@bob [web#1](https://example.org) [web#2](javascript:bad) web\\#3 **web#4**";
@@ -230,6 +232,15 @@ describe("task reference redaction", () => {
     const { nodes } = resolved(source, "Title", undefined, 1);
     expect(nodes[0]?.children).toHaveLength(2);
     expect(nodes[0]?.children[1]?.text).toBe(source.slice(5));
+  });
+
+  it("links only the references that fit the node budget", () => {
+    const source = "web#4 web#5 web#6";
+    const { nodes } = resolved(source, "Title", undefined, 3, 1 + CHIP_NODES * 2 - 1);
+    expect(find(nodes, "a").map((link) => textOf([link])), "apply the node budget to each link").toEqual(["web#4 Title"]);
+    expect(textOf(nodes)).toBe("web#4 Title web#5 web#6");
+    const exact = resolved(source, "Title", undefined, 3, 1 + CHIP_NODES);
+    expect(textOf(exact.nodes)).toBe("web#4 Title web#5 web#6");
   });
 
   it("bounds the DOM even when the same reference repeats", () => {
