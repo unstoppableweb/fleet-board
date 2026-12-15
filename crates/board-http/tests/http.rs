@@ -8040,6 +8040,81 @@ async fn hosted_mcp_inbox_wait_match_refuses_a_move_of_its_item_before_the_item_
     Ok(())
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_mcp_inbox_wait_stream_match_ignores_an_unrelated_move_that_commits_first()
+-> TestResult {
+    let (h, gate, token) = start_hosted_guard().await?;
+    let list = json!({"method":"list_inbox","params":{}});
+    let after = h.rpc_as(true, Some(&token), list).await?.1["result"]["cursor"].clone();
+    let item = h
+        .fixture_rpc("get_item", json!({"item":"granted#1"}))
+        .await?["result"]["item"]["id"]
+        .clone();
+    let wait = mcp_call(
+        1,
+        "board_inbox_wait",
+        &json!({"after":after,"about":"granted#1","timeout_secs":5}),
+    );
+    // Two messages are in the stream before it reads: the first does not
+    // match, and the second is buffered when the wait reads for it.
+    let (reading, release) = gate.hold_next_stream_read();
+    let changing = async {
+        tokio::time::timeout(Duration::from_secs(10), reading).await??;
+        let (buffered, release_buffered) = gate.hold_next_stream_read();
+        let plain = json!({"recipients":["event-reader"],"body":"plain"});
+        h.fixture_rpc("send_message", plain).await?;
+        let about = json!({"recipients":["event-reader"],"body":"about","about":"granted#1"});
+        h.fixture_rpc("send_message", about).await?;
+        let _ = release.send(());
+        // An unrelated move commits while the second message is ready.
+        tokio::time::timeout(Duration::from_secs(10), buffered).await??;
+        let task = json!({"kind":"task","board":"granted","title":"Unrelated"});
+        let other = h.fixture_rpc("create_item", task).await?["result"]["item"]["id"].clone();
+        let moved = json!({"item":other,"to_board":"other"});
+        h.fixture_rpc("move_item_board", moved).await?;
+        let _ = release_buffered.send(());
+        TestResult::Ok(())
+    };
+    let (reply, ()) = tokio::try_join!(h.mcp(true, Some(&token), &wait), changing)?;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    assert_eq!(reply.tool_ok()["matched"], true, "{}", reply.body);
+    assert_eq!(
+        reply.tool_ok()["message"]["ref"]["item"],
+        item,
+        "{}",
+        reply.body
+    );
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_mcp_inbox_wait_stream_match_after_an_idle_wait_past_the_reply_budget() -> TestResult
+{
+    let (h, gate, token) = start_hosted_guard().await?;
+    let list = json!({"method":"list_inbox","params":{}});
+    let after = h.rpc_as(true, Some(&token), list).await?.1["result"]["cursor"].clone();
+    let wait = mcp_call(
+        1,
+        "board_inbox_wait",
+        &json!({"after":after,"timeout_secs":30}),
+    );
+    // The wait registered its watches and reads the stream. The message
+    // arrives after the five second reply budget of a decision has passed.
+    let (reading, release) = gate.hold_next_stream_read();
+    let delivering = async {
+        tokio::time::timeout(Duration::from_secs(10), reading).await??;
+        let _ = release.send(());
+        tokio::time::sleep(Duration::from_millis(5500)).await;
+        let sent = json!({"recipients":["event-reader"],"body":"late","about":"granted#1"});
+        h.fixture_rpc("send_message", sent).await?;
+        TestResult::Ok(())
+    };
+    let (reply, ()) = tokio::try_join!(h.mcp(true, Some(&token), &wait), delivering)?;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    assert_eq!(reply.tool_ok()["matched"], true, "{}", reply.body);
+    h.finish().await
+}
+
 #[test]
 fn hosted_mcp_wait_restart_clears_the_item_delete_flag() {
     assert!(board_http::test_support::mcp_restart_clears_item_deletes());
@@ -8529,7 +8604,7 @@ async fn hosted_write_with_a_cross_board_dependency_ends_with_that_grant() -> Te
 async fn hosted_upload_by_key_reserves_the_item_that_it_commits_to() -> TestResult {
     let (h, gate, token) = start_hosted_guard().await?;
     let keyed = |title: &str| json!({"kind":"task","board":"granted","title":title,"key":"k"});
-    h.fixture_rpc("create_item", keyed("Old")).await?;
+    let old = h.fixture_rpc("create_item", keyed("Old")).await?["result"]["item"]["id"].clone();
     let (before, proceed) = gate.hold_next_before_dispatch();
     let (admitted, commit) = h.hold_next_upload_admitted();
     let wait = Duration::from_secs(10);
@@ -8537,15 +8612,10 @@ async fn hosted_upload_by_key_reserves_the_item_that_it_commits_to() -> TestResu
         // The key names another item after the request is admitted and
         // before it commits; later changes fill the watch's 64 keys.
         tokio::time::timeout(wait, before).await??;
-        h.fixture_rpc("delete_item", json!({"item":"granted/k"}))
-            .await?;
+        h.fixture_rpc("delete_item", json!({"item":old})).await?;
         let new = h.fixture_rpc("create_item", keyed("New")).await?["result"]["item"]["id"].clone();
-        // The upload runs alone between these two counts: its reference
-        // resolves one time, to the item that the key names.
-        let resolutions = board_store_sqlite::test_support::item_resolutions(&h.sqlite);
         let _ = proceed.send(());
         tokio::time::timeout(wait, admitted).await??;
-        let resolved = board_store_sqlite::test_support::item_resolutions(&h.sqlite) - resolutions;
         for _ in 0..64 {
             let task = json!({"kind":"task","board":"granted","title":"Other"});
             let item = h.fixture_rpc("create_item", task).await?["result"]["item"]["id"].clone();
@@ -8554,12 +8624,16 @@ async fn hosted_upload_by_key_reserves_the_item_that_it_commits_to() -> TestResu
         commit
             .send(())
             .map_err(|()| "upload stopped before commit")?;
-        TestResult::Ok((new, resolved))
+        TestResult::Ok(new)
     };
     let (response, driven) = tokio::join!(h.fixture_upload(&token, "granted/k", "x.txt"), drive);
-    let (new, resolved) = driven?;
+    let new = driven?;
     let response = response?;
     assert_eq!(response.status(), StatusCode::OK);
+    // Both lookups of the store count: the request resolves its reference
+    // one time, from the request to its reply.
+    let reference = "granted/k".parse::<board_core::ItemRef>()?;
+    let resolved = board_store_sqlite::test_support::item_resolutions(&h.sqlite, &reference);
     assert_eq!(resolved, 1);
     let body: Value = serde_json::from_slice(&response.into_body().collect().await?.to_bytes())?;
     let uploaded = &body["result"]["attachment"];

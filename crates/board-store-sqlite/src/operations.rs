@@ -4528,7 +4528,7 @@ impl Store for SqliteStore {
     }
     async fn resolve_item(&self, r: &ItemRef) -> Result<ItemId> {
         #[cfg(feature = "test-support")]
-        self.commit_probe.item_resolution();
+        self.commit_probe.item_resolution(r);
         let r = r.clone();
         if let Some(member) = board_store::write_scope::agent() {
             let reference = r.clone();
@@ -4541,6 +4541,8 @@ impl Store for SqliteStore {
         self.read(move |c, _| queries::item(c, &r)).await
     }
     async fn resolve_item_for_member(&self, r: &ItemRef, member: AgentId) -> Result<ItemId> {
+        #[cfg(feature = "test-support")]
+        self.commit_probe.item_resolution(r);
         let r = r.clone();
         self.read(move |conn, _| queries::hosted_item(conn, &r, member))
             .await
