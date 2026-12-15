@@ -324,6 +324,10 @@ pub struct MessageSummary {
     /// Resolved structured answers on a wait-answer notice.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answers: Option<Vec<ResolvedWaitAnswer>>,
+    /// Set by inbox scoping when the generated text of the message must be
+    /// hidden though its item reference stays. Never on the wire.
+    #[serde(skip)]
+    pub text_hidden: bool,
 }
 
 impl From<&Message> for MessageSummary {
@@ -340,6 +344,7 @@ impl From<&Message> for MessageSummary {
             created_at: message.created_at,
             read_at: message.read_at,
             answers: message.answers.clone(),
+            text_hidden: false,
         }
     }
 }

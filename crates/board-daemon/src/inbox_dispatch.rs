@@ -162,7 +162,8 @@ fn write_scoped(rows: Vec<&mut Value>, scoped: Vec<MessageSummary>) -> Result<()
             row.insert("subject".into(), encode(&subject)?);
         }
         row.remove("ref");
-        let hidden = message.reference.as_ref().is_none_or(|r| r.item.is_none());
+        let hidden =
+            message.text_hidden || message.reference.as_ref().is_none_or(|r| r.item.is_none());
         if let Some(reference) = message.reference {
             row.insert("ref".into(), encode(&reference)?);
         }

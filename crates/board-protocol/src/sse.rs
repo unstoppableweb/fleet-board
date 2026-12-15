@@ -321,6 +321,7 @@ mod tests {
                         created_at: Timestamp(123),
                         read_at: None,
                         answers: None,
+                        text_hidden: false,
                     },
                 },
             },

@@ -1209,9 +1209,21 @@ async fn hosted_inbox_recorded_board_scope(s: &dyn Store, recorded: RecordedBoar
         s.remove_member(&admin(), board, AgentLookup::Id(reader), false)
             .await?;
     }
-    for row in [&moves[0], &marks[0], &ordinary] {
+    for row in [&moves[0], &marks[0]] {
         let scoped = s.scope_inbox_items(reader, vec![row.clone()]).await?;
         assert!(hidden(&scoped[0]), "{scoped:?}");
     }
+    // The task is readable on its current board: the ordinary notice keeps
+    // that reference and loses only its generated text.
+    let scoped = s.scope_inbox_items(reader, vec![ordinary]).await?;
+    let reference = scoped[0].reference.as_ref();
+    assert_eq!(reference.and_then(|r| r.item), Some(moving), "{scoped:?}");
+    let board = reference.and_then(|r| r.board);
+    assert!(
+        board.is_some_and(|b| !recorded.left.contains(&b)),
+        "{scoped:?}"
+    );
+    assert!(scoped[0].subject.is_none(), "{scoped:?}");
+    assert!(scoped[0].text_hidden, "{scoped:?}");
     Ok(())
 }

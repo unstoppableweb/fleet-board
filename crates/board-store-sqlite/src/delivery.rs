@@ -468,10 +468,12 @@ fn scope_item_names_checked(
 /// reference when `member` holds a grant on the item's current board. A
 /// duplicate or move notice must also name only tasks and boards that
 /// `member` can read, by the event at its `ref.seq`; a missing event hides
-/// the notice. A notice that is not a direct message is hidden too when the
-/// board that it stored is unreadable. Otherwise both references and the
-/// copied answers are cleared, and so is the subject of a message that is not
-/// a direct message, because the board built that subject from the item.
+/// the notice. When the board that a notice (not a direct message) stored is
+/// unreadable, a duplicate or move notice is hidden; any other notice about a
+/// readable task keeps its references, has no subject and no answers, and
+/// sets `text_hidden`. A hidden message has no references and no copied
+/// answers. A hidden message that is not a direct message has no subject;
+/// the board builds that subject from the item.
 pub(crate) fn scope_inbox_names(
     conn: &Connection,
     messages: &mut [board_core::MessageSummary],
@@ -488,14 +490,21 @@ pub(crate) fn scope_inbox_names(
         };
         let current = item_readable(conn, &mut readable, item, member)?;
         let mut visible = current.is_some();
-        // The text of a notice can name the board that it stored.
+        let recorded = matches!(message.topic, Some(Topic::Duplicate | Topic::Board));
+        // The text of a notice can name the board that it stored. A readable
+        // task keeps its reference; only the generated text is hidden.
         if visible
             && message.kind != MessageKind::Direct
             && let Some(stored) = reference.board
+            && !db::is_board_member(conn, stored, member)?
         {
-            visible = db::is_board_member(conn, stored, member)?;
+            if recorded {
+                visible = false;
+            } else {
+                message.text_hidden = true;
+            }
         }
-        if visible && matches!(message.topic, Some(Topic::Duplicate | Topic::Board)) {
+        if visible && recorded {
             visible = match reference.seq {
                 None => false,
                 Some(seq) if events.contains_key(&seq) => events[&seq],
@@ -508,6 +517,10 @@ pub(crate) fn scope_inbox_names(
         }
         if let Some(board) = current.filter(|_| visible) {
             reference.board = Some(board);
+            if message.text_hidden {
+                message.subject = None;
+                message.answers = None;
+            }
         } else {
             reference.item = None;
             reference.board = None;
