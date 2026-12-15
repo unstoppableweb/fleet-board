@@ -2343,13 +2343,24 @@ pub async fn wait_identity_contract(store: Arc<dyn Store>) -> Result {
         counterpart_hidden: false,
     });
     assert_eq!(notices.len(), 2);
-    for (agent, wait, subject) in [
-        (target, first_wait, "No longer waiting on you"),
-        (other, second_wait, "Waiting on you"),
+    let requested = format!("Waiting on you (from @{})", event.actor_name);
+    for (agent, wait, topic, subject) in [
+        (
+            target,
+            first_wait,
+            board_core::Topic::WaitingOn,
+            "No longer waiting on you",
+        ),
+        (
+            other,
+            second_wait,
+            board_core::Topic::WaitRequested,
+            requested.as_str(),
+        ),
     ] {
         assert!(notices.iter().any(|notice| notice.recipient == agent
             && notice.reference.wait == Some(wait)
-            && notice.topic == board_core::Topic::WaitingOn
+            && notice.topic == topic
             && notice.subject.as_str().ends_with(subject)));
     }
     // A clear of the replaced wait is refused and writes nothing.

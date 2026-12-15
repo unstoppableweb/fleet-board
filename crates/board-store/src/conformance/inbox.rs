@@ -2359,9 +2359,12 @@ pub async fn waiting_on_contract(store: Arc<dyn Store>) -> CaseResult {
         );
     }
     assert_eq!(
+        unread_topic_count(store.as_ref(), target_id, Topic::WaitRequested).await?,
+        1
+    );
+    assert_eq!(
         unread_topic_count(store.as_ref(), target_id, Topic::WaitingOn).await?,
-        2,
-        "the previous target gets the set and a no-longer-waiting notice"
+        1
     );
     let previous_target_notice = store
         .list_inbox(
@@ -2403,7 +2406,7 @@ pub async fn waiting_on_contract(store: Arc<dyn Store>) -> CaseResult {
             .contains(next_question.as_str())
     );
     assert_eq!(
-        unread_topic_count(store.as_ref(), replacement_target_id, Topic::WaitingOn).await?,
+        unread_topic_count(store.as_ref(), replacement_target_id, Topic::WaitRequested).await?,
         1,
         "the new waited-on agent gets the re-ask"
     );
