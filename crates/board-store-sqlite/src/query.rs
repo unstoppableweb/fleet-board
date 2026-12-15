@@ -408,13 +408,16 @@ fn condition_sql(condition: &ResolvedCondition, compile: Compile, sql: &mut Sql)
             single("items.created_by", op, strings(ids), condition, sql)
         }
         (FilterField::WaitingOn, ResolvedValues::Agents(ids)) => {
-            waiting_set(op, strings(ids), condition, sql)
+            single("items.waiting_on", op, strings(ids), condition, sql)
         }
-        (FilterField::WaitingOn, ResolvedValues::None) => waiting_set(op, none, condition, sql),
-        (FilterField::Owner | FilterField::Creator, ResolvedValues::None) => {
+        (
+            FilterField::Owner | FilterField::Creator | FilterField::WaitingOn,
+            ResolvedValues::None,
+        ) => {
             let column = match condition.field {
                 FilterField::Owner => "items.owner",
-                _ => "items.created_by",
+                FilterField::Creator => "items.created_by",
+                _ => "items.waiting_on",
             };
             single(column, op, none, condition, sql)
         }
@@ -723,36 +726,6 @@ fn condition_sql(condition: &ResolvedCondition, compile: Compile, sql: &mut Sql)
     }
 }
 
-fn waiting_set(
-    op: FilterOp,
-    values: impl IntoIterator<Item = String>,
-    condition: &ResolvedCondition,
-    sql: &mut Sql,
-) -> Result<()> {
-    match op {
-        FilterOp::Is | FilterOp::AnyOf => match sql.list(values) {
-            Some(list) => sql.push(&format!(
-                "EXISTS(SELECT 1 FROM item_waits w WHERE w.item_id=items.id AND w.state='active' AND w.agent_id IN {list})"
-            )),
-            None => sql.push("0"),
-        },
-        FilterOp::IsNot | FilterOp::NoneOf => match sql.list(values) {
-            Some(list) => sql.push(&format!(
-                "NOT EXISTS(SELECT 1 FROM item_waits w WHERE w.item_id=items.id AND w.state='active' AND w.agent_id IN {list})"
-            )),
-            None => sql.push("1"),
-        },
-        FilterOp::Empty => {
-            sql.push("NOT EXISTS(SELECT 1 FROM item_waits w WHERE w.item_id=items.id AND w.state='active')");
-        }
-        FilterOp::NotEmpty => {
-            sql.push("EXISTS(SELECT 1 FROM item_waits w WHERE w.item_id=items.id AND w.state='active')");
-        }
-        _ => return Err(unsupported(condition)),
-    }
-    Ok(())
-}
-
 /// Pull-request membership: `matches` are the bound alternatives.
 fn pull_requests(
     matches: &[&str],
@@ -804,7 +777,7 @@ const fn column(compare: &'static str, select: &'static str, desc: bool, text: b
 }
 
 /// The key of a keyed order, ending with the item id.
-fn key_columns(order: QueryOrder, driver: Option<&Driver>) -> Option<Vec<KeyColumn>> {
+fn key_columns(order: QueryOrder) -> Option<Vec<KeyColumn>> {
     let (main, direction) = match order {
         QueryOrder::Rank | QueryOrder::Unified => return None,
         QueryOrder::Priority(d) => ("items.priority", d),
@@ -815,17 +788,9 @@ fn key_columns(order: QueryOrder, driver: Option<&Driver>) -> Option<Vec<KeyColu
         QueryOrder::Completed(d) => ("items.completed_at", d),
         QueryOrder::Estimate(d) => ("items.estimate", d),
         QueryOrder::Due(d) => ("items.due", d),
-        QueryOrder::Waiting(d) => match driver {
-            Some(Driver::Merge { .. }) => {
-                let desc = d == Direction::Desc;
-                return Some(vec![
-                    column("w.since", "w.since", desc, false),
-                    column("w.item_id", "w.item_id", desc, true),
-                ]);
-            }
-            Some(Driver::Waits(_)) => ("small.wait_since", d),
-            _ => return None,
-        },
+        // Every card of this order has a wait (`needs_waiting_on`), so
+        // `waiting_since` is never NULL here.
+        QueryOrder::Waiting(d) => ("items.waiting_since", d),
     };
     let desc = direction == Direction::Desc;
     let id = column("items.id", "items.id", desc, true);
@@ -954,7 +919,7 @@ pub(crate) fn cards(
     small_set_cap: usize,
 ) -> Result<CardPage> {
     let driver = page_driver(conn, query, small_set_cap, deadline)?;
-    let (mut items, next) = match (key_columns(query.order, driver.as_ref()), &driver) {
+    let (mut items, next) = match (key_columns(query.order), &driver) {
         (Some(keys), _) => keyed(conn, query, boards, &keys, page, deadline, driver.as_ref()),
         (None, Some(driver)) => small_segments(conn, query, boards, page, deadline, driver),
         (None, None) => segments(conn, query, boards, page, deadline),
@@ -1000,6 +965,22 @@ fn page_driver(
 fn above_cap_driver(query: &FilterQuery) -> Option<Driver> {
     if !query.order.needs_waiting_on() {
         return None;
+    }
+    let one_agent = query.filter.all.iter().any(|term| {
+        matches!(
+            term,
+            ResolvedTerm::Condition(board_core::filter::ResolvedCondition {
+                field: FilterField::WaitingOn,
+                op: FilterOp::Is | FilterOp::AnyOf,
+                values: ResolvedValues::Agents(ids),
+                ..
+            }) if ids.len() == 1
+        )
+    });
+    if one_agent {
+        return Some(Driver::Seek {
+            index: "items_waiting_since",
+        });
     }
     Driver::merge(query)
 }
@@ -1149,8 +1130,8 @@ impl Range<'_> {
         want: usize,
     ) -> Result<Vec<KeyedRow>> {
         let step = match self.driver {
-            Some(Driver::Column { .. } | Driver::Labels(_) | Driver::Waits(_)) => Step::SmallSet,
-            Some(Driver::Merge { .. }) | None => step,
+            Some(Driver::Column { .. } | Driver::Labels(_)) => Step::SmallSet,
+            Some(Driver::Seek { .. } | Driver::Merge { .. }) | None => step,
         };
         if let Some(Driver::Merge { agents }) = self.driver {
             // Each read is merged into the page at once, so the page keeps
@@ -1219,19 +1200,8 @@ impl Range<'_> {
             &mut sql,
         )?;
         if let Some(agent) = agent {
-            sql.push(" AND w.state='active' AND w.agent_id=?");
+            sql.push(" AND items.waiting_on=?");
             sql.bind(agent.to_owned());
-            sql.push(" AND NOT EXISTS(SELECT 1 FROM item_waits w2 INDEXED BY item_waits_active_item WHERE w2.item_id=w.item_id AND w2.state='active'");
-            if let Some(Driver::Merge { agents }) = self.driver
-                && agents.len() > 1
-            {
-                if let Some(list) = sql.list(agents.iter().cloned()) {
-                    sql.push(&format!(" AND w2.agent_id IN {list}"));
-                }
-            } else {
-                sql.push(" AND w2.agent_id=w.agent_id");
-            }
-            sql.push(" AND (w2.since<w.since OR (w2.since=w.since AND w2.wait_id<w.wait_id)))");
         }
         sql.push(predicate);
         if let Some(after) = after {
@@ -1270,7 +1240,7 @@ pub(crate) fn keyed_page_plan(
     };
     let deadline = Deadline::start(std::time::Duration::from_secs(60), None);
     let driver = page_driver(conn, query, small_set_cap, &deadline)?;
-    let keys = key_columns(query.order, driver.as_ref())
+    let keys = key_columns(query.order)
         .ok_or_else(|| StoreError::Invalid("a keyed order is needed".into()))?;
     let range = Range {
         conn,
@@ -1877,7 +1847,11 @@ fn waiting_term(query: &FilterQuery) -> Option<(usize, Vec<String>)> {
 /// binds its one agent).
 fn implied_term(query: &FilterQuery, driver: Option<&Driver>) -> Option<usize> {
     let values = match driver {
-        Some(Driver::Waits(values)) => values,
+        Some(Driver::Column {
+            index: "items_waiting_on",
+            values,
+            ..
+        }) => values,
         Some(Driver::Merge { agents }) => agents,
         _ => return None,
     };
@@ -1901,12 +1875,18 @@ enum Driver {
     /// `item_labels_label (label_id, item_id)`: the items with one of these
     /// labels or more. The read reads an item with two of them one time.
     Labels(Vec<String>),
-    /// `item_waits_active_agent_since (agent_id, since, item_id, wait_id)`:
-    /// active waits on one of these agents.
-    Waits(Vec<String>),
-    /// `item_waits_active_agent_since` for each of these agents (sorted, no
-    /// duplicate): reads at most `limit + 1` waits per agent in key order from
-    /// its token and merges them without sorting.
+    /// One index of `items`, which the statement's own conditions select
+    /// and order: `items_waiting_since (waiting_on, waiting_since, id)` for
+    /// the waiting order of one agent (migration `0041`). The page reads
+    /// that agent's waits in the order's key, seeks to its token and sorts
+    /// nothing. It is never a small-set candidate.
+    Seek { index: &'static str },
+    /// `items_waiting_since` for each of these agents (sorted, no duplicate):
+    /// the waiting order of several agents, or of an OR group of `waiting:`
+    /// conditions. The page reads at most `limit + 1` waits of each agent in
+    /// the order's key from its token, one read per agent, and merges them
+    /// ([`merge`]). It never sorts all their waits. It is never a small-set
+    /// candidate.
     Merge { agents: Vec<String> },
 }
 
@@ -1916,10 +1896,8 @@ impl Driver {
     /// `FROM` clause.
     fn extra_bound(&self) -> usize {
         match self {
-            Self::Column { values, .. } | Self::Labels(values) | Self::Waits(values) => {
-                values.len()
-            }
-            Self::Merge { .. } => 0,
+            Self::Column { values, .. } | Self::Labels(values) => values.len(),
+            Self::Seek { .. } | Self::Merge { .. } => 0,
         }
     }
 
@@ -1974,11 +1952,15 @@ impl Driver {
                         strings(ids).collect(),
                     ));
                 }
+                // `items_waiting_on` is a partial index (`waiting_on IS NOT
+                // NULL`): `waiting_on IN (…)` implies that condition, so the
+                // probe and the small set can use it.
                 (FilterField::WaitingOn, ResolvedValues::Agents(ids)) if listed => {
-                    let values: Vec<String> = strings(ids).collect();
-                    if !values.is_empty() {
-                        candidates.push(Self::Waits(values));
-                    }
+                    candidates.extend(column(
+                        "items_waiting_on",
+                        "waiting_on",
+                        strings(ids).collect(),
+                    ));
                 }
                 (FilterField::Parent, ResolvedValues::Items(ids)) if listed => {
                     candidates.extend(column("items_parent", "parent_id", strings(ids).collect()));
@@ -2016,21 +1998,14 @@ impl Driver {
     /// them.
     fn count(&self, conn: &Connection, want: usize) -> Result<usize> {
         let mut sql = Sql::default();
-        let (index, table, column, extra_where, values) = match self {
+        let (index, table, column, values) = match self {
             Self::Column {
                 index,
                 column,
                 values,
-            } => (*index, "items", *column, "", values),
-            Self::Labels(values) => ("item_labels_label", "item_labels", "label_id", "", values),
-            Self::Waits(values) => (
-                "item_waits_active_agent_since",
-                "item_waits",
-                "agent_id",
-                "state='active' AND ",
-                values,
-            ),
-            Self::Merge { .. } => {
+            } => (*index, "items", *column, values),
+            Self::Labels(values) => ("item_labels_label", "item_labels", "label_id", values),
+            Self::Seek { .. } | Self::Merge { .. } => {
                 return Err(StoreError::Internal(
                     "a seek is not a small-set candidate".into(),
                 ));
@@ -2040,7 +2015,7 @@ impl Driver {
             .list(values.iter().cloned())
             .ok_or_else(|| StoreError::Internal("a small-set driver has no value".into()))?;
         sql.push(&format!(
-            "SELECT count(*) FROM (SELECT 1 FROM {table} INDEXED BY {index} WHERE {extra_where}{column} IN {list} LIMIT ?)"
+            "SELECT count(*) FROM (SELECT 1 FROM {table} INDEXED BY {index} WHERE {column} IN {list} LIMIT ?)"
         ));
         sql.bind(i64::try_from(want).unwrap_or(i64::MAX));
         check_bound(&sql)?;
@@ -2079,19 +2054,8 @@ impl Driver {
                      WHERE label_id IN {list}) small CROSS JOIN items ON items.id=small.item_id"
                 ));
             }
-            Self::Waits(values) => {
-                let list = sql.list(values.iter().cloned()).unwrap_or_default();
-                sql.push(&format!(
-                    " FROM (SELECT item_id,MIN(since) AS wait_since \
-                     FROM item_waits INDEXED BY item_waits_active_agent_since \
-                     WHERE state='active' AND agent_id IN {list} GROUP BY item_id) small \
-                     CROSS JOIN items ON items.id=small.item_id"
-                ));
-            }
-            Self::Merge { .. } => sql.push(
-                " FROM item_waits w INDEXED BY item_waits_active_agent_since \
-                 CROSS JOIN items ON items.id=w.item_id",
-            ),
+            Self::Seek { index } => sql.push(&format!(" FROM items INDEXED BY {index}")),
+            Self::Merge { .. } => sql.push(" FROM items INDEXED BY items_waiting_since"),
         }
     }
 }
@@ -2179,9 +2143,6 @@ fn small_set(
 ) -> Result<Option<Driver>> {
     let fitting = Driver::candidates(query)
         .into_iter()
-        .filter(|driver| {
-            !query.order.needs_waiting_on() || implied_term(query, Some(driver)).is_some()
-        })
         .filter(|driver| small_set_fits(query, driver));
     for driver in fitting.take(board_core::limits::QUERY_SMALL_SET_PROBES) {
         deadline.check(Step::SmallSetProbe, conn)?;
