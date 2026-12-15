@@ -201,33 +201,27 @@ async fn waiting_order_pages_read_the_waiting_index()
                 for after in [None, Some(token.clone())] {
                     let later = after.is_some();
                     let plan = keyed_page_plan(&conn, &query, cap, after)?;
-                    let searches = |index: &str, line: &String| {
-                        [
-                            format!("SEARCH items USING INDEX {index} (waiting_on=?"),
-                            format!("SEARCH items USING COVERING INDEX {index} (waiting_on=?"),
-                        ]
-                        .iter()
-                        .any(|start| line.starts_with(start.as_str()))
+                    let uses_waits_index = |line: &String| {
+                        line.contains(
+                            "USING COVERING INDEX item_waits_active_agent_since (agent_id=?",
+                        ) || line.contains("USING INDEX item_waits_active_agent_since (agent_id=?")
                     };
-                    let seeks = plan
-                        .iter()
-                        .any(|line| searches("items_waiting_since", line));
-                    let small = plan.iter().any(|line| searches("items_waiting_on", line));
+                    let is_small = plan.iter().any(|line| {
+                        line.starts_with("CO-ROUTINE small")
+                            || line.starts_with("MATERIALIZE small")
+                    });
+                    let seeks = !is_small && plan.iter().any(uses_waits_index);
+                    let small = is_small && plan.iter().any(uses_waits_index);
                     let reads_other = |line: &&String| {
                         line.starts_with("SCAN items")
                             || (line.starts_with("SEARCH items USING")
-                                && !line.contains("items_waiting_on")
-                                && !line.contains("items_waiting_since")
+                                && !line.contains("sqlite_autoindex_items_1")
                                 && !line.contains("INTEGER PRIMARY KEY"))
                     };
-                    // Each shape reads exactly its expected driver: the
-                    // small set below the cap when it has one, else a seek.
                     let expect_small = cap > 0 && small_below_cap;
-                    // A later page that seeks starts at its token: the
-                    // index range holds the token, not only the agent.
                     let from_token = plan
                         .iter()
-                        .any(|line| line.contains("(waiting_on=? AND (waiting_since,id)"));
+                        .any(|line| line.contains("(agent_id=? AND (since,item_id)"));
                     if seeks == expect_small
                         || small != expect_small
                         || (seeks && later && !from_token)
@@ -287,11 +281,12 @@ async fn waiting_order_merge_lists_what_the_sorted_read_lists()
             let page = store
                 .query_items(query.clone(), PageRequest { limit: 4, after })
                 .await?;
-            listed.extend(
-                page.items
-                    .iter()
-                    .map(|card| (card.waiting_since.map(|at| at.0), card.id.to_string())),
-            );
+            listed.extend(page.items.iter().map(|card| {
+                (
+                    card.waits.last().map(|wait| wait.since.0),
+                    card.id.to_string(),
+                )
+            }));
             match page.next {
                 Some(next) => after = Some(next),
                 None => return Ok(listed),
@@ -322,8 +317,11 @@ async fn waiting_order_merge_lists_what_the_sorted_read_lists()
         .value
         .board;
     let mut catalog = Catalog::new(None, Timestamp(1_000));
+    catalog
+        .agents
+        .insert("@writer".into(), actor.id().ok_or("missing actor")?);
     let mut agents = Vec::new();
-    for (n, name) in ["a", "b", "c"].into_iter().enumerate() {
+    for (n, name) in ["a", "b", "c", "d"].into_iter().enumerate() {
         let agent = store
             .register_agent(
                 &admin,
@@ -347,18 +345,31 @@ async fn waiting_order_merge_lists_what_the_sorted_read_lists()
     // 33 waits, 11 per agent; four waits share each time, across agents.
     // Five more tasks wait on no one.
     for n in 0..38_i64 {
+        let mut task = crate::backend::task_input(board.id, &format!("merge {n}"))?;
+        task.owner = actor.id();
         let item = store
-            .create_item(
-                &ctx(10 + n),
-                crate::backend::task_input(board.id, &format!("merge {n}"))?,
-                None,
-            )
+            .create_item(&ctx(10 + n), task, None)
             .await?
             .value
             .item;
+        if n == 32 {
+            store
+                .set_waiting_with_replace(
+                    &ctx(90),
+                    item.id,
+                    board_core::SetWaiting {
+                        agent: agents[3],
+                        question: board_core::WaitingQuestion::parse("other?")?,
+                        questions: None,
+                    },
+                    None,
+                    board_core::input::Precondition::default(),
+                )
+                .await?;
+        }
         if n < 33 {
             store
-                .set_waiting(
+                .set_waiting_with_replace(
                     &ctx(200 + n / 4),
                     item.id,
                     board_core::SetWaiting {
@@ -366,6 +377,7 @@ async fn waiting_order_merge_lists_what_the_sorted_read_lists()
                         question: board_core::WaitingQuestion::parse("ready?")?,
                         questions: None,
                     },
+                    None,
                     board_core::input::Precondition::default(),
                 )
                 .await?;
@@ -377,6 +389,7 @@ async fn waiting_order_merge_lists_what_the_sorted_read_lists()
     for (text, reference) in [
         ("waiting:@a,@b", "waiting:@a,@b"),
         ("waiting:@b,@c", "waiting:@b,@c"),
+        ("owner:@writer waiting:@b,@c", "waiting:@b,@c owner:@writer"),
         ("waiting:@a,@b,@c", "waiting:@a,@b,@c"),
         (
             "(waiting:@a OR waiting:@b OR waiting:@c)",
@@ -414,6 +427,8 @@ async fn waiting_order_merge_lists_what_the_sorted_read_lists()
                 ));
             }
             for (first, rest, path) in [
+                ((&query, 1_000), (&query, 1_000), "sorted"),
+                ((&query, 1_000), (&query, 0), "sorted to merge"),
                 ((&query, 0), (&query, 0), "merged"),
                 ((&reference, 1_000), (&query, 0), "sorted then merged"),
                 ((&query, 0), (&reference, 1_000), "merged then sorted"),
