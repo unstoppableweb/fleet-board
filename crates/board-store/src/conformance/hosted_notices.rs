@@ -11,7 +11,7 @@ use crate::{
 use board_core::{
     ActorRef, AgentId, AgentLookup, AgentPatch, AttachmentId, BoardId, BoardRef, BoardSlug,
     DeliveryChannelRegistration, DeliveryContent, ItemId, ItemRef, MessageBody, MessageRef,
-    MessageSubject, PageRequest, Position, Precondition, Timestamp, Topic,
+    MessageSubject, PageRequest, Position, Precondition, TaskId, Timestamp, Topic,
 };
 use std::sync::Arc;
 
@@ -507,7 +507,82 @@ pub async fn hosted_delivery_watch_contract(store: Arc<dyn Store>) -> CaseResult
     let watch = s.watch_visibility(items(vec![])).await?;
     s.disable_agent(&admin(), reader).await?;
     assert!(watch.revoked().await);
+    Box::pin(write_reply_limits(s, &owner)).await?;
     Box::pin(item_move_watches(s, &owner)).await
+}
+
+/// A write-reply watch holds 64 distinct keys. A key past that bound uses
+/// the watch of all items or of all grants: a change that ends it ends a
+/// key asked for before the change and after it, and leaves the 64 keys
+/// open. The fallback settles open after a rolled-back end and ended after
+/// a committed one. A delete of an item on a board that the agent does not
+/// read adds no key.
+async fn write_reply_limits(s: &dyn Store, owner: &WriteCtx) -> CaseResult {
+    use crate::WriteDependency::{AllGrants, AllItems, Grant, Item};
+    let reader = id_of(&context_as(s, "limit-reader", 1).await?)?;
+    let read = board(s, owner, "wl-read").await?;
+    let other = board(s, owner, "wl-other").await?;
+    let unread = board(s, owner, "wl-unread").await?;
+    for board in [read, other] {
+        grant(s, board, reader).await?;
+    }
+    let scope = VisibilityScope::hosted(reader, vec![], crate::ItemVisibility::WriteReply);
+    let fresh = || Item(ItemId::Task(TaskId::new()));
+    let full = async || -> CaseResult<_> {
+        let watch = s.watch_visibility(scope.clone()).await?;
+        let keys: Vec<_> = (0..64).map(|_| fresh()).collect();
+        let held: Vec<_> = keys.iter().map(|key| watch.dependency(*key)).collect();
+        assert!(
+            Arc::ptr_eq(&held[0], &watch.dependency(keys[0])),
+            "a repeat"
+        );
+        Ok((watch, held))
+    };
+
+    let (watch, held) = full().await?;
+    let early = task(s, owner, read, "Early", vec![]).await?;
+    let late = task(s, owner, read, "Late", vec![]).await?;
+    let before = watch.dependency(Item(early));
+    assert!(Arc::ptr_eq(&before, &watch.dependency(AllItems)));
+    let grants = watch.dependency(Grant(read));
+    assert!(Arc::ptr_eq(&grants, &watch.dependency(AllGrants)));
+    move_to(s, early, other).await?;
+    assert!(!before.is_open(), "a key asked for before the change");
+    assert!(!watch.dependency(Item(late)).is_open(), "and after it");
+    assert!(held.iter().all(|key| key.is_open()), "the 64 keys");
+    assert!(grants.is_open(), "an item change leaves the grants open");
+    s.remove_member(&admin(), read, AgentLookup::Id(reader), false)
+        .await?;
+    assert!(!grants.is_open(), "a grant key past the bound");
+    assert!(!watch.dependency(Grant(other)).is_open(), "any grant key");
+
+    let (watch, _held) = full().await?;
+    let fallback = watch.dependency(fresh());
+    let marked = fallback.begin_end();
+    assert!(!fallback.is_open(), "an end in progress");
+    fallback.finish_end(marked, false, &[]);
+    assert!(fallback.is_open(), "a rolled-back end");
+    let marked = fallback.begin_end();
+    fallback.finish_end(marked, true, &[None]);
+    assert!(fallback.revoked().await, "a committed end");
+    assert!(
+        !watch.dependency(fresh()).is_open(),
+        "a key asked for later"
+    );
+
+    let watch = s.watch_visibility(scope.clone()).await?;
+    for _ in 0..64 {
+        let item = task(s, owner, unread, "Unread", vec![]).await?;
+        let precondition = Precondition::default();
+        s.delete_item(owner, item, false, false, precondition)
+            .await?;
+    }
+    assert!(
+        watch.dependency(fresh()).is_open(),
+        "deletes on an unread board"
+    );
+    assert!(watch.dependency(AllItems).is_open());
+    Ok(())
 }
 
 /// An `AllItemMoves` watch with no boards ends with a move off, or a

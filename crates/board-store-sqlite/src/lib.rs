@@ -325,12 +325,22 @@ impl ReadWatchLists {
         })
     }
 
-    /// Whether a live watch follows item changes on every board its agent
-    /// reads: only such a watch needs the readers of an item change.
+    /// Whether a live watch needs the readers of an item change: one that
+    /// follows item changes on every board its agent reads, and a write
+    /// reply watch, which skips the item changes of boards that its agent
+    /// does not read.
     fn reads_item_moves(&self) -> bool {
-        self.0
-            .iter()
-            .any(|(scope, watch)| watch.strong_count() > 0 && follows_item_moves(scope))
+        self.0.iter().any(|(scope, watch)| {
+            watch.strong_count() > 0
+                && (follows_item_moves(scope)
+                    || matches!(
+                        scope,
+                        board_store::VisibilityScope::Hosted {
+                            items: board_store::ItemVisibility::WriteReply,
+                            ..
+                        }
+                    ))
+        })
     }
 }
 
@@ -1273,6 +1283,15 @@ fn writer_loop(
         // that end it: one that ended already is marked as ending again.
         let mut pending = Vec::new();
         if let Some(watches) = &fence {
+            let item_readers: std::collections::HashMap<_, _> = revocations
+                .iter()
+                .filter_map(|(_, change)| match change {
+                    ReadRevocation::ItemBoard { board, readers } => {
+                        Some((*board, readers.as_ref()))
+                    }
+                    _ => None,
+                })
+                .collect();
             for (scope, watch) in &watches.0 {
                 if let board_store::VisibilityScope::Hosted {
                     agent,
@@ -1283,6 +1302,17 @@ fn writer_loop(
                 {
                     let mut children = std::collections::HashMap::new();
                     for (seq, change) in &revocations {
+                        // A change on a board that the agent does not read
+                        // adds no key to the watch.
+                        if let ReadRevocation::Item { board, .. } = change
+                            && item_readers
+                                .get(board)
+                                .copied()
+                                .flatten()
+                                .is_some_and(|readers| !readers.contains(agent))
+                        {
+                            continue;
+                        }
                         change.write_dependencies(*agent, |key| {
                             let child = parent.dependency(key);
                             let (_, seqs) = children

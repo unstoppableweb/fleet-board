@@ -312,11 +312,14 @@ messages and enforces ownership.
   Board writes watch the named grant. Claims and creates also watch the
   returned item. Their replays watch all grants as the item can move.
   A single-item write or upload watches its item and all grants. The
-  upload reserves the item's watch before the body transfer and checks
-  the returned item id. A card also watches its parent, project and
-  duplicate target. An ambiguous scope keeps the wider check. Each
+  upload reserves the item's watch before the body transfer, from the item
+  that its own admission resolves (the request resolves its reference one
+  time), and checks the returned item id. A card also watches its parent,
+  project and duplicate target. A related id that does not parse gives the
+  wider check. An ambiguous scope keeps the wider check. Each
   request holds up to 64 distinct keys plus two fallback watches for
-  all grants and all items. Keys beyond that bound use the fallback.
+  all grants and all items. Keys beyond that bound use the fallback. An
+  item move or delete on a board that the agent does not read adds no key.
   `get_agent`, `list_agents` and `list_members` also watch for a
   member leaving or changing role on any board the caller reads. A shared
   board can permit the caller to see a peer's delivery health. A departure,
@@ -2846,9 +2849,11 @@ generation right before they send:
   opens, not item moves. A delete or a move of an unrelated item does
   not end it. A matched result keeps that watch, and adds a watch on the
   item that the message names. The scan of unread messages keeps its read
-  watches only while it runs, and the item watch registers inside the wait:
-  a tool deadline or a cancel during the registration drops the reads of
-  the wait. A timeout or cancel answer holds no board data
+  watches through the registration of the item watch. They end with the
+  scan when none of them ended before that registration; when one ended,
+  the reply is refused as a read that lost access. Both registrations are
+  inside the wait: a tool deadline or a cancel during a registration drops
+  the reads of the wait. A timeout or cancel answer holds no board data
   and keeps no watch of a read: a delete or a move that commits while the
   wait is open does not refuse it. Time spent waiting for a message does
   not count against the result's release budget.
@@ -2891,15 +2896,21 @@ generation right before they send:
   cancel waits for it at most 100 ms (`CANCEL_DECISION_RETRY`,
   `crates/board-http/src/mcp.rs`) and then takes effect; at that bound it
   answers the retryable `unavailable` (HTTP 503). A cancel that answers
-  503 took no effect, and the client sends it again after a short
-  backoff. A cancel reply holds no data and gets no last check. These are
-  the local rules. A hosted cancel takes no lock of its own: its reply gets
+  503 took no effect. While the original call is outstanding, the
+  client sends the cancel again after a short backoff. The call registry
+  lets a finished call's request id register again, so the client does not
+  give a new call that id while its cancel has no answer. A cancel reply
+  holds no data and gets no last check. These are the local rules. A hosted cancel takes no lock of its own: its reply gets
   the hosted release decision, and the request guard ends the call under
   that decision, with no await between the decision and the hand-off of the
   202. A pending change at the body read or at the first credential check
   does not drop a hosted cancel: the release decision waits for the change.
-  Only a confirmed revocation ends the body read. A decision that fails (a pending change at the deadline, a
-  revocation or an expiry) leaves the call open and answers 503 or 401.
+  Only a confirmed revocation ends the body read. A write that runs while
+  a credential change is pending at its body read gets HTTP 401 when that
+  change commits, with no `read_first` detail. The write committed too. A
+  client does not read the 401 of a write as "not committed". A decision
+  that fails (a pending change at the deadline, a revocation or an
+  expiry) leaves the call open and answers 503 or 401.
 - **Attachment download.** The handler notes `finished` before it opens
   the file, and opens it again when `started` changed after its credential
   check (at most three times, then a retryable `unavailable`). The request
