@@ -1419,7 +1419,10 @@ impl Board {
         } else {
             dispatch.await
         }?;
-        if matches!(method, "list_inbox" | "read_messages" | "inbox_after") {
+        if matches!(
+            method,
+            "list_inbox" | "read_messages" | "inbox_hook" | "inbox_after"
+        ) {
             self.scope_inbox_result(actor, method, &mut result).await?;
         }
         Ok(result)

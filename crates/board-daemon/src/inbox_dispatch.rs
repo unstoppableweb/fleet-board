@@ -91,12 +91,12 @@ fn names_item(message: &MessageSummary) -> bool {
         .is_some_and(|reference| reference.item.is_some())
 }
 
-/// The message objects of a `list_inbox`, `read_messages` or `inbox_after`
-/// result.
+/// The message objects of a `list_inbox`, `read_messages`, `inbox_hook` or
+/// `inbox_after` result.
 fn message_rows<'a>(method: &str, result: &'a mut Value) -> Vec<&'a mut Value> {
     let key = match method {
         "list_inbox" => "items",
-        "read_messages" => "messages",
+        "read_messages" | "inbox_hook" => "messages",
         _ => "events",
     };
     let Some(rows) = result.get_mut(key).and_then(Value::as_array_mut) else {
@@ -109,6 +109,33 @@ fn message_rows<'a>(method: &str, result: &'a mut Value) -> Vec<&'a mut Value> {
         .filter(|row| row["kind"] == "message_received")
         .filter_map(|row| row.get_mut("data")?.get_mut("message"))
         .collect()
+}
+
+/// Writes the scoped names into the rows they came from. The store returns
+/// one message for each row it was given, in the same order; any other
+/// count is an error and no row changes.
+fn write_scoped(rows: Vec<&mut Value>, scoped: Vec<MessageSummary>) -> Result<(), ApiError> {
+    if scoped.len() != rows.len() {
+        return Err(ApiError::internal(if scoped.len() < rows.len() {
+            "inbox scoping returned fewer messages than it was given"
+        } else {
+            "inbox scoping returned more messages than it was given"
+        }));
+    }
+    for (row, message) in rows.into_iter().zip(scoped) {
+        let Some(row) = row.as_object_mut() else {
+            continue;
+        };
+        row.remove("subject");
+        if let Some(subject) = message.subject {
+            row.insert("subject".into(), encode(&subject)?);
+        }
+        row.remove("ref");
+        if let Some(reference) = message.reference {
+            row.insert("ref".into(), encode(&reference)?);
+        }
+    }
+    Ok(())
 }
 
 tokio::task_local! {
@@ -156,10 +183,13 @@ impl Board {
         actor: &ActorRef,
         message: MessageSummary,
     ) -> Result<MessageSummary, ApiError> {
-        let mut scoped = self.scope_inbox_summaries(actor, vec![message]).await?;
-        scoped.pop().ok_or_else(|| {
-            ApiError::internal("inbox scoping returned fewer messages than it was given")
-        })
+        let scoped = self.scope_inbox_summaries(actor, vec![message]).await?;
+        let Ok([message]) = <[MessageSummary; 1]>::try_from(scoped) else {
+            return Err(ApiError::internal(
+                "inbox scoping did not return exactly one message",
+            ));
+        };
+        Ok(message)
     }
 
     /// [`Self::scope_inbox_summary`] for the message of a private stream
@@ -181,8 +211,8 @@ impl Board {
         Ok(Arc::new(scoped))
     }
 
-    /// Scopes the messages of a hosted `list_inbox`, `read_messages` or
-    /// `inbox_after` result, a replayed one too.
+    /// Scopes the messages of a hosted `list_inbox`, `read_messages`,
+    /// `inbox_hook` or `inbox_after` result, a replayed one too.
     pub(crate) async fn scope_inbox_result(
         &self,
         actor: &ActorRef,
@@ -203,20 +233,7 @@ impl Board {
             return Ok(());
         }
         let scoped = self.scope_inbox_summaries(actor, messages).await?;
-        for (row, message) in rows.into_iter().zip(scoped) {
-            let Some(row) = row.as_object_mut() else {
-                continue;
-            };
-            row.remove("subject");
-            if let Some(subject) = message.subject {
-                row.insert("subject".into(), encode(&subject)?);
-            }
-            row.remove("ref");
-            if let Some(reference) = message.reference {
-                row.insert("ref".into(), encode(&reference)?);
-            }
-        }
-        Ok(())
+        write_scoped(rows, scoped)
     }
 
     pub(crate) async fn dispatch_inbox(
@@ -558,8 +575,8 @@ impl Board {
 mod tests {
     use crate::{Board, DaemonMeta};
     use board_core::{
-        ActorRef, AgentKind, AgentName, AgentRef, Cursor, MessageBody, NewAgent, Timestamp,
-        TokenDigest,
+        ActorRef, AgentKind, AgentName, AgentRef, Cursor, MessageBody, MessageSummary, NewAgent,
+        Timestamp, TokenDigest,
     };
     use board_protocol::{RequestBody, inbox::InboxAfterParams};
     use board_store::{SendMessage, Store, WriteCtx};
@@ -687,6 +704,36 @@ mod tests {
             .as_array()
             .map(|events| events.iter().map(|event| event["seq"].clone()).collect())
             .unwrap_or_default()
+    }
+
+    /// The scoped names go into the rows only when the store returns one
+    /// message for each row; any other count is an error and no row changes.
+    #[test]
+    fn scoped_names_are_written_only_when_the_counts_match() -> TestResult {
+        let row = json!({
+            "id": "msg_06h7l4g6slpo3dtl37d7btt640",
+            "recipient": "agt_06h7l4g6ndrgbcjdtc2k9v09l8",
+            "kind": "direct",
+            "subject": "Hand written",
+            "ref": {"board": "brd_06h7l4g6o1pit9n5hk8o632lbo",
+                "item": "tsk_06h7l4g6s1q2p25fgvqiagnpis"},
+            "created_at": 1,
+        });
+        let message: MessageSummary = serde_json::from_value(row.clone())?;
+        let (mut first, mut second) = (row.clone(), row.clone());
+        let fewer = super::write_scoped(vec![&mut first, &mut second], vec![message.clone()]);
+        assert!(format!("{fewer:?}").contains("fewer"), "{fewer:?}");
+        let more = super::write_scoped(vec![&mut first], vec![message.clone(), message.clone()]);
+        assert!(format!("{more:?}").contains("more"), "{more:?}");
+        assert_eq!((&first, &second), (&row, &row), "an error leaves the rows");
+        let hidden = MessageSummary {
+            reference: None,
+            ..message
+        };
+        super::write_scoped(vec![&mut first], vec![hidden]).map_err(|e| format!("{e:?}"))?;
+        assert_eq!(first.get("ref"), None);
+        assert_eq!(first["subject"], "Hand written");
+        Ok(())
     }
 
     /// The page limit counts returned

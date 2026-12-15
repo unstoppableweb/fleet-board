@@ -8244,6 +8244,35 @@ async fn hosted_read_messages_and_inbox_after_hide_a_task_after_a_move_or_a_gran
     Ok(())
 }
 
+/// `inbox_hook` gives no item names of a task after a move or a grant end,
+/// and keeps the subject of the direct message.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_inbox_hook_hides_a_task_after_a_move_or_a_grant_end() -> TestResult {
+    // The checks cover the item names, not the body text.
+    let names_task =
+        |row: &Value| row["ref"]["item"].is_string() || row["ref"]["board"].is_string();
+    for moved in [true, false] {
+        let (h, _gate, token) = start_hosted_guard().await?;
+        let (item, _) = hosted_inbox_about_task(&h, &token).await?;
+        let hook = json!({"method":"inbox_hook","params":{"session":"s","limit":20}});
+        let rows = |reply: &Value| reply["result"]["messages"].as_array().cloned();
+        let shown = h.rpc_as(true, Some(&token), hook.clone()).await?.1;
+        assert_task_shown(&rows(&shown).ok_or("messages")?, &item)?;
+        end_hosted_inbox_access(&h, &item, moved).await?;
+        let hidden = h.rpc_as(true, Some(&token), hook).await?.1;
+        let hidden = rows(&hidden).ok_or("messages")?;
+        let (notice, direct) = notice_and_direct(&hidden)?;
+        assert!(
+            !names_task(notice) && !names_task(direct),
+            "{moved}: {hidden:?}"
+        );
+        assert!(notice.get("subject").is_none(), "{moved}: {notice}");
+        assert_eq!(direct["subject"], "Hand written", "{moved}");
+        h.finish().await?;
+    }
+    Ok(())
+}
+
 /// The messages of the next `message_received` events of an inbox stream,
 /// until `done` accepts them.
 async fn inbox_stream_messages(

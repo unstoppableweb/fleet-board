@@ -854,7 +854,8 @@ pub async fn hosted_duplicate_summary_contract(store: Arc<dyn Store>) -> CaseRes
 /// grant ended, or after the item moved to a board without a grant, the
 /// message has no item and board reference, a board-generated notice has no
 /// subject, and a direct message keeps its subject. A message with no item
-/// stays as it is. The names return with the grant.
+/// stays as it is. The names return with the grant. The result has the
+/// length and the order of the input.
 #[doc(hidden)]
 pub async fn hosted_inbox_scope_contract(store: Arc<dyn Store>) -> CaseResult {
     let s = store.as_ref();
