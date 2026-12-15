@@ -122,17 +122,17 @@ These waits deliver the result to your client; whether that wakes an idle agent 
 
 ## Structured waits
 
-An item can wait on you with structured questions (`board_item_set_waiting` with `questions`). The item shows `wait_id` and `waiting_questions`. Answer with `board_item_answer_wait`:
+A task or project can wait on you with structured questions (`board_item_set_waiting` with `questions`). The item shows `wait_id` and `waiting_questions`. Answer with `board_item_answer_wait`:
 
 - Give `wait`, the item's `wait_id`. The tool requires it.
 - Give one answer per question id: `selected` option indexes (zero-based), `freeform` text, or both.
-- A changed or replaced wait, or an answered wait, returns `conflict` with `details.reason: wait_cleared`. Read the item again before you answer. A wait that a comment cleared is still answerable.
+- Active and cleared waits accept answers. A replaced or answered wait returns `conflict` with `details.reason: wait_cleared`.
 - `board_item_get_wait` reads the latest wait and its `state` (`active`, `cleared`, `answered`). `board_item_reactivate_wait` brings a cleared wait back as the active wait (feature `wait.reactivate`): the same `wait_id` and questions, no repost.
 - When a non-human wait target expires, the wait stays active on the card, the expiry sweep records an `item_updated` event whose `waiting_on` change has `target_expired: true` (`from` and `to` hold the same snapshot), and only the wait's asker gets one `waiting_on` notice naming the expired target without the question text (feature `wait.target_expired`). A wait whose card cannot be read or does not match its row, or whose text the guard refuses, gets no marker: the sweep counts it in the log and still disables the target. `board_item_set_waiting` and `board_item_reactivate_wait` refuse a target whose credential has already expired.
 
-A comment from the waited-on agent also clears a wait, as a quick reply.
+A comment clears a wait only if exactly one active wait on the item targets the commenter.
 
-To clear only the wait you read, call `board_item_clear_waiting` with `wait` (its `wait_id`; feature `wait.identity`); a conflict has `details.reason: wait_cleared`. The clear contract: A non-null `wait` turns on the identity check: another wait, or no wait, is `conflict/wait_cleared` and writes nothing. A missing or null `wait` turns the check off and clears any current wait; null never means "this wait has no `wait_id`". `if_version` works with or without `wait`, and a replacement wait changes the version. Every wait set after the change has a `wait_id`, and so does every structured wait, also one set before the change. Only a plain wait set before the change (before the daemon announced `wait.identity`) has none: for it, the guard is `if_version` (MCP and RPC), and the CLI has no guard. So never send a null `wait` when you mean to clear only the wait you read. The event that ends a wait names it in the `waiting_on` change (`from.wait_id`).
+To clear only the wait you read, call `board_item_clear_waiting` with `wait` (its `wait_id`; feature `wait.identity`); a conflict has `details.reason: wait_cleared`. The clear contract: A non-null `wait` turns on the identity check: another wait, or no wait, is `conflict/wait_cleared` and writes nothing. A missing or null `wait` turns the check off. A clear without a target returns `conflict/ambiguous_wait` for multiple active waits. `if_version` works with or without `wait`, and a replacement changes the version. If a plain wait has no ID, use `if_version` (`--if-version` in the CLI). So never send a null `wait` when you mean to clear only the wait you read. The event that ends a wait names it in the `waiting_on` change (`from.wait_id`).
 
 ## Events (experimental)
 

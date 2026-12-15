@@ -200,13 +200,10 @@ An active wait adds `wait_id` to the item card, and an active structured
 wait also adds `waiting_questions`. The clear contract: A non-null `wait`
 turns on the identity check: another wait, or no wait, is
 `conflict/wait_cleared` and writes nothing. A missing or null `wait` turns
-the check off and clears any current wait; null never means "this wait has
-no `wait_id`". `if_version` works with or without `wait`, and a replacement
-wait changes the version. Every wait set after the change has a `wait_id`,
-and so does every structured wait, also one set before the change. Only a
-plain wait set before the change (before the daemon announced
-`wait.identity`) has none: for it, the guard is `if_version` (MCP and RPC,
-and `--if-version` in the CLI). Each question has `id`, `header`, `question`, `options`,
+the check off. A clear without a target returns `conflict/ambiguous_wait`
+for multiple active waits. `if_version` works with or without `wait`, and
+a replacement changes the version. If a plain wait has no ID, use
+`--if-version` in the CLI. Each question has `id`, `header`, `question`, `options`,
 `multi_select`, and optional `recommended` and `context`. The legacy
 `waiting_question` field remains a readable Markdown rendering.
 `task answer` returns the cleared item and a comment with
@@ -241,12 +238,12 @@ comment exceeds 16 KiB, its error reports the excess. During an interactive
 answer, the CLI also lets you choose one answer to edit while keeping the
 rest. Malformed JSON is `invalid_request` (exit 64); an unreadable input path
 follows the existing `unavailable` convention (exit 1).
-These bounds are also announced in the handshake manifest. A second submit
-for a cleared or replaced wait returns `conflict/wait_cleared` (exit 4);
+The handshake manifest lists these bounds. Active and cleared waits accept
+answers. An answered or replaced wait returns `conflict/wait_cleared` (exit 4);
 same-key retries return the original result. The CLI always sends the current
 wait id or the explicit `--wait`; direct `answer_wait` RPC calls require
-`wait` from the task card (omission is `invalid_request`). Structured waits
-and answers are task-only, enforced by the daemon too.
+`wait` from the item (omission is `invalid_request`). The CLI limits structured
+waits and answers to tasks. The daemon also accepts them on projects.
 
 A complete `--questions` file is a JSON array of one to ten questions. This
 example shows every field. `options`, `multi_select`, `recommended` and
