@@ -4248,8 +4248,7 @@ One database file `$BOARD_HOME/board.db`.
     events, and cursors; its upgrade test starts at version 45
     (`item_waits_upgrade_preserves_waits_store_id_and_history`). All ten text
     columns of `item_waits` are registered in `token_pass.rs`. The downgrade
-    refuses when any item holds multiple active waits, any ended wait row,
-    any structured project wait, or any expired-target flag.
+    checks that schema 45 can read the current wait from the item or its events.
     `CURRENT_SCHEMA_VERSION = 46` (exported as
     `board_store_sqlite::SCHEMA_VERSION`). A committed guard requires the
     migration files to be exactly `0001` through that version, so two
@@ -4343,11 +4342,14 @@ One database file `$BOARD_HOME/board.db`.
 
   **46 → 45 downgrade (multi-wait items).** Stop the daemon and every agent
   that can start it. Keep the schema 45 backup. Use the file-based
-  procedure above. This step refuses if `user_version` is not 46
-  or if `item_waits` holds data that schema 45 cannot represent (more than
-  one active wait on an item, any ended wait row, any structured wait on a
-  project, or any `target_expired` mark). A refusal changes nothing. Rehearse
-  the procedure on a copy.
+  procedure above. This step requires version 46, at most one active wait
+  per item and no active structured project wait. It keeps events, including
+  expiry markers, and deletes the wait rows. Schema 45 reads an active wait
+  from the item. Otherwise it reads the first `waiting_on` change in the
+  newest matching event among the last 500 item events. That change must
+  reproduce the latest stored end, including its questions and outcome.
+  Schema 45 cannot distinguish withdrawal or forced closure from a clear.
+  A refusal changes nothing. Rehearse the procedure on a copy.
 
   ```sql
   -- 46 → 45: remove item_waits and card.waits when single-wait compatible.
@@ -4360,15 +4362,31 @@ One database file `$BOARD_HOME/board.db`.
   INSERT INTO downgrade_version_guard SELECT user_version FROM pragma_user_version;
   CREATE TEMP TABLE downgrade_waits_guard (
     single_active INTEGER NOT NULL CONSTRAINT "items must have at most one active wait" CHECK (single_active=1),
-    no_ended INTEGER NOT NULL CONSTRAINT "ended item_waits history must be absent" CHECK (no_ended=1),
     no_project_structured INTEGER NOT NULL CONSTRAINT "structured project waits must be absent" CHECK (no_project_structured=1),
-    no_target_expired INTEGER NOT NULL CONSTRAINT "target_expired wait marks must be absent" CHECK (no_target_expired=1));
+    readable INTEGER NOT NULL CONSTRAINT "schema 45 must reproduce the latest ended wait" CHECK (readable=1));
   INSERT INTO downgrade_waits_guard SELECT
     NOT EXISTS (SELECT 1 FROM item_waits WHERE state='active' GROUP BY item_id HAVING count(*) > 1),
-    NOT EXISTS (SELECT 1 FROM item_waits WHERE state!='active'),
     NOT EXISTS (SELECT 1 FROM item_waits w JOIN items i ON i.id=w.item_id
-      WHERE i.kind='project' AND json_extract(w.data,'$.questions') IS NOT NULL),
-    NOT EXISTS (SELECT 1 FROM item_waits WHERE target_expired=1);
+      WHERE i.kind='project' AND w.state='active' AND json_extract(w.data,'$.questions') IS NOT NULL),
+    NOT EXISTS (SELECT 1 FROM items i JOIN item_waits w ON w.wait_id=(
+      SELECT wait_id FROM item_waits WHERE item_id=i.id AND state!='active'
+      ORDER BY ended_seq DESC, wait_id DESC LIMIT 1)
+      WHERE i.waiting_on IS NULL AND (w.state NOT IN ('cleared','answered') OR (
+        SELECT e.at=w.ended_at AND json_extract(c.value,'$.to') IS NULL
+          AND json_extract(c.value,'$.from.wait_id')=w.wait_id
+          AND json_extract(c.value,'$.from.agent') IS json_extract(w.data,'$.agent')
+          AND json_extract(c.value,'$.from.asker') IS json_extract(w.data,'$.asker')
+          AND json_extract(c.value,'$.from.question')=w.question
+          AND json_extract(c.value,'$.from.questions') IS json_extract(w.data,'$.questions')
+          AND json_extract(c.value,'$.comment') IS w.ended_comment
+          AND (json_extract(c.value,'$.answers') IS NOT NULL)=(w.state='answered')
+        FROM events e CROSS JOIN json_each(e.data,'$.changes') c
+        WHERE e.item_id=i.id AND e.kind IN ('item_updated','item_moved','item_released')
+          AND e.seq>=coalesce((SELECT seq FROM events WHERE item_id=i.id
+            ORDER BY seq DESC LIMIT 1 OFFSET 499),0)
+          AND json_extract(c.value,'$.field')='waiting_on'
+        ORDER BY e.seq DESC,c.key LIMIT 1) IS NOT 1));
+  DELETE FROM item_waits WHERE state!='active';
   UPDATE items SET card=json_remove(card,'$.waits'), data=json_remove(data,'$.waits')
     WHERE json_extract(card,'$.waits') IS NOT NULL OR json_extract(data,'$.waits') IS NOT NULL;
   DROP TABLE item_waits;

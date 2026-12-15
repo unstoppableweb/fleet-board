@@ -15242,6 +15242,69 @@ fn runbook_46_to_45() -> Result<String, Box<dyn std::error::Error>> {
     runbook_step("  -- 46 → 45: remove item_waits and card.waits when single-wait compatible.")
 }
 
+fn check_wait_downgrade_guards(source: &std::path::Path) -> TestResult {
+    let step = runbook_46_to_45()?;
+    let ended = "schema 45 must reproduce the latest ended wait";
+    let cases = [
+        (
+            "PRAGMA user_version=45",
+            "this step needs user_version 46",
+            45,
+        ),
+        (
+            "UPDATE item_waits SET state='active',agent_id=asker_id,\
+          item_id=(SELECT item_id FROM item_waits WHERE state='active') WHERE state='cleared'",
+            "items must have at most one active wait",
+            46,
+        ),
+        (
+            "UPDATE item_waits SET data=json_set(data,'$.questions',json((SELECT json_extract(data,'$.questions') \
+          FROM item_waits WHERE state='answered'))) WHERE state='active'",
+            "structured project waits must be absent",
+            46,
+        ),
+        (
+            "UPDATE item_waits SET state='forced' WHERE state='cleared'",
+            ended,
+            46,
+        ),
+        (
+            "UPDATE item_waits SET state='withdrawn' WHERE state='cleared'",
+            ended,
+            46,
+        ),
+        (
+            "UPDATE events SET data=json_remove(data,'$.changes[0].from.questions') \
+          WHERE json_extract(data,'$.changes[0].answers') IS NOT NULL",
+            ended,
+            46,
+        ),
+        (
+            "UPDATE events SET data=json_remove(data,'$.changes[0].answers') \
+          WHERE json_extract(data,'$.changes[0].answers') IS NOT NULL",
+            ended,
+            46,
+        ),
+        (
+            "WITH RECURSIVE pages(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM pages WHERE n<500) \
+          INSERT INTO events(tag,at,actor_name,item_id,kind,data) SELECT 1,50,'fixture',item_id,\
+          'item_updated','{}' FROM pages CROSS JOIN item_waits WHERE state='cleared'",
+            ended,
+            46,
+        ),
+    ];
+    let original = Connection::open(source)?;
+    for (index, (setup, guard, version)) in cases.into_iter().enumerate() {
+        let path = source.with_extension(format!("{index}.db"));
+        original.execute("VACUUM INTO ?", [path.to_str().ok_or("fixture path")?])?;
+        Connection::open(&path)?.execute_batch(setup)?;
+        let before = std::fs::read(&path)?;
+        refused_44_to_43(&path, &step, guard, version)?;
+        assert!(before == std::fs::read(&path)?, "downgrade fixture {index}");
+    }
+    Ok(())
+}
+
 fn fixture_at_v44(path: &std::path::Path) -> TestResult {
     run_in_sqlite3_shell(path, &runbook_46_to_45()?)?;
     let connection = Connection::open(path)?;
@@ -21274,7 +21337,42 @@ async fn item_waits_upgrade_preserves_waits_store_id_and_history() -> TestResult
             .state,
         board_core::WaitState::Answered
     );
+    answers
+        .clear_waiting(&target, task_plain.id, plain, Precondition::default())
+        .await?;
+    let cursor = answers.head().await?;
+    let compatible = dir.path().join("compatible.db");
+    answers.backup(&compatible).await?;
     answers.close().await?;
+    run_in_sqlite3_shell(&compatible, &runbook_46_to_45()?)?;
+    assert_eq!(
+        Connection::open(&compatible)?
+            .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?,
+        45
+    );
+    let reopened = SqliteStore::open(&compatible)?;
+    assert_eq!(reopened.head().await?, cursor);
+    let answered = reopened.get_wait(structured).await?.wait.ok_or("answer")?;
+    assert_eq!(answered.state, board_core::WaitState::Answered);
+    assert_eq!(answered.wait_id, struct_wait_id);
+    assert_eq!(answered.questions, w_struct.waiting_questions);
+    let cleared = reopened
+        .get_wait(task_plain.id)
+        .await?
+        .wait
+        .ok_or("clear")?;
+    assert_eq!(cleared.state, board_core::WaitState::Cleared);
+    assert_eq!(Some(cleared.wait_id), plain);
+    assert!(
+        reopened
+            .get_wait(proj.id)
+            .await?
+            .wait
+            .ok_or("project")?
+            .target_expired
+    );
+    reopened.close().await?;
+    check_wait_downgrade_guards(&answer_path)?;
     for (item, wait) in [(task_plain.id, plain), (structured, w_struct.wait_id)] {
         upgraded
             .clear_waiting(&target, item, wait, Precondition::default())
