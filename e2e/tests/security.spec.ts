@@ -2177,3 +2177,100 @@ test("the Waiting on you view hides sensitive text in row labels", async ({ page
   expect(await tokenOnPage(page, [`bat_${BOARD_TAIL}`]), "the view").toEqual({ text: false, html: false, values: false, copied: false });
   expect(tokenBackstop, "no token shape on the page, text joined across elements included").toEqual([]);
 });
+
+test("unified list row links redact a token-shaped search query", async ({ browser }) => {
+  const state = readState();
+  const slug = await createBoard(state, "ul-egress");
+  const task = await createTask(state, slug, "Unified list row link task", { status: "Queued" });
+
+  const context = await browser.newContext();
+  const hits = await installBackstop(context);
+  try {
+    const page = await context.newPage();
+    await authorize(page, state);
+    // Abort the fuzzy filter chunk so rows stay mounted while the search field holds the token.
+    await page.route("**/assets/filter-*.js", (route) => route.abort());
+
+    await page.goto(`${state.httpUrl}/#/unified`);
+    await expect(page.getByTestId("unified")).toBeVisible();
+    await expect(page.getByTestId("connection")).toHaveAttribute("data-state", "live", { timeout: 10_000 });
+
+    await page.getByTestId("board-filter-toggle").click();
+    const menu = page.locator('[data-testid="board-filter-menu"] [role="menu"]');
+    await menu.locator(`[role="menuitemcheckbox"][data-board="${slug}"]`).click();
+    await page.keyboard.press("Escape");
+
+    const prefix = ["b", "a", "t", "_"].join("");
+    const body = seededBody(0x4601, 52);
+    const synthetic = `${prefix}${body}`;
+    const piece = body.slice(0, 20);
+    await page.getByTestId("board-search").fill(synthetic);
+    await page.getByTestId("view-toggle").getByRole("button", { name: /^List/ }).click();
+
+    const row = page.locator(`a.grouped-row[data-task="${task.item.id}"]`);
+    await expect(row).toBeVisible();
+    await expect(row).toHaveAccessibleName(/Queued Unified list row link task/);
+    await expect.poll(async () => (await row.getAttribute("href")) ?? "").toContain("?q=");
+    const href = (await row.getAttribute("href")) ?? "";
+    expect(href.includes(piece), "row href holds no raw token").toBe(false);
+    expect(decodeURIComponent(href).includes(piece), "decoded row href holds no token").toBe(false);
+
+    // Create a task whose title and label hold two halves of a token-shaped string
+    // while List is active, so row text stays separated without depending on Board cards.
+    const splitBody = seededBody(0x4602, 52);
+    const splitFirst = `${prefix}${splitBody.slice(0, 12)}`;
+    const splitSecond = splitBody.slice(12);
+    const splitFull = `${splitFirst}${splitSecond}`;
+    await rpc(state, "create_label", { board: slug, name: splitSecond });
+    const splitTask = await createTask(state, slug, `Unified list row ${splitFirst}`, {
+      status: "Queued",
+      labels: [splitSecond],
+    });
+    const splitRow = page.locator(`a.grouped-row[data-task="${splitTask.item.id}"]`);
+    await expect(splitRow).toBeVisible({ timeout: 10_000 });
+    await expect(splitRow.locator(".grouped-labels .label")).toHaveText(splitSecond);
+    const rowText = await splitRow.evaluate((el) => el.textContent ?? "");
+    expect(rowText.includes(splitFull), "adjacent row fields stay separated in textContent").toBe(false);
+    expect(rowText.includes(`${splitFirst} ${splitSecond}`), "row text keeps a space between title and label").toBe(true);
+
+    // Wrapped credential across title and status note is masked across both fields.
+    const titleNoteBody = seededBody(0x4603, 52);
+    const titleFirst = `${prefix}${titleNoteBody.slice(0, 12)}`;
+    const noteTail = `%0A${titleNoteBody.slice(12)}`;
+    await rpc(state, "create_status", { board: slug, kind: "task", name: noteTail, category: "queued" });
+    const titleNoteTask = await createTask(state, slug, `Wrap ${titleFirst}`, { status: noteTail });
+    const titleNoteRow = page.locator(`a.grouped-row[data-task="${titleNoteTask.item.id}"]`);
+    await expect(titleNoteRow).toBeVisible({ timeout: 10_000 });
+    await expect(titleNoteRow.locator(".grouped-title")).toContainText("Wrap bat_");
+    const titleNoteText = await titleNoteRow.evaluate((el) => el.textContent ?? "");
+    expect(titleNoteText.includes(titleNoteBody.slice(12)), "title and status note mask wrapped values").toBe(false);
+
+    // Wrapped credential across status note and label name is masked across both fields.
+    const noteLabelBody = seededBody(0x4604, 52);
+    const noteFirst = `Step ${prefix}${noteLabelBody.slice(0, 12)}`;
+    const labelTail = `%0A${noteLabelBody.slice(12)}`;
+    await rpc(state, "create_status", { board: slug, kind: "task", name: noteFirst, category: "active" });
+    await rpc(state, "create_label", { board: slug, name: labelTail });
+    const noteLabelTask = await createTask(state, slug, "Status label item", { status: noteFirst, labels: [labelTail] });
+    const noteLabelRow = page.locator(`a.grouped-row[data-task="${noteLabelTask.item.id}"]`);
+    await expect(noteLabelRow).toBeVisible({ timeout: 10_000 });
+    await expect(noteLabelRow.getByTestId("status-note")).toContainText("Step bat_");
+    const noteLabelText = await noteLabelRow.evaluate((el) => el.textContent ?? "");
+    expect(noteLabelText.includes(noteLabelBody.slice(12)), "status note and label mask wrapped values").toBe(false);
+
+    const statusTitleBody = seededBody(0x4605, 52);
+    const statusName = `Status ${prefix}${statusTitleBody.slice(0, 12)}`;
+    await rpc(state, "create_status", { board: slug, kind: "task", name: statusName, category: "queued" });
+    const statusTitleTask = await createTask(state, slug, `%0A${statusTitleBody.slice(12)} Row title`, { status: statusName });
+    const statusTitleRow = page.locator(`a.grouped-row[data-task="${statusTitleTask.item.id}"]`);
+    await expect(statusTitleRow).toHaveAccessibleName(/Row title Status bat_/);
+    const wrappedName = page.getByRole("link", { name: /Status bat_[a-z2-7]{12} %0A[a-z2-7]{40}/ });
+    expect(await statusTitleRow.and(wrappedName).count(), "the row link name masks wrapped values").toBe(0);
+
+    await flagsArrived(page, hits);
+    expect(hits.filter((where) => where !== "value of input"), "no backstop hit outside the search field").toEqual([]);
+  } finally {
+    await quietRoutes(context);
+    await context.close();
+  }
+});
