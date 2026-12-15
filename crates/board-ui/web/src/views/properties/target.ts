@@ -7,6 +7,7 @@
 // key. Lazy (the pickers' chunk).
 import { isApiError, newIdempotencyKey } from "../../api/client";
 import type { ItemCard, ItemKind, Label, LabelId, Priority, Rpc, Status, StatusId, UpdateItemParams } from "../../api/types";
+import { boardMembershipGuidance } from "../../features";
 import { redactText } from "../../safeLinks";
 import type { BoardCtx } from "../context";
 import { labelByName, type NewLabel } from "./model";
@@ -41,6 +42,7 @@ export interface PropertyTarget {
   rpc: Rpc;
   /** The signed-in agent's id ("Assign to me"), null when signed out. */
   self: string | null;
+  unavailable?(): boolean;
   write: PropertyWrites;
   notify(text: string): void;
   /** Shows a refused write of `prop` in the surface's words. */
@@ -50,11 +52,11 @@ export interface PropertyTarget {
 }
 
 /** A refusal in the board's words; undefined for one the app reports itself (a 403, a lost token). */
-export function refusalText(error: unknown, what: string, ref: string): string | undefined {
+export function refusalText(error: unknown, what: string, ref: string, selfJoinAllowed: boolean): string | undefined {
   const code = isApiError(error) ? error.code : undefined;
   if (code === "forbidden" || code === "unauthorized") return undefined;
   const reason = isApiError(error) ? (error.details as { reason?: string } | undefined)?.reason : undefined;
-  if (reason === "not_a_member") return `Join this board to ${what} ${ref}.`;
+  if (reason === "not_a_member") return boardMembershipGuidance(`Join this board to ${what} ${ref}.`, selfJoinAllowed, error);
   if (reason === "version_mismatch") return `Could not ${what} ${ref}: it changed meanwhile. It shows the change now.`;
   return `Could not ${what} ${ref}: ${error instanceof Error ? error.message : "error"}`;
 }
@@ -76,6 +78,7 @@ export async function createLabel(target: PropertyTarget, parsed: NewLabel, ifVe
     return label;
   };
   const ensure = async (name: string, group?: LabelId): Promise<Label> => {
+    if (target.unavailable?.()) throw new Error("The board is unavailable.");
     const known = labelByName(target.labels(), name);
     if (known) return fits(known, group);
     try {
@@ -90,6 +93,7 @@ export async function createLabel(target: PropertyTarget, parsed: NewLabel, ifVe
   };
   const group = await ensure(parsed.group);
   const label = await ensure(parsed.name, group.id);
+  if (target.unavailable?.()) return;
   return send({ add: [label.id], remove: [] }, ifVersion, fresh);
 }
 
@@ -136,11 +140,12 @@ export function cardTarget(ctx: BoardCtx, id: string): PropertyTarget {
     slugOf: (boardId) => (boardId === ctx.store.board()?.id ? ctx.slug() : ctx.boardSlug(boardId)),
     rpc: ctx.rpc,
     self: ctx.self,
+    unavailable: ctx.unavailable,
     notify,
     report: (error, prop) => {
       const reason = isApiError(error) ? (error.details as { reason?: string } | undefined)?.reason : undefined;
       if (prop === "owner" && (reason === "already_owned" || reason === "owner_mismatch")) return notify(`Someone else owns ${ref()} now. Open the task to take it over.`);
-      const text = refusalText(error, CARD_WHAT[prop], ref());
+      const text = refusalText(error, CARD_WHAT[prop], ref(), ctx.selfJoinAllowed);
       if (text !== undefined) notify(text);
     },
     write: {

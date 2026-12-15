@@ -10,7 +10,7 @@
 // the window regaining focus). The answer that heals it reports the session
 // again, so the views remount signed in, without a reload.
 
-import { WAITING_FEATURE } from "./api/types";
+import { WAITING_FEATURE, WAITING_ORDER_FEATURE } from "./api/types";
 
 export type SessionState = "checking" | "ready" | "unauthorized";
 
@@ -152,10 +152,10 @@ export class SessionManager<C extends SessionClient> {
  * with `item.waiting`; `disabled` (visible, explaining why) when not signed
  * in and the daemon has it, or is not known yet; `hidden` when the daemon
  * has no `item.waiting`. The item panel's "Waiting on" section follows it:
- * read-only when `disabled`.
+ * read-only when `disabled`. The full view also requires ordered queries.
  */
-export function waitingEntry(identity: Identity, features: readonly string[] | null): "live" | "disabled" | "hidden" {
-  if (features !== null && !features.includes(WAITING_FEATURE)) return "hidden";
+export function waitingEntry(identity: Identity, features: readonly string[] | null, ordered = false): "live" | "disabled" | "hidden" {
+  if (features !== null && (!features.includes(WAITING_FEATURE) || (ordered && !features.includes(WAITING_ORDER_FEATURE)))) return "hidden";
   if (identity === "signed-in") return features === null ? "hidden" : "live";
   return "disabled";
 }

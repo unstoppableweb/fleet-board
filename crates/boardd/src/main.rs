@@ -7,7 +7,7 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use board_blob::{BlobLock, BlobStore, LocalBlobStore};
-use board_core::{Timestamp, limits};
+use board_core::{Timestamp, WikiLimits, limits};
 use board_daemon::{
     AttachmentLimits, Board, DaemonMeta,
     run::{RunDir, RunError},
@@ -93,6 +93,18 @@ struct Cli {
         default_value_t = limits::ATTACHMENT_TOTAL_BYTES_DEFAULT
     )]
     attachment_total_bytes: u64,
+    /// Maximum UTF-8 Markdown bytes per wiki page or write request.
+    #[arg(long, env = "BOARD_WIKI_MAX_PAGE_BYTES", value_parser = parse_byte_count, default_value_t = limits::DEFAULT_WIKI_PAGE_BYTES)]
+    wiki_max_page_bytes: u64,
+    /// Maximum prior revisions per wiki page, excluding the current version.
+    #[arg(long, env = "BOARD_WIKI_MAX_PRIOR_REVISIONS", default_value_t = limits::DEFAULT_WIKI_PRIOR_REVISIONS)]
+    wiki_max_prior_revisions: u32,
+    /// Maximum Markdown bytes in current pages and prior revisions per vault.
+    #[arg(long, env = "BOARD_WIKI_MAX_VAULT_BYTES", value_parser = parse_byte_count, default_value_t = limits::DEFAULT_WIKI_VAULT_BYTES)]
+    wiki_max_vault_bytes: u64,
+    /// Maximum pages in one wiki import when import is available.
+    #[arg(long, env = "BOARD_WIKI_MAX_IMPORT_PAGES", default_value_t = limits::DEFAULT_WIKI_IMPORT_PAGES)]
+    wiki_max_import_pages: u32,
     /// Fleet executable for fleet delivery (defaults to resolving `fleet` on PATH).
     #[arg(long, env = "BOARD_FLEET_BIN")]
     fleet_bin: Option<PathBuf>,
@@ -291,10 +303,18 @@ async fn run(cli: Cli) -> Result<()> {
     )
     .map_err(anyhow::Error::msg)
     .context("invalid attachment limits")?;
+    let wiki_limits = WikiLimits::new(
+        cli.wiki_max_page_bytes,
+        cli.wiki_max_prior_revisions,
+        cli.wiki_max_vault_bytes,
+        cli.wiki_max_import_pages,
+    )
+    .context("invalid wiki limits")?;
     let settings = Settings {
         address: cli.http_addr,
         allow_remote_https: cli.allow_remote_https,
         attachment_limits,
+        wiki_limits,
         fleet_bin: resolve_fleet_bin(cli.fleet_bin)?,
         exit_with_pid: cli.exit_with_pid,
         presence_window: cli.presence_window,
@@ -326,6 +346,7 @@ struct Settings {
     address: SocketAddr,
     allow_remote_https: bool,
     attachment_limits: AttachmentLimits,
+    wiki_limits: WikiLimits,
     fleet_bin: Option<PathBuf>,
     exit_with_pid: Option<std::num::NonZeroU32>,
     presence_window: std::time::Duration,
@@ -343,6 +364,7 @@ async fn run_owned(
         address,
         allow_remote_https,
         attachment_limits,
+        wiki_limits,
         fleet_bin,
         exit_with_pid,
         presence_window,
@@ -389,10 +411,10 @@ async fn run_owned(
     };
     let blobs: Arc<dyn BlobStore> =
         Arc::new(LocalBlobStore::open(owner.home().join("attachments")).await?);
-    let blob_lock = BlobLock::default();
     let board = Arc::new(
         Board::with_presence_window(store.clone(), meta, presence_window)
-            .with_attachments(blobs, blob_lock.clone(), attachment_limits)
+            .with_attachments(blobs, BlobLock::default(), attachment_limits)
+            .with_wiki_limits(wiki_limits)
             .with_mcp_http(mcp_http)
             .with_mcp_events(mcp_events),
     );
@@ -406,81 +428,84 @@ async fn run_owned(
     let interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
     let terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let hangup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
+    // The first heartbeat lands before readiness, so a running daemon always
+    // has a record.
+    let first_beat = Arc::clone(&liveness);
+    if let Err(error) = tokio::task::spawn_blocking(move || first_beat.beat()).await? {
+        tracing::warn!(error = %error, "daemon.heartbeat_failed");
+    }
+    // The normal handler's streams exist (above), so a signal from here on is
+    // queued for it; the startup watcher can go, unless it already took a
+    // signal: then it ends the process, and discovery is never published.
+    let mut late_signal = None;
+    if STARTUP.run_takes() {
+        startup_signals.abort();
+        // Once the watcher is finished, a signal it kept is stored.
+        let _ = startup_signals.await;
+        late_signal = STARTUP.take_kept();
+    } else {
+        let _ = startup_signals.await;
+    }
+    // Serialize discovery off the runtime, retaining the run-dir owner here.
+    let publish_owner = Arc::clone(owner);
+    let info_for_publish = info.clone();
     let collector = board.start_attachment_collector();
-    let served: Result<std::io::Result<()>> = async {
-        // The first heartbeat lands before readiness, so a running daemon always
-        // has a record.
-        let first_beat = Arc::clone(&liveness);
-        if let Err(error) = tokio::task::spawn_blocking(move || first_beat.beat()).await? {
-            tracing::warn!(error = %error, "daemon.heartbeat_failed");
-        }
-        // The normal handler's streams exist (above), so a signal from here on is
-        // queued for it; the startup watcher can go, unless it already took a
-        // signal: then it ends the process, and discovery is never published.
-        let mut late_signal = None;
-        if STARTUP.run_takes() {
-            startup_signals.abort();
-            // Once the watcher is finished, a signal it kept is stored.
-            let _ = startup_signals.await;
-            late_signal = STARTUP.take_kept();
-        } else {
-            let _ = startup_signals.await;
-        }
-        // Serialize discovery off the runtime, retaining the run-dir owner here.
-        let publish_owner = Arc::clone(owner);
-        let info_for_publish = info.clone();
+    let publication: Result<()> = async {
         tokio::task::spawn_blocking(move || publish_owner.publish(&info_for_publish)).await??;
-        startup.ready();
-        tracing::info!(pid = info.pid, socket = %info.socket.display(), http_url = ?info.http_url, "daemon.ready");
-        let heartbeat = spawn_heartbeat(&board, Arc::clone(&liveness));
-        let signal_board = Arc::clone(&board);
-        let watched_home = owner.home().to_path_buf();
-        // Set before a signal or parent exit requests shutdown, so a shutdown
-        // without it came from the shutdown request (`board daemon stop`).
-        let signalled = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let signal_flag = Arc::clone(&signalled);
-        let signals = tokio::spawn(async move {
-            let cause = tokio::select! {
-                signal = shutdown_signal(interrupt, terminate, hangup) => signal,
-                () = process_exited(exit_with_pid) => {
-                    tracing::info!("daemon.parent_exited");
-                    "parent_exited"
-                }
-                () = home_removed(watched_home) => {
-                    tracing::info!("daemon.home_removed");
-                    "home_removed"
-                }
-            };
-            signal_flag.store(true, std::sync::atomic::Ordering::Release);
-            signal_board.request_shutdown();
-            tracing::info!(cause, "daemon.shutdown_requested");
-        });
-        if let Some(signal) = late_signal {
-            signalled.store(true, std::sync::atomic::Ordering::Release);
-            board.request_shutdown();
-            tracing::info!(cause = signal.name(), "daemon.shutdown_requested");
-        }
-        let result =
-            board_http::serve(Arc::clone(&board), listeners, board.shutdown_receiver()).await;
-        if result.is_ok() && !signalled.load(std::sync::atomic::Ordering::Acquire) {
-            tracing::info!(cause = "shutdown_request", "daemon.shutdown_requested");
-        }
-        board.request_shutdown();
-        presence_sweeper.await?;
-        delivery.await?;
-        heartbeat.await?;
-        signals.abort();
-        let _ = signals.await;
-        Ok(result)
+        Ok(())
     }
     .await;
-
-    // Stop the collector before closing its store. Wait for unlinks without a
-    // deadline: a stuck unlink keeps the home lock, and the stop command times out.
-    let (collector_joined, _idle) = board.stop_erase_sources(collector).await;
-    let result = served?;
-    collector_joined.context("attachment collector task failed")?;
+    if let Err(error) = publication {
+        let (collector_result, _idle) = board.stop_erase_sources(collector).await;
+        collector_result.context("attachment collector task failed")?;
+        return Err(error);
+    }
+    startup.ready();
+    tracing::info!(pid = info.pid, socket = %info.socket.display(), http_url = ?info.http_url, "daemon.ready");
+    let heartbeat = spawn_heartbeat(&board, Arc::clone(&liveness));
+    let signal_board = Arc::clone(&board);
+    let watched_home = owner.home().to_path_buf();
+    // Set before a signal or parent exit requests shutdown, so a shutdown
+    // without it came from the shutdown request (`board daemon stop`).
+    let signalled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let signal_flag = Arc::clone(&signalled);
+    let signals = tokio::spawn(async move {
+        let cause = tokio::select! {
+            signal = shutdown_signal(interrupt, terminate, hangup) => signal,
+            () = process_exited(exit_with_pid) => {
+                tracing::info!("daemon.parent_exited");
+                "parent_exited"
+            }
+            () = home_removed(watched_home) => {
+                tracing::info!("daemon.home_removed");
+                "home_removed"
+            }
+        };
+        signal_flag.store(true, std::sync::atomic::Ordering::Release);
+        signal_board.request_shutdown();
+        tracing::info!(cause, "daemon.shutdown_requested");
+    });
+    if let Some(signal) = late_signal {
+        signalled.store(true, std::sync::atomic::Ordering::Release);
+        board.request_shutdown();
+        tracing::info!(cause = signal.name(), "daemon.shutdown_requested");
+    }
+    let result = board_http::serve(Arc::clone(&board), listeners, board.shutdown_receiver()).await;
+    if result.is_ok() && !signalled.load(std::sync::atomic::Ordering::Acquire) {
+        tracing::info!(cause = "shutdown_request", "daemon.shutdown_requested");
+    }
+    board.request_shutdown();
+    let presence_result = presence_sweeper.await;
+    let delivery_result = delivery.await;
+    let heartbeat_result = heartbeat.await;
+    signals.abort();
+    let _ = signals.await;
+    let (collector_result, _idle) = board.stop_erase_sources(collector).await;
     drop(board);
+    presence_result?;
+    collector_result.context("attachment collector task failed")?;
+    delivery_result?;
+    heartbeat_result?;
     // SSE producers cancel when shutdown is signalled. Give their Drop paths a
     // chance to release store handles before explicitly joining the writer.
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);

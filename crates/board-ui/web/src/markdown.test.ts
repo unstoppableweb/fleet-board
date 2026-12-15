@@ -2,6 +2,7 @@ import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { inlineText, markdownText, MAX_INLINE_DEPTH, MAX_TABLE_CELLS, parseInline, parseMarkdown, redactText, safeHref, shownTarget, type Block, type Inline } from "./markdown";
 import { loadTokenTable, redactEdits, redactTracked } from "./safeLinks";
 import * as safeLinks from "./safeLinks";
+import { countScans } from "./testScans";
 import { countWork } from "./workMeter";
 import tokenShape from "../../../board-core/tests/vectors/token-shape.json?raw";
 
@@ -944,9 +945,41 @@ describe("adversarial input stays linear", () => {
     const small = steps(SIZE / 4);
     const large = steps(SIZE);
     expect(small > 0 && large <= 5 * small, `steps ${small} -> ${large}`).toBe(true);
+    // Scans: the characters its regular expressions and string scans examine grow the same way (up to 6 times: a
+    // fixed part that does not scale makes a linear count grow a little over 4 times at this size; a quadratic one grows 16).
+    const scans = (size: number): number => {
+      const text = make(size);
+      return countScans(() => void render(text));
+    };
+    const smallScans = scans(SIZE / 4);
+    const largeScans = scans(SIZE);
+    expect(largeScans <= 6 * smallScans + 64, `scans ${smallScans} -> ${largeScans}`).toBe(true);
     const time = linearTime((scale) => render(make((SIZE / 4) * scale)));
     console.info(`time ${time.small} -> ${time.large} ms`);
   }, LINEAR_TIMEOUT_MS);
+
+  // The scan counter itself: a quadratic scan reads as quadratic, a linear one as linear, and it puts the built-ins back.
+  it("counts a quadratic scan as quadratic and a linear one as linear", () => {
+    const quadratic = (n: number): number => {
+      const text = "a".repeat(n);
+      return countScans(() => {
+        for (let i = 0; i < n; i += 1) text.indexOf("b", i);
+      });
+    };
+    const linear = (n: number): number => {
+      const text = "a".repeat(n);
+      return countScans(() => void (text.indexOf("b") + Number(/b/.test(text))));
+    };
+    expect(quadratic(8000) > 8 * quadratic(2000), "a quadratic scan grows about 16 times").toBe(true);
+    expect(linear(8000) <= 5 * linear(2000), "a linear scan grows about 4 times").toBe(true);
+  });
+
+  it("puts the built-in methods back after a count, also when the run throws", () => {
+    const before = [RegExp.prototype.exec, String.prototype.indexOf, String.prototype.includes, String.prototype.split];
+    countScans(() => void "abc".indexOf("c"));
+    expect(() => countScans(() => { throw new Error("x"); })).toThrow("x");
+    expect([RegExp.prototype.exec, String.prototype.indexOf, String.prototype.includes, String.prototype.split]).toEqual(before);
+  });
 
   // PR #90's gate (P2-4): many tokens split by markup, many glued access
   // links and many mentions between redactions stay linear (each piece is

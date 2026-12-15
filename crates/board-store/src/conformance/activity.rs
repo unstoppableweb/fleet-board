@@ -418,7 +418,7 @@ pub async fn owner_activity_refresh_contract(store: Arc<dyn Store>) -> CaseResul
             &at(&owner, 24),
             ClaimNext {
                 board: board.board.id,
-                owner: owner_id,
+                owner: board_core::ClaimNextOwner::Unowned(owner_id),
                 from: vec![queued],
                 to_status: None,
                 project: None,

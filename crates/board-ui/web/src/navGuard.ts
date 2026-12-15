@@ -25,7 +25,7 @@ interface Draft {
 /** Every mounted editor's draft, in the order they registered. */
 const drafts = new Set<Draft>();
 const watchers = new Set<() => void>();
-const changed = (): void => {
+export const notifyDraftsChanged = (): void => {
   for (const watch of watchers) watch();
 };
 
@@ -37,13 +37,13 @@ const changed = (): void => {
 export function registerDraft(place: string, dirty: () => boolean, scope: "leave" | "unload" = "leave"): () => void {
   const draft = { place, dirty, unloadOnly: scope === "unload" };
   drafts.add(draft);
-  changed();
+  notifyDraftsChanged();
   return () => {
-    if (drafts.delete(draft)) changed();
+    if (drafts.delete(draft)) notifyDraftsChanged();
   };
 }
 
-/** Calls `watch` whenever a draft is registered or removed; returns the unsubscribe. */
+/** Calls `watch` when draft places need to be re-checked; returns the unsubscribe. */
 export function onDraftsChanged(watch: () => void): () => void {
   watchers.add(watch);
   return () => watchers.delete(watch);

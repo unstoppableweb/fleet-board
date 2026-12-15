@@ -29,10 +29,13 @@ pub(crate) async fn read_json<T: DeserializeOwned>(source: &str) -> Result<T> {
 }
 
 /// Parses a JSON question or answer value; future formats can plug in here.
+/// The error names the place of the fault, never the text of the input.
 fn parse_json<T: DeserializeOwned>(contents: &[u8]) -> Result<T> {
     serde_json::from_slice(contents).map_err(|error| {
         anyhow::Error::new(ApiError::invalid_request(format!(
-            "input must be valid JSON: {error}"
+            "input must be valid JSON (line {}, column {})",
+            error.line(),
+            error.column()
         )))
     })
 }

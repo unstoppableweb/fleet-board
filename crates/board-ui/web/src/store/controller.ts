@@ -32,6 +32,8 @@ export interface ControllerOptions {
   roles?: boolean;
   /** Task view: also keep the board's projects, for the project filter. */
   projectList?: boolean;
+  /** Hosted board reads use the same not_found for a missing board and a missing grant. */
+  onUnavailable?: () => void;
   /** Clock and timers, injectable for tests. */
   now?: () => number;
   setTimer?: (fn: () => void, ms: number) => unknown;
@@ -142,6 +144,7 @@ export class BoardController {
   private board: string;
   readonly kind: ItemKind;
   private readonly projectList: boolean;
+  private readonly onUnavailable: (() => void) | undefined;
   private readonly now: () => number;
   private readonly setTimer: (fn: () => void, ms: number) => unknown;
   private readonly clearTimer: (handle: unknown) => void;
@@ -155,7 +158,7 @@ export class BoardController {
   private readonly resources = new Set<{ close(): void }>();
   private snapshotLoading = false;
   /** A reset is pending: the next snapshot may start another timeline. */
-  private rewound = false;
+  private rewound: boolean | "unavailable" = false;
   private bufferedEvents: EventEnvelope[] = [];
   private readonly reloadListeners = new Set<(cursor: Cursor) => void>();
   private readonly moveListeners = new Set<(written: ItemWritten) => void>();
@@ -164,6 +167,7 @@ export class BoardController {
     this.board = board;
     this.kind = options.kind ?? "task";
     this.projectList = (options.projectList ?? false) && this.kind === "task";
+    this.onUnavailable = options.onUnavailable;
     this.perStatus = options.perStatus ?? 50;
     this.pageSize = options.pageSize ?? 100;
     this.store = new BoardStore(options.mapLimit ?? 50_000, this.kind, options.self ?? null, options.roles ?? false);
@@ -202,6 +206,18 @@ export class BoardController {
     this.moveListeners.clear();
   }
 
+  /** Hides a board and invalidates in-flight reads until its next snapshot. */
+  suspendGrant(): void {
+    if (this.disposed || this.store.boardDeleted) return;
+    this.epoch += 1;
+    this.snapshotLoading = false;
+    this.bufferedEvents = [];
+    this.rewound = "unavailable";
+    if (this.store.boardUnavailable) return this.store.setReloading(false);
+    this.store.markBoardUnavailable();
+    this.onUnavailable?.();
+  }
+
   /** Closes `resource` on `dispose` (at once if already disposed). */
   track(resource: { close(): void }): () => void {
     if (this.disposed) {
@@ -227,12 +243,12 @@ export class BoardController {
    * seqs), so the store counts a new one (`BoardStore.timeline`).
    */
   reset(): Promise<void> {
-    this.rewound = true;
+    this.rewound ||= true;
     return this.startLoad();
   }
 
   applyEvent(event: EventEnvelope): void {
-    if (this.disposed || this.store.boardDeleted) return;
+    if (this.disposed || this.store.boardDeleted || this.store.boardUnavailable) return;
     if (event.kind === "reset") {
       void this.reset().catch(() => undefined);
       return;
@@ -257,7 +273,7 @@ export class BoardController {
   async loadMore(status: StatusId, manual = false): Promise<void> {
     // During a load the columns are about to be rebuilt: the view asks again
     // once the snapshot lands.
-    if (this.disposed || this.store.boardDeleted || this.snapshotLoading) return;
+    if (this.disposed || this.store.boardDeleted || this.store.boardUnavailable || this.snapshotLoading) return;
     const epoch = this.epoch;
     const request = this.store.beginPage(status, this.now(), manual);
     if (request === undefined) return;
@@ -271,7 +287,10 @@ export class BoardController {
       });
       if (epoch !== this.epoch) return;
       if (!this.acceptCursor(page.cursor, epoch)) return;
-      if (this.store.applyPage(status, request.generation, page)) this.reloadOnOverflow();
+      if (this.store.applyPage(status, request.generation, page)) {
+        this.reloadOnOverflow();
+        this.repullIncomplete(epoch, true);
+      }
     } catch (error) {
       if (epoch !== this.epoch) return;
       if (hasCode(error, "snapshot_required")) {
@@ -374,7 +393,7 @@ export class BoardController {
     const epoch = this.epoch;
     const membership = this.store.membershipMark;
     try {
-      const result = await this.callKeyed("update_item", { item: task, priority, if_version: ifVersion }, key);
+      const result = await this.call("update_item", { item: task, priority, if_version: ifVersion }, undefined, { idempotency_key: key });
       // After a reload the snapshot (and the write's own event) decide.
       const current = this.acceptCursor(result.cursor, epoch);
       this.store.settlePriority(task, token, current ? { card: result.item, seq: cursorSeq(result.cursor) } : undefined);
@@ -414,7 +433,7 @@ export class BoardController {
     const epoch = this.epoch;
     const membership = this.store.membershipMark;
     try {
-      const result = await this.callKeyed("create_item", { ...params, board: this.board, kind: this.kind }, key);
+      const result = await this.call("create_item", { ...params, board: this.board, kind: this.kind }, undefined, { idempotency_key: key });
       if (this.acceptCursor(result.cursor, epoch)) this.store.applyFetchedItem(result.item, result.cursor);
       return { ok: true, item: result.item, written: result };
     } catch (error) {
@@ -488,10 +507,11 @@ export class BoardController {
    * when the cursor is another store's (which reloads the board).
    */
   applyForeignCards(cards: readonly ItemCard[], cursor: Cursor): boolean {
-    if (this.disposed || this.snapshotLoading || this.store.storeId === null) return false;
+    if (this.disposed || this.store.boardDeleted || this.store.boardUnavailable || this.snapshotLoading || this.store.storeId === null) return false;
     if (!this.acceptCursor(cursor, this.epoch)) return false;
     for (const card of cards) this.store.applyHeldCard(card, cursor);
     this.reloadOnOverflow();
+    this.repullIncomplete(this.epoch, true);
     return true;
   }
 
@@ -517,16 +537,12 @@ export class BoardController {
   }
 
   /** Sends an RPC that `dispose` aborts. */
-  private call: Rpc = (method, params) => {
+  private call: Rpc = (method, params, _signal, meta) => {
     if (this.disposed) return Promise.reject(new Error("the board view is closed"));
-    return this.rpc(method, params, this.abort.signal);
+    return this.rpc(method, params, this.abort.signal, meta);
   };
 
-  /** `call`, with an idempotency key in the request's `meta`. */
-  private callKeyed<M extends MethodName>(method: M, params: ParamsOf<M>, key: string): Promise<ResultOf<M>> {
-    if (this.disposed) return Promise.reject(new Error("the board view is closed"));
-    return this.rpc(method, params, this.abort.signal, { idempotency_key: key });
-  }
+
 
   /** Runs `fn` after `ms` unless the controller is disposed first. */
   private schedule(fn: () => void, ms: number): void {
@@ -555,6 +571,7 @@ export class BoardController {
     if (this.disposed) return Promise.resolve();
     const epoch = ++this.epoch;
     this.snapshotLoading = true;
+    this.store.setReloading(true);
     this.bufferedEvents = [...initialEvents];
     return this.fetchSnapshot(epoch, 0, 0);
   }
@@ -587,15 +604,19 @@ export class BoardController {
         await this.fetchSnapshot(epoch, retries + 1, failures);
         return;
       }
-      // The id resolved once and no longer does: the board was deleted.
+      if (hasCode(error, "not_found") && this.onUnavailable !== undefined) {
+        this.suspendGrant();
+        return;
+      }
       if (hasCode(error, "not_found") && this.store.board() !== null) {
-        this.snapshotLoading = false;
         this.store.markBoardDeleted();
         this.dispose();
         return;
       }
       if (isPermanent(error)) {
         this.snapshotLoading = false;
+        this.store.setOutOfSync(this.store.board() !== null);
+        this.store.setReloading(false);
         throw error;
       }
       this.store.setOutOfSync(true);
@@ -627,6 +648,12 @@ export class BoardController {
     if (effect.refreshBoard) void this.refreshBoard(this.epoch);
     if (effect.rerank !== undefined) void this.reloadRerankedColumn(effect.rerank.status, effect.rerank.generation, this.epoch);
     if (effect.reload || this.store.takeReloadRequest()) void this.startLoad().catch(() => undefined);
+    const scoped = isRecord(event.data) && event.data.dependency_counts_omitted === true;
+    this.repullIncomplete(this.epoch, scoped);
+  }
+
+  private repullIncomplete(epoch: number, scoped: boolean): void {
+    for (const id of this.store.takeIncomplete()) void this.repullConflictedItem(id, epoch, true, scoped);
   }
 
   /**
@@ -645,7 +672,10 @@ export class BoardController {
       });
       if (epoch !== this.epoch) return;
       if (!this.acceptCursor(page.cursor, epoch)) return;
-      if (this.store.applyPage(status, generation, page)) this.reloadOnOverflow();
+      if (this.store.applyPage(status, generation, page)) {
+        this.reloadOnOverflow();
+        this.repullIncomplete(epoch, true);
+      }
     } catch (error) {
       if (epoch !== this.epoch) return;
       if (hasCode(error, "snapshot_required")) {
@@ -754,17 +784,27 @@ export class BoardController {
    * only by the strictly-newer version rule. Otherwise it is dropped: the
    * conflicting change's own event, and the columns' fresh pages, decide.
    */
-  private async repullConflictedItem(item: ItemId, epoch: number): Promise<void> {
+  private async repullConflictedItem(item: ItemId, epoch: number, incomplete = false, scoped = false): Promise<void> {
     const mark = this.store.generationMark;
+    // A read for an incomplete event is dropped only when the column that receives the card changed meanwhile.
+    const columns = incomplete ? this.store.columnGenerations() : undefined;
     try {
       const result = await this.call("get_item", { item });
       if (epoch !== this.epoch) return;
       if (!this.acceptCursor(result.cursor, epoch)) return;
-      if (this.store.generationMark !== mark) return;
+      if (columns === undefined) {
+        if (this.store.generationMark !== mark) return;
+      } else {
+        // The column that receives the card must have been observed when the read began, and must not have changed.
+        const seen = columns.get(result.item.status_id);
+        if (seen === undefined || this.store.columnGeneration(result.item.status_id) !== seen) return;
+      }
       this.store.applyFetchedItem(result.item, result.cursor);
       this.reloadOnOverflow();
     } catch (error) {
-      if (epoch === this.epoch && hasCode(error, "snapshot_required")) await this.resetQuietly();
+      if (epoch !== this.epoch || this.disposed) return;
+      if (hasCode(error, "snapshot_required")) await this.resetQuietly();
+      else if (scoped && !isPermanent(error)) await this.startLoad().catch(() => undefined);
     }
   }
 

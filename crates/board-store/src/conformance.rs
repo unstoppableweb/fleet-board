@@ -13,10 +13,10 @@ use std::{
 };
 
 use board_core::{
-    AgentId, BoardId, BoardRef, BoardSlug, Color, CommentBody, CommentKind, ConflictReason, Cursor,
-    Event, EventBody, EventKind, EventTag, Fingerprint, IdempotencyKey, ItemId, ItemKey, ItemRef,
-    MoveReason, OwnerFilter, PageRequest, Priority, Seq, StatusCategory, StatusId, StatusName,
-    StatusRef, StoreId, TaskId, Timestamp,
+    AgentId, BoardId, BoardRef, BoardSlug, ClaimNextOwner, Color, CommentBody, CommentKind,
+    ConflictReason, Cursor, Event, EventBody, EventKind, EventTag, Fingerprint, IdempotencyKey,
+    ItemId, ItemKey, ItemRef, MoveReason, OwnerFilter, PageRequest, Priority, Seq, StatusCategory,
+    StatusId, StatusName, StatusRef, StoreId, TaskId, Timestamp,
     input::{
         BoardPatch, ClaimItem, ClaimNext, ItemPatch, ItemQuery, MoveTo, NewBoard, NewItem,
         NewStatus, Position, Precondition, ReleaseItem, SetOwner,
@@ -36,6 +36,12 @@ pub use lanes::{
     delivery_lanes_failure_contract, delivery_lanes_order_contract, delivery_lanes_quiet_contract,
     delivery_lanes_race_contract,
 };
+mod hosted_notices;
+pub use hosted_notices::{
+    hosted_delivery_retry_scope_contract, hosted_delivery_scope_contract,
+    hosted_delivery_watch_contract, hosted_duplicate_summary_contract,
+    hosted_inbox_board_filter_contract, hosted_notice_scope_contract,
+};
 mod delivery;
 pub use delivery::{
     delivery_batch_cap_contract, delivery_degrade_escalation_contract,
@@ -43,7 +49,8 @@ pub use delivery::{
     delivery_exclusion_lift_contract, delivery_hook_ack_race_contract, delivery_hook_contract,
     delivery_last_delivery_contract, delivery_last_error_contract,
     delivery_lease_reclaim_notice_contract, delivery_lease_renewal_contract,
-    delivery_outbox_contract, delivery_probe_claim_race_contract, delivery_probe_schedule_contract,
+    delivery_one_pass_reclaims_two_expired_batches, delivery_outbox_contract,
+    delivery_probe_claim_race_contract, delivery_probe_schedule_contract,
     delivery_quiet_window_contract, delivery_reclaim_disable_contract,
     delivery_recovery_drain_contract, delivery_recovery_rearm_contract, delivery_repoint_contract,
     delivery_wait_accounting_contract,
@@ -57,9 +64,10 @@ pub use activity::{
 mod attachments;
 pub use attachments::{
     attachment_comment_limit_contract, attachment_crud_contract, attachment_idempotency_contract,
-    attachment_owner_activity_contract, attachment_permissions_contract, attachment_quota_contract,
-    attachment_quota_race_and_backup_contract, attachment_storage_full_contract,
-    attachment_total_usage_contract, attachment_usage_contract, idempotency_method_contract,
+    attachment_key_contract, attachment_owner_activity_contract, attachment_permissions_contract,
+    attachment_quota_contract, attachment_quota_race_and_backup_contract,
+    attachment_storage_full_contract, attachment_total_usage_contract, attachment_usage_contract,
+    fixture_blob_digest, idempotency_method_contract,
 };
 mod comment_edits;
 pub use comment_edits::{
@@ -74,14 +82,17 @@ pub use item_redaction::{
 };
 mod inbox;
 pub use inbox::{
-    comment_threads_contract, inbox_direct_contract,
-    inbox_keyed_replay_and_settings_patch_contract, inbox_notifications_contract,
-    inbox_overflow_contract, inbox_races_contract, inbox_retention_horizon_contract,
+    comment_threads_contract, inbox_board_access_contract, inbox_board_access_local_contract,
+    inbox_direct_contract, inbox_keyed_replay_and_settings_patch_contract,
+    inbox_notifications_contract, inbox_overflow_contract, inbox_races_contract,
+    inbox_retention_horizon_contract, settings_patch_contract,
     structured_wait_answer_race_contract, structured_wait_contract,
     wait_answered_comment_delete_contract, wait_lookup_ignores_custom_field_contract,
     wait_reactivate_attachment_context_board_contract, wait_reactivate_concurrency_contract,
     wait_reactivate_contract, wait_reactivate_duplicate_active_contract,
-    wait_reactivate_stored_text_contract, waiting_on_contract,
+    wait_reactivate_stored_text_contract, wait_target_expired_concurrency_contract,
+    wait_target_expired_contract, wait_target_expired_delivery_contract,
+    wait_target_expired_stored_text_contract, waiting_on_contract,
 };
 mod history;
 pub use history::{
@@ -99,11 +110,14 @@ pub use estimates::{
 };
 mod boards_items;
 pub use boards_items::{
-    atomic_key_replay_contract, board_aliases_contract, board_move_policy_contract,
-    board_roles_admin_operations_contract, board_roles_last_admin_contract, bounds_contract,
-    claim_next_filters_contract, label_membership_counter_races_contract, labels_contract,
-    membership_ownership_contract, projects_messages_instructions_contract,
-    status_category_completion_contract,
+    atomic_key_replay_contract, board_alias_release_contract, board_aliases_contract,
+    board_move_policy_contract, board_roles_admin_operations_contract,
+    board_roles_last_admin_contract, bounds_contract, claim_next_filters_contract,
+    expired_item_owner_release_contract, hosted_keyed_create_retry_contract,
+    label_catalog_contract, label_membership_counter_races_contract, labels_contract,
+    member_item_statuses_contract, membership_ownership_contract,
+    projects_messages_instructions_contract, released_alias_keyed_retry_contract,
+    status_category_completion_contract, unresolved_mentions_contract,
 };
 mod board_watches;
 pub use board_watches::{
@@ -114,8 +128,8 @@ pub use board_watches::{
 mod agents;
 pub use agents::{
     agents_contract, agents_sharing_a_board_contract, delegate_expiry_contract,
-    identity_attribution_contract, list_boards_member_filter_contract,
-    stale_credential_writes_contract,
+    identity_attribution_contract, list_boards_member_filter_contract, member_board_reads_contract,
+    shared_board_members_contract, stale_credential_writes_contract, write_time_expiry_contract,
 };
 mod unified;
 pub use unified::unified_column_contract;
@@ -162,9 +176,10 @@ mod updates;
 pub use updates::item_patch_and_timestamps_contract;
 mod dependencies;
 pub use dependencies::{
-    claim_next_dependencies_contract, cross_board_dependency_contract, dependencies_contract,
+    claim_next_dependencies_contract, cross_board_dependency_contract,
+    cross_board_dependency_recount_contract, dependencies_contract,
     dependency_counter_maintenance_contract, dependency_cycle_race_contract,
-    dependency_notifications_contract,
+    dependency_notifications_contract, duplicate_repoint_large_closure_contract,
 };
 mod ownership;
 pub use ownership::{
@@ -183,6 +198,14 @@ pub use relations::{
     duplicate_dependency_repoint_contract, duplicate_mark_and_reopen_contract,
     duplicate_permission_and_races_contract, duplicate_replacement_and_deletion_contract,
     duplicate_status_role_contract, related_items_contract,
+};
+mod resolve_refs;
+pub use resolve_refs::resolve_items_contract;
+mod wiki;
+pub use wiki::{
+    wiki_append_contract, wiki_board_delete_contract, wiki_board_delete_expiry_contract,
+    wiki_revision_byte_limits_contract, wiki_revision_expiry_contract,
+    wiki_revision_keyed_replay_contract, wiki_revision_rollback_contract,
 };
 
 type CaseResult<T = ()> = Result<T, StoreError>;
@@ -475,6 +498,18 @@ pub async fn board_status_contract(store: Arc<dyn Store>) -> CaseResult {
             .await,
         Err(StoreError::Conflict(ConflictReason::NameTaken))
     ));
+    // Names fold ASCII letters only (SQLite NOCASE): both of these exist.
+    for name in ["\u{fc}ber", "\u{dc}ber"] {
+        store
+            .create_status(
+                &context(store.as_ref(), 105).await?,
+                board.board.id,
+                board_core::ItemKind::Task,
+                status_input(name, StatusCategory::Review)?,
+                None,
+            )
+            .await?;
+    }
     let updated = store
         .update_status(
             &context(store.as_ref(), 106).await?,
@@ -1773,7 +1808,7 @@ pub async fn default_categories_contract(store: Arc<dyn Store>) -> CaseResult {
                 &context(store.as_ref(), 803).await?,
                 ClaimNext { project:None,message:None,
                     board: board.board.id,
-                    owner: owner(store.as_ref(),"agent:missing-queued").await?,
+                    owner: ClaimNextOwner::Unowned(owner(store.as_ref(),"agent:missing-queued").await?),
                     from: Vec::new(),
                     to_status: None,
                     labels: Vec::new(),
@@ -1785,6 +1820,87 @@ pub async fn default_categories_contract(store: Arc<dyn Store>) -> CaseResult {
         Err(StoreError::Invalid(message))
             if message.contains("queued") || message.contains("active")
     ));
+
+    let ctx = context(store.as_ref(), 804).await?;
+    let caller = ctx.actor.id().ok_or(StoreError::Unauthorized)?;
+    for (slug, queued, backlog, source) in [
+        ("named-backlog", false, StatusCategory::Backlog, Some(1)),
+        ("queued-first", true, StatusCategory::Backlog, Some(3)),
+        ("no-named-backlog", false, StatusCategory::Review, None),
+    ] {
+        let mut statuses = vec![
+            status_input("Triage", StatusCategory::Backlog)?,
+            status_input("bAcKLoG", backlog)?,
+            status_input("Working", StatusCategory::Active)?,
+        ];
+        if queued {
+            statuses.push(status_input("Ready", StatusCategory::Queued)?);
+            statuses.push(status_input("Later", StatusCategory::Queued)?);
+        }
+        let board = store
+            .create_board(&ctx, board_input(slug, Some(statuses))?)
+            .await?
+            .value;
+        for mode in [ClaimNextOwner::Unowned(caller), ClaimNextOwner::Mine] {
+            let mut candidates = Vec::new();
+            for (index, status) in board.task_statuses.iter().enumerate() {
+                let mut request = item_input(
+                    board.board.id,
+                    Some(status.id),
+                    "Defaults candidate",
+                    Position::Bottom,
+                    None,
+                    None,
+                )?;
+                request.owner = (mode == ClaimNextOwner::Mine).then_some(caller);
+                request.priority = if index == 0 {
+                    Priority::Urgent
+                } else {
+                    Priority::High
+                };
+                candidates.push(store.create_item(&ctx, request, None).await?.value.item.id);
+            }
+            let claim = ClaimNext {
+                board: board.board.id,
+                owner: mode,
+                from: Vec::new(),
+                to_status: None,
+                project: None,
+                labels: Vec::new(),
+                min_priority: None,
+                message: None,
+                reopen: false,
+            };
+            let result = store.claim_next_task(&ctx, claim.clone()).await;
+            if let Some(source) = source {
+                assert_eq!(
+                    result?.value.map(|task| task.item.id),
+                    Some(candidates[source])
+                );
+                if queued {
+                    let second = store.claim_next_task(&ctx, claim.clone()).await?;
+                    assert_eq!(
+                        second.value.map(|task| task.item.id),
+                        Some(candidates[source + 1])
+                    );
+                }
+            } else {
+                assert!(
+                    matches!(result, Err(StoreError::Invalid(message)) if message.contains("--from"))
+                );
+            }
+            let explicit = store
+                .claim_next_task(
+                    &ctx,
+                    ClaimNext {
+                        from: vec![board.task_statuses[0].id],
+                        ..claim
+                    },
+                )
+                .await?;
+            assert_eq!(explicit.value.map(|task| task.item.id), Some(candidates[0]));
+        }
+    }
     Ok(())
 }
 
@@ -1936,7 +2052,7 @@ pub async fn claim_next_ordering_contract(store: Arc<dyn Store>) -> CaseResult {
         project: None,
         message: None,
         board: board.board.id,
-        owner: owner(store.as_ref(), "agent:ordering-claimer").await?,
+        owner: ClaimNextOwner::Unowned(owner(store.as_ref(), "agent:ordering-claimer").await?),
         from: vec![queued, later_queued.id],
         to_status: Some(active),
         labels: selected_labels,
@@ -1988,6 +2104,106 @@ pub async fn claim_next_ordering_contract(store: Arc<dyn Store>) -> CaseResult {
         store.get_item(missing_label_id).await?.value.card.owner,
         None
     );
+
+    let mut ctx = context_as(store.as_ref(), "agent:ordering-claimer", 824).await?;
+    let owner = ctx.actor.id().ok_or(StoreError::Unauthorized)?;
+    let backlog = board.task_statuses[0].id;
+    let done = board.task_statuses[5].id;
+    let before = store.get_item(high_top_id).await?.value.card;
+    assert_eq!(before.owner.as_ref().map(|agent| agent.id), Some(owner));
+    assert!(before.claimed_at.is_some());
+    store
+        .move_item(
+            &ctx,
+            high_top_id,
+            MoveTo {
+                status: backlog,
+                position: Position::Top,
+            },
+            None,
+            Precondition::default(),
+        )
+        .await?;
+    let blocker = make_item(&store, board.board.id, None, "next-blocker", 825).await?;
+    let mut blocked = item_input(
+        board.board.id,
+        Some(backlog),
+        "blocked-owned",
+        Position::Top,
+        None,
+        None,
+    )?;
+    blocked.priority = Priority::Urgent;
+    blocked.owner = Some(owner);
+    let ItemId::Task(blocker) = blocker.item.id else {
+        return Err(StoreError::Internal("expected a task dependency".into()));
+    };
+    blocked.dependencies.push(blocker);
+    store.create_item(&ctx, blocked, None).await?;
+    let mut done_task = item_input(
+        board.board.id,
+        Some(done),
+        "done-owned",
+        Position::Top,
+        None,
+        None,
+    )?;
+    done_task.priority = Priority::Urgent;
+    done_task.owner = Some(owner);
+    store.create_item(&ctx, done_task, None).await?;
+    let mut other = item_input(
+        board.board.id,
+        Some(backlog),
+        "other-owned",
+        Position::Top,
+        None,
+        None,
+    )?;
+    other.priority = Priority::Urgent;
+    other.owner = Some(self::owner(store.as_ref(), "agent:other-claimer").await?);
+    store.create_item(&ctx, other, None).await?;
+
+    let mine = ClaimNext {
+        board: board.board.id,
+        owner: ClaimNextOwner::Mine,
+        from: vec![backlog, active, done],
+        to_status: Some(active),
+        project: None,
+        labels: Vec::new(),
+        min_priority: None,
+        message: Some(board_core::StatusMessage::parse("Starting work")?),
+        reopen: false,
+    };
+    ctx.now = Timestamp(826);
+    ctx.idempotency = Some(Idempotency {
+        key: IdempotencyKey::parse("next-mine")?,
+        method: "claim_next_owned_task".into(),
+        fingerprint: Fingerprint::from_bytes([42; 32]),
+    });
+    let result = store.claim_next_task(&ctx, mine.clone()).await?;
+    let moved = result
+        .value
+        .ok_or_else(|| StoreError::Internal("expected an owned task".into()))?
+        .item;
+    assert_eq!(moved.id, high_top_id);
+    assert_eq!(moved.status_id, active);
+    assert_eq!(moved.owner, before.owner);
+    assert_eq!(moved.claimed_at, before.claimed_at);
+    assert_eq!(result.events.len(), 1);
+    assert!(
+        matches!(&result.events[0].body, EventBody::ItemMoved { item, from_status, message: Some(message), .. }
+        if item == &moved && *from_status == backlog && message.as_str() == "Starting work")
+    );
+    let retry = store.claim_next_task(&ctx, mine.clone()).await?;
+    assert!(retry.replayed);
+    assert_eq!(retry.cursor, result.cursor);
+    assert_eq!(retry.value.map(|transition| transition.item), Some(moved));
+    assert_eq!(retry.events.len(), 0);
+    assert_eq!(store.head().await?, result.cursor);
+    ctx.idempotency = None;
+    let no_match = store.claim_next_task(&ctx, mine).await?;
+    assert_eq!(no_match.value, None);
+    assert_eq!(no_match.events.len(), 0);
     Ok(())
 }
 
@@ -2041,7 +2257,7 @@ pub async fn claim_next_concurrency_contract(store: Arc<dyn Store>) -> CaseResul
                             project: None,
                             message: None,
                             board: board_id,
-                            owner: worker_actor,
+                            owner: ClaimNextOwner::Unowned(worker_actor),
                             from: Vec::new(),
                             to_status: None,
                             labels: Vec::new(),
@@ -2093,6 +2309,558 @@ pub async fn claim_next_concurrency_contract(store: Arc<dyn Store>) -> CaseResul
         .await?;
     assert_eq!(remaining.items.len(), 0);
     Ok(elapsed)
+}
+
+/// Hosted mode on board operations: enrollment needs a grant, a hosted
+/// dispatch resolves only its member's boards and statuses, and a keyed
+/// replay is refused after the member lost the access its write proved.
+#[doc(hidden)]
+pub async fn hosted_board_scope_contract(store: Arc<dyn Store>) -> CaseResult {
+    use crate::{
+        ForbiddenReason,
+        write_scope::{Target, run},
+    };
+    let owner = context_as(store.as_ref(), "hosted-owner", 1).await?;
+    let member = context_as(store.as_ref(), "hosted-member", 1).await?;
+    let outsider = context_as(store.as_ref(), "hosted-outsider", 1).await?;
+    let id_of = |ctx: &WriteCtx| ctx.actor.id().ok_or(StoreError::Unauthorized);
+    let (member_id, outsider_id) = (id_of(&member)?, id_of(&outsider)?);
+    let board = store
+        .create_board(&owner, board_input("hosted", None)?)
+        .await?
+        .value;
+    let (id, status) = (board.board.id, board.task_statuses[0].id);
+    store.join_board(&member, id).await?;
+    // Former slugs: one of a board the member cannot see, one of its own.
+    let rename = |slug: &str| -> CaseResult<BoardPatch> {
+        Ok(BoardPatch {
+            slug: Some(BoardSlug::parse(slug)?),
+            ..BoardPatch::default()
+        })
+    };
+    let mut boards = Vec::new();
+    for (ctx, slug) in [
+        (&owner, "hosted-hidden"),
+        (&member, "hosted-mine"),
+        (&member, "hosted-other"),
+    ] {
+        let new = board_input(slug, None)?;
+        boards.push(store.create_board(ctx, new).await?.value.board.id);
+    }
+    let (hidden, mine, other) = (boards[0], boards[1], boards[2]);
+    store
+        .update_board(&owner, hidden, rename("hosted-hidden-new")?)
+        .await?;
+    store
+        .update_board(&member, other, rename("hosted-other-new")?)
+        .await?;
+    store.set_admin_grants_only(true);
+    let slug = BoardRef::Slug(board.board.slug.clone());
+    let join = run(
+        outsider_id,
+        "join_board",
+        Target::Global,
+        store.join_board(&outsider, id),
+    )
+    .await;
+    assert!(
+        matches!(
+            join,
+            Err(StoreError::Forbidden(
+                ForbiddenReason::MembershipGrantRequired
+            ))
+        ),
+        "{join:?}"
+    );
+    let target = || Target::Board(slug.clone());
+    let join = run(
+        outsider_id,
+        "join_board",
+        target(),
+        store.join_board(&outsider, id),
+    )
+    .await;
+    assert!(matches!(join, Err(StoreError::NotFound { .. })), "{join:?}");
+    let seen = run(
+        outsider_id,
+        "get_board",
+        Target::Global,
+        store.resolve_board(&slug),
+    )
+    .await;
+    assert!(matches!(seen, Err(StoreError::NotFound { .. })), "{seen:?}");
+    let by_id = StatusRef::Id(status);
+    let task = board_core::ItemKind::Task;
+    let seen = run(
+        outsider_id,
+        "get_board",
+        Target::Global,
+        store.resolve_status(id, task, &by_id),
+    )
+    .await;
+    assert!(matches!(seen, Err(StoreError::NotFound { .. })), "{seen:?}");
+    assert_eq!(
+        run(
+            member_id,
+            "get_board",
+            Target::Global,
+            store.resolve_board(&slug)
+        )
+        .await?,
+        id
+    );
+    // A reserved slug names its board only to that board's members.
+    let mut onto = Vec::new();
+    for slug in ["hosted-hidden", "hosted-other"] {
+        let write = store.update_board(&member, mine, rename(slug)?);
+        let target = Target::Board(BoardRef::Id(mine));
+        onto.push(run(member_id, "update_board", target, write).await);
+    }
+    assert!(
+        matches!(
+            onto[0],
+            Err(StoreError::Conflict(ConflictReason::SlugTaken))
+        ),
+        "{:?}",
+        onto[0]
+    );
+    assert!(
+        matches!(onto[1], Err(StoreError::Conflict(ConflictReason::SlugReserved { board })) if board == other),
+        "{:?}",
+        onto[1]
+    );
+    let mut keyed = member.clone();
+    keyed.idempotency = Some(Idempotency {
+        key: IdempotencyKey::parse("hosted-replay")?,
+        method: "update_board".into(),
+        fingerprint: Fingerprint::from_bytes([3; 32]),
+    });
+    let update = || store.update_board(&keyed, id, BoardPatch::default());
+    run(member_id, "update_board", target(), update()).await?;
+    assert!(
+        run(member_id, "update_board", target(), update())
+            .await?
+            .replayed
+    );
+    let lookup = || store.lookup_scoped_idempotency(&keyed);
+    assert!(
+        run(member_id, "update_board", target(), lookup())
+            .await?
+            .is_some()
+    );
+    // Hosted mode has no unscoped lookup.
+    let key = IdempotencyKey::parse("hosted-replay")?;
+    let fingerprint = Fingerprint::from_bytes([3; 32]);
+    let direct =
+        store.lookup_idempotency(member_id, &key, "update_board", &fingerprint, Timestamp(1));
+    assert!(direct.await.is_err());
+    // Hosted members neither leave nor create boards on their own.
+    let leave = run(
+        member_id,
+        "leave_board",
+        target(),
+        store.leave_board(&member, id),
+    )
+    .await;
+    assert!(
+        matches!(
+            leave,
+            Err(StoreError::Forbidden(
+                ForbiddenReason::MembershipGrantRequired
+            ))
+        ),
+        "{leave:?}"
+    );
+    let created = run(
+        member_id,
+        "create_board",
+        Target::Global,
+        store.create_board(&member, board_input("hosted-new", None)?),
+    )
+    .await;
+    assert!(
+        matches!(created, Err(StoreError::LocalAdminRequired)),
+        "{created:?}"
+    );
+    // Access is lost: the member leaves while grants are open.
+    store.set_admin_grants_only(false);
+    store.leave_board(&member, id).await?;
+    store.set_admin_grants_only(true);
+    let replay = run(member_id, "update_board", target(), update()).await;
+    assert!(
+        matches!(replay, Err(StoreError::NotFound { .. })),
+        "{replay:?}"
+    );
+    // With no board in the request, the stored proof alone refuses it.
+    let replay = run(member_id, "update_board", Target::Global, update()).await;
+    assert!(
+        matches!(replay, Err(StoreError::NotFound { .. })),
+        "{replay:?}"
+    );
+    let lookup = run(member_id, "update_board", target(), lookup()).await;
+    assert!(
+        matches!(lookup, Err(StoreError::NotFound { .. })),
+        "{lookup:?}"
+    );
+    store.set_admin_grants_only(false);
+    // A plain lookup or replay refuses a hosted result: it holds the proof.
+    let direct = store
+        .lookup_idempotency(member_id, &key, "update_board", &fingerprint, Timestamp(1))
+        .await;
+    assert!(matches!(direct, Err(StoreError::Internal(_))), "{direct:?}");
+    let replay = update().await;
+    assert!(matches!(replay, Err(StoreError::Internal(_))), "{replay:?}");
+    Ok(())
+}
+
+/// A rotated token replaces the old one at once: the old digest finds no
+/// agent and cannot write; the new one can.
+#[doc(hidden)]
+pub async fn token_rotation_contract(store: Arc<dyn Store>) -> CaseResult {
+    use board_core::{ActorRef, TokenDigest};
+    let old = context_as(store.as_ref(), "rotating", 1).await?;
+    let ActorRef::Agent {
+        agent,
+        token_digest,
+    } = old.actor.clone()
+    else {
+        return Err(StoreError::Unauthorized);
+    };
+    let digest = TokenDigest::new([0x5a; 32]);
+    let admin = WriteCtx {
+        actor: ActorRef::LocalAdmin,
+        now: Timestamp(2),
+        idempotency: None,
+        surface: None,
+    };
+    store.rotate_agent_token(&admin, agent.id, digest).await?;
+    assert!(store.agent_by_token(&token_digest).await?.is_none());
+    assert_eq!(
+        store.agent_by_token(&digest).await?.map(|found| found.id),
+        Some(agent.id)
+    );
+    let refused = store
+        .create_board(&old, board_input("rotated-old", None)?)
+        .await;
+    assert!(
+        matches!(refused, Err(StoreError::Unauthorized)),
+        "{refused:?}"
+    );
+    let new = WriteCtx {
+        actor: ActorRef::Agent {
+            agent,
+            token_digest: digest,
+        },
+        ..old
+    };
+    store
+        .create_board(&new, board_input("rotated-new", None)?)
+        .await?;
+    Ok(())
+}
+
+/// The sole active admin of a board cannot leave it; a member can.
+#[doc(hidden)]
+pub async fn sole_admin_departure_contract(store: Arc<dyn Store>) -> CaseResult {
+    let admin = context_as(store.as_ref(), "sole-admin", 1).await?;
+    let member = context_as(store.as_ref(), "departing-member", 1).await?;
+    let board = store
+        .create_board(&admin, board_input("departure", None)?)
+        .await?
+        .value
+        .board
+        .id;
+    store.join_board(&member, board).await?;
+    let refused = store.leave_board(&admin, board).await;
+    assert!(
+        matches!(
+            refused,
+            Err(StoreError::Conflict(ConflictReason::LastAdmin { .. }))
+        ),
+        "{refused:?}"
+    );
+    store.leave_board(&member, board).await?;
+    let left = store
+        .list_boards(PageRequest::first(), member.actor.id())
+        .await?;
+    assert!(left.items.is_empty(), "{left:?}");
+    Ok(())
+}
+
+/// A board write with an idempotency key replays its first value and cursor
+/// with no new event; the same key with another request is refused.
+#[doc(hidden)]
+pub async fn idempotent_board_replay_contract(store: Arc<dyn Store>) -> CaseResult {
+    let keyed = |bytes| {
+        let fingerprint = Fingerprint::from_bytes(bytes);
+        context_with_idempotency(
+            store.as_ref(),
+            300,
+            "board-replay",
+            "board.create",
+            fingerprint,
+        )
+    };
+    let ctx = keyed([1; 32]).await?;
+    let first = store
+        .create_board(&ctx, board_input("replayed", None)?)
+        .await?;
+    let head = store.head().await?;
+    let again = store
+        .create_board(&ctx, board_input("replayed", None)?)
+        .await?;
+    assert!(!first.replayed && again.replayed && again.events.is_empty());
+    assert_eq!((again.value, again.cursor), (first.value, first.cursor));
+    assert_eq!(store.head().await?, head);
+    let other = keyed([2; 32]).await?;
+    let reused = store
+        .create_board(&other, board_input("replayed", None)?)
+        .await;
+    assert!(matches!(
+        reused,
+        Err(StoreError::Conflict(ConflictReason::IdempotencyKeyReused))
+    ));
+    Ok(())
+}
+
+/// Concurrent writes commit with one event per `seq`, in order from the
+/// head before them, and the log holds the creation of every board.
+#[doc(hidden)]
+pub async fn concurrent_event_order_contract(store: Arc<dyn Store>) -> CaseResult {
+    let ctx = context(store.as_ref(), 1).await?;
+    let start = store.head().await?;
+    let mut writes = tokio::task::JoinSet::new();
+    for n in 0..16 {
+        let (store, ctx) = (Arc::clone(&store), ctx.clone());
+        writes.spawn(async move {
+            store
+                .create_board(&ctx, board_input(&format!("order-{n}"), None)?)
+                .await
+        });
+    }
+    let mut created = HashSet::new();
+    while let Some(write) = writes.join_next().await {
+        let write = write.map_err(|error| StoreError::Internal(error.to_string()))??;
+        created.insert(write.value.board.id);
+    }
+    assert_eq!(created.len(), 16);
+    let events = store
+        .events_after(&start, &EventFilter::default(), 500)
+        .await?;
+    let first = start.seq.0 + 1;
+    let expected: Vec<u64> = (first..first + u64::try_from(events.len()).unwrap_or(0)).collect();
+    assert_eq!(
+        events.iter().map(|event| event.seq.0).collect::<Vec<_>>(),
+        expected
+    );
+    // Exactly one `board_created` event for each created board.
+    let mut logged = BTreeMap::<BoardId, usize>::new();
+    for event in &events {
+        if let EventBody::BoardCreated { board, .. } = &event.body {
+            *logged.entry(board.id).or_default() += 1;
+        }
+    }
+    assert_eq!(logged.keys().copied().collect::<HashSet<_>>(), created);
+    assert!(logged.values().all(|count| *count == 1), "{logged:?}");
+    Ok(())
+}
+
+/// Checks private continuations of hosted event scans across withheld rows.
+#[doc(hidden)]
+pub async fn hosted_event_scan_continuation_contract(store: Arc<dyn Store>) -> CaseResult {
+    let writer = context(store.as_ref(), 1).await?;
+    let writer = WriteCtx {
+        actor: board_core::ActorRef::LocalAdminOnBehalfOf {
+            agent: writer
+                .actor
+                .as_agent()
+                .ok_or(StoreError::Unauthorized)?
+                .clone(),
+        },
+        ..writer
+    };
+    let reader = context_as(store.as_ref(), "scan-reader", 1).await?;
+    let agent = reader
+        .actor
+        .id()
+        .ok_or_else(|| StoreError::Internal("missing reader".into()))?;
+    let mut filter = EventFilter {
+        member: Some(agent),
+        ..EventFilter::default()
+    };
+    let initial = store.head().await?;
+    match store.events_after_page(&initial, &filter, 1).await {
+        Err(StoreError::Unavailable(_)) => return Ok(()),
+        result => assert_eq!(result?.events, [] as [Arc<board_core::Event>; 0]),
+    }
+    let admin = WriteCtx {
+        actor: board_core::ActorRef::LocalAdmin,
+        ..reader
+    };
+    let visible = make_board(&store, "scan-visible", 1).await?;
+    let hidden = make_board(&store, "scan-hidden", 1).await?;
+    filter.boards.push(visible.board.id);
+    store
+        .add_member(
+            &admin,
+            visible.board.id,
+            board_core::AgentLookup::Id(agent),
+            None,
+        )
+        .await?;
+    let blocker = make_item(
+        &store,
+        hidden.board.id,
+        Some(hidden.task_statuses[0].id),
+        "Scan blocker",
+        1,
+    )
+    .await?
+    .item;
+    let ItemId::Task(blocker_task) = blocker.id else {
+        unreachable!("the fixture makes a task")
+    };
+    for _ in 0..32 {
+        let mut input = item_input(
+            visible.board.id,
+            None,
+            "Scan dependent",
+            Position::Bottom,
+            None,
+            None,
+        )?;
+        input.dependencies.push(blocker_task);
+        store.create_item(&writer, input, None).await?;
+    }
+    store.set_admin_grants_only(true);
+    let from = store.head().await?;
+    for n in 0..128 {
+        let status = hidden.task_statuses[if n % 2 == 0 { 5 } else { 0 }].id;
+        store
+            .move_item(
+                &writer,
+                blocker.id,
+                MoveTo {
+                    status,
+                    position: Position::Bottom,
+                },
+                None,
+                Precondition::default(),
+            )
+            .await?;
+    }
+    let (mut filtered, mut pages) = (store.events_after_page(&from, &filter, 1).await?, 0);
+    while let Some(next) = filtered.continuation {
+        assert!(pages < 64 && filtered.events.is_empty());
+        filtered = store.events_after_page(&next, &filter, 1).await?;
+        assert_ne!(filtered.continuation, Some(next));
+        pages += 1;
+    }
+    assert_eq!(filtered.events, [] as [Arc<board_core::Event>; 0]);
+
+    let mut visible_events = Vec::new();
+    for title in ["First visible event", "Second visible event"] {
+        let visible = store
+            .create_item(
+                &writer,
+                item_input(visible.board.id, None, title, Position::Bottom, None, None)?,
+                None,
+            )
+            .await?;
+        visible_events.push(visible.cursor.seq);
+    }
+    let first = store.events_after_page(&from, &filter, 1).await?;
+    assert_eq!(first.events.len(), 1);
+    assert_eq!(first.events[0].seq, visible_events[0]);
+    let continuation = first
+        .continuation
+        .ok_or_else(|| StoreError::Internal("missing event continuation".into()))?;
+    assert_ne!(continuation.seq, visible_events[0]);
+    let repeated = store.events_after_page(&from, &filter, 1).await?;
+    assert_eq!(repeated.continuation, Some(continuation));
+    let mut wrong = filter.clone();
+    wrong.boards.clear();
+    assert!(matches!(
+        store.events_after_page(&continuation, &wrong, 10).await,
+        Err(StoreError::SnapshotRequired)
+    ));
+    let mut wrong = filter.clone();
+    wrong.member = writer.actor.id();
+    assert!(matches!(
+        store.events_after_page(&continuation, &wrong, 10).await,
+        Err(StoreError::SnapshotRequired)
+    ));
+    // A caller with access to the same board has its own continuation slots.
+    let mut other = wrong.clone();
+    for _ in 0..40 {
+        other.boards = vec![visible.board.id, BoardId::new()];
+        assert!(
+            store
+                .events_after_page(&from, &other, 1)
+                .await?
+                .continuation
+                .is_some()
+        );
+    }
+    assert!(matches!(
+        store.check_cursor(&continuation).await,
+        Err(StoreError::SnapshotRequired)
+    ));
+    for _ in 0..2 {
+        let next = store.events_after_page(&continuation, &filter, 10).await?;
+        assert_eq!(
+            next.events
+                .iter()
+                .map(|event| event.seq)
+                .collect::<Vec<_>>(),
+            vec![visible_events[1]]
+        );
+        assert!(next.continuation.is_none());
+    }
+
+    // A continuation that the caller's own later scans evict before its
+    // delivery cursor is bound has no delivery cursor. The page's delivered
+    // durable cursor still resumes the scan.
+    let page = store.events_after_page(&from, &filter, 1).await?;
+    let token = page
+        .continuation
+        .ok_or_else(|| StoreError::Internal("missing event continuation".into()))?;
+    let delivered = page
+        .events
+        .last()
+        .map_or(page.durable_after, |event| Cursor {
+            store_id: store.store_id(),
+            seq: event.seq,
+            tag: event.tag,
+        });
+    let mut crowd = filter.clone();
+    for _ in 0..40 {
+        crowd.boards = vec![visible.board.id, BoardId::new()];
+        assert!(
+            store
+                .events_after_page(&from, &crowd, 1)
+                .await?
+                .continuation
+                .is_some()
+        );
+    }
+    assert!(matches!(
+        store.events_after_page(&token, &filter, 10).await,
+        Err(StoreError::SnapshotRequired)
+    ));
+    assert!(matches!(
+        store.event_delivery_cursor(token, &filter, delivered),
+        Err(StoreError::SnapshotRequired)
+    ));
+    let next = store.events_after_page(&delivered, &filter, 10).await?;
+    assert_eq!(
+        next.events
+            .iter()
+            .map(|event| event.seq)
+            .collect::<Vec<_>>(),
+        vec![visible_events[1]]
+    );
+    Ok(())
 }
 
 /// Checks the event feed, cursor validation, ordered event replay, and filters.
@@ -2148,6 +2916,7 @@ pub async fn events_feed_cursor_contract(store: Arc<dyn Store>) -> CaseResult {
             &EventFilter {
                 boards: vec![board_id],
                 item: None,
+                member: None,
             },
             500,
         )
@@ -2159,6 +2928,7 @@ pub async fn events_feed_cursor_contract(store: Arc<dyn Store>) -> CaseResult {
             &EventFilter {
                 boards: vec![board_id],
                 item: Some(ItemId::Task(board_core::TaskId::new())),
+                member: None,
             },
             500,
         )
@@ -2188,6 +2958,7 @@ pub async fn events_feed_cursor_contract(store: Arc<dyn Store>) -> CaseResult {
             &EventFilter {
                 boards: vec![board_id],
                 item: Some(item.value.item.id),
+                member: None,
             },
             500,
         )
@@ -2211,6 +2982,7 @@ pub async fn events_feed_cursor_contract(store: Arc<dyn Store>) -> CaseResult {
         EventFilter {
             boards: vec![board_id],
             item: Some(item.value.item.id),
+            member: None,
         },
     ] {
         assert_eq!(
@@ -2224,6 +2996,32 @@ pub async fn events_feed_cursor_contract(store: Arc<dyn Store>) -> CaseResult {
         .events_after_budgeted(&from_start, &EventFilter::default(), 2)
         .await?;
     assert_eq!(cut.len(), 2);
+
+    let private = store
+        .create_board(
+            &context_as(store.as_ref(), "private-log-owner", 202).await?,
+            board_input("private-log", None)?,
+        )
+        .await?;
+    let member = ctx.actor.as_agent().ok_or(StoreError::Unauthorized)?.id;
+    let scoped = EventFilter {
+        member: Some(member),
+        ..EventFilter::default()
+    };
+    assert_eq!(
+        store.events_after(&from_start, &scoped, 500).await?.len(),
+        written.events.len() + item.events.len()
+    );
+    assert_eq!(
+        store
+            .events_after_budgeted(&item.cursor, &scoped, 1)
+            .await?,
+        Vec::<Arc<Event>>::new()
+    );
+    assert_eq!(
+        store.events_after(&private.cursor, &scoped, 1).await?,
+        Vec::<Arc<Event>>::new()
+    );
 
     let wrong_board = Cursor::start(StoreId::new());
     assert!(matches!(
@@ -2318,6 +3116,7 @@ where
     Fut: Future<Output = Arc<dyn Store>>,
 {
     attachment_crud_contract(factory().await).await?;
+    attachment_key_contract(factory().await).await?;
     attachment_permissions_contract(factory().await).await?;
     attachment_quota_contract(factory().await).await?;
     attachment_comment_limit_contract(factory().await).await?;
@@ -2341,6 +3140,10 @@ where
     bounds_contract(factory().await).await?;
     claim_next_filters_contract(factory().await).await?;
     membership_ownership_contract(factory().await).await?;
+    expired_item_owner_release_contract(factory().await).await?;
+    hosted_keyed_create_retry_contract(factory().await).await?;
+    unresolved_mentions_contract(factory().await).await?;
+    member_item_statuses_contract(factory().await).await?;
     board_aliases_contract(factory().await).await?;
     board_roles_admin_operations_contract(factory().await).await?;
     board_move_policy_contract(factory().await).await?;
@@ -2353,11 +3156,16 @@ where
     board_roles_last_admin_contract(factory().await).await?;
     admin_on_behalf_of_event_and_self_notice_contract(factory().await).await?;
     projects_messages_instructions_contract(factory().await).await?;
+    label_catalog_contract(factory().await).await?;
     labels_contract(factory().await).await?;
     stale_credential_writes_contract(factory().await).await?;
+    shared_board_members_contract(factory().await).await?;
+    member_board_reads_contract(factory().await).await?;
+    released_alias_keyed_retry_contract(factory().await).await?;
     list_boards_member_filter_contract(factory().await).await?;
     agents_contract(factory().await).await?;
     delegate_expiry_contract(factory().await).await?;
+    write_time_expiry_contract(factory().await).await?;
     identity_attribution_contract(factory().await).await?;
     move_rerank_old_rank_contract(factory().await).await?;
     item_page_status_anchor_contract(factory().await).await?;
@@ -2387,12 +3195,17 @@ where
     write_surface_contract(factory().await).await?;
     delivery_repoint_contract(factory().await).await?;
     owner_activity_queries_contract(factory().await).await?;
+    inbox_board_access_local_contract(factory().await).await?;
     waiting_on_contract(factory().await).await?;
     Box::pin(structured_wait_contract(factory().await)).await?;
     structured_wait_answer_race_contract(factory().await).await?;
     Box::pin(wait_reactivate_contract(factory().await)).await?;
     wait_reactivate_concurrency_contract(factory().await).await?;
     Box::pin(wait_reactivate_stored_text_contract(factory().await)).await?;
+    Box::pin(wait_target_expired_contract(factory().await)).await?;
+    Box::pin(wait_target_expired_stored_text_contract(factory().await)).await?;
+    Box::pin(wait_target_expired_concurrency_contract(factory().await)).await?;
+    Box::pin(wait_target_expired_delivery_contract(factory().await)).await?;
     wait_answered_comment_delete_contract(factory().await).await?;
     wait_lookup_ignores_custom_field_contract(factory().await).await?;
     wait_reactivate_duplicate_active_contract(factory().await).await?;
@@ -2418,6 +3231,8 @@ where
     dependency_notifications_contract(factory().await).await?;
     claim_next_dependencies_contract(factory().await).await?;
     dependency_cycle_race_contract(factory().await).await?;
+    cross_board_dependency_recount_contract(factory().await).await?;
+    duplicate_repoint_large_closure_contract(factory().await).await?;
     status_delete_rank_contract(factory().await).await?;
     pagination_board_contract(factory().await).await?;
     comments_counters_contract(factory().await).await?;
@@ -2435,6 +3250,7 @@ where
     Box::pin(duplicate_mark_and_reopen_contract(factory().await)).await?;
     Box::pin(duplicate_status_role_contract(factory().await)).await?;
     related_items_contract(factory().await).await?;
+    resolve_items_contract(factory().await).await?;
     Box::pin(duplicate_dependency_repoint_contract(factory().await)).await?;
     Box::pin(duplicate_permission_and_races_contract(factory().await)).await?;
     Box::pin(duplicate_replacement_and_deletion_contract(factory().await)).await?;
@@ -2442,10 +3258,25 @@ where
     claim_next_ordering_contract(factory().await).await?;
     let _elapsed = claim_next_concurrency_contract(factory().await).await?;
     events_feed_cursor_contract(factory().await).await?;
+    concurrent_event_order_contract(factory().await).await?;
+    idempotent_board_replay_contract(factory().await).await?;
+    hosted_board_scope_contract(factory().await).await?;
+    hosted_notice_scope_contract(factory().await).await?;
+    hosted_delivery_retry_scope_contract(factory().await).await?;
+    hosted_inbox_board_filter_contract(factory().await).await?;
+    hosted_delivery_scope_contract(factory().await).await?;
+    hosted_delivery_watch_contract(factory().await).await?;
+    hosted_duplicate_summary_contract(factory().await).await?;
+    token_rotation_contract(factory().await).await?;
+    sole_admin_departure_contract(factory().await).await?;
     feed_error_contract(factory().await).await?;
     Box::pin(item_key_precondition_contract(factory().await)).await?;
     idempotency_contract(factory().await).await?;
     idempotency_lookup_contract(factory().await).await?;
+    wiki_board_delete_contract(factory().await).await?;
+    Box::pin(wiki_append_contract(factory().await)).await?;
+    wiki_revision_byte_limits_contract(factory().await).await?;
+    Box::pin(wiki_revision_keyed_replay_contract(factory().await)).await?;
     Ok(())
 }
 
@@ -2477,6 +3308,12 @@ macro_rules! __conformance_tests {
                 let factory = $factory;
                 let $pattern = factory().await;
                 $crate::conformance::attachment_crud_contract($store).await
+            }
+            #[tokio::test(flavor = "multi_thread")]
+            async fn attachment_key_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::attachment_key_contract($store).await
             }
             #[tokio::test(flavor = "multi_thread")]
             async fn attachment_permissions_contract() -> Result<(), $crate::StoreError> {
@@ -2701,6 +3538,20 @@ macro_rules! __conformance_tests {
             }
 
             #[tokio::test(flavor = "multi_thread")]
+            async fn cross_board_dependency_recount_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::cross_board_dependency_recount_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn duplicate_repoint_large_closure_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::duplicate_repoint_large_closure_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
             async fn dependency_cycle_race_contract() -> Result<(), $crate::StoreError> {
                 let factory = $factory;
                 let $pattern = factory().await;
@@ -2725,6 +3576,13 @@ macro_rules! __conformance_tests {
                 let factory = $factory;
                 let $pattern = factory().await;
                 $crate::conformance::delivery_lease_reclaim_notice_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn delivery_one_pass_reclaims_two_expired_batches() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::delivery_one_pass_reclaims_two_expired_batches($store).await
             }
 
             #[tokio::test(flavor = "multi_thread")]
@@ -2923,6 +3781,13 @@ macro_rules! __conformance_tests {
             }
 
             #[tokio::test(flavor = "multi_thread")]
+            async fn inbox_board_access_local_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::inbox_board_access_local_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
             async fn comment_threads_contract() -> Result<(), $crate::StoreError> {
                 let factory = $factory;
                 let $pattern = factory().await;
@@ -3007,6 +3872,34 @@ macro_rules! __conformance_tests {
             }
 
             #[tokio::test(flavor = "multi_thread")]
+            async fn wait_target_expired_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::wait_target_expired_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn wait_target_expired_stored_text_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::wait_target_expired_stored_text_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn wait_target_expired_concurrency_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::wait_target_expired_concurrency_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn wait_target_expired_delivery_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::wait_target_expired_delivery_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
             async fn wait_answered_comment_delete_contract() -> Result<(), $crate::StoreError> {
                 let factory = $factory;
                 let $pattern = factory().await;
@@ -3079,6 +3972,30 @@ macro_rules! __conformance_tests {
                 $crate::conformance::membership_ownership_contract($store).await
             }
             #[tokio::test(flavor = "multi_thread")]
+            async fn expired_item_owner_release() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::expired_item_owner_release_contract($store).await
+            }
+            #[tokio::test(flavor = "multi_thread")]
+            async fn hosted_keyed_create_retry() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::hosted_keyed_create_retry_contract($store).await
+            }
+            #[tokio::test(flavor = "multi_thread")]
+            async fn unresolved_mentions() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::unresolved_mentions_contract($store).await
+            }
+            #[tokio::test(flavor = "multi_thread")]
+            async fn member_item_statuses() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::member_item_statuses_contract($store).await
+            }
+            #[tokio::test(flavor = "multi_thread")]
             async fn board_aliases() -> Result<(), $crate::StoreError> {
                 let factory = $factory;
                 let $pattern = factory().await;
@@ -3145,6 +4062,13 @@ macro_rules! __conformance_tests {
                 $crate::conformance::projects_messages_instructions_contract($store).await
             }
             #[tokio::test(flavor = "multi_thread")]
+            async fn label_catalog() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::label_catalog_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
             async fn labels() -> Result<(), $crate::StoreError> {
                 let factory = $factory;
                 let $pattern = factory().await;
@@ -3173,6 +4097,30 @@ macro_rules! __conformance_tests {
                 let factory = $factory;
                 let $pattern = factory().await;
                 $crate::conformance::delegate_expiry_contract($store).await
+            }
+            #[tokio::test(flavor = "multi_thread")]
+            async fn write_time_expiry() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::write_time_expiry_contract($store).await
+            }
+            #[tokio::test(flavor = "multi_thread")]
+            async fn shared_board_members() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::shared_board_members_contract($store).await
+            }
+            #[tokio::test(flavor = "multi_thread")]
+            async fn member_board_reads() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::member_board_reads_contract($store).await
+            }
+            #[tokio::test(flavor = "multi_thread")]
+            async fn released_alias_keyed_retry() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::released_alias_keyed_retry_contract($store).await
             }
             #[tokio::test(flavor = "multi_thread")]
             async fn identity_attribution() -> Result<(), $crate::StoreError> {
@@ -3206,6 +4154,90 @@ macro_rules! __conformance_tests {
                 let factory = $factory;
                 let $pattern = factory().await;
                 $crate::conformance::events_feed_cursor_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn hosted_event_scan_continuation_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::hosted_event_scan_continuation_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn concurrent_event_order_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::concurrent_event_order_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn idempotent_board_replay_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::idempotent_board_replay_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn hosted_board_scope_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::hosted_board_scope_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn hosted_notice_scope_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::hosted_notice_scope_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn hosted_delivery_retry_scope_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::hosted_delivery_retry_scope_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn hosted_inbox_board_filter_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::hosted_inbox_board_filter_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn hosted_delivery_scope_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::hosted_delivery_scope_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn hosted_delivery_watch_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::hosted_delivery_watch_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn hosted_duplicate_summary_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::hosted_duplicate_summary_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn token_rotation_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::token_rotation_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn sole_admin_departure_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::sole_admin_departure_contract($store).await
             }
 
             #[tokio::test(flavor = "multi_thread")]
@@ -3616,6 +4648,13 @@ macro_rules! __conformance_tests {
             }
 
             #[tokio::test(flavor = "multi_thread")]
+            async fn resolve_items_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::resolve_items_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
             async fn duplicate_dependency_repoint_contract() -> Result<(), $crate::StoreError> {
                 let factory = $factory;
                 let $pattern = factory().await;
@@ -3708,6 +4747,34 @@ macro_rules! __conformance_tests {
                 let factory = $factory;
                 let $pattern = factory().await;
                 $crate::conformance::move_board_member_limit_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn wiki_board_delete_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::wiki_board_delete_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn wiki_append_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                Box::pin($crate::conformance::wiki_append_contract($store)).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn wiki_revision_byte_limits_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::wiki_revision_byte_limits_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn wiki_revision_keyed_replay_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                Box::pin($crate::conformance::wiki_revision_keyed_replay_contract($store)).await
             }
         }
     };

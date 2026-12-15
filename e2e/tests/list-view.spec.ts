@@ -1,5 +1,5 @@
 import { expect, test } from "../backstop";
-import { createBoard, createTask, openBoard, readState } from "../helpers";
+import { authorize, createBoard, createTask, openBoard, readState, rpc, uniqueSlug } from "../helpers";
 
 test("switches to list, collapses a group and opens the selected task page", async ({ page }) => {
   const state = readState();
@@ -28,4 +28,67 @@ test("switches to list, collapses a group and opens the selected task page", asy
   const panel = page.getByTestId("item-panel");
   await expect(panel).toHaveAttribute("data-layout", "page");
   await expect(panel).toHaveAttribute("data-item", String(first.item.number));
+});
+
+test("unified view switches between board and list, keeps filters, preserves an open peek and restores focus", async ({ page }) => {
+  const state = readState();
+  const alpha = await createBoard(state, "unified-list-a");
+  const beta = uniqueSlug("unified-list-b");
+  await rpc(state, "create_board", {
+    slug: beta,
+    name: "Beta unified list",
+    task_statuses: [
+      { name: "Todo", category: "queued" },
+      { name: "Doing", category: "active" },
+      { name: "Shipped", category: "done" },
+    ],
+  });
+  const a = await createTask(state, alpha, "Shared needle alpha", { status: "Queued" });
+  const b = await createTask(state, beta, "Shared needle beta", { status: "Todo" });
+  await createTask(state, alpha, "Hidden unrelated", { status: "Queued" });
+
+  await authorize(page, state);
+  await page.goto(`${state.httpUrl}/#/unified`);
+  await expect(page.getByTestId("unified")).toBeVisible();
+  await expect(page.getByTestId("connection")).toHaveAttribute("data-state", "live", { timeout: 10_000 });
+  const toggle = page.getByTestId("board-filter-toggle");
+  const menu = page.locator('[data-testid="board-filter-menu"] [role="menu"]');
+  await toggle.click();
+  await menu.locator(`[role="menuitemcheckbox"][data-board="${alpha}"]`).click();
+  await menu.locator(`[role="menuitemcheckbox"][data-board="${beta}"]`).click();
+  await page.keyboard.press("Escape");
+
+  await page.getByTestId("board-search").fill("Shared needle");
+  await expect(page).toHaveURL(/#\/unified\?q=Shared\+needle$/);
+  await page.locator(`article.card[data-ref="${alpha}#${a.item.number}"]`).focus();
+  await page.keyboard.press("v");
+
+  const list = page.getByTestId("list-view");
+  const queued = list.locator('section[data-status="queued"]');
+  const betaRow = queued.locator(`a.grouped-row[data-task="${b.item.id}"]`);
+  await expect(queued.getByTestId("grouped-count")).toHaveText("2/3");
+  await expect(betaRow.getByTestId("board-chip")).toHaveText(beta);
+  await expect(betaRow.getByTestId("status-note")).toHaveText("Todo");
+  await expect(page).toHaveURL(/#\/unified\?q=Shared\+needle$/);
+
+  await page.keyboard.press("j");
+  await page.keyboard.press("j");
+  await expect(betaRow).toBeFocused();
+  await page.keyboard.press(" ");
+  const panel = page.getByTestId("item-panel");
+  await expect(panel).toHaveAttribute("data-layout", "peek");
+  await expect(panel.getByTestId("item-title")).toHaveText("Shared needle beta");
+
+  await page.keyboard.press("v");
+  await expect(list).toHaveCount(0);
+  await expect(panel).toHaveAttribute("data-layout", "peek");
+  await page.keyboard.press("v");
+  await expect(list).toBeVisible();
+  await expect(panel).toHaveAttribute("data-layout", "peek");
+
+  await panel.focus();
+  await page.keyboard.press("Escape");
+  await expect(panel).toHaveCount(0);
+  await expect(page).toHaveURL(/#\/unified\?q=Shared\+needle$/);
+  await expect(betaRow).toBeFocused();
 });

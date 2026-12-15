@@ -182,11 +182,22 @@ export function resolveThread(env: ThreadEnv, root: string, busy: (value: boolea
 type CardComponent = typeof Card;
 let loadedCard: CardComponent | undefined;
 let pendingCard: Promise<CardComponent> | undefined;
+let drain: typeof import("./Threads").payOwed | undefined;
+
+export function resumeReplies(env: ThreadEnv, threads: Iterable<ThreadUi>): void {
+  if (env.frozen()) return;
+  for (const ui of threads) {
+    if (!ui.sending() && ui.owed.length) void drain?.(env, ui);
+  }
+}
 
 /** The card's chunk, imported once for every thread; a failure is forgotten, so a retry imports again. */
 function loadCard(): Promise<CardComponent> {
   pendingCard ??= withStyles(() => import("./Threads")).then(
-    (m) => (loadedCard = m.ThreadCard),
+    (m) => {
+      drain = m.payOwed;
+      return (loadedCard = m.ThreadCard);
+    },
     (error: unknown) => {
       pendingCard = undefined;
       throw error;
@@ -213,7 +224,7 @@ export function ThreadEntry(p: { env: ThreadEnv; root: Comment; seq: () => numbe
   // also for a light row, since a reply found there makes the thread a card.
   createEffect(() => {
     env.track();
-    if (!store.threadComplete(id)) env.controller.wantThread(id);
+    if (!env.frozen()) env.controller.wantThread(id);
   });
   const needed = createMemo((): boolean => {
     env.track();

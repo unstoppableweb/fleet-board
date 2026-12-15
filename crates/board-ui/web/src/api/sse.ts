@@ -1,7 +1,7 @@
 // The event stream over `fetch` (ARCHITECTURE §5, §9): EventSource cannot send
 // the bearer token, so this reads `text/event-stream` itself, resumes with
 // `Last-Event-ID` and reconnects with backoff. Framework-agnostic.
-import type { EventEnvelope, PresenceFrame } from "./types";
+import { isPrivateCursor, type EventEnvelope, type PresenceFrame } from "./types";
 import { errorCode, errorReason, isApiError, PROTOCOL } from "./client";
 
 export interface SseMessage {
@@ -97,6 +97,8 @@ export interface StreamOptions<E = EventEnvelope> {
   board?: string;
   /** Another stream than the board's (`/api/v1/inbox/events`). */
   path?: string;
+  /** The selectors come from loaded board snapshots that a reset replaces. */
+  resetOnSelectorNotFound?: boolean;
   /** First resume point: the snapshot's (or inbox list's) cursor. */
   after: string;
   /**
@@ -105,7 +107,7 @@ export interface StreamOptions<E = EventEnvelope> {
    */
   presence?: boolean;
   handlers: StreamHandlers<E>;
-  poll?(after: string, limit: number, signal: AbortSignal): Promise<{ events: E[]; cursor: string }>;
+  poll?(after: string, limit: number, signal: AbortSignal): Promise<{ events: E[]; cursor: string; has_more?: boolean; snapshot_required?: boolean }>;
   /** Backoff bounds in ms. */
   minDelay?: number;
   maxDelay?: number;
@@ -158,6 +160,10 @@ export class EventStream<E extends { cursor: string } = EventEnvelope> {
   }
 
   private async open(): Promise<void> {
+    if (isPrivateCursor(this.lastId)) {
+      void this.poll();
+      return;
+    }
     try {
       const locks = navigator.locks;
       if (locks) for (const name of SSE_SLOTS) {
@@ -196,6 +202,10 @@ export class EventStream<E extends { cursor: string } = EventEnvelope> {
     try {
       const batch = await poll(this.lastId, POLL_LIMIT, abort.signal);
       if (this.closed) return;
+      if (batch.snapshot_required) {
+        this.finish("reset", this.step);
+        return;
+      }
       const now = Date.now();
       if (!this.polled || this.attempt > 0 || (presence && now >= this.presAt)) {
         this.presAt = now + PRESENCE_POLL_MS;
@@ -210,11 +220,12 @@ export class EventStream<E extends { cursor: string } = EventEnvelope> {
         handlers.event(event);
       }
       this.lastId = batch.cursor;
-      if (!this.closed) this.timer = setTimeout(this.step, batch.events.length >= POLL_LIMIT ? 0 : 1_000 + Math.random() * 500);
+      if (!this.closed) this.timer = setTimeout(this.step, (batch.has_more ?? batch.events.length >= POLL_LIMIT) ? 0 : 1_000 + Math.random() * 500);
     } catch (error) {
       const code = errorCode(error);
       const reason = errorReason(error);
-      const reset = code === "snapshot_required";
+      const reset = code === "snapshot_required"
+        || (this.opts.resetOnSelectorNotFound && code === "not_found" && isApiError(error) && error.status === 404);
       const guardStopped = retryGuard && code === "unavailable" && reason === undefined
         && isApiError(error) && error.status === 503 && error.retryable;
       this.finish(reset ? "reset" : code === "unauthorized" ? "unauthorized" : "retry", guardStopped ? () => void this.poll(false) : this.step);
@@ -248,7 +259,7 @@ export class EventStream<E extends { cursor: string } = EventEnvelope> {
       if (this.closed) return;
       if (response.status === 401) {
         finished = "unauthorized";
-      } else if (response.status === 410) {
+      } else if (response.status === 410 || (response.status === 404 && this.opts.resetOnSelectorNotFound)) {
         finished = "reset";
       } else if (response.ok && response.body) {
         handlers.state("live");

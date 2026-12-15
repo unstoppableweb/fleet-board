@@ -6,10 +6,10 @@ use super::{
 };
 use crate::{InboxFilter, NewAttachment, Written};
 use board_core::{
-    ActivityQuery, ActivityScope, AgentKind, AgentName, BlobDigest, BoardId, BoardWatchLevel,
-    ContentType, Fingerprint, ItemChange, ItemId, ItemKind, ItemRef, LabelAppliesTo, LabelName,
-    LabelRef, NewAgent, PageRequest, ProjectId, Sha256Hex, StatusCategory, StatusId, StatusRef,
-    StatusRole, SubscriptionLevel, TokenDigest, Topic,
+    ActivityQuery, ActivityScope, AgentKind, AgentName, BoardId, BoardWatchLevel, ContentType,
+    Fingerprint, ItemChange, ItemId, ItemKind, ItemRef, LabelAppliesTo, LabelName, LabelRef,
+    NewAgent, PageRequest, ProjectId, StatusCategory, StatusId, StatusRef, StatusRole,
+    SubscriptionLevel, TokenDigest, Topic,
     input::{ItemPatch, MarkDuplicate, NewLabel, Position, Precondition, SetOwner, SetWaiting},
 };
 
@@ -65,15 +65,11 @@ async fn project(
     Ok(store.create_item(ctx, input, None).await?.value.item.id)
 }
 
-fn attachment_input(item: ItemId, key: &str, size: u64) -> CaseResult<NewAttachment> {
+fn attachment_input(item: ItemId, label: &str, size: u64) -> CaseResult<NewAttachment> {
     Ok(NewAttachment {
         item,
         comment: None,
-        blob: BlobDigest {
-            key: key.to_owned(),
-            size,
-            sha256: Sha256Hex::parse(&"a".repeat(64))?,
-        },
+        blob: super::attachments::fixture_blob_digest(label, size)?,
         name: board_core::AttachmentName::sanitize("move.bin"),
         content_type: ContentType::parse("application/octet-stream")?,
         quota_bytes: u64::MAX,
@@ -1988,6 +1984,7 @@ pub async fn move_board_duplicate_cards_contract(store: Arc<dyn Store>) -> CaseR
         u64::MAX,
     )
     .await?;
+    let (reopened, kept) = (source_duplicate.id, target_duplicate.id);
     for duplicate in [source_duplicate, target_duplicate] {
         let current = store.get_item(duplicate.id).await?.value.card;
         let duplicate_of = current
@@ -2008,5 +2005,53 @@ pub async fn move_board_duplicate_cards_contract(store: Arc<dyn Store>) -> CaseR
                 )
         }));
     }
+    // A duplicate that leaves the done category on another board loses its
+    // relation; the canonical and both move events record the removal.
+    let status = |board: BoardId, category: StatusCategory| {
+        let store = Arc::clone(&store);
+        async move {
+            let all = store.list_statuses(board, ItemKind::Task).await?.value;
+            all.into_iter()
+                .find(|s| s.category == category && s.role.is_none())
+                .map(|s| s.id)
+                .ok_or_else(|| StoreError::Internal("status fixture missing".into()))
+        }
+    };
+    let done = status(source.board.id, StatusCategory::Done).await?;
+    let to = board_core::input::MoveTo {
+        status: done,
+        position: Position::Bottom,
+    };
+    store
+        .move_item(&actor, reopened, to, None, Precondition::default())
+        .await?;
+    let open = StatusRef::Id(status(target.board.id, StatusCategory::Backlog).await?);
+    let unlinked = move_task(
+        store.as_ref(),
+        &actor,
+        reopened,
+        target.board.id,
+        Some(open),
+        None,
+        Precondition::default(),
+        u64::MAX,
+    )
+    .await?;
+    assert_eq!(unlinked.value.item.duplicate_of, None);
+    let removed = |changes: &[ItemChange]| {
+        changes.iter().any(|c| matches!(c, ItemChange::Relations { removed, .. } if removed.iter().any(|r| r.item.id == canonical.id)))
+    };
+    let moves = unlinked.events.iter().filter(
+        |e| matches!(&e.body, EventBody::ItemBoardChanged { changes, .. } if removed(changes)),
+    );
+    assert_eq!(moves.count(), 2);
+    assert!(unlinked.events.iter().any(|e| matches!(&e.body, EventBody::RelationsChanged { item_id, reason: board_core::RelationChangeReason::Reopened, .. } if *item_id == canonical.id)));
+    let duplicates = store
+        .get_item(canonical.id)
+        .await?
+        .value
+        .relations
+        .duplicates;
+    assert_eq!(duplicates.iter().map(|d| d.id).collect::<Vec<_>>(), [kept]);
     Ok(())
 }

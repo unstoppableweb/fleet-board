@@ -435,17 +435,36 @@ async fn unsupported_bind_address_never_publishes_ready() -> TestResult {
     Ok(())
 }
 
-/// The environment of process `pid`: `/proc/<pid>/environ` on Linux, else
-/// `ps eww` (macOS).
+/// The environment of process `pid`: NUL-delimited `/proc/<pid>/environ` on
+/// Linux, else space-delimited `ps eww` (macOS).
 async fn process_environment(pid: u32) -> TestResult<String> {
     if let Ok(bytes) = tokio::fs::read(format!("/proc/{pid}/environ")).await {
-        return Ok(String::from_utf8_lossy(&bytes).replace('\0', "\n"));
+        return Ok(String::from_utf8_lossy(&bytes).into_owned());
     }
     let output = Command::new("ps")
         .args(["eww", "-o", "command=", "-p", &pid.to_string()])
         .output()
         .await?;
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// Whether `environment` has an entry starting with `name=`.
+/// On Linux entries are NUL-delimited; on macOS `ps eww` separates entries
+/// with ASCII whitespace.
+fn has_env_entry(environment: &str, name: &str) -> bool {
+    let needle = format!("{name}=");
+    if environment.contains('\0') {
+        return environment
+            .split('\0')
+            .any(|entry| entry.starts_with(&needle));
+    }
+    environment.match_indices(&needle).any(|(offset, _)| {
+        offset == 0
+            || environment[..offset]
+                .chars()
+                .next_back()
+                .is_some_and(char::is_whitespace)
+    })
 }
 
 async fn rpc(socket: &Path, value: Value) -> TestResult<Value> {
@@ -495,7 +514,30 @@ async fn a_direct_start_drops_fleet_and_claude_variables() -> TestResult {
         ),
     )
     .await?;
-    let mut child = Command::new(env!("CARGO_BIN_EXE_boardd"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_boardd"));
+    // Drop unrelated inherited variables whose values quote the scrubbed names
+    // (for example harness prompt metadata): macOS `ps eww` joins argv and
+    // envp with unescaped spaces, so a quoted `" FLEET_SESSION_ID="` inside
+    // another variable's value looks like an entry boundary.
+    for (name, value) in std::env::vars_os() {
+        let key = name.as_encoded_bytes();
+        if key.starts_with(b"FLEET_") || key.starts_with(b"CLAUDE_") {
+            continue;
+        }
+        let text = value.to_string_lossy();
+        if [
+            "FLEET_SESSION_CREDENTIAL=",
+            "FLEET_SESSION_ID=",
+            "CLAUDE_CODE_TOKEN=",
+            SECRET,
+        ]
+        .iter()
+        .any(|marker| text.contains(marker))
+        {
+            command.env_remove(name);
+        }
+    }
+    let mut child = command
         .arg("--home")
         .arg(&home)
         .args(["--http-addr", "127.0.0.1:0"])
@@ -504,6 +546,7 @@ async fn a_direct_start_drops_fleet_and_claude_variables() -> TestResult {
         .env("FLEET_SESSION_CREDENTIAL", SECRET)
         .env("FLEET_SESSION_ID", "ses_00000000000000000000000000")
         .env("CLAUDE_CODE_TOKEN", SECRET)
+        .env("ACP_FLEET_SESSION_ID", "look-alike")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -523,13 +566,18 @@ async fn a_direct_start_drops_fleet_and_claude_variables() -> TestResult {
 
     let environment = process_environment(info.pid).await?;
     assert!(!environment.is_empty(), "the environment was not readable");
+    assert!(
+        has_env_entry(&environment, "BOARD_HOME")
+            && has_env_entry(&environment, "ACP_FLEET_SESSION_ID"),
+        "expected inherited entries were not found in process environment"
+    );
     // `BOARDD_SCRUBBED_ENV` lists the names (no values); no variable is set.
     for name in [
-        "FLEET_SESSION_CREDENTIAL=",
-        "FLEET_SESSION_ID=",
-        "CLAUDE_CODE_TOKEN=",
+        "FLEET_SESSION_CREDENTIAL",
+        "FLEET_SESSION_ID",
+        "CLAUDE_CODE_TOKEN",
     ] {
-        assert!(!environment.contains(name), "boardd kept {name}");
+        assert!(!has_env_entry(&environment, name), "boardd kept {name}");
     }
     assert!(!environment.contains(SECRET), "boardd kept the credential");
 
@@ -782,7 +830,7 @@ async fn the_next_start_erases_a_file_whose_erase_failed() -> TestResult {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_error_after_the_collector_starts_still_ends_after_its_first_erase() -> TestResult {
+async fn an_error_after_the_collector_starts_ends_after_its_first_erase() -> TestResult {
     let temp = tempfile::Builder::new()
         .prefix("fb-erase-")
         .tempdir_in("/tmp")?;

@@ -101,11 +101,20 @@ async fn flat_page(client: &Client, result: QueryItemsResult, text: &str) -> Res
     let filter = if let Ok(expr) = filter::parse(text) {
         json!({"canonical": filter::print(&expr), "conditions": expr.all})
     } else {
-        let mut parsed = parse_filter_json(client, text).await?;
-        json!({
-            "canonical": parsed["canonical"].take(),
-            "conditions": parsed["filter"]["all"].take(),
-        })
+        let parsed = parse_filter_json(client, text).await?;
+        // A reply of another shape is a protocol error.
+        let (Some(canonical), Some(all)) = (
+            parsed.get("canonical").filter(|value| value.is_string()),
+            parsed
+                .pointer("/filter/all")
+                .filter(|value| value.is_array()),
+        ) else {
+            return Err(ClientError::Protocol(
+                "invalid result for method `parse_filter`".to_owned(),
+            )
+            .into());
+        };
+        json!({"canonical": canonical, "conditions": all})
     };
     let mut page = serde_json::to_value(result)?;
     if page.get("next").is_none() {

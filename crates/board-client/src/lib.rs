@@ -4,7 +4,7 @@
 //! start one when requested, performs the protocol handshake, sends typed RPC
 //! calls, and follows the resumable SSE event stream (ARCHITECTURE §4–5).
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::ffi::OsStr;
 use std::fmt;
 use std::future::Future;
@@ -25,9 +25,12 @@ pub use start::{check_daemon_start, prepare_daemon_start, scrubbed_env_names};
 mod inbox;
 pub use inbox::ClientInboxEvent;
 
+mod wiki;
+pub use wiki::WikiWriteTarget;
+
 use board_core::{
     Attachment, AttachmentId, BoardId, BoardRef, CommentId, Cursor, EventBody, EventKind,
-    IdempotencyKey, ItemId, ItemRef,
+    IdempotencyKey, ItemId, ItemRef, limits::MAX_UNIFIED_BOARDS,
 };
 use board_protocol::sse::{PresenceFrame, SseMessage, SseParser};
 use board_protocol::{
@@ -69,6 +72,11 @@ const STARTUP_LOG_TAIL_LINES: usize = 20;
 /// How much of the end of the daemon log a failed start reads.
 const STARTUP_LOG_END_BYTES: u64 = 16 * 1024;
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// The most bytes of one reply that the client reads into memory: 128 MiB, four
+/// times the largest page that the daemon's limits allow (an item-history page).
+const DEFAULT_MAX_RESPONSE_BYTES: u64 = 128 * 1024 * 1024;
+/// The most bytes of a hello reply.
+const MAX_HELLO_BYTES: u64 = 1024 * 1024;
 const STARTUP_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const PID_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
 const EVENTS_OPEN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -92,6 +100,9 @@ pub struct ConnectOptions {
     pub on_behalf_of: Option<board_core::AgentId>,
     /// Deadline covering connection, sending, and the full hello/RPC body.
     pub request_timeout: Duration,
+    /// The most bytes of one reply that the client reads; a longer reply is a
+    /// [`ClientError::Protocol`] error.
+    pub max_response_bytes: u64,
     /// Shared observer of the latest authenticated response unread header.
     pub unread: UnreadCount,
     /// The client surface sent as `Board-Client`: the daemon records
@@ -111,6 +122,7 @@ impl ConnectOptions {
             idempotency_key: None,
             on_behalf_of: None,
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
+            max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
             unread: UnreadCount::default(),
             surface: None,
         }
@@ -748,6 +760,11 @@ impl Client {
         body: Bytes,
         deadline: Instant,
     ) -> Result<serde_json::Value, ClientError> {
+        // A write that was sent and has a reply over the limit has an unknown
+        // outcome, as a lost reply has.
+        let mutates = serde_json::from_slice::<board_protocol::Request>(&body)
+            .ok()
+            .is_none_or(|request| request.body.mutates());
         let (status, body) = request_until(&self.options, method, deadline, async {
             let request = self.http_request(
                 rpc_request(),
@@ -758,11 +775,18 @@ impl Client {
             )?;
             let response = post(&mut connection, request, method).await?;
             self.options.unread.capture(response.headers());
-            response_bytes(HttpReply {
-                response,
-                connection,
-            })
+            response_bytes(
+                HttpReply {
+                    response,
+                    connection,
+                },
+                self.options.max_response_bytes,
+            )
             .await
+            .map_err(|error| match error {
+                ClientError::Protocol(text) if mutates => ClientError::Io(io::Error::other(text)),
+                error => error,
+            })
         })
         .await
         .map_err(|error| match error {
@@ -810,17 +834,8 @@ impl Client {
         body: Bytes,
     ) -> Result<serde_json::Value, ClientError> {
         let deadline = Instant::now() + self.options.request_timeout;
-        let connection = match timeout_at(deadline, unix_connection(&self.daemon.socket)).await {
-            Ok(Ok(connection)) => connection,
-            Ok(Err(ClientError::Io(error))) => return Err(ClientError::NotSent(error)),
-            Ok(Err(error)) => return Err(error),
-            Err(_) => {
-                return Err(ClientError::NotSent(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    format!("no connection to the daemon before the {method} deadline"),
-                )));
-            }
-        };
+        let connection =
+            connect_until(deadline, method, unix_connection(&self.daemon.socket)).await?;
         self.post_rpc(connection, method, body, deadline).await
     }
 
@@ -899,7 +914,8 @@ impl Client {
                 }
                 Err(error) => return Err(error),
             };
-            let (status, bytes) = match response_bytes(reply).await {
+            let (status, bytes) = match response_bytes(reply, self.options.max_response_bytes).await
+            {
                 Ok(result) => result,
                 Err(_error) if started.load(Ordering::Acquire) => {
                     return Err(self.unknown_upload_outcome());
@@ -957,7 +973,7 @@ impl Client {
             // The error body is read under the same deadline as the request.
             return Err(
                 request_with_timeout(&self.options, "download_attachment", async {
-                    Ok(http_error(reply).await)
+                    Ok(http_error(reply, self.options.max_response_bytes).await)
                 })
                 .await
                 .unwrap_or_else(|error| error),
@@ -1255,15 +1271,23 @@ impl Client {
         boards: Vec<BoardRef>,
         item: Option<ItemRef>,
     ) -> Result<EventFilters, ClientError> {
+        if boards.len() > MAX_UNIFIED_BOARDS {
+            return Err(ClientError::Api(ApiError::invalid_request(format!(
+                "at most {MAX_UNIFIED_BOARDS} event board selectors are allowed"
+            ))));
+        }
         let mut board_ids = Vec::with_capacity(boards.len());
-        for board in boards {
+        let mut seen = HashSet::with_capacity(boards.len());
+        for board in boards.iter().filter(|board| seen.insert(*board)) {
             let id = match board {
-                BoardRef::Id(id) => id,
+                BoardRef::Id(id) => *id,
                 board @ BoardRef::Slug(_) => {
-                    self.call::<GetBoardMethod>(GetBoardParams { board })
-                        .await?
-                        .board
-                        .id
+                    self.call::<GetBoardMethod>(GetBoardParams {
+                        board: board.clone(),
+                    })
+                    .await?
+                    .board
+                    .id
                 }
             };
             board_ids.push(id);
@@ -1316,7 +1340,7 @@ impl Client {
                 )
                 .await?;
             if !reply.response.status().is_success() {
-                return Err(http_error(reply).await);
+                return Err(http_error(reply, self.options.max_response_bytes).await);
             }
             let content_type = reply
                 .response
@@ -1838,6 +1862,21 @@ fn connect_not_sent(error: ClientError) -> ClientError {
     }
 }
 
+/// Opens a connection before the request deadline. A setup timeout sends nothing.
+async fn connect_until(
+    deadline: Instant,
+    method: &'static str,
+    connection: impl Future<Output = Result<HttpConnection, ClientError>>,
+) -> Result<HttpConnection, ClientError> {
+    match timeout_at(deadline, connection).await {
+        Ok(result) => result.map_err(connect_not_sent),
+        Err(_) => Err(ClientError::NotSent(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!("no connection to the daemon before the {method} deadline"),
+        ))),
+    }
+}
+
 /// One HTTP/1 connection to the daemon's Unix socket.
 async fn unix_connection(socket: &Path) -> Result<HttpConnection, ClientError> {
     let stream = UnixStream::connect(socket).await?;
@@ -1900,12 +1939,7 @@ async fn hello_on(
         .map_err(hyper_io_error)?;
     unread.capture(response.headers());
     let status = response.status();
-    let body = response
-        .into_body()
-        .collect()
-        .await
-        .map_err(hyper_io_error)?
-        .to_bytes();
+    let body = read_capped(response.into_body(), MAX_HELLO_BYTES).await?;
     if !status.is_success() {
         return Err(parse_http_error(status, &body));
     }
@@ -1998,16 +2032,22 @@ fn validate_handshake(daemon: &DaemonInfo, welcome: &Welcome) -> Result<(), Clie
     Ok(())
 }
 
-async fn response_bytes(reply: HttpReply) -> Result<(StatusCode, Bytes), ClientError> {
+async fn response_bytes(reply: HttpReply, max: u64) -> Result<(StatusCode, Bytes), ClientError> {
     let status = reply.response.status();
-    let body = reply
-        .response
-        .into_body()
-        .collect()
-        .await
-        .map_err(hyper_io_error)?
-        .to_bytes();
+    let body = read_capped(reply.response.into_body(), max).await?;
     Ok((status, body))
+}
+
+/// A whole body, or a protocol error once it is longer than `max` bytes.
+async fn read_capped(body: Incoming, max: u64) -> Result<Bytes, ClientError> {
+    let limited = http_body_util::Limited::new(body, usize::try_from(max).unwrap_or(usize::MAX));
+    match limited.collect().await {
+        Ok(collected) => Ok(collected.to_bytes()),
+        Err(error) if error.is::<http_body_util::LengthLimitError>() => Err(ClientError::Protocol(
+            format!("the response is larger than {max} bytes"),
+        )),
+        Err(error) => Err(ClientError::Io(io::Error::other(error))),
+    }
 }
 
 fn full_body(bytes: Bytes) -> ClientBody {
@@ -2040,9 +2080,9 @@ fn percent_encode_header_component(value: &str) -> String {
     encoded
 }
 
-async fn http_error(reply: HttpReply) -> ClientError {
+async fn http_error(reply: HttpReply, max: u64) -> ClientError {
     let status = reply.response.status();
-    match response_bytes(reply).await {
+    match response_bytes(reply, max).await {
         Ok((_, body)) => parse_http_error(status, &body),
         Err(error) => error,
     }
@@ -2139,6 +2179,14 @@ struct EventsState {
     terminal: bool,
 }
 
+/// The error that ends a stream whose parser went over a limit.
+fn message_too_large() -> ClientError {
+    ClientError::Protocol(format!(
+        "the event stream sent a message larger than {} bytes",
+        board_protocol::sse::MAX_SSE_MESSAGE_BYTES
+    ))
+}
+
 async fn next_stream_item(state: &mut EventsState) -> Option<Result<ClientEvent, ClientError>> {
     if state.terminal {
         return None;
@@ -2179,6 +2227,11 @@ async fn next_stream_item(state: &mut EventsState) -> Option<Result<ClientEvent,
                 Some(Ok(frame)) => {
                     if let Ok(data) = frame.into_data() {
                         state.pending_messages.extend(state.parser.feed(&data));
+                        if state.parser.overflowed() {
+                            state.disconnect();
+                            state.terminal = true;
+                            return Some(Err(message_too_large()));
+                        }
                     }
                     continue;
                 }
@@ -2442,6 +2495,12 @@ mod tests {
             Duration::from_secs(2),
         );
         let listener = tokio::net::UnixListener::bind(&client.daemon.socket).unwrap();
+        let oversized = vec!["work".parse().unwrap(); 201];
+        let mut overflow = std::pin::pin!(client.events(oversized, None, None));
+        tokio::select! {
+            result = overflow.next() => assert!(matches!(result, Some(Err(ClientError::Api(error))) if error.code == ErrorCode::InvalidRequest)),
+            _ = listener.accept() => panic!("the oversized watch made an RPC"),
+        }
         let board_id = BoardId::new();
         let item_id = ItemId::from(board_core::TaskId::new());
         let status_id = StatusId::new();
@@ -2551,7 +2610,9 @@ mod tests {
             }
         });
 
-        let boards = vec!["work".parse::<BoardRef>().unwrap()];
+        let boards = ["work", "WORK"]
+            .map(|board| board.parse().unwrap())
+            .to_vec();
         let item = Some("work/release-42".parse::<ItemRef>().unwrap());
         let mut events =
             std::pin::pin!(client.events_with_presence(boards, item, Some(cursor), true));
@@ -2725,6 +2786,14 @@ mod tests {
                 cursor: Cursor::start(store_id),
             },
         }
+    }
+
+    #[tokio::test]
+    async fn connection_setup_deadline_reports_not_sent() {
+        let result = connect_until(Instant::now(), "wiki.create", std::future::pending()).await;
+        assert!(
+            matches!(result, Err(ClientError::NotSent(source)) if source.kind() == io::ErrorKind::TimedOut),
+        );
     }
 
     fn assert_request_timeout(error: &ClientError, method: &str, client: &Client) {
@@ -3096,6 +3165,135 @@ mod tests {
         let events_error = events.next().await.unwrap().unwrap_err();
         assert!(matches!(&events_error, ClientError::Forbidden));
         assert!(!events_error.to_string().contains(token));
+        server.await.unwrap();
+    }
+
+    /// A message over 1 MiB ends an event stream with an error, and the client
+    /// does not reconnect.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_event_message_over_the_limit_ends_the_stream_with_an_error() {
+        use tokio::io::AsyncWriteExt as _;
+
+        let home = tempfile::tempdir().unwrap();
+        let client = test_client(
+            home.path(),
+            home.path().join("boardd.sock"),
+            Duration::from_secs(5),
+        );
+        let listener = tokio::net::UnixListener::bind(&client.daemon.socket).unwrap();
+        let cursor = client.welcome.cursor;
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut events, _) = listener.accept().await.unwrap();
+                request_with_body(&mut events).await;
+                let data = format!("data: {}\n\n", "x".repeat(1024 * 1024 + 1));
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    data.len()
+                );
+                events.write_all(head.as_bytes()).await.unwrap();
+                events.write_all(data.as_bytes()).await.unwrap();
+            }
+        });
+        let expected = "the event stream sent a message larger than 1048576 bytes";
+        let mut inbox = std::pin::pin!(client.inbox_events(Some(cursor)));
+        let first = timeout(Duration::from_secs(5), inbox.next()).await.unwrap();
+        assert!(
+            matches!(&first, Some(Err(ClientError::Protocol(text))) if text == expected),
+            "{first:?}"
+        );
+        assert!(
+            timeout(Duration::from_secs(5), inbox.next())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let mut board = std::pin::pin!(client.events(Vec::new(), None, None));
+        let first = timeout(Duration::from_secs(5), board.next()).await.unwrap();
+        assert!(
+            matches!(&first, Some(Err(ClientError::Protocol(text))) if text == expected),
+            "{first:?}"
+        );
+        assert!(
+            timeout(Duration::from_secs(5), board.next())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        server.await.unwrap();
+    }
+
+    /// A reply of `max_response_bytes` is read; one byte more is a protocol
+    /// error for a read and an unknown outcome for a write, and a hello reply
+    /// over its own cap is a protocol error.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_reply_over_the_response_cap_is_a_protocol_error() {
+        let home = tempfile::tempdir().unwrap();
+        tokio::fs::create_dir(home.path().join("run"))
+            .await
+            .unwrap();
+        let mut client = test_client(
+            home.path(),
+            home.path().join("run/boardd.sock"),
+            Duration::from_secs(10),
+        );
+        client.options.max_response_bytes = 1024;
+        let listener = tokio::net::UnixListener::bind(&client.daemon.socket).unwrap();
+        let server = tokio::spawn(async move {
+            let overhead = r#"{"ok":true,"result":""}"#.len();
+            for size in [1024, 1025, 1025] {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                request_with_body(&mut socket).await;
+                let body = format!(
+                    r#"{{"ok":true,"result":"{}"}}"#,
+                    "x".repeat(size - overhead)
+                );
+                write_response(&mut socket, "200 OK", body.as_bytes()).await;
+            }
+        });
+        let read = || br#"{"method":"daemon_status","params":{}}"#.to_vec();
+        let at_cap = client.rpc("daemon_status", read()).await;
+        assert!(at_cap.is_ok(), "{at_cap:?}");
+        let over = client.rpc("daemon_status", read()).await;
+        assert!(
+            matches!(&over, Err(ClientError::Protocol(text)) if text == "the response is larger than 1024 bytes"),
+            "{over:?}"
+        );
+        // A write that was sent has an unknown outcome, as a lost reply has.
+        let write = br#"{"method":"rotate_agent_token","params":{}}"#.to_vec();
+        let lost = client.rpc("rotate_agent_token", write).await;
+        assert!(
+            matches!(
+                &lost,
+                Err(ClientError::ResponseLost {
+                    method: "rotate_agent_token",
+                    ..
+                })
+            ),
+            "{lost:?}"
+        );
+        server.await.unwrap();
+
+        // The hello reply has its own cap.
+        tokio::fs::write(
+            home.path().join("run/daemon.json"),
+            serde_json::to_vec(&client.daemon).unwrap(),
+        )
+        .await
+        .unwrap();
+        tokio::fs::remove_file(&client.daemon.socket).await.unwrap();
+        let listener = tokio::net::UnixListener::bind(&client.daemon.socket).unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            request_headers(&mut socket).await;
+            write_response(&mut socket, "200 OK", &vec![b' '; 1024 * 1024 + 1]).await;
+        });
+        let hello = Client::connect(client.options.clone()).await;
+        assert!(
+            matches!(&hello, Err(ClientError::Protocol(text)) if text == "the response is larger than 1048576 bytes"),
+            "{:?}",
+            hello.err()
+        );
         server.await.unwrap();
     }
 

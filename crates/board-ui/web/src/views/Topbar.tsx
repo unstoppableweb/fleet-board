@@ -1,12 +1,35 @@
-// The shared top bar's pieces (P2a): the brand and
-// the overflow "More actions" menu that holds a view's actions when the bar
-// is narrow. The bar stays one row at every width: below 1100 px the
-// actions collapse into ⋯ (shell.css), below 768 px the markers turn into
-// icons with counts, a compact identity and a connection dot.
+// The shared top bar's pieces: the bar shell, brand, connection chip,
+// view toast helper, and the overflow "More actions" menu that holds a view's
+// actions when the bar is narrow. The bar stays one row at every width: below
+// 1100 px the actions collapse into ⋯ (shell.css), below 768 px the markers
+// turn into icons with counts, a compact identity and a connection dot.
 import { createSignal, onCleanup, Show, type JSX } from "solid-js";
-import type { MenuItem } from "../ui/Menu";
-import { BoardsIcon, MoreIcon } from "../ui/icons";
+import type { ApiClient } from "../api/client";
+import type { ConnectionState } from "../api/sse";
 import { withStyles } from "../lazyStyles";
+import { redactText } from "../safeLinks";
+import type { Identity } from "../session";
+import { BoardsIcon, MoreIcon } from "../ui/icons";
+import type { MenuItem } from "../ui/Menu";
+import { InboxButton, type InboxUi } from "./Inbox";
+import { SignedIn } from "./SignedIn";
+import { WaitingEntry, type WaitingUi } from "./Waiting";
+
+const STATE_LABEL: Record<ConnectionState, string> = {
+  connecting: "Connecting…",
+  live: "Live",
+  reconnecting: "Reconnecting…",
+  offline: "Offline",
+};
+
+export function Connection(props: { state: ConnectionState }): JSX.Element {
+  return (
+    <span class="conn" data-testid="connection" data-state={props.state} role="status" title={STATE_LABEL[props.state]}>
+      <span class="conn-dot" aria-hidden="true" />
+      <span class="conn-label">{STATE_LABEL[props.state]}</span>
+    </span>
+  );
+}
 
 /** The brand, a link to all boards; below 480 px its icon only. */
 export function Brand(): JSX.Element {
@@ -18,6 +41,62 @@ export function Brand(): JSX.Element {
       <span class="brand-text">fleet-board</span>
     </a>
   );
+}
+
+/** The shared top bar across every view (docs/design/views.md, "The top bar"). */
+export function Topbar(props: {
+  client: ApiClient;
+  identity: Identity;
+  title: JSX.Element;
+  titleTooltip?: string;
+  afterTitle?: JSX.Element;
+  actions?: JSX.Element;
+  waiting?: WaitingUi | null;
+  inbox: InboxUi | null;
+  connection?: ConnectionState;
+}): JSX.Element {
+  return (
+    <header class="topbar">
+      <Brand />
+      <span class="crumb-sep" aria-hidden="true">
+        /
+      </span>
+      <h1 class="board-name" title={props.titleTooltip}>
+        {props.title}
+      </h1>
+      {props.afterTitle}
+      <span class="spacer" />
+      {props.actions}
+      <WaitingEntry waiting={props.waiting} identity={props.identity} manifest={props.client.manifest} />
+      <Show when={props.inbox}>{(inbox) => <InboxButton inbox={inbox()} />}</Show>
+      <SignedIn agent={props.client.agent} identity={props.identity} />
+      <Show when={props.connection}>{(state) => <Connection state={state()} />}</Show>
+    </header>
+  );
+}
+
+/** A self-clearing redacted toast banner for a view. */
+export function createToast(role: "alert" | "status" = "alert", redactOnNotify = true) {
+  const [toast, setToast] = createSignal<string | null>(null);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  return {
+    dispose: (): void => clearTimeout(timer),
+    notify(text: string): void {
+      // Scanned when it is added: the toast's text, its live region and any copy of it.
+      setToast(redactOnNotify ? redactText(text) : text);
+      clearTimeout(timer);
+      timer = setTimeout(() => setToast(null), 5000);
+    },
+    view: () => (
+      <Show when={toast()}>
+        {(text) => (
+          <div class="toast" role={role} data-testid="toast">
+            {redactText(text())}
+          </div>
+        )}
+      </Show>
+    ),
+  };
 }
 
 /** What the lazy menu gets. */

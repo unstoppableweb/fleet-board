@@ -6,6 +6,8 @@ use std::io::Write as _;
 use board_client::Client;
 use board_core::BoardRef;
 use board_core::Timestamp;
+pub(crate) use board_core::text::escape_terminal_text as safe_text;
+use board_core::text::needs_terminal_escape as needs_escape;
 use board_protocol::EventEnvelope;
 use board_protocol::rpc::{GetBoardMethod, GetBoardParams};
 use serde_json::Value;
@@ -276,6 +278,11 @@ fn marks(
         .get("waiting_on")
         .filter(|agent| agent.is_object())
         .map_or_else(String::new, |agent| {
+            let expired = if agent["presence"]["state"].as_str() == Some("expired") {
+                " (expired)"
+            } else {
+                ""
+            };
             let asker = item
                 .get("waiting_by")
                 .filter(|agent| agent.is_object())
@@ -290,7 +297,10 @@ fn marks(
                     || text(item, "waiting_question"),
                     |questions| format!("{} structured question(s)", questions.len()),
                 );
-            format!(" waiting on @{}{asker}: {question}", text(agent, "name"))
+            format!(
+                " waiting on @{}{expired}{asker}: {question}",
+                text(agent, "name")
+            )
         });
     let estimate = estimate_label(item, board.map(|b| &b["board"]));
     let due = due_label(item, today);
@@ -427,6 +437,10 @@ pub(crate) async fn render(client: &Client, value: &Value, verb: &str) {
         } else {
             println!("  none");
         }
+        return;
+    }
+    if verb == "comment-shown" {
+        render_comment(value, false);
         return;
     }
     if render_comment_change(value, verb) {
@@ -744,19 +758,32 @@ pub(crate) async fn render(client: &Client, value: &Value, verb: &str) {
         if let Some(next) = value["next"].as_str() {
             println!("next: --after {}", shell_quote(next));
         }
+    } else if matches!(verb, "comments" | "comments-last")
+        && let Some(items) = value["items"].as_array()
+    {
+        let next = value["next"].as_str();
+        let footer = if verb == "comments-last" {
+            for comment in items {
+                render_comment(comment, true);
+            }
+            "Older comments exist. Keep --last and add --after"
+        } else {
+            if next.is_some() {
+                println!("Newer comments exist. Use --after or --last N.");
+            }
+            render_comment_thread_page(items);
+            "next: --after"
+        };
+        if let Some(next) = next {
+            println!("{footer} {}", shell_quote(next));
+        }
     } else if let Some(items) = value["items"].as_array() {
         // Resolve each board once per page, never once per card.
         let mut boards = HashMap::new();
         if verb == "members" {
             println!("AGENT ROLE STATE LAST SEEN");
         }
-        if verb == "comments" {
-            render_comment_thread_page(items);
-        }
         for item in items {
-            if verb == "comments" {
-                continue;
-            }
             if verb == "mentions" {
                 let card = &item["item"];
                 let id = text(card, "board_id");
@@ -816,11 +843,11 @@ pub(crate) async fn render(client: &Client, value: &Value, verb: &str) {
     let _ = std::io::stdout().flush();
 }
 
-fn render_comment(comment: &Value) {
-    let indent = if comment.get("reply_to").and_then(Value::as_str).is_some() {
-        "  "
-    } else {
-        ""
+fn render_comment(comment: &Value, show_parent: bool) {
+    let (indent, parent) = match comment["reply_to"].as_str() {
+        Some(id) if show_parent => ("", format!(" (reply to {id})")),
+        Some(_) => ("  ", String::new()),
+        None => ("", String::new()),
     };
     let resolved = comment
         .get("resolved_at")
@@ -828,14 +855,14 @@ fn render_comment(comment: &Value) {
     let present = |key: &str| comment.get(key).is_some_and(|value| !value.is_null());
     if present("deleted_at") {
         println!(
-            "{indent}(deleted comment by @{})",
+            "{indent}(deleted comment by @{}){parent}",
             text(&comment["author"], "name")
         );
         return;
     }
     let reactions = reaction_line(comment.get("reactions"));
     println!(
-        "{indent}@{}: {}{}{}{}",
+        "{indent}@{}{parent}: {}{}{}{}",
         text(&comment["author"], "name"),
         text(comment, "body"),
         if present("edited_at") {
@@ -923,14 +950,14 @@ fn render_comment_thread_page(items: &[Value]) {
         .iter()
         .filter(|comment| comment.get("reply_to").and_then(Value::as_str).is_none())
     {
-        render_comment(root);
+        render_comment(root, false);
         rendered.insert(text(root, "id"));
         let root_id = root.get("id");
         for reply in items
             .iter()
             .filter(|comment| comment.get("reply_to") == root_id)
         {
-            render_comment(reply);
+            render_comment(reply, false);
             rendered.insert(text(reply, "id"));
         }
     }
@@ -1463,7 +1490,20 @@ fn item_change_detail(change: &Value) -> Option<String> {
             }
         }
         "waiting_on" => {
-            if to.is_object() {
+            if change.get("target_expired").and_then(Value::as_bool) == Some(true) {
+                let snapshot = if to.is_object() { to } else { from };
+                snapshot.is_object().then(|| {
+                    let question = snapshot
+                        .get("question")
+                        .and_then(Value::as_str)
+                        .and_then(|question| question.lines().next())
+                        .map_or_else(String::new, safe_text);
+                    format!(
+                        "wait target @{} expired: {question}",
+                        text(&snapshot["agent"], "name"),
+                    )
+                })
+            } else if to.is_object() {
                 Some(format!(
                     "waiting on @{}: {}",
                     text(&change["to"]["agent"], "name"),
@@ -1642,20 +1682,6 @@ fn reason_suffix(reason: &Value) -> String {
     }
 }
 
-/// Escape every terminal control (including C1 and Unicode direction controls).
-/// Caller-owned layout newlines are emitted separately from untrusted text.
-pub(crate) fn safe_text(text: &str) -> String {
-    let mut escaped = String::with_capacity(text.len());
-    for c in text.chars() {
-        if needs_escape(c) {
-            escaped.extend(c.escape_default());
-        } else {
-            escaped.push(c);
-        }
-    }
-    escaped
-}
-
 /// One line of JSON text with each character that `safe_text` escapes
 /// written as a JSON `\uXXXX` escape: the same JSON value, and no terminal
 /// control or direction control reaches the terminal. Every such character
@@ -1671,13 +1697,6 @@ pub(crate) fn safe_json(line: &str) -> String {
         }
     }
     escaped
-}
-
-/// Whether `safe_text` escapes `c`: a terminal control (C0, C1) or a Unicode
-/// direction control.
-fn needs_escape(c: char) -> bool {
-    c.is_control()
-        || matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
 }
 
 /// Render untrusted multi-line text as indented lines. Only `\n` and `\r\n`

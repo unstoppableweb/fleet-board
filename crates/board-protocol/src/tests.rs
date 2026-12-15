@@ -28,7 +28,7 @@ use crate::handshake::{
 };
 use crate::inbox::*;
 use crate::rpc::*;
-use crate::sse;
+use crate::{sse, wiki};
 
 fn store_id() -> StoreId {
     "dbs_00000000000000000000000000".parse().unwrap()
@@ -919,6 +919,14 @@ fn requests() -> Vec<Request> {
             creator_level: Some(board_core::CreatorLevel::Status),
         })),
         request(RequestBody::GetItem(GetItemParams { item: item_ref() })),
+        request(RequestBody::ResolveItems(ResolveItemsParams {
+            refs: vec![
+                "web#42".to_owned(),
+                "prj_00000000000000000000000000".to_owned(),
+                "old-web#7".to_owned(),
+                "not a ref".to_owned(),
+            ],
+        })),
         request(RequestBody::ListItems(ListItemsParams {
             board: board_ref(),
             kind: ItemKind::Task,
@@ -1182,6 +1190,16 @@ fn requests() -> Vec<Request> {
             message: Some("Taking next".parse().unwrap()),
             reopen: true,
         })),
+        request(RequestBody::ClaimNextOwnedTask(ClaimNextOwnedTaskParams {
+            board: board_ref(),
+            from: vec!["Backlog".parse().unwrap()],
+            to_status: Some(status_ref()),
+            project: Some("web#7".parse().unwrap()),
+            labels: vec![label_ref()],
+            min_priority: Some(Priority::Medium),
+            message: Some("Starting assigned work".parse().unwrap()),
+            reopen: false,
+        })),
         request(RequestBody::ReleaseItem(ReleaseItemParams {
             item: item_ref(),
             kind: None,
@@ -1241,12 +1259,16 @@ fn requests() -> Vec<Request> {
             reply_to: Some(comment_id()),
             if_version: Some(4),
             if_owner: Some(Some(agent_ref())),
+            mentions_members_only: true,
         })),
         request(RequestBody::ListComments(ListCommentsParams {
             item: item_ref(),
             limit: Some(20),
             after: Some(PageToken("comments-next".to_owned())),
             newest_first: true,
+        })),
+        request(RequestBody::GetComment(GetCommentParams {
+            comment: comment_id(),
         })),
         request(RequestBody::ListThread(ListThreadParams {
             root: comment_id(),
@@ -1612,7 +1634,8 @@ fn event_envelopes() -> Vec<EventEnvelope> {
                     to: None,
                     comment: Some(comment_id()),
                     answers: Some(resolved_wait_answers().into_boxed_slice()),
-reactivated: false,
+                    reactivated: false,
+                    target_expired: false,
                 },
                 ItemChange::WaitingOn {
                     from: None,
@@ -1630,12 +1653,42 @@ reactivated: false,
                     comment: None,
                     answers: None,
                     reactivated: true,
+                    target_expired: false,
                 },
                 ItemChange::Dependents {
                     added: vec![cross_board_snapshot.clone()],
                     removed: Vec::new(),
                 },
+                ItemChange::WaitingOn {
+                    from: Some(WaitingSnapshot {
+                        agent: AgentRef {
+                            id: subscriber_agent_id(),
+                            name: "waiting-agent".parse().unwrap(),
+                            presence: None,
+                        },
+                        question: "Which response API should we use?".to_owned(),
+                        wait_id: Some(wait_id()),
+                        questions: Some(wait_questions().into_boxed_slice()),
+                        asker: Some(Box::new(agent_ref())),
+                    }),
+                    to: Some(WaitingSnapshot {
+                        agent: AgentRef {
+                            id: subscriber_agent_id(),
+                            name: "waiting-agent".parse().unwrap(),
+                            presence: None,
+                        },
+                        question: "Which response API should we use?".to_owned(),
+                        wait_id: Some(wait_id()),
+                        questions: Some(wait_questions().into_boxed_slice()),
+                        asker: Some(Box::new(agent_ref())),
+                    }),
+                    comment: None,
+                    answers: None,
+                    reactivated: false,
+                    target_expired: true,
+                },
             ]),
+            dependency_recount_boards: Vec::new(),
         },
         EventBody::ItemMoved {
             item: card.clone(),
@@ -1843,6 +1896,14 @@ reactivated: false,
             comment_id: None,
             name: board_core::ReactionName::Eyes,
             agent: agent_ref(),
+        },
+        EventBody::WikiPageCreated {
+            page_id: "wpg_00000000000000000000000000".parse().unwrap(),
+            revision: 1,
+        },
+        EventBody::WikiPageUpdated {
+            page_id: "wpg_00000000000000000000000000".parse().unwrap(),
+            revision: 2,
         },
     ];
     bodies
@@ -2326,6 +2387,51 @@ fn results() -> Vec<(String, Value)> {
             .unwrap(),
         ),
         (
+            "resolve_items",
+            serde_json::to_value(ResolveItemsResult {
+                items: vec![
+                    board_core::ResolvedRef {
+                        reference: "web#42".to_owned(),
+                        item: board_core::RefItem {
+                            id: ItemId::Task(task_id()),
+                            board_id: board_id(),
+                            board_slug: BoardSlug::parse("web").unwrap(),
+                            number: 42,
+                            kind: ItemKind::Task,
+                            title: board_core::ItemTitle::parse("Referenced task").unwrap(),
+                            status_category: StatusCategory::Active,
+                        },
+                    },
+                    board_core::ResolvedRef {
+                        reference: "prj_00000000000000000000000000".to_owned(),
+                        item: board_core::RefItem {
+                            id: ItemId::Project(project_id()),
+                            board_id: board_id(),
+                            board_slug: BoardSlug::parse("web").unwrap(),
+                            number: 3,
+                            kind: ItemKind::Project,
+                            title: board_core::ItemTitle::parse("Referenced project").unwrap(),
+                            status_category: StatusCategory::Queued,
+                        },
+                    },
+                    board_core::ResolvedRef {
+                        reference: "old-web#7".to_owned(),
+                        item: board_core::RefItem {
+                            id: ItemId::Task(parent_task_id()),
+                            board_id: board_id(),
+                            board_slug: BoardSlug::parse("web").unwrap(),
+                            number: 9,
+                            kind: ItemKind::Task,
+                            title: board_core::ItemTitle::parse("Moved task").unwrap(),
+                            status_category: StatusCategory::Done,
+                        },
+                    },
+                ],
+                cursor: cursor(),
+            })
+            .unwrap(),
+        ),
+        (
             "list_items",
             serde_json::to_value(Page {
                 items: vec![card.clone()],
@@ -2717,6 +2823,17 @@ fn results() -> Vec<(String, Value)> {
             .unwrap(),
         ),
         (
+            "claim_next_owned_task",
+            serde_json::to_value(Claimed {
+                task: Some(card.clone()),
+                cleared_relation: None,
+                cursor: cursor(),
+                replayed: false,
+                inbox_cursor: None,
+            })
+            .unwrap(),
+        ),
+        (
             "release_item",
             serde_json::to_value(ItemWritten {
                 item: card.clone(),
@@ -2819,6 +2936,7 @@ fn results() -> Vec<(String, Value)> {
             })
             .unwrap(),
         ),
+        ("get_comment", serde_json::to_value(&comment).unwrap()),
         (
             "list_thread",
             serde_json::to_value(Page {
@@ -3013,6 +3131,8 @@ fn results() -> Vec<(String, Value)> {
             serde_json::to_value(EventBatch {
                 events: vec![event],
                 cursor: cursor(),
+                has_more: None,
+                snapshot_required: Some(true),
             })
             .unwrap(),
         ),
@@ -3193,6 +3313,19 @@ fn conflicts() -> Vec<(&'static str, ConflictReason)> {
             },
         ),
         (
+            "wiki_revision_mismatch",
+            ConflictReason::WikiRevisionMismatch {
+                current_revision: 3,
+            },
+        ),
+        (
+            "wiki_vault_not_empty",
+            ConflictReason::WikiVaultNotEmpty {
+                board: board_id(),
+                pages: 2,
+            },
+        ),
+        (
             "key_exists",
             ConflictReason::KeyExists {
                 item: ItemId::Task(task_id()),
@@ -3239,7 +3372,7 @@ fn conflicts() -> Vec<(&'static str, ConflictReason)> {
         (
             "storage_full",
             ConflictReason::StorageFull {
-                used: 4096,
+                used: Some(4096),
                 limit: 8192,
             },
         ),
@@ -3269,6 +3402,17 @@ where
 
 #[test]
 fn wire_contract_golden_snapshots_and_round_trips() {
+    let old_batch = json!({"events":[],"cursor":cursor()});
+    let mut batch: EventBatch = serde_json::from_value(old_batch.clone()).unwrap();
+    assert_eq!(batch.has_more, None);
+    assert_eq!(batch.snapshot_required, None);
+    assert_eq!(serde_json::to_value(&batch).unwrap(), old_batch);
+    for has_more in [true, false] {
+        batch.has_more = Some(has_more);
+        let wire = serde_json::to_value(&batch).unwrap();
+        assert_eq!(wire["has_more"], has_more);
+        assert_eq!(serde_json::from_value::<EventBatch>(wire).unwrap(), batch);
+    }
     // A newer client still accepts schema-32 mutation acknowledgements.
     let old_thread_ack: ThreadWritten = serde_json::from_value(json!({
         "cursor": cursor(), "replayed": false
@@ -3612,6 +3756,14 @@ fn wire_contract_golden_snapshots_and_round_trips() {
         )),
     );
     error_values.insert(
+        "invalid_request_malformed_request".to_owned(),
+        round_trip(&ApiError::malformed_request(None)),
+    );
+    error_values.insert(
+        "invalid_request_malformed_request_field".to_owned(),
+        round_trip(&ApiError::malformed_request(Some("name"))),
+    );
+    error_values.insert(
         "unavailable_query_budget".to_owned(),
         round_trip(&ApiError::query_budget(
             "the query used all of its time budget (500 ms); narrow the filter or the scope",
@@ -3640,6 +3792,7 @@ fn wire_contract_golden_snapshots_and_round_trips() {
 
     let mut manifest = Manifest::current();
     manifest.limits = Some(ManifestLimits {
+        wiki_max_page_bytes: Some(board_core::limits::MAX_WIKI_PAGE_BYTES),
         attachment_max_bytes: Some(25 * 1024 * 1024),
         attachment_board_quota_bytes: Some(4 * 1024 * 1024 * 1024),
         attachment_total_bytes: Some(64 * 1024 * 1024 * 1024),
@@ -3702,6 +3855,25 @@ fn wire_contract_golden_snapshots_and_round_trips() {
     });
     let structured_message = structured_wait_message();
     let structured_message_summary = board_core::MessageSummary::from(&structured_message);
+    let wiki_written = round_trip(&wiki::WikiWriteResult {
+        id: "wpg_00000000000000000000000000".parse().unwrap(),
+        revision: 2,
+        cursor: cursor(),
+        replayed: false,
+    });
+    let wiki_page = board_core::wiki::WikiPage {
+        head: board_core::wiki::WikiPageHead {
+            id: "wpg_00000000000000000000000000".parse().unwrap(),
+            path: board_core::WikiPath::parse("notes/Start.md").unwrap(),
+            revision: 2,
+        },
+        markdown: "# Notes\n".into(),
+    };
+    let wiki_listed = round_trip(&Page {
+        items: vec![wiki_page.head.clone()],
+        next: Some(PageToken("wiki-page-next".into())),
+        cursor: cursor(),
+    });
 
     insta::assert_json_snapshot!(
         "wire_contract",
@@ -3724,6 +3896,40 @@ fn wire_contract_golden_snapshots_and_round_trips() {
             "delivery_payload": round_trip(&delivery_payload()),
             "agent_delivery_prefs": round_trip(&agent_with_delivery_prefs()),
             "structured_wait_message_summary": round_trip(&structured_message_summary),
+            "wiki_read": {
+                "method": "POST",
+                "path": wiki::PATH_WIKI_READ,
+                "max_metadata_bytes": wiki::MAX_METADATA_BYTES,
+                "max_response_bytes": wiki::MAX_READ_RESPONSE_BYTES,
+                "headers": {"board_id": wiki::HEADER_BOARD, "path": wiki::HEADER_PATH},
+                "response": round_trip(&crate::Response::Ok(round_trip(&wiki_page))),
+            },
+            "wiki_pages": {
+                "method": "GET",
+                "path": wiki::PATH_WIKI_PAGES,
+                "query": round_trip(&wiki::WikiListQuery {
+                    board: board_id(),
+                    limit: Some(1),
+                    after: None,
+                }),
+                "response": round_trip(&crate::Response::Ok(wiki_listed)),
+            },
+            "wiki_write": {
+                "method": "POST",
+                "path": wiki::PATH_WIKI_WRITE,
+                "content_type": wiki::CONTENT_TYPE,
+                "max_metadata_bytes": wiki::MAX_METADATA_BYTES,
+                "operations": ["create", "replace", "append"],
+                "headers": {
+                    "operation": wiki::HEADER_OPERATION,
+                    "board_id": wiki::HEADER_BOARD,
+                    "path": wiki::HEADER_PATH,
+                    "page_id": wiki::HEADER_PAGE,
+                    "expected_revision": wiki::HEADER_EXPECTED_REVISION,
+                    "idempotency_key": crate::HEADER_X_BOARD_IDEMPOTENCY_KEY,
+                },
+                "response": round_trip(&crate::Response::Ok(wiki_written)),
+            },
         })
     );
 }
@@ -3758,6 +3964,12 @@ fn manifest_lists_exact_methods_events_and_features() {
     assert_eq!(
         manifest
             .limits
+            .and_then(|limits| limits.wiki_max_page_bytes),
+        Some(board_core::limits::DEFAULT_WIKI_PAGE_BYTES)
+    );
+    assert_eq!(
+        manifest
+            .limits
             .and_then(|limits| limits.presence_window_secs),
         Some(300)
     );
@@ -3780,6 +3992,8 @@ fn manifest_lists_exact_methods_events_and_features() {
         feature::ACTIVITY,
         feature::ITEM_OWNER_GUARD,
         feature::ATTACHMENTS,
+        feature::WIKI_WRITE,
+        feature::WIKI_READ,
         feature::BOARD_ROLES,
         feature::BOARD_MEMBERS_ADMIN,
         feature::BOARD_MEMBER_REMOVAL_RELEASE,
@@ -3808,6 +4022,7 @@ fn manifest_lists_exact_methods_events_and_features() {
         feature::QUERY_WAITING_ORDER,
         feature::WAIT_IDENTITY,
         feature::TASK_WAIT_MISSED,
+        feature::ITEM_RESOLVE_REFS,
     ] {
         assert!(manifest.has_feature(value));
     }
@@ -3894,6 +4109,7 @@ fn request_mutation_classification_is_consistent() {
         "remove_subscribers",
         "claim_item",
         "claim_next_task",
+        "claim_next_owned_task",
         "release_item",
         "heartbeat_item",
         "delete_item",
@@ -4047,6 +4263,14 @@ fn ownership_guard_wire_fields_preserve_absent_null_and_agent_ref() {
             .unwrap()
             .get("reopen")
             .is_none()
+    );
+    let mine: ClaimNextOwnedTaskParams = serde_json::from_value(json!({"board":"web"})).unwrap();
+    assert_eq!(serde_json::to_value(mine).unwrap(), json!({"board":"web"}));
+    assert!(
+        serde_json::from_value::<ClaimNextOwnedTaskParams>(
+            json!({"board":"web","owner":"another-agent"})
+        )
+        .is_err()
     );
 
     let release: ReleaseItemParams = serde_json::from_value(json!({"item":"web#42"})).unwrap();

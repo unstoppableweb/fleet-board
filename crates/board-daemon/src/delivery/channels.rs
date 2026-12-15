@@ -113,8 +113,55 @@ pub trait DeliveryChannel: Send + Sync + std::fmt::Debug {
 }
 
 /// Direct argv execution (never shell interpolation).
-#[derive(Debug, Default)]
+#[cfg(not(feature = "test-support"))]
+#[derive(Debug, Default, Clone)]
 pub struct ExecChannel;
+
+/// Direct argv execution (never shell interpolation).
+#[cfg(feature = "test-support")]
+#[derive(Debug, Default, Clone)]
+pub struct ExecChannel {
+    /// Tests can run the command without a process.
+    /// With `None`, the channel calls `process::run`.
+    runner: Option<std::sync::Arc<dyn ExecRunner>>,
+}
+
+impl ExecChannel {
+    /// The channel that starts the command with `process::run`.
+    #[cfg(not(feature = "test-support"))]
+    pub(super) const fn real() -> Self {
+        Self
+    }
+
+    /// The channel that starts the command with `process::run`.
+    #[cfg(feature = "test-support")]
+    pub(super) fn real() -> Self {
+        Self { runner: None }
+    }
+}
+
+/// Runs an exec delivery without starting a process or sending a signal.
+#[cfg(feature = "test-support")]
+#[async_trait]
+pub(super) trait ExecRunner: Send + Sync + std::fmt::Debug {
+    async fn run(
+        &self,
+        command: Command,
+        input: process::Input<'_>,
+        timeout: Duration,
+    ) -> Result<process::ProcessOutput, process::RunError>;
+}
+
+#[cfg(all(test, feature = "test-support"))]
+impl ExecChannel {
+    /// Creates a channel that sends the command to the test runner.
+    pub(super) fn with_runner(runner: std::sync::Arc<dyn ExecRunner>) -> Self {
+        Self {
+            runner: Some(runner),
+        }
+    }
+}
+
 #[async_trait]
 impl DeliveryChannel for ExecChannel {
     async fn deliver(
@@ -199,21 +246,24 @@ impl ExecChannel {
             return Ok(Attempt::refused());
         };
         let current = || check.is_current();
-        Ok(
-            match process::run(
-                "exec",
-                command,
-                process::Input::checked(&input, &current),
-                Duration::from_secs(u64::from(*timeout_secs)),
-            )
-            .await
-            {
-                Ok(output) if output.code == Some(0) => Attempt::Delivered,
-                Ok(output) => Attempt::retry(exit_failure(&output)),
-                Err(process::RunError::Stale) => return Err(Stale),
-                Err(error) => Attempt::retry(run_failure(error)),
-            },
-        )
+        let input = process::Input::checked(&input, &current);
+        let timeout = Duration::from_secs(u64::from(*timeout_secs));
+        #[cfg(feature = "test-support")]
+        let ran = match &self.runner {
+            Some(runner) => runner.run(command, input, timeout).await,
+            None => process::run("exec", command, input, timeout).await,
+        };
+        #[cfg(not(feature = "test-support"))]
+        let ran = {
+            let Self = self;
+            process::run("exec", command, input, timeout).await
+        };
+        Ok(match ran {
+            Ok(output) if output.code == Some(0) => Attempt::Delivered,
+            Ok(output) => Attempt::retry(exit_failure(&output)),
+            Err(process::RunError::Stale) => return Err(Stale),
+            Err(error) => Attempt::retry(run_failure(error)),
+        })
     }
 }
 
@@ -913,9 +963,15 @@ impl DeliveryChannel for FleetChannel {
         payload: &DeliveryPayload,
         _key: &str,
     ) -> Attempt {
-        self.deliver_checked(registration, channel_id, payload, &super::SendCheck::ALWAYS)
-            .await
-            .unwrap_or_else(|Stale| Attempt::retry(failure(DeliveryFailureReason::Network)))
+        self.deliver_checked(
+            registration,
+            channel_id,
+            payload,
+            None,
+            &super::SendCheck::ALWAYS,
+        )
+        .await
+        .unwrap_or_else(|Stale| Attempt::retry(failure(DeliveryFailureReason::Network)))
     }
 }
 
@@ -930,6 +986,7 @@ impl FleetChannel {
         registration: &DeliveryChannelRegistration,
         channel_id: &str,
         payload: &DeliveryPayload,
+        mention_source: Option<&str>,
         check: &super::SendCheck<'_>,
     ) -> Result<Attempt, Stale> {
         let DeliveryChannelRegistration::Fleet {
@@ -992,6 +1049,10 @@ impl FleetChannel {
         };
         let input = if registration.fleet_format_json() {
             fleet_json_envelope(payload)
+        } else if mention_source.is_some() {
+            Ok(payload
+                .fleet_prompt_with_mention_source(*content, mention_source)
+                .into_bytes())
         } else {
             Ok(payload.fleet_prompt(*content).into_bytes())
         };

@@ -484,6 +484,18 @@ fn mcp_stdio_smoke() -> Result<()> {
         json!({ "name": "board_shutdown", "arguments": {} }),
     )?;
     assert_eq!(unknown["error"]["code"], -32602, "{unknown}");
+    assert!(
+        !unknown.to_string().contains("board_shutdown"),
+        "the unknown tool error repeats the name: {unknown}"
+    );
+    // A toolset that does not exist is refused (exit 64) without its name.
+    let toolsets = home.run(Some("alice"), &["mcp", "--toolsets", "toolset-marker-text"])?;
+    let shown = String::from_utf8_lossy(&toolsets.stderr);
+    assert_eq!(toolsets.status.code(), Some(64), "{shown}");
+    assert!(
+        shown.contains("unknown toolset") && !shown.contains("toolset-marker-text"),
+        "the toolsets error repeats the value: {shown}"
+    );
 
     // No token ever reaches stdout: not in a frame, not in a client
     // configuration (AGENTS.md: token handling).
@@ -558,6 +570,20 @@ fn mcp_task_wait_reports_deletion_and_follows_a_move() -> Result<()> {
     };
 
     let doomed = task_id(&home.ok(Some("alice"), &["-b", "web", "task", "create", "Doomed"])?)?;
+    // A status the board does not have is refused without repeating it.
+    let unknown_status = mcp.request(
+        "tools/call",
+        json!({ "name": "board_task_wait",
+            "arguments": { "item": doomed, "status": "status-marker-text" } }),
+    )?;
+    assert_eq!(
+        unknown_status["result"]["structuredContent"]["error"]["code"], "invalid_request",
+        "{unknown_status}"
+    );
+    assert!(
+        !unknown_status.to_string().contains("status-marker-text"),
+        "the unknown status error repeats the status: {unknown_status}"
+    );
     let pending = wait(&mut mcp, &doomed)?;
     thread::sleep(Duration::from_millis(300));
     home.ok(Some("bob"), &["task", "delete", "--yes", &doomed])?;
@@ -1317,6 +1343,126 @@ fn relay_bytes(
         to_daemon.write_all(&std::mem::take(&mut extra))?;
     }
     let _ = to_daemon.shutdown(std::net::Shutdown::Write);
+    Ok(())
+}
+
+/// Whether `tools/list` offers `if_version` on `board_comment_add`.
+fn lists_if_version(mcp: &mut Mcp) -> Result<bool> {
+    let tools = mcp.request("tools/list", json!({}))?;
+    let tool = tools["result"]["tools"]
+        .as_array()
+        .context("tools")?
+        .iter()
+        .find(|tool| tool["name"] == "board_comment_add")
+        .context("board_comment_add is listed")?;
+    Ok(tool["inputSchema"]["properties"]
+        .get("if_version")
+        .is_some())
+}
+
+/// Loses the reply of a read once: the server reconnects, so the connection
+/// it holds is the one of the daemon behind the proxy now.
+fn reconnect(mcp: &mut Mcp, older: &OlderDaemon) -> Result<()> {
+    older.cut_reply("get_item", Cut::Close);
+    mcp.ok("board_item_get", json!({ "item": "web#1" }))?;
+    Ok(())
+}
+
+/// `tools/list` follows the connection that a reconnect installed, and never
+/// offers more than the startup gates allow. After a downgrade the list drops
+/// `if_version` and a call that sends it is still refused; after an upgrade
+/// the list does not offer it, because the startup gate would refuse the
+/// call; between reconnects the list does not change, and a list request
+/// sends nothing to the daemon.
+#[test]
+fn mcp_tools_list_follows_the_connection_after_a_reconnect() -> Result<()> {
+    // Downgrade: started on the current daemon, then an older one replaces it.
+    let home = setup()?;
+    home.ok(Some("alice"), &["-b", "web", "task", "create", "Listed"])?;
+    let mut mcp = home.mcp(Some("alice"))?;
+    assert!(lists_if_version(&mut mcp)?, "the current daemon offers it");
+    let older = OlderDaemon::replace(home.path())?;
+    // No reconnect yet: the list is the one of the connection that is held.
+    assert!(lists_if_version(&mut mcp)?);
+    // A reconnect that fails installs nothing: the list stays as it was.
+    older.deny(false)?;
+    let refused = mcp.request(
+        "tools/call",
+        json!({ "name": "board_item_get", "arguments": { "item": "web#1" } }),
+    )?;
+    assert!(
+        refused["error"].is_object() || refused["result"]["isError"] == true,
+        "the read failed: {refused}"
+    );
+    assert!(
+        lists_if_version(&mut mcp)?,
+        "a failed reconnect leaves the list as it was"
+    );
+    older.allow()?;
+    // The server holds a failed connection and the daemon is reachable again:
+    // a list request still does not reconnect.
+    let requests = older.requests().len();
+    assert!(lists_if_version(&mut mcp)?);
+    assert_eq!(
+        older.requests().len(),
+        requests,
+        "a list request must not reconnect"
+    );
+    reconnect(&mut mcp, &older)?;
+    assert!(
+        !lists_if_version(&mut mcp)?,
+        "the older daemon's connection does not offer it"
+    );
+    // Between reconnects the list is the same, and asking sends nothing.
+    let requests = older.requests().len();
+    assert!(!lists_if_version(&mut mcp)?);
+    assert_eq!(
+        older.requests().len(),
+        requests,
+        "a list request reaches no daemon"
+    );
+    let guarded = mcp.request(
+        "tools/call",
+        json!({
+            "name": "board_comment_add",
+            "arguments": { "item": "web#1", "body": "Guarded reply", "if_version": 1 }
+        }),
+    )?;
+    assert_eq!(guarded["error"]["code"], -32602, "{guarded}");
+    assert!(
+        guarded["error"]["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("comment.if_version")),
+        "{guarded}"
+    );
+    assert!(
+        !older
+            .requests()
+            .iter()
+            .any(|request| request.contains("add_comment")),
+        "the older daemon got the guarded comment"
+    );
+
+    // Upgrade: started on the older daemon, then the current one comes back.
+    let home = setup()?;
+    home.ok(Some("alice"), &["-b", "web", "task", "create", "Listed"])?;
+    let older = OlderDaemon::replace(home.path())?;
+    let mut mcp = home.mcp(Some("alice"))?;
+    assert!(!lists_if_version(&mut mcp)?, "started on the older daemon");
+    older.pass_next(usize::MAX);
+    reconnect(&mut mcp, &older)?;
+    assert!(
+        !lists_if_version(&mut mcp)?,
+        "the startup gate would refuse the call, so the list does not offer it"
+    );
+    let guarded = mcp.request(
+        "tools/call",
+        json!({
+            "name": "board_comment_add",
+            "arguments": { "item": "web#1", "body": "Guarded reply", "if_version": 1 }
+        }),
+    )?;
+    assert_eq!(guarded["error"]["code"], -32602, "{guarded}");
     Ok(())
 }
 

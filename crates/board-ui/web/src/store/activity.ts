@@ -17,9 +17,11 @@
 import { hasLevelChange, hasMentionChange, isSubscriberEcho } from "../history";
 import { itemHash } from "../route";
 import { redactText } from "../safeLinks";
+import { errorCode } from "../api/client";
 import { cursorSeq, cursorStoreId, type ActivityKind, type EventEnvelope, type ItemKind, type PageToken, type Rpc } from "../api/types";
 
 export const ACTIVITY_PAGE = 50;
+export const PROJECT_ACTIVITY_PAGE = 200;
 /** Live events held while the first page loads (more and the page is simply read again). */
 export const MAX_HELD = 1000;
 
@@ -65,15 +67,15 @@ export interface ItemInfo {
 }
 
 /**
- * The link to an item named in a board's activity: on this board by its slug,
+ * The link to an item named in a board's activity: on this board by its address,
  * or, for a task now on another board (moved away), on that board by its id
  * (the route accepts it; the view shows the current slug), named `web#42`.
  */
-export function itemLink(info: ItemInfo, boardId: string, slug: string): { href: string; label: string } {
+export function itemLink(info: ItemInfo, boardId: string, slug: string, addressBoard = slug): { href: string; label: string } {
   if (info.board !== undefined && info.board !== boardId) {
     return { href: itemHash(info.board, info.kind, info.number), label: `${info.slug ?? info.board}#${info.number} ${info.title}` };
   }
-  return { href: itemHash(slug, info.kind, info.number), label: `#${info.number} ${info.title}` };
+  return { href: itemHash(addressBoard, info.kind, info.number), label: `#${info.number} ${info.title}` };
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -127,6 +129,8 @@ export class ActivityFeed {
     private readonly board: string,
     /** The project whose task activity to read instead of the board's activity. */
     private readonly scope?: { project: string },
+    /** Page size for `activity` reads (default: `ACTIVITY_PAGE`). */
+    private readonly limit = ACTIVITY_PAGE,
   ) {}
 
   subscribe(fn: () => void): () => void {
@@ -190,7 +194,7 @@ export class ActivityFeed {
 
   /** Retries the failed request (the first page, or the next one). */
   retry(): Promise<void> {
-    return this.loaded ? this.loadMore() : this.load();
+    return this.more ? this.loadMore() : this.load();
   }
 
   private async page(epoch: number, after: PageToken | undefined): Promise<void> {
@@ -201,7 +205,7 @@ export class ActivityFeed {
     try {
       const page = await this.rpc(
         "activity",
-        { ...(this.scope ?? { board: this.board }), limit: ACTIVITY_PAGE, ...(kinds.length > 0 ? { kinds: [...kinds] } : {}), ...(after !== undefined ? { after } : {}) },
+        { ...(this.scope ?? { board: this.board }), limit: this.limit, ...(kinds.length > 0 ? { kinds: [...kinds] } : {}), ...(after !== undefined ? { after } : {}) },
         this.abort.signal,
       );
       if (epoch !== this.epoch) return;
@@ -231,7 +235,10 @@ export class ActivityFeed {
         for (const event of held) this.applyEvent(event);
       }
     } catch (error) {
-      if (epoch === this.epoch && !this.disposed) this.error = error;
+      if (epoch === this.epoch && !this.disposed) {
+        if (after !== undefined && errorCode(error) === "snapshot_required") this.next = undefined;
+        this.error = error;
+      }
     } finally {
       if (epoch === this.epoch) {
         this.loading = false;

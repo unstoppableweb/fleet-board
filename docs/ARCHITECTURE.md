@@ -76,7 +76,7 @@ departs from it.
 | `board-protocol` | lib | Wire types: `Hello`/`Welcome`, `Manifest` (methods + `feature::` flags), `Request`/`RequestBody`, `Response`/`ResponseBody`, `ApiError`/`ErrorCode`, `Cursor`, page types, SSE framing helpers, `PROTOCOL_VERSION`. Depends on `board-core` only. Golden JSON tests. |
 | `board-store` | lib | The `Store` trait, its command/query types, `StoreError`, the event fan-out type (`EventFeed`), and the **conformance suite** (`board_store::conformance`, behind the `conformance` feature) that every backend runs. No database code. |
 | `board-store-sqlite` | lib | The SQLite backend: rusqlite (bundled), WAL, one writer thread with group commit, read pool, numbered migrations. Runs the conformance suite. |
-| `board-blob` | lib | The `BlobStore` trait for attachment content (`stage`, `pin_root` (a `PinnedBlobRoot` handle that checks the owner marker), `publish`, `discard`, `get`, `stat`, `delete`, `list`, `copy_to_dir`, `presign_get`), opaque content-addressed `BlobKey`s (`sha256/<64 hex>`), the `BlobLock`, content sniffing (§3 "Attachments"), the backend conformance suite (`board_blob::conformance`, behind the `conformance` feature) and the first backend, `LocalBlobStore`, rooted at `$BOARD_HOME/attachments/`. A cloud bucket backend is expected later behind the same trait; `presign_get` is reserved for signed URLs. |
+| `board-blob` | lib | The `BlobStore` trait for attachment content (`stage`, `pin_root` (a `PinnedBlobRoot` handle that checks the owner marker), `publish`, `discard`, `get`, `stat`, `delete`, `list`, `copy_to_dir`, `presign_get`), opaque content-addressed `BlobKey`s (`sha256/<64 hex>`), the `BlobLock`, content sniffing (§3 "Attachments"), the backend conformance suite (`board_blob::conformance`, behind the `conformance` feature) and the first backend, `LocalBlobStore`, rooted at `$BOARD_HOME/attachments/`. The hosted backend, `GcsBlobStore`, uses the Google Cloud Storage JSON API (§4, "Attachment transport and blob I/O"); `boardd` does not open it yet. `presign_get` is reserved for signed URLs. |
 | `board-daemon` | lib | The kernel: `Board` service (one `dispatch(ctx, RequestBody)` for every method), validation, the `EventHub` that relays committed events to subscribers, run-dir discovery, lifecycle and graceful shutdown, and the attachment flows (admission, staging, publish, the collector and backup). Depends on the `Store` and `BlobStore` traits, never on a backend. |
 | `board-http` | lib | The axum router served on both listeners: `/api/v1/hello`, `/api/v1/rpc`, `/api/v1/events` (SSE), the attachment upload and download routes, the UI assets; auth, Host/Origin checks, error mapping. |
 | `board-ui` | lib | The web UI: TypeScript + SolidJS sources under `crates/board-ui/web/`, built by Vite into `web/dist/`, embedded by `build.rs` into a static asset table (`board_ui::asset(path)`). A fallback page is embedded when `dist/` was not built. |
@@ -242,10 +242,19 @@ messages and enforces ownership.
   demoted, and disabling the last admin promotes the longest-standing active
   member (earliest `joined_at`, then agent id). If no active member remains,
   the board has no admin until the local administrator uses `set_member_role`
-  to recover it. An agent **joins** a board with `join_board`, which returns
-  the board, its status sets and current instructions with their version, so
-  it starts with the process it must follow. Leaving or being removed does
-  not release claims, change item ownership or remove item subscriptions;
+  to recover it. In local mode, an agent **joins** a board with `join_board`,
+  which returns the board, its status sets and current instructions with their
+  version, so it starts with the process it must follow. Hosted read scoping
+  announces `board.join_requires_grant` and disables agent `create_board`,
+  `join_board`, and `leave_board` with `forbidden` before resolving the target.
+  A local administrator provisions a hosted board on behalf of an active
+  creator. A board or local administrator uses `add_member`, `remove_member`,
+  and `set_member_role` to manage grants. MCP omits `board_create`, `board_join`,
+  and `board_leave` in this mode. Enable hosted mode only on a freshly
+  provisioned database or after explicitly auditing and reconciling all existing
+  `board_members` rows. Never enable it on an unaudited local database. Existing
+  rows are grants, and removed rows stay removed. Leaving or being removed
+  does not release claims, change item ownership or remove item subscriptions;
   `remove_member { release: true }` additionally releases the removed member's
   open claims on that board in the same transaction with reason
   `member_removed`. An admin removal sends the removed active agent a
@@ -253,11 +262,80 @@ messages and enforces ownership.
   membership removal also deletes the member's board watch in the same
   transaction.
 - Creating, changing, claiming or commenting on items of a board requires
-  membership (`conflict/not_a_member`, naming `join_board`). Reads only need
-  a registered agent.
+  membership. Local `conflict/not_a_member` responses direct agents to
+  `join_board`. Other hosted membership conflicts direct agents to a board
+  administrator and carry `details.self_join_allowed: false`. Reads only need a registered agent by
+  default. With hosted read scoping enabled,
+  `list_boards` filters by the authenticated agent's membership before paging.
+  `get_board`, `get_item` and `list_comments` check membership of the target
+  board in the same snapshot as the data they return. `resolve_items` omits
+  references whose referenced board or current board is not granted, with no
+  error. Board-qualified item
+  references also require membership of the referenced board, including for
+  moved-item aliases. Item detail omits relation and dependency endpoints on
+  ungranted boards and counts only visible dependencies. Denied reads and
+  hosted item-targeted writes, including comment and attachment creation,
+  return the same `not_found` response as a missing target. The write
+  transaction checks current membership and any named board; keyed replies
+  recheck membership in the snapshot that reads the stored result. A keyed
+  item create checks both the requested board and the item's current board
+  before returning a card or a key conflict.
+- Hosted agent reads check membership in the snapshot that returns board and
+  item data. This includes board-scoped agent and member lists, labels,
+  statuses, board views, item search, unified columns, queries, facets,
+  mentions, waits, comments, revisions, threads, reactions and attachments.
+  Cards and blocked filters use only visible dependencies. Scoped queries
+  check grants before paging, grouping and counting.
+- The global agent directory, presence and recipient-private inbox keep their
+  read access rules. A hosted inbox board filter resolves against the caller's
+  grant in the list snapshot: a missing board and an ungranted board give the
+  same `not_found`. A hosted delivery names an item, and a fleet mention
+  summary quotes a comment, only while the recipient holds a grant on its
+  current board. A duplicate notice names the other task only to a recipient
+  with a grant on that task's board. A hosted `mark_duplicate` needs a grant on
+  the board of every child duplicate that it rewrites. A write that ends a
+  hosted download or event read marks its watch pending before the commit;
+  a read that checks the watch meanwhile waits for the outcome, so a
+  committed end stops it and a rolled-back write ends no read. After the
+  wait the read checks the credential and its expiry again, and an event
+  reply also the redaction generation; an MCP frame waits without the credential decision and
+  decides again; it waits for one or more rollbacks within one budget and
+  hands off no frame past it. Every hosted RPC request registers a watch
+  before it runs (reads, keyed replays, first-run writes, uploads): on the
+  agent, its grants and item moves or deletes on readable boards. Board
+  metadata and member lists watch only the named board. Reads confined to
+  one stable item id watch only that item's moves and deletes, plus all
+  grants. The request's own commit alone does not end its watch. Only
+  the requests that hold no
+  board data register none: `whoami`, `get_presence`, `daemon_status`,
+  `get_settings`, `inbox_counts`, `shutdown`, `test_delivery` and the
+  eight unchecked first-run writes without an idempotency key (§5).
+  Hosted wiki requests watch the grant of their board, and a hosted
+  download the grant on its attachment's board from before its content
+  opens. A read whose watch ends while it runs runs again with a new
+  watch. `/mcp` is refused to hosted agents (403).
+  A hosted download reads the watch of its own
+  attachment, which a delete of the attachment, its comment, item or board,
+  or an end of the caller's grant ends; a delete elsewhere does not end it.
+  Each hosted delivery claim and each attempt sets the payload's item names
+  from the items' current boards and titles, or leaves them out without a
+  grant, and reads a summary from the newest message's inbox row only with
+  a grant on its item's current board and on the board it names. A
+  duplicate notice, a move notice and an overflow digest, whose text can
+  name a second board, have no hosted summary. A watch on the recipient's grants and
+  on the boards of those items, registered before these reads and the
+  fleet mention preview, makes an attempt stale when a grant ends or an
+  item moves. A membership removal also removes the board watch. Hosted
+  history, activity and event feeds include only events covered by current
+  membership grants. Statistics and HTTP MCP task waits remain unavailable.
+  The wiki Store methods have their own access checks and no RPC methods.
 - Making a non-member an item's **owner or subscriber** joins that agent to the
   board automatically. It receives a `board_joined` notification that carries
   the instructions, so an agent assigned work always has the process too.
+  With hosted read scoping, automatic enrollment requires a board or local
+  administrator. This check runs in the write transaction. It also covers
+  mentions, wait targets, and item moves. Ordinary members can still assign or
+  subscribe agents who already belong to the board.
 - `update_board { instructions }` bumps `instructions_version`.
   `append_instructions` appends a paragraph in the write transaction instead
   (one blank line between, ending with a newline; whitespace-only text is
@@ -311,11 +389,13 @@ messages and enforces ownership.
   | Blocked | `blocked` | Done | `done` |
   | Done | `done` | | |
 
-- **Category defaults** are unchanged:
+- **Category defaults**:
   - a new item goes to the first `backlog` status of its kind, else the
     first;
   - claims move to the first `active` status;
-  - `claim_next_task` takes from every `queued` task status.
+  - Both next-task methods take from every `queued` task status. When none
+    exist, they use the `backlog`-category task status named `Backlog`
+    (case-insensitive). Otherwise they require explicit `from`.
 
   A missing category is `invalid_request` naming the parameter to pass.
 
@@ -380,9 +460,8 @@ that duplicate's board.
     with the current owner. Assigning the same owner is a no-op. Releasing
     an unowned item is a no-op unless `to_status` moves it.
   - Claiming an item in a `done`-category status requires `reopen: true`,
-    including a claim by its existing owner. `claim_next_task` excludes done
-    sources even when explicitly named by `from`, unless `reopen` is true;
-    its default sources remain queued statuses.
+    including a claim by its existing owner. Both next-task methods exclude
+    done sources even when explicitly named by `from`, unless `reopen` is true.
   - `add_subscribers` and `remove_subscribers` take agent refs; `subscribe` and
     `unsubscribe` are the caller's shorthand. `add_subscribers { level? }`
     defaults new subscribers to `status` and changes an existing subscriber's
@@ -450,8 +529,8 @@ that duplicate's board.
     and so does every structured wait, also one set before the change. Only
     a plain wait set before the change (before the daemon announced
     `wait.identity`) has none: for it, the guard is `if_version` (MCP and
-    RPC), and the CLI has no guard. A plain wait set before the change keeps
-    no `wait_id` until it ends (no migration).
+    RPC, and `--if-version` in the CLI). A plain wait set before the change
+    keeps no `wait_id` until it ends (no migration).
   - **Wait re-activation** (feature `wait.reactivate`): the questions of a
     wait that a comment or `clear_waiting` ended stay answerable, and the wait
     can come back. The card blanks the wait fields as before, but the event
@@ -479,6 +558,24 @@ that duplicate's board.
     writer, so a re-activation and an answer in any order give a valid result;
     keyed retries use the existing idempotency. No new event kind and no new
     conflict reason: protocol 4 stays, and `reactivated` is an optional field.
+  - **Expired wait targets** (feature `wait.target_expired`): the expiry sweep
+    disables a non-human agent and, in the same write, records its active
+    waits. It finds every item with an active wait on the agent through the
+    `items_waiting_since` index and writes one `item_updated` event for each
+    item, in the order the waits began (`waiting_since`, then the item id).
+    The `waiting_on` change of that event has `from` and `to` equal to the
+    unchanged wait snapshot and `target_expired: true`. The card does not
+    change: no save, no version bump, and `waiting_on`, `wait_id` and the
+    question stay. The sweep reads the ids of the waits first and then one
+    stored card at a time. A wait whose card cannot be shown, or whose marker
+    cannot be written, gets no marker and is counted in the log by class; the
+    agent is still disabled. The notice rules send one `waiting_on` notice to
+    the wait's asker only. Its subject is "Wait target expired". Its
+    body names the target, the board slug and the item number only, and never
+    includes the item title or the question text. A wait with no recorded
+    asker creates no notice. Human wait targets and manual disables by an
+    administrator are not covered. `set_waiting` and `reactivate_wait` also
+    refuse a target whose `expires_at` has passed at the time of the write.
   - Owners and subscribers must be registered, active agents.
 - **Projects** have their own status set and their own board view
   (`get_board_view { kind: project }`), and are moved, claimed (for projects
@@ -611,7 +708,10 @@ again by it (maintainer decision 6).
   transaction emits, after `status_updated`, one `item_updated { fields:
   ["status_category"] }` for every item in that status, **without** a
   version bump (like a re-rank): the item itself did not change, so no
-  agent's `if_version` breaks, and clients accept the equal version.
+  agent's `if_version` breaks, and clients accept the equal version. A
+  client reads a card that an incomplete `item_updated` (one without
+  `status_category`) names when the store does not hold it, and does not
+  store an older card for it.
 - **Search.** `list_items { field: ["k=v", …] }` filters one board (every
   field must match). `find_items` searches every board the caller can
   read, keyset-paged by `(board, number)`, by any combination of `field`,
@@ -812,6 +912,9 @@ search per end (the primary key `(kind, a, b)`, then the reverse index
 - **Comments** (`cmt_…`) belong to an item of either kind: `author` (agent),
   `body` (markdown ≤ 16 KiB). The author is immutable. The body changes
   only by an edit or a delete (below).
+  `get_comment {comment}` reads one current comment by its full id. It uses
+  the same read access and deleted-comment tombstone as `list_comments`.
+  The CLI exposes this read as `board comment show <comment>`.
   There is one kind of comment (maintainer decision). The wire
   keeps `kind` (`comment` | `progress`; absent means `comment`) and the store
   keeps `CommentKind::Progress` for compatibility: older clients may still
@@ -965,6 +1068,14 @@ description or in a comment (maintainer request, phase 15).
   the result lists `not_subscribed`. A removed mention neither unsubscribes
   nor notifies. A recipient who would also get a subscriber notice for the
   same event gets only the `mentioned` one.
+- **Members-only comment mentions** (`comment.mentions_members_only`):
+  `add_comment` with `mentions_members_only: true` checks membership in the
+  comment write transaction. It records every resolved mention. A mention
+  of a non-member sends no `mentioned` notice and adds no membership or
+  subscription. Existing subscriptions and ownership still route notices
+  as usual. Omit the field to use the default behavior above.
+  The mode controls only mention-caused joins, subscriptions, and notices,
+  and the existing access rules govern who can read comments and events.
 - **Rate limits**, counted from `mention_events` in the write transaction
   (so a rolled-back write consumes nothing, and a restart forgets nothing).
   They can't be read from `mentions`, which holds only the current
@@ -1031,8 +1142,9 @@ content is stored once per daemon, by SHA-256 (§6); the row holds the metadata.
   a multi-terabyte disk (184 GiB on a 3.6 TiB volume) and refused every
   upload with 168 GiB free; 10 GiB still leaves the database and the
   daemon's own writes far more room than they need.
-- **Don't attach secrets.** Any registered agent may read every board and
-  its attachments (§7); the board-cli skill says so.
+- **Don't attach secrets.** By default, any registered agent may list and
+  download attachments from any board (§7). With hosted read scoping enabled,
+  the caller needs membership of the item's board.
 - **On the wire:** an item's card carries `attachment_count` (its own
   attachments plus its comments'), and a comment carries `attachments` (the
   metadata, at most 20), read from the table.
@@ -1047,7 +1159,7 @@ Every agent has an **inbox** of **messages** (`msg_…`):
 | `sender` | an agent, or `system` for notifications |
 | `kind` | `direct` (`send_message`) or `notification` (generated by the board) |
 | `topic` | for notifications: `comment`, `status`, `owner`, `subscribe`, `item_created`, `board`, `board_joined`, `instructions_changed`, `deps_cleared`, `waiting_on`, `overflow`, `delivery_degraded`, `delivery_recovered`, `delivery_repointed`, `delivery_repoint_refused`, `mentioned`, `duplicate`, `member_removed`, `reaction`, `role_changed` (leaf enum) |
-| `subject` | optional, ≤ 200 characters; generated for notifications ("web#42 Build API: In Progress → In Review") |
+| `subject` | optional, ≤ 200 characters; generated for notifications ("web#42 Build API: In Progress → In Review", "@writer commented on web#42 Build API") |
 | `body` | markdown ≤ 16 KiB |
 | `answers` | optional resolved `answers[]` on a structured wait-clear notice; includes question ids, selected option indexes and labels, and freeform explanations |
 | `ref` | optional `{board, item, comment, seq, instruction_version, agent, channel}`: what it is about (`agent` and `channel` name the delivery channel of a `delivery_degraded` or `delivery_recovered` notice), and the event it came from (a direct message gets `{board, item}` from `send_message`'s optional `about` item ref); `read_messages` returns the referenced instruction text with `instructions_changed` and `board_joined` messages |
@@ -1092,12 +1204,17 @@ Every agent has an **inbox** of **messages** (`msg_…`):
   - a wait is set or replaced → `waiting_on` to the waited-on agent regardless
     of subscription level, and to the owner and `status`/`all` subscribers;
     when cleared, or replaced with another agent, the previous target is
-    also notified unless they are the actor ("No longer waiting on you"), so
-    their "Waiting on you" list never keeps a wait that moved on; a clear
-    notice says who cleared it and whether by comment. `answer_wait` also
+    also notified unless they are the actor ("No longer waiting on you").
+    When item history proves a wait ended, the "Waiting on you" view keeps
+    it dimmed and marks it "Answered" or "Cleared" until Refresh, a reset's
+    reread or leaving the view. A clear notice says who cleared the wait
+    and whether by comment. `answer_wait` also
     notifies the active asker, unless they are the actor or `notify_self` is
     disabled for an actor match, and includes resolved `answers[]` in the
-    durable inbox message and private stream summary;
+    durable inbox message and private stream summary. When the expiry sweep
+    disables a non-human wait target, only the wait's asker gets one
+    `waiting_on` notice ("Wait target expired") naming the expired target
+    without the question text (feature `wait.target_expired`);
   - an agent's delivery channel degrades or recovers →
     `delivery_degraded` / `delivery_recovered`, to the channel's escalation
     agent (§8.5, "Escalation");
@@ -1127,7 +1244,9 @@ Every agent has an **inbox** of **messages** (`msg_…`):
 - Notifications are written **in the same transaction** as the change that
   causes them, so a change and its notifications are never half-applied.
   Membership, the active-agent checks and the recipient list are all
-  resolved inside that transaction.
+  resolved inside that transaction. In hosted mode, the recipient must hold
+  a current grant on each board that a new notification references or quotes.
+  The store admits the explicit `member_removed` notice after the grant ends.
 - **Read state.** `read_messages { ids }` returns the full messages and marks
   them read; `mark_read` marks without returning, and can mark all unread
   at once. Reading an already read message keeps its first `read_at`.
@@ -1205,6 +1324,7 @@ accepts only validated types. All limits are constants in
   | `add_member`, `remove_member`, `set_member_role` (board membership administration; any board) | yes | board admins | no |
   | `backup` (local administrator; writes a snapshot and blob copies to a directory it names) | yes | no | no |
   | attachment download, `GET /api/v1/attachments/{id}/content` | yes | yes | no |
+  | wiki write, `POST /api/v1/wiki/write` | no: 401 | board members | no: 401 |
   | reads, item and board mutations, inbox, streams | no (an actor is required) | yes | no |
   | `POST /mcp` (only with `boardd --mcp-http`; §8.3) | no: **401**, never the local administrator | yes (the token's own agent; never-exposed methods are not tools) | no: 401 |
 
@@ -1454,7 +1574,8 @@ unauthenticated local-administrator Unix socket.
   current owner or null), `has_children` (with a count), `has_tasks` (with a
   count), `slug_taken`, `slug_reserved` (with the owning board), `name_taken`,
   `dependency_cycle` (with the dependency), `quota_exceeded` (with `used` and
-  `limit`, in bytes), `storage_full` (the daemon-wide cap, with `used` and `limit`),
+  `limit`, in bytes), `storage_full` (the daemon-wide cap, with `limit` and,
+  in local mode, `used`),
   `too_many_attachments` (with `limit`), `duplicate_chain` (with the
   canonical to use instead), `duplicate_status`, `too_many_relations` (with
   `limit`), `mark_duplicate_required` (with the role status).
@@ -1483,9 +1604,9 @@ unauthenticated local-administrator Unix socket.
 | Boards | `create_board`, `list_boards` (optional `member` filter, feature `board.list_member_filter`), `get_board` (former `aliases`), `update_board` (incl. `instructions`, `move_policy` and `estimate_scale`), `release_board_alias` (feature `board.alias_release`), `delete_board`, `join_board`, `leave_board`, `add_member`, `remove_member`, `list_members`, `set_member_role`, `watch_board`, `unwatch_board`, `list_board_watches` |
 | Statuses | `list_statuses`, `create_status`, `update_status`, `reorder_statuses`, `delete_status` (each with `kind: task \| project`) |
 | Labels | `create_label`, `list_labels`, `update_label`, `delete_label` |
-| Items | `create_item`, `get_item`, `list_items`, `find_items` (cross-board search by PR/repo, stale owner or owner state, and by field, link, owner, subscriber, category, `waiting_on`, mention or title text; criteria combine; `kind` filters and `prefer_board` lists one board's matches first, feature `item.title_search`), `mentions_of`, `get_board_view` (columns of one kind), `get_unified_column` (one status category's tasks across boards, feature `board.unified_column`; see "Unified column" below), `parse_filter` (the filter language's one parser; see "Filter language" below), `query_items` (the cards that match a filter across boards, in one order, optionally grouped, feature `query`; see "Query items" below), `stats` (day series of item counts and activity, feature `stats`; see "Stats" below), `facet_counts` (the counts for each value of one property under the other filters, feature `query`), `update_item`, `move_item`, `move_item_board` (feature `item.move_board`), `set_owner`, `add_subscribers`, `set_subscription_level`, `remove_subscribers`, `set_waiting`, `clear_waiting`, `reactivate_wait`, `get_wait`, `answer_wait`, `claim_item`, `claim_next_task`, `release_item`, `heartbeat_item`, `delete_item`, `mark_duplicate`, `relate_items`, `unrelate_items` (feature `item.relations`) |
+| Items | `create_item`, `get_item`, `resolve_items` (a batch of item references to their current display data, feature `item.resolve_refs`; see below), `list_items`, `find_items` (cross-board search by PR/repo, stale owner or owner state, and by field, link, owner, subscriber, category, `waiting_on`, mention or title text; criteria combine; `kind` filters and `prefer_board` lists one board's matches first, feature `item.title_search`), `mentions_of`, `get_board_view` (columns of one kind), `get_unified_column` (one status category's tasks across boards, feature `board.unified_column`; see "Unified column" below), `parse_filter` (the filter language's one parser; see "Filter language" below), `query_items` (the cards that match a filter across boards, in one order, optionally grouped, feature `query`; see "Query items" below), `stats` (day series of item counts and activity, feature `stats`; see "Stats" below), `facet_counts` (the counts for each value of one property under the other filters, feature `query`), `update_item`, `move_item`, `move_item_board` (feature `item.move_board`), `set_owner`, `add_subscribers`, `set_subscription_level`, `remove_subscribers`, `set_waiting`, `clear_waiting`, `reactivate_wait`, `get_wait`, `answer_wait`, `claim_item`, `claim_next_task`, `release_item`, `heartbeat_item`, `delete_item`, `mark_duplicate`, `relate_items`, `unrelate_items` (feature `item.relations`) |
 | History | `item_history` (with `since`), `activity`, `get_description_revision`, `purge_description_revisions` |
-| Comments | `add_comment`, `list_comments` (on items of either kind), `list_thread`, `resolve_thread`, `reopen_thread` (feature `comment.threads`), `edit_comment`, `list_comment_revisions` (feature `comment.edit`), `delete_comment`, `purge_comment_revisions` (feature `comment.delete`), `react`, `unreact`, `list_reactions` (feature `comment.reactions`; §3 "History and comments") |
+| Comments | `add_comment`, `list_comments` (on items of either kind), `get_comment`, `list_thread`, `resolve_thread`, `reopen_thread` (feature `comment.threads`), `edit_comment`, `list_comment_revisions` (feature `comment.edit`), `delete_comment`, `purge_comment_revisions` (feature `comment.delete`), `react`, `unreact`, `list_reactions` (feature `comment.reactions`; §3 "History and comments") |
 | Inbox | `send_message`, `list_inbox`, `read_messages`, `mark_read`, `inbox_counts`, `inbox_after` (poll the private stream), `inbox_hook`, `ack_inbox_hook`, `delivery_report` (local administrator only, feature `delivery.urgency`; §8.5 "Typed urgency") |
 | Events | `events_after` (poll; the SSE stream is the push path) |
 | Attachments | `list_attachments`, `get_attachment`, `delete_attachment` (manifest feature `attachments`; upload and download are HTTP routes, below) |
@@ -1511,6 +1632,8 @@ always send it.
 The manifest feature `item.owner_guard` announces optional `steal` on
 `set_owner` and `release_item`, optional `reopen` on `claim_item` and
 `claim_next_task` (all default false), and optional `message` on `set_owner`.
+The manifest lists `claim_next_owned_task` separately from `claim_next_task`.
+Clients never fall back to an unowned claim when the owned method is absent.
 The feature `board.roles` announces board member roles, the `set_member_role`
 method and owner-only move policies. The feature
 `board.members_admin` announces the admin-only `add_member` and `remove_member`
@@ -1534,6 +1657,10 @@ not add a migration: new fields are persisted in the existing JSON item,
 event, comment and message payloads. The feature `wait.reactivate` announces
 the `get_wait` and `reactivate_wait` methods, the late `answer_wait` of a
 cleared wait and the optional `reactivated` field of the `waiting_on` change.
+The feature `wait.target_expired` announces the optional `target_expired` field
+of the `waiting_on` change, the expiry-sweep event and asker notice for active
+waits on an expired non-human agent, and the expiry check in `set_waiting` and
+`reactivate_wait`.
 The feature `admin.on_behalf_of` announces request metadata `on_behalf_of`
 and the optional event-envelope field `via`; it is accepted only on the
 local-administrator Unix socket and does not change authorization.
@@ -1556,6 +1683,102 @@ The manifest feature `item.owner_activity` announces `owner_active_at` on
 cards, the `heartbeat_item` method, the `owner_activity` event, and the
 optional `stale_for_secs`, `owner_state` and `sort` (`rank` or `activity`)
 parameters of `list_items` and `find_items` (§7 "Owner liveness").
+
+The manifest feature `item.resolve_refs` announces `resolve_items` when the
+store implements it. The method is meant for inline task-reference chips in
+the web UI. No client calls it. Params `{ refs }`: 1 to 100 strings in the
+forms `get_item` takes (item id, `<board>#<number>`, `<board>/<key>`, former
+board slugs, a moved item's former number or key). Zero refs or over 100 is
+`invalid_request`. The result `{ items: [{ ref, item }], cursor }` comes from
+one read snapshot, in request order: `ref` is the string as sent, and `item`
+is `{ id, board_id, board_slug, number, kind, title, status_category }`, the
+item's current data. A ref that does not parse, names no item, names a deleted
+item, or names a board the caller cannot read is left out, with no error and
+no reason, and so is a repeated ref. Access follows `get_item`: any registered
+agent reads all boards in local mode, and with hosted read scoping enabled
+both the referenced board (including aliases) and the item's current board
+must grant membership to the caller. The transport re-checks the credential
+before replying (§9). The method is a read and writes no event.
+
+### Wiki write transport
+
+The `wiki.write` feature announces `POST /api/v1/wiki/write` on both listeners.
+The route takes raw UTF-8 Markdown with `Content-Type: text/markdown`. A full
+page does not fit in the shared JSON request when JSON escapes or metadata add
+bytes. `/api/v1/rpc` keeps its 2,097,152-byte request cap.
+
+| Header | Value |
+| --- | --- |
+| `X-Board-Wiki-Operation` | `create`, `replace`, or `append` |
+| `X-Board-Wiki-Board` | Stable board ID |
+| `X-Board-Wiki-Path` | Percent-encoded UTF-8 vault-relative path, for create only |
+| `X-Board-Wiki-Page` | Stable page ID, for replace or append only |
+| `X-Board-Wiki-Expected-Revision` | Positive decimal revision, for replace or append only |
+| `X-Board-Idempotency-Key` | Optional retry key, with the same syntax as an RPC retry key |
+
+The server rejects duplicate fields and fields for the wrong operation. The
+combined encoded values of these headers, `Content-Type`, and `Content-Length`
+must not exceed 8,192 bytes. The server decodes the path once, then validates
+the decoded path.
+
+The route authenticates an agent before it reads the body. It refuses a
+declared length over the cap without reading the body. Without a declared
+length, it stops as soon as the bytes exceed the cap. Both cases return HTTP
+413. The body must arrive within 10 seconds or the route returns HTTP 408.
+Daemon shutdown cancels the read with HTTP 503. No Store transaction stays
+open during the read.
+The Store checks credentials and membership before it checks the revision or
+returns a keyed result. In local mode, a non-member gets `409 not_a_member`.
+In hosted mode, a missing or ungranted board returns the same `404 not_found`.
+The Store checks the resulting page and vault byte caps, and
+saves the revision and metadata-only event in one transaction. `replace` uses
+the body as the full page. `append` adds the body exactly, with no separator.
+A retry key binds the operation, board, target, expected revision, and body.
+An equal authorized retry returns the first result and writes no event.
+Success returns HTTP 200 with `{"ok":true,"result":{"id":"…","revision":2,"cursor":"…","replayed":false}}`.
+No response includes the path or Markdown. An unrelated text deletion does
+not replace a successful wiki reply. A replay still checks the credential at
+handoff. Only an authorized caller can receive the current revision in a
+revision conflict.
+
+The manifest has an optional `limits.wiki_max_page_bytes` field for the active
+body and page cap. Set the daemon's limits at startup:
+
+| Environment variable (`boardd` flag) | Default | Allowed range |
+| --- | ---: | ---: |
+| `BOARD_WIKI_MAX_PAGE_BYTES` (`--wiki-max-page-bytes`) | 1 MiB | 1 byte to 2 MiB |
+| `BOARD_WIKI_MAX_PRIOR_REVISIONS` (`--wiki-max-prior-revisions`) | 20 | 1 to 100 |
+| `BOARD_WIKI_MAX_VAULT_BYTES` (`--wiki-max-vault-bytes`) | 1 GiB | page cap to 4 GiB |
+| `BOARD_WIKI_MAX_IMPORT_PAGES` (`--wiki-max-import-pages`, reserved for import) | 1,000 | 1 to 5,000 |
+
+Byte counts accept `K`, `M`, or `G` suffixes for binary multiples. An invalid
+limit prevents startup. Lower limits do not change existing pages. The local
+CLI sends `wiki create`, `wiki update` and `wiki append` through this route.
+
+### Wiki read transport
+
+The `wiki.read` feature announces two routes on both listeners. They require
+an agent token. They follow the local task read rule: a registered agent can
+read a vault without board membership. Hosted agents must be board members.
+The Store checks credentials, expiry, and board access in the same snapshot
+as the read. For a hosted non-member, both routes return the same response
+as they return for an unknown board.
+
+- `POST /api/v1/wiki/read` takes `X-Board-Wiki-Board` and
+  `X-Board-Wiki-Path` with an empty body. Use the same header validation,
+  single percent decoding, and 8,192-byte metadata cap as the write route.
+  Success returns `id`, `path`, `revision`, and `markdown` in `result`.
+  An unknown or inaccessible page returns `wiki page not found`.
+- `GET /api/v1/wiki/pages?board=<board-id>` takes an optional `limit` and
+  `after`. Results contain `items` with `id`, `path`, and `revision`, a
+  snapshot `cursor`, and `next` when more pages exist. Pass `next` as `after`
+  to continue in exact path order. The `next` value is scoped to its board and
+  contains a page ID.
+
+The read route allows six JSON bytes per Markdown or metadata byte, plus
+1,024 bytes for the JSON envelope. Its bound uses the 2 MiB maximum so a
+lower write limit does not stop reads of existing pages. The HTTP guard
+checks the credential again before it sends the assembled response.
 
 ### Attachment transport and blob I/O
 
@@ -1640,6 +1863,186 @@ Download: `GET /api/v1/attachments/{id}/content`, 200 with the bytes streamed.
   manifest's optional `limits` object carries `attachment_max_bytes`,
   `attachment_board_quota_bytes`, `attachment_total_bytes` and
   `presence_window_secs` when configured (§3).
+- **Hosted object storage** (`GcsBlobStore` in `board-blob`). This backend
+  uses the Google Cloud Storage JSON API over HTTPS and permits loopback
+  HTTP for storage fixtures. The blob I/O exception covers storage requests
+  to the operator's configured endpoint and bucket and the default GCP
+  credential request to the fixed link-local address `169.254.169.254` over
+  plain HTTP with `Metadata-Flavor: Google`. The credential request uses
+  bounded timeouts and an 8 KiB response cap, with proxies and redirects
+  disabled. Both endpoints support the `BlobStore` calls of the attachment
+  routes, the collector and `backup`. `open` checks the endpoint and bucket
+  name before it makes a client or a request. Bucket names use lowercase
+  ASCII letters, digits, hyphens, underscores and dots, with a letter or
+  digit at each end. Names contain 3 to 63 characters, or up to 222 with
+  dots and 1 to 63 characters per component. Validation rejects IPv4
+  forms, the `goog` prefix and the substrings `google` and `g00gle`.
+  Invalid input returns `Internal`.
+  - **Workspace keys.** One handle serves one workspace in one bucket. The
+    object name is `<workspace>/sha256/<hex>`. A `WorkspaceId` holds only
+    ASCII letters, digits, `-` and `_`, and a `BlobKey` is `sha256/` and 64
+    lowercase hex digits. So a name cannot hold `.`, a control character or
+    a path into another workspace. Each path segment is percent-encoded.
+    Listing reads only the workspace prefix and skips names that are not in
+    the key form. Deduplication stays inside one workspace.
+  - **Replies.** Each JSON request names its `fields`, and the reply must
+    match a strict type for exactly those fields: an unknown field (also
+    `error` in a 200 reply), a `null`, a missing required field, a duplicate
+    field, an array where an object belongs, an invalid generation or any
+    other status is `Unavailable`. One parser reads every generation, in
+    replies and in the `x-goog-generation` header: decimal digits only, no
+    sign, greater than 0, and exactly one header. The bucket request selects
+    nested fields (`uniformBucketLevelAccess/enabled`,
+    `retentionPolicy(retentionPeriod,isLocked)`), so fields such as
+    `lockedTime` stay out. Times are RFC 3339 with `Z` or a numeric offset,
+    checked against the calendar and compared in UTC to the nanosecond.
+  - **Create-only publish.** Staging hashes the input as it writes to a
+    private temporary file and enforces the byte cap before writing. The
+    file uses the configured staging directory or the system temporary
+    directory. Linux uses `O_TMPFILE` on supported filesystems. The store
+    removes a named fallback file that fails to unlink twice at the next
+    `stage` or on drop. Its fault hook exists only under `conformance`. Unix
+    staging sets mode 0600 and checks the mode and zero links before
+    writing attachment bytes. Staging and streaming use chunks of up to
+    256 KiB. The file handle closes on cancellation, discard, or
+    completion. Staged bytes are bound to one endpoint, bucket and
+    workspace. `publish_new` verifies the staged size, SHA-256 and bucket
+    settings, then streams the file with `ifGenerationMatch=0` and
+    sends the verified CRC32C as `x-goog-hash: crc32c=<base64>`. The
+    service creates the object with a new generation, or refuses with
+    412 when an object exists. A create requires HTTP 200, a full byte
+    count from that upload stream, and a reply with the object name,
+    generation, staged `size` and staged `crc32c`. On 412 the backend
+    reads the existing object and compares its size and SHA-256 with the
+    staged bytes: a match is `Existed` with that object's generation, a
+    mismatch is `Corrupt`. It never overwrites existing bytes. A timeout or a
+    5xx is `Unavailable`, and the write may have occurred. The caller then
+    stages the same bytes again and retries, and gets `Existed` with the same
+    generation.
+  - **Deletes.** `delete_if_generation` sends `ifGenerationMatch=<generation>`
+    with the delete, so the service compares and deletes in one step. 204 is
+    `Deleted`, 404 is `Gone` and 412 is `GenerationChanged`; the replacement
+    object stays. Any other status, also 202 or a 403 from a hold or a
+    retention lock, is `Unavailable`, so the caller keeps its erasure record.
+    `delete` and `delete_many` read the live generation and delete it the same
+    way, never without a fence. A changed generation is `Unavailable`, and a
+    missing key still gets the erasure check below. `delete_many` erases each
+    distinct key once, so a key listed twice cannot delete a replacement, and
+    counts only `Deleted` keys. A delete for generation 0 is refused before
+    any request.
+  - **Bucket settings.** `timeCreated` and `iamConfiguration` are required,
+    with `publicAccessPrevention` `enforced` and uniform bucket-level access
+    enabled, so no object ACL applies and no object can be made public. An
+    omitted `retentionPolicy`, `versioning`, `defaultEventBasedHold` or
+    `softDeletePolicy` is off; a `null` one is `Unavailable`. A present one
+    must be complete: `retentionPolicy` with `retentionPeriod` 0 and
+    `isLocked`, when sent, `false`; `versioning` with `enabled` `false`;
+    `defaultEventBasedHold` `false`; `softDeletePolicy` with
+    `retentionDurationSeconds` 0 and a valid `effectiveTime`. A missing child
+    field is `Unavailable`, and a setting that keeps or holds deleted objects
+    is refused. An omitted `softDeletePolicy` is off at `open` and at upload,
+    but after a delete it cannot prove that no earlier soft-deleted copy
+    remains (see below). Cloud Storage turns soft delete on by default for a
+    new bucket, so the operator creates a production bucket with soft delete
+    off: turned off later, it blocks deletes for up to 90 days. The service
+    time is the `Date` header of the bucket reply, never the local clock; it
+    has whole seconds, so it is a lower bound. A bucket time a second or more
+    after it is in the future and is `Unavailable`.
+  - **Settings can change.** The backend reads the settings again before each
+    upload, after it, after a 412 reuse and after each delete. An upload has
+    no bucket-settings precondition, so this is a named limit: deployment
+    controls must keep the settings from weakening while writes are admitted.
+    A change found before an upload returns `Unavailable` with no upload. A
+    change found after it, or an upload reply that does not match, returns
+    `Unavailable` and leaves the object: another caller may already use that
+    generation, so the backend never deletes it. The PostgreSQL store does not
+    yet implement the per-key state row or same-generation reuse and erasure
+    guards, so such objects are not reconciled until that store-side follow-up
+    lands.
+  - **Permanent erasure.** A copy kept earlier stays after a setting goes off.
+    So after each delete the backend lists the object name with
+    `versions=true`, then with `softDeleted=true`, each for at most 1,000
+    pages; every listing, also the workspace listing, stops with `Unavailable`
+    at that limit or when a page token repeats. Every version item must be
+    well formed. A noncurrent version of the name (any `timeDeleted`), the
+    requested generation, or any soft-deleted object under the prefix (also
+    another name) is a kept copy. A kept copy, a setting that is on or the
+    page limit gives `Unavailable`, and the caller keeps its erasure record
+    and tries again. A newer live generation is not a kept copy. A bucket
+    without a soft delete policy answers the `softDeleted=true` listing with
+    400. That answer proves no soft-deleted copy only on the first page, only
+    as a strict JSON error (read up to 64 KiB, never shown) with code 400 and
+    exactly one error of reason `SoftDeletePolicyRequired`, and only when soft
+    delete is proven off: `softDeletePolicy` is present with a zero duration,
+    and its `effectiveTime` is at or before the bucket's `timeCreated`, or
+    more than 90 days (the longest retention) before the service time. Any
+    other answer is `Unavailable`.
+  - **Reads.** Media reads accept only a full 200 reply: a 206, a redirect or
+    a `Content-Range` fails. The size comes from the metadata of the same
+    generation; a `Content-Length`, when sent, must equal it. A body shorter
+    or longer than the size ends the read with an invalid-data error, which
+    `copy_to_dir` reports as `Corrupt`. Object metadata and workspace
+    listings require a valid RFC 3339 `updated`. `stat` returns it as the
+    modification time for the collector's age check. `list` returns keys.
+  - **Bearer credentials.** The GCP metadata provider sends plain HTTP to
+    `169.254.169.254` with `Metadata-Flavor: Google` under the blob I/O
+    exception. It disables proxies and redirects, uses a one-second
+    connect timeout and a two-second request deadline, and caps the
+    response at 8 KiB. The token reply accepts extra fields and requires
+    one correctly typed `access_token`, `expires_in` and `token_type`
+    field each. The provider caches the default service account's token
+    and owns one in-flight refresh task. Callers use an unexpired cached
+    credential during a proactive refresh. Callers with an empty or
+    expired cache share the in-flight refresh, including during cooldown,
+    and a waiter that finds no valid credential when its refresh ends
+    joins a newer active refresh, for at most three refreshes in total.
+    The refresh updates the cache even if callers cancel. Expiry counts
+    from the reply arrival. The refresh window starts before expiry by the
+    lesser of 30 seconds and half the lifetime. A refresh task that ends
+    without a result, as on a runtime shutdown, is a refresh failure.
+    A refresh failure pauses new metadata requests for one second and
+    preserves an unexpired credential until GCS rejects it. A 401
+    invalidates the rejected credential and permits one retry with the
+    current credential. A second 401 invalidates that credential and ends
+    the request. Installing a different bearer value or filling an empty
+    cache advances the generation. A refresh with the same bearer value
+    updates its expiry and keeps its generation.
+    The provider maps the latest 128 generations to digests and keeps up
+    to 128 rejected digests for its lifetime. A full rejected set refuses
+    every new credential. An active refresh checks the set first.
+    Duplicate rejections and rejections of a different bearer leave the
+    current credential and refresh deadline in place. The upload retry
+    starts at byte zero and resolves the credential after the bucket
+    check.
+    Fixtures can use a static token, which fails after its first
+    rejection, or an unsigned emulator endpoint.
+  - **Secrets.** The backend logs nothing. The bearer token goes only in the
+    `Authorization` header, and `Debug` does not show it. An error carries
+    fixed text or the HTTP status only, never a response body, a token, a URL
+    or the text of an I/O or transport error. The same holds for
+    `copy_to_dir`, which keeps the `Corrupt` and `Unavailable` classes.
+    Redirects and proxies are off.
+  - **Current limits.** `presign_get` returns no URL, and the store identity
+    calls keep their defaults. The backend is not wired into `boardd` and
+    is not ready for production use. PostgreSQL migration 0005 provides the
+    per-digest blob state and pending-erasure tables. Production readiness
+    requires store integration for same-generation reuse and removal and
+    conformance against a disposable Cloud Storage bucket under the
+    [hosted storage decision](decisions/0004-hosted-federation.md#blob-changes-and-erasure).
+  - **Restore prerequisites (staging).** Restore the database and the bucket
+    objects of each workspace from one recovery point, and verify them
+    together: each referenced key exists with its recorded size and digest.
+    Keep admission and authenticated access closed until reconciliation is
+    complete ([decision 0004](decisions/0004-hosted-federation.md#deployment-and-recovery)).
+    Reconcile generations before access opens: for each key, compare the live
+    generation with the references and the pending erasure records. A
+    restore that writes the same bytes makes a new generation, so a pending
+    erasure gets `GenerationChanged` and its record stays until it is checked
+    again against the live generation.
+    A noncurrent version left from before blocks deletes of its key. After the
+    reference and recovery reconciliation, the operator removes it only by
+    its workspace, key and generation, never in bulk during a restore.
+    Run the conformance suite on disposable storage, never on a live bucket.
 
 ### Pagination and filtering
 
@@ -1735,7 +2138,7 @@ One structure and one text grammar serve every list, filter bar, saved view, CLI
   - Each count is under the **other** filters: the filter without its terms on the property. The daemon removes a term when it is a condition on the property, or an OR group with at least one condition on it. For `label_group`, a condition on the property is a `label` condition that names the group or one of its members.
   - The values follow the group order and the listing rules of the grouping (at most 100, then `truncated`).
   - `total` is the number of cards that the full filter matches. `hidden_by_filters` is the number of cards of the scope and kind that the full filter excludes.
-- **Stats:** `stats {boards | all_boards, projects?, owners?, kind?, from, to, tz_offset_min?}` (feature `stats`) returns `{days: [{day, created, completed, scope, done, comments, status_changes}], waits_open_now, truncated?, cursor}` for the Statistics page. The scope is `boards` (ids or slugs, at most 200) or `all_boards`, exactly one of them. Every registered agent can read every board, so `all_boards` is every board and a named board counts for any caller; a board that does not exist is `not_found`. `query_items` and `facet_counts` follow the same rule.
+- **Stats:** `stats {boards | all_boards, projects?, owners?, kind?, from, to, tz_offset_min?}` (feature `stats`) returns `{days: [{day, created, completed, scope, done, comments, status_changes}], waits_open_now, truncated?, cursor}` for the Statistics page. The scope is `boards` (ids or slugs, at most 200) or `all_boards`, exactly one of them. By default, `all_boards` includes every board and a named board counts for any caller. A missing board returns `not_found`. With hosted read scoping enabled, `query_items` and `facet_counts` follow the [board membership rule](#boards-membership-and-orchestration-instructions). Statistics are unavailable to hosted agents.
   - `from` and `to` are dates (`YYYY-MM-DD`, both in the range, at most 180 days). A day starts at midnight in `tz_offset_min` (minutes east of UTC, -840 to 840). A fixed offset has no daylight-saving change: in a range that crosses one, the day line moves by one hour.
   - Every count uses the item's CURRENT board, project, owner and kind. A deleted item counts nowhere. `created` and `completed` count the items whose `created_at` and current `completed_at` are in the day. `scope` and `done` count them by the end of the day (the burndown: open = `scope` - `done`). `comments` counts `comment_added` events and `status_changes` counts `item_moved` events whose status changed, each in the day of the event's own `at`. `waits_open_now` counts the items that wait on an answer now.
   - **Cost, without an index on `events.at`:** the item counts read the `(kind, created_at)` and `(kind, completed_at)` indexes (or their board forms). The event counts are ONE walk of a `seq` range. A binary search on the `seq` primary key finds the first event at or after the start minus 10 minutes, and the first at or after the end plus 10 minutes. The slack is there because `at` is not strictly in `seq` order: the daemon takes `at` when a request starts, and the writer gives `seq` at the commit. An event more than 10 minutes out of order at a range end can be left out. The two ends of the `seq` range are two seeks on the primary key. The walk drives from `events` and finds each item by its primary key. The store resolves the boards, projects and owners of the filter inside the same read, so the permit and the 2 second budget cover them.
@@ -1746,7 +2149,7 @@ One structure and one text grammar serve every list, filter bar, saved view, CLI
   - A page never lists a card twice. The store lists a card whose sort key did not change exactly once, in order, while a client pages. A card that moved can be skipped or listed again. The event stream reconciles it: one `events_after` from the first page's cursor names every card that a write changed. The committed concurrency test forces one batch of writes between each two pages and checks this for `updated_desc`, `unified` and `rank`. It runs each walk on the usual read and on the small set of the SQLite store. It also runs each walk with changes between the two at each page, in both directions. A batch has a status move, a priority change, a board transfer, an insert and a deletion. A conformance case checks it for a group whose members change between pages.
   - One page reads one snapshot. The daemon's catalog read, the name resolution and the page run in one store read transaction (`Store::query_items_in_scope`). So a board, status or label change after the catalog read is also after the page's cursor. The events after the cursor name the change. The committed conformance case `query_items_scope_snapshot_contract` forces two changes between the catalog read and the page. One is a new board with a matching status. The other is a new name for the status that the filter names.
   - A grouped result and a facet count are one snapshot: the totals, the pages and the `cursor` agree. The catalog read and the name resolution of the request are in the same snapshot, as for a page (`Store::query_groups_in_scope`, `Store::facet_counts_in_scope`). The committed conformance case `grouped_scope_snapshot_contract` forces catalog changes between the catalog read and the work: a new board with a card, and two status renames. Each result must equal the result of the same request before the changes.
-  - The daemon looks up the agents and the items that the filter names (`owner:@name`, `project:#12`) before that read transaction. Between the lookup and the page, an agent can get a new name or an item can move. That can give the name a different meaning for that page.
+  - The daemon looks up agents named by a filter before the read transaction. For hosted agents, the transaction resolves named projects and parents and checks their board membership. Local reads resolve these item names before the transaction.
   - Some changes move cards that no item event names. The `unified` order sorts by board slug, and `rank` and `unified` sort by status position. The names in the filter resolve again on each page. So the client restarts the walk from the first page when the events show one of these changes in the scope:
     - `board_updated` with a new slug.
     - `statuses_reordered`.
@@ -1924,6 +2327,7 @@ loaded on the first hover or focus of a badge, so a task opens without it.
 | `settings_changed` | `key`, `value` | payload (daemon-wide) |
 | `board_created`, `board_updated` | `board` (without the instructions text), `fields`, `changes?`, `instructions_version` | payload; instruction changes say so in `fields`, and `board_updated` changes carry structured values; renames also carry optional `previous_slug` (the new slug is `board.slug`); alias release carries `fields: ["aliases"]` and optional `released_alias` (with `changes` omitted) |
 | `board_deleted` | `board_id` | payload |
+| `wiki_page_created`, `wiki_page_updated` | `page_id`, `revision`; the envelope identifies the board | payload; no Markdown, path or page name |
 | `member_joined`, `member_left` | `board_id`, `agent`, `auto` (joined by being made owner or subscriber), optional `admin` (admin-made membership change) | payload; the event envelope identifies the acting admin |
 | `member_role_changed` | `board_id`, `agent`, `role`, `previous_role`, `auto` | payload; `auto: true` marks a promotion during disable or expiry |
 | `board_watch_changed` | `board_id`, `agent`, `level` (`new`, `all`, `none`, or `null` on removal) | payload |
@@ -2068,7 +2472,9 @@ Application rules (the UI and any caching client follow them):
   the old timeline survives: after a restore, versions and ids from it are
   not comparable with the new log's.
 
-Payloads carry the full card, so a client applies them without a read;
+Payloads carry the full card, so a client applies them without a read, except
+an `item_updated` without `status_category` for a card that the client does not
+hold: the client reads that card (see the `status_category` entry above);
 invalidations (`column_reranked`) are used only where the change touches
 many rows and no per-row history is needed.
 
@@ -2140,9 +2546,10 @@ of every deleted item (below, "What an item or board delete clears").
   one snapshot. It syncs the WAL before the attachment service unlinks a
   file. The attachment service holds the exclusive blob lock. It keeps
   files still in use and erases unused files in the delete request.
-  It then removes the records. If the client drops the request after the
-  commit and before the erase, the file and record stay until the next
-  collector pass or daemon start unless a retry erases them first. An unlink
+  It then removes the records. If the client drops the request while the
+  admitted task waits for the lock, that task runs the erase. If the request
+  ends without completing the erase, a retry, the collector or the next
+  daemon start can finish it from the pending record. An unlink
   that has started keeps the blob lock until it returns, so a new erase pass,
   upload or backup waits for it. If an unlink task fails, the pass ends before
   it records any result, and the records stay for the next pass. At shutdown
@@ -2158,9 +2565,9 @@ of every deleted item (below, "What an item or board delete clears").
   finds no pending record for that delete, the replay skips the erase.
   A second unkeyed comment delete by id changes nothing and can finish the
   erase. An unkeyed item or board delete answers `retryable: false` after
-  commit: its number, key or slug could now name another object. An unkeyed
+  commit: its number, key or slug can name another object. An unkeyed
   attachment delete also answers `retryable: false` after commit: its id
-  no longer resolves. The daemon tries the pending erase at its next start
+  does not resolve. The daemon tries the pending erase at its next start
   and at each collector pass. By default `board attach rm` uses the fixed
   key `attach-rm:<attachment>`. Use an immutable id and the same key from
   the first attempt, within seven days. Never retry by number, key or slug.
@@ -2171,7 +2578,7 @@ of every deleted item (below, "What an item or board delete clears").
   fingerprint. A first write uses its own request time; a replay uses the
   stored time. A writer replay looks up the row before the erase. A
   replacement can reuse a cursor, but it has a different `created_at`.
-  If the row is missing or replaced, the daemon still runs the erase and
+  If the row is missing or replaced, the daemon runs the erase and
   answers `unavailable` with `retryable: false` and `details.read_first`.
   A transport's replay recheck only reads; it does not run another erase.
   An unkeyed attachment delete checks its parent after the erase. If the
@@ -2234,9 +2641,13 @@ one text copy, above), `mention_events` keeps agent ids, and
 `hook_cursors` keeps positions.
 
 **Buffered copies** of stored payloads are reloaded across a delete. The
-store keeps a redaction generation (`started`, `finished`): the writer
-raises `started` before a batch with a delete or a purge commits (such a
-job runs alone, §6) and sets `finished` after the commit. The rule for
+store keeps a redaction generation (`started`, `finished`, `committed`):
+the writer raises `started` before a batch with a delete or a purge
+commits (such a job runs alone, §6), sets `committed` to that `started`
+value when the commit succeeds, and then sets `finished`. A rolled-back
+batch moves `started` and `finished` and leaves `committed`, so
+`committed_since(noted)` (a noted `finished`) tells whether a delete that
+began after the note committed. The rule for
 every send path: a frame, reply, chunk or payload that was decided before
 a redaction or credential commit may still be delivered only when no await
 separates its last redaction check (and its last credential check) from
@@ -2346,11 +2757,32 @@ generation right before they send:
   (`unauthorized`, HTTP 401, with no `WWW-Authenticate` challenge on the
   RPC API; `/mcp` adds the challenge) first; then the read-first `unavailable` of a
   keyed replay whose stored result a delete removed, also while a
-  credential change is pending; then a credential change that is still
+  credential change is pending; then a credential change that is
   pending (the retryable pending-change `unavailable`); then the retryable
   `unavailable` of a read that a delete overtook.
   The table
   below gives what each class of method does when `started` changed.
+- **Hosted release decision.** The request guard holds every hosted reply
+  of an API route (not an SSE stream) to one decision within 5 s.
+  RPC and wiki reads share that deadline across attempts and release.
+  A reply without a hosted check fails closed
+  with `internal`. It waits for a pending end of the reply's watch, a
+  delete that began after its noted generation and the caller's
+  credential lock, then checks again with no await before the hand-off; a
+  rollback runs it again, and nothing leaves past the deadline. After a
+  confirmed revocation or expiry (401) the answer follows the reply's
+  kind: a first-run `read_messages` gets the retryable `unavailable` with
+  `details.reread_ids` (`board inbox read --unread` then reads the same
+  ids once more, and prints them to stderr when that fails too); another
+  first-run write with board data the read-first `unavailable`, and one
+  with none (a new token too) is never withheld; a read a pending
+  credential answer, then the retryable `unavailable`; a keyed replay 410
+  `snapshot_required` for a changed access and read-first for a delete or
+  a passed deadline; a download 410; an error that names protected state
+  a data-free 410. A wiki write reply holds no stored text. The hand-off
+  is in process: the credential decision covers the return of the
+  serialized response or the transfer of a chunk into its body frame.
+  Every local reply keeps the immediate last check above.
 - **First-run mutation replies.** The reply of an RPC mutation or an
   upload that commits (not a replay) gets its last check in the request
   guard too, after the guard's awaits. The check compares `started` with
@@ -2445,25 +2877,28 @@ generation right before they send:
   credential is `unauthorized` (a credential change still in progress is
   the retryable `unavailable` of the RPC reply above), and a changed
   generation is a retryable `unavailable`.
-  While the body streams, each chunk checks `started` after its read and
-  before it goes to hyper; when it changed, the body ends short of its
-  `Content-Length`. An attachment delete without a comment delete does not
-  change the generation: one that commits after the row read is a
-  delivered copy.
+  Hosted downloads register a watch for the caller, board, item and
+  attachment before the final credential and membership reads. Relevant
+  writes mark the watch pending before they commit and settle it after the
+  commit or the rollback. If the watch changes during those reads, the
+  download checks access again before handing off headers. After handoff,
+  each chunk waits for a pending watch, then checks it, the credential and
+  its expiry. A committed end or a revoked credential ends the body before
+  the next chunk. Local downloads
+  still use the redaction generation for each chunk.
 - **Delivery payloads.** The delivery worker notes `finished` before it
   claims a batch, and while `started` differs it reloads the frozen payload
-  that the delete rewrote (`deliveries.batch_data`). The channel checks
-  `started` before the transport starts (for a webhook, after its DNS
-  lookup, client set-up and secret load; for `exec`, right before the
-  process starts; for `fleet`, right before each `send`: the guarded send,
-  the retry after a steering refusal, and an older fleet's fallback send
-  after `session show`), and again when the transport takes the payload:
-  the webhook body checks when hyper polls it for its bytes, after the
-  connect and a TLS handshake, and a process run checks after the process
-  starts, right before each write to stdin (a full pipe takes the payload
-  in parts). When it changed, the attempt sends nothing more (the webhook
-  request fails before its body; the process gets stdin closed without the
-  rest of the payload). When no byte of the payload went out, the worker
+  that the delete rewrote (`deliveries.batch_data`). Each channel checks
+  `started` before it starts the transport and again before it passes bytes
+  to the transport. The webhook channel checks after DNS lookup, client
+  setup and secret load. The webhook body checks after the connection opens
+  and any TLS handshake ends. If that check fails, the request sends no body.
+  The `exec` channel checks right before it starts the command. The `fleet`
+  channel checks before each send, including retries after a steering refusal
+  and the fallback after `session show` on an older fleet. Both process
+  channels check again before each write to stdin. If a check fails, the
+  worker closes stdin without writing any more bytes.
+  When no byte of the payload went out, the worker
   reloads and tries again at once, also when the child then runs past its
   deadline. Before each such retry it renews the batch's lease and checks
   that the batch is still in flight on an active channel of an active
@@ -2490,9 +2925,10 @@ generation right before they send:
   At handoff the check compares the epoch and stops at or after
   `expires_at`, without waiting for the sweep. The sweep raises the epoch
   of a due agent that has a live entry before its store call. After a
-  restart, the worker reads the stored agent state. The check runs with
-  no await: in `process::write_checked` before `poll_write`, and in the
-  webhook body's `poll_frame` before handing the frame to hyper.
+  restart, the worker reads the stored agent state. The check does not wait.
+  `process::write_checked` checks before it writes bytes to the pipe.
+  The webhook body checks in `poll_frame`, right before it returns the
+  frame to hyper.
 
 - **Fleet repoint settlement.** The worker confirms the reap of the current
   session lookup before it starts the pending lookup, and confirms the reap
@@ -2506,7 +2942,7 @@ bytes. A follow-up change closes these open paths:
 - **First-run `/mcp` mutation replies.** The reply of an `/mcp`
   `tools/call` whose call ran a first-run mutation has no last check (the
   RPC and upload replies have one, above).
-- **An open download after a revocation.** A download body that already
+- **An open local download after a revocation.** A local download body that already
   streams checks only `started` at each chunk: a revocation of the
   caller's credential does not end it. An attachment delete without a
   comment delete does not end it either (above).
@@ -2539,13 +2975,17 @@ a relay already received, are delivered copies.
 
 | RPC method class | Methods | When `started` changed after the noted generation |
 |---|---|---|
-| Read | every method that does not mutate, except the two below | in the handler: waits for the generation to settle and runs the read again (after three runs, a retryable `unavailable`); in the request guard: a retryable `unavailable` |
-| Keyed mutation, replayed | a mutation with an idempotency key (or a `create_item` key) whose result is a replay | waits for the generation to settle and reads the stored result again, which the delete rewrote, without running the request or a delete's erasure pass; when the stored result is gone or replaced, the read-first `unavailable` (`retryable: false`, `details.read_first`); in the request guard: the same read-first `unavailable` |
-| Mutation, first run | a mutation whose result comes from its own commit | never runs again; in the request guard, compared with the generation at the request's own commit: when it changed, the read-first `unavailable` that says the change committed; the eight methods whose replies hold no removable text are not checked (above) |
-| Upload, keyed replay | `PUT /api/v1/attachments` whose key replays | the read-first `unavailable` |
+| Read | every method that does not mutate, except the two below | in the handler: waits for the generation to settle and runs the read again (after three runs, a retryable `unavailable`); in the request guard: a retryable `unavailable` (hosted: after a wait for a rollback within 5 s, and past it with no delete claimed) |
+| Keyed mutation, replayed | a mutation with an idempotency key (or a `create_item` key) whose result is a replay | waits for the generation to settle and reads the stored result again, which the delete rewrote, without running the request or a delete's erasure pass; when the stored result is gone or replaced, the read-first `unavailable` (`retryable: false`, `details.read_first`); in the request guard: the same read-first `unavailable`, also past the 5 s budget of a hosted reply; a hosted replay waits within that budget for a rollback and goes out when no delete commits |
+| Mutation, first run | a mutation whose result comes from its own commit | never runs again; in the request guard, compared with the generation at the request's own commit: when it changed, the read-first `unavailable` that says the change committed; a hosted `read_messages` gets a retryable `unavailable`, and the same request reads its messages again; the eight methods whose replies hold no removable text are not checked (above) |
+| Upload, keyed replay | `PUT /api/v1/attachments` whose key replays | the read-first `unavailable`; a hosted replay waits within the 5 s budget for a rollback and goes out when no delete commits |
 | Upload, first run | `PUT /api/v1/attachments` that commits | as a first-run mutation |
 | Probe | `test_delivery` | not run again or stored for replay: the reply holds no stored text and gets only the last credential check |
 | Shutdown | `shutdown` | not run again: the reply holds no stored text and gets no last check |
+
+A hosted reply whose watch ended answers by its kind (above): a read
+the retryable `unavailable`, a keyed replay 410 `snapshot_required`, a
+first-run write withheld.
 
 No search index holds comment text: `find_items` and `query_items` search
 titles, fields and other item data, never comments, and there is no FTS
@@ -2630,6 +3070,11 @@ file, where no SQL statement reads them.
 The measured cost is in §6 "SQLite backend" ("Compaction after deletes").
 
 ### What an item or board delete clears
+
+For the local wiki, `delete_board` first refuses a nonempty paired vault in
+the same write transaction, after authorizing the caller. The conflict names
+the board identifying the vault and its page count. Board deletion never
+purges wiki pages or their revisions; it can proceed once the vault is empty.
 
 An item delete (`delete_item`, with the post-order delete of its
 descendants, `--cascade`) and a board delete (`delete_board`) remove the
@@ -2770,10 +3215,12 @@ stay in its events: they name the board's vocabulary, not an item's text.
 A delete **cannot remove**:
 
 - copies that already left boardd: event bytes already written to an SSE or
-  `events_after` client, webhook, exec and `fleet` deliveries already sent,
-  and message text already shown to an agent (a notice that an agent read
-  through `read_messages` or a hook). The store rewrites its own read
-  notices too; the copy that the agent saw is out of reach;
+  `events_after` client, exec and `fleet` deliveries already sent, and
+  message text already shown to an agent. The store rewrites its own read
+  notices, but cannot remove copies an agent saw through `read_messages`
+  or a hook. For a webhook, a delete that commits before the webhook
+  body's final check stops the stale payload. A payload whose final check
+  has passed is not recalled.
 - after an item or board delete, a quote of a deleted title that is not
   found by the rules above: a duplicate notice about an item that is not
   linked to the deleted item any more (a duplicate relation removed
@@ -2820,9 +3267,10 @@ appends `comment_revisions_purged` when it removed anything.
 
 - A **cursor** is `<store_id>.<seq>.<tag>` everywhere (responses, SSE ids,
   `--after`), opaque to clients; `<store_id>.0.0` means "from the
-  beginning". `store_id` is a random id created with the database; `tag` is
-  a random 32-bit value stored on each event row when it is written. A
-  cursor is **self-verifying**: it is answered with `snapshot_required` when
+  beginning". `store_id` is a random id created with the database. In a
+  durable event cursor, `tag` is a random 32-bit value stored on the event
+  row when it is written. A durable cursor is **self-verifying**: it is
+  answered with `snapshot_required` when
   its `store_id` differs (another or recreated database), when no event has
   its `seq` (the log is behind: a restored backup), or when the event at its
   `seq` has a different `tag` (the log was rewound and the seq range reused:
@@ -2838,13 +3286,110 @@ appends `comment_revisions_purged` when it removed anything.
   the durable log after the resume point (paged, bounded), then streams live
   events, skipping any `seq` at or below the last one sent. Each event is one
   SSE message with `id: <cursor>`, `event: <kind>`, `data: <envelope json>`.
+  The client reads at most 1 MiB for one SSE message; a longer message ends
+  the stream with an error.
   A heartbeat comment is sent every 15 s. The browser's automatic reconnect
   sends `Last-Event-ID`, so a dropped connection loses nothing. When the
   resume point is invalid the stream sends one `event: reset` message (`data:
   {"reason": "snapshot_required", "cursor": "<current>"}`) and closes; the
   client re-pulls and reconnects from the new cursor. `events_after`
   answers the same case with the `snapshot_required` error (HTTP 410).
-  With `?presence=1`, board and inbox streams also carry global `event: presence` frames without `id:`; they are ephemeral, never replayed or written to either event log. A lagged presence receiver stays connected and receives `event: presence_resync`; the Rust client and web cache re-fetch presence with `get_presence`. The Rust client also emits a separate `PresenceResync` item after every successful connection, including the first, so consumers can fetch a coherent snapshot.
+  Board event requests accept up to 200 selectors per list, including repeats.
+  Hosted read scoping requires membership of every explicitly selected board.
+  In hosted mode, the daemon checks all board selector syntax before lookup, then
+  checks the selected boards before item selectors. A denied board selector
+  returns the same `not_found` response as an unknown board.
+  Replay and `events_after` filter by membership before paging. A second check
+  uses one membership snapshot for all boards in each outgoing SSE event or
+  RPC page. Hosted callers receive no daemon-wide events or payloads that
+  reference an ungranted board. The server omits historical dependency counts
+  from permitted events and marks those cards with `dependency_counts_omitted`.
+  In hosted mode a count-only recount keeps the dependent's item version.
+  The event records the boards that caused the recount in
+  `dependency_recount_boards`. A cross-board move records its origin and
+  destination. The viewer must hold grants on those boards and the
+  dependent's board. A recount that predates this field is skipped. The web store refreshes permitted counts from
+  `get_item` and reads new partial cards before it displays them.
+  If a withheld cross-board event concerns a visible board, SSE sends a
+  `snapshot_required` reset and closes. The reset carries no board or item
+  identifiers. Its cursor is a head read after the grant check, not the
+  cursor of the withheld event. A stream also resets or closes when access to a selected board
+  ends. SSE and HTTP MCP check selected and referenced boards before handoff.
+  The store registers a scoped watch before each check and flags matching
+  grant losses before commit. A flagged watch closes the stream or withholds
+  the RPC event page, including a page read by stdio MCP. Hosted
+  `activity` and `item_history` check the current board and filter events in
+  the page's read transaction. SQLite applies a server-side time budget
+  to hosted replay, polling, activity, and history. The store reads the SQL
+  selectors in windows of at most 1,024 candidate rows and applies the grant
+  predicate inside each window, before it decodes candidates. So a long
+  withheld range costs bounded work per statement. A poll, activity or history page
+  continues when another authorized row follows. It also continues when the
+  deadline stops the scan after it examined rows: the page keeps the
+  authorized rows that it read, and its private continuation resumes after
+  the last examined row. A scan that examined no row fails as `query_budget`.
+  Replay retains ordinary partial-scope events for the transport's snapshot
+  decision. SSE replay that stops as `query_busy` or `query_budget` sends a
+  `snapshot_required` reset. When an MCP poll ends at a withheld event at the
+  end of the log, its gap ends at the head that it reads after the scan.
+  When more pages follow the gap, the MCP cursor keeps the gap open until a
+  page delivers an event, also when a stream starts from that cursor. A
+  page of an open gap that reaches the end of the log with no event moves
+  to a head that it reads before the scan, never back before the withheld
+  event. The MCP cursor keeps its version 1 fields: the open gap is a mark
+  in the store id of `pos`. A decoder without the mark reads a cursor of
+  another store, which the daemon answers with `snapshot_required`.
+  SQLite issues private scan continuations for these pages. The token binds
+  the authenticated caller and the selectors, including order, kinds and
+  bounds where applicable. The token keeps the existing cursor format and
+  holds a random position identifier. The process-local cache keeps the
+  actual event position so neither its sequence nor its validation tag is
+  encoded in the token. The cache reuses a token for the same scoped position.
+  The per-caller limit is 32 positions, and the cache holds up to 128 callers.
+  A caller evicts its own oldest positions. At the caller limit, admission
+  evicts the least recently used caller slot.
+  An evicted token, a restart, or a scope mismatch returns `snapshot_required`.
+  When eviction removes a page's own token before the response, a page that
+  delivered events and withheld none returns its last delivered durable
+  cursor. Any other page returns `snapshot_required`. A replay scan that stops at
+  its deadline issues no token.
+  Re-read a snapshot for polling, or restart activity or history at the first
+  page. Keep polling with a private cursor until a durable cursor is available
+  for `Last-Event-ID`. If a private poll reaches the end with no events, its
+  response returns the last durable cursor that the server delivered.
+  A hosted `events_after` reply can include `snapshot_required: true`: reload
+  the snapshot before applying events. Use the returned cursor with the same
+  selectors when `has_more` is true.
+  The live hub skips events on boards outside the caller's grants before
+  it queues frames. HTTP MCP checks selected boards before it resumes a
+  stream. Its wake filter uses a grant snapshot and updates it from
+  membership events, for all-board and selected-board streams. A wake read
+  that stops at its deadline with no authorized row continues from its
+  private position, so an idle stream does not wake for withheld rows. The
+  stream keeps that position with the caller's grant snapshot and a grant
+  watch registered before the snapshot. The wake after a heartbeat resumes
+  there only with the same grants and no ended grant of the caller since
+  the snapshot. Any other wake starts again at the stream's cursor.
+  A hosted wake scan reads the log head before its first read. A scan
+  that reaches the end of the log with no authorized row keeps that
+  pre-scan head as its position, bound to the same log watch, grant
+  snapshot and grant watch, when the head is not before the durable
+  position that the scan resumed after. The wake after a heartbeat
+  starts at that head under the same conditions. An event that commits
+  after the head read is after the head, and a scan from the head reads
+  it. A local stream reads no head and keeps no end-of-log position.
+  The hosted Unified view uses all-board SSE and
+  polling above 200 loaded boards. It checks the grant list every 15 s
+  while that fallback runs and reloads a board on a new grant for the viewer. An inbox stream reads only the authenticated
+  agent's inbox.
+  Each hosted agent can open up to 16 SSE streams across both listeners
+  and both event routes. A disconnect frees one slot.
+  In local mode, `?presence=1` adds global `event: presence` frames without
+  `id:` to board and inbox streams. These frames are ephemeral and neither
+  replayed nor stored. A lagged presence receiver stays connected and receives
+  `event: presence_resync`. The Rust client and web cache then call `get_presence`.
+  The Rust client also emits a separate `PresenceResync` item after every
+  successful connection, including the first, to let consumers refresh presence.
 - **Slow subscribers.** If a subscriber lags behind the broadcast buffer, it
   does not block anyone and is not dropped: it re-subscribes to the feed,
   then reads the durable log from its last delivered `seq` until it reaches
@@ -2859,9 +3404,8 @@ appends `comment_revisions_purged` when it removed anything.
 - `get_board_view` and every list return the `cursor` their snapshot is consistent
   with (read in the same read transaction), so "pull, then follow from the
   pull's cursor" never double-applies a change, and misses none unless the
-  stream sends `reset`. A `reset` (a cursor that left the retained log, or a
-  lag the replay cannot cover) is a gap: the client takes a new snapshot and
-  follows again from that snapshot's cursor.
+  stream sends `reset`. A `reset` marks a gap: the client takes a new snapshot
+  and follows again from that snapshot's cursor.
 
 ### Why SSE, not WebSocket
 
@@ -3130,16 +3674,49 @@ fn feed(&self) -> EventFeed;
      comparisons on strings are bytewise (no locale collation); slug and
      status-name uniqueness is ASCII case-insensitive and enforced by the
      backend;
-  7. timestamps are integer milliseconds supplied by `WriteCtx.now` (the
-     backend never reads the clock, so tests are deterministic);
+  7. ordinary mutation timestamps are integer milliseconds supplied by
+     `WriteCtx.now`. For wiki reads, sample trusted time after acquiring the
+     reader. For wiki writes and board deletes, sample it after acquiring the
+     writer. Check expiry against the later of that time and the request
+     timestamp. This prevents a request that waited for a connection from
+     returning wiki text or counts, applying an edit, or replaying after expiry.
+     Every authenticated write uses the same rule in both backends. After
+     the backend acquires the workspace write lock (the SQLite writer
+     transaction, the PostgreSQL workspace lock row), it reads the store
+     clock. It checks credential expiry at `ctx.now.max(now_at_write)`,
+     the later of the request time and that clock read. The last-admin
+     guard, admin promotion and the active-agent checks of a write (a
+     member add, a delegate parent) use the same time. Recorded
+     timestamps keep `ctx.now`. A
+     write that waits for the lock while its credential or a backup admin
+     expires sees the expiry. An expired admin that the sweep has not
+     disabled still holds its role. The guard refuses to remove or demote
+     it while no other active admin remains, and the sweep hands the role
+     to an active member;
   8. snapshot reads (`get_board_view`, lists) return the cursor they are
-     consistent with.
-- **Conformance suite.** `board_store::conformance::run_all(factory)` is a
-  set of async test functions that take a fresh store from a factory. Each
-  backend has one integration test that calls it. It covers every method,
-  every conflict reason, the semantics above, and a concurrency test
+     consistent with;
+  9. read watches (`watch_visibility`): an `AllItemMoves` watch with no
+     named boards ends with a move off, or a delete on, a board that its
+     agent reads when the change commits; with named boards, with a move
+     off or a delete on one of them, or a delete of one of them. A change
+     whose source board is unknown ends every such watch, and an
+     attachment watch with no item ends with every item change. The SQLite
+     writer reads the board members in the write's transaction; a failed
+     read ends every watch with no named boards and logs the board and an
+     error class at most once a minute. A role change ends the agent's
+     grant watch on that board. A watch counts each committed end with the
+     event seq of its write (`is_open_for`, `revoked_for`): a reply leaves
+     out the end by its own commit alone, and a second end, also by the
+     same agent, or a credential change counts.
+- **Conformance suite.** `board_store::conformance::run_all(factory)` and
+  `conformance_tests!` run the common cases on fresh stores, including wiki
+  limits, keyed replay and the nonempty vault guard. The macro generates
+  independent tests in the backend integration binary. The suite also
+  checks the semantics above and includes a concurrency test
   (N tasks, M concurrent claimers, every task claimed exactly once).
-  One agreed exception: the `query_items` time budget (`QueryBudget`) and
+  Wiki expiry and rollback cases use shared assertions but run separately.
+  They need backend fixtures for a deterministic transaction clock and an
+  event append failure. The `query_items` time budget (`QueryBudget`) and
   capacity wait (`QueryBusy`) have backend tests, not conformance cases,
   because no backend-neutral case can force them. §4 "Query items" gives
   the reason and names the tests.
@@ -3602,7 +4179,14 @@ One database file `$BOARD_HOME/board.db`.
     and while a `role_changed` notice is unread. It releases the pending
     digest rows at once, closes the retry interval of the retrying and
     in-flight rows and drops the column: see "43 → 42" below.
-    `CURRENT_SCHEMA_VERSION = 43` (exported as
+  - `0044` (local wiki) adds `wiki_pages`, `wiki_revisions` and
+    `wiki_vault_usage`. The migration preserves data, the `store_id` and
+    cursors. Each accepted page create or update records one metadata-only
+    event (§5). A keyed result uses the existing `idempotency` table.
+    The Store binds the fingerprint to the operation and its page arguments.
+    It checks the credential and board access in the same transaction before
+    replay. The downgrade refuses any wiki data, events or retry results.
+    `CURRENT_SCHEMA_VERSION = 44` (exported as
     `board_store_sqlite::SCHEMA_VERSION`). A committed guard requires the
     migration files to be exactly `0001` through that version, so two
     branches that each add the next number cannot both land unrenumbered.
@@ -3690,6 +4274,44 @@ One database file `$BOARD_HOME/board.db`.
   ALTER TABLE comments DROP COLUMN reply_to;
   PRAGMA user_version=31;
   DROP TABLE downgrade_guard;
+  COMMIT;
+  ```
+
+  **44 → 43 downgrade (local wiki).** Stop the daemon and every agent that
+  can start it. Keep the backup from before the upgrade. Use the file-based
+  procedure above. This step does not purge wiki data. If the step refuses,
+  fix forward or restore the backup from that upgrade with its matching
+  attachments. The number in `board.db.pre-N.bak` is the starting schema
+  version plus one. A direct 42 → 44 upgrade creates `board.db.pre-43.bak`.
+  Use `board.db.pre-44.bak` only if the upgrade started at schema 43.
+  Restoring that backup loses all writes after the backup, on every board.
+  A refusal does not change the database. Rehearse the procedure on a copy.
+
+  ```sql
+  -- 44 → 43: remove the empty wiki tables.
+  .bail on
+  PRAGMA foreign_keys=ON;
+  PRAGMA ignore_check_constraints=OFF;
+  BEGIN IMMEDIATE;
+  CREATE TEMP TABLE downgrade_version_guard (
+    v INTEGER NOT NULL CONSTRAINT "this step needs user_version 44" CHECK (v=44));
+  INSERT INTO downgrade_version_guard SELECT user_version FROM pragma_user_version;
+  CREATE TEMP TABLE downgrade_wiki_guard (
+    data_empty INTEGER NOT NULL CONSTRAINT "wiki data must be absent" CHECK (data_empty=1),
+    events_empty INTEGER NOT NULL CONSTRAINT "wiki events must be absent" CHECK (events_empty=1),
+    keys_empty INTEGER NOT NULL CONSTRAINT "wiki retry results must be absent" CHECK (keys_empty=1));
+  INSERT INTO downgrade_wiki_guard SELECT
+    NOT EXISTS (SELECT 1 FROM wiki_pages)
+      AND NOT EXISTS (SELECT 1 FROM wiki_revisions)
+      AND NOT EXISTS (SELECT 1 FROM wiki_vault_usage),
+    NOT EXISTS (SELECT 1 FROM events WHERE kind GLOB 'wiki_*'),
+    NOT EXISTS (SELECT 1 FROM idempotency WHERE method GLOB 'wiki.*');
+  DROP TABLE wiki_revisions;
+  DROP TABLE wiki_pages;
+  DROP TABLE wiki_vault_usage;
+  PRAGMA user_version=43;
+  DROP TABLE downgrade_wiki_guard;
+  DROP TABLE downgrade_version_guard;
   COMMIT;
   ```
 
@@ -3987,8 +4609,8 @@ One database file `$BOARD_HOME/board.db`.
   daemon and run the downgrade from the current schema version.
 
   Stop the daemon and every agent that can start it, in the launchd order
-  above. To return to the schema-37 binary, run 43 → 42, 42 → 41, 41 → 40,
-  40 → 39 and 39 → 38 (above), then 38 → 37. For an older
+  above. To return to the schema-37 binary, run 44 → 43, 43 → 42, 42 → 41,
+  41 → 40, 40 → 39 and 39 → 38 (above), then 38 → 37. For an older
   binary, run it first, then the 37 → 36 step below, the 36 → 35 step
   (the `0036` estimate note above) and the older steps, newest first. Use
   SQLite 3.35 or later, run each step as a file as described above, and
@@ -4295,6 +4917,9 @@ async fn backup(&self, dest: &Path) -> Result<Vec<BlobDigest>, StoreError>;
   `conflict/too_many_attachments { limit: 20 }`. The quota is the configured
   value passed in `NewAttachment`, so the writer enforces what the manifest
   advertises.
+  - New writes require the canonical `sha256/<digest>` key with the supplied
+    lowercase SHA-256 digest. A mismatch returns `invalid_request`. A matching
+    keyed retry returns the stored result before the key check.
 - **Counter.** Each board keeps `attachment_bytes`, the sum of its rows'
   sizes. Every removal path subtracts from it in the same transaction:
   `delete_attachment`; item deletion (each deleted item and descendant, its
@@ -4341,6 +4966,16 @@ under the lock.
   collector checks its keys for pending records. It skips files with records.
   A pass counts stat and delete failures without logging a blob key.
   The local backend empties staging when it opens, not during collection.
+- **Shutdown drain.** At shutdown, after HTTP serving and the background tasks
+  stop, `AttachmentService::drain_and_lock` closes request-triggered erase admission,
+  waits for every in-flight erase task, and takes the exclusive blob lock so
+  every detached guarded unlink and erasure update ends. A delete that arrives
+  after admission closes starts no unlink. When erasure rows remain, it returns
+  a pending-erasure `unavailable` error and leaves its erasure record for the
+  collector pass at the next start. When no erasure row remains, it succeeds.
+  The daemon holds the home lock (`RunDir`) until the drain and store close
+  end. Known limit: the CLI stop deadline (`board daemon stop`) is 10 s, and a
+  long drain can outlast it.
 - **Restore guard.** The blob store records the `store_id` it belongs to
   (`attachments/store_id`): written before the first upload publishes to a
   fresh, empty root, otherwise on the collector's first adoption, and copied
@@ -4424,14 +5059,134 @@ under the lock.
 
 ### Postgres later
 
+The [Phase 02 storage contract](decisions/0004-hosted-federation.md)
+defines the planned PostgreSQL and object storage requirements.
+
 An additive `board-store-postgres` crate implementing the same trait and
-passing the same suite. Notes recorded now so the trait does not foreclose
-it: claims via `SELECT … FOR UPDATE SKIP LOCKED`; event `seq` allocation must
-be serialised so commit order equals `seq` order (a transaction-scoped
-advisory lock around the event insert, or a single writer task), and the feed
-is fed by `LISTEN/NOTIFY` carrying the seq, with the durable log as the
-source of truth; `store_id` lives in a `meta` table; the read snapshot for
-`get_board_view` is a `REPEATABLE READ` transaction.
+passing the same suite. If claims use `SELECT … FOR UPDATE SKIP LOCKED`,
+a lock on the highest-ranked eligible row must not by itself permit a
+lower-ranked claim. See the
+[Phase 02 write guards](decisions/0004-hosted-federation.md#write-guards)
+and their conformance case.
+
+Other notes recorded now so the trait does not foreclose the backend:
+event `seq` allocation must be serialised so commit order equals `seq` order
+(a transaction-scoped advisory lock around the event insert, or a single
+writer task), and the feed is fed by `LISTEN/NOTIFY` carrying the seq, with
+the durable log as the source of truth; `store_id` lives in a `meta` table;
+the read snapshot for `get_board_view` is a `REPEATABLE READ` transaction.
+
+`PgStore` (crate private, built only with `pg-tests`) stages the first part of
+the trait (`store/store_impl.rs` lists it). It is not wired into `boardd` and
+is not ready for production use until the store wiring follow-up lands. The
+crate README lists the per-table privileges and server
+settings it needs. Each write takes a row lock on the workspace's `settings`
+row `postgres_write_lock` before it reads the next `seq` (no table lock, so
+`VACUUM` and `ANALYZE` never wait), and runs again (at most five times) after
+a serialization failure or deadlock. Each read is a read-only `REPEATABLE READ`
+transaction. Every transaction, read or write, first checks that `meta` still
+holds the store's `store_id`, so a reset or replaced workspace is never served
+by an open session. In hosted mode (`set_admin_grants_only`) the writer checks
+the dispatch's board targets again in its transaction, enrollment needs a
+grant, and a keyed result keeps its proof of access, so its replay is refused
+after the caller lost that access (as in the SQLite store). In both stores a
+matched retry of `release_board_alias` checks the boards of that proof and
+does not resolve the released alias again, which the first write freed or
+another board can hold. PostgreSQL writes hosted results in `idempotency.result`
+as `hosted:` followed by `{"hosted_scope": proof, "payload": result}` JSON.
+Scoped replay also accepts bare ledgers with a valid proof and rechecks access
+for either format. The top-level envelope is reserved for hosted results.
+SQLite writes the bare JSON form. In both stores a result written in hosted
+mode requires scoped replay for its retention period. Turning off hosted
+mode still leaves those results subject to that contract. Plain lookup and
+plain keyed retries return an internal error for such rows.
+Both backends check write-time eligibility at the later of the request
+timestamp and the store host clock read under the workspace write lock.
+Scoped replay lookup checks credentials against the later of the request
+timestamp and the store host clock in its read transaction.
+Expected slug and status-name conflicts are refused before the write, so
+the server never logs the refused row.
+
+A read with no live reader reconnects an empty slot. At most five reader
+attempts run at once, and polls reconnect at most two slots. The attempt
+budgets `connect_timeout` (default 10 s) for each host's lookup and four
+addresses, plus one setup share. Each host gets a window in proportion to
+its share of that budget. DNS takes at most eight worker threads per
+process. Waiting for a slot and waiting for a result share the lookup
+deadline. Each address gets a share of the host window after lookup.
+Nonfinal addresses reserve half of their share for setup. Startup and
+setup each use at most `connect_timeout`. The final address can use the
+attempt deadline for setup. Primary and workspace checks run under the
+driver that discards server notices. An unsuccessful primary probe or
+a setup transport failure advances to the next address within the
+deadline. Workspace and logging-policy failures end the attempt.
+A connection-limit refusal (SQLSTATE 53300) permits one retry on the same
+address, with jitter. Queued writes share a recent writer reconnect failure.
+
+A stalled connect or setup closes its socket at its deadline. A budgeted
+read's session ends from the client side 250 ms after the read's deadline,
+including waits for `BEGIN` and `COMMIT`. Dropping an unfinished transaction
+attempts rollback within 250 ms and aborts the driver if rollback fails.
+A writer session that fails its health check closes before the reply.
+The next write opens a new session. The feed carries only the events of the
+same handle until `LISTEN/NOTIFY` is added.
+
+Performance runbook (before `PgStore` is wired): on a disposable PostgreSQL
+17 server with the store grants, open one `PgStore` per simulated process and
+measure (1) 50 concurrent writers, each creating boards with idempotency keys
+for 60 s: commits per second, p50 and p99 write latency, and the count of
+serialization retries; and (2) a 10,000-event catch-up: the time for
+`events_after` pages of 500 from the start cursor, and for
+`events_after_budgeted` with the default budget. Record the server version,
+the machine, `shared_buffers`, and the raw numbers with the commit they ran
+on; a regression is a change of more than 20% in either measure.
+
+#### PostgreSQL migrations
+
+PostgreSQL migrations (`crates/board-store-postgres/migrations/`) have their
+own sequence. It is separate from the SQLite sequence, starts at `0001` and
+gets the next number in merge order. Each migration file names the SQLite
+schema version and the tables it matches. A migration is never edited after
+it ships. Each real upgrade gets a test from the previous version once it
+exists, and a clean install is tested from the first migration.
+
+Migration `0005` upgrades workspace schema 4 to 5 and keeps the store ID
+and existing rows. It ports the SQLite 44 item graph, comments, mentions,
+attachments, and wiki tables. The item key triggers serialize reservations
+for each board and exact key, including aliases. When hard deletion clears
+a comment's resolution reference, its trigger clears the same field in the
+stored JSON. Title order uses `lower(title COLLATE pg_catalog."C")` to match
+SQLite's ASCII case folding.
+
+The hosted workspace schema has one `blob_states` row per canonical
+`sha256/<hex>` key. Its nullable `generation` holds a positive unsigned
+64-bit object generation in a `numeric` column. Keep the row when the
+object is absent. Upload, reuse, collection and erasure take a row lock on
+this key. Under that lock, check `attachments.blob_key` for live references
+using the index. The foreign key gives each attachment one state row, and the
+attachment digest must match the key. Attachment changes and pending-erasure
+changes go through the same lock. `blob_erasures` holds the specific
+generation that a pending delete targets and `blob_erasure_sources` keeps
+the delete source ID (comment, item, or board). Under the lock,
+a retry rechecks the object generation and valid references before it calls
+conditional delete. A stale erasure record can survive a generation change
+until the retry reconciles it.
+
+Migration `0005` creates or locks the `settings.postgres_write_lock` row
+before its DDL takes locks on tables used by writers. The store writer
+takes this row lock before it checks workspace identity.
+The `meta_lock_update_delete` statement trigger uses the same atomic
+insert-or-update before an administrative `UPDATE` or `DELETE` on `meta`.
+If the statement acquires no row, the helper raises retryable SQLSTATE
+`40001`. The runtime role has only `SELECT` on `meta`.
+
+Wiki path inserts and changes take the workspace write lock before they
+lock page rows. The `wiki_pages_path_lookup` index uses the board ID and the
+first 256 characters of the path. The row trigger checks equality of the
+full path and reports SQLSTATE `23505` for a duplicate within the board.
+Reads sort the original path under `pg_catalog."C"` for bytewise order.
+Current pages and retained revisions store validated UTF-8 Markdown as
+`bytea`, including any NUL bytes.
 
 ## 7. Agent coordination semantics
 
@@ -4452,15 +5207,18 @@ source of truth; `store_id` lives in a `meta` table; the read snapshot for
   `conflict/already_owned` unless `steal` is set; the previous owner is then
   notified (`owner` topic). A done item requires `reopen`, even when already
   owned by the claimant; claiming your own non-done item is a no-op success.
-- **Claim the next task**: `claim_next_task { board, owner (default: the
-  caller), from (default: every `queued` task status), to_status, project?,
-  labels, min_priority, message?, reopen }`. It picks the unowned task with the
-  highest priority, then the lowest column position, then the lowest rank,
-  and assigns and moves it in one transaction. Returns `{"task": null}` when
-  nothing matches (the CLI exits 6). Two agents can never receive the same
-  task. Done sources are excluded, even with explicit `from`, unless
-  `reopen` is true; the default remains queued sources. Blocked tasks
-  (`open_deps > 0`) are never picked.
+- **Claim the next task**: `claim_next_task { board, owner?, from?, to_status?,
+  project?, labels?, min_priority?, message?, reopen? }` selects an unowned
+  task, assigns it to `owner` (default: the caller), and moves it in one
+  transaction. `claim_next_owned_task` accepts the same filters but no
+  `owner`: it selects only tasks owned by the authenticated caller and skips
+  the destination. It uses the normal move transition (`item_moved`), keeping
+  ownership and `claimed_at`. Both order by descending priority, then by
+  column position and rank, skip tasks with open dependencies, and exclude
+  explicitly named done sources unless `reopen` is true. With no `from`, use
+  all queued task statuses, or, if none exist, the Backlog-category task
+  status named `Backlog` (case-insensitive). If neither exists, require
+  `from`. Both return `{"task": null}` when nothing matches (CLI exit 6).
 - **Release**: `release_item { item, to_status?, message?, if_version,
   if_owner?, steal }` clears the owner. Releasing another agent's item
   requires `steal`; releasing an unowned item changes nothing unless it
@@ -4468,12 +5226,12 @@ source of truth; `store_id` lives in a `meta` table; the read snapshot for
 - **Status changes carry a message.** `move_item`, the claims and
   `release_item` take an optional `message`. It is part of the status-change
   event and of the notifications to the owner and subscribers.
-- **Attachments.** Reading (list, get, download) follows reading the item: any
-  registered agent, no membership needed. Uploading needs board membership, as
+- **Attachments.** Reading (list, get, download) follows reading the item:
+  any registered agent by default, or a member of the board with hosted read
+  scoping enabled. Uploading needs board membership, as
   commenting does. Deleting needs the uploader, the item's owner or a board
   admin (the role added by orchestrator-gaps phase 10). `if_owner` applies to
-  add and delete (§4). The owner kept this read model: any registered agent
-  may list and download any board's attachments (2026-11-12).
+  add and delete (§4).
 - **Notify, don't poll.** Comments and status changes notify the item's
   owner and subscribers through their inboxes (§3 "Inbox"), and a pushing
   delivery channel (§8.5) wakes the agent, so an orchestrator learns that a
@@ -4565,7 +5323,7 @@ board task show <t> | history <t> | purge-revisions <t> --yes | delete <t> [--ca
 board task wait <t> (--status S | --category C) [--timeout D]   # exit 2 when the condition holds (§8.5)
 board task move <t> <status> [--message M|-] [--top|--bottom|--before T|--after T] [--if-version V] [--if-status S]
 board task claim <t> [--to S] [--message M] [--steal] [--reopen] [--if-version V] | release <t> [--to S] [--message M] [--steal]
-board task next [--from S]... [--to S] [--project P] [--label L]... [--min-priority P] [--message M] [--reopen]
+board task next [--mine|--owner A] [--from S]... [--to S] [--project P] [--label L]... [--min-priority P] [--message M] [--reopen]
 board task own <t> <agent|--none> [--steal] [--message M] | subscribe <t> [--agent A]... | unsubscribe <t> [--agent A]...
 board project create|list|show|history|update|delete|move|claim|release|own|subscribe|unsubscribe ...   # same verbs
 board label create <name> [--color C] [--description D] [--group G] [--applies-to task|project|any]
@@ -4723,18 +5481,27 @@ Decision record: `docs/decisions/0001-web-ui-stack.md`.
   views filters the cards in place with a client-side fuzzy matcher
   (`src/search/fuzzy.ts`), kept in the address as `?q=`; `⌘K` opens a lazy
   quick-open palette over providers: the loaded cards, then `find_items {
-  title }` for items not loaded yet (`docs/agents/web.md`, "Omni-search").
-- **Unified view** (`#/unified`): every readable board's tasks in six
-  status-category columns, each board's own controller and store fed by one
-  event stream for all of them; a drag across categories is a normal
-  `move_item` to the card's board's first status in that category. Each
-  column pages `get_unified_column` (feature `board.unified_column`), the
-  daemon's exact cross-board order, and shows the boards' held cards up to
-  the last card loaded; an older daemon falls back to a client-side merge
-  of what each board's pages loaded (`docs/agents/web.md`, "Unified view").
-  At most 2 column pages are in flight at one time. First pages and the
-  visible columns go first. A retryable `unavailable` retries by itself,
-  after a jittered wait, before the column shows Retry.
+  title }` for items not loaded yet, then boards from `list_boards` and
+  the Unified view once the other providers settle (`docs/agents/web.md`,
+  "Omni-search"). An exact board slug pins first if the highlight is still
+  on the first row, and Enter opens the highlighted row now (with no row
+  it does nothing).
+- **Unified view** (`#/unified`): every readable board's tasks grouped by the
+  six status categories, in either the Board layout (six columns) or the List
+  layout (lazy `GroupedList`, switched from the toolbar or with `v` and saved
+  separately in `localStorage`). Each board keeps its own controller and store
+  fed by one event stream for all of them; a drag across categories in Board
+  layout is a normal `move_item` to the card's board's first status in that
+  category, while List layout disables drag. Each category pages
+  `get_unified_column` (feature `board.unified_column`), the daemon's exact
+  cross-board order, and shows the boards' held cards up to the last card
+  loaded; List requires server-ordered paging (the List toggle and `v`
+  shortcut are offered only when `board.unified_column` is present), while an
+  older daemon without the feature keeps Board layout's client-side merge of
+  per-board pages (`docs/agents/web.md`, "Unified view"). At most 2 column
+  pages are in flight at one time. First pages and the visible columns go
+  first. A retryable `unavailable` retries by itself, after a jittered wait,
+  before the column shows Retry.
 - **Creating items**: "New task"/"New project", a column's "+" and `c`
   open a lazy form that sends `create_item` under one idempotency key per
   draft. The answer's card is merged by version and the `item_created`
@@ -4856,22 +5623,57 @@ Decision record: `docs/decisions/0001-web-ui-stack.md`.
   the item panel's title and description editors, the inbox panel, the
   Find PR menu and a structured wait's question form) are lazy chunks loaded with dynamic
   `import()` when first opened, outside that budget, each with the
-  stylesheets it imports (per-chunk CSS: the lazy panels' surface rules
-  load with them through `views/panelStyles.ts`, never in the first load). The Members list is
+  stylesheets it imports (per-chunk CSS: item-panel, activity, markdown, and
+  mentions rules load through `views/panelStyles.ts`, while board settings,
+  inbox, and create-form rules load separately through
+  `views/sidePanelStyles.ts` so they stay out of the task panel load; the
+  board empty-filter summary `NoMatches.tsx` also loads lazily). The Members list is
   lazy while the presence dots and cache stay in the entry. Two budgets
   guard what a user loads: the first load (80 KB, the maintainers' cap) and a
   typical task open (160 KB: the first load, the board view, the task panel,
   its lazy sections and the comment box, measured by a Playwright case in
   CI, never listed). Two more guard growth: each lazy chunk stays ≤ 40 KB,
-  and every JS and CSS file together stays ≤ 288 KB
+  and the total JS and CSS stays at or below 316,393 B (about 309.0 KB)
   (`scripts/check-ui-budget.sh`). The total is only a growth alarm: it
   counts code no session loads at once and the overhead of splitting (the
   same code as one bundle measured 205,674 B against 230,954 B split), so it
   does not measure what a user loads. The first-load cap is the owner's; the
-  total cap is the fleet-board lead's, each raise sent to the orchestrator
-  first (288 KB from 2026-11-15, the UI budget plan, for
+  total cap is the fleet-board lead's, set by the cap rule in docs/agents/web.md.
+  The current cap is main's CI-measured total after the description editor
+  font change (311,610 B), plus 1,106 B for the board view changes (312,716
+  B), plus 100 B of room. The cap before it (311,674 B) was main's CI-
+  measured total after the Task Activity focus change (311,450 B), plus 124 B
+  for the Jump to newest slot, plus 100 B of room. The one before that
+  (311,631 B) was main's CI-measured total after Quick open boards (311,370
+  B), plus 161 B for the Unified View page bound, plus 100 B of room. The one
+  before that (311,470 B) was main's CI-measured total after the sub-task
+  breadcrumb change (310,491 B), plus 879 B for the Boards group in Quick
+  open, plus 100 B of room. The one before that (310,591 B) was main's CI-measured total after
+  the theme token change
+  (310,352 B), plus 139 B for the parent link in the sub-task breadcrumb, plus
+  100 B of room. The one before that (310,452 B) was main's CI-measured total
+  after the hosted board grant
+  recovery (310,317 B), plus 35 B for the theme token contrast change, plus
+  100 B of room. The one before that (310,417 B) was main's CI-measured total
+  after the hosted event and history follow-ups (308,880 B), plus 1,437 B for hosted board grant
+  recovery in multi-board views, plus 100 B of room. The one before that
+  (308,980 B) was main's total after the Jump to newest control (308,122 B),
+  plus 758 B for the hosted event and history follow-ups, plus 100 B of room.
+  The one before that (308,222 B) was main's total after the hosted
+  unavailable states (307,417 B), plus 705 B for the Jump to newest control,
+  plus 100 B of room. The one before that (307,517 B) was main's
+  total (305,297 B), plus the CI-measured increase for hosted unavailable
+  states (2,120 B), plus 100 B of room. The one before that (305,397 B) was 305,046 B, plus 251 B for the
+  picker cancel, plus 100 B of room. The cap before that (305,146 B) was
+  main's total after the wait marks (305,095 B), minus 49 B
+  that the caret fix saves, plus 100 B of room. The one before that (305,195 B)
+  was 303,177 B, plus 1,918 B for the wait marks, plus 100 B of room. The cap
+  before that (303,277 B) was 302,862 B plus 315 B plus 100 B of room; 302,862 B
+  for the "Waiting on you" view was the 2026-12-11 main measurement of
+  294,429 B, plus 8,333 B, plus 100 B of room. The UI budget plan set 288 KB
+  on 2026-11-15 for
   Linear Visual Parity's phases 2 and 3, with main at 231,132 B; earlier
-  144, 160, 168, 184, 192, 208 and 240 KB as features landed). A
+  144, 160, 168, 184, 192, 208 and 240 KB as features landed. A
   new
   rarely opened panel is lazy too. A 5,000-card board renders its first
   frame in < 200 ms on a laptop; applying an event touches O(1) DOM nodes.
@@ -4903,7 +5705,13 @@ its 250 ms budget is left out of that reply).
   (`meta.on_behalf_of` is never settable). Schemas are derived from the
   `board-protocol` types (`schemars`, feature `json-schema`) and pinned by a
   `tools/list` golden. A tool is listed only when the manifest lists its
-  method; `tools/list` is deterministic.
+  method; `tools/list` is deterministic for a connection. The stdio server
+  lists a method or an argument only when both its startup manifest and the
+  manifest of its current connection announce it. So the list cannot exceed
+  the startup manifest. A reconnect to an older daemon narrows the list, and
+  a later reconnect can restore a tool that the startup manifest allowed. A
+  client sees the change on its next list request (`listChanged` stays
+  false).
 - **Toolsets.** `core` by default (boards, items, claims, owners,
   subscribers, waiting, comments, inbox, cursors, inline waits); `items`,
   `board_admin` and `agents` are opt-in (`board mcp --toolsets`,
@@ -5142,9 +5950,12 @@ channel with `format=json`, receive the JSON envelope: the agent, message
 ids, unread count, and senders, kinds, topics and refs. A `fleet` channel
 by default receives a **text prompt** instead (at most 64 KiB): the same
 untrusted-input frame, one line per message (sender name, topic, `board#n`
-and title, and `From → To` for status notices), and a ready-to-run
+and title, `From → To` for status notices, and the full comment id for
+mention and comment notices that reference one), and a ready-to-run
 `board inbox read <ids>`. The store fills in names, refs, titles and status
-transitions when it freezes the batch.
+transitions when it freezes the batch. Comment notices and mentions in
+comments use the author's `@name` in the Fleet text and in `sender_name`
+for exec and webhook payloads.
 Whether it carries **text** depends on the channel's `content` setting:
 - `notice` (default): only "You have 3 unread fleet-board messages (from
   builder-3: status on web#42). Run `board inbox`." No message text reaches
@@ -5155,7 +5966,15 @@ Whether it carries **text** depends on the channel's `content` setting:
 
 In `notice` mode the text prompt carries titles and refs but no message
 subject or body; in `summary` mode it adds the newest subject and body
-excerpt inside the frame. A channel's optional `quiet_secs` (CLI `quiet=N`,
+excerpt inside the frame. Only the newest message can have a first-line
+preview. A `comment` notice uses the first line of the excerpt. A `mentioned`
+notice uses the current first line of the exact referenced comment. The
+worker reads that comment by id on each delivery attempt, including retries.
+The preview is not stored in the batch. The summary labels it with the message
+id and the comment id. It escapes controls and fits in 128 UTF-8 bytes.
+There is no preview for a missing reference, unavailable text, a blank first
+line, or a redaction placeholder. The JSON envelope is unchanged.
+A channel's optional `quiet_secs` (CLI `quiet=N`,
 at most 3,600) holds its next unfrozen batch until that long after the
 batch's first message, so later messages join it; the window is fixed (not
 reset by each arrival) and never shortens a retry delay, and frozen batches
@@ -5196,7 +6015,11 @@ pending | retrying → cancelled
   job ends or a reap is confirmed. The slots allow at most 14 `Running`
   reservations, so the cap is reached only with held channels.
   Each pass joins all ready reaps, recovery probes, manual probes and
-  deliveries, in that order, before claiming; claims precede manual probes.
+  deliveries, in that order, before claiming. It joins them again before it
+  starts recovery and manual probes; when that join ends a job, the pass
+  starts again, so claims still precede manual probes. The pass starts again
+  at most four times in a row; after that it starts its probes at once. A
+  probe may run before the due batch of a channel that the second join freed.
 - **Exclusion snapshot.** `claim_delivery` and `next_delivery_due` take a
   set of channel ids that the worker cannot admit now. The store skips
   those channels, in every delivery lane, for fresh, retrying and
@@ -5224,7 +6047,8 @@ pending | retrying → cancelled
   requests. While it is full, the retryable `unavailable` error "delivery
   worker is busy" answers a request whatever the state of its channel. A
   waiting probe that cannot finish before its caller deadline holds no
-  waiting place; a caller that still waits gets the retrying answer. A pass
+  waiting place; a caller that still waits gets the retrying answer after
+  the pass has admitted and started its probes. A pass
   reads at most eight probe requests. A pass admits at most two probe
   requests. A pass sends at most two wake-up nudges. After shutdown is
   requested no queued or carried probe starts, and the worker closes its
@@ -5421,10 +6245,13 @@ pending | retrying → cancelled
   at once, the agent gets the `delivery_maybe_started` event, and the
   channel's `last_error` is `maybe_started`. While running, a delivery whose
   attempt outlives its timeout plus one minute is reclaimed the same way. A
-  batch that became stale first is cancelled and gets no notice. The lease
-  clock restarts when the worker actually starts the attempt (after any wait
-  for its channel), and only for the attempt number it holds, so a batch
-  reclaimed while its worker waited is never sent by both.
+  batch that became stale first is cancelled and gets no notice. A batch
+  that the pass cannot read, or whose records it cannot write, is skipped
+  with no change of its own and logged by class and count; the pass
+  reclaims the others. The lease clock restarts when the worker actually
+  starts the attempt (after any wait for its channel), and only for the
+  attempt number it holds, so a batch reclaimed while its worker waited is
+  never sent by both.
 - **Clean-up.** `delivered` and `cancelled` rows are deleted after a day,
   `dead` ones after seven.
 - **Delivery summary.** `get_agent`, `list_agents` and
@@ -6088,6 +6915,9 @@ default is a later step.
     matches. The work is linear, and text with nothing that can start a
     token skips it. The web uses the same rules, and both sides run the
     shared vectors in `crates/board-core/tests/vectors/token-shape.json`.
+  - **Wiki writes:** The daemon checks the decoded page path, Markdown body,
+    and retry key. The Store also checks the assembled Markdown for append
+    before it saves the page or a revision.
   - **The error:** `invalid_request`, not retryable, `details: {"reason":
     "token_in_text", "field": "<path>"}`, and a message that names the field
     and says what to do (remove the token; if it is real, rotate it). The
@@ -6114,6 +6944,11 @@ default is a later step.
   - **Defense in depth.** The display redaction above (#106,
     #127, #148) stays: it covers text stored before the guard and readings
     the guard does not make.
+  - **Named limits of the display reading.** The web display and the write
+    guard agree on working tokens. Two differences are accepted: the guard
+    refuses some texts that the display does not hide, and the display
+    hides some texts that the guard does not refuse. Attachment contents
+    are not scanned at write time (above).
   - **Count of stored tokens.** `boardd redact-tokens --count DB` counts
     the agent tokens in text stored before the guard, in a COPY of a
     database, and exits. This paragraph is its contract; the code and its
@@ -6140,6 +6975,9 @@ default is a later step.
       agent reference (an object with an agent id and its name): a copy of
       the agent name, counted in place 18 as `items.created_by_name` and
       `comments.author_name`.
+      The count includes wiki paths and current and retained Markdown
+      (place 27). It does not require wiki tables in copies from before
+      schema 44.
     - *What is counted.* For each place: the rows read, the rows that hold
       a token and their bytes. JSON is parsed, and each string value and
       object key is read on its own. Then a scan of the bytes of the
@@ -6158,7 +6996,8 @@ default is a later step.
       opened descriptor before any byte is read, and the byte scan reads
       through that descriptor); and a file that is not a board database
       of a schema version that it knows (no `store_id` in `meta`, an
-      unknown `user_version`, or a table that `COLUMNS` names is missing).
+      unknown `user_version`, or a table that `COLUMNS` requires for
+      that version is missing).
       A usage error prints a fixed usage text that holds no argument.
     - *How the copy is opened.* After the refusals, read-only and immutable
       (`immutable=1`: no lock, and no `-wal` or `-shm` file is made, also

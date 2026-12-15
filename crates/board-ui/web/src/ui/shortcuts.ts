@@ -131,3 +131,6 @@ export function listShortcuts(): ShortcutInfo[] {
 export function shortcutKey(idOrKey: string): string {
   return registry.get(idOrKey)?.key ?? idOrKey;
 }
+
+/** Quick open (⌘K / Ctrl+K), also from a field: the board and unified views add when and run. */
+export const QUICK_OPEN = { id: "search.open", key: "Mod+k", scope: "global", label: "Quick open", whileTyping: true } as const;

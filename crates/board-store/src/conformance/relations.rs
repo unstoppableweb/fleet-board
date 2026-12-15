@@ -1684,7 +1684,7 @@ pub async fn duplicate_dependency_repoint_contract(store: Arc<dyn Store>) -> Cas
     );
     assert!(marked.events.iter().any(|event| matches!(
         &event.body,
-        EventBody::ItemUpdated { item, fields, changes: Some(changes) }
+        EventBody::ItemUpdated { item, fields, changes: Some(changes), .. }
             if item.id == dependent.id
                 && fields.contains(&"dependencies".to_owned())
                 && changes.iter().any(|change| matches!(change,
@@ -1802,7 +1802,7 @@ pub async fn duplicate_dependency_repoint_contract(store: Arc<dyn Store>) -> Cas
     assert_eq!(store.get_item(dedupe.id).await?.value.dependencies.len(), 1);
     assert!(dedupe_result.events.iter().any(|event| matches!(
         &event.body,
-        EventBody::ItemUpdated { item, fields, changes: Some(changes) }
+        EventBody::ItemUpdated { item, fields, changes: Some(changes), .. }
             if item.id == dedupe.id && fields.contains(&"dependencies".to_owned())
                 && changes.iter().any(|change| matches!(change,
                     ItemChange::Dependencies { added, removed }
@@ -2401,6 +2401,30 @@ pub async fn duplicate_permission_and_races_contract(store: Arc<dyn Store>) -> C
                     precondition: Precondition::default(),
                 },
             )
+            .await,
+        Err(StoreError::Conflict(ConflictReason::NotAMember { board: denied }))
+            if denied == canonical_board.board.id
+    ));
+    // The local administrator acting for a nonmember of the canonical's
+    // board is refused as that agent.
+    let attributed = WriteCtx {
+        actor: board_core::ActorRef::LocalAdminOnBehalfOf {
+            agent: actor
+                .actor
+                .as_agent()
+                .ok_or(StoreError::Unauthorized)?
+                .clone(),
+        },
+        ..actor.clone()
+    };
+    let unmarked = MarkDuplicate {
+        repoint_deps: false,
+        message: None,
+        precondition: Precondition::default(),
+    };
+    assert!(matches!(
+        store
+            .mark_duplicate(&attributed, source_duplicate.id, target_canonical.id, unmarked)
             .await,
         Err(StoreError::Conflict(ConflictReason::NotAMember { board: denied }))
             if denied == canonical_board.board.id

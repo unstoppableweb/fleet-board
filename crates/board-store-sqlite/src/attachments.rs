@@ -102,6 +102,7 @@ fn row_by_id(conn: &Connection, id: AttachmentId) -> Result<(Attachment, String)
 fn by_comments(
     conn: &Connection,
     comments: &[CommentId],
+    member: Option<AgentId>,
 ) -> Result<HashMap<CommentId, Vec<Attachment>>> {
     let mut attachments = HashMap::new();
     for batch in comments.chunks(500) {
@@ -109,10 +110,15 @@ fn by_comments(
             continue;
         }
         let placeholders = vec!["?"; batch.len()].join(",");
-        let sql = format!(
-            "SELECT id,board_id,item_id,comment_id,name,size,content_type,sha256,uploader,uploader_name,created_at FROM attachments WHERE comment_id IN ({placeholders}) ORDER BY comment_id,id"
+        let mut sql = format!(
+            "SELECT id,board_id,item_id,comment_id,name,size,content_type,sha256,uploader,uploader_name,created_at FROM attachments WHERE comment_id IN ({placeholders})"
         );
-        let values = batch.iter().map(ToString::to_string).collect::<Vec<_>>();
+        let mut values = batch.iter().map(ToString::to_string).collect::<Vec<_>>();
+        if let Some(member) = member {
+            sql.push_str(" AND board_id IN (SELECT board_id FROM board_members WHERE agent_id=?)");
+            values.push(member.to_string());
+        }
+        sql.push_str(" ORDER BY comment_id,id");
         let mut statement = conn.prepare(&sql).map_err(db::error)?;
         let rows = statement
             .query_map(rusqlite::params_from_iter(values), raw_attachment)
@@ -135,14 +141,18 @@ pub(crate) fn hydrate_comments(conn: &Connection, comments: &mut [Comment]) -> R
         .iter()
         .map(|comment| comment.id)
         .collect::<Vec<_>>();
-    let mut attachments = by_comments(conn, &ids)?;
+    let mut attachments = by_comments(conn, &ids, None)?;
     for comment in comments {
         comment.attachments = attachments.remove(&comment.id).unwrap_or_default();
     }
     Ok(())
 }
 
-pub(crate) fn hydrate_comment_events(conn: &Connection, events: &mut [Event]) -> Result<()> {
+pub(crate) fn hydrate_comment_events(
+    conn: &Connection,
+    events: &mut [Event],
+    member: Option<AgentId>,
+) -> Result<()> {
     let ids = events
         .iter()
         .filter_map(|event| match &event.body {
@@ -157,7 +167,7 @@ pub(crate) fn hydrate_comment_events(conn: &Connection, events: &mut [Event]) ->
         .collect::<std::collections::BTreeSet<_>>()
         .into_iter()
         .collect::<Vec<_>>();
-    let attachments = by_comments(conn, &ids)?;
+    let attachments = by_comments(conn, &ids, member)?;
     for event in events {
         if let EventBody::CommentAdded { comment, .. }
         | EventBody::CommentEdited { comment, .. }
@@ -177,8 +187,12 @@ pub(crate) fn list(
     item: ItemId,
     comment: Option<CommentId>,
     request: &PageRequest,
+    member: Option<AgentId>,
 ) -> Result<Page<Attachment>> {
-    let _: ItemDetail = db::one(conn, "items", item, "item")?;
+    let detail: ItemDetail = db::one(conn, "items", item, "item")?;
+    if let Some(member) = member {
+        db::require_board_member(conn, detail.card.board_id, member)?;
+    }
     if let Some(comment) = comment {
         let owning_item: Option<String> = conn
             .query_row(
@@ -190,9 +204,13 @@ pub(crate) fn list(
             .map_err(db::error)?;
         let expected_item = item.to_string();
         if owning_item.as_deref() != Some(expected_item.as_str()) {
-            return Err(StoreError::Invalid(
-                "comment must belong to the requested item".into(),
-            ));
+            // A hosted read gives the same answer for a missing comment and
+            // a comment of another item.
+            return Err(if member.is_some() {
+                StoreError::NotFound { what: "comment" }
+            } else {
+                StoreError::Invalid("comment must belong to the requested item".into())
+            });
         }
     }
     let after: Option<AttachmentId> = queries::token(request)?;
@@ -389,7 +407,7 @@ pub(crate) fn add(mutation: &mut db::Mutation<'_>, new: NewAttachment) -> Result
             Some((_, false)) => {}
         }
     }
-    db::member(mutation.conn, mutation.ctx, item.card.board_id)?;
+    crate::operations::item_member(mutation, item.card.board_id)?;
     crate::operations::precondition(
         &item.card,
         Precondition {
@@ -417,7 +435,7 @@ pub(crate) fn add(mutation: &mut db::Mutation<'_>, new: NewAttachment) -> Result
         || new.blob.size > new.total_quota_bytes.saturating_sub(total_used)
     {
         return Err(StoreError::Conflict(ConflictReason::StorageFull {
-            used: total_used,
+            used: Some(total_used),
             limit: new.total_quota_bytes,
         }));
     }
@@ -532,7 +550,7 @@ pub(crate) fn delete(
         .owner
         .as_ref()
         .is_some_and(|value| value.id == actor);
-    if !uploader && !owner && !board_admin(mutation.conn, attachment.board_id, actor)? {
+    if !uploader && !owner && !mutation.uses_board_admin(attachment.board_id)? {
         return Err(StoreError::Forbidden(ForbiddenReason::AttachmentRemoval {
             board: attachment.board_id,
         }));
@@ -608,7 +626,7 @@ pub(crate) fn remove_comment_attachments(
     item: &mut ItemDetail,
     comment: CommentId,
 ) -> Result<Vec<Attachment>> {
-    let removed = by_comments(mutation.conn, &[comment])?
+    let removed = by_comments(mutation.conn, &[comment], None)?
         .remove(&comment)
         .unwrap_or_default();
     let keys = {
@@ -672,17 +690,6 @@ pub(crate) fn remove_comment_attachments(
 fn redacted_attachment(mut attachment: Attachment) -> Attachment {
     attachment.redact_file_metadata();
     attachment
-}
-
-/// Whether `agent` is an admin of `board` (phase 10's role). An admin may
-/// remove any attachment on the board.
-fn board_admin(conn: &Connection, board: board_core::BoardId, agent: AgentId) -> Result<bool> {
-    conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM board_members WHERE board_id=? AND agent_id=? AND role='admin')",
-        params![board.to_string(), agent.to_string()],
-        |row| row.get(0),
-    )
-    .map_err(db::error)
 }
 
 pub(crate) fn subtract_item_quota(

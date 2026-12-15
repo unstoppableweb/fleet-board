@@ -11,6 +11,8 @@ mod catalog;
 mod cursor;
 pub(crate) mod stream;
 
+#[cfg(feature = "test-support")]
+pub use stream::ManualHeartbeat;
 pub use stream::StreamTiming;
 mod time;
 
@@ -93,11 +95,12 @@ pub(crate) fn redact_error(mut error: ErrorData) -> ErrorData {
     error
 }
 
-/// An unknown event name: `-32023` with `data.kind: "event"`.
-fn unknown_event(name: &str) -> ErrorData {
+/// An unknown event name: `-32023` with `data.kind: "event"`. The message
+/// does not repeat the name the client sent.
+fn unknown_event() -> ErrorData {
     ErrorData::new(
         ErrorCode(code::NOT_FOUND),
-        format!("unknown event type: {}", crate::result::redact_text(name)),
+        "unknown event type",
         Some(json!({ "kind": "event" })),
     )
 }
@@ -195,7 +198,8 @@ pub(crate) struct Request {
 
 impl Request {
     pub(crate) fn parse(params: Option<Value>) -> Result<Self, ErrorData> {
-        let params = params.unwrap_or(Value::Null);
+        // Omitted params are read as an empty object.
+        let params = params.unwrap_or_else(|| json!({}));
         let schema = schema_for::<PollParams>();
         if params.is_object()
             && let Some(field) = absent_required(&params, schema.as_value(), "")
@@ -206,8 +210,8 @@ impl Request {
             let field = schema_path(error.path(), schema.as_value());
             malformed(field.as_deref())
         })?;
-        let parsed = Subscription::parse(&params.name, params.arguments)?
-            .ok_or_else(|| unknown_event(&params.name))?;
+        let parsed =
+            Subscription::parse(&params.name, params.arguments)?.ok_or_else(unknown_event)?;
         let limit = match params.max_events {
             None => DEFAULT_MAX_EVENTS,
             Some(0) => return Err(invalid("maxEvents must be at least 1")),
@@ -496,6 +500,13 @@ pub(crate) async fn read_page<B: Backend>(
     let full = |count: usize| count >= usize::try_from(limit).unwrap_or(usize::MAX);
     match &request.parsed.subscription {
         Subscription::Board(filter) => {
+            // A head read before the scan: where an open gap ends when its
+            // continuation finds no event up to the end of the log.
+            let before = if cursor.gap_open() {
+                Some(board_head(backend, bound).await?)
+            } else {
+                None
+            };
             let batch = read_as::<_, EventsAfterMethod>(
                 backend,
                 EventsAfterParams {
@@ -524,6 +535,33 @@ pub(crate) async fn read_page<B: Backend>(
                 }
                 Err(error) => return Err(error),
             };
+            if batch.snapshot_required == Some(true) {
+                if batch.has_more == Some(true) {
+                    // The continuation can fall back to the last delivered
+                    // position, before the withheld event: the gap stays
+                    // open until a later page delivers an event.
+                    return Ok(Page {
+                        has_more: true,
+                        gaps: vec![(0, cursor.in_gap(batch.cursor))],
+                        next: cursor.in_gap(batch.cursor),
+                        ..gap(cursor, batch.cursor)
+                    });
+                }
+                // The scan reached the end of the log. Its cursor stays at the
+                // last delivered position, before the withheld event, so the
+                // gap ends at a head read after the scan.
+                return Ok(gap(cursor, board_head(backend, bound).await?));
+            }
+            if batch.events.is_empty()
+                && let Some(before) = before
+            {
+                let has_more = batch.has_more == Some(true);
+                let mut page = Collect::new(cursor).page(before, has_more);
+                if has_more {
+                    page.next = cursor.in_gap(batch.cursor);
+                }
+                return Ok(page);
+            }
             let mut page = Collect::new(cursor);
             for envelope in &batch.events {
                 if floor.is_some_and(|floor| envelope.at.millis() < floor) {
@@ -535,7 +573,10 @@ pub(crate) async fn read_page<B: Backend>(
                     page.push(board_occurrence(name, envelope, &after), envelope.cursor);
                 }
             }
-            Ok(page.page(batch.cursor, full(batch.events.len())))
+            Ok(page.page(
+                batch.cursor,
+                batch.has_more.unwrap_or_else(|| full(batch.events.len())),
+            ))
         }
         Subscription::Inbox(filter) => {
             let agent = opened

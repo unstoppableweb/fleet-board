@@ -7,8 +7,11 @@
 // providers' helpers; the palette itself (`Palette.tsx`) is a lazy chunk.
 import type { ApiClient } from "../api/client";
 import { TITLE_SEARCH_FEATURE, type ItemCard, type ItemKind, type PageToken } from "../api/types";
+import { setHash } from "../egress";
+import { boardHash, UNIFIED_HASH } from "../route";
+import { redactText } from "../safeLinks";
 import { cardText, matchCard } from "./cards";
-import { fuzzy, prepare, type Span } from "./fuzzy";
+import { fuzzy, matchPrepared, prepare, type FuzzyQuery, type Span } from "./fuzzy";
 
 /** One row of the palette. */
 export interface PaletteResult {
@@ -21,12 +24,16 @@ export interface PaletteResult {
   detail?: string;
   /** Higher first within the provider's group. */
   score: number;
+  /** Promotes this row to the top while the highlight has not moved (exact board slug). */
+  pinFirst?: boolean;
   /** What Enter or a click does; the palette closes first. */
   run: () => void;
 }
 
 export interface PaletteProvider {
   id: string;
+  /** Optional group heading shown above this provider's rows (for example, "Boards"). */
+  label?: string;
   /**
    * Asked with the query (never blank); a promise for the daemon's answers.
    * The signal aborts when the query changes or the palette closes.
@@ -37,12 +44,15 @@ export interface PaletteProvider {
    * others answer at once, and this group joins the list when it answers.
    */
   debounceMs?: number;
+  /** Runs after every other provider has settled, joining the list once. */
+  afterSettled?: boolean;
 }
 
 /** The helpers the palette's chunk hands the views to build their providers. */
 export interface PaletteKit {
   loadedCards: typeof loadedCards;
   titleSearch: typeof titleSearch;
+  boards: typeof boards;
 }
 
 /** Most results one card provider gives. */
@@ -66,10 +76,100 @@ export interface KnownCard {
   open: () => void;
 }
 
-/** The loaded cards' provider: fuzzy on the client, best first. */
-export function loadedCards(id: string, cards: () => Iterable<KnownCard>): PaletteProvider {
+/** Matches a prepared query against a board's redacted name and slug. */
+export function matchBoard(query: FuzzyQuery, name: string, slug?: string): { score: number; spans: Span[] } | null {
+  const byName = matchPrepared(query, name);
+  const bySlug = slug === undefined ? null : matchPrepared(query, slug);
+  if (byName === null && bySlug === null) return null;
+  return { score: Math.max(byName?.score ?? -Infinity, bySlug?.score ?? -Infinity), spans: byName?.spans ?? [] };
+}
+
+const BOARD_LIST_PAGES = 20;
+
+type BoardEntry = { id: string; slug: string; name: string };
+
+async function fetchBoardEntries(client: Pick<ApiClient, "rpc">, signal?: AbortSignal): Promise<BoardEntry[]> {
+  const entries: BoardEntry[] = [];
+  let after: PageToken | undefined;
+  for (let page = 0; page < BOARD_LIST_PAGES; page += 1) {
+    signal?.throwIfAborted();
+    const result = await client.rpc("list_boards", { limit: 500, after }, signal);
+    for (const { id, slug, name } of result.items) entries.push({ id, slug, name });
+    if (!result.next) break;
+    after = result.next;
+  }
+  return entries;
+}
+
+/**
+ * Boards returned by `list_boards`, plus Unified (`#/unified`), matched fuzzily
+ * by name and slug. Loaded once when first needed and cached on success for the
+ * palette's life.
+ */
+export function boards(id: string, client: Pick<ApiClient, "rpc">, signal?: AbortSignal): PaletteProvider {
+  let cached: readonly BoardEntry[] | undefined;
+  let ready: Promise<readonly BoardEntry[] | null> | undefined;
+  const load = (): Promise<readonly BoardEntry[] | null> => {
+    if (ready !== undefined) return ready;
+    const pending = fetchBoardEntries(client, signal).then(
+      (list) => (cached = list),
+      () => {
+        if (ready === pending) ready = undefined;
+        return null;
+      },
+    );
+    ready = pending;
+    return pending;
+  };
+  const match = (query: string, list: readonly BoardEntry[] | null): PaletteResult[] => {
+    const prepared = prepare(query);
+    if (prepared === null) return [];
+    const results: PaletteResult[] = [];
+    if (list !== null) {
+      const exactSlug = query.trim().toLowerCase();
+      for (const board of list) {
+        const name = redactText(board.name);
+        const found = matchBoard(prepared, name, board.slug);
+        if (found === null) continue;
+        const exact = board.slug.toLowerCase() === exactSlug;
+        results.push({
+          id: `board:${board.id}`,
+          label: name,
+          spans: found.spans,
+          detail: name === board.slug ? "Board" : `Board · ${board.slug}`,
+          score: found.score,
+          ...(exact ? { pinFirst: true } : {}),
+          run: () => setHash(boardHash(board.slug, "task")),
+        });
+      }
+    }
+    results.sort((a, b) => Number(b.pinFirst === true) - Number(a.pinFirst === true) || b.score - a.score);
+    const unified = matchBoard(prepared, "Unified");
+    if (unified === null) return results.slice(0, PROVIDER_LIMIT);
+    return [
+      ...results.slice(0, PROVIDER_LIMIT - 1),
+      { id: "board:unified", label: "Unified", spans: unified.spans, detail: "View · All boards", score: -1, run: () => setHash(UNIFIED_HASH) },
+    ];
+  };
+  let latest = 0;
   return {
     id,
+    label: "Boards",
+    afterSettled: true,
+    search: (query, querySignal) => {
+      latest += 1;
+      const mine = latest;
+      if (cached !== undefined) return match(query, cached);
+      return load().then((list) => (mine !== latest || querySignal?.aborted === true ? [] : match(query, list)));
+    },
+  };
+}
+
+/** The loaded cards' provider: fuzzy on the client, best first. */
+export function loadedCards(id: string, cards: () => Iterable<KnownCard>, kind?: ItemKind): PaletteProvider {
+  return {
+    id,
+    label: kind === "project" ? "Projects" : "Tasks",
     search: (query) => {
       const prepared = prepare(query);
       if (prepared === null) return [];
@@ -119,6 +219,7 @@ export function titleSearch(
   };
   return {
     id,
+    label: options.kind === "project" ? "Other projects" : "Other tasks",
     debounceMs: 150,
     search: async (query, signal) => {
       const title = query.trim().slice(0, 256);

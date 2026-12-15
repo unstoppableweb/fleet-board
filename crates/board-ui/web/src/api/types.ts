@@ -1286,7 +1286,7 @@ export type ItemChange =
    * A wait set (`from` absent, or the previous wait on a re-ask) or cleared
    * (`to` absent; `comment` is the answering comment on an auto-clear).
    */
-  | { field: "waiting_on"; from?: WaitingSnapshot; to?: WaitingSnapshot; comment?: string; answers?: ResolvedWaitAnswer[] }
+  | { field: "waiting_on"; from?: WaitingSnapshot; to?: WaitingSnapshot; comment?: string; answers?: ResolvedWaitAnswer[]; targetExpired?: boolean }
   /** Fields set (`from` absent for a new key) or unset (with the value they had). */
   | { field: "fields"; set?: Record<string, FieldValueChange>; unset?: Record<string, string> }
   /** A subscription added (`from` absent), changed, or removed (`to` absent). */
@@ -1320,6 +1320,7 @@ export interface WaitingSnapshot {
 
 /** The manifest feature behind waiting on someone (card fields, `set_waiting`, `clear_waiting`, `find_items.waiting_on`). */
 export const WAITING_FEATURE = "item.waiting";
+export const WAITING_ORDER_FEATURE = "query.waiting_order";
 
 /** A waiting question's limit in bytes (UTF-8, after trimming), as the daemon enforces it. */
 export const MAX_WAITING_QUESTION = 2048;
@@ -1377,6 +1378,8 @@ export interface Methods {
   list_items: { params: ListItemsParams; result: Paged<ItemCard> };
   /** Items across every board, ordered by `(board_id, number)`. */
   find_items: { params: FindItemsParams; result: Paged<ItemCard> };
+  /** Cards matching a filter across boards, in one order (manifest feature `query`); the web UI reads only waits with it. */
+  query_items: { params: { all_boards: true; kind: ItemKind; filter: string; order: string; limit?: number; after?: PageToken }; result: Paged<ItemCard> };
   /** One category's tasks across boards (all when `boards` is omitted), in the unified order; `limit` 1 to 200, default 50. */
   get_unified_column: {
     params: { category: Exclude<StatusCategory, "unknown">; boards?: string[]; limit?: number; after?: PageToken };
@@ -1413,20 +1416,20 @@ export interface Methods {
    */
   answer_wait: { params: { item: string; wait?: WaitId; answers: WaitAnswer[]; if_version?: number }; result: AnswerWaitWritten };
   /** Clears the wait; no change when the item is not waiting. */
-  clear_waiting: { params: { item: string; if_version?: number; if_owner?: IfOwner }; result: ItemWritten };
+  clear_waiting: { params: { item: string; wait?: string; if_version?: number; if_owner?: IfOwner }; result: ItemWritten };
   set_subscription_level: { params: { item: string; agent?: string; level: SubscriptionLevel; if_version?: number; if_owner?: IfOwner }; result: ItemWritten };
   remove_subscribers: { params: { item: string; agents: string[]; if_version?: number }; result: ItemWritten };
-  /** The item's events in sequence order (oldest first), paged forward. */
-  item_history: { params: { item: string; limit?: number; after?: PageToken; since?: Cursor | Timestamp }; result: Paged<EventEnvelope> };
+  /** The item's events in sequence order (oldest first, or newest first with `newest_first`, feature `list.newest_first`). */
+  item_history: { params: { item: string; limit?: number; after?: PageToken; since?: Cursor | Timestamp; newest_first?: boolean }; result: Paged<EventEnvelope> };
   /** Item-scoped events of a board, project or item, newest first (manifest feature `activity`). */
   activity: { params: ActivityParams; result: Paged<EventEnvelope> };
   get_description_revision: { params: { item: string; revision: number }; result: DescriptionRevisionResult };
   /** Removes every stored revision but the current text; logged as an event. */
   purge_description_revisions: { params: { item: string }; result: { purged?: number; cursor: Cursor; replayed?: boolean } };
-  /** Comments in creation order (oldest first), paged forward. */
-  list_comments: { params: { item: string; limit?: number; after?: PageToken }; result: Paged<Comment> };
+  /** Comments in creation order (oldest first, or newest first with `newest_first`, feature `list.newest_first`). */
+  list_comments: { params: { item: string; limit?: number; after?: PageToken; newest_first?: boolean }; result: Paged<Comment> };
   /** `reply_to` (manifest feature `comment.threads`) names a root comment of the same item; a reply to a reply is `invalid_request`. */
-  add_comment: { params: { item: string; body: string; kind?: "comment" | "progress"; reply_to?: string }; result: CommentWritten };
+  add_comment: { params: { item: string; body: string; kind?: "comment" | "progress"; reply_to?: string; if_version?: number }; result: CommentWritten };
   /** One thread's replies in creation order, paged forward (`comment.threads`). */
   list_thread: { params: { root: string; limit?: number; after?: PageToken }; result: Paged<Comment> };
   /** Resolves a thread, optionally with a reply of it as the answer; a resolved thread stays as it is (`comment.threads`). */
@@ -1511,7 +1514,7 @@ export interface Methods {
   };
   inbox_counts: { params: Record<string, never>; result: InboxCounts };
   inbox_after: { params: { after: Cursor; limit: number }; result: { events: InboxEventEnvelope[]; cursor: Cursor } };
-  events_after: { params: { after: Cursor; boards: BoardId[]; limit: number; budgeted: true }; result: { events: EventEnvelope[]; cursor: Cursor } };
+  events_after: { params: { after: Cursor; boards: BoardId[]; limit: number; budgeted: true }; result: { events: EventEnvelope[]; cursor: Cursor; has_more?: boolean; snapshot_required?: boolean } };
   /** With `comment` absent: the item's own attachments and its comments', ordered by id (upload order). */
   list_attachments: { params: { item: string; comment?: CommentId; limit?: number; after?: PageToken }; result: Paged<Attachment> };
   get_attachment: { params: { attachment: AttachmentId }; result: { attachment: Attachment; cursor: Cursor } };
@@ -1594,4 +1597,9 @@ export function cursorSeq(cursor: Cursor): number {
   const parts = cursor.split(".");
   const seq = Number(parts[1]);
   return Number.isSafeInteger(seq) && seq >= 0 ? seq : 0;
+}
+
+/** Private scan cursors reserve the high bit outside the durable SQLite sequence. */
+export function isPrivateCursor(cursor: Cursor): boolean {
+  return Number(cursor.split(".")[1]) >= 2 ** 63;
 }

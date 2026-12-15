@@ -1,4 +1,8 @@
 //! Delivery contract cases: no subprocesses or network.
+//!
+//! A batch that a backend cannot read, or whose records it cannot write, is
+//! specific to the backend, so the shared maintenance cases cover sound
+//! batches only; each backend tests that rule with its own damage.
 use super::{CaseResult, context_as};
 use crate::{DeliveryOutcome, SendMessage, Store, WriteCtx};
 use board_core::{
@@ -1073,7 +1077,13 @@ pub async fn delivery_probe_claim_race_contract(store: Arc<dyn Store>) -> CaseRe
             &admin(2),
             id,
             AgentPatch {
-                delivery_channels: Some(vec![channel(), channel(), channel()]),
+                delivery_channels: Some(vec![
+                    channel(),
+                    channel(),
+                    channel(),
+                    channel(),
+                    channel(),
+                ]),
                 ..AgentPatch::default()
             },
         )
@@ -1082,12 +1092,12 @@ pub async fn delivery_probe_claim_race_contract(store: Arc<dyn Store>) -> CaseRe
         .get_agent(&AgentLookup::Id(id))
         .await?
         .delivery_channels;
-    assert_eq!(channels.len(), 3);
+    assert_eq!(channels.len(), 5);
     for round in 0..3 {
         let now = 10 + round * 10;
         send(store.as_ref(), &at(&owner, now)).await?;
         let mut claimed = std::collections::BTreeSet::new();
-        for _ in 0..3 {
+        for _ in 0..5 {
             let batch = store
                 .claim_delivery(Timestamp(now), &crate::ChannelExclusion::new())
                 .await?
@@ -1097,7 +1107,7 @@ pub async fn delivery_probe_claim_race_contract(store: Arc<dyn Store>) -> CaseRe
                 .finish_delivery(&batch, DeliveryOutcome::Dead, Timestamp(now + 1))
                 .await?;
         }
-        assert_eq!(claimed.len(), 3);
+        assert_eq!(claimed.len(), 5);
     }
     let due = store
         .get_agent(&AgentLookup::Id(id))
@@ -1106,7 +1116,7 @@ pub async fn delivery_probe_claim_race_contract(store: Arc<dyn Store>) -> CaseRe
         .iter()
         .map(|channel| channel.next_probe_at)
         .collect::<Vec<_>>();
-    assert_eq!(due.len(), 3);
+    assert_eq!(due.len(), 5);
     assert!(due.iter().all(Option::is_some));
     let now = due[0]
         .ok_or_else(|| crate::StoreError::Internal("degraded channel has no probe time".into()))?
@@ -1114,16 +1124,18 @@ pub async fn delivery_probe_claim_race_contract(store: Arc<dyn Store>) -> CaseRe
     let mut claimers = tokio::task::JoinSet::new();
     for _ in 0..8 {
         let store = Arc::clone(&store);
-        claimers.spawn(async move { store.claim_channel_probes(Timestamp(now), None, 3).await });
+        claimers.spawn(async move { store.claim_channel_probes(Timestamp(now), None, 2).await });
     }
     let mut claimed = std::collections::BTreeMap::<String, u32>::new();
     while let Some(result) = claimers.join_next().await {
         let probes = result.map_err(|error| crate::StoreError::Internal(error.to_string()))??;
+        // More channels are due than one caller asked for: no caller gets more.
+        assert!(probes.len() <= 2);
         for probe in probes {
             *claimed.entry(probe.channel.id).or_default() += 1;
         }
     }
-    assert_eq!(claimed.len(), 3);
+    assert_eq!(claimed.len(), 5);
     assert!(claimed.values().all(|count| *count == 1));
     Ok(())
 }
@@ -1427,6 +1439,24 @@ pub async fn delivery_batch_cap_contract(store: Arc<dyn Store>) -> CaseResult {
         first.payload.unread, 150,
         "the payload still counts everything"
     );
+    let stored = store
+        .delivery_batch(&first.channel.id, &first.key)
+        .await?
+        .ok_or_else(|| crate::StoreError::Internal("claimed batch missing".into()))?;
+    assert_eq!(stored.channel.id, first.channel.id);
+    assert_eq!(stored.key, first.key);
+    assert!(
+        store
+            .delivery_batch("chn_other", &first.key)
+            .await?
+            .is_none()
+    );
+    assert!(
+        store
+            .delivery_batch(&first.channel.id, "batch_other")
+            .await?
+            .is_none()
+    );
     store
         .finish_delivery(&first, DeliveryOutcome::Delivered, Timestamp(4))
         .await?;
@@ -1489,6 +1519,62 @@ async fn reclaim_notices(
             )
         })
         .collect())
+}
+
+/// One maintenance pass reclaims the expired batches of two agents: each gets
+/// its own notice and its own channel error, and each batch is claimable again.
+pub async fn delivery_one_pass_reclaims_two_expired_batches(store: Arc<dyn Store>) -> CaseResult {
+    use board_core::{DeliveryFailureReason, InboxEventBody};
+
+    let store = store.as_ref();
+    let excluded = crate::ChannelExclusion::new();
+    let mut owners = Vec::new();
+    for (name, now) in [("reclaim-pass-first", 1), ("reclaim-pass-second", 2)] {
+        let owner = context_as(store, name, now).await?;
+        let id = owner.actor.id().ok_or(crate::StoreError::Unauthorized)?;
+        store
+            .update_agent(
+                &admin(now),
+                id,
+                AgentPatch {
+                    delivery_channels: Some(vec![channel()]),
+                    ..AgentPatch::default()
+                },
+            )
+            .await?;
+        let ids = send_ids(store, &at(&owner, 3)).await?;
+        let batch = store
+            .claim_delivery(Timestamp(3), &excluded)
+            .await?
+            .ok_or_else(|| crate::StoreError::Internal("a queued batch is claimable".into()))?;
+        assert_eq!(batch.payload.message_ids, ids);
+        owners.push((id, batch));
+    }
+    store.maintain_deliveries(Timestamp(90_007)).await?;
+    for (id, batch) in &owners {
+        assert_eq!(
+            reclaim_notices(store, *id).await?,
+            [InboxEventBody::DeliveryMaybeStarted {
+                channel: batch.channel.id.clone(),
+                batch: batch.key.clone(),
+                attempt: batch.attempt,
+                message_ids: batch.payload.message_ids.clone(),
+            }]
+        );
+        let error = channel_for(store, batch.agent.id).await?.last_error;
+        assert_eq!(
+            error.map(|failure| failure.reason),
+            Some(DeliveryFailureReason::MaybeStarted)
+        );
+    }
+    for _ in &owners {
+        let retry = store
+            .claim_delivery(Timestamp(90_007), &excluded)
+            .await?
+            .ok_or_else(|| crate::StoreError::Internal("a reclaimed batch is claimable".into()))?;
+        assert_eq!(retry.attempt, 2);
+    }
+    Ok(())
 }
 
 /// Each reclaimed attempt writes one private notice and updates only a changed
