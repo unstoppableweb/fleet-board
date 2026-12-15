@@ -1463,9 +1463,12 @@ impl HttpBackend {
     ) -> Result<Option<Arc<board_store::ReadWatch>>, ApiError> {
         let actor = self.auth.actor();
         let watch = super::watch_hosted(&self.board, &actor, false, Some(scope));
-        tokio::time::timeout_at(by, watch)
-            .await
-            .map_err(|_| ApiError::unavailable("the read ran out of time", true))?
+        // A timeout polls its future first: a result that came past `by`
+        // is no result.
+        match tokio::time::timeout_at(by, watch).await {
+            Ok(watch) if tokio::time::Instant::now() < by => watch,
+            _ => Err(ApiError::unavailable("the read ran out of time", true)),
+        }
     }
 
     /// A typed read through [`Backend::call`].
@@ -1556,13 +1559,22 @@ impl HttpBackend {
                 // A wait point: the reads before it hold none of the reply's
                 // data (a timeout result holds none).
                 self.calls.restart();
-                moves = self.watch_item_moves(moves).await?;
+                if self.hosted
+                    && let Some(hold) = &self.hold
+                {
+                    hold.at_stream_read().await;
+                }
+                // A watch that ended does not cover the events that the
+                // stream holds: the wait opens a new watch and a new stream.
+                if let Some(watch) = &moves {
+                    if !watch.is_open() {
+                        continue 'streams;
+                    }
+                    self.calls.release().visibility.push(Arc::clone(watch));
+                }
                 let next = match moves.clone() {
                     None => stream.next().await,
                     Some(watch) => {
-                        if let Some(hold) = &self.hold {
-                            hold.at_stream_read().await;
-                        }
                         tokio::select! {
                             biased;
                             () = watch.ended() => continue 'streams,

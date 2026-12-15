@@ -8066,13 +8066,23 @@ async fn hosted_mcp_inbox_wait_stream_match_ignores_an_unrelated_move_that_commi
         let about = json!({"recipients":["event-reader"],"body":"about","about":"granted#1"});
         h.fixture_rpc("send_message", about).await?;
         let _ = release.send(());
-        // An unrelated move commits while the second message is ready.
+        // An unrelated move commits after the wait read the first message
+        // and before it checks its watch, while the second message is
+        // buffered.
         tokio::time::timeout(Duration::from_secs(10), buffered).await??;
         let task = json!({"kind":"task","board":"granted","title":"Unrelated"});
         let other = h.fixture_rpc("create_item", task).await?["result"]["item"]["id"].clone();
         let moved = json!({"item":other,"to_board":"other"});
         h.fixture_rpc("move_item_board", moved).await?;
+        // The ended watch opens a new stream, which the wait reads before
+        // it takes the second message: it does not take that message from
+        // the stream that the move ended the watch of.
+        let (reopened, release_reopened) = gate.hold_next_stream_read();
         let _ = release_buffered.send(());
+        tokio::time::timeout(Duration::from_secs(10), reopened)
+            .await
+            .map_err(|_| "the wait took the buffered message and did not reopen its stream")??;
+        let _ = release_reopened.send(());
         TestResult::Ok(())
     };
     let (reply, ()) = tokio::try_join!(h.mcp(true, Some(&token), &wait), changing)?;
