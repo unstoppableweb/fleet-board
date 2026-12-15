@@ -787,6 +787,7 @@ pub(in crate::store) fn clear_waiting(
         member(m, t.card.board_id, "item")?;
     }
     let active_rows = active_for_item(&mut m.c, id)?;
+    let require_force = matches!(mode, WaitMode::Multiple) || active_rows.len() > 1;
 
     let target = if let Some(wid) = clear.wait {
         let matched = active_rows.into_iter().find(|w| {
@@ -836,12 +837,7 @@ pub(in crate::store) fn clear_waiting(
     let actor_id = m.ctx.actor.id();
     let is_recipient = actor_id == Some(target.agent_id);
     let is_asker = target.asker_id.is_some() && actor_id == target.asker_id;
-    if matches!(mode, WaitMode::Multiple)
-        && !is_recipient
-        && !is_asker
-        && !is_local_admin
-        && !clear.force
-    {
+    if require_force && !is_recipient && !is_asker && !is_local_admin && !clear.force {
         return Err(StoreError::Forbidden(
             ForbiddenReason::WaitClearRequiresForce {
                 wait_id: target.wait_id,
