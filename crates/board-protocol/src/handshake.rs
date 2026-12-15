@@ -250,8 +250,8 @@ pub mod feature {
     /// snapshots, and sends one `waiting_on` notice to its asker.
     /// `set_waiting` and `reactivate_wait` refuse an expired target.
     pub const WAIT_TARGET_EXPIRED: &str = "wait.target_expired";
-    /// Items hold up to one active wait per `(recipient, asker)` pair on both
-    /// tasks and projects, with structured waits on projects, `ItemCard.waits`,
+    /// Each task or project holds at most one active wait per recipient.
+    /// Includes structured waits on projects, `ItemCard.waits`,
     /// `ItemDetail.active_waits`, `WaitRead.waits`, `Topic::WaitRequested`,
     /// `ItemSort::Waiting`, deliberate third-party clear with `force: true`,
     /// and `AddCommentParams.clear_wait`.

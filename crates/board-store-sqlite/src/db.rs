@@ -58,8 +58,11 @@ pub(crate) const WIKI_SCHEMA_VERSION: u32 = 44;
 /// Migration 0045 records the caller session reported through `Board-Session` on events.
 pub(crate) const CLIENT_SESSION_SCHEMA_VERSION: u32 = 45;
 
+/// Migration 0046 adds the `item_waits` table for multiple active waits per item.
+pub(crate) const ITEM_WAITS_SCHEMA_VERSION: u32 = 46;
+
 /// Latest SQLite schema version understood by this backend.
-pub(crate) const CURRENT_SCHEMA_VERSION: u32 = CLIENT_SESSION_SCHEMA_VERSION;
+pub(crate) const CURRENT_SCHEMA_VERSION: u32 = ITEM_WAITS_SCHEMA_VERSION;
 
 /// The message the `0026` triggers raise when a write would make a board's
 /// current slug another board's alias.
@@ -1029,6 +1032,13 @@ fn apply_latest_migrations(conn: &Connection, from: u32) -> Result<()> {
         conn.pragma_update(None, "user_version", CLIENT_SESSION_SCHEMA_VERSION)
             .map_err(error)?;
     }
+    if from < ITEM_WAITS_SCHEMA_VERSION {
+        conn.execute_batch(include_str!("../migrations/0046_item_waits.sql"))
+            .map_err(error)?;
+        crate::waits::backfill_item_waits(conn)?;
+        conn.pragma_update(None, "user_version", ITEM_WAITS_SCHEMA_VERSION)
+            .map_err(error)?;
+    }
     Ok(())
 }
 
@@ -1329,6 +1339,7 @@ pub(crate) fn save_item(
     stored_detail.dependencies.clear();
     stored_detail.dependents.clear();
     stored_detail.relations = board_core::ItemRelations::default();
+    stored_detail.active_waits.clear();
     let detail_data = encode(&stored_detail)?;
     let prior_subscribers = item_subscribers(conn, c.id)?;
     let prior_levels = prior_subscribers
