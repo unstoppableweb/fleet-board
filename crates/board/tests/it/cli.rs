@@ -240,6 +240,19 @@ impl Board {
         self.json(&["board", "create", "web"])
     }
 
+    fn check_stdout_logs(&self, value: &str) -> Result<()> {
+        for entry in fs::read_dir(self.home.path())? {
+            let entry = entry?;
+            if entry.file_name().to_string_lossy().ends_with("-stdout.log") {
+                assert!(
+                    !fs::read_to_string(entry.path())?.contains(value),
+                    "unexpected credential in stdout capture"
+                );
+            }
+        }
+        Ok(())
+    }
+
     fn bootstraps_test_identity(&self, args: &[&str]) -> bool {
         args.starts_with(&["agent", "register", "test"])
             && !self.home.path().join("agents/test.token").exists()
@@ -275,6 +288,20 @@ fn with_local_admin_flag(args: &[&str]) -> Vec<String> {
         args.push("--admin".to_owned());
     }
     args
+}
+
+fn web_invocation(command: &Command) -> bool {
+    let mut args = command.get_args();
+    while let Some(arg) = args.next() {
+        match arg.as_encoded_bytes() {
+            b"--home" | b"--as" | b"--board" | b"-b" | b"--idempotency-key" => {
+                args.next();
+            }
+            [b'-', ..] => {}
+            name => return name == b"web",
+        }
+    }
+    false
 }
 
 impl Cli {
@@ -406,9 +433,10 @@ impl Cli {
     ) -> Result<Output> {
         let stdout_path = self.spool_path("stdout");
         let stderr_path = self.spool_path("stderr");
-        let capture = if command
-            .get_args()
-            .any(|arg| arg == "--no-save" || arg == "--print-token")
+        let capture = if web_invocation(&command)
+            || command
+                .get_args()
+                .any(|arg| arg == "--no-save" || arg == "--print-token")
         {
             command.stdout(Stdio::piped());
             StdoutCapture::Stream(Arc::new(AtomicU64::new(0)))
@@ -1255,6 +1283,7 @@ fn daemon_lifecycle_and_web() -> Result<()> {
     // Keep token-bearing stdout inside this assertion; never print credentials.
     let web = board.output(&["web", "--as", "person"], 0)?;
     assert!(String::from_utf8(web.stdout)?.contains("/#token="));
+    board.check_stdout_logs("/#token=")?;
     let restart = board.json(&["daemon", "restart"])?;
     assert_ne!(restart["pid"], start["pid"]);
     assert_eq!(board.json(&["daemon", "stop"])?, json!({}));
@@ -5034,6 +5063,7 @@ fn web_links_require_a_human_and_use_the_resolved_credential() -> Result<()> {
             "web link has wrong credential"
         );
     }
+    board.check_stdout_logs("/#token=")?;
     Ok(())
 }
 
@@ -9732,18 +9762,6 @@ fn list_footers_paste_back_as_the_exact_token() -> Result<()> {
 #[test]
 fn no_save_register_and_rotate_omit_token_files() -> Result<()> {
     let board = Board::new()?;
-    let check_stdout = |value: &str| -> Result<()> {
-        for entry in fs::read_dir(board.home.path())? {
-            let entry = entry?;
-            if entry.file_name().to_string_lossy().ends_with("-stdout.log") {
-                assert!(
-                    !fs::read_to_string(entry.path())?.contains(value),
-                    "unexpected credential in stdout capture"
-                );
-            }
-        }
-        Ok(())
-    };
 
     // Register with --no-save (--json): returns token, omits credential_file,
     // writes no file on disk and prints no token on stderr.
@@ -9759,7 +9777,7 @@ fn no_save_register_and_rotate_omit_token_files() -> Result<()> {
         .context("token missing from register --no-save --json")?
         .to_owned();
     assert!(reg.get("credential_file").is_none());
-    check_stdout(&reg_token)?;
+    board.check_stdout_logs(&reg_token)?;
     assert!(!board.home.path().join("agents/ephem-a.token").exists());
     assert!(
         !String::from_utf8_lossy(&reg_out.stderr).contains(&reg_token),
@@ -9786,7 +9804,7 @@ fn no_save_register_and_rotate_omit_token_files() -> Result<()> {
         .trim()
         .to_owned();
     assert!(text_token.starts_with("bat_"));
-    check_stdout(&text_token)?;
+    board.check_stdout_logs(&text_token)?;
     assert!(!board.home.path().join("agents/ephem-b.token").exists());
     assert!(
         !String::from_utf8_lossy(&text_out.stderr).contains(&text_token),
@@ -9825,7 +9843,7 @@ fn no_save_register_and_rotate_omit_token_files() -> Result<()> {
         .to_owned();
     assert!(rot.get("credential_file").is_none());
     assert!(!token_path.exists(), "rotate --no-save kept old token file");
-    check_stdout(&new_token)?;
+    board.check_stdout_logs(&new_token)?;
     assert!(
         new_token != old_token,
         "rotation must issue a different token"
