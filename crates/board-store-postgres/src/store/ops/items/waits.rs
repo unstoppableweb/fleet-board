@@ -854,9 +854,7 @@ pub(in crate::store) fn clear_waiting(
 
     let (state, clear_kind, forced, stored_reason) = if clear.force && !is_recipient && !is_asker {
         ("forced", WaitClearKind::Forced, true, reason)
-    } else if is_recipient {
-        ("cleared", WaitClearKind::Cleared, false, None)
-    } else if is_asker {
+    } else if matches!(mode, WaitMode::Multiple) && is_asker && !is_recipient {
         ("withdrawn", WaitClearKind::Withdrawn, false, None)
     } else {
         ("cleared", WaitClearKind::Cleared, false, None)

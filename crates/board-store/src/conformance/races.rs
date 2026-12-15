@@ -2726,27 +2726,27 @@ pub async fn multi_wait_contract(store: Arc<dyn Store>) -> Result {
         multi_select: false,
         recommended: None,
     }];
+    let pre = Precondition::default();
+    let structured = SetWaiting {
+        agent: target_id,
+        question: q("Release sign-off")?,
+        questions: Some(questions),
+    };
     let proj_wait = store
-        .set_waiting(
-            &at(&asker_a, 300),
-            project_id,
-            SetWaiting {
-                agent: target_id,
-                question: q("Release sign-off")?,
-                questions: Some(questions),
-            },
-            Precondition::default(),
-        )
+        .set_waiting(&at(&asker_a, 300), project_id, structured.clone(), pre)
         .await?
         .value
         .wait_id
         .ok_or_else(|| StoreError::Internal("project wait_id missing".into()))?;
     store
-        .clear_waiting(
+        .clear_waiting_with_options(
             &at(&asker_a, 310),
             project_id,
-            Some(proj_wait),
-            Precondition::default(),
+            ClearWaiting {
+                wait: Some(proj_wait),
+                ..Default::default()
+            },
+            pre,
         )
         .await?;
     let ans = |wid| AnswerWait {
@@ -2800,7 +2800,19 @@ pub async fn multi_wait_contract(store: Arc<dyn Store>) -> Result {
     assert_eq!(done_view.state, WaitState::Answered);
     assert_eq!(done_view.clear_kind, Some(WaitClearKind::Answered));
 
-    let pre = Precondition::default();
+    let late = store
+        .set_waiting(&at(&asker_a, 331), project_id, structured, pre)
+        .await?
+        .value
+        .wait_id
+        .ok_or_else(|| StoreError::Internal("project wait_id missing".into()))?;
+    store
+        .clear_waiting(&at(&asker_a, 332), project_id, Some(late), pre)
+        .await?;
+    let reply = store
+        .answer_wait(&at(&target, 333), project_id, ans(late), pre)
+        .await?;
+    assert!(reply.value.comment.structured.is_some());
     let ask = SetWaiting {
         agent: target_id,
         question: q("Ready?")?,
