@@ -824,7 +824,7 @@ fn key_columns(order: QueryOrder, driver: Option<&Driver>) -> Option<Vec<KeyColu
                 ]);
             }
             Some(Driver::Waits(_)) => ("small.wait_since", d),
-            _ => ("items.waiting_since", d),
+            _ => return None,
         },
     };
     let desc = direction == Direction::Desc;
@@ -2179,6 +2179,9 @@ fn small_set(
 ) -> Result<Option<Driver>> {
     let fitting = Driver::candidates(query)
         .into_iter()
+        .filter(|driver| {
+            !query.order.needs_waiting_on() || implied_term(query, Some(driver)).is_some()
+        })
         .filter(|driver| small_set_fits(query, driver));
     for driver in fitting.take(board_core::limits::QUERY_SMALL_SET_PROBES) {
         deadline.check(Step::SmallSetProbe, conn)?;

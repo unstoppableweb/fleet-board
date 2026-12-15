@@ -2372,10 +2372,13 @@ pub async fn waiting_on_contract(store: Arc<dyn Store>) -> CaseResult {
     );
     assert!(matches!(
         store
-            .clear_waiting(
+            .clear_waiting_with_options(
                 &asker,
                 item.id,
-                Some(second_wait_id),
+                crate::ClearWaiting {
+                    wait: Some(second_wait_id),
+                    ..crate::ClearWaiting::default()
+                },
                 Precondition::default()
             )
             .await,
@@ -2835,40 +2838,75 @@ pub async fn waiting_on_contract(store: Arc<dyn Store>) -> CaseResult {
             Precondition::default(),
         )
         .await?;
+    let mut query = crate::FindItemsQuery::from_search(crate::ItemSearch {
+        waiting_on: Some(target_id),
+        ..crate::ItemSearch::default()
+    });
+    query.sort = board_core::ItemSort::Waiting;
     let ordered = store
-        .find_items(
-            crate::FindItemsQuery {
-                sort: board_core::ItemSort::Waiting,
-                ..crate::FindItemsQuery::from_search(crate::ItemSearch {
-                    waiting_on: Some(target_id),
-                    ..crate::ItemSearch::default()
-                })
-            },
-            PageRequest {
-                limit: 1,
-                after: None,
-            },
-        )
+        .find_items(query.clone(), PageRequest::new(Some(1), None)?)
         .await?;
     assert_eq!(ordered.items.len(), 1);
     assert_eq!(ordered.items[0].id, project.id);
     let page2 = store
-        .find_items(
-            crate::FindItemsQuery {
-                sort: board_core::ItemSort::Waiting,
-                ..crate::FindItemsQuery::from_search(crate::ItemSearch {
-                    waiting_on: Some(target_id),
-                    ..crate::ItemSearch::default()
-                })
-            },
-            PageRequest {
-                limit: 1,
-                after: ordered.next,
-            },
-        )
+        .find_items(query.clone(), PageRequest::new(Some(1), ordered.next)?)
         .await?;
     assert_eq!(page2.items.len(), 1);
     assert_eq!(page2.items[0].id, item.id);
+    let activity = page2.items[0]
+        .owner_active_at
+        .ok_or_else(|| StoreError::Internal("missing activity".into()))?;
+    let page = PageRequest::new(None, None)?;
+    query.active_before = Some(activity);
+    assert_eq!(
+        store.find_items(query.clone(), page.clone()).await?.items,
+        []
+    );
+    query.active_before = Some(Timestamp(activity.0 + 1));
+    assert_eq!(store.find_items(query, page).await?.items, page2.items);
+
+    let pre = Precondition::default();
+    store
+        .clear_waiting(&owner, item.id, Some(w1_new), pre)
+        .await?;
+    let ask = board_core::SetWaiting {
+        agent: target_id,
+        question: next_question,
+        questions: None,
+    };
+    for actor in [
+        ActorRef::LocalAdmin,
+        ActorRef::LocalAdminOnBehalfOf {
+            agent: owner
+                .actor
+                .as_agent()
+                .cloned()
+                .ok_or(StoreError::Unauthorized)?,
+        },
+    ] {
+        store.set_waiting(&asker, item.id, ask.clone(), pre).await?;
+        let admin = WriteCtx {
+            actor,
+            ..owner.clone()
+        };
+        let cleared = store
+            .clear_waiting_with_options(&admin, item.id, crate::ClearWaiting::default(), pre)
+            .await?;
+        assert_eq!(cleared.value.waits, []);
+    }
+    let extra = board_core::SetWaiting {
+        agent: replacement_target_id,
+        ..ask.clone()
+    };
+    store
+        .set_waiting_with_replace(&asker, project.id, extra, None, pre)
+        .await?;
+    assert!(matches!(
+        store.set_waiting(&asker, project.id, ask, pre).await,
+        Err(StoreError::Conflict(ConflictReason::AmbiguousWait {
+            count: 2
+        }))
+    ));
     Ok(())
 }
 

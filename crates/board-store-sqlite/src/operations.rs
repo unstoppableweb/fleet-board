@@ -5760,8 +5760,10 @@ impl Store for SqliteStore {
         waiting: SetWaiting,
         pre: Precondition,
     ) -> Result<Written<ItemCard>> {
-        self.set_waiting_with_replace(ctx, id, waiting, None, pre)
-            .await
+        self.write(ctx, move |m| {
+            set_waiting(m, id, waiting, WaitMode::Single, None, pre)
+        })
+        .await
     }
     async fn set_waiting_with_replace(
         &self,
@@ -5771,8 +5773,10 @@ impl Store for SqliteStore {
         replace_wait: Option<WaitId>,
         pre: Precondition,
     ) -> Result<Written<ItemCard>> {
-        self.write(ctx, move |m| set_waiting(m, id, waiting, replace_wait, pre))
-            .await
+        self.write(ctx, move |m| {
+            set_waiting(m, id, waiting, WaitMode::Multiple, replace_wait, pre)
+        })
+        .await
     }
     async fn clear_waiting(
         &self,
@@ -5781,15 +5785,13 @@ impl Store for SqliteStore {
         expected: Option<WaitId>,
         pre: Precondition,
     ) -> Result<Written<ItemCard>> {
-        self.clear_waiting_with_options(
-            ctx,
-            id,
-            board_store::ClearWaiting {
-                wait: expected,
-                ..board_store::ClearWaiting::default()
-            },
-            pre,
-        )
+        let clear = board_store::ClearWaiting {
+            wait: expected,
+            ..board_store::ClearWaiting::default()
+        };
+        self.write(ctx, move |m| {
+            clear_waiting(m, id, &clear, WaitMode::Single, pre)
+        })
         .await
     }
     async fn clear_waiting_with_options(
@@ -5799,8 +5801,10 @@ impl Store for SqliteStore {
         clear: board_store::ClearWaiting,
         pre: Precondition,
     ) -> Result<Written<ItemCard>> {
-        self.write(ctx, move |m| clear_waiting(m, id, &clear, pre))
-            .await
+        self.write(ctx, move |m| {
+            clear_waiting(m, id, &clear, WaitMode::Multiple, pre)
+        })
+        .await
     }
     async fn reactivate_wait(
         &self,
@@ -9057,10 +9061,17 @@ fn check_wait_question_contexts(
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+enum WaitMode {
+    Single,
+    Multiple,
+}
+
 fn set_waiting(
     m: &mut Mutation<'_>,
     id: ItemId,
     waiting: SetWaiting,
+    mode: WaitMode,
     replace_wait: Option<WaitId>,
     pre: Precondition,
 ) -> Result<ItemCard> {
@@ -9075,7 +9086,19 @@ fn set_waiting(
         return Err(StoreError::Invalid("cannot wait on yourself".into()));
     }
     let asker_id = m.ctx.actor.id();
-    let existing = crate::waits::active_for_key(m.conn, id, waiting.agent, asker_id)?;
+    let existing = match mode {
+        WaitMode::Multiple => crate::waits::active_for_key(m.conn, id, waiting.agent, asker_id)?,
+        WaitMode::Single => {
+            let mut rows = crate::waits::active_for_item(m.conn, id)?;
+            rows.retain(|row| row.asker_id == asker_id);
+            if rows.len() > 1 {
+                return Err(StoreError::Conflict(ConflictReason::AmbiguousWait {
+                    count: u64::try_from(rows.len()).map_err(db::invalid)?,
+                }));
+            }
+            rows.pop()
+        }
+    };
     if let Some(expected_wid) = replace_wait
         && existing
             .as_ref()
@@ -9515,13 +9538,17 @@ fn clear_waiting(
     m: &mut Mutation<'_>,
     id: ItemId,
     clear: &board_store::ClearWaiting,
+    mode: WaitMode,
     pre: Precondition,
 ) -> Result<ItemCard> {
     let reason =
         board_core::normalize_wait_clear_reason(clear.reason.as_deref()).map_err(db::invalid)?;
     let mut item: ItemDetail = db::one(m.conn, "items", id, "item")?;
     item.subscribers = db::item_subscribers(m.conn, id)?;
-    item_member(m, item.card.board_id)?;
+    let is_local_admin = m.ctx.actor.is_local_admin();
+    if !is_local_admin {
+        item_member(m, item.card.board_id)?;
+    }
     let active = crate::waits::active_for_item(m.conn, id)?;
 
     let target = if let Some(wid) = clear.wait {
@@ -9573,10 +9600,14 @@ fn clear_waiting(
     };
 
     let actor_id = m.ctx.actor.id();
-    let is_local_admin = m.ctx.actor.is_local_admin() && actor_id.is_none();
     let is_recipient = actor_id == Some(target.agent_id);
     let is_asker = target.asker_id.is_some() && actor_id == target.asker_id;
-    if !is_recipient && !is_asker && !is_local_admin && !clear.force {
+    if matches!(mode, WaitMode::Multiple)
+        && !is_recipient
+        && !is_asker
+        && !is_local_admin
+        && !clear.force
+    {
         return Err(StoreError::Forbidden(
             board_store::ForbiddenReason::WaitClearRequiresForce {
                 wait_id: target.wait_id,

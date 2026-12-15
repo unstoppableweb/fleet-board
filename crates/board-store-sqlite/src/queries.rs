@@ -2842,6 +2842,12 @@ pub(crate) fn find_source(
     } else {
         format!("{card} FROM items i WHERE 1=1")
     };
+    if query.sort == ItemSort::Waiting
+        && let Some(cutoff) = stale
+    {
+        sql.push_str(" AND i.kind='task' AND i.owner IS NOT NULL AND i.owner_active_at<?");
+        values.push(cutoff.0.into());
+    }
     append_find_selector(query, &mut sql, &mut values);
     if let Some(owner_state) = query.owner_state {
         if owner_state_index {
