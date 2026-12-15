@@ -1163,8 +1163,16 @@ pub async fn commit_generation_contract(store: Arc<dyn Store>) -> CaseResult {
     let first = first?;
     // A delete records the generation that includes its own raise.
     let noted = store.redaction_generation();
+    let readers = [store.redaction_settled(), store.redaction_settled()];
     let (deleted, own) = scope(store.delete_comment(&author, first)).await;
     deleted?;
+    for reader in readers {
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(1), reader)
+                .await
+                .is_ok()
+        );
+    }
     let generation = store.redaction_generation();
     assert!(generation.started > noted.started, "the delete starts");
     assert!(generation.settled(), "the delete settles");

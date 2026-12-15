@@ -4362,6 +4362,10 @@ impl Store for SqliteStore {
         self.redaction.read()
     }
 
+    fn redaction_settled(&self) -> tokio::sync::futures::Notified<'_> {
+        self.redaction.settled.notified()
+    }
+
     async fn watch_visibility(
         &self,
         scope: board_store::VisibilityScope,
