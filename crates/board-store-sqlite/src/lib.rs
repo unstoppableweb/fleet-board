@@ -1283,15 +1283,21 @@ fn writer_loop(
         // that end it: one that ended already is marked as ending again.
         let mut pending = Vec::new();
         if let Some(watches) = &fence {
-            let item_readers: std::collections::HashMap<_, _> = revocations
-                .iter()
-                .filter_map(|(_, change)| match change {
-                    ReadRevocation::ItemBoard { board, readers } => {
-                        Some((*board, readers.as_ref()))
-                    }
-                    _ => None,
-                })
-                .collect();
+            // The members of a board, or `None` when any member read of
+            // that board in this batch failed.
+            let mut item_readers = std::collections::HashMap::new();
+            for (_, change) in &revocations {
+                if let ReadRevocation::ItemBoard { board, readers } = change {
+                    item_readers
+                        .entry(*board)
+                        .and_modify(|known| {
+                            if readers.is_none() {
+                                *known = None;
+                            }
+                        })
+                        .or_insert(readers.as_ref());
+                }
+            }
             for (scope, watch) in &watches.0 {
                 if let board_store::VisibilityScope::Hosted {
                     agent,

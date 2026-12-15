@@ -2896,10 +2896,9 @@ generation right before they send:
   cancel waits for it at most 100 ms (`CANCEL_DECISION_RETRY`,
   `crates/board-http/src/mcp.rs`) and then takes effect; at that bound it
   answers the retryable `unavailable` (HTTP 503). A cancel that answers
-  503 took no effect. While the original call is outstanding, the
-  client sends the cancel again after a short backoff. The call registry
-  lets a finished call's request id register again, so the client does not
-  give a new call that id while its cancel has no answer. A cancel reply
+  503 took no effect. A client retries a cancelled or timed-out call only
+  while the original call is outstanding, and sends a new request id for
+  any later call; it never reuses the id of a finished call. A cancel reply
   holds no data and gets no last check. These are the local rules. A hosted cancel takes no lock of its own: its reply gets
   the hosted release decision, and the request guard ends the call under
   that decision, with no await between the decision and the hand-off of the

@@ -46,9 +46,10 @@ hosted change that returns board data gets this check after it commits.
 - An ordinary read, a wait or a poll gets a retryable 503. Send the
   request again.
 - A cancel takes effect only with its HTTP 202. A cancel that gets a
-  retryable 503 took no effect. Send it again only while the original call
-  is outstanding. Do not give a new call the request id of a call whose
-  cancel has no 202.
+  retryable 503 took no effect. A client retries a cancelled or timed-out
+  call only while the original call is outstanding, and sends a new
+  request id for any later call; it never reuses the id of a finished
+  call.
 - A hosted HTTP 401 on a write does not tell you whether the change
   committed. A credential change that was pending at the body read can
   commit after the write runs, and the write may have committed before its
