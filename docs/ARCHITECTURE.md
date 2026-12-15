@@ -434,8 +434,9 @@ history, status changes and notifications are implemented once.
 | `status_category` | both | the current status's category, projected on every card read and emitted card, never stored (§3 "Fields and search") |
 | `owner` | both | optional agent: the one accountable for the item (formerly `assignee`) |
 | `subscribers` | both | set of ≤ 64 agents who follow the item; each chooses `all`, `status` (default) or `none`; the owner is never also a subscriber. `get_item` returns the agent and level for each subscriber |
-| `waiting_on`, `waiting_by`, `waiting_question`, `waiting_since` | both | optional current wait target, asker, readable question rendering (≤ 16 KiB), and timestamp; all are omitted when the wait is clear |
-| `waiting_questions`, `wait_id` | both | optional structured question group of the current wait, and the wait's opaque ID (every new wait has one, see "Wait identity"); both are omitted when the wait is clear |
+| `waiting_on`, `waiting_by`, `waiting_question`, `waiting_since` | both | optional single-wait projection of the oldest active wait (`since ASC, wait_id ASC`): target, asker, readable question rendering (≤ 16 KiB), and timestamp; all are omitted when no wait is active |
+| `waiting_questions`, `wait_id` | both | optional structured question group and opaque ID of the oldest active wait (see "Wait identity" and "Multiple waits"); omitted when no wait is active |
+| `waits`, `active_waits` | both | optional active wait list ordered oldest first (`since ASC, wait_id ASC`, ≤ 32 per item): compact `WaitCardEntry` summaries on `ItemCard.waits` and full `WaitView` records on `ItemDetail.active_waits`; omitted when empty |
 | `priority`, `links` | both | as before |
 | `estimate` | both | optional whole number of points, 0 to 64 (feature `item.estimate`); absent means "not estimated". The number means the same on every board; the board's `estimate_scale` gives its label (Linear's model). `create_item` and `update_item` take it (`null` clears it) and accept a new value only when the board's scale has it (`invalid_request` otherwise, also while the scale is `off`); the store reads the scale in the write transaction, so a concurrent scale change cannot let a refused value through. Clearing is always accepted; `if_version` guards the write like any field. A scale change keeps every stored value, so a value can be off the current scale: readers (CLI, MCP, web) show its points and never fail on it. `move_item` to another board keeps an estimate the target board's scale accepts and clears any other in the move transaction, recording `ItemChange::Estimate { from, to: null }` in the move's changes. The `items.estimate` column (migration `0036`) mirrors the card for the `estimate` filter and order of `query_items` (see "query_items" below). The web UI (feature `item.estimate`) shows the scale as a select in board settings (General, admins), an Estimate row in the item panel's properties (a native select, only while the scale is on; a value off the scale shows as "3 (off the scale)"), the label as plain text on cards, `estimate a → b` in history, and `estimate` in the collapsed feed's field order (shared with the CLI's `--compact`). |
 | `due` | both | optional due date (feature `item.due`): a calendar date `YYYY-MM-DD`, 1970-01-01 to 9999-12-31, with no time and no time zone; absent means "no due date". Every reader sees the same date. "Overdue" (before today) and "due soon" (today to 7 days after it) compare it with the reader's own local date: the web UI uses the browser's zone, the CLI its machine's zone, and the daemon stores no "today" and no board zone (a later overdue notice adds a board zone). A completed item shows no mark (Linear's rule). `create_item` and `update_item` take it (`null` clears it); any valid date is accepted on any board, and anything else is `invalid_request`. `if_version` guards the write like any field, and the change is `ItemChange::Due { from, to }`. A project shows it as its target date (Linear's name). `move_item` to another board keeps it, with no due change in the move. The CLI's `--due` also reads `today`, `tomorrow`, `+3d`, `+2w` and a weekday (the next one) in its machine's zone, and sends only the date. The `items.due` column (migration `0039`) mirrors the card for the later `due` filter and order. The web UI (feature `item.due`) shows a Due date row in the item panel (Target date on a project). Its button opens a lazy picker: a text field for natural input (`fri`, `in 2w`, `dec 3`) and a month grid that works with the keyboard; `Shift D` opens it too. Cards show the short date (`Nov 20`), in the destructive ink when overdue and the warning ink when due soon, with no mark on a completed item. History shows `due a → b` (`target date` on a project), and the collapsed feed names it `due date`, after `estimate` (shared with the CLI's `--compact`). |
@@ -506,29 +507,29 @@ that duplicate's board.
       mentions do.
     - No migration: the setting lives in the settings row, and a row
       without it reads as `all`.
-  - `set_waiting { item, agent, question, questions? }` sets or replaces the
-    current wait; a non-member target is auto-joined with the board's
-    instructions. Structured groups are task-only, enforced by the store,
-    and are validated and rendered into the legacy `question` field so older
-    clients can still read the prompt. Question ids contain 1–64 printable
+  - `set_waiting { item, agent, question, questions? }` sets a wait or
+    replaces the asker's sole wait. On SQLite, another asker's active wait
+    gives `conflict/wait_exists`. PostgreSQL replaces the active wait
+    regardless of the asker. A non-member target joins with the board's
+    instructions. Both stores accept structured groups on tasks. Only
+    SQLite accepts structured groups on projects. The store
+    validates them and renders them into `question` for clients that read
+    plain text. Question ids contain 1–64 printable
     ASCII characters without spaces or control characters. Context URLs
     reject control characters and are stored normalized; attachment contexts
     must name an attachment on the item's own board. Generated headers and
     option labels render as literal text; prompts and descriptions keep
     Markdown.
-    `clear_waiting` clears the wait. A comment by the waited-on agent clears
-    the wait in the same transaction and leaves structured answers absent.
-  - `answer_wait { item, wait, answers, if_version? }` is task-only. It records
+    A comment clears a wait only if exactly one wait on the item targets its author.
+  - `answer_wait { item, wait, answers, if_version? }` on a task or project records
     one structured answer comment and clears the wait in one transaction. It
     resolves option labels into the comment and the asker's `waiting_on` notice. `wait` must
-    be the `wait_id` from the task card; omission is `invalid_request`
+    be the `wait_id` of the selected wait; omission is `invalid_request`
     (the field remains optional in the wire shape for compatibility). It
     rejects submissions for a replaced wait; an unkeyed or differently keyed
     second submit returns `conflict/wait_cleared`, checked before `if_version`.
     A same-key retry returns the original comment, events and cursor.
-  - Structured waits are stored in the existing JSON item card, event,
-    comment and message payloads; the denormalized SQLite wait columns remain
-    unchanged, so no migration is needed. The optional `wait_id`, structured
+  - `item_waits` stores full groups. Cards list previews. Optional `wait_id`, structured
     questions, comment answers and notice `answers` fields keep protocol 4
     additive.
   - **Wait identity** (feature `wait.identity`): every new wait has a `wait_id`,
@@ -537,55 +538,65 @@ that duplicate's board.
     wait (with its `wait_id`) in `from`, and the event's envelope names the
     actor. This holds for `clear_waiting`, `answer_wait`, a comment by the
     waited-on agent and a replacement by `set_waiting`.
+    When `mark_duplicate` ends several waits, one event names each wait
+    in a separate change. Each `from` keeps the ID, recipient, asker and
+    a 500-character question preview. It omits structured groups to bound
+    the SSE frame. The ended rows retain the full questions.
     `clear_waiting` takes an optional `wait` (the `wait_id` the caller
     read). A client checks the feature first, because an older daemon
     ignores the field. The clear contract: A non-null `wait` turns on the
     identity check: another wait, or no wait, is `conflict/wait_cleared` and
-    writes nothing. A missing or null `wait` turns the check off and clears
-    any current wait; null never means "this wait has no `wait_id`".
+    writes nothing. A missing or null `wait` turns the check off. A clear
+    without a target requires at most one active wait on the item.
     `if_version` works with or without `wait`, and a replacement wait
-    changes the version. Every wait set after the change has a `wait_id`,
-    and so does every structured wait, also one set before the change. Only
-    a plain wait set before the change (before the daemon announced
-    `wait.identity`) has none: for it, the guard is `if_version` (MCP and
-    RPC, and `--if-version` in the CLI). A plain wait set before the change
-    keeps no `wait_id` until it ends (no migration).
+    changes the version. Migration `0046` assigns IDs to active plain waits
+    without one. With a daemon that lacks `wait.identity`, use `if_version`.
   - **Wait re-activation** (feature `wait.reactivate`): the questions of a
     wait that a comment or `clear_waiting` ended stay answerable, and the wait
-    can come back. The card blanks the wait fields as before, but the event
-    that ended the wait keeps the whole wait in the `from` of its `waiting_on`
-    change, so the state is derived from the events and needs no new column or
-    migration. The latest ended wait of an item is the newest
-    `waiting_on` change in its last `limits::WAIT_LOOKUP_EVENTS` (500) events,
-    found through the `events(item_id, seq)` index; an older wait is not
-    found. `get_wait { item }` reads it with its state: `active` (the card
-    waits now), `cleared` (a comment or a clear ended it) or `answered` (an
-    answer ended it). `reactivate_wait { item, wait?, if_version?, if_owner? }`
+    can come back. `get_wait { item }` reads the oldest active row, else
+    the visible end with greatest `ended_seq`. Only items without rows
+    use the newest `waiting_on` change in the last `limits::WAIT_LOOKUP_EVENTS`
+    (500) item events. Hosted fallback requires a visible event on the
+    current board. Wire states are `active`, `cleared` and `answered`.
+    `reactivate_wait { item, wait?, if_version?, if_owner? }`
     makes a `cleared` wait the active wait again in one transaction: the same
     `wait_id`, questions and asker, `waiting_since` now, and one
     `item_updated` event whose `waiting_on` change has `from: null`, a `to` and
     `reactivated: true`. The notice rules read that change, so the waited-on
     agent gets a "Waiting on you" notice, unless that agent re-activated the
     wait itself, and the "Waiting on you" view reads the card as before.
-    Re-activating the wait that is active already writes
-    nothing. Another wait, an answered wait, a duplicate item or no wait is
+    Reactivating the active wait writes nothing. If another wait is active,
+    SQLite returns `conflict/wait_exists` for an eligible cleared wait.
+    PostgreSQL returns `conflict/wait_cleared` if the request names an ID
+    other than the active ID. An answered wait, a duplicate item or no wait is
     `conflict/wait_cleared` and writes nothing. `answer_wait` also accepts a
     `cleared` wait with the same `wait_id`: it records the answer comment and
     the `waiting_on` change (`from` is the ended wait) as for an active wait,
     and the wait is then `answered`. An answered wait stays answered when its
     answer comment is deleted. Writes to one item run on the single
     writer, so a re-activation and an answer in any order give a valid result;
-    keyed retries use the existing idempotency. No new event kind and no new
-    conflict reason: protocol 4 stays, and `reactivated` is an optional field.
+    keyed retries use the existing idempotency. Protocol 4 keeps `reactivated` optional.
+  - **Multiple waits** (SQLite `0046`, `wait.multi` not announced): a task or project
+    holds up to 32 active waits, one per recipient. Single-wait fields
+    mirror the oldest by `(since, wait_id)`. `set_waiting_with_replace` replaces
+    only the caller's wait on that recipient. A different asker or a competing
+    reactivation gets `conflict/wait_exists`. Members can use `clear_waiting`;
+    an untargeted clear of several waits returns `conflict/ambiguous_wait`.
+    A single-wait clear by the asker records `cleared`. The options path
+    records `withdrawn` if the asker is not the recipient.
+    `clear_waiting_with_options` requires `force: true` from anyone other than the
+    recipient, asker or local admin (`forbidden/wait_clear_requires_force`). It
+    records `clear_kind: "forced"`, `forced: true` and the optional reason.
+    `reactivate_wait` accepts cleared and withdrawn waits. `answer_wait` accepts
+    active and cleared waits only (`conflict/wait_cleared` otherwise).
   - **Expired wait targets** (feature `wait.target_expired`): the expiry sweep
     disables a non-human agent and, in the same write, records its active
-    waits. It finds every item with an active wait on the agent through the
-    `items_waiting_since` index and writes one `item_updated` event for each
-    item, in the order the waits began (`waiting_since`, then the item id).
+    waits. It reads `item_waits_active_agent_since` in `(since, item_id,
+    wait_id)` order and writes one `item_updated` event per active wait.
     The `waiting_on` change of that event has `from` and `to` equal to the
-    unchanged wait snapshot and `target_expired: true`. The card does not
-    change: no save, no version bump, and `waiting_on`, `wait_id` and the
-    question stay. The sweep reads the ids of the waits first and then one
+    unchanged wait snapshot and `target_expired: true`. The sweep saves
+    the flag on that wait row and its card entry without changing the
+    item version or `updated_at`. It reads the wait ids and then one
     stored card at a time. A wait whose card cannot be shown, or whose marker
     cannot be written, gets no marker and is counted in the log by class; the
     agent is still disabled. The notice rules send one `waiting_on` notice to
@@ -738,7 +749,8 @@ again by it (maintainer decision 6).
   `owner`, `subscriber`, `waiting_on` and `category`, together with the
   pull-request selectors (§3 "Pull-request references") and the owner-liveness
   filters (`stale_for_secs`, `owner_state`); every criterion given must hold.
-  `waiting_on` alone is a bounded search using the `items_waiting_on` index.
+  `waiting_on` uses `item_waits_active_agent_since` and returns each item
+  once. `find_items` rejects `sort: "waiting"`.
   The CLI's `task find --mine` is `find_items { owner: <caller> }` without a
   board (N2). Fields are
   indexed by `(key, value)` and links by `(kind, target)`, so each lookup
@@ -912,8 +924,8 @@ search per end (the primary key `(kind, a, b)`, then the reverse index
   comment and on the asker's clear notice in the same transaction. The comment
   is compact: each answer shows its escaped header, selected option labels and
   optional freeform response, without repeating the prompt. A combined comment
-  over 16 KiB is rejected with its excess byte count. A plain comment from the
-  target still clears either kind of wait without fabricated answers.
+  over 16 KiB is rejected with its excess byte count. A plain comment clears
+  a wait only if exactly one active wait on the item targets the commenter.
   Asker-supplied headers and labels in both generated renderings escape every
   ASCII punctuation character, including backslashes and `@`, so they remain
   literal text without links or mentions. Authored freeform text keeps Markdown
@@ -963,7 +975,8 @@ search per end (the primary key `(kind, a, b)`, then the reverse index
   Mentions retain their existing routing. A blockquote line copied from the
   root does not issue a fresh mention notice. An explicit mention outside
   that copied quotation still does.
-  Waits are unchanged: any comment from the waited-on agent clears the wait.
+  A comment clears a wait automatically only for a single active wait
+  addressed to the commenter on the item.
 - **Comment edits** (`comment.edit`). Only the
   comment's author edits it, agents and humans alike. Nobody edits words in
   another author's name: a board admin and the local administrator get
@@ -4245,7 +4258,23 @@ One database file `$BOARD_HOME/board.db`.
     Existing events keep `NULL`. The migration preserves data, the
     `store_id` and cursors, and its upgrade test starts at version 44.
     The downgrade refuses when any event records a `client_session`.
-    `CURRENT_SCHEMA_VERSION = 45` (exported as
+  - `0046` (multi-wait items) adds `WITHOUT ROWID` table `item_waits` and
+    six partial indexes (`item_waits_active_key` enforcing one active wait
+    per `(item_id, agent_id)`, `item_waits_active_item`,
+    `item_waits_active_agent_since`, `item_waits_active_agent_rank`,
+    `item_waits_item_ended` and the board-scoped `item_waits_board_ended`
+    ordered by monotonic `ended_seq`). The rank index orders each recipient's
+    active waits by `(board_id, item_number)`. Inserts, backfill, reactivation
+    and board moves copy both values from the item. The unconditional
+    `item_waits_item` index covers cascading deletes. Backfill reads one item
+    per step, takes the expiry flag from the latest matching `waiting_on`
+    change and copies active waits from `items` into
+    `item_waits` and `card.waits`, preserving data, `store_id`, item versions,
+    events, and cursors; its upgrade test starts at version 45
+    (`item_waits_upgrade_preserves_waits_store_id_and_history`). All ten text
+    columns of `item_waits` are registered in `token_pass.rs`. The downgrade
+    checks that schema 45 can read the current wait from the item or its events.
+    `CURRENT_SCHEMA_VERSION = 46` (exported as
     `board_store_sqlite::SCHEMA_VERSION`). A committed guard requires the
     migration files to be exactly `0001` through that version, so two
     branches that each add the next number cannot both land unrenumbered.
@@ -4333,6 +4362,62 @@ One database file `$BOARD_HOME/board.db`.
   ALTER TABLE comments DROP COLUMN reply_to;
   PRAGMA user_version=31;
   DROP TABLE downgrade_guard;
+  COMMIT;
+  ```
+
+  **46 → 45 downgrade (multi-wait items).** Stop the daemon and every agent
+  that can start it. Keep the schema 45 backup. Use the file-based
+  procedure above. This step requires version 46, at most one active wait
+  per item and no active structured project wait. It keeps events, including
+  expiry markers, and deletes the wait rows. Schema 45 reads an active wait
+  from the item. Otherwise it reads the first `waiting_on` change in the
+  newest matching event among the last 500 item events. That change must
+  reproduce the latest stored end, including its questions and outcome.
+  Schema 45 cannot distinguish withdrawal or forced closure from a clear.
+  A refusal changes nothing. Rehearse the procedure on a copy.
+
+  ```sql
+  -- 46 → 45: remove item_waits and card.waits when single-wait compatible.
+  .bail on
+  PRAGMA foreign_keys=ON;
+  PRAGMA ignore_check_constraints=OFF;
+  BEGIN IMMEDIATE;
+  CREATE TEMP TABLE downgrade_version_guard (
+    v INTEGER NOT NULL CONSTRAINT "this step needs user_version 46" CHECK (v=46));
+  INSERT INTO downgrade_version_guard SELECT user_version FROM pragma_user_version;
+  CREATE TEMP TABLE downgrade_waits_guard (
+    single_active INTEGER NOT NULL CONSTRAINT "items must have at most one active wait" CHECK (single_active=1),
+    no_project_structured INTEGER NOT NULL CONSTRAINT "structured project waits must be absent" CHECK (no_project_structured=1),
+    readable INTEGER NOT NULL CONSTRAINT "schema 45 must reproduce the latest ended wait" CHECK (readable=1));
+  INSERT INTO downgrade_waits_guard SELECT
+    NOT EXISTS (SELECT 1 FROM item_waits WHERE state='active' GROUP BY item_id HAVING count(*) > 1),
+    NOT EXISTS (SELECT 1 FROM item_waits w JOIN items i ON i.id=w.item_id
+      WHERE i.kind='project' AND w.state='active' AND json_extract(w.data,'$.questions') IS NOT NULL),
+    NOT EXISTS (SELECT 1 FROM items i JOIN item_waits w ON w.wait_id=(
+      SELECT wait_id FROM item_waits WHERE item_id=i.id AND state!='active'
+      ORDER BY ended_seq DESC, wait_id DESC LIMIT 1)
+      WHERE i.waiting_on IS NULL AND (w.state NOT IN ('cleared','answered') OR (
+        SELECT e.at=w.ended_at AND json_extract(c.value,'$.to') IS NULL
+          AND json_extract(c.value,'$.from.wait_id')=w.wait_id
+          AND json_extract(c.value,'$.from.agent') IS json_extract(w.data,'$.agent')
+          AND json_extract(c.value,'$.from.asker') IS json_extract(w.data,'$.asker')
+          AND json_extract(c.value,'$.from.question')=w.question
+          AND json_extract(c.value,'$.from.questions') IS json_extract(w.data,'$.questions')
+          AND json_extract(c.value,'$.comment') IS w.ended_comment
+          AND (json_extract(c.value,'$.answers') IS NOT NULL)=(w.state='answered')
+        FROM events e CROSS JOIN json_each(e.data,'$.changes') c
+        WHERE e.item_id=i.id AND e.kind IN ('item_updated','item_moved','item_released')
+          AND e.seq>=coalesce((SELECT seq FROM events WHERE item_id=i.id
+            ORDER BY seq DESC LIMIT 1 OFFSET 499),0)
+          AND json_extract(c.value,'$.field')='waiting_on'
+        ORDER BY e.seq DESC,c.key LIMIT 1) IS NOT 1));
+  DELETE FROM item_waits WHERE state!='active';
+  UPDATE items SET card=json_remove(card,'$.waits'), data=json_remove(data,'$.waits')
+    WHERE json_extract(card,'$.waits') IS NOT NULL OR json_extract(data,'$.waits') IS NOT NULL;
+  DROP TABLE item_waits;
+  PRAGMA user_version=45;
+  DROP TABLE downgrade_waits_guard;
+  DROP TABLE downgrade_version_guard;
   COMMIT;
   ```
 
@@ -4687,7 +4772,7 @@ One database file `$BOARD_HOME/board.db`.
   every older `board.db.pre-<N>.bak` and for `board backup` output.
 
   Stop the daemon and every agent that can start it, in the launchd order
-  above. To return to the schema-37 binary, run 45 → 44, 44 → 43, 43 → 42, 42 → 41,
+  above. To return to the schema-37 binary, run 46 → 45, 45 → 44, 44 → 43, 43 → 42, 42 → 41,
   41 → 40, 40 → 39 and 39 → 38 (above), then 38 → 37. For an older
   binary, run it first, then the 37 → 36 step below, the 36 → 35 step
   (the `0036` estimate note above) and the older steps, newest first. Use
@@ -5704,7 +5789,7 @@ Decision record: `docs/decisions/0001-web-ui-stack.md`.
   typical task open (160 KB: the first load, the board view, the task panel,
   its lazy sections and the comment box, measured by a Playwright case in
   CI, never listed). Two more guard growth: each lazy chunk stays ≤ 40 KB,
-  and the total JS and CSS stays at or below 321,864 B (about 314.3 KB)
+  and the total JS and CSS stays at or below 321,718 B (about 314.2 KB)
   (`scripts/check-ui-budget.sh`). The total is only a growth alarm: it
   counts code no session loads at once and the overhead of splitting (the
   same code as one bundle measured 205,674 B against 230,954 B split), so it

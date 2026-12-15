@@ -985,22 +985,30 @@ pub(crate) fn notify_event(
         if let Some(waiting_on) = &state.item.waiting_on {
             candidates.insert(waiting_on.id);
         }
+        for wait in &state.item.waits {
+            candidates.insert(wait.agent.id);
+            if let Some(asker) = &wait.asker {
+                candidates.insert(asker.id);
+            }
+        }
         candidates.extend(state.subscriber_levels.iter().map(|(id, _)| *id));
     }
-    if let EventBody::ItemUpdated {
-        changes: Some(changes),
-        ..
-    } = &event.body
-    {
-        candidates.extend(changes.iter().filter_map(|change| {
-            match change {
-                board_core::ItemChange::WaitingOn { from, .. } => from
-                    .as_ref()
-                    .and_then(|waiting| waiting.asker.as_ref())
-                    .map(|asker| asker.id),
-                _ => None,
+    let event_changes = match &event.body {
+        EventBody::ItemUpdated { changes, .. }
+        | EventBody::ItemMoved { changes, .. }
+        | EventBody::ItemClaimed { changes, .. }
+        | EventBody::ItemReleased { changes, .. } => changes.as_deref().unwrap_or_default(),
+        _ => &[],
+    };
+    for change in event_changes {
+        if let board_core::ItemChange::WaitingOn { from, to, .. } = change {
+            for snap in from.iter().chain(to.iter()) {
+                candidates.insert(snap.agent.id);
+                if let Some(asker) = &snap.asker {
+                    candidates.insert(asker.id);
+                }
             }
-        }));
+        }
     }
     candidates.extend(members.iter().copied());
     if let Some(owner) = &duplicate_canonical_owner {

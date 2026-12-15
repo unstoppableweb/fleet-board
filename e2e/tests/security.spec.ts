@@ -2324,12 +2324,21 @@ test("unified list row links redact a token-shaped search query", async ({ brows
 
     const statusTitleBody = seededBody(0x4605, 52);
     const statusName = `Status ${prefix}${statusTitleBody.slice(0, 12)}`;
+    const statusTitle = `%0A${statusTitleBody.slice(12)} Row title`;
     await rpc(state, "create_status", { board: slug, kind: "task", name: statusName, category: "queued" });
-    const statusTitleTask = await createTask(state, slug, `%0A${statusTitleBody.slice(12)} Row title`, { status: statusName });
+    const statusTitleTask = await createTask(state, slug, statusTitle, { status: statusName });
     const statusTitleRow = page.locator(`a.grouped-row[data-task="${statusTitleTask.item.id}"]`);
     await expect(statusTitleRow).toHaveAccessibleName(/Row title Status bat_/);
-    const wrappedName = page.getByRole("link", { name: /Status bat_[a-z2-7]{12} %0A[a-z2-7]{40}/ });
-    expect(await statusTitleRow.and(wrappedName).count(), "the row link name masks wrapped values").toBe(0);
+
+    // Board List puts the custom status before the title in the shared row.
+    // Open List directly; the cards from the earlier checks do not render.
+    await page.evaluate((id: string) => localStorage.setItem(`board.view.${id}`, JSON.stringify({ list: true })), statusTitleTask.item.board_id);
+    await openBoard(page, state, slug);
+    await expect(statusTitleRow).toBeVisible();
+    const wrappedName = page.getByRole("link", { name: `${statusName} ${statusTitle}` });
+    expect(await statusTitleRow.and(wrappedName).count(), "The row link name contains a wrapped value").toBe(0);
+    const maskedName = page.getByRole("link", { name: "Status bat_… Row title" });
+    await expect(statusTitleRow.and(maskedName)).toHaveCount(1);
 
     await flagsArrived(page, hits);
     expect(hits.filter((where) => where !== "value of input"), "no backstop hit outside the search field").toEqual([]);

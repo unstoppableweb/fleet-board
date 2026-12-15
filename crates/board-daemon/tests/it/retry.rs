@@ -1345,7 +1345,13 @@ fn redacted_by_delete(value: &mut Value, deleted: &Deleted) {
                         link.remove("title");
                     }
                 }
-                for key in ["waiting_question", "waiting_questions", "mentions"] {
+                for key in [
+                    "waiting_question",
+                    "waiting_questions",
+                    "waits",
+                    "active_waits",
+                    "mentions",
+                ] {
                     map.remove(key);
                 }
             }
