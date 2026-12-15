@@ -4612,9 +4612,18 @@ pub async fn multi_wait_concurrency_contract(store: Arc<dyn Store>) -> CaseResul
     assert!(matches!(reason, ConflictReason::TooManyWaits { limit: 32 }));
     assert_eq!(winner.waits.len(), 32);
     let ids = winner.waits.iter().map(|entry| entry.wait_id);
-    assert_eq!(ids.filter(|id| cleared.contains(id)).count(), 1);
+    let mut selected = ids.filter(|id| cleared.contains(id));
+    let wait = selected
+        .next()
+        .ok_or_else(|| StoreError::Internal("missing active wait".into()))?;
+    assert_eq!(selected.next(), None);
     let stored = store.get_item(item.id).await?.value.card;
     assert_eq!(stored.waits, winner.waits);
+    let head = store.head().await?;
+    assert!(matches!(clear(wait).await,
+        Err(StoreError::Forbidden(crate::ForbiddenReason::WaitClearRequiresForce { wait_id, .. })) if wait_id == wait));
+    assert_eq!(store.head().await?, head);
+    assert_eq!(store.get_item(item.id).await?.value.card, stored);
     Ok(())
 }
 
@@ -6751,8 +6760,22 @@ pub async fn multi_wait_duplicate_contract(store: Arc<dyn Store>) -> CaseResult 
             .set_waiting_with_replace(&asker, copy, ask, None, pre)
             .await?;
     }
-    let mut waits = store.get_item(copy).await?.value.card.waits;
+    let card = store.get_item(copy).await?.value.card;
+    let mut waits = card.waits;
     assert_eq!(waits.len(), 32);
+    let resume = Some(waits[0].wait_id);
+    let target = context_as(store.as_ref(), waits[1].agent.name.as_str(), 764).await?;
+    let answer = board_core::AnswerWait {
+        wait: Some(waits[1].wait_id),
+        answers: questions
+            .iter()
+            .map(|part| WaitAnswer {
+                question_id: part.id.clone(),
+                selected: vec![0],
+                freeform: None,
+            })
+            .collect(),
+    };
     let options = MarkDuplicate {
         repoint_deps: false,
         message: None,
@@ -6785,8 +6808,24 @@ pub async fn multi_wait_duplicate_contract(store: Arc<dyn Store>) -> CaseResult 
         }
     }
     assert_eq!(waits, []);
-    let ended = store.get_wait(copy).await?.wait;
-    assert_eq!(ended.and_then(|view| view.questions), Some(questions));
+    let ended = store
+        .get_wait(copy)
+        .await?
+        .wait
+        .ok_or_else(|| StoreError::Internal("missing ended wait".into()))?;
+    assert_eq!(ended.questions, Some(questions));
+    assert_eq!(ended.state, board_core::WaitState::Cleared);
+    assert_eq!(ended.clear_kind, Some(board_core::WaitClearKind::Duplicate));
+    let open = MoveTo {
+        status: card.status_id,
+        position: Position::Bottom,
+    };
+    store.move_item(&asker, copy, open, None, pre).await?;
+    let active = store.reactivate_wait(&asker, copy, resume, pre).await;
+    let late = store.answer_wait(&target, copy, answer, pre).await;
+    assert_eq!([active.is_ok(), late.is_ok()], [true, true]);
+    assert_eq!(active?.value.wait_id, resume);
+    assert!(late?.value.comment.structured.is_some());
     Ok(())
 }
 
