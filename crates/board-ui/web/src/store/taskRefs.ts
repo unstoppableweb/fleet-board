@@ -12,6 +12,7 @@ const MAX_PANEL_CHIPS = 200;
 interface Entry {
   ref: string;
   listeners: Set<Listener>;
+  shown: number;
   item?: Item;
   until: number;
   minimum: number;
@@ -31,7 +32,6 @@ export class TaskRefs {
   private entries = new Map<string, Entry>();
   private waiting = new Set<Listener>();
   private limited = new Set<Listener>();
-  private byId = new Map<string, Set<Entry>>();
   private pending = new Set<Entry>();
   private frame?: number;
   private flight?: { batch: Map<string, Entry>; events: Map<string, number>; overflow: boolean; abort: AbortController };
@@ -45,7 +45,8 @@ export class TaskRefs {
     if (entry && entry.until > Date.now()) return entry.item;
   }
 
-  watch(refs: string[], changed: Listener, used = 0, limited = false): Listener {
+  watch(refs: string[], changed: Listener, links: string[] = [], limited = false): Listener {
+    const used = links.length;
     this.available -= used;
     if (limited) this.limited.add(changed);
     const active: Entry[] = [];
@@ -54,11 +55,12 @@ export class TaskRefs {
         let entry = this.entries.get(ref);
         if (!entry) {
           if (this.entries.size >= MAX_ENTRIES) return true;
-          entry = { ref, listeners: new Set(), minimum: 0, until: Infinity };
+          entry = { ref, listeners: new Set(), shown: 0, minimum: 0, until: Infinity };
           this.entries.set(ref, entry);
           this.pending.add(entry);
         }
         entry.listeners.add(changed);
+        if (links.includes(ref)) entry.shown++;
         active.push(entry);
         return false;
       });
@@ -71,13 +73,15 @@ export class TaskRefs {
       this.available += used;
       this.limited.delete(changed);
       this.waiting.delete(admit);
-      for (const entry of active) entry.listeners.delete(changed);
+      for (const entry of active) {
+        entry.listeners.delete(changed);
+        if (links.includes(entry.ref)) entry.shown--;
+      }
       queueMicrotask(() => {
         for (const entry of active) {
           if (entry.listeners.size || this.entries.get(entry.ref) !== entry) continue;
           this.entries.delete(entry.ref);
           this.pending.delete(entry);
-          this.set(entry, undefined, new Set());
         }
         if (this.entries.size < MAX_ENTRIES) this.waiting.forEach((retry) => retry());
         this.schedule();
@@ -93,17 +97,7 @@ export class TaskRefs {
 
   private set(entry: Entry, item: Item | undefined, changed: Set<Listener>): void {
     const old = entry.item;
-    if (old) {
-      const keys = this.byId.get(old.id);
-      keys?.delete(entry);
-      if (!keys?.size) this.byId.delete(old.id);
-    }
     entry.item = item;
-    if (item) {
-      let keys = this.byId.get(item.id);
-      if (!keys) this.byId.set(item.id, keys = new Set());
-      keys.add(entry);
-    }
     const now = Date.now();
     if (entry.until <= now || old?.id !== item?.id || old?.title !== item?.title || old?.status_category !== item?.status_category
         || old?.board_id !== item?.board_id || old?.board_slug !== item?.board_slug || old?.number !== item?.number) {
@@ -130,6 +124,7 @@ export class TaskRefs {
       if (item && item.board_id === this.localBoard && entry.ref === `${item.board_slug}#${item.number}`) continue;
       this.pending.add(entry);
     }
+    this.pending = new Set([...this.pending].sort((left, right) => right.shown - left.shown));
     this.schedule();
   }
 
@@ -150,8 +145,7 @@ export class TaskRefs {
     const arrival = kind === "item_created" || kind === "item_board_changed";
     const remove = reset || kind === "item_deleted" || kind === "item_board_changed";
     const changed = new Set<Listener>();
-    const candidates = reset || !id || arrival ? this.entries.values() : this.byId.get(id) ?? [];
-    for (const entry of candidates) {
+    for (const entry of this.entries.values()) {
       if (seq <= entry.minimum) continue;
       if (!reset && id && entry.item?.id !== id) {
         if (entry.item || !arrival || (data?.item?.number && !entry.ref.endsWith(`#${data.item.number}`))) continue;
@@ -239,6 +233,5 @@ export class TaskRefs {
     this.waiting.clear();
     this.limited.clear();
     this.pending.clear();
-    this.byId.clear();
   }
 }

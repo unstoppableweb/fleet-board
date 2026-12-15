@@ -87,12 +87,12 @@ export function taskRefPass<NodeType>(blocks: Block[], draw?: (chip: Chip) => No
     refs: [...refs],
     limited: false,
     left: MAX_RENDER_NODES,
-    used: 0,
+    links: [] as string[],
     replace(part: Leaf) {
       const chip = chips.get(part);
       if (!chip || this.left < CHIP_NODES || !draw) return;
       this.left -= CHIP_NODES;
-      this.used++;
+      this.links.push(chip.key);
       return draw(chip);
     },
     compose(get: (ref: string) => Item | undefined, label?: (agent: AgentRef) => string, available = MAX_RENDER_NODES / CHIP_NODES) {

@@ -112,7 +112,7 @@ roles.
   chip itself stays neutral.
 - A **task reference** in saved Markdown uses a same-tab link around a
   static `Chip`. It shows a `StatusGlyph`, the current reference and title.
-  The link name includes the category, for example "web#4, Done: Fix the queue".
+  The link uses one filled circle and the name "Closed" for Done and Duplicate.
   The title can truncate. The tooltip keeps the full redacted text. Tab moves
   to the link. Enter follows it. A live update keeps focus on that occurrence.
 - `onClick` makes it an action (opens its picker); hover is instant.

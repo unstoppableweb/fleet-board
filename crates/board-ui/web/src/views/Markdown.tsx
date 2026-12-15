@@ -9,7 +9,15 @@ import type { TaskRefScope } from "./ItemPanel";
 import "./panelStyles";
 
 const [chips, setChips] = createSignal<typeof import("./TaskRefChips")>();
-let loading = false;
+let attempts = 0;
+
+function loadChips(load: TaskRefScope["load"]): void {
+  attempts++;
+  void load().then(setChips, () => {
+    if (attempts < 3) setTimeout(loadChips, 500, load);
+    else attempts = 0;
+  });
+}
 
 /** How a mentioned agent is shown now (`@` and its display name, else its handle). */
 export type MentionNamer = (agent: AgentRef) => string;
@@ -29,10 +37,7 @@ export function Markdown(props: { text: string; class?: string; testid?: string;
     if (props.refs && /[a-z0-9-]#[1-9]/.test(text)) {
       const loaded = chips();
       if (loaded) return loaded.render(props.refs, text, mentions, previous);
-      if (!loading) {
-        loading = true;
-        void props.refs.load().then(setChips, () => (loading = false));
-      }
+      if (!attempts) loadChips(props.refs.load);
     }
     return buildMarkdown<Node>(text, document, mentions);
   });
