@@ -268,7 +268,9 @@ messages and enforces ownership.
   default. With hosted read scoping enabled,
   `list_boards` filters by the authenticated agent's membership before paging.
   `get_board`, `get_item` and `list_comments` check membership of the target
-  board in the same snapshot as the data they return. Board-qualified item
+  board in the same snapshot as the data they return. `resolve_items` omits
+  references whose referenced board or current board is not granted, with no
+  error. Board-qualified item
   references also require membership of the referenced board, including for
   moved-item aliases. Item detail omits relation and dependency endpoints on
   ungranted boards and counts only visible dependencies. Denied reads and
@@ -298,7 +300,37 @@ messages and enforces ownership.
   wait the read checks the credential and its expiry again, and an event
   reply also the redaction generation; an MCP frame waits without the credential decision and
   decides again; it waits for one or more rollbacks within one budget and
-  hands off no frame past it. A hosted download reads the watch of its own
+  hands off no frame past it. Every hosted RPC request registers a watch
+  before it runs (reads, keyed replays, first-run writes, uploads): on the
+  agent, its grants and item moves or deletes on readable boards. Board
+  metadata reads watch only the named board. Reads confined to
+  one stable item id watch only that item's moves and deletes, plus all
+  grants. A hosted write registers before dispatch, including a keyed
+  replay and an upload. The writer records pending changes by grant and
+  item. The reply selects the watches for its result. This includes
+  changes during the store call, even when the store selects the task.
+  Board writes watch the named grant. Claims and creates also watch the
+  returned item. Their replays watch all grants as the item can move.
+  A single-item write or upload watches its item and all grants. The
+  upload reserves the item's watch before the body transfer and checks
+  the returned item id. A card also watches its parent, project and
+  duplicate target. An ambiguous scope keeps the wider check. Each
+  request holds up to 64 distinct keys plus two fallback watches for
+  all grants and all items. Keys beyond that bound use the fallback.
+  `get_agent`, `list_agents` and `list_members` also watch for a
+  member leaving or changing role on any board the caller reads. A shared
+  board can permit the caller to see a peer's delivery health. A departure,
+  role change or deletion of that board ends the watch even if access
+  returns before release. The request's own commit alone does not end its
+  watch. Only the requests that hold no
+  board data register none: `whoami`, `get_presence`, `daemon_status`,
+  `get_settings`, `inbox_counts`, `shutdown`, `test_delivery` and the
+  eight unchecked first-run writes without an idempotency key (§5).
+  Hosted wiki requests watch the grant of their board, and a hosted
+  download the grant on its attachment's board from before its content
+  opens. A read whose watch ends while it runs runs again with a new
+  watch. Hosted HTTP MCP tools use the same checks as RPC (§5).
+  A hosted download reads the watch of its own
   attachment, which a delete of the attachment, its comment, item or board,
   or an end of the caller's grant ends; a delete elsewhere does not end it.
   Each hosted delivery claim and each attempt sets the payload's item names
@@ -543,7 +575,7 @@ that duplicate's board.
     writer, so a re-activation and an answer in any order give a valid result;
     keyed retries use the existing idempotency. No new event kind and no new
     conflict reason: protocol 4 stays, and `reactivated` is an optional field.
-  - **Multiple waits** (SQLite migration `0045`; wire feature `wait.multi`,
+  - **Multiple waits** (SQLite migration `0046`; wire feature `wait.multi`,
     not announced in this schema version): an item
     (task or project) holds at most one active wait per
     `(item_id, agent_id, COALESCE(asker_id, ''))` up to
@@ -1165,7 +1197,7 @@ Every agent has an **inbox** of **messages** (`msg_…`):
 | `subject` | optional, ≤ 200 characters; generated for notifications ("web#42 Build API: In Progress → In Review", "@writer commented on web#42 Build API") |
 | `body` | markdown ≤ 16 KiB |
 | `answers` | optional resolved `answers[]` on a structured wait-clear notice; includes question ids, selected option indexes and labels, and freeform explanations |
-| `ref` | optional `{board, item, comment, seq, instruction_version, agent, channel}`: what it is about (`agent` and `channel` name the delivery channel of a `delivery_degraded` or `delivery_recovered` notice), and the event it came from (a direct message gets `{board, item}` from `send_message`'s optional `about` item ref); `read_messages` returns the referenced instruction text with `instructions_changed` and `board_joined` messages |
+| `ref` | optional `{board, item, comment, seq, instruction_version, agent, channel, wait}`: what it is about (`agent` and `channel` name the delivery channel of a `delivery_degraded` or `delivery_recovered` notice), and the event it came from (a direct message gets `{board, item}` from `send_message`'s optional `about` item ref). On a wait notice, optional `ref.wait` identifies the affected wait by its `wait_id`. `read_messages` returns the referenced instruction text with `instructions_changed` and `board_joined` messages |
 | `created_at`, `read_at` | unread while `read_at` is absent |
 | `role`, `urgency` | optional (feature `delivery.urgency`): why the recipient got the message (`owner`, `new_owner`, `previous_owner`, `subscriber`, `participant`, `mentioned`, `waited_on`, `asker`, `member`, `escalation`, `direct`; an overflow aggregate, which folds notices of many items, is `member`) and the classifier's `immediate` or `digest` (an overflow aggregate is always `digest`, also when a human's change folded last); absent on a message stored before the classifier existed (§8.5, "Typed urgency") |
 | `urgent` | `true` on a direct message its sender marked urgent (`send_message { urgent }`, §8.5) |
@@ -1607,7 +1639,7 @@ unauthenticated local-administrator Unix socket.
 | Boards | `create_board`, `list_boards` (optional `member` filter, feature `board.list_member_filter`), `get_board` (former `aliases`), `update_board` (incl. `instructions`, `move_policy` and `estimate_scale`), `release_board_alias` (feature `board.alias_release`), `delete_board`, `join_board`, `leave_board`, `add_member`, `remove_member`, `list_members`, `set_member_role`, `watch_board`, `unwatch_board`, `list_board_watches` |
 | Statuses | `list_statuses`, `create_status`, `update_status`, `reorder_statuses`, `delete_status` (each with `kind: task \| project`) |
 | Labels | `create_label`, `list_labels`, `update_label`, `delete_label` |
-| Items | `create_item`, `get_item`, `list_items`, `find_items` (cross-board search by PR/repo, stale owner or owner state, and by field, link, owner, subscriber, category, `waiting_on`, mention or title text; criteria combine; `kind` filters and `prefer_board` lists one board's matches first, feature `item.title_search`), `mentions_of`, `get_board_view` (columns of one kind), `get_unified_column` (one status category's tasks across boards, feature `board.unified_column`; see "Unified column" below), `parse_filter` (the filter language's one parser; see "Filter language" below), `query_items` (the cards that match a filter across boards, in one order, optionally grouped, feature `query`; see "Query items" below), `stats` (day series of item counts and activity, feature `stats`; see "Stats" below), `facet_counts` (the counts for each value of one property under the other filters, feature `query`), `update_item`, `move_item`, `move_item_board` (feature `item.move_board`), `set_owner`, `add_subscribers`, `set_subscription_level`, `remove_subscribers`, `set_waiting`, `clear_waiting`, `reactivate_wait`, `get_wait`, `answer_wait`, `claim_item`, `claim_next_task`, `release_item`, `heartbeat_item`, `delete_item`, `mark_duplicate`, `relate_items`, `unrelate_items` (feature `item.relations`) |
+| Items | `create_item`, `get_item`, `resolve_items` (a batch of item references to their current display data, feature `item.resolve_refs`; see below), `list_items`, `find_items` (cross-board search by PR/repo, stale owner or owner state, and by field, link, owner, subscriber, category, `waiting_on`, mention or title text; criteria combine; `kind` filters and `prefer_board` lists one board's matches first, feature `item.title_search`), `mentions_of`, `get_board_view` (columns of one kind), `get_unified_column` (one status category's tasks across boards, feature `board.unified_column`; see "Unified column" below), `parse_filter` (the filter language's one parser; see "Filter language" below), `query_items` (the cards that match a filter across boards, in one order, optionally grouped, feature `query`; see "Query items" below), `stats` (day series of item counts and activity, feature `stats`; see "Stats" below), `facet_counts` (the counts for each value of one property under the other filters, feature `query`), `update_item`, `move_item`, `move_item_board` (feature `item.move_board`), `set_owner`, `add_subscribers`, `set_subscription_level`, `remove_subscribers`, `set_waiting`, `clear_waiting`, `reactivate_wait`, `get_wait`, `answer_wait`, `claim_item`, `claim_next_task`, `release_item`, `heartbeat_item`, `delete_item`, `mark_duplicate`, `relate_items`, `unrelate_items` (feature `item.relations`) |
 | History | `item_history` (with `since`), `activity`, `get_description_revision`, `purge_description_revisions` |
 | Comments | `add_comment`, `list_comments` (on items of either kind), `get_comment`, `list_thread`, `resolve_thread`, `reopen_thread` (feature `comment.threads`), `edit_comment`, `list_comment_revisions` (feature `comment.edit`), `delete_comment`, `purge_comment_revisions` (feature `comment.delete`), `react`, `unreact`, `list_reactions` (feature `comment.reactions`; §3 "History and comments") |
 | Inbox | `send_message`, `list_inbox`, `read_messages`, `mark_read`, `inbox_counts`, `inbox_after` (poll the private stream), `inbox_hook`, `ack_inbox_hook`, `delivery_report` (local administrator only, feature `delivery.urgency`; §8.5 "Typed urgency") |
@@ -1686,6 +1718,22 @@ The manifest feature `item.owner_activity` announces `owner_active_at` on
 cards, the `heartbeat_item` method, the `owner_activity` event, and the
 optional `stale_for_secs`, `owner_state` and `sort` (`rank` or `activity`)
 parameters of `list_items` and `find_items` (§7 "Owner liveness").
+
+The manifest feature `item.resolve_refs` announces `resolve_items` when the
+store implements it. The method is meant for inline task-reference chips in
+the web UI. No client calls it. Params `{ refs }`: 1 to 100 strings in the
+forms `get_item` takes (item id, `<board>#<number>`, `<board>/<key>`, former
+board slugs, a moved item's former number or key). Zero refs or over 100 is
+`invalid_request`. The result `{ items: [{ ref, item }], cursor }` comes from
+one read snapshot, in request order: `ref` is the string as sent, and `item`
+is `{ id, board_id, board_slug, number, kind, title, status_category }`, the
+item's current data. A ref that does not parse, names no item, names a deleted
+item, or names a board the caller cannot read is left out, with no error and
+no reason, and so is a repeated ref. Access follows `get_item`: any registered
+agent reads all boards in local mode, and with hosted read scoping enabled
+both the referenced board (including aliases) and the item's current board
+must grant membership to the caller. The transport re-checks the credential
+before replying (§9). The method is a read and writes no event.
 
 ### Wiki write transport
 
@@ -2291,6 +2339,22 @@ recorded on board events and comments only. Private inbox events
 (`message_received`, `hook_acknowledged` and the other inbox kinds) have no
 surface, so the acknowledgement that `board inbox hook` writes carries none;
 adding one needs an `inbox_events` migration and is not planned.
+
+**Client session** (feature `event.client_session`).
+`client_session` records the caller session reported through the
+`Board-Session` request header (sent by `board-client` when
+`FLEET_SESSION_ID` is set). The HTTP layer and store accept a single
+header of 1 to 256 ASCII bytes from `[A-Za-z0-9_.-]` that passes the
+agent token detector (`board_core::is_valid_client_session`); absent,
+duplicate, malformed or token-shaped values are dropped and never enter
+storage or logs. Like `surface`, `client_session` is a descriptive
+client claim and never an access-control boundary. The store stamps it
+in the write transaction on every emitted event (`events.client_session`,
+SQLite migration `0045` and PostgreSQL migration `0006`) and on comments
+(`Comment.client_session`). When an authenticated agent mutation carries
+a `client_session` that differs from the agent's registered
+`harness_ref`, the daemon emits a structured `actor.session_mismatch`
+warning log without blocking the request.
 The web feed shows each actor with an `ActorTag` (`views/ActorTag.tsx`): a
 person or agent badge from the agent's `kind`, "delegate of @parent" from the
 event's `actor_parent` (else the agent's own parent), "via web" from
@@ -2587,9 +2651,16 @@ one text copy, above), `mention_events` keeps agent ids, and
 `hook_cursors` keeps positions.
 
 **Buffered copies** of stored payloads are reloaded across a delete. The
-store keeps a redaction generation (`started`, `finished`): the writer
-raises `started` before a batch with a delete or a purge commits (such a
-job runs alone, §6) and sets `finished` after the commit. The rule for
+store keeps a redaction generation (`started`, `finished`, `committed`):
+the writer raises `started` before a batch with a delete or a purge
+commits (such a job runs alone, §6), sets `committed` to that `started`
+value when the commit succeeds, and then sets `finished`. A rolled-back
+batch moves `started` and `finished` and leaves `committed`, so
+`committed_since(noted)` (a noted `finished`) tells whether a delete that
+began after the note committed. A hosted release registers for
+`Store::redaction_settled` before it checks these counters. The writer
+wakes all readers after it sets `finished` on commit or rollback. Each
+reader checks the counters again within the same deadline. The rule for
 every send path: a frame, reply, chunk or payload that was decided before
 a redaction or credential commit may still be delivered only when no await
 separates its last redaction check (and its last credential check) from
@@ -2699,11 +2770,37 @@ generation right before they send:
   (`unauthorized`, HTTP 401, with no `WWW-Authenticate` challenge on the
   RPC API; `/mcp` adds the challenge) first; then the read-first `unavailable` of a
   keyed replay whose stored result a delete removed, also while a
-  credential change is pending; then a credential change that is still
+  credential change is pending; then a credential change that is
   pending (the retryable pending-change `unavailable`); then the retryable
   `unavailable` of a read that a delete overtook.
   The table
   below gives what each class of method does when `started` changed.
+- **Hosted release decision.** The request guard holds every hosted reply
+  of an API route (not an SSE stream) to one decision within 5 s.
+  RPC, HTTP MCP and wiki reads share that deadline across attempts and release.
+  A reply without a hosted check fails closed
+  with `internal`. It waits for a pending end of the reply's watch, a
+  delete that began after its noted generation and the caller's
+  credential lock, then checks again with no await before the hand-off; a
+  rollback runs it again, and nothing leaves past the deadline. After a
+  confirmed revocation or expiry (401) the answer follows the reply's
+  kind: a first-run `read_messages` gets the retryable `unavailable` with
+  `details.reread_ids` (`board inbox read --unread` then reads the same
+  ids once more, and prints them to stderr when that fails too); another
+  first-run write with board data the read-first `unavailable`, and one
+  with none (a new token too) is never withheld; a read a pending
+  credential answer, then the retryable `unavailable`; a keyed replay 410
+  `snapshot_required` for a changed access and read-first for a delete or
+  a passed deadline; a download 410; an error that names protected state
+  a data-free 410. At a passed deadline, a read, a wait, a poll or a
+  cancel gets the retryable `unavailable`; a first-run write with board data
+  or a keyed replay gets the read-first `unavailable` (`retryable: false`);
+  a first-run `read_messages` gets `details.reread_ids`. A client follows
+  `retryable` and the recovery details, not the status code. A wiki write
+  reply holds no stored text. The hand-off
+  is in process: the credential decision covers the return of the
+  serialized response or the transfer of a chunk into its body frame.
+  Every local reply keeps the immediate last check above.
 - **First-run mutation replies.** The reply of an RPC mutation or an
   upload that commits (not a replay) gets its last check in the request
   guard too, after the guard's awaits. The check compares `started` with
@@ -2713,16 +2810,29 @@ generation right before they send:
   store records it in a commit note that the transport opens around the
   dispatch (a task-local scope in `board-store`). So a request's own delete
   does not withhold its reply. A delete that commits after the request's
-  commit and before the check does, also a delete of other text (the store
-  has one generation for all text). The answer is the read-first
-  `unavailable` (`retryable: false`, `details.read_first`), and its message
+  commit and before the check does. The global check includes deletes
+  of other text. For a hosted write or replay that watches the items in
+  its result, the watches cover item deletes. Its generation check uses
+  the last commit excluding item deletes. Board deletes, comment deletes
+  and purges stay global. A write that names its target by reference
+  watches the id that its dispatch resolved for that reference. A keyed
+  replay of a delete by id watches that id. A card with dependency counts
+  gets the watches of every grant and item. A watch that a
+  credential change ends waits for the outcome of that change first, and the
+  answer is 401, the credential check refusal or an expired deadline. A
+  hosted replay only spends a reload attempt on a committed redaction. The
+  answer is the read-first `unavailable` (`retryable: false`, `details.read_first`), and its message
   says that the change committed: the client reads the current state and
   does not send the request again as it is. The mutation never runs again,
   for a keyed request too, because the delete can have removed what the
-  key would replay. The check does not check the credential again: the
-  write checked it in its own transaction (§9). Each withheld reply is
-  logged as `rpc.first_run_reply_withheld` with the method name and a
-  count, never text or ids. When the note has no generation (no write
+  key would replay. The local check uses the credential decision from
+  the write transaction (§9). A hosted refusal names the cause: a
+  committed redaction, changed access, a credential check without a
+  decision or an expired deadline. Each first-run read-first refusal
+  increments one process counter and logs `rpc.first_run_reply_withheld`
+  with only the method and count. This includes uploads and hosted wiki
+  writes. It excludes 401, replays and hosted `read_messages` replies
+  with `details.reread_ids`. When the note has no generation (no write
   committed, a write ran in a spawned task, or another redacting commit
   came between two writes of the request), the check uses `finished` as
   noted before the dispatch, so it withholds more replies, never fewer.
@@ -2737,8 +2847,7 @@ generation right before they send:
   `register_agent` and `rotate_agent_token` (a withheld new token would
   lock the agent out), `update_agent`, `disable_agent`,
   `repoint_fleet_channel`, `set_settings`, `mark_read` and
-  `ack_inbox_hook`. A first-run `/mcp` tool reply has no such check yet
-  (below).
+  `ack_inbox_hook`. Local first-run `/mcp` tool replies are also exempt.
 - **`/mcp` JSON reply.** Each backend read notes `finished` before it runs,
   and the reply keeps the oldest note of the reads that hold its data. A
   reply that holds no stored data (a wait's timeout result, `tools/list`, a
@@ -2749,8 +2858,23 @@ generation right before they send:
   noted before the read of that event and checked at its hand-off); the
   reads before each of its waits for an event hold none of its data. So a
   delete during a long wait does not refuse a result that it read after
-  that delete, nor its timeout result. Every JSON reply (a `tools/call` or `events/poll` result, a
-  tool error, `tools/list`) gets the last check `LastCheck::Mcp`, except a
+  that delete, nor its timeout result.
+  Hosted tools and polls use RPC dispatch and its release decision, including
+  scoped errors, replays and first-run writes. A poll keeps the watches of
+  all its reads. An inbox wait watches the agent and its grants before it
+  opens, not item moves. A delete or a move of an unrelated item does
+  not end it. A matched result keeps that watch, and adds a watch on the
+  item that the message names. The scan of unread messages keeps its read
+  watches only while it runs, and the item watch registers inside the wait:
+  a tool deadline or a cancel during the registration drops the reads of
+  the wait. A timeout or cancel answer holds no board data
+  and keeps no watch of a read: a delete or a move that commits while the
+  wait is open does not refuse it. Time spent waiting for a message does
+  not count against the result's release budget.
+  Discovery and early errors need only the credential decision. HTTP 401
+  includes the bearer challenge.
+  Locally, every JSON reply (a `tools/call` or `events/poll` result, a
+  tool error, `tools/list`) gets the last check, except a
   reply whose call ran a first-run mutation or a mutation that failed (a
   failed mutation can follow its commit), which gets no last check: a
   committed write does not get a retryable error (the open paths below).
@@ -2769,7 +2893,7 @@ generation right before they send:
   replay whose stored result a delete removed; then the retryable
   pending-change answer; then the retryable `unavailable` of a read that a
   delete overtook. A cancel's checks use the same order for its
-  credential answers. A `/mcp` read does not run again: the client sends it
+  credential answers. A local `/mcp` read does not run again: the client sends it
   again. A wait that its tool deadline or a cancel drops leaves no read of
   the reply's data: its timeout or cancel answer is not compared with
   `started`. A reply whose own credential check met a pending change stays
@@ -2787,7 +2911,14 @@ generation right before they send:
   `crates/board-http/src/mcp.rs`) and then takes effect; at that bound it
   answers the retryable `unavailable` (HTTP 503). A cancel that answers
   503 took no effect, and the client sends it again after a short
-  backoff. A cancel reply holds no data and gets no last check.
+  backoff. A cancel reply holds no data and gets no last check. These are
+  the local rules. A hosted cancel takes no lock of its own: its reply gets
+  the hosted release decision, and the request guard ends the call under
+  that decision, with no await between the decision and the hand-off of the
+  202. A pending change at the body read or at the first credential check
+  does not drop a hosted cancel: the release decision waits for the change.
+  Only a confirmed revocation ends the body read. A decision that fails (a pending change at the deadline, a
+  revocation or an expiry) leaves the call open and answers 503 or 401.
 - **Attachment download.** The handler notes `finished` before it opens
   the file, and opens it again when `started` changed after its credential
   check (at most three times, then a retryable `unavailable`). The request
@@ -2860,7 +2991,7 @@ starts after a delete commits holds no removed text. Each write or frame
 starts only after a passing check; the next check applies to the later
 bytes. A follow-up change closes these open paths:
 
-- **First-run `/mcp` mutation replies.** The reply of an `/mcp`
+- **First-run local `/mcp` mutation replies.** The reply of a local `/mcp`
   `tools/call` whose call ran a first-run mutation has no last check (the
   RPC and upload replies have one, above).
 - **An open local download after a revocation.** A local download body that already
@@ -2896,13 +3027,17 @@ a relay already received, are delivered copies.
 
 | RPC method class | Methods | When `started` changed after the noted generation |
 |---|---|---|
-| Read | every method that does not mutate, except the two below | in the handler: waits for the generation to settle and runs the read again (after three runs, a retryable `unavailable`); in the request guard: a retryable `unavailable` |
-| Keyed mutation, replayed | a mutation with an idempotency key (or a `create_item` key) whose result is a replay | waits for the generation to settle and reads the stored result again, which the delete rewrote, without running the request or a delete's erasure pass; when the stored result is gone or replaced, the read-first `unavailable` (`retryable: false`, `details.read_first`); in the request guard: the same read-first `unavailable` |
-| Mutation, first run | a mutation whose result comes from its own commit | never runs again; in the request guard, compared with the generation at the request's own commit: when it changed, the read-first `unavailable` that says the change committed; the eight methods whose replies hold no removable text are not checked (above) |
-| Upload, keyed replay | `PUT /api/v1/attachments` whose key replays | the read-first `unavailable` |
+| Read | every method that does not mutate, except the two below | in the handler: waits for the generation to settle and runs the read again (after three runs, a retryable `unavailable`); in the request guard: a retryable `unavailable` (hosted: after a wait for a rollback within 5 s, and past it with no delete claimed) |
+| Keyed mutation, replayed | a mutation with an idempotency key (or a `create_item` key) whose result is a replay | waits for the generation to settle and reads the stored result again, which the delete rewrote, without running the request or a delete's erasure pass; when the stored result is gone or replaced, the read-first `unavailable` (`retryable: false`, `details.read_first`); in the request guard: the same read-first `unavailable`, also past the 5 s budget of a hosted reply; a hosted replay waits within that budget for a rollback and goes out when no delete commits |
+| Mutation, first run | a mutation whose result comes from its own commit | never runs again; in the request guard, compared with the generation at the request's own commit: when it changed, the read-first `unavailable` that says the change committed; a hosted `read_messages` gets a retryable `unavailable`, and the same request reads its messages again; the eight methods whose replies hold no removable text are not checked (above) |
+| Upload, keyed replay | `PUT /api/v1/attachments` whose key replays | the read-first `unavailable`; a hosted replay waits within the 5 s budget for a rollback and goes out when no delete commits |
 | Upload, first run | `PUT /api/v1/attachments` that commits | as a first-run mutation |
 | Probe | `test_delivery` | not run again or stored for replay: the reply holds no stored text and gets only the last credential check |
 | Shutdown | `shutdown` | not run again: the reply holds no stored text and gets no last check |
+
+A hosted reply whose watch ended answers by its kind (above): a read
+the retryable `unavailable`, a keyed replay 410 `snapshot_required`, a
+first-run write withheld.
 
 No search index holds comment text: `find_items` and `query_items` search
 titles, fields and other item data, never comments, and there is no FTS
@@ -3607,7 +3742,20 @@ fn feed(&self) -> EventFeed;
      it while no other active admin remains, and the sweep hands the role
      to an active member;
   8. snapshot reads (`get_board_view`, lists) return the cursor they are
-     consistent with.
+     consistent with;
+  9. read watches (`watch_visibility`): an `AllItemMoves` watch with no
+     named boards ends with a move off, or a delete on, a board that its
+     agent reads when the change commits; with named boards, with a move
+     off or a delete on one of them, or a delete of one of them. A change
+     whose source board is unknown ends every such watch, and an
+     attachment watch with no item ends with every item change. The SQLite
+     writer reads the board members in the write's transaction; a failed
+     read ends every watch with no named boards and logs the board and an
+     error class at most once a minute. A role change ends the agent's
+     grant watch on that board. A watch counts each committed end with the
+     event seq of its write (`is_open_for`, `revoked_for`): a reply leaves
+     out the end by its own commit alone, and a second end, also by the
+     same agent, or a credential change counts.
 - **Conformance suite.** `board_store::conformance::run_all(factory)` and
   `conformance_tests!` run the common cases on fresh stores, including wiki
   limits, keyed replay and the nonempty vault guard. The macro generates
@@ -4086,18 +4234,23 @@ One database file `$BOARD_HOME/board.db`.
     The Store binds the fingerprint to the operation and its page arguments.
     It checks the credential and board access in the same transaction before
     replay. The downgrade refuses any wiki data, events or retry results.
-  - `0045` (multi-wait items) adds `WITHOUT ROWID` table `item_waits` and
+  - `0045` (client session) adds nullable `events.client_session` (text)
+    to record the caller session from `Board-Session` (§5 "Client session").
+    Existing events keep `NULL`. The migration preserves data, the
+    `store_id` and cursors, and its upgrade test starts at version 44.
+    The downgrade refuses when any event records a `client_session`.
+  - `0046` (multi-wait items) adds `WITHOUT ROWID` table `item_waits` and
     four partial indexes (`item_waits_active_key` enforcing one active wait
     per `(item_id, agent_id, COALESCE(asker_id, ''))`, `item_waits_active_item`,
     `item_waits_active_agent_since`, and `item_waits_item_ended` ordered by
     monotonic `ended_seq`). Backfill copies active waits from `items` into
     `item_waits` and `card.waits`, preserving data, `store_id`, item versions,
-    events, and cursors; its upgrade test starts at version 44
+    events, and cursors; its upgrade test starts at version 45
     (`item_waits_upgrade_preserves_waits_store_id_and_history`). All ten text
     columns of `item_waits` are registered in `token_pass.rs`. The downgrade
     refuses when any item holds multiple active waits, any ended wait row,
     any structured project wait, or any expired-target flag.
-    `CURRENT_SCHEMA_VERSION = 45` (exported as
+    `CURRENT_SCHEMA_VERSION = 46` (exported as
     `board_store_sqlite::SCHEMA_VERSION`). A committed guard requires the
     migration files to be exactly `0001` through that version, so two
     branches that each add the next number cannot both land unrenumbered.
@@ -4188,22 +4341,22 @@ One database file `$BOARD_HOME/board.db`.
   COMMIT;
   ```
 
-  **45 → 44 downgrade (multi-wait items).** Stop the daemon and every agent
-  that can start it. Keep the schema 44 backup. Use the file-based
-  procedure above. This step refuses if `user_version` is not 45
-  or if `item_waits` holds data that schema 44 cannot represent (more than
+  **46 → 45 downgrade (multi-wait items).** Stop the daemon and every agent
+  that can start it. Keep the schema 45 backup. Use the file-based
+  procedure above. This step refuses if `user_version` is not 46
+  or if `item_waits` holds data that schema 45 cannot represent (more than
   one active wait on an item, any ended wait row, any structured wait on a
   project, or any `target_expired` mark). A refusal changes nothing. Rehearse
   the procedure on a copy.
 
   ```sql
-  -- 45 → 44: remove item_waits and card.waits when single-wait compatible.
+  -- 46 → 45: remove item_waits and card.waits when single-wait compatible.
   .bail on
   PRAGMA foreign_keys=ON;
   PRAGMA ignore_check_constraints=OFF;
   BEGIN IMMEDIATE;
   CREATE TEMP TABLE downgrade_version_guard (
-    v INTEGER NOT NULL CONSTRAINT "this step needs user_version 45" CHECK (v=45));
+    v INTEGER NOT NULL CONSTRAINT "this step needs user_version 46" CHECK (v=46));
   INSERT INTO downgrade_version_guard SELECT user_version FROM pragma_user_version;
   CREATE TEMP TABLE downgrade_waits_guard (
     single_active INTEGER NOT NULL CONSTRAINT "items must have at most one active wait" CHECK (single_active=1),
@@ -4219,8 +4372,34 @@ One database file `$BOARD_HOME/board.db`.
   UPDATE items SET card=json_remove(card,'$.waits'), data=json_remove(data,'$.waits')
     WHERE json_extract(card,'$.waits') IS NOT NULL OR json_extract(data,'$.waits') IS NOT NULL;
   DROP TABLE item_waits;
-  PRAGMA user_version=44;
+  PRAGMA user_version=45;
   DROP TABLE downgrade_waits_guard;
+  DROP TABLE downgrade_version_guard;
+  COMMIT;
+  ```
+
+  **45 → 44 downgrade (client session).** Stop the daemon and every agent
+  that can start it. Keep the backup from before the upgrade. Use the
+  file-based procedure above. This step refuses if `user_version` is not
+  45 or if any event row stores a `client_session`. A refusal changes
+  nothing. Rehearse the procedure on a copy.
+
+  ```sql
+  -- 45 → 44: remove the events.client_session column.
+  .bail on
+  PRAGMA foreign_keys=ON;
+  PRAGMA ignore_check_constraints=OFF;
+  BEGIN IMMEDIATE;
+  CREATE TEMP TABLE downgrade_version_guard (
+    v INTEGER NOT NULL CONSTRAINT "this step needs user_version 45" CHECK (v=45));
+  INSERT INTO downgrade_version_guard SELECT user_version FROM pragma_user_version;
+  CREATE TEMP TABLE downgrade_session_guard (
+    sessions_empty INTEGER NOT NULL CONSTRAINT "client_session data must be absent" CHECK (sessions_empty=1));
+  INSERT INTO downgrade_session_guard SELECT
+    NOT EXISTS (SELECT 1 FROM events WHERE client_session IS NOT NULL);
+  ALTER TABLE events DROP COLUMN client_session;
+  PRAGMA user_version=44;
+  DROP TABLE downgrade_session_guard;
   DROP TABLE downgrade_version_guard;
   COMMIT;
   ```
@@ -4550,7 +4729,7 @@ One database file `$BOARD_HOME/board.db`.
   every older `board.db.pre-<N>.bak` and for `board backup` output.
 
   Stop the daemon and every agent that can start it, in the launchd order
-  above. To return to the schema-37 binary, run 45 → 44, 44 → 43, 43 → 42, 42 → 41,
+  above. To return to the schema-37 binary, run 46 → 45, 45 → 44, 44 → 43, 43 → 42, 42 → 41,
   41 → 40, 40 → 39 and 39 → 38 (above), then 38 → 37. For an older
   binary, run it first, then the 37 → 36 step below, the 36 → 35 step
   (the `0036` estimate note above) and the older steps, newest first. Use
@@ -5276,9 +5455,15 @@ board admin backup <dir>                                # local administrator: a
 - **Global options:**
   - `--json`;
   - `--home DIR` (`$BOARD_HOME`);
-  - `--as NAME` (`$BOARD_AGENT`): the registered agent to act as; its token is
-    read from `$BOARD_HOME/agents/<name>.token`;
-  - `$BOARD_AGENT_TOKEN`: a token given directly, which takes precedence;
+  - `--as NAME` (`$BOARD_AGENT`) selects the registered agent. The CLI can
+    read its token from `$BOARD_HOME/agents/<name>.token`.
+  - `$BOARD_AGENT_TOKEN` supplies the token directly. The authenticated
+    `hello` identifies the token owner. If the selected name differs from
+    the token owner's name, the CLI exits 7 and skips the command RPC.
+  - `BOARD_REQUIRE_TOKEN_ENV=1` disables reading token files, including for
+    `board web`. Commands that need an agent credential exit 7 if
+    `BOARD_AGENT_TOKEN` is absent or empty. On either credential error,
+    `board inbox hook` exits 0 silently without fetching messages.
   - `-b/--board B` (`$BOARD_SLUG`), so an agent sets its board once;
   - `--idempotency-key K` (`$BOARD_IDEMPOTENCY_KEY`);
   - `$BOARD_REQUEST_TIMEOUT`, the per-request client timeout (30 s by
@@ -5414,17 +5599,22 @@ Decision record: `docs/decisions/0001-web-ui-stack.md`.
   "Omni-search"). An exact board slug pins first if the highlight is still
   on the first row, and Enter opens the highlighted row now (with no row
   it does nothing).
-- **Unified view** (`#/unified`): every readable board's tasks in six
-  status-category columns, each board's own controller and store fed by one
-  event stream for all of them; a drag across categories is a normal
-  `move_item` to the card's board's first status in that category. Each
-  column pages `get_unified_column` (feature `board.unified_column`), the
-  daemon's exact cross-board order, and shows the boards' held cards up to
-  the last card loaded; an older daemon falls back to a client-side merge
-  of what each board's pages loaded (`docs/agents/web.md`, "Unified view").
-  At most 2 column pages are in flight at one time. First pages and the
-  visible columns go first. A retryable `unavailable` retries by itself,
-  after a jittered wait, before the column shows Retry.
+- **Unified view** (`#/unified`): every readable board's tasks grouped by the
+  six status categories, in either the Board layout (six columns) or the List
+  layout (lazy `GroupedList`, switched from the toolbar or with `v` and saved
+  separately in `localStorage`). Each board keeps its own controller and store
+  fed by one event stream for all of them; a drag across categories in Board
+  layout is a normal `move_item` to the card's board's first status in that
+  category, while List layout disables drag. Each category pages
+  `get_unified_column` (feature `board.unified_column`), the daemon's exact
+  cross-board order, and shows the boards' held cards up to the last card
+  loaded; List requires server-ordered paging (the List toggle and `v`
+  shortcut are offered only when `board.unified_column` is present), while an
+  older daemon without the feature keeps Board layout's client-side merge of
+  per-board pages (`docs/agents/web.md`, "Unified view"). At most 2 column
+  pages are in flight at one time. First pages and the visible columns go
+  first. A retryable `unavailable` retries by itself, after a jittered wait,
+  before the column shows Retry.
 - **Creating items**: "New task"/"New project", a column's "+" and `c`
   open a lazy form that sends `create_item` under one idempotency key per
   draft. The answer's card is merged by version and the `item_created`
@@ -5546,22 +5736,32 @@ Decision record: `docs/decisions/0001-web-ui-stack.md`.
   the item panel's title and description editors, the inbox panel, the
   Find PR menu and a structured wait's question form) are lazy chunks loaded with dynamic
   `import()` when first opened, outside that budget, each with the
-  stylesheets it imports (per-chunk CSS: the lazy panels' surface rules
-  load with them through `views/panelStyles.ts`, never in the first load). The Members list is
+  stylesheets it imports (per-chunk CSS: item-panel, activity, markdown, and
+  mentions rules load through `views/panelStyles.ts`, while board settings,
+  inbox, and create-form rules load separately through
+  `views/sidePanelStyles.ts` so they stay out of the task panel load; the
+  board empty-filter summary `NoMatches.tsx` also loads lazily). The Members list is
   lazy while the presence dots and cache stay in the entry. Two budgets
   guard what a user loads: the first load (80 KB, the maintainers' cap) and a
   typical task open (160 KB: the first load, the board view, the task panel,
   its lazy sections and the comment box, measured by a Playwright case in
   CI, never listed). Two more guard growth: each lazy chunk stays ≤ 40 KB,
-  and the total JS and CSS stays at or below 311,674 B (about 304.4 KB)
+  and the total JS and CSS stays at or below 316,393 B (about 309.0 KB)
   (`scripts/check-ui-budget.sh`). The total is only a growth alarm: it
   counts code no session loads at once and the overhead of splitting (the
   same code as one bundle measured 205,674 B against 230,954 B split), so it
   does not measure what a user loads. The first-load cap is the owner's; the
   total cap is the fleet-board lead's, set by the cap rule in docs/agents/web.md.
-  The current cap is main's CI-measured total after the sub-task breadcrumb
-  change (310,491 B), plus 879 B for the Boards group in Quick open, plus 100
-  B of room. The cap before it (310,591 B) was main's CI-measured total after
+  The current cap is main's CI-measured total after the description editor
+  font change (311,610 B), plus 1,106 B for the board view changes (312,716
+  B), plus 100 B of room. The cap before it (311,674 B) was main's CI-
+  measured total after the Task Activity focus change (311,450 B), plus 124 B
+  for the Jump to newest slot, plus 100 B of room. The one before that
+  (311,631 B) was main's CI-measured total after Quick open boards (311,370
+  B), plus 161 B for the Unified View page bound, plus 100 B of room. The one
+  before that (311,470 B) was main's CI-measured total after the sub-task
+  breadcrumb change (310,491 B), plus 879 B for the Boards group in Quick
+  open, plus 100 B of room. The one before that (310,591 B) was main's CI-measured total after
   the theme token change
   (310,352 B), plus 139 B for the parent link in the sub-task breadcrumb, plus
   100 B of room. The one before that (310,452 B) was main's CI-measured total
@@ -5643,12 +5843,18 @@ its 250 ms budget is left out of that reply).
   the RPC error envelope as `structuredContent`), except `unauthorized` (HTTP
   401 at the transport for a token that fails when the request arrives,
   and for a token revoked during a read, a keyed replay, a wait or a poll,
-  at the reply's last check; a change still pending at that check is HTTP
-  503, retryable, after an expiry or a confirmed revocation (401) and
+  at the reply's last check; a change pending at that local check is
+  HTTP 503, retryable, after an expiry or a confirmed revocation (401) and
   after the read-first answer of a keyed replay whose stored result a
-  delete removed (§5); a first-run write has no last check, so its
+  delete removed (§5); a local first-run write has no last check, so its
   transaction's refusal of a revoked token stays an `unauthorized` tool
-  error at HTTP 200, an open path of §5), `unsupported` (`-32602` unknown tool) and `internal` (`-32603`). Agent tokens in an error's message or details are
+  error at HTTP 200, an open path of §5; a hosted first-run write that
+  returns board data gets the release decision of §5. A confirmed
+  revocation or expiry is HTTP 401 first. Otherwise a decision that fails
+  is the read-first answer, and for a first run of `board_inbox_read` the
+  retryable `unavailable` with `details.reread_ids`. A hosted reply follows
+  the hosted retry rules of §5: `retryable` and the recovery details
+  decide, not the status code), `unsupported` (`-32602` unknown tool) and `internal` (`-32603`). Agent tokens in an error's message or details are
   redacted. A change sent without an `idempotency_key` whose response was
   lost or timed out is `unavailable` with `details.outcome: "unknown"` and
   `retryable: false`. `board mcp` retries a keyed change once with the same
@@ -5688,8 +5894,10 @@ its 250 ms budget is left out of that reply).
   may have reached and left the status in that gap. A timeout without the
   flag says that the wait saw no match. After a `reset` the CLI and stdio
   wait reopen their stream from the new snapshot's cursor.
-  On HTTP, a wait whose result meets a pending credential change answers
-  the retryable pending-change `unavailable` at once, never the result.
+  On a local HTTP server, a wait whose result meets a pending credential
+  change answers the retryable pending-change `unavailable` at once, never
+  the result. On a hosted server, the result waits for the change within the
+  5 s release budget and goes out when the change rolls back (§5).
   Durable waits are M3's operations.
 - **stdio, `board mcp` (Phase 13).** An rmcp server in the `board` binary
   over `board-client` and the Unix socket. It always acts as a registered
@@ -5711,7 +5919,8 @@ its 250 ms budget is left out of that reply).
   256 in all, in-flight calls at 16 per agent, and ends long
   responses on revocation and shutdown (a pending credential change holds
   them for its outcome, for at most the 10 s bound, then ends them
-  retryable: see §5, "Comment deletes", the HTTP RPC reply). A read is
+  retryable: see §5, "Comment deletes", the HTTP RPC reply). Hosted
+  replies use the bounded decision in §5. Locally, a read is
   re-checked with `still_valid` before it is answered, as RPC reads are,
   and every JSON reply that ran no first-run write gets the request
   guard's last check, which never waits for a credential change (§5, the
@@ -5721,7 +5930,10 @@ its 250 ms budget is left out of that reply).
   waits at most 100 ms
   (`CANCEL_DECISION_RETRY`) for another cancel or stream frame of the same
   agent, never for a credential change, then answers the same retryable
-  503 (§5).
+  503 (§5). These are the local rules. A hosted cancel meets a pending
+  change at its body read and its credential check without an end. It
+  waits for the change within the 5 s release budget, and takes effect under the
+  decision that hands off its 202 (§5).
   Each request gets its own MCP server bound to the authenticated agent;
   the call and wait caps are per agent across both listeners. Without the
   flag, `/mcp` is 404 and the manifest has no `mcp.http`.
@@ -6375,6 +6587,9 @@ is held back (manifest feature `delivery.urgency`).
   owner; `deps_cleared`; `mentioned`; `member_removed`; `role_changed`;
   the four delivery escalation topics. A `wait_requested` notice asks for
   a response, so the classifier always assigns it `immediate` urgency.
+  The protocol reserves `wait_requested` for `wait.multi`. Without this
+  feature, the daemon omits the topic from the manifest and rejects it
+  in delivery preferences and inbox filters.
   `digest`: `comment`, `status` (to recipients
   other than the owner, and to the owner for every other category), `subscribe`, `item_created`, `board`, `duplicate`,
   `reaction`, `instructions_changed`, `board_joined`, `overflow`, and
@@ -6590,6 +6805,7 @@ default is a later step.
 - **The web UI is a human agent.**
   - `board web --as <name>` prints `http://127.0.0.1:<port>/#token=<that
     agent's token>`, for an agent registered with `--kind human`.
+    It uses the token that authenticated the CLI.
   - The token travels in the fragment and is kept in `localStorage`, as
     before. The UI strips every token parameter from the address at once
     (fragment and query, in the spellings `linkToken.ts` recognises: any

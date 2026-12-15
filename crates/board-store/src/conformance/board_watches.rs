@@ -337,6 +337,7 @@ pub async fn admin_on_behalf_of_event_and_self_notice_contract(
         now: Timestamp(19),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let item = store
         .create_item(
@@ -414,6 +415,7 @@ pub async fn board_watch_membership_cleanup_contract(store: Arc<dyn Store>) -> C
         now: Timestamp::now(),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let parent_id = actor_id(&parent)?;
     let delegate_input = NewAgent {
@@ -440,6 +442,7 @@ pub async fn board_watch_membership_cleanup_contract(store: Arc<dyn Store>) -> C
         now: admin_ctx.now,
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     store.join_board(&delegate_ctx, board.id).await?;
     store
@@ -456,6 +459,7 @@ pub async fn board_watch_membership_cleanup_contract(store: Arc<dyn Store>) -> C
                 now: expires_at,
                 idempotency: None,
                 surface: None,
+                client_session: None,
             },
             10,
         )

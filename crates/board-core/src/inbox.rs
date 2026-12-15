@@ -2443,6 +2443,7 @@ mod tests {
             attachments: Vec::new(),
             structured: None,
             surface: None,
+            client_session: None,
             revision: 0,
             edited_at: None,
             deleted_at: None,

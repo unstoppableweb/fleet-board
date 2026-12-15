@@ -102,6 +102,12 @@
 }
 
 .status-note {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 5rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   font-size: var(--text-2xs);
   color: var(--fg-secondary);
 }

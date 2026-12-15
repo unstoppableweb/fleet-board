@@ -9,6 +9,7 @@ import type { InboxEventEnvelope } from "../api/types";
 import { InboxController } from "../store/inboxController";
 import type { PresenceUi } from "./Presence";
 import { InboxIcon } from "../ui/icons";
+import { Count } from "../ui/Marker";
 
 export interface InboxUi {
   controller: InboxController;
@@ -89,10 +90,6 @@ export function createInbox(client: ApiClient, onUnauthorized: () => void, prese
   return { controller, tick: () => void tick(), open, setOpen, stream, onEvent, onReset };
 }
 
-function badgeText(count: number): string {
-  return count > 999 ? "999+" : String(count);
-}
-
 /** The header button: "Inbox" with the unread count. */
 export function InboxButton(props: { inbox: InboxUi }): JSX.Element {
   const unread = (): number => {
@@ -117,9 +114,7 @@ export function InboxButton(props: { inbox: InboxUi }): JSX.Element {
       </span>
       <span class="topbar-label">Inbox</span>
       <Show when={unread() > 0}>
-        <span class="badge" data-testid="inbox-badge">
-          {badgeText(unread())}
-        </span>
+        <Count variant="capsule" tone="info" value={unread()} testid="inbox-badge" />
       </Show>
     </button>
   );

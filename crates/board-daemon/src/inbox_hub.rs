@@ -164,6 +164,7 @@ mod tests {
             now: Timestamp(1),
             idempotency: None,
             surface: None,
+            client_session: None,
         };
         let digest = TokenDigest::new([41; 32]);
         let agent = store
@@ -208,6 +209,7 @@ mod tests {
             now: Timestamp(2),
             idempotency: None,
             surface: None,
+            client_session: None,
         };
         let start = store.inbox_head(agent.id).await?;
         for _ in 0..510 {
@@ -297,6 +299,7 @@ mod tests {
                     now: Timestamp(1),
                     idempotency: None,
                     surface: None,
+                    client_session: None,
                 },
                 NewAgent {
                     name: AgentName::parse("future-reader")?,
@@ -320,6 +323,7 @@ mod tests {
             now: Timestamp(2),
             idempotency: None,
             surface: None,
+            client_session: None,
         };
         let message = |text: &'static str| -> Result<SendMessage, board_core::CoreError> {
             Ok(SendMessage {

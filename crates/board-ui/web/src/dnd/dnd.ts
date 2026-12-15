@@ -8,7 +8,7 @@
 export interface DndOptions {
   root: HTMLElement;
   /** Height of one card row in px (card + gap). */
-  row: number;
+  row: number | (() => number);
   /** Loaded ids of a column, in order. */
   ids(status: string): readonly string[];
   /** Columns in display order. */
@@ -61,7 +61,8 @@ const TOUCH_HOLD_MS = 250;
 const EDGE = 48;
 
 export function attachDnd(opts: DndOptions): () => void {
-  const { root, row } = opts;
+  const { root } = opts;
+  const row = (): number => (typeof opts.row === "function" ? opts.row() : opts.row);
   let pending: Pending | null = null;
   let drag: Drag | null = null;
   let line: HTMLElement | null = null;
@@ -96,13 +97,14 @@ export function attachDnd(opts: DndOptions): () => void {
       line.setAttribute("aria-hidden", "true");
     }
     if (line.parentElement !== space) space.append(line);
-    line.style.transform = `translateY(${slot * row}px)`;
+    const r = row();
+    line.style.transform = `translateY(${slot * r}px)`;
     if (drag.keyboard) {
       const scroll = col?.querySelector<HTMLElement>("[data-scroll]");
       if (scroll) {
-        const top = slot * row;
-        if (top < scroll.scrollTop) scroll.scrollTop = top - row;
-        else if (top > scroll.scrollTop + scroll.clientHeight - row) scroll.scrollTop = top - scroll.clientHeight + row;
+        const top = slot * r;
+        if (top < scroll.scrollTop) scroll.scrollTop = top - r;
+        else if (top > scroll.scrollTop + scroll.clientHeight - r) scroll.scrollTop = top - scroll.clientHeight + r;
       }
       col?.scrollIntoView({ block: "nearest", inline: "nearest" });
     }
@@ -117,13 +119,14 @@ export function attachDnd(opts: DndOptions): () => void {
       const status = el.dataset.status;
       if (status && (!best || distance < best.distance)) best = { status, distance, el };
     }
-    if (!best || best.distance > row * 2) return null;
+    const r = row();
+    if (!best || best.distance > r * 2) return null;
     const scroll = best.el.querySelector<HTMLElement>("[data-scroll]");
     if (!scroll) return null;
     const rect = scroll.getBoundingClientRect();
     const offset = y - rect.top + scroll.scrollTop;
     const ids = opts.ids(best.status);
-    let slot = Math.max(0, Math.min(ids.length, Math.round(offset / row)));
+    let slot = Math.max(0, Math.min(ids.length, Math.round(offset / r)));
     if (best.status === drag.from.status && slot > drag.from.index) slot -= 1;
     return { status: best.status, index: slot };
   }

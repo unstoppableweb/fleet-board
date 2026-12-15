@@ -53,7 +53,7 @@ use board_protocol::{
     PATH_MCP, PATH_RPC, PROTOCOL_MAX, PROTOCOL_MIN, PROTOCOL_VERSION, Request, RequestBody,
     Response as RpcResponse, Welcome, sse,
 };
-use board_store::VisibilityScope;
+use board_store::{ItemVisibility, VisibilityScope, WriteDependency};
 use futures::{StreamExt, TryStreamExt, stream};
 use tokio::{
     net::{TcpListener, UnixListener},
@@ -394,25 +394,32 @@ fn router_with(
         hosted_streams,
         egress,
     });
-    let router = Router::new();
-    let router = if serve_mcp {
-        router.route(PATH_MCP, any(mcp_route))
-    } else {
-        router
-    };
-    router
-        .route(PATH_HELLO, get(hello))
-        .route(PATH_RPC, post(rpc))
-        .route(board_protocol::wiki::PATH_WIKI_WRITE, post(wiki::write))
-        .route(board_protocol::wiki::PATH_WIKI_READ, post(wiki::read))
-        .route(board_protocol::wiki::PATH_WIKI_PAGES, get(wiki::list))
-        .route(PATH_ATTACHMENTS, put(upload_attachment))
-        .route(PATH_ATTACHMENT_CONTENT, get(download_attachment))
-        .route(PATH_EVENTS, get(events))
-        .route(PATH_INBOX_EVENTS, get(inbox_events))
+    routes()
+        .into_iter()
+        .filter(|(path, _)| serve_mcp || *path != PATH_MCP)
+        .fold(Router::new(), |router, (path, route)| {
+            router.route(path, route)
+        })
         .fallback(fallback)
         .layer(middleware::from_fn_with_state(Arc::clone(&state), guard))
         .with_state(state)
+}
+
+/// Every route. The request guard holds each hosted reply of a non-SSE
+/// route to its release check; an SSE stream checks each of its events.
+fn routes() -> [(&'static str, axum::routing::MethodRouter<Arc<HttpState>>); 10] {
+    [
+        (PATH_MCP, any(mcp_route)),
+        (PATH_HELLO, get(hello)),
+        (PATH_RPC, post(rpc)),
+        (board_protocol::wiki::PATH_WIKI_WRITE, post(wiki::write)),
+        (board_protocol::wiki::PATH_WIKI_READ, post(wiki::read)),
+        (board_protocol::wiki::PATH_WIKI_PAGES, get(wiki::list)),
+        (PATH_ATTACHMENTS, put(upload_attachment)),
+        (PATH_ATTACHMENT_CONTENT, get(download_attachment)),
+        (PATH_EVENTS, get(events)),
+        (PATH_INBOX_EVENTS, get(inbox_events)),
+    ]
 }
 
 /// Serves both bound listeners, ending SSE streams and draining responses on shutdown.
@@ -489,7 +496,13 @@ async fn wait_shutdown(mut shutdown: watch::Receiver<bool>) {
 fn api_error(error: ApiError) -> Response {
     let status =
         StatusCode::from_u16(error.code.http_status()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-    (status, Json(RpcResponse::Err(error))).into_response()
+    error_reply(status, error)
+}
+
+fn error_reply(status: StatusCode, error: ApiError) -> Response {
+    let mut response = (status, Json(RpcResponse::Err(error))).into_response();
+    response.extensions_mut().insert(LastCheck::global());
+    response
 }
 
 async fn guard(
@@ -505,6 +518,8 @@ async fn guard(
         .or_else(|| protocol_error(request.headers(), request.uri(), api));
     // A refusal is never cached, on the UI's paths as on the API's.
     let refused = rejected.is_some();
+    let request_identity;
+    let _handoff;
     let mut response = if let Some((status, error)) = rejected {
         (status, Json(RpcResponse::Err(error))).into_response()
     } else if mcp && state.mcp.is_none() {
@@ -520,6 +535,7 @@ async fn guard(
                 .path()
                 .strip_prefix("/api/v1/attachments/")
                 .is_some_and(|path| path.ends_with("/content"));
+        let sse = matches!(request.uri().path(), PATH_EVENTS | PATH_INBOX_EVENTS);
         let supplied = request.headers().get(header::AUTHORIZATION);
         let authentication = if let Some(header) = supplied {
             match header
@@ -559,7 +575,7 @@ async fn guard(
             }
             Ok(auth) => {
                 let agent = auth.as_ref().map(|auth| auth.agent.id);
-                let request_identity = auth.clone();
+                request_identity = auth.clone();
                 request.extensions_mut().insert(Identity(auth));
                 let unread = UnreadBudget::new();
                 request.extensions_mut().insert(unread.clone());
@@ -575,13 +591,18 @@ async fn guard(
                 // here, and its last check below still decides its reply
                 // (#228). The test hook fails this read once, as a store
                 // error.
+                let mut check = response.extensions().get::<LastCheck>().cloned();
                 if let Some(agent) = agent {
-                    let count = match &state.egress {
-                        Some(gate) if gate.unread_fails() => {
+                    let read = unread.read(&state.board, agent);
+                    let deadline = check.as_ref().and_then(LastCheck::deadline);
+                    let count = match (&state.egress, deadline) {
+                        (_, Some(by)) if by <= tokio::time::Instant::now() => None,
+                        (Some(gate), _) if gate.unread_fails() => {
                             note_unread_miss(UnreadMiss::StoreError);
                             None
                         }
-                        _ => unread.read(&state.board, agent).await,
+                        (_, Some(by)) => tokio::time::timeout_at(by, read).await.ok().flatten(),
+                        (_, None) => read.await,
                     };
                     if let Some(count) = count
                         && let Ok(value) = HeaderValue::from_str(&count.to_string())
@@ -589,8 +610,12 @@ async fn guard(
                         response.headers_mut().insert("x-board-unread", value);
                     }
                 }
+                let hosted = request_identity
+                    .as_ref()
+                    .is_some_and(|auth| state.board.hosted_read_member(&auth.actor()).is_some());
                 if attachment_download
-                    && response.extensions().get::<LastCheck>().is_none()
+                    && !hosted
+                    && !matches!(check, Some(LastCheck::Download { .. }))
                     && let Some(authentication) = &request_identity
                     && let Err(error) = state.board.still_valid(authentication).await
                 {
@@ -600,15 +625,32 @@ async fn guard(
                 // credential and redaction checks, with no await before the
                 // hand-off. A failed check replaces the response, which then
                 // gets the headers below.
-                if let Some(check) = response.extensions().get::<LastCheck>().cloned()
-                    && let Err(error) = last_check(&state, request_identity.as_ref(), check).await
+                if let Some(gate) = &state.egress
+                    && gate.drops_check()
                 {
-                    // `/mcp` sends its challenge only with a 401.
-                    response = if mcp {
-                        mcp::refused(error)
-                    } else {
-                        api_error(error)
-                    };
+                    check = None;
+                }
+                let released = check.as_ref().is_some_and(LastCheck::is_hosted);
+                let check =
+                    check.filter(|check| hosted || !matches!(check, LastCheck::Hosted { .. }));
+                if hosted && (api || mcp) && !sse && !released {
+                    response = api_error(ApiError::internal("the reply has no release check"));
+                } else if let Some(check) = check {
+                    let pending =
+                        mcp.then(|| response.extensions().get::<mcp::Pending>().is_some());
+                    match last_check(&state, request_identity.as_ref(), check, pending).await {
+                        Ok(guard) => {
+                            _handoff = guard;
+                            // No await since the decision: a hosted cancel
+                            // ends its call under the decision that sends
+                            // its 202.
+                            if let Some(cancel) = response.extensions().get::<mcp::CancelEffect>() {
+                                cancel.run();
+                            }
+                        }
+                        Err(error) if mcp => response = mcp::refused(error),
+                        Err(error) => response = api_error(error),
+                    }
                 }
                 response
             }
@@ -750,11 +792,27 @@ fn ui_on_alias(policy: &Policy, request: &http::Request<Body>, api: bool) -> Opt
 /// a second value must not pick the first). The value is never logged.
 const BOARD_CLIENT: &str = "board-client";
 
+/// The `Board-Session` request header: optional caller session recorded on
+/// events and comments. Only a single valid non-token value is accepted;
+/// absent, duplicate, malformed or token-shaped values become `None`.
+const BOARD_SESSION: &str = "board-session";
+
 fn client_surface(headers: &HeaderMap) -> board_core::Surface {
     let mut values = headers.get_all(BOARD_CLIENT).iter();
     match (values.next(), values.next()) {
         (Some(value), None) => board_core::Surface::from_header(value.to_str().ok()),
         _ => board_core::Surface::Api,
+    }
+}
+
+pub(crate) fn client_session(headers: &HeaderMap) -> Option<String> {
+    let mut values = headers.get_all(BOARD_SESSION).iter();
+    match (values.next(), values.next()) {
+        (Some(value), None) => value
+            .to_str()
+            .ok()
+            .and_then(board_core::parse_client_session),
+        _ => None,
     }
 }
 
@@ -857,11 +915,12 @@ async fn hello(
 ) -> Response {
     let head = state.board.store().head().await;
     if let Some(auth) = &identity.0
+        && state.board.hosted_read_member(&auth.actor()).is_none()
         && let Err(error) = state.board.still_valid(auth).await
     {
         return api_error(error);
     }
-    match head {
+    let mut response = match head {
         Ok(cursor) => Json(Welcome {
             protocol: PROTOCOL_VERSION,
             version: state.board.meta().version.clone(),
@@ -873,7 +932,9 @@ async fn hello(
         })
         .into_response(),
         Err(error) => api_error(map_store_error(error)),
-    }
+    };
+    response.extensions_mut().insert(LastCheck::global());
+    response
 }
 
 /// The last credential or redaction check of a response. The
@@ -896,21 +957,17 @@ enum LastCheck {
         attachment: AttachmentId,
         membership: Option<Arc<DownloadGrant>>,
     },
-    /// A hosted event page, before its membership snapshot and serialization.
-    HostedEvents {
-        generation: u64,
-        membership: Arc<board_store::ReadWatch>,
-    },
-    /// A `/mcp` JSON reply, read after `generation` (a keyed replay when
-    /// `replay`; `None` for a reply that holds no stored data). It never
-    /// waits: a pending or unknown credential change is the retryable
-    /// pending-change answer at once, also when one of the request's own
-    /// checks met one (`pending`) and the change has ended since.
-    Mcp {
-        generation: Option<u64>,
-        membership: Option<Arc<board_store::ReadWatch>>,
-        replay: bool,
-        pending: bool,
+    /// A hosted reply (not a download's) of `kind`, read after the redaction
+    /// generation `noted` (`None`: no removable text), with `visibility`
+    /// watched from before its read; an end of it by the request's own
+    /// commit at `own` alone does not count.
+    Hosted {
+        kind: ReplyKind,
+        item_deletes_watched: bool,
+        deadline: Option<tokio::time::Instant>,
+        noted: Option<u64>,
+        visibility: Vec<Arc<board_store::ReadWatch>>,
+        own: Option<board_core::Seq>,
     },
     /// A first-run mutation's reply (an RPC mutation or an upload):
     /// `expected` is the generation at the request's own commit. The write
@@ -919,9 +976,92 @@ enum LastCheck {
     Committed { expected: u64, method: &'static str },
 }
 
-/// First-run replies that the request guard did not send because a delete
-/// or purge committed after their commit (all servers of this process).
+/// What a hosted reply holds: it decides the answer when its release
+/// check fails ([`hosted_answer`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReplyKind {
+    /// No board data: only the credential decides.
+    Global,
+    /// A read, which the handler runs again after a change.
+    Read,
+    KeyedReplay,
+    /// Its messages are marked read: the same ids read them again.
+    FirstRunReadMessages,
+    /// A first-run write whose reply holds board data.
+    FirstRunData(&'static str),
+    FirstRunNoData,
+    /// The error of a scoped call, which can name protected state.
+    ScopedError,
+    Download,
+}
+
+impl LastCheck {
+    fn watch_write(&mut self, keys: &[WriteDependency], scoped: bool) {
+        if let Self::Hosted {
+            visibility,
+            item_deletes_watched,
+            ..
+        } = self
+            && let Some(parent) = visibility.first().cloned()
+        {
+            visibility.extend(keys.iter().map(|key| parent.dependency(*key)));
+            *item_deletes_watched = scoped;
+        }
+    }
+
+    fn global() -> Self {
+        Self::hosted_or(true, None, ReplyKind::Global, None, Self::Credential)
+    }
+
+    const fn deadline(&self) -> Option<tokio::time::Instant> {
+        match self {
+            Self::Hosted { deadline, .. } => *deadline,
+            _ => None,
+        }
+    }
+
+    const fn is_hosted(&self) -> bool {
+        matches!(
+            self,
+            Self::Hosted { .. }
+                | Self::Download {
+                    membership: Some(_),
+                    ..
+                }
+        )
+    }
+
+    fn hosted_or(
+        hosted: bool,
+        visibility: Option<&Arc<board_store::ReadWatch>>,
+        kind: ReplyKind,
+        noted: Option<u64>,
+        fallback: Self,
+    ) -> Self {
+        if !hosted {
+            return fallback;
+        }
+        let visibility = visibility.into_iter().cloned().collect();
+        Self::Hosted {
+            kind,
+            item_deletes_watched: false,
+            deadline: None,
+            noted,
+            visibility,
+            own: None,
+        }
+    }
+}
+
 static FIRST_RUN_WITHHELD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn note_withheld(state: &HttpState, method: &'static str) {
+    let count = FIRST_RUN_WITHHELD.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    tracing::warn!(method, count, "rpc.first_run_reply_withheld");
+    if let Some(gate) = &state.egress {
+        gate.first_run_withheld();
+    }
+}
 
 /// A first-run reply that holds no text that a delete or purge removes, and
 /// so gets no redaction check: a new token (withheld, it would lock the
@@ -945,11 +1085,15 @@ const fn first_run_unchecked(body: &RequestBody) -> bool {
 /// was noted, when the downloaded attachment is gone, or when the caller's
 /// credential was revoked. For hosted downloads, the row read follows the
 /// credential lookup. The synchronous checks come last in both modes.
-async fn last_check(
+async fn last_check<'a>(
     state: &HttpState,
-    identity: Option<&Authenticated>,
+    identity: Option<&'a Authenticated>,
     check: LastCheck,
-) -> Result<(), ApiError> {
+    mcp_pending: Option<bool>,
+) -> Result<Handoff<'a>, ApiError> {
+    if check.is_hosted() {
+        return hosted_last_check(state, identity, check, mcp_pending).await;
+    }
     let store = state.board.store();
     let generation = match check {
         LastCheck::Download {
@@ -972,24 +1116,13 @@ async fn last_check(
             // end of the caller's grant ends; a delete elsewhere does not.
             membership.is_none().then_some(generation)
         }
-        LastCheck::Reply(generation)
-        | LastCheck::Replay(generation)
-        | LastCheck::HostedEvents { generation, .. } => Some(generation),
-        LastCheck::Credential => None,
-        LastCheck::Mcp { generation, .. } => {
-            identity.ok_or_else(|| ApiError::unauthorized("an agent token is required"))?;
-            generation
-        }
+        LastCheck::Reply(generation) | LastCheck::Replay(generation) => Some(generation),
+        LastCheck::Credential | LastCheck::Hosted { .. } => None,
         LastCheck::Committed { expected, method } => {
             if store.redaction_generation().started == expected {
-                return Ok(());
+                return Ok(None);
             }
-            let count = FIRST_RUN_WITHHELD.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-            // The method name and a count only: no text and no ids.
-            tracing::warn!(method, count, "rpc.first_run_reply_withheld");
-            if let Some(gate) = &state.egress {
-                gate.first_run_withheld();
-            }
+            note_withheld(state, method);
             return Err(board_daemon::board::first_run_reply_withheld());
         }
     };
@@ -1000,55 +1133,18 @@ async fn last_check(
     if let Some(gate) = &state.egress {
         gate.at_credential_read().await;
     }
-    // A pending grant end is waited for before the checks below, which read
-    // the credential and the redaction generation after its outcome.
-    if let LastCheck::HostedEvents { membership, .. }
-    | LastCheck::Mcp {
-        membership: Some(membership),
-        ..
-    } = &check
-    {
-        let _ = membership.revoked().await;
-    }
-    if let LastCheck::Download {
-        membership: Some(ref grant),
-        ..
-    } = check
-    {
-        let auth = identity.ok_or_else(|| ApiError::unauthorized("an agent token is required"))?;
-        check_download_grant(state, auth, grant).await?;
-        if !grant.valid().await {
-            return Err(download_grant_busy());
-        }
-    }
-    let (refused, pending) = credential_answers(&check, identity);
+    let (refused, pending) = credential_answers(mcp_pending, identity);
     if let Some(refusal) = refused {
         return Err(refusal);
     }
     // A reply that holds no stored data needs no redaction compare.
     let overtaken =
         generation.is_some_and(|generation| store.redaction_generation().started != generation);
-    let replay = matches!(
-        check,
-        LastCheck::Replay(_) | LastCheck::Mcp { replay: true, .. }
-    );
-    if overtaken && replay {
+    if overtaken && matches!(check, LastCheck::Replay(_)) {
         return Err(board_daemon::board::stored_result_gone());
     }
     if let Some(pending) = pending {
         return Err(pending);
-    }
-    let event_membership = match check {
-        LastCheck::HostedEvents { membership, .. } => Some(membership),
-        LastCheck::Mcp { membership, .. } => membership,
-        _ => None,
-    };
-    // No await from here: a grant end that began after the wait above
-    // counts as an end.
-    if event_membership.is_some_and(|watch| !watch.is_open()) {
-        return Err(ApiError::snapshot_required(
-            "board access changed; read a new snapshot",
-        ));
     }
     if overtaken {
         return Err(ApiError::unavailable(
@@ -1056,7 +1152,273 @@ async fn last_check(
             true,
         ));
     }
-    Ok(())
+    Ok(None)
+}
+
+type Handoff<'a> = Option<tokio::sync::RwLockWriteGuard<'a, ()>>;
+
+async fn hosted_last_check<'a>(
+    state: &HttpState,
+    identity: Option<&'a Authenticated>,
+    check: LastCheck,
+    mcp_pending: Option<bool>,
+) -> Result<Handoff<'a>, ApiError> {
+    let deadline = check.deadline().unwrap_or_else(release_deadline);
+    let (kind, noted, watches, own, scoped) = match check {
+        LastCheck::Hosted {
+            kind,
+            noted,
+            visibility,
+            own,
+            item_deletes_watched,
+            ..
+        } => (kind, noted, visibility, own, item_deletes_watched),
+        LastCheck::Download {
+            membership: Some(grant),
+            ..
+        } => {
+            let auth =
+                identity.ok_or_else(|| ApiError::unauthorized("an agent token is required"))?;
+            let checked = check_download_grant(state, auth, &grant, deadline);
+            let checked = tokio::time::timeout_at(deadline, checked).await;
+            let watches = checked
+                .unwrap_or_else(|_| Err(download_grant_busy()))
+                .and_then(|()| grant.watches().ok_or_else(download_grant_busy))
+                .map_err(|error| credential_answers(None, identity).0.unwrap_or(error))?;
+            (ReplyKind::Download, None, watches.to_vec(), None, false)
+        }
+        _ => return Ok(None),
+    };
+    // A first-run write with no board data checked its credential in its
+    // own transaction: its reply (a new token too) is never withheld.
+    if kind == ReplyKind::FirstRunNoData {
+        return Ok(None);
+    }
+    if let Some(gate) = &state.egress {
+        gate.at_credential_read().await;
+    }
+    let store = state.board.store();
+    let watches: Vec<&board_store::ReadWatch> = watches.iter().map(AsRef::as_ref).collect();
+    let lock = identity.map(|auth| auth.credential.as_ref());
+    let answers = || credential_answers(mcp_pending, identity);
+    let release = verify_before_release(
+        store.as_ref(),
+        (&watches, own),
+        noted,
+        lock,
+        scoped,
+        answers,
+        deadline,
+    );
+    let answer = hosted_answer(release.await, kind);
+    if let (ReplyKind::FirstRunData(method), Err(error)) = (kind, &answer)
+        && error.code != board_protocol::ErrorCode::Unauthorized
+    {
+        note_withheld(state, method);
+    }
+    answer
+}
+
+fn hosted_answer(release: ReleaseDecision<'_>, kind: ReplyKind) -> Result<Handoff<'_>, ApiError> {
+    use {ReleaseDecision as D, ReplyKind as K};
+    let refused = |error: &ApiError| error.code == board_protocol::ErrorCode::Unauthorized;
+    Err(match (release, kind) {
+        (D::Allow(decision), _) => return Ok(decision),
+        (D::Refused(error), _) if refused(&error) => error,
+        (_, K::FirstRunReadMessages) => ApiError::with_details(
+            board_protocol::ErrorCode::Unavailable,
+            "the messages are marked read, but the reply was not released; \
+             read the same ids again",
+            Some(serde_json::json!({ "reread_ids": true })),
+            true,
+        ),
+        (D::Redacted(_), K::FirstRunData(_)) => board_daemon::board::first_run_reply_withheld(),
+        (D::VisibilityChanged, K::FirstRunData(_)) => ApiError::read_first(
+            "the change committed, but board access changed before the reply was sent; \
+             read the current state, and do not send this request again as it is",
+        ),
+        (D::Refused(_), K::FirstRunData(_)) => ApiError::read_first(
+            "the change committed, but the credential check was inconclusive; \
+             read the current state, and do not send this request again as it is",
+        ),
+        (D::Refused(error) | D::Redacted(Some(error)), K::Read) | (D::Refused(error), _) => error,
+        (D::VisibilityChanged, K::Read) => ApiError::unavailable(
+            "board access changed while the reply was prepared; send the request again",
+            true,
+        ),
+        (D::VisibilityChanged | D::Redacted(_), K::ScopedError) | (D::VisibilityChanged, _) => {
+            ApiError::snapshot_required("board access changed; read a new snapshot")
+        }
+        (D::Redacted(_), K::KeyedReplay) => board_daemon::board::stored_result_gone(),
+        (D::DeadlineExceeded, K::KeyedReplay | K::FirstRunData(_)) => ApiError::read_first(
+            "the change committed, but its reply was not released in time; \
+             read the current state, and do not send this request again as it is",
+        ),
+        (D::DeadlineExceeded, _) => ApiError::unavailable(
+            "the reply was not released in time; send the request again",
+            true,
+        ),
+        (D::Redacted(_), _) => ApiError::unavailable(
+            "a delete committed while the reply was prepared; send the request again",
+            true,
+        ),
+    })
+}
+
+const HOSTED_DECISION_BUDGET: Duration = Duration::from_secs(5);
+
+fn release_deadline() -> tokio::time::Instant {
+    tokio::time::Instant::now() + HOSTED_DECISION_BUDGET
+}
+
+async fn bounded_read(hosted: bool, read: impl Future<Output = Response>) -> Response {
+    if !hosted {
+        return read.await;
+    }
+    let by = release_deadline();
+    let mut response = tokio::time::timeout_at(by, read)
+        .await
+        .unwrap_or_else(|_| api_error(ApiError::unavailable("the read ran out of time", true)));
+    if let Some(LastCheck::Hosted { deadline, .. }) = response.extensions_mut().get_mut() {
+        *deadline = Some(by);
+    }
+    response
+}
+
+enum ReleaseDecision<'a> {
+    /// The reply or chunk may leave, with the credential decision when the
+    /// check took it. No await may come between this and the hand-off.
+    Allow(Handoff<'a>),
+    /// The credential answer: a confirmed refusal or expiry first, then a
+    /// pending or unknown change.
+    Refused(ApiError),
+    /// A watched access ended (a grant, the agent, an item move or delete).
+    VisibilityChanged,
+    /// A delete or purge that began after `noted` committed, with the
+    /// pending credential answer at that check.
+    Redacted(Option<ApiError>),
+    /// The decision did not end before its deadline.
+    DeadlineExceeded,
+}
+
+async fn verify_before_release<'a>(
+    store: &dyn board_store::Store,
+    (visibility, own): (&[&board_store::ReadWatch], Option<board_core::Seq>),
+    mut noted: Option<u64>,
+    lock: Option<&'a board_daemon::CredentialLock>,
+    item_deletes_watched: bool,
+    credential: impl Fn() -> (Option<ApiError>, Option<ApiError>),
+    deadline: tokio::time::Instant,
+) -> ReleaseDecision<'a> {
+    let past = || tokio::time::Instant::now() >= deadline;
+    let redacted =
+        |noted: Option<u64>| noted.is_some_and(|b| store.redaction_generation().started != b);
+    // A confirmed refusal or expiry comes before every other answer.
+    let refused_or = |other| credential().0.map_or(other, ReleaseDecision::Refused);
+    let mut committed = false;
+    loop {
+        if past() {
+            return refused_or(ReleaseDecision::DeadlineExceeded);
+        }
+        if let Some(watch) = visibility.iter().find(|watch| !watch.is_open_for(own)) {
+            let ended = tokio::time::timeout_at(deadline, watch.revoked_for(own)).await;
+            // A timeout polls its future first: an outcome that came past
+            // the deadline is no outcome.
+            if past() {
+                return refused_or(ReleaseDecision::DeadlineExceeded);
+            }
+            if ended == Ok(true) {
+                // A credential change ends the watches of its agent at its
+                // commit, before its outcome is known: the outcome answers
+                // first, within the same deadline.
+                if let (Some(lock), Some(_)) = (lock, credential().1) {
+                    let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+                    let guard = lock.decide(left).await;
+                    // A ready lock and an expired deadline: the deadline
+                    // answers.
+                    if guard.is_none() || past() {
+                        return refused_or(ReleaseDecision::DeadlineExceeded);
+                    }
+                    let (refused, pending) = credential();
+                    if let Some(error) = refused.or(pending) {
+                        return ReleaseDecision::Refused(error);
+                    }
+                }
+                return refused_or(ReleaseDecision::VisibilityChanged);
+            }
+            continue;
+        }
+        if let Some(before) = noted.filter(|_| redacted(noted)) {
+            if committed {
+                let (refused, pending) = credential();
+                return refused
+                    .map_or(ReleaseDecision::Redacted(pending), ReleaseDecision::Refused);
+            }
+            match unredacted_since(store, before, deadline, item_deletes_watched).await {
+                Some(after) => noted = Some(after),
+                None if past() => return refused_or(ReleaseDecision::DeadlineExceeded),
+                // The delete can end a watch too: that end answers first.
+                None => committed = true,
+            }
+            continue;
+        }
+        let decision = match lock {
+            Some(lock) => {
+                let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+                let Some(decision) = lock.decide(left).await else {
+                    return refused_or(ReleaseDecision::DeadlineExceeded);
+                };
+                Some(decision)
+            }
+            None => None,
+        };
+        // The final barrier: no await from here to the hand-off. A pending
+        // credential answer comes after a redaction or a visibility change.
+        if past() {
+            return refused_or(ReleaseDecision::DeadlineExceeded);
+        }
+        let (refused, pending) = credential();
+        if let Some(error) = refused {
+            return ReleaseDecision::Refused(error);
+        }
+        if redacted(noted) || visibility.iter().any(|watch| !watch.is_open_for(own)) {
+            drop(decision);
+            continue;
+        }
+        return pending.map_or(ReleaseDecision::Allow(decision), ReleaseDecision::Refused);
+    }
+}
+
+/// The redaction generation to note in place of `noted` when no redacting
+/// write that began after `noted` committed. A write in progress is waited
+/// for, at most until `deadline`; `None` after a commit or past the
+/// deadline.
+async fn unredacted_since(
+    store: &dyn board_store::Store,
+    mut noted: u64,
+    deadline: tokio::time::Instant,
+    item_deletes_watched: bool,
+) -> Option<u64> {
+    loop {
+        if tokio::time::Instant::now() >= deadline {
+            return None;
+        }
+        let settled = store.redaction_settled();
+        let generation = store.redaction_generation();
+        if generation.started == noted {
+            return Some(noted);
+        }
+        if generation.committed_since(noted)
+            && (!item_deletes_watched || generation.committed_except_item_deletes > noted)
+        {
+            return None;
+        }
+        if generation.settled() {
+            noted = generation.finished;
+            continue;
+        }
+        tokio::time::timeout_at(deadline, settled).await.ok()?;
+    }
 }
 
 /// The credential answers of a last check, final first: a confirmed
@@ -1065,21 +1427,21 @@ async fn last_check(
 /// `/mcp` also when one of the request's own checks met a pending change
 /// that has ended since).
 fn credential_answers(
-    check: &LastCheck,
+    mcp_pending: Option<bool>,
     identity: Option<&Authenticated>,
 ) -> (Option<ApiError>, Option<ApiError>) {
     let Some(auth) = identity else {
         return (None, None);
     };
-    match check {
-        LastCheck::Mcp { pending, .. } => {
+    match mcp_pending {
+        Some(pending) => {
             let (refused, retryable) = mcp::credential_answers(auth);
             (
                 refused,
                 retryable.or_else(|| pending.then(board_daemon::board::credential_change_pending)),
             )
         }
-        _ => match auth.refusal() {
+        None => match auth.refusal() {
             Some(refusal) if refusal.code == board_protocol::ErrorCode::Unauthorized => {
                 (Some(refusal), None)
             }
@@ -1097,11 +1459,186 @@ fn credential_answers(
 /// can retry.
 const RPC_REDACTION_RUNS: u32 = 3;
 
-const fn reads_board_events(body: &RequestBody) -> bool {
-    matches!(
+/// The only hosted requests that hold no board data and so need no
+/// visibility watch: every other hosted read or reply registers one before
+/// it runs (fail closed).
+const fn is_unscoped_global(body: &RequestBody) -> bool {
+    first_run_unchecked(body)
+        || matches!(
+            body,
+            RequestBody::Whoami(_)
+                | RequestBody::GetPresence(_)
+                | RequestBody::DaemonStatus(_)
+                | RequestBody::GetSettings(_)
+                | RequestBody::InboxCounts(_)
+                | RequestBody::Shutdown(_)
+                | RequestBody::TestDelivery(_)
+        )
+}
+
+async fn read_scope(
+    board: &Board,
+    agent: AgentId,
+    body: &mut RequestBody,
+) -> Option<VisibilityScope> {
+    use RequestBody as Call;
+    let item = |item: &ItemRef| match item {
+        ItemRef::Id(id) => {
+            let items = ItemVisibility::Items(vec![*id]);
+            Some(VisibilityScope::hosted(agent, vec![], items))
+        }
+        _ => None,
+    };
+    let reference = match body {
+        Call::GetAgent(_) | Call::ListAgents(_) | Call::ListMembers(_) => {
+            let peers = ItemVisibility::PeerLeftSharedBoard;
+            return Some(VisibilityScope::hosted(agent, vec![], peers));
+        }
+        Call::GetBoard(params) => &mut params.board,
+        Call::ListStatuses(params) => &mut params.board,
+        Call::ListLabels(params) => &mut params.board,
+        Call::GetWait(params) => return item(&params.item),
+        Call::GetDescriptionRevision(params) => return item(&params.item),
+        Call::ListComments(params) => return item(&params.item),
+        Call::ListAttachments(params) => return item(&params.item),
+        Call::ListReactions(params) => return item(&params.item),
+        _ => return None,
+    };
+    let store = board.store();
+    let id = match reference {
+        BoardRef::Id(id) => *id,
+        BoardRef::Slug(_) => store
+            .resolve_board_for_member(reference, agent)
+            .await
+            .ok()?,
+    };
+    *reference = BoardRef::Id(id);
+    Some(VisibilityScope::grants(agent, &[id]))
+}
+
+fn scope_write(
+    check: &mut LastCheck,
+    body: &RequestBody,
+    result: Option<&serde_json::Value>,
+    seen: &board_store::write_scope::References,
+) -> bool {
+    use WriteDependency::{AllGrants, AllItems, Grant, Item};
+    use board_store::write_scope::Target;
+    let Some(reply) = result else {
+        check.watch_write(&[AllGrants, AllItems], false);
+        return false;
+    };
+    if first_run_unchecked(body) {
+        check.watch_write(&[AllGrants], true);
+        return true;
+    }
+    let target = board_daemon::board::hosted_write_target(body);
+    let mut grant = AllGrants;
+    let mut keys = Vec::new();
+    let claim = matches!(
         body,
-        RequestBody::EventsAfter(_) | RequestBody::Activity(_) | RequestBody::ItemHistory(_)
-    )
+        RequestBody::ClaimNextTask(_) | RequestBody::ClaimNextOwnedTask(_)
+    );
+    let create = matches!(body, RequestBody::CreateItem(_));
+    let card = if claim {
+        &reply["task"]
+    } else {
+        &reply["item"]
+    };
+    let mut scoped = true;
+    if let Target::Board(reference) | Target::AdminBoard(reference) = &target {
+        // The board that the dispatch resolved comes first: the reply names
+        // the board of its own write.
+        let named = match reference {
+            BoardRef::Id(id) => Some(*id),
+            BoardRef::Slug(_) => seen
+                .boards
+                .iter()
+                .find_map(|(bound, id)| (bound == reference).then_some(*id))
+                .or_else(|| {
+                    [
+                        &reply["board"]["id"],
+                        &reply["label"]["board_id"],
+                        &reply["status"]["board_id"],
+                        &reply["watch"]["board_id"],
+                        &reply["statuses"][0]["board_id"],
+                        &card["board_id"],
+                    ]
+                    .into_iter()
+                    .find_map(|value| value.as_str()?.parse().ok())
+                }),
+        };
+        if let Some(board) = named
+            && (!(claim || create) || reply["replayed"] == false)
+        {
+            grant = Grant(board);
+        }
+        if !claim && !create {
+            check.watch_write(&[grant], true);
+            return true;
+        }
+    }
+    let item = [
+        &card["id"],
+        &reply["comment"]["item_id"],
+        &reply["root"]["item_id"],
+        &reply["attachment"]["item_id"],
+    ]
+    .into_iter()
+    .find_map(|value| value.as_str()?.parse().ok())
+    .or(match &target {
+        Target::Item(ItemRef::Id(id), _) => Some(*id),
+        Target::Item(reference, _) => seen
+            .items
+            .iter()
+            .find_map(|(bound, id)| (bound == reference).then_some(*id)),
+        _ => None,
+    });
+    // The counts of a card come from tasks on other boards, and the store
+    // names none: the watch covers every grant and item.
+    let counts = card["dep_count"].as_u64().is_some_and(|count| count > 0);
+    if !reply["cleared_relation"].is_null() || counts {
+        scoped = false;
+    } else if let Some(id) = item {
+        keys.push(Item(id));
+        for related in [
+            &card["parent_id"],
+            &card["project_id"],
+            &card["duplicate_of"]["id"],
+            &reply["cleared"]["project"]["id"],
+            &reply["cleared"]["parent"]["id"],
+        ] {
+            if let Some(id) = related.as_str().and_then(|value| value.parse().ok()) {
+                keys.push(Item(id));
+                grant = AllGrants;
+            }
+        }
+    } else if !claim || !card.is_null() {
+        scoped = false;
+    }
+    if scoped {
+        keys.push(grant);
+        check.watch_write(&keys, true);
+    } else {
+        check.watch_write(&[AllGrants, AllItems], false);
+    }
+    scoped
+}
+
+async fn watch_hosted(
+    board: &Board,
+    actor: &ActorRef,
+    global: bool,
+    scope: Option<&VisibilityScope>,
+) -> Result<Option<Arc<board_store::ReadWatch>>, ApiError> {
+    let Some(agent) = board.hosted_read_member(actor).filter(|_| !global) else {
+        return Ok(None);
+    };
+    let scope = scope
+        .cloned()
+        .unwrap_or_else(|| VisibilityScope::hosted(agent, vec![], ItemVisibility::AllItemMoves));
+    let watch = board.store().watch_visibility(scope).await;
+    watch.map(Some).map_err(map_store_error)
 }
 
 async fn rpc(
@@ -1119,13 +1656,10 @@ async fn rpc(
         .next()
         .is_some_and(|v| v.trim().eq_ignore_ascii_case("application/json"))
     {
-        return (
+        return error_reply(
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
-            Json(RpcResponse::Err(ApiError::invalid_request(
-                "Content-Type must be application/json",
-            ))),
-        )
-            .into_response();
+            ApiError::invalid_request("Content-Type must be application/json"),
+        );
     }
     let Ok(body) = body else {
         return api_error(ApiError::invalid_request(
@@ -1145,6 +1679,18 @@ async fn rpc(
         Ok(request) => request,
         Err(error) => return api_error(error),
     };
+    let member = state.board.hosted_read_member(&identity.actor());
+    let bounded = member.is_some() && !request.body.mutates();
+    let dispatch = dispatch_rpc(state, identity, headers, request);
+    bounded_read(bounded, dispatch).await
+}
+
+async fn dispatch_rpc(
+    state: Arc<HttpState>,
+    identity: Identity,
+    headers: HeaderMap,
+    request: Request,
+) -> Response {
     let shutdown = matches!(request.body, RequestBody::Shutdown(_));
     if matches!(request.body, RequestBody::Backup(_)) && matches!(state.policy, Policy::Tcp(_)) {
         return api_error(ApiError::forbidden("backup requires the Unix socket"));
@@ -1152,113 +1698,15 @@ async fn rpc(
     if shutdown && matches!(state.policy, Policy::Tcp(_)) {
         return api_error(ApiError::forbidden("shutdown requires the Unix socket"));
     }
-    // A probe waits on worker I/O and has no credential-bearing store write.
-    // Recheck its caller as for reads before returning the outcome.
-    let probe = matches!(request.body, RequestBody::TestDelivery(_));
-    let mutates = request.body.mutates() && !probe;
-    // A probe outcome and a shutdown acknowledgement hold no stored text,
-    // and running them again is not safe: they are never run again.
-    let rerun = !shutdown && !probe;
-    let store = state.board.store();
-    let mut runs = 0;
-    // The first reply of a keyed replay: a run again only reads its stored
-    // result (`replay_stored`), and never runs the mutation.
-    let mut replayed: Option<serde_json::Value> = None;
-    let (result, last) = loop {
-        let generation = store.redaction_generation().finished;
-        let actor = identity.actor();
-        let membership = if let Some(agent) = state
-            .board
-            .hosted_read_member(&actor)
-            .filter(|_| reads_board_events(&request.body))
-        {
-            match store
-                .watch_visibility(VisibilityScope::grants(agent, &[]))
-                .await
-            {
-                Ok(watch) => Some(watch),
-                Err(error) => return api_error(map_store_error(error)),
-            }
-        } else {
-            None
-        };
-        let surface = Some(client_surface(&headers));
-        // The scope notes the generation at the request's own commits.
-        let (result, note) = board_store::commit_note::scope(async {
-            match &replayed {
-                Some(first) => {
-                    state
-                        .board
-                        .replay_stored(request.clone(), &actor, surface, first)
-                        .await
-                }
-                None => {
-                    state
-                        .board
-                        .dispatch_from(request.clone(), &actor, surface)
-                        .await
-                }
-            }
-        })
-        .await;
-        if let Some(gate) = &state.egress {
-            gate.dispatched_held().await;
-        }
-        let reread = needs_credential_recheck(mutates, &result);
-        // A first-run mutation's reply is checked against the generation at
-        // its own commit; with none noted, against the one noted before the
-        // dispatch (fail closed). ARCHITECTURE §5 "First-run mutation replies".
-        let last = match &result {
-            Ok(_) if shutdown => None,
-            Ok(_) if probe => Some(LastCheck::Credential),
-            Ok(_) if reread && mutates => Some(LastCheck::Replay(generation)),
-            Ok(_) if reread => Some(membership.map_or(
-                LastCheck::Reply(generation),
-                |membership| LastCheck::HostedEvents {
-                    generation,
-                    membership,
-                },
-            )),
-            Ok(_) if mutates && !first_run_unchecked(&request.body) => Some(LastCheck::Committed {
-                expected: note.expected().unwrap_or(generation),
-                method: request.body.name(),
-            }),
-            _ => None,
-        };
-        if reread && let Some(auth) = &identity.0 {
-            if let Some(gate) = &state.egress {
-                gate.reply_held().await;
-            }
-            if let Err(error) = state.board.still_valid(auth).await {
-                return api_error(error);
-            }
-        }
-        // A read that a delete or purge followed runs again; a keyed replay
-        // reads its stored result again, which the delete rewrote, and the
-        // mutation never runs again. The guard runs the last check after its
-        // own awaits. ARCHITECTURE §5 "Buffered copies".
-        if !reread || !rerun || store.redaction_generation().started == generation {
-            break (result, last);
-        }
-        if mutates
-            && replayed.is_none()
-            && let Ok(first) = result
-        {
-            replayed = Some(first);
-        }
-        runs += 1;
-        if runs == RPC_REDACTION_RUNS {
-            return api_error(if mutates {
-                board_daemon::board::stored_result_gone()
-            } else {
-                ApiError::unavailable(
-                    "a delete committed while the reply was prepared; send the request again",
-                    true,
-                )
-            });
-        }
-        board_daemon::hub::settled_generation(store.as_ref()).await;
-    };
+    let (result, last) = dispatch_checked(
+        &state.board,
+        &identity,
+        state.egress.as_ref(),
+        client_surface(&headers),
+        client_session(&headers).as_deref(),
+        request,
+    )
+    .await;
     let mut response = match result {
         Err(error) => api_error(error),
         Ok(value) if shutdown => {
@@ -1284,6 +1732,215 @@ async fn rpc(
         response.extensions_mut().insert(last);
     }
     response
+}
+
+async fn dispatch_checked(
+    board: &Board,
+    identity: &Identity,
+    egress: Option<&test_support::Hold>,
+    surface: board_core::Surface,
+    client_session: Option<&str>,
+    mut request: Request,
+) -> (Result<serde_json::Value, ApiError>, Option<LastCheck>) {
+    let member = board.hosted_read_member(&identity.actor());
+    let shutdown = matches!(request.body, RequestBody::Shutdown(_));
+    // A probe waits on worker I/O and has no credential-bearing store write.
+    // Recheck its caller as for reads before returning the outcome.
+    let probe = matches!(request.body, RequestBody::TestDelivery(_));
+    let mutates = request.body.mutates() && !probe;
+    // A probe outcome and a shutdown acknowledgement hold no stored text,
+    // and running them again is not safe: they are never run again.
+    let rerun = !shutdown && !probe;
+    let store = board.store();
+    let mut runs = 0;
+    // The first reply of a keyed replay: a run again only reads its stored
+    // result (`replay_stored`), and never runs the mutation.
+    let mut replayed: Option<serde_json::Value> = None;
+    let hosted = member.is_some();
+    let write = hosted
+        && mutates
+        && (first_run_unchecked(&request.body)
+            || !matches!(
+                board_daemon::board::hosted_write_target(&request.body),
+                board_store::write_scope::Target::Global
+                    | board_store::write_scope::Target::Relation(..)
+            ));
+    let scope = match member {
+        Some(agent) if write => Some(VisibilityScope::hosted(
+            agent,
+            vec![],
+            ItemVisibility::WriteReply,
+        )),
+        Some(_) if mutates => None,
+        Some(agent) => read_scope(board, agent, &mut request.body).await,
+        None => None,
+    };
+    // A keyed write can replay a stored result: it is watched from before
+    // its ledger read, and counts as unchecked only once it ran first.
+    let keyed_unchecked =
+        request.meta.idempotency_key.is_some() && first_run_unchecked(&request.body);
+    let global = is_unscoped_global(&request.body) && !keyed_unchecked;
+    let mut membership = None;
+    let mut reload = None;
+    let (result, mut last) = loop {
+        let generation = store.redaction_generation().finished;
+        let actor = identity.actor();
+        if replayed.is_none() {
+            membership = match watch_hosted(board, &actor, global, scope.as_ref()).await {
+                Ok(watch) => watch,
+                Err(error) => return (Err(error), None),
+            };
+        }
+        let check = |kind, noted, fallback| {
+            LastCheck::hosted_or(hosted, membership.as_ref(), kind, noted, fallback)
+        };
+        if let Some(gate) = egress {
+            gate.before_dispatch_held().await;
+        }
+        let surface = Some(surface);
+        let session = client_session.map(str::to_owned);
+        // The scope notes the generation at the request's own commits.
+        let dispatch = Box::pin(board_store::write_scope::collect(
+            board_store::commit_note::scope(async {
+                match &replayed {
+                    Some(first) => {
+                        board
+                            .replay_stored_session(request.clone(), &actor, surface, session, first)
+                            .await
+                    }
+                    None => {
+                        board
+                            .dispatch_from_session(request.clone(), &actor, surface, session)
+                            .await
+                    }
+                }
+            }),
+        ));
+        let ((result, note), seen) = if let Some(by) = reload {
+            let Ok(reply) = tokio::time::timeout_at(by, dispatch).await else {
+                let last = check(ReplyKind::KeyedReplay, None, LastCheck::Credential);
+                break (Err(board_daemon::board::stored_result_gone()), Some(last));
+            };
+            reply
+        } else {
+            dispatch.await
+        };
+        if let Some(gate) = egress {
+            gate.dispatched_held().await;
+        }
+        let reread = needs_credential_recheck(mutates, &result);
+        // A first-run mutation's reply is checked against the generation at
+        // its own commit; with none noted, against the one noted before the
+        // dispatch (fail closed). ARCHITECTURE §5 "First-run mutation replies".
+        // Hosted, a reply with board data is also checked against its watch,
+        // and an error of a scoped call too.
+        let (expected, method) = (note.expected().unwrap_or(generation), request.body.name());
+        let mut last = match &result {
+            Ok(_) if shutdown => None,
+            Ok(_) if probe => Some(check(ReplyKind::Global, None, LastCheck::Credential)),
+            Ok(_) if reread && mutates => Some(check(
+                ReplyKind::KeyedReplay,
+                Some(generation),
+                LastCheck::Replay(generation),
+            )),
+            Ok(_) if reread && global => {
+                Some(check(ReplyKind::Global, None, LastCheck::Reply(generation)))
+            }
+            Ok(_) if reread => Some(check(
+                ReplyKind::Read,
+                Some(generation),
+                LastCheck::Reply(generation),
+            )),
+            Ok(_) if mutates && !first_run_unchecked(&request.body) => {
+                let kind = if matches!(request.body, RequestBody::ReadMessages(_)) {
+                    ReplyKind::FirstRunReadMessages
+                } else {
+                    ReplyKind::FirstRunData(method)
+                };
+                let mut last = check(
+                    kind,
+                    Some(expected),
+                    LastCheck::Committed { expected, method },
+                );
+                // The write's own commit alone does not end its watch.
+                if let LastCheck::Hosted { own, .. } = &mut last {
+                    *own = note.seq();
+                }
+                Some(last)
+            }
+            Ok(_) if mutates => {
+                hosted.then(|| check(ReplyKind::FirstRunNoData, None, LastCheck::Credential))
+            }
+            Err(_) if membership.is_some() => Some(check(
+                ReplyKind::ScopedError,
+                Some(generation),
+                LastCheck::Credential,
+            )),
+            _ => None,
+        };
+        let scoped = write
+            && last.as_mut().is_some_and(|check| {
+                scope_write(check, &request.body, result.as_ref().ok(), &seen)
+            });
+        if reread && let Some(auth) = &identity.0 {
+            if let Some(gate) = egress {
+                gate.reply_held().await;
+            }
+            if !hosted && let Err(error) = board.still_valid(auth).await {
+                return (Err(error), None);
+            }
+        }
+        // A read that a delete or purge followed runs again, and a hosted
+        // read whose watch ended too, with a new watch; a keyed replay reads
+        // its stored result again, which the delete rewrote, and the
+        // mutation never runs again. The guard runs the last check after its
+        // own awaits. ARCHITECTURE §5 "Buffered copies".
+        let watch_ended = !mutates && membership.as_ref().is_some_and(|watch| !watch.is_open());
+        if !reread || !rerun || (store.redaction_generation().started == generation && !watch_ended)
+        {
+            break (result, last);
+        }
+        if hosted && mutates {
+            let by = *reload.get_or_insert_with(release_deadline);
+            if unredacted_since(store.as_ref(), generation, by, scoped)
+                .await
+                .is_some()
+                || tokio::time::Instant::now() >= by
+            {
+                break (result, last);
+            }
+        }
+        if mutates
+            && replayed.is_none()
+            && let Ok(first) = result
+        {
+            replayed = Some(first);
+        }
+        runs += 1;
+        if runs == RPC_REDACTION_RUNS {
+            let error = if mutates {
+                board_daemon::board::stored_result_gone()
+            } else {
+                ApiError::unavailable(
+                    "a delete committed while the reply was prepared; send the request again",
+                    true,
+                )
+            };
+            break (Err(error), reload.and(last));
+        }
+        let settled = board_daemon::hub::settled_generation(store.as_ref());
+        if let Some(by) = reload {
+            if tokio::time::timeout_at(by, settled).await.is_err() {
+                break (Err(board_daemon::board::stored_result_gone()), last);
+            }
+        } else {
+            settled.await;
+        }
+    };
+    if let Some(LastCheck::Hosted { deadline, .. }) = &mut last {
+        *deadline = reload;
+    }
+    (result, last)
 }
 
 /// Attachment uploads return HTTP 200 with the standard RPC result envelope.
@@ -1312,46 +1969,95 @@ async fn upload_attachment(
     let mut reader = StreamReader::new(stream);
     let store = state.board.store();
     let generation = store.redaction_generation().finished;
-    let (uploaded, note) = Box::pin(board_store::commit_note::scope(attachments.upload(
-        request,
-        &actor,
-        Some(client_surface(&headers)),
-        &mut reader,
-    )))
+    let scope = state
+        .board
+        .hosted_read_member(&actor)
+        .map(|agent| VisibilityScope::hosted(agent, vec![], ItemVisibility::WriteReply));
+    let membership = match watch_hosted(&state.board, &actor, false, scope.as_ref()).await {
+        Ok(membership) => membership,
+        Err(error) => return api_error(error),
+    };
+    let hosted = membership.is_some();
+    if let Some(parent) = &membership {
+        let item = match &request.item {
+            ItemRef::Id(id) => Some(*id),
+            reference => store
+                .resolve_item_for_member(reference, authentication.agent.id)
+                .await
+                .ok(),
+        };
+        if let Some(id) = item {
+            parent.dependency(WriteDependency::Item(id));
+        }
+    }
+    let check = |kind, noted, fallback| {
+        LastCheck::hosted_or(hosted, membership.as_ref(), kind, noted, fallback)
+    };
+    let session = client_session(&headers);
+    let (uploaded, note) = Box::pin(board_store::commit_note::scope(
+        attachments.upload_with_session(
+            request,
+            &actor,
+            Some(client_surface(&headers)),
+            session.clone(),
+            &mut reader,
+        ),
+    ))
     .await;
     if let Some(gate) = &state.egress {
         gate.dispatched_held().await;
     }
     match uploaded {
-        // A replay comes from the ledger, not from a credential-checked write:
-        // recheck the token, as the RPC path does, so one revoked during the
-        // request never receives the stored result.
         Ok(uploaded) => {
-            let last = if uploaded.replayed {
+            let mut last = if uploaded.replayed {
                 if let Some(gate) = &state.egress {
                     gate.reply_held().await;
                 }
-                if let Err(error) = state.board.still_valid(&authentication).await {
+                if !hosted && let Err(error) = state.board.still_valid(&authentication).await {
                     return api_error(error);
                 }
-                Some(LastCheck::Replay(generation))
+                let replay = LastCheck::Replay(generation);
+                check(ReplyKind::KeyedReplay, Some(generation), replay)
             } else {
                 // A first-run upload is a first-run mutation.
-                Some(LastCheck::Committed {
-                    expected: note.expected().unwrap_or(generation),
-                    method: "upload_attachment",
-                })
+                authentication.check_session_mismatch("attachment.add", session.as_deref());
+                let expected = note.expected().unwrap_or(generation);
+                let method = "upload_attachment";
+                let committed = LastCheck::Committed { expected, method };
+                check(ReplyKind::FirstRunData(method), Some(expected), committed)
             };
+            last.watch_write(
+                &[
+                    WriteDependency::AllGrants,
+                    WriteDependency::Item(uploaded.attachment.item_id),
+                ],
+                true,
+            );
             let mut response = match serde_json::to_value(uploaded) {
                 Ok(value) => (StatusCode::OK, Json(RpcResponse::Ok(value))).into_response(),
                 Err(_) => return api_error(ApiError::internal("response encoding failed")),
             };
-            if let Some(last) = last {
+            response.extensions_mut().insert(last);
+            response
+        }
+        Err(error) => {
+            let error = state.board.membership_error(&actor, error);
+            let scoped = error.details.is_some();
+            let mut response = attachment_upload_error(error);
+            if scoped {
+                let mut last = check(
+                    ReplyKind::ScopedError,
+                    Some(generation),
+                    LastCheck::global(),
+                );
+                last.watch_write(
+                    &[WriteDependency::AllGrants, WriteDependency::AllItems],
+                    false,
+                );
                 response.extensions_mut().insert(last);
             }
             response
         }
-        Err(error) => attachment_upload_error(state.board.membership_error(&actor, error)),
     }
 }
 
@@ -1368,7 +2074,28 @@ async fn download_attachment(
     };
     let actor = identity.actor();
     let store = state.board.store();
-    let hosted = state.board.hosted_read_member(&actor).is_some();
+    let opening = match state.board.hosted_read_member(&actor) {
+        Some(agent) => {
+            let grants = VisibilityScope::grants(agent, &[]);
+            let all = match store.watch_visibility(grants).await {
+                Ok(all) => all,
+                Err(error) => return api_error(map_store_error(error)),
+            };
+            let attachment = match state.board.read_attachment(id, &actor).await {
+                Ok(row) => row.value,
+                Err(error) => return api_error(error),
+            };
+            let scope = VisibilityScope::attachment(agent, &attachment);
+            match store.watch_visibility(scope).await {
+                Ok(_) if !all.is_open() => return api_error(download_grant_busy()),
+                Ok(grant) => Some((attachment.board_id, grant)),
+                Err(error) => return api_error(map_store_error(error)),
+            }
+        }
+        None => None,
+    };
+    let hosted = opening.is_some();
+    let watched = opening.as_ref().map(|(board, _)| *board);
     let mut runs = 0;
     let (attachment, object, generation) = loop {
         let generation = store.redaction_generation().finished;
@@ -1379,10 +2106,16 @@ async fn download_attachment(
         if let Some(gate) = &state.egress {
             gate.reply_held().await;
         }
-        if let Some(authentication) = &identity.0
+        if !hosted
+            && let Some(authentication) = &identity.0
             && let Err(error) = state.board.still_valid(authentication).await
         {
             return api_error(error);
+        }
+        // A hosted download whose attachment moved off the watched board
+        // is asked again.
+        if watched.is_some_and(|board| board != attachment.board_id) {
+            return api_error(download_grant_busy());
         }
         if hosted || store.redaction_generation().started == generation {
             break (attachment, object, generation);
@@ -1401,9 +2134,10 @@ async fn download_attachment(
         "attachment; filename*=UTF-8''{}",
         encode_rfc5987_filename(attachment.name.as_str())
     );
-    let membership = hosted.then(|| {
+    let membership = opening.map(|(_, opening)| {
         Arc::new(DownloadGrant {
             initial: attachment.clone(),
+            opening,
             watch: OnceLock::new(),
         })
     });
@@ -1412,7 +2146,7 @@ async fn download_attachment(
         let gate = state.egress.clone();
         let authentication = identity.0.filter(|_| hosted).map(Arc::new);
         let membership = membership.clone();
-        ReaderStream::new(object.reader).take_while(move |_| {
+        ReaderStream::new(object.reader).scan((), move |(), chunk| {
             let store = Arc::clone(&store);
             let gate = gate.clone();
             let authentication = authentication.clone();
@@ -1422,17 +2156,29 @@ async fn download_attachment(
                     if let Some(gate) = &gate {
                         gate.at_body_read().await;
                     }
-                    // The watch wait comes first: the credential and expiry
-                    // checks read their state after its outcome.
-                    return grant.valid().await
-                        && authentication.refusal().is_none()
-                        && !mcp::expired(authentication.agent.expires_at);
+                    let watches = grant.watches()?;
+                    let deadline = release_deadline();
+                    let watches: Vec<_> = watches.iter().map(AsRef::as_ref).collect();
+                    let release = verify_before_release(
+                        store.as_ref(),
+                        (&watches, None),
+                        None,
+                        Some(authentication.credential.as_ref()),
+                        false,
+                        || mcp::credential_answers(&authentication),
+                        deadline,
+                    );
+                    let ReleaseDecision::Allow(_handoff) = release.await else {
+                        return None;
+                    };
+                    return Some(chunk.map(hyper::body::Frame::data));
                 }
-                store.redaction_generation().started == generation
+                (store.redaction_generation().started == generation)
+                    .then(|| chunk.map(hyper::body::Frame::data))
             }
         })
     };
-    let mut response = Body::from_stream(chunks).into_response();
+    let mut response = Body::new(http_body_util::StreamBody::new(chunks)).into_response();
     let headers = response.headers_mut();
     headers.insert(
         header::CONTENT_TYPE,
@@ -1474,24 +2220,24 @@ async fn download_attachment(
 #[derive(Debug)]
 struct DownloadGrant {
     initial: board_core::Attachment,
+    opening: Arc<board_store::ReadWatch>,
     watch: OnceLock<Arc<board_store::ReadWatch>>,
 }
 
 impl DownloadGrant {
-    /// Whether the checked access is open. A pending end of it is waited
-    /// for: its commit ends the download, its rollback lets it go on.
-    async fn valid(&self) -> bool {
-        match self.watch.get() {
-            Some(watch) => !watch.revoked().await,
-            None => false,
-        }
+    fn watches(&self) -> Option<[Arc<board_store::ReadWatch>; 2]> {
+        let watch = self.watch.get()?;
+        Some([Arc::clone(&self.opening), Arc::clone(watch)])
     }
 }
 
+/// Registers the watch of a hosted download's grant, at most
+/// [`RPC_REDACTION_RUNS`] times and within `deadline`.
 async fn check_download_grant(
     state: &HttpState,
     auth: &Authenticated,
     grant: &DownloadGrant,
+    deadline: tokio::time::Instant,
 ) -> Result<(), ApiError> {
     let mut attachment = grant.initial.clone();
     let store = state.board.store();
@@ -1500,7 +2246,6 @@ async fn check_download_grant(
             .watch_visibility(VisibilityScope::attachment(auth.agent.id, &attachment))
             .await
             .map_err(map_store_error)?;
-        state.board.still_valid(auth).await?;
         let live = state
             .board
             .read_attachment(attachment.id, &auth.actor())
@@ -1508,7 +2253,11 @@ async fn check_download_grant(
         if let Some(gate) = &state.egress {
             gate.row_held().await;
         }
-        if flag.revoked().await {
+        let revoked = tokio::time::timeout_at(deadline, flag.revoked()).await;
+        if tokio::time::Instant::now() >= deadline {
+            break;
+        }
+        if revoked != Ok(false) {
             continue;
         }
         let live = live?.value;
@@ -1651,7 +2400,7 @@ fn attachment_upload_error(error: ApiError) -> Response {
         .and_then(serde_json::Value::as_str)
         == Some("too_large");
     if too_large {
-        (StatusCode::PAYLOAD_TOO_LARGE, Json(RpcResponse::Err(error))).into_response()
+        error_reply(StatusCode::PAYLOAD_TOO_LARGE, error)
     } else {
         api_error(error)
     }
@@ -2321,6 +3070,68 @@ pub mod test_support {
     };
     pub use super::{needs_credential_recheck, presence_error_chunk};
 
+    pub fn reply_holds_decision(lock: &board_daemon::CredentialLock) -> bool {
+        let Some(guard) = lock.try_decide() else {
+            return false;
+        };
+        let decision = super::ReleaseDecision::Allow(Some(guard));
+        let answer = super::hosted_answer(decision, super::ReplyKind::Read);
+        answer.is_ok() && lock.try_decide().is_none()
+    }
+
+    pub fn route_paths() -> Vec<(&'static str, bool)> {
+        let sse = [super::PATH_EVENTS, super::PATH_INBOX_EVENTS];
+        let routes = super::routes().map(|(path, _)| (path, sse.contains(&path)));
+        routes.to_vec()
+    }
+
+    pub async fn release_answer(
+        store: &dyn board_store::Store,
+        noted: u64,
+        replay: bool,
+        credential: impl Fn() -> (Option<super::ApiError>, Option<super::ApiError>),
+    ) -> Result<(), super::ApiError> {
+        let by = super::release_deadline();
+        let noted = Some(noted);
+        let decision =
+            super::verify_before_release(store, (&[], None), noted, None, false, credential, by);
+        let kind = if replay {
+            super::ReplyKind::KeyedReplay
+        } else {
+            super::ReplyKind::Read
+        };
+        super::hosted_answer(decision.await, kind).map(drop)
+    }
+
+    /// The release decision of a reply that watches `watch`, which ended,
+    /// with the credential lock `lock` and the deadline `within` from now.
+    pub async fn release_with_lock(
+        store: &dyn board_store::Store,
+        watch: &board_store::ReadWatch,
+        lock: &board_daemon::CredentialLock,
+        within: std::time::Duration,
+        replay: bool,
+        credential: impl Fn() -> (Option<super::ApiError>, Option<super::ApiError>),
+    ) -> Result<(), super::ApiError> {
+        let by = tokio::time::Instant::now() + within;
+        let watches = [watch];
+        let decision = super::verify_before_release(
+            store,
+            (&watches, None),
+            None,
+            Some(lock),
+            false,
+            credential,
+            by,
+        );
+        let kind = if replay {
+            super::ReplyKind::KeyedReplay
+        } else {
+            super::ReplyKind::Read
+        };
+        super::hosted_answer(decision.await, kind).map(drop)
+    }
+
     /// The task wait's backoff after a stopped read, with `deadline` as the
     /// wait's deadline.
     #[must_use]
@@ -2578,6 +3389,11 @@ pub mod test_support {
         /// A pause of the next last check.
         credential_read: std::sync::Mutex<Option<ReplyHold>>,
         body_read: std::sync::Mutex<Option<ReplyHold>>,
+        /// A pause of the next hosted write before its dispatch.
+        before_dispatch: std::sync::Mutex<Option<ReplyHold>>,
+        /// A pause of the next hosted inbox match before the watch of its
+        /// message's item registers.
+        item_watch: std::sync::Mutex<Option<ReplyHold>>,
         /// When each reported chunk was queued, with the chunk.
         queued_log: std::sync::Mutex<Vec<(std::time::Instant, axum::body::Bytes)>>,
         /// A pause of the next `/mcp` credential check before its store read.
@@ -2600,6 +3416,7 @@ pub mod test_support {
         withheld: std::sync::atomic::AtomicU64,
         /// The next unread-count read in the request guard fails, once.
         unread_fault: std::sync::atomic::AtomicBool,
+        check_fault: std::sync::atomic::AtomicBool,
     }
 
     /// Fires when a held step is reached; the step goes on when the test
@@ -2632,6 +3449,8 @@ pub mod test_support {
                     cancel_retry: std::sync::Mutex::new(None),
                     credential_read: std::sync::Mutex::new(None),
                     body_read: std::sync::Mutex::new(None),
+                    before_dispatch: std::sync::Mutex::new(None),
+                    item_watch: std::sync::Mutex::new(None),
                     queued_log: std::sync::Mutex::new(Vec::new()),
                     store_check: std::sync::Mutex::new(None),
                     at_lock: std::sync::Mutex::new(None),
@@ -2641,6 +3460,7 @@ pub mod test_support {
                     wake_after_head: std::sync::Mutex::new(None),
                     withheld: std::sync::atomic::AtomicU64::new(0),
                     unread_fault: std::sync::atomic::AtomicBool::new(false),
+                    check_fault: std::sync::atomic::AtomicBool::new(false),
                 }),
                 receiver,
             )
@@ -2941,6 +3761,38 @@ pub mod test_support {
             Self::held(&self.body_read).await;
         }
 
+        /// Holds the next hosted write right before its dispatch, one time.
+        /// As [`Self::hold_next_reply`].
+        #[must_use]
+        pub fn hold_next_before_dispatch(
+            &self,
+        ) -> (
+            tokio::sync::oneshot::Receiver<()>,
+            tokio::sync::oneshot::Sender<()>,
+        ) {
+            Self::arm(&self.before_dispatch)
+        }
+
+        pub(crate) async fn before_dispatch_held(&self) {
+            Self::held(&self.before_dispatch).await;
+        }
+
+        /// Holds the next hosted `/mcp` inbox match, one time, before the watch
+        /// of its message's item registers. As [`Self::hold_next_reply`].
+        #[must_use]
+        pub fn hold_next_item_watch(
+            &self,
+        ) -> (
+            tokio::sync::oneshot::Receiver<()>,
+            tokio::sync::oneshot::Sender<()>,
+        ) {
+            Self::arm(&self.item_watch)
+        }
+
+        pub(crate) async fn at_item_watch(&self) {
+            Self::held(&self.item_watch).await;
+        }
+
         /// Holds the next `/mcp` credential check of a read, a replay, a
         /// wait's result or a cancellation, once, before `Board::still_valid`.
         /// As [`Self::hold_next_reply`].
@@ -2988,6 +3840,17 @@ pub mod test_support {
 
         pub(crate) fn unread_fails(&self) -> bool {
             self.unread_fault
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+        }
+
+        /// Takes the release check off the next reply in the request guard.
+        pub fn drop_next_check(&self) {
+            self.check_fault
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        pub(crate) fn drops_check(&self) -> bool {
+            self.check_fault
                 .swap(false, std::sync::atomic::Ordering::SeqCst)
         }
 
@@ -3066,6 +3929,10 @@ mod test_support {
             match *self {}
         }
 
+        pub(crate) fn drops_check(&self) -> bool {
+            match *self {}
+        }
+
         pub(crate) fn at_decision(&self) -> std::future::Ready<()> {
             match *self {}
         }
@@ -3091,6 +3958,14 @@ mod test_support {
         }
 
         pub(crate) fn at_body_read(&self) -> std::future::Ready<()> {
+            match *self {}
+        }
+
+        pub(crate) fn at_item_watch(&self) -> std::future::Ready<()> {
+            match *self {}
+        }
+
+        pub(crate) fn before_dispatch_held(&self) -> std::future::Ready<()> {
             match *self {}
         }
 

@@ -71,7 +71,6 @@ pub const TOPICS: &[&str] = &[
     "overflow",
     "deps_cleared",
     "waiting_on",
-    "wait_requested",
     "delivery_degraded",
     "delivery_recovered",
     "delivery_repointed",
@@ -219,6 +218,11 @@ pub mod feature {
     /// `find_items` takes `title` (case-insensitive substring), `kind` and
     /// `prefer_board`.
     pub const ITEM_TITLE_SEARCH: &str = "item.title_search";
+    /// `resolve_items` resolves a batch of item references (1 to 100) to
+    /// their current board, number, kind, title and status category, in one
+    /// snapshot. A reference that does not resolve is left out, with no
+    /// reason.
+    pub const ITEM_RESOLVE_REFS: &str = "item.resolve_refs";
     /// Structured questions and one-submit answers for item waits.
     pub const WAIT_QUESTIONS: &str = "wait.questions";
     /// Every wait has a `wait_id`, plain waits too, and a replacement wait
@@ -259,6 +263,9 @@ pub mod feature {
     /// (`surface`: `cli`, `web`, `mcp`, `hook` or `api`, from the
     /// `Board-Client` request header).
     pub const EVENT_SURFACE: &str = "event.surface";
+    /// Events and comments record the caller session reported through the
+    /// `Board-Session` request header (`client_session`).
+    pub const EVENT_CLIENT_SESSION: &str = "event.client_session";
     /// Items have an optional `estimate` in points, and boards an
     /// `estimate_scale` (`off`, `exponential`, `fibonacci`, `linear`,
     /// `tshirt`) that `update_board` sets.
@@ -456,6 +463,7 @@ impl Manifest {
                 feature::QUERY,
                 feature::COMMENT_THREADS,
                 feature::EVENT_SURFACE,
+                feature::EVENT_CLIENT_SESSION,
                 feature::ITEM_ESTIMATE,
                 feature::COMMENT_EDIT,
                 feature::COMMENT_DELETE,
@@ -478,6 +486,7 @@ impl Manifest {
                 feature::DELIVERY_LANES,
                 feature::LIST_NEWEST_FIRST,
                 feature::WAIT_TARGET_EXPIRED,
+                feature::ITEM_RESOLVE_REFS,
             ]
             .into_iter()
             .map(str::to_owned)

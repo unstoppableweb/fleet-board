@@ -101,6 +101,7 @@ struct IdentityState {
     /// One revocation signal per credential (token digest), so revoking one
     /// token never trips a newer, still-current one of the same agent.
     tokens: HashMap<TokenDigest, TokenSignal>,
+    harness_ref: Option<String>,
     last_touch: Option<Instant>,
     /// Last delivery recovery nudge sent to the worker.
     last_probe_nudge: Option<Instant>,
@@ -364,6 +365,16 @@ impl Drop for CredentialChangeGuard {
 }
 
 impl Authenticated {
+    /// Compares a reported session with this request's registration.
+    pub fn check_session_mismatch(&self, method: &str, client_session: Option<&str>) {
+        if let Some(session) =
+            client_session.filter(|value| board_core::is_valid_client_session(value))
+            && let Some(expected) = self.agent.harness_ref.as_deref()
+        {
+            log_session_mismatch(self.agent.id, method, session, expected);
+        }
+    }
+
     /// Carries the exact authenticated credential into transactional writes.
     pub fn actor(&self) -> ActorRef {
         ActorRef::Agent {
@@ -883,6 +894,12 @@ impl Board {
                 .features
                 .push(feature::BOARD_JOIN_REQUIRES_GRANT.to_owned());
         }
+        if !self.store.supports_resolve_items() {
+            manifest
+                .features
+                .retain(|name| *name != feature::ITEM_RESOLVE_REFS);
+            manifest.methods.retain(|name| name != "resolve_items");
+        }
         manifest
     }
 
@@ -902,6 +919,7 @@ impl Board {
                 .lock()
                 .map_err(|_| ApiError::internal("identity lock poisoned"))?;
             let state = identities.entry(agent.id).or_default();
+            state.harness_ref.clone_from(&agent.harness_ref);
             let touch = state
                 .last_touch
                 .is_none_or(|t| t.elapsed() >= Duration::from_secs(60));
@@ -1177,6 +1195,7 @@ impl Board {
             now,
             idempotency: None,
             surface: None,
+            client_session: None,
         };
         let mut raised = HashSet::new();
         let mut guards = Vec::new();
@@ -1331,7 +1350,19 @@ impl Board {
         actor: &ActorRef,
         surface: Option<board_core::Surface>,
     ) -> Result<Value, ApiError> {
-        Box::pin(self.dispatch_inner(request, actor, surface, None)).await
+        Box::pin(self.dispatch_inner(request, actor, surface, None, None)).await
+    }
+
+    /// `dispatch`, recording the client surface and caller session reported
+    /// through `Board-Session` on the events and comments it writes.
+    pub async fn dispatch_from_session(
+        &self,
+        request: Request,
+        actor: &ActorRef,
+        surface: Option<board_core::Surface>,
+        client_session: Option<String>,
+    ) -> Result<Value, ApiError> {
+        Box::pin(self.dispatch_inner(request, actor, surface, client_session, None)).await
     }
 
     /// Reads the stored result of a keyed mutation again, after `first`
@@ -1350,10 +1381,22 @@ impl Board {
         surface: Option<board_core::Surface>,
         first: &Value,
     ) -> Result<Value, ApiError> {
+        Box::pin(self.replay_stored_session(request, actor, surface, None, first)).await
+    }
+
+    /// [`Self::replay_stored`] with the request's reported caller session.
+    pub async fn replay_stored_session(
+        &self,
+        request: Request,
+        actor: &ActorRef,
+        surface: Option<board_core::Surface>,
+        client_session: Option<String>,
+        first: &Value,
+    ) -> Result<Value, ApiError> {
         if !request.body.mutates() {
             return Err(ApiError::internal("only a mutation has a stored result"));
         }
-        Box::pin(self.dispatch_inner(request, actor, surface, Some(first))).await
+        Box::pin(self.dispatch_inner(request, actor, surface, client_session, Some(first))).await
     }
 
     async fn dispatch_inner(
@@ -1361,6 +1404,7 @@ impl Board {
         request: Request,
         actor: &ActorRef,
         surface: Option<board_core::Surface>,
+        client_session: Option<String>,
         again: Option<&Value>,
     ) -> Result<Value, ApiError> {
         let member = self
@@ -1368,7 +1412,8 @@ impl Board {
             .filter(|_| request.body.mutates());
         let method = request.body.name();
         let target = member.map(|_| hosted_write_target(&request.body));
-        let dispatch = Box::pin(self.dispatch_checked(request, actor, surface, again));
+        let dispatch =
+            Box::pin(self.dispatch_checked(request, actor, surface, client_session, again));
         if let Some((member, target)) = member.zip(target) {
             board_store::write_scope::run(member, method, target, dispatch).await
         } else {
@@ -1381,6 +1426,7 @@ impl Board {
         request: Request,
         actor: &ActorRef,
         surface: Option<board_core::Surface>,
+        client_session: Option<String>,
         again: Option<&Value>,
     ) -> Result<Value, ApiError> {
         // The write-time token guard on the request's meta:
@@ -1476,6 +1522,8 @@ impl Board {
             now: Timestamp::now(),
             idempotency,
             surface,
+            client_session: client_session
+                .and_then(|value| board_core::parse_client_session(&value)),
         };
 
         if let Some(stored) = self.lookup(&ctx, again.is_some()).await? {
@@ -1567,6 +1615,20 @@ impl Board {
             result => result,
         };
         if is_mutating {
+            if let Ok(value) = &result
+                && value.get("replayed").and_then(Value::as_bool) != Some(true)
+                && let Some(session) = ctx.stored_client_session()
+                && let ActorRef::Agent { agent, .. } = &ctx.actor
+            {
+                let expected = self
+                    .identities
+                    .lock()
+                    .ok()
+                    .and_then(|identities| identities.get(&agent.id)?.harness_ref.clone());
+                if let Some(expected) = expected {
+                    log_session_mismatch(agent.id, &method, session, &expected);
+                }
+            }
             let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
             tracing::debug!(
                 method,
@@ -1934,6 +1996,7 @@ impl Board {
                         | RequestBody::ListBoards(_)
                         | RequestBody::GetBoard(_)
                         | RequestBody::GetItem(_)
+                        | RequestBody::ResolveItems(_)
                         | RequestBody::ListComments(_)
                 )
             {
@@ -3376,6 +3439,32 @@ impl Board {
                 };
                 value(&ItemInfo {
                     item: snapshot.value,
+                    cursor: snapshot.cursor,
+                })
+            }
+            // A read with `get_item`'s access rule: it writes no event,
+            // enforces hosted board membership when scoped, and the transport
+            // re-checks the credential before it answers.
+            RequestBody::ResolveItems(params) => {
+                if !self.store.supports_resolve_items() {
+                    return Err(ApiError::unsupported(
+                        "resolve_items is not supported by this store",
+                    ));
+                }
+                if params.refs.is_empty() || params.refs.len() > limits::MAX_RESOLVE_REFS {
+                    return Err(ApiError::invalid_request(format!(
+                        "resolve_items takes 1 to {} references",
+                        limits::MAX_RESOLVE_REFS
+                    )));
+                }
+                let member = self.hosted_read_member(&ctx.actor);
+                let snapshot = self
+                    .store
+                    .resolve_items(&params.refs, member)
+                    .await
+                    .map_err(map_store_error)?;
+                value(&rpc::ResolveItemsResult {
+                    items: snapshot.value,
                     cursor: snapshot.cursor,
                 })
             }
@@ -5568,7 +5657,7 @@ fn check_item_kind(item: ItemId, expected: Option<ItemKind>) -> Result<ItemId, A
     Ok(item)
 }
 
-fn hosted_write_target(body: &RequestBody) -> board_store::write_scope::Target {
+pub fn hosted_write_target(body: &RequestBody) -> board_store::write_scope::Target {
     use board_store::write_scope::Target;
     let item = match body {
         RequestBody::AddMember(params) => return Target::AdminBoard(params.board.clone()),
@@ -5643,6 +5732,7 @@ fn hosted_write_target(body: &RequestBody) -> board_store::write_scope::Target {
         | RequestBody::ListBoards(_)
         | RequestBody::GetBoard(_)
         | RequestBody::GetItem(_)
+        | RequestBody::ResolveItems(_)
         | RequestBody::ListComments(_)
         | RequestBody::GetComment(_)
         | RequestBody::ListBoardWatches(_)
@@ -6496,6 +6586,23 @@ pub(crate) fn token_refused(method: &str, field: &str) -> ApiError {
     ApiError::token_in_text(field)
 }
 
+fn log_session_mismatch(agent: AgentId, method: &str, session: &str, expected: &str) {
+    if expected != session {
+        let expected_session = if board_core::is_valid_client_session(expected) {
+            expected
+        } else {
+            "<redacted>"
+        };
+        tracing::warn!(
+            actor = %agent,
+            method,
+            client_session = %session,
+            expected_session = %expected_session,
+            "actor.session_mismatch"
+        );
+    }
+}
+
 /// Refuses exec channels whose `env` names `FLEET_*` or `CLAUDE_*` variables
 /// in a new registration or update (the orchestrator's
 /// decision): boardd never passes them, so naming one is a mistake to report,
@@ -6682,6 +6789,7 @@ mod tests {
             now: Timestamp(0),
             idempotency: None,
             surface: None,
+            client_session: None,
         };
         store
             .register_agent(
@@ -6745,6 +6853,7 @@ mod tests {
             now: Timestamp(0),
             idempotency: None,
             surface: None,
+            client_session: None,
         };
         let digest = |token: &str| TokenDigest::new(Sha256::digest(token.as_bytes()).into());
         let mut ids = Vec::new();
@@ -6805,6 +6914,7 @@ mod tests {
             now: Timestamp(0),
             idempotency: None,
             surface: None,
+            client_session: None,
         };
         let digest = |token: &str| TokenDigest::new(Sha256::digest(token.as_bytes()).into());
         let agent = store
@@ -6860,6 +6970,7 @@ mod tests {
                     now: Timestamp(0),
                     idempotency: None,
                     surface: None,
+                    client_session: None,
                 },
                 NewAgent {
                     name: board_core::AgentName::parse("telemetry").unwrap(),

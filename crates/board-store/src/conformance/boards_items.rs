@@ -251,6 +251,7 @@ pub async fn membership_ownership_contract(store: Arc<dyn Store>) -> CaseResult 
         now: Timestamp(4),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     store.disable_agent(&admin, id(&other)?).await?;
     assert!(matches!(
@@ -1207,6 +1208,7 @@ pub async fn board_roles_admin_operations_contract(store: Arc<dyn Store>) -> Cas
                 now: Timestamp(5),
                 idempotency: None,
                 surface: None,
+                client_session: None,
             },
             inactive_id,
         )
@@ -2160,6 +2162,7 @@ pub async fn board_roles_last_admin_contract(store: Arc<dyn Store>) -> CaseResul
                 now: Timestamp(start),
                 idempotency: None,
                 surface: None,
+                client_session: None,
             },
             board_core::NewAgent {
                 name: expiring_name,
@@ -2236,6 +2239,7 @@ pub async fn board_roles_last_admin_contract(store: Arc<dyn Store>) -> CaseResul
         now: Timestamp(25),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let disabled = store
         .disable_agent(&local_admin, id(&transfer_creator)?)
@@ -3872,6 +3876,7 @@ pub async fn atomic_key_replay_contract(store: Arc<dyn Store>) -> CaseResult {
         now: Timestamp(2),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     store
         .rotate_agent_token(&admin, id(&ctx)?, board_core::TokenDigest::new([99; 32]))
@@ -4512,6 +4517,7 @@ fn local_admin(at: i64) -> WriteCtx {
         now: Timestamp(at),
         idempotency: None,
         surface: None,
+        client_session: None,
     }
 }
 
@@ -4746,6 +4752,7 @@ pub async fn expired_item_owner_release_contract(store: Arc<dyn Store>) -> CaseR
         now: Timestamp(at),
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let delegate = NewAgent {
         name: AgentName::parse("expired-item-owner-delegate")?,

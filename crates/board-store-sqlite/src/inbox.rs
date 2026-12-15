@@ -699,6 +699,7 @@ pub(crate) fn prune(
         now,
         idempotency: None,
         surface: None,
+        client_session: None,
     };
     let mut m = Mutation {
         conn,

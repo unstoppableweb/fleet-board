@@ -16,8 +16,8 @@ use board_store::{MarkDuplicateResult, StoreError};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    cards, changed, comments::subscriber_changes, emit, load, member, move_policy, precondition,
-    relocate, require_unlinked, status_change, subscribers, waits::snapshot as wait_snapshot,
+    cards, changed, comments::subscriber_changes, deps, emit, is_open, load, member, move_policy,
+    precondition, relocate, status_change, subscribers, waits::snapshot as wait_snapshot,
 };
 use crate::store::{
     Conn, Mutation, Result,
@@ -26,7 +26,7 @@ use crate::store::{
 };
 
 /// The bound on relations of one kind per task.
-const LIMIT: usize = 64;
+pub(super) const LIMIT: usize = 64;
 
 /// The dependency transfers that a duplicate relation keeps.
 #[derive(Default, Serialize, Deserialize)]
@@ -186,18 +186,35 @@ pub(super) fn conflict(
     Ok(StoreError::Conflict(reason))
 }
 
-/// A hosted card names a canonical on a board of the member only.
+/// A hosted card names a canonical on a board of the member only, and
+/// counts the dependencies on its boards only: one statement reads the
+/// counts of all the cards.
 pub(super) fn redact<'a>(
     c: &mut Conn<'_, '_>,
     cards: impl IntoIterator<Item = &'a mut board_core::ItemCard>,
     member: AgentId,
 ) -> Result<()> {
+    let mut cards: Vec<_> = cards.into_iter().collect();
+    let linked: Vec<_> = cards
+        .iter()
+        .filter(|c| c.dep_count.is_some())
+        .map(|c| c.id)
+        .collect();
+    let counts = if linked.is_empty() {
+        BTreeMap::new()
+    } else {
+        super::deps::member_counts(c, &linked, Some(member))?
+    };
     let mut grants = Grants::new(member);
-    for card in cards {
+    for card in &mut cards {
         if let Some(of) = card.duplicate_of
             && !grants.holds(c, of.board_id)?
         {
             card.duplicate_of = None;
+        }
+        if card.dep_count.is_some() {
+            let found = counts.get(&card.id).copied().unwrap_or_default();
+            super::deps::set_counts(card, found);
         }
     }
     Ok(())
@@ -460,9 +477,10 @@ fn copy_subscribers(
     Ok((subscribed, skipped))
 }
 
-/// The actor's grant on a board; the local administrator needs none.
+/// The actor's grant on a board; the local administrator acting as itself
+/// needs none.
 fn member_or_admin(m: &mut Mutation<'_, '_>, board: BoardId) -> Result<()> {
-    if m.ctx.actor.is_local_admin() {
+    if matches!(m.ctx.actor, board_core::ActorRef::LocalAdmin) {
         return m
             .c
             .data::<board_core::Board>("boards", board, "board")
@@ -512,8 +530,24 @@ pub(in crate::store) fn mark_duplicate(
     if resulting.len() > LIMIT {
         return Err(too_many());
     }
-    // The dependents of the duplicate move with item dependencies.
-    require_unlinked(&mut m.c, id)?;
+    // With `repoint_deps`, the dependents of the duplicate depend on the
+    // canonical. The bound counts all of them, as in the SQLite store.
+    let dependents = if options.repoint_deps {
+        deps::edges(&mut m.c, id, false)?
+    } else {
+        Vec::new()
+    };
+    if dependents.len() > LIMIT {
+        return Err(too_many());
+    }
+    let plan = if options.repoint_deps {
+        deps::plan(m, of, &dependents)?
+    } else {
+        deps::Plan::default()
+    };
+    if options.repoint_deps {
+        deps::capacity(m, of, plan.transfers())?;
+    }
     let all = statuses(&mut m.c, duplicate.card.board_id, ItemKind::Task)?;
     let role = all.iter().find(|s| s.role == Some(StatusRole::Duplicate));
     let already = old_id == Some(of);
@@ -522,11 +556,12 @@ pub(in crate::store) fn mark_duplicate(
         && duplicate.card.owner.is_none()
         && duplicate.card.waiting_on.is_none()
         && children.is_empty()
+        && plan.is_empty()
     {
         #[rustfmt::skip]
         return Ok(MarkDuplicateResult {
             item: duplicate.card, canonical: canonical.card, repointed: Vec::new(),
-            not_repointed: Vec::new(), subscribed: Vec::new(), not_subscribed: Vec::new(),
+            not_repointed: plan.skipped, subscribed: Vec::new(), not_subscribed: Vec::new(),
         });
     }
     let target = duplicate_status(m, duplicate.card.board_id)?;
@@ -534,6 +569,12 @@ pub(in crate::store) fn mark_duplicate(
     let old_wait = wait_snapshot(&duplicate.card);
     let old_ref = old_id.map(|old| related_item(&mut m.c, old)).transpose()?;
     let new_ref = related_item(&mut m.c, of)?;
+    let applied = (options.repoint_deps && !dependents.is_empty())
+        .then(|| deps::apply(&mut m.c, (id, of), &dependents, &plan))
+        .transpose()?;
+    let (repointed, transfers) = applied.as_ref().map_or_else(Default::default, |a| {
+        (a.repointed.clone(), a.transfers.clone())
+    });
     let mut child_refs = Vec::new();
     for child in &children {
         let previous = related_item(&mut m.c, id)?;
@@ -560,7 +601,15 @@ pub(in crate::store) fn mark_duplicate(
             &[&id.to_string()],
         )?;
     }
-    let record = encode(&old.map(|(_, record)| record).unwrap_or_default())?;
+    let mut record = old.map(|(_, record)| record).unwrap_or_default();
+    for transfer in &transfers {
+        let kept = &mut record.repointed;
+        kept.retain(|old| old.dependent.id != transfer.dependent.id);
+        kept.push(transfer.clone());
+    }
+    let excess = record.repointed.len().saturating_sub(LIMIT);
+    record.repointed.drain(..excess);
+    let record = encode(&record)?;
     let actor = m.ctx.actor.id().ok_or(StoreError::Unauthorized)?;
     m.c.exec(
         "INSERT INTO @.item_relations(kind,a,b,data,created_by,created_at) \
@@ -592,7 +641,8 @@ pub(in crate::store) fn mark_duplicate(
         let from = Some(owner.clone());
         changes.push(ItemChange::Owner { from, to: None });
     }
-    if old_ref.as_ref().is_none_or(|old| old.id != new_ref.id) || !child_refs.is_empty() {
+    let moved = !transfers.is_empty() || !child_refs.is_empty();
+    if old_ref.as_ref().is_none_or(|old| old.id != new_ref.id) || moved {
         let mut removed: Vec<_> = old_ref
             .filter(|old| old.id != new_ref.id)
             .map(|old| relation(old, RelationKind::Duplicates))
@@ -611,7 +661,7 @@ pub(in crate::store) fn mark_duplicate(
         changes.push(ItemChange::Relations {
             added,
             removed,
-            repointed: Vec::new(),
+            repointed: repointed.clone(),
         });
     }
     if let Some(from) = old_wait {
@@ -633,6 +683,7 @@ pub(in crate::store) fn mark_duplicate(
             item, from_status, changes, reason: MoveReason::MarkedDuplicate, message, cleared_relation: None,
         },
     };
+    let scope = body.board_scope(Some(duplicate.card.board_id));
     emit(m, duplicate.card.board_id, id, body)?;
     if let Some(old) = old_id.filter(|old| *old != of) {
         let by = relation(related_item(&mut m.c, id)?, RelationKind::DuplicatedBy);
@@ -642,9 +693,17 @@ pub(in crate::store) fn mark_duplicate(
         let by = relation(related_item(&mut m.c, id)?, RelationKind::DuplicatedBy);
         changed_relations(m, of, (vec![by], Vec::new()), Why::Marked, (false, false))?;
     }
+    if let Some(applied) = applied {
+        deps::emit_repoint(m, applied, &scope)?;
+    } else if !options.repoint_deps
+        && is_open(&mut m.c, old_card.status_id)?
+        && !is_open(&mut m.c, duplicate.card.status_id)?
+    {
+        deps::refresh(m, &scope, &[(id, None)])?;
+    }
     #[rustfmt::skip]
     return Ok(MarkDuplicateResult {
         item: load(&mut m.c, id, "item")?.card, canonical: load(&mut m.c, of, "item")?.card,
-        repointed: Vec::new(), not_repointed: Vec::new(), subscribed, not_subscribed,
+        repointed, not_repointed: plan.skipped, subscribed, not_subscribed,
     });
 }

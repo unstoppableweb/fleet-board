@@ -23,8 +23,8 @@ use board_core::{
     Fingerprint, IdempotencyKey, ItemBoardMoved, ItemCard, ItemDetail, ItemId, ItemKind, ItemRef,
     ItemSort, Label, LabelId, LabelRef, MentionListItem, MentionOutcome, NewAgent, NotRepointed,
     NotSubscribedRelation, Page, PageRequest, PageToken, PresenceState, ProjectId, PullRequestRef,
-    ReactionName, ReactionSummary, RelatedItem, RelationRecord, RepoRef, Sha256Hex, Status,
-    StatusId, StatusMessage, StatusRef, Timestamp, TokenDigest, WikiLimits, WikiPath,
+    ReactionName, ReactionSummary, RelatedItem, RelationRecord, RepoRef, ResolvedRef, Sha256Hex,
+    Status, StatusId, StatusMessage, StatusRef, Timestamp, TokenDigest, WikiLimits, WikiPath,
     filter::{QueryOrder, ResolvedFilter},
     id::WikiPageId,
     input::{
@@ -41,7 +41,7 @@ pub use wiki::WikiRevision;
 
 pub mod commit_note;
 mod read_watch;
-pub use read_watch::ReadWatch;
+pub use read_watch::{ReadWatch, WriteDependency};
 #[cfg(feature = "conformance")]
 pub mod conformance;
 pub mod write_scope;
@@ -63,6 +63,9 @@ pub struct WriteCtx {
     /// The client surface the request came through, stamped on the
     /// events and comments it writes; `None` for internal writes.
     pub surface: Option<board_core::Surface>,
+    /// Optional client-reported claim (`Board-Session`): 1 to 256 ASCII bytes
+    /// from `[A-Za-z0-9_.-]`. The caller sets the value; no access decision reads it.
+    pub client_session: Option<String>,
 }
 
 impl WriteCtx {
@@ -70,6 +73,15 @@ impl WriteCtx {
     #[must_use]
     pub fn stored_surface(&self) -> Option<board_core::Surface> {
         self.surface.map(board_core::Surface::stored)
+    }
+
+    /// Validated caller session recorded on writes, or `None` when absent or
+    /// rejected by [`board_core::is_valid_client_session`].
+    #[must_use]
+    pub fn stored_client_session(&self) -> Option<&str> {
+        self.client_session
+            .as_deref()
+            .filter(|value| board_core::is_valid_client_session(value))
     }
 }
 
@@ -548,6 +560,7 @@ pub struct RedactionGeneration {
     pub finished: u64,
     /// The `started` value of the newest redacting write that committed.
     pub committed: u64,
+    pub committed_except_item_deletes: u64,
 }
 
 impl RedactionGeneration {
@@ -566,8 +579,10 @@ impl RedactionGeneration {
 /// The item changes that end a hosted read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ItemVisibility {
+    WriteReply,
     /// No item change: only the agent and its board grants.
     BoardsOnly,
+    PeerLeftSharedBoard,
     /// A move off its board or a delete of one of these items.
     Items(Vec<ItemId>),
     /// A move off, or a delete on, one of the watched boards; with no
@@ -780,6 +795,11 @@ fn hosted_read_unavailable() -> StoreError {
 pub trait Store: Send + Sync + std::fmt::Debug + 'static {
     /// Whether automatic enrollment requires a board or local administrator.
     fn admin_grants_only(&self) -> bool {
+        false
+    }
+
+    /// Reports whether this store implements [`Store::resolve_items`].
+    fn supports_resolve_items(&self) -> bool {
         false
     }
 
@@ -1088,6 +1108,11 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         RedactionGeneration::default()
     }
 
+    fn redaction_settled(&self) -> tokio::sync::futures::Notified<'_> {
+        static IDLE: tokio::sync::Notify = tokio::sync::Notify::const_new();
+        IDLE.notified()
+    }
+
     /// Watches the access behind one hosted read or reply. Register before
     /// checking access or reading payloads. A write that ends the access
     /// marks the watch pending before its commit and settles it after the
@@ -1212,6 +1237,35 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         let _ = (item, member);
         Err(hosted_read_unavailable())
     }
+
+    /// Resolves a batch of item references from one consistent snapshot
+    /// (`resolve_items`, feature `item.resolve_refs`).
+    ///
+    /// Each reference is the text of an [`ItemRef`], in every form
+    /// [`Store::resolve_item`] takes: an item id, `<board>#<number>` or
+    /// `<board>/<key>`, with former board slugs and a moved item's former
+    /// number or key. The result holds, in request order, one entry for
+    /// each reference that names a live readable item, with the reference
+    /// exactly as sent and the item's current board, number, title and
+    /// status category. A reference that does not parse, that names an
+    /// unknown board, number or key, that names a deleted item, or that
+    /// names a board the caller cannot read is left out, with no error and
+    /// no reason. A repeat of an earlier reference (the same text) is left
+    /// out too.
+    ///
+    /// Access: when `member` is `Some`, both the referenced board (for
+    /// `<board>#<number>`, `<board>/<key>`, former slugs and moved-item
+    /// aliases) and the item's current board must grant membership to
+    /// `member`, matching [`Store::get_item_for_member`]. Unreadable items
+    /// and aliases are left out exactly like unknown ones.
+    ///
+    /// An empty slice or more than [`board_core::limits::MAX_RESOLVE_REFS`]
+    /// references is `Invalid`.
+    async fn resolve_items(
+        &self,
+        refs: &[String],
+        member: Option<AgentId>,
+    ) -> Result<Snapshot<Vec<ResolvedRef>>, StoreError>;
 
     /// Reads a board and its statuses from one consistent snapshot.
     async fn get_board(&self, board: BoardId) -> Result<Snapshot<BoardWithStatuses>, StoreError>;
