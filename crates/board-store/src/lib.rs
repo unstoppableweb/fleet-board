@@ -450,9 +450,6 @@ pub struct CommentOptions {
     pub precondition: Precondition,
     /// Allow mention notices and automatic subscriptions only for board members.
     pub mentions_members_only: bool,
-    /// Clear this exact active wait addressed to the commenting agent in the
-    /// same transaction (feature `wait.multi`).
-    pub clear_wait: Option<board_core::WaitId>,
 }
 
 /// Target and options for [`Store::clear_waiting_with_options`].
@@ -3104,10 +3101,8 @@ impl FindItemsQuery {
                 board_core::limits::MAX_FIELD_FILTERS
             )));
         }
-        if self.sort == ItemSort::Waiting && self.search.waiting_on.is_none() {
-            return Err(StoreError::Invalid(
-                "sort waiting requires waiting_on".into(),
-            ));
+        if self.sort == ItemSort::Waiting {
+            return Err(StoreError::Invalid("sort waiting is not supported".into()));
         }
         if self.search.title.is_some() && self.sort != ItemSort::Rank {
             return Err(StoreError::Invalid(

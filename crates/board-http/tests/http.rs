@@ -10961,15 +10961,18 @@ async fn wait_rpc_rejects_a_mismatched_replacement_without_a_write() -> TestResu
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn wait_rpc_resolves_the_recipient_for_waiting_sort() -> TestResult {
+async fn wait_rpc_rejects_unsupported_sort_with_an_unknown_agent() -> TestResult {
     let h = Harness::start().await?;
-    let item = create_item(&h, "waiting").await?;
-    h.fixture_agent("responder").await?;
-    let wait = json!({"item":item,"agent":"responder","question":"Ready?"});
-    h.fixture_rpc("set_waiting", wait).await?;
-    let params = json!({"waiting_on":"responder","sort":"waiting"});
-    let found = h.fixture_rpc("find_items", params).await?;
-    assert_eq!(found["result"]["items"][0]["id"], item);
+    let params = json!({"waiting_on":"missing-agent","sort":"waiting"});
+    let reply = h
+        .expect_rpc(
+            Some(&h.token),
+            StatusCode::BAD_REQUEST,
+            "find_items",
+            params,
+        )
+        .await?;
+    assert_eq!(reply["error"]["code"], "invalid_request");
     h.finish().await
 }
 

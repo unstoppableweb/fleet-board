@@ -21194,22 +21194,6 @@ async fn item_waits_upgrade_preserves_waits_store_id_and_history() -> TestResult
         3
     );
 
-    let found = upgraded
-        .find_items(
-            board_store::FindItemsQuery {
-                sort: board_core::ItemSort::Waiting,
-                ..board_store::FindItemsQuery::from_search(board_store::ItemSearch {
-                    waiting_on: Some(recipient_id),
-                    ..board_store::ItemSearch::default()
-                })
-            },
-            PageRequest::first(),
-        )
-        .await?;
-    let found_ids: Vec<_> = found.items.iter().map(|c| c.id).collect();
-    assert_eq!(found_ids, vec![task_struct.id, task_plain.id, proj.id]);
-    assert_eq!(found.items[1].wait_id, plain);
-
     let added = upgraded
         .set_waiting_with_replace(
             &ctx(second_asker, 40),
@@ -21222,7 +21206,6 @@ async fn item_waits_upgrade_preserves_waits_store_id_and_history() -> TestResult
         .value;
     assert_eq!(added.waits.len(), 2);
     assert_eq!(added.wait_id, Some(struct_wait_id));
-    assert_eq!(ranked()?, 4);
     let writer = ctx(asker, 41);
     let reader = named_actor(&upgraded, "destination-reader", 79).await?;
     let viewer = reader.id().ok_or("reader")?;
@@ -21320,30 +21303,6 @@ async fn item_waits_upgrade_preserves_waits_store_id_and_history() -> TestResult
         assert_eq!(upgraded.head().await?, head);
         assert_eq!(upgraded.get_item(item).await?.value.card, card);
     }
-    assert_eq!(ranked()?, 1);
-    let admin = ctx(
-        ActorRef::LocalAdminOnBehalfOf {
-            agent: w_plain.waiting_on.ok_or("recipient")?,
-        },
-        45,
-    );
-    upgraded
-        .reactivate_wait(&admin, task_plain.id, plain, Precondition::default())
-        .await?;
-    assert_eq!(ranked()?, 2);
-    upgraded
-        .move_item_board(
-            &admin,
-            task_plain.id,
-            board.id,
-            None,
-            None,
-            None,
-            Precondition::default(),
-            u64::MAX,
-        )
-        .await?;
-    assert_eq!(ranked()?, 2);
     let copy = dir.path().join("waits-upgrade-clean.db");
     upgraded.backup(&copy).await?;
     upgraded.close().await?;

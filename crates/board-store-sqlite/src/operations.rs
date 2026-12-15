@@ -7213,7 +7213,6 @@ impl Store for SqliteStore {
                 reply_to,
                 precondition: pre,
                 mentions_members_only,
-                clear_wait,
             } = options;
             let mut t: ItemDetail = db::one(m.conn, "items", id, "item")?;
             t.mentions = db::item_mentions(m.conn, id)?;
@@ -7225,19 +7224,7 @@ impl Store for SqliteStore {
                 .as_agent()
                 .cloned()
                 .ok_or_else(|| StoreError::Invalid("an agent is required".into()))?;
-            let cleared_wait = if let Some(wait_id) = clear_wait {
-                let Some(row) = crate::waits::get_by_id(m.conn, id, wait_id)?
-                    .filter(crate::waits::WaitRow::is_active)
-                else {
-                    return Err(StoreError::Conflict(ConflictReason::WaitCleared));
-                };
-                if row.agent_id != author.id {
-                    return Err(StoreError::Forbidden(
-                        board_store::ForbiddenReason::WaitTargetOnly,
-                    ));
-                }
-                Some(row)
-            } else {
+            let cleared_wait = {
                 let mut mine: Vec<_> = crate::waits::active_for_item(m.conn, id)?
                     .into_iter()
                     .filter(|w| w.agent_id == author.id)

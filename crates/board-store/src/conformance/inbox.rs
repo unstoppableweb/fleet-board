@@ -2784,9 +2784,6 @@ pub async fn waiting_on_contract(store: Arc<dyn Store>) -> CaseResult {
         from.is_some() && to.is_none() && comment.is_some_and(|id| id == answer.value.comment.id)
     }));
 
-    // Multi-wait contract: two askers on the same recipient (task + project),
-    // own-asker replace_wait, comment clear_wait vs 2-wait non-auto-clear,
-    // and oldest-first find_items --waiting-on.
     let mut input = super::item_input(
         board.board.id,
         None,
@@ -2864,7 +2861,6 @@ pub async fn waiting_on_contract(store: Arc<dyn Store>) -> CaseResult {
     let w1_new = replaced.waits[1].wait_id;
     assert_ne!(w1_new, w1);
 
-    // Comment without clear_wait while 2 active waits target actor clears neither.
     store
         .add_comment(
             &target,
@@ -2876,40 +2872,11 @@ pub async fn waiting_on_contract(store: Arc<dyn Store>) -> CaseResult {
         )
         .await?;
     assert_eq!(store.get_item(item.id).await?.value.active_waits.len(), 2);
-    // Comment with clear_wait by wrong actor is WaitTargetOnly.
-    assert!(matches!(
-        store
-            .add_comment_with_options(
-                &asker,
-                item.id,
-                CommentBody::parse("Not target")?,
-                crate::CommentOptions {
-                    clear_wait: Some(w2),
-                    ..crate::CommentOptions::default()
-                },
-            )
-            .await,
-        Err(StoreError::Forbidden(
-            crate::ForbiddenReason::WaitTargetOnly
-        ))
-    ));
-    // Comment with clear_wait by target clears only w2; w1_new remains active.
-    store
-        .add_comment_with_options(
-            &target,
-            item.id,
-            CommentBody::parse("Answering asker 2")?,
-            crate::CommentOptions {
-                clear_wait: Some(w2),
-                ..crate::CommentOptions::default()
-            },
-        )
-        .await?;
+    store.clear_waiting(&target, item.id, Some(w2), pre).await?;
     let after_targeted = store.get_item(item.id).await?.value;
     assert_eq!(after_targeted.active_waits.len(), 1);
     assert_eq!(after_targeted.active_waits[0].wait_id, w1_new);
 
-    // The project wait (900) sorts ahead of the task wait (1020) in ItemSort::Waiting.
     store
         .set_waiting(
             &at(&asker, 900),
@@ -2918,32 +2885,6 @@ pub async fn waiting_on_contract(store: Arc<dyn Store>) -> CaseResult {
             pre,
         )
         .await?;
-    let mut query = crate::FindItemsQuery::from_search(crate::ItemSearch {
-        waiting_on: Some(target_id),
-        ..crate::ItemSearch::default()
-    });
-    query.sort = board_core::ItemSort::Waiting;
-    let ordered = store
-        .find_items(query.clone(), PageRequest::new(Some(1), None)?)
-        .await?;
-    assert_eq!(ordered.items.len(), 1);
-    assert_eq!(ordered.items[0].id, project.id);
-    let page2 = store
-        .find_items(query.clone(), PageRequest::new(Some(1), ordered.next)?)
-        .await?;
-    assert_eq!(page2.items.len(), 1);
-    assert_eq!(page2.items[0].id, item.id);
-    let activity = page2.items[0]
-        .owner_active_at
-        .ok_or_else(|| StoreError::Internal("missing activity".into()))?;
-    let page = PageRequest::new(None, None)?;
-    query.active_before = Some(activity);
-    assert_eq!(
-        store.find_items(query.clone(), page.clone()).await?.items,
-        []
-    );
-    query.active_before = Some(Timestamp(activity.0 + 1));
-    assert_eq!(store.find_items(query, page).await?.items, page2.items);
 
     store
         .clear_waiting(&owner, item.id, Some(w1_new), pre)

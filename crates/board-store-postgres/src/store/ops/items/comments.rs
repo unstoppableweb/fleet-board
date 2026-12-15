@@ -401,11 +401,7 @@ pub(in crate::store) fn add_comment(
         reply_to,
         precondition: pre,
         mentions_members_only,
-        clear_wait,
     } = options;
-    if clear_wait.is_some() {
-        return Err(crate::store::db::deferred("comment clear_wait"));
-    }
     let mut t = load(&mut m.c, id, "item")?;
     t.subscribers = subscribers(&mut m.c, id)?;
     member(m, t.card.board_id, "item")?;
