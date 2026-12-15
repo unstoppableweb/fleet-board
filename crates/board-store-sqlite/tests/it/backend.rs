@@ -21178,6 +21178,16 @@ async fn item_waits_upgrade_preserves_waits_store_id_and_history() -> TestResult
     assert!(d_proj.card.waits[0].target_expired);
     assert!(d_proj.active_waits[0].target_expired);
     assert!(!d_struct.active_waits[0].target_expired);
+    let ranked = || {
+        fixture.query_row(
+            "SELECT count(*) FROM item_waits w INDEXED BY item_waits_active_agent_rank \
+             JOIN items i ON i.id=w.item_id AND i.board_id=w.board_id AND i.number=w.item_number \
+             WHERE w.state='active' AND w.agent_id=?",
+            [recipient_id.to_string()],
+            |row| row.get::<_, i64>(0),
+        )
+    };
+    assert_eq!(ranked()?, 3);
     assert_eq!(
         fixture.query_row("SELECT count(*) FROM item_waits", [], |row| row
             .get::<_, i64>(0))?,
@@ -21212,6 +21222,7 @@ async fn item_waits_upgrade_preserves_waits_store_id_and_history() -> TestResult
         .value;
     assert_eq!(added.waits.len(), 2);
     assert_eq!(added.wait_id, Some(struct_wait_id));
+    assert_eq!(ranked()?, 4);
     let writer = ctx(asker, 41);
     let reader = named_actor(&upgraded, "destination-reader", 79).await?;
     let viewer = reader.id().ok_or("reader")?;
@@ -21309,6 +21320,30 @@ async fn item_waits_upgrade_preserves_waits_store_id_and_history() -> TestResult
         assert_eq!(upgraded.head().await?, head);
         assert_eq!(upgraded.get_item(item).await?.value.card, card);
     }
+    assert_eq!(ranked()?, 1);
+    let admin = ctx(
+        ActorRef::LocalAdminOnBehalfOf {
+            agent: w_plain.waiting_on.ok_or("recipient")?,
+        },
+        45,
+    );
+    upgraded
+        .reactivate_wait(&admin, task_plain.id, plain, Precondition::default())
+        .await?;
+    assert_eq!(ranked()?, 2);
+    upgraded
+        .move_item_board(
+            &admin,
+            task_plain.id,
+            board.id,
+            None,
+            None,
+            None,
+            Precondition::default(),
+            u64::MAX,
+        )
+        .await?;
+    assert_eq!(ranked()?, 2);
     let copy = dir.path().join("waits-upgrade-clean.db");
     upgraded.backup(&copy).await?;
     upgraded.close().await?;

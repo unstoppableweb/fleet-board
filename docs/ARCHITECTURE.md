@@ -504,10 +504,12 @@ that duplicate's board.
       mentions do.
     - No migration: the setting lives in the settings row, and a row
       without it reads as `all`.
-  - `set_waiting { item, agent, question, questions? }` sets or replaces the
-    asker's sole wait. A single-wait request cannot add or reactivate a
-    second active wait (`conflict/wait_exists`). A non-member target joins with the board's
-    instructions. Tasks and projects accept structured groups. The store
+  - `set_waiting { item, agent, question, questions? }` sets a wait or
+    replaces the asker's sole wait. On SQLite, another asker's active wait
+    gives `conflict/wait_exists`. PostgreSQL replaces the active wait
+    regardless of the asker. A non-member target joins with the board's
+    instructions. Both stores accept structured groups on tasks. Only
+    SQLite accepts structured groups on projects. The store
     validates them and renders them into `question` for clients that read
     plain text. Question ids contain 1–64 printable
     ASCII characters without spaces or control characters. Context URLs
@@ -560,8 +562,10 @@ that duplicate's board.
     `reactivated: true`. The notice rules read that change, so the waited-on
     agent gets a "Waiting on you" notice, unless that agent re-activated the
     wait itself, and the "Waiting on you" view reads the card as before.
-    Re-activating the wait that is active already writes
-    nothing. An answered wait, a duplicate item or no wait is
+    Reactivating the active wait writes nothing. If another wait is active,
+    SQLite returns `conflict/wait_exists` for an eligible cleared wait.
+    PostgreSQL returns `conflict/wait_cleared` if the request names an ID
+    other than the active ID. An answered wait, a duplicate item or no wait is
     `conflict/wait_cleared` and writes nothing. `answer_wait` also accepts a
     `cleared` wait with the same `wait_id`: it records the answer comment and
     the `waiting_on` change (`from` is the ended wait) as for an active wait,
@@ -4229,10 +4233,13 @@ One database file `$BOARD_HOME/board.db`.
     `store_id` and cursors, and its upgrade test starts at version 44.
     The downgrade refuses when any event records a `client_session`.
   - `0046` (multi-wait items) adds `WITHOUT ROWID` table `item_waits` and
-    five partial indexes (`item_waits_active_key` enforcing one active wait
+    six partial indexes (`item_waits_active_key` enforcing one active wait
     per `(item_id, agent_id, COALESCE(asker_id, ''))`, `item_waits_active_item`,
-    `item_waits_active_agent_since`, `item_waits_item_ended` and the board-scoped
-    `item_waits_board_ended` ordered by monotonic `ended_seq`). The unconditional
+    `item_waits_active_agent_since`, `item_waits_active_agent_rank`,
+    `item_waits_item_ended` and the board-scoped `item_waits_board_ended`
+    ordered by monotonic `ended_seq`). The rank index orders each recipient's
+    active waits by `(board_id, item_number)`. Inserts, backfill, reactivation
+    and board moves copy both values from the item. The unconditional
     `item_waits_item` index covers cascading deletes. Backfill reads one item
     per step, takes the expiry flag from the latest matching `waiting_on`
     change and copies active waits from `items` into

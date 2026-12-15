@@ -264,14 +264,15 @@ pub(crate) fn latest_ended(
 }
 
 /// Inserts a new active row into `item_waits`.
-pub(crate) fn insert_active(conn: &Connection, row: &WaitRow) -> Result<()> {
+pub(crate) fn insert_active(conn: &Connection, row: &WaitRow, item_number: u64) -> Result<()> {
     conn.execute(
-        "INSERT INTO item_waits(wait_id,item_id,board_id,agent_id,asker_id,state,question,since,ended_at,ended_seq,ended_by,ended_comment,target_expired,data) \
-         VALUES(?1,?2,?3,?4,?5,'active',?6,?7,NULL,NULL,NULL,NULL,?8,?9)",
+        "INSERT INTO item_waits(wait_id,item_id,board_id,item_number,agent_id,asker_id,state,question,since,ended_at,ended_seq,ended_by,ended_comment,target_expired,data) \
+         VALUES(?1,?2,?3,?4,?5,?6,'active',?7,?8,NULL,NULL,NULL,NULL,?9,?10)",
         params![
             row.wait_id.to_string(),
             row.item_id.to_string(),
             row.board_id.to_string(),
+            db::integer(item_number)?,
             row.agent_id.to_string(),
             row.asker_id.map(|id| id.to_string()),
             row.question.as_str(),
@@ -326,7 +327,7 @@ pub(crate) fn mark_ended(
 pub(crate) fn reactivate_row(
     conn: &Connection,
     row: &WaitRow,
-    board_id: BoardId,
+    card: &ItemCard,
     agent: AgentRef,
     since: Timestamp,
 ) -> Result<()> {
@@ -335,8 +336,8 @@ pub(crate) fn reactivate_row(
     data.clear_kind = None;
     data.clear_reason = None;
     conn.execute(
-        "UPDATE item_waits SET state='active',board_id=?2,since=?3,ended_at=NULL,ended_seq=NULL,ended_by=NULL,ended_comment=NULL,target_expired=0,data=?4 WHERE wait_id=?1",
-        params![row.wait_id.to_string(), board_id.to_string(), since.0, db::encode(&data)?],
+        "UPDATE item_waits SET state='active',board_id=?2,item_number=?3,since=?4,ended_at=NULL,ended_seq=NULL,ended_by=NULL,ended_comment=NULL,target_expired=0,data=?5 WHERE wait_id=?1",
+        params![row.wait_id.to_string(), card.board_id.to_string(), db::integer(card.number)?, since.0, db::encode(&data)?],
     )
     .map_err(db::error)?;
     Ok(())
@@ -473,7 +474,7 @@ pub(crate) fn backfill_item_waits(conn: &Connection) -> Result<()> {
                 clear_reason: None,
             },
         };
-        insert_active(conn, &row)?;
+        insert_active(conn, &row, card.number)?;
         let entry = row.to_card_entry();
         card.wait_id = Some(row.wait_id);
         detail.card.wait_id = card.wait_id;
