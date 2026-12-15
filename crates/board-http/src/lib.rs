@@ -3107,6 +3107,13 @@ pub mod test_support {
         super::mcp::restart_clears_item_deletes()
     }
 
+    /// Whether the hand-off of a matched inbox message clears the
+    /// item-delete flag of the reads before it.
+    #[must_use]
+    pub fn mcp_hand_off_clears_item_deletes() -> bool {
+        super::mcp::hand_off_clears_item_deletes()
+    }
+
     pub fn route_paths() -> Vec<(&'static str, bool)> {
         let sse = [super::PATH_EVENTS, super::PATH_INBOX_EVENTS];
         let routes = super::routes().map(|(path, _)| (path, sse.contains(&path)));

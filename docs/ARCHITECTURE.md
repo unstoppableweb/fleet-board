@@ -2851,7 +2851,11 @@ generation right before they send:
   item that the message names. The scan of unread messages keeps its read
   watches through the registration of the item watch. They end with the
   scan when none of them ended before that registration; when one ended,
-  the reply is refused as a read that lost access. Both registrations are
+  the reply is refused as a read that lost access. The wait on the inbox
+  stream keeps a watch on item moves from before each hand-off of a
+  message to the registration of the item watch, and applies the same
+  rule. A move that ends that watch while the wait is open starts a new
+  one. Both registrations are
   inside the wait: a tool deadline or a cancel during a registration drops
   the reads of the wait. A timeout or cancel answer holds no board data
   and keeps no watch of a read: a delete or a move that commits while the

@@ -85,7 +85,7 @@ struct CommitProbeSlot(
     Arc<AtomicBool>,
     Arc<AtomicBool>,
     Arc<Mutex<Option<RevokingCommitHold>>>,
-    Arc<(AtomicU64, AtomicBool, AtomicU64)>,
+    Arc<(AtomicU64, AtomicBool, AtomicU64, AtomicU64)>,
     Arc<Mutex<Option<RevokingCommitHold>>>,
 );
 
@@ -153,6 +153,11 @@ impl CommitProbeSlot {
     /// Counts one board member check of a watch over every read board.
     fn roster_check(&self) {
         self.4.2.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Counts one resolution of an item reference (`resolve_item`).
+    fn item_resolution(&self) {
+        self.4.3.fetch_add(1, Ordering::SeqCst);
     }
 }
 
@@ -2025,6 +2030,15 @@ pub mod test_support {
             .commit_probe
             .4
             .2
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// How many item references `resolve_item` resolved.
+    pub fn item_resolutions(store: &crate::SqliteStore) -> u64 {
+        store
+            .commit_probe
+            .4
+            .3
             .load(std::sync::atomic::Ordering::SeqCst)
     }
 

@@ -7986,42 +7986,68 @@ async fn hosted_mcp_inbox_wait_unread_match_ignores_an_unrelated_item_move() -> 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn hosted_mcp_inbox_wait_unread_match_refuses_a_move_of_its_item_before_the_item_watch()
--> TestResult {
-    let (h, gate, token) = start_hosted_guard().await?;
-    // The caller has no grant on this board.
-    h.create_fixture_board("hidden").await?;
-    let about = json!({"recipients":["event-reader"],"body":"about","about":"granted#1"});
-    h.fixture_rpc("send_message", about).await?;
-    let moved =
-        json!({"method":"move_item_board","params":{"item":"granted#1","to_board":"hidden"}});
-    // No filter: only the scan of unread messages watches the item moves.
-    let wait = mcp_call(1, "board_inbox_wait", &json!({"timeout_secs":5}));
-    // The scan matched; the item moves off the caller's boards before the
-    // watch of that item registers.
-    let (registering, release) = gate.hold_next_item_watch();
-    let moving = async {
-        tokio::time::timeout(Duration::from_secs(10), registering).await??;
-        let status = h.rpc(moved).await?.0;
-        let _ = release.send(());
-        TestResult::Ok(status)
-    };
-    let (reply, status) = tokio::try_join!(h.mcp(true, Some(&token), &wait), moving)?;
-    assert_eq!(status, StatusCode::OK);
-    let body = &reply.body;
-    assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
-    assert_eq!(body["error"]["code"], "unavailable", "{body}");
-    assert_eq!(body["error"]["retryable"], true, "{body}");
-    let message = body["error"]["message"].to_string();
-    assert!(message.contains("board access changed"), "{body}");
-    assert!(body.get("result").is_none(), "{body}");
-    assert!(!body.to_string().contains("matched"), "{body}");
-    h.finish().await
+async fn hosted_mcp_inbox_wait_match_refuses_a_move_of_its_item_before_the_item_watch() -> TestResult
+{
+    // The scan of unread messages matches without `after`; the stream
+    // matches with it.
+    for with_after in [false, true] {
+        let (h, gate, token) = start_hosted_guard().await?;
+        // The caller has no grant on this board.
+        h.create_fixture_board("hidden").await?;
+        let list = json!({"method":"list_inbox","params":{}});
+        let after = h.rpc_as(true, Some(&token), list).await?.1["result"]["cursor"].clone();
+        let about = json!({"recipients":["event-reader"],"body":"about","about":"granted#1"});
+        h.fixture_rpc("send_message", about).await?;
+        let moved =
+            json!({"method":"move_item_board","params":{"item":"granted#1","to_board":"hidden"}});
+        let params = if with_after {
+            json!({"after":after,"timeout_secs":5})
+        } else {
+            json!({"timeout_secs":5})
+        };
+        let wait = mcp_call(1, "board_inbox_wait", &params);
+        // The wait matched; the item moves off the caller's boards before
+        // the watch of that item registers.
+        let (registering, release) = gate.hold_next_item_watch();
+        let moving = async {
+            tokio::time::timeout(Duration::from_secs(10), registering).await??;
+            let status = h.rpc(moved).await?.0;
+            let _ = release.send(());
+            TestResult::Ok(status)
+        };
+        let (reply, status) = tokio::try_join!(h.mcp(true, Some(&token), &wait), moving)?;
+        assert_eq!(status, StatusCode::OK);
+        let body = &reply.body;
+        assert_eq!(
+            reply.status,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{with_after}: {body}"
+        );
+        assert_eq!(body["error"]["code"], "unavailable", "{with_after}: {body}");
+        assert_eq!(body["error"]["retryable"], true, "{with_after}: {body}");
+        let message = body["error"]["message"].to_string();
+        assert!(
+            message.contains("board access changed"),
+            "{with_after}: {body}"
+        );
+        assert!(body.get("result").is_none(), "{with_after}: {body}");
+        assert!(
+            !body.to_string().contains("matched"),
+            "{with_after}: {body}"
+        );
+        h.finish().await?;
+    }
+    Ok(())
 }
 
 #[test]
 fn hosted_mcp_wait_restart_clears_the_item_delete_flag() {
     assert!(board_http::test_support::mcp_restart_clears_item_deletes());
+}
+
+#[test]
+fn hosted_mcp_inbox_hand_off_clears_the_item_delete_flag() {
+    assert!(board_http::test_support::mcp_hand_off_clears_item_deletes());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -8513,9 +8539,13 @@ async fn hosted_upload_by_key_reserves_the_item_that_it_commits_to() -> TestResu
         tokio::time::timeout(wait, before).await??;
         h.fixture_rpc("delete_item", json!({"item":"granted/k"}))
             .await?;
-        h.fixture_rpc("create_item", keyed("New")).await?;
+        let new = h.fixture_rpc("create_item", keyed("New")).await?["result"]["item"]["id"].clone();
+        // The upload runs alone between these two counts: its reference
+        // resolves one time, to the item that the key names.
+        let resolutions = board_store_sqlite::test_support::item_resolutions(&h.sqlite);
         let _ = proceed.send(());
         tokio::time::timeout(wait, admitted).await??;
+        let resolved = board_store_sqlite::test_support::item_resolutions(&h.sqlite) - resolutions;
         for _ in 0..64 {
             let task = json!({"kind":"task","board":"granted","title":"Other"});
             let item = h.fixture_rpc("create_item", task).await?["result"]["item"]["id"].clone();
@@ -8524,11 +8554,24 @@ async fn hosted_upload_by_key_reserves_the_item_that_it_commits_to() -> TestResu
         commit
             .send(())
             .map_err(|()| "upload stopped before commit")?;
-        TestResult::Ok(())
+        TestResult::Ok((new, resolved))
     };
     let (response, driven) = tokio::join!(h.fixture_upload(&token, "granted/k", "x.txt"), drive);
-    driven?;
-    assert_eq!(response?.status(), StatusCode::OK);
+    let (new, resolved) = driven?;
+    let response = response?;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(resolved, 1);
+    let body: Value = serde_json::from_slice(&response.into_body().collect().await?.to_bytes())?;
+    let uploaded = &body["result"]["attachment"];
+    assert_eq!(uploaded["item_id"], new, "{body}");
+    let listed = h
+        .fixture_rpc("list_attachments", json!({"item":new}))
+        .await?;
+    assert_eq!(listed["result"]["items"].as_array().map(Vec::len), Some(1));
+    assert_eq!(
+        listed["result"]["items"][0]["id"], uploaded["id"],
+        "{listed}"
+    );
     h.finish().await
 }
 
