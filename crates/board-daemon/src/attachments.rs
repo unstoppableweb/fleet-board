@@ -748,8 +748,9 @@ impl AttachmentService {
                 continue;
             }
             let Ok(blob) = key.parse::<BlobKey>() else {
+                // The record stays for an operator to inspect.
+                report.failed = report.failed.saturating_add(1);
                 tracing::error!("attachment.erase.invalid_key");
-                done.push(BlobErasure::Erased(key));
                 continue;
             };
             let delete_root = Arc::clone(&pinned);

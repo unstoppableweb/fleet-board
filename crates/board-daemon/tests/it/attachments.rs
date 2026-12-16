@@ -1742,6 +1742,22 @@ async fn a_cancelled_publication_leaves_no_file_after_a_delete() -> TestResult {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_invalid_blob_key_stays_pending() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let local = Arc::new(LocalBlobStore::open(temp.path().join("attachments")).await?);
+    let (_home, board, _, _) = Box::pin(setup(local.clone())).await?;
+    let store = board.store();
+    local.write_store_id(store.store_id()).await?;
+    store.record_blob_erasure("invalid-key".to_owned()).await?;
+    let service = board.attachments().ok_or("attachments were not enabled")?;
+    let report = service.erase_pending_blobs().await?;
+    assert_eq!(report.failed, 1, "the invalid key must remain pending");
+    assert_eq!(report.erased, 0);
+    assert_eq!(store.pending_blob_erasures().await?, vec!["invalid-key"]);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_erase_pass_and_the_collector_delete_through_the_checked_handle() -> TestResult {
     let temp = tempfile::tempdir()?;
     let root = temp.path().join("attachments");
