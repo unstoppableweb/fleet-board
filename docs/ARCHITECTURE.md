@@ -3576,14 +3576,20 @@ when the claim also steals, and the previous owner remains recorded.
 refs and current owner in the event card preserve their display names.
 
 **Reads.** `item_history {item, since?, limit?, after?, newest_first?}` is oldest first, and newest first with `newest_first: true` (feature `list.newest_first`; `list_comments {item, limit?, after?, newest_first?}` takes the option too): `next` then pages to older items, `since` stays the lower bound, and a token of the other order is `invalid_request`. A newest-first token names its read, its item and its `since`, so a token that another read, item or `since` made is `invalid_request` (send the same item and `since` with each `next`); forward tokens do not name them. A newest-first read walks the same indexes in descending order: `(item_id, seq)` for the history and `(item_id, created_at, id)` for the comments. The walk is live: each page reads the rows that exist when it runs, below its token.
-`activity {board?, project?, item?, kinds?, since?, limit?, after?}` requires
-exactly one scope and returns newest first. Both return
+`activity` requires one scope: `board`, `project`, `item` or `all_boards: true`.
+It accepts `kinds`, `since`, `limit` and `after`. It returns newest first.
+Both reads return
 `{items: [EventEnvelope], next?, cursor}`; the cursor is the snapshot log
 head, and `after` is an opaque keyset token. Limits default to 100, maximum
 500. `since` is either a cursor string (exclusive sequence bound, validated
 against the store and event tag) or integer milliseconds (inclusive timestamp
 bound). Invalid timeline cursors require a new snapshot. Clients gate the new
 `item_history.since` behavior on feature `activity` too.
+
+The manifest feature `activity.filters` enables `all_boards: true` across
+readable boards and the optional filters `source` (event actor), `boards`
+and `projects`. My Activity uses `all_boards: true` and `source: "me"`.
+Without this feature, the web UI hides the entry and sends no personal request.
 
 | `kinds` group | Selected events |
 |---|---|
