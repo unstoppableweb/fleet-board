@@ -170,8 +170,6 @@ pub struct AttachmentService {
     /// A test's hold on an upload after its admission and before it takes
     /// the publication lock; `None` in production.
     admitted_hook: Option<HookSlot>,
-    #[cfg(feature = "test-support")]
-    cleanup_hook: Mutex<Option<HookSlot>>,
 }
 
 /// Holds an [`UploadHook`]. Debug output shows only the hook name.
@@ -231,22 +229,11 @@ impl AttachmentService {
             staging_reserved: Arc::new(Mutex::new(Reservations::default())),
             active_erases: Arc::new(tokio::sync::watch::channel(EraseState::default()).0),
             admitted_hook: None,
-            #[cfg(feature = "test-support")]
-            cleanup_hook: Mutex::default(),
         }
     }
 
     pub(crate) fn set_admitted_hook(&mut self, hook: UploadHook) {
         self.admitted_hook = Some(HookSlot(hook));
-    }
-
-    /// Pauses failed-upload cleanup after it releases the publication lock.
-    #[cfg(feature = "test-support")]
-    #[doc(hidden)]
-    pub fn set_cleanup_hook_for_testing(&self, hook: UploadHook) {
-        if let Ok(mut slot) = self.cleanup_hook.lock() {
-            *slot = Some(HookSlot(hook));
-        }
     }
 
     /// Returns the active limits for the handshake manifest.
@@ -607,17 +594,6 @@ impl AttachmentService {
             drop(agent_permit);
             drop(space_reservation);
             if let Some(_guard) = cleanup {
-                #[cfg(feature = "test-support")]
-                {
-                    let hook = service
-                        .cleanup_hook
-                        .lock()
-                        .ok()
-                        .and_then(|mut slot| slot.take());
-                    if let Some(HookSlot(hook)) = hook {
-                        hook().await;
-                    }
-                }
                 // Erase the published file unless another attachment uses it.
                 match service.erase_pending_blobs().await {
                     Ok(report) if report.failed == 0 => {}
