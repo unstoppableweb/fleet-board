@@ -2749,10 +2749,26 @@ async fn inbox_events(
             Err(error) => return api_error(map_store_error(error)),
         },
     };
-    let hosted_stream = match state.hosted_sse(&auth) {
+    let mut hosted_stream = match state.hosted_sse(&auth) {
         Ok(stream) => stream,
         Err(error) => return api_error(error),
     };
+    // The watch comes before every scoping read of the stream.
+    if let Some(stream) = &mut hosted_stream {
+        let by = release_deadline();
+        let actor = auth.actor();
+        let watch = watch_hosted(&state.board, &actor, false, None);
+        stream.visibility = match tokio::time::timeout_at(by, watch).await {
+            Ok(Ok(watch)) if tokio::time::Instant::now() < by => watch,
+            Ok(Err(_)) => {
+                return api_error(ApiError::unavailable("the stream could not start", true));
+            }
+            _ => return api_error(ApiError::unavailable("the read ran out of time", true)),
+        };
+    }
+    let visibility = hosted_stream
+        .as_ref()
+        .and_then(|stream| stream.visibility.clone());
     let subscription = state.board.inbox_stream_tagged(auth.agent.id, resume);
     let (presence_guard, presence_receiver) = state
         .board
@@ -2782,6 +2798,13 @@ async fn inbox_events(
                 ()=wait_revoked(revoked.clone())=>break,
                 ()=sender.closed()=>break,
                 ()=wait_shutdown(shutdown.clone())=>break,
+                // A hosted stream ends when its access ends.
+                ()=async {
+                    match &visibility {
+                        Some(watch) => watch.ended().await,
+                        None => std::future::pending().await,
+                    }
+                }=>break,
                 _=heartbeat.tick()=>(sse::HEARTBEAT.to_owned(),None,false),
                 presence = async {
                     match presence_receiver.as_mut() {
@@ -2867,6 +2890,8 @@ struct HostedEvent {
 struct HostedSse {
     auth: Authenticated,
     selected: Vec<BoardId>,
+    /// The agent's grants and item moves, watched for the whole stream.
+    visibility: Option<Arc<board_store::ReadWatch>>,
     _permit: HostedStreamPermit,
 }
 
@@ -2907,12 +2932,59 @@ impl HttpState {
         Ok(Some(HostedSse {
             auth: auth.clone(),
             selected: Vec::new(),
+            visibility: None,
             _permit: HostedStreamPermit(Arc::clone(&self.hosted_streams), agent),
         }))
     }
 }
 
 async fn hosted_egress(
+    store: &dyn board_store::Store,
+    hosted: &HostedSse,
+    chunk: EgressChunk,
+    gate: Option<&test_support::Hold>,
+) -> Result<Option<EgressChunk>, ()> {
+    if hosted.visibility.is_some() {
+        hosted_inbox_egress(store, hosted, chunk, gate).await
+    } else {
+        hosted_board_egress(store, hosted, chunk, gate).await
+    }
+}
+
+/// The final check of an inbox stream chunk, a heartbeat too: one check with
+/// the stream watch, and a pending end of the access is waited for, within
+/// the deadline. Any answer but release ends the stream; the client resumes
+/// from its last cursor.
+async fn hosted_inbox_egress(
+    store: &dyn board_store::Store,
+    hosted: &HostedSse,
+    chunk: EgressChunk,
+    gate: Option<&test_support::Hold>,
+) -> Result<Option<EgressChunk>, ()> {
+    let auth = &hosted.auth;
+    let deadline = release_deadline();
+    if let Some(gate) = gate {
+        gate.row_held().await;
+    }
+    let watches: Vec<&board_store::ReadWatch> =
+        hosted.visibility.iter().map(AsRef::as_ref).collect();
+    let release = verify_before_release(
+        store,
+        (&watches, None),
+        None,
+        Some(auth.credential.as_ref()),
+        false,
+        || mcp::credential_answers(auth),
+        deadline,
+    )
+    .await;
+    let ReleaseDecision::Allow(_handoff) = release else {
+        return Err(());
+    };
+    Ok(Some(chunk))
+}
+
+async fn hosted_board_egress(
     store: &dyn board_store::Store,
     hosted: &HostedSse,
     chunk: EgressChunk,

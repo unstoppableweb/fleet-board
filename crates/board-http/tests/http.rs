@@ -8223,6 +8223,276 @@ async fn hosted_inbox_stream_hides_a_task_after_a_move_or_a_grant_end() -> TestR
     Ok(())
 }
 
+/// Opens the hosted inbox stream of `token`, resumed with `Last-Event-ID`
+/// when `after` is given.
+async fn open_inbox_stream(
+    h: &Harness,
+    token: &str,
+    after: Option<&Value>,
+) -> TestResult<Incoming> {
+    let bearer = format!("Bearer {token}");
+    let mut headers = vec![("Authorization", bearer.as_str())];
+    if let Some(after) = after {
+        headers.push(("Last-Event-ID", after.as_str().ok_or("cursor")?));
+    }
+    let response = h.tcp("/api/v1/inbox/events", &headers).await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    Ok(response.into_body())
+}
+
+/// The next `count` frames of an inbox stream, each as its event id and
+/// its message.
+async fn inbox_frames(
+    body: &mut Incoming,
+    parser: &mut SseParser,
+    count: usize,
+) -> TestResult<Vec<(Value, Value)>> {
+    let mut frames = Vec::new();
+    let read = async {
+        while frames.len() < count {
+            let frame = body.frame().await.ok_or("the inbox stream ended")??;
+            let Ok(bytes) = frame.into_data() else {
+                continue;
+            };
+            for event in parser.feed(&bytes) {
+                let data: Value = serde_json::from_str(&event.data)?;
+                frames.push((json!(event.id), data["data"]["message"].clone()));
+            }
+        }
+        TestResult::Ok(())
+    };
+    tokio::time::timeout(Duration::from_secs(5), read).await??;
+    Ok(frames)
+}
+
+/// The notice and the direct message of [`hosted_inbox_about_task`], as the
+/// stream sends them after `before`, while the caller reads the task.
+async fn inbox_frames_with_task(
+    h: &Harness,
+    token: &str,
+    before: &Value,
+) -> TestResult<[(Value, Value); 2]> {
+    let mut body = open_inbox_stream(h, token, Some(before)).await?;
+    let [notice, direct]: [_; 2] = inbox_frames(&mut body, &mut SseParser::new(), 2)
+        .await?
+        .try_into()
+        .map_err(|_| "two frames")?;
+    assert_eq!(direct.1["subject"], "Hand written", "{direct:?}");
+    assert!(shows_task(&notice.1) && shows_task(&direct.1), "{direct:?}");
+    Ok([notice, direct])
+}
+
+/// Opens the hosted inbox stream and holds its first chunk at the final
+/// check. Without `after`, a live message about the task makes that chunk.
+/// While the chunk is held, the caller's access to the task ends as `end`
+/// says (`Some(moved)`, as [`end_hosted_inbox_access`]; `None` leaves it).
+/// Returns the stream with the chunk released.
+async fn inbox_chunk_held_while_access_ends(
+    (h, gate, token): (&Harness, &board_http::test_support::EgressGate, &str),
+    item: &Value,
+    end: Option<bool>,
+    after: Option<&Value>,
+) -> TestResult<Incoming> {
+    let (held, release) = gate.hold_next_row();
+    let body = open_inbox_stream(h, token, after).await?;
+    if after.is_none() {
+        let live = json!({"recipients":["event-reader"],"subject":"Live","body":"about",
+            "about":item});
+        h.fixture_rpc("send_message", live).await?;
+    }
+    tokio::time::timeout(Duration::from_secs(10), held).await??;
+    if let Some(moved) = end {
+        end_hosted_inbox_access(h, item, moved).await?;
+    }
+    let _ = release.send(());
+    Ok(body)
+}
+
+/// The stream ends with no frame.
+async fn assert_inbox_stream_ends(body: &mut Incoming) -> TestResult {
+    let mut parser = SseParser::new();
+    let read = async {
+        while let Some(frame) = body.frame().await {
+            let Ok(bytes) = frame?.into_data() else {
+                continue;
+            };
+            let events = parser.feed(&bytes);
+            assert!(
+                events.is_empty(),
+                "the stream sent {} frame(s)",
+                events.len()
+            );
+        }
+        TestResult::Ok(())
+    };
+    // Well under the five seconds that a held chunk waits for its check.
+    tokio::time::timeout(Duration::from_secs(2), read).await?
+}
+
+/// With no end of access, the held chunk is sent whole; with one, the stream
+/// ends with no frame.
+async fn assert_inbox_chunk_outcome(
+    body: &mut Incoming,
+    end: Option<bool>,
+    subject: &str,
+) -> TestResult {
+    if end.is_some() {
+        return assert_inbox_stream_ends(body).await;
+    }
+    let frames = inbox_frames(body, &mut SseParser::new(), 1).await?;
+    assert_eq!(frames[0].1["subject"], subject, "{frames:?}");
+    assert!(shows_task(&frames[0].1), "{frames:?}");
+    Ok(())
+}
+
+/// A frame that the producer scoped before the task moved or the grant
+/// ended, and that waits at the final check while that happens, is not sent:
+/// the stream ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_inbox_sse_live_frame_is_withheld_after_a_move_or_grant_end_past_the_scoping_read()
+-> TestResult {
+    for end in [None, Some(true), Some(false)] {
+        let (h, gate, token) = start_hosted_guard().await?;
+        let (item, _) = hosted_inbox_about_task(&h, &token).await?;
+        let at = (&h, &*gate, token.as_str());
+        let mut body = inbox_chunk_held_while_access_ends(at, &item, end, None).await?;
+        assert_inbox_chunk_outcome(&mut body, end, "Live").await?;
+        h.finish().await?;
+    }
+    Ok(())
+}
+
+/// As the live frame, for the one stored message that the stream replays
+/// after the notice: the direct message about the task.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_inbox_sse_replay_frame_is_withheld_after_a_move_or_grant_end_past_the_scoping_read()
+-> TestResult {
+    for end in [None, Some(true), Some(false)] {
+        let (h, gate, token) = start_hosted_guard().await?;
+        let (item, before) = hosted_inbox_about_task(&h, &token).await?;
+        let [(notice, _), _] = inbox_frames_with_task(&h, &token, &before).await?;
+        let at = (&h, &*gate, token.as_str());
+        let mut body = inbox_chunk_held_while_access_ends(at, &item, end, Some(&notice)).await?;
+        assert_inbox_chunk_outcome(&mut body, end, "Hand written").await?;
+        h.finish().await?;
+    }
+    Ok(())
+}
+
+/// The client resumes with `Last-Event-ID` from the last frame that it got.
+/// The withheld message comes one time, without the task, then the next
+/// message; none repeats and none is skipped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_inbox_sse_resume_after_a_withheld_frame_shows_the_hidden_form() -> TestResult {
+    for moved in [true, false] {
+        let (h, gate, token) = start_hosted_guard().await?;
+        let (item, before) = hosted_inbox_about_task(&h, &token).await?;
+        let [(notice, _), (direct_id, direct)] =
+            inbox_frames_with_task(&h, &token, &before).await?;
+        let at = (&h, &*gate, token.as_str());
+        let end = Some(moved);
+        let mut body = inbox_chunk_held_while_access_ends(at, &item, end, Some(&notice)).await?;
+        assert_inbox_stream_ends(&mut body).await?;
+        let next = json!({"recipients":["event-reader"],"subject":"Next","body":"x"});
+        h.fixture_rpc("send_message", next).await?;
+        // The inbox in order, from the direct message through "Next".
+        let list = json!({"method":"list_inbox","params":{}});
+        let page = h.rpc_as(true, Some(&token), list).await?.1;
+        let mut ids: Vec<Value> = page["result"]["items"]
+            .as_array()
+            .ok_or("inbox items")?
+            .iter()
+            .map(|row| row["id"].clone())
+            .collect();
+        ids.reverse();
+        let from = ids.iter().position(|id| *id == direct["id"]);
+        let expected = &ids[from.ok_or("direct message in the inbox")?..];
+        assert_eq!(expected.last(), Some(&page["result"]["items"][0]["id"]));
+        let mut body = open_inbox_stream(&h, &token, Some(&notice)).await?;
+        let frames = inbox_frames(&mut body, &mut SseParser::new(), expected.len()).await?;
+        let got: Vec<&Value> = frames.iter().map(|(_, row)| &row["id"]).collect();
+        assert_eq!(got, expected.iter().collect::<Vec<_>>(), "{moved}");
+        assert_eq!(frames[0].0, direct_id, "{moved}");
+        assert!(!shows_task(&frames[0].1), "{moved}: {}", frames[0].1);
+        assert_eq!(frames[0].1["subject"], "Hand written", "{moved}");
+        let (_, next) = frames.last().ok_or("frames")?;
+        assert_eq!(next["subject"], "Next", "{moved}: {next}");
+        let events: std::collections::HashSet<_> =
+            frames.iter().map(|(id, _)| id.to_string()).collect();
+        assert_eq!(events.len(), frames.len(), "{moved}: an event id repeated");
+        let more = tokio::time::timeout(Duration::from_millis(500), body.frame()).await;
+        assert!(
+            more.is_err(),
+            "{moved}: a frame came after the next message"
+        );
+        drop(body);
+        h.finish().await?;
+    }
+    Ok(())
+}
+
+/// A held live frame is withheld when only the task moves: the caller keeps
+/// every grant and the task goes to a board that it does not read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_inbox_sse_live_frame_is_withheld_after_a_move_alone() -> TestResult {
+    let (h, gate, token) = start_hosted_guard().await?;
+    h.create_fixture_board("hidden").await?;
+    let task = json!({"kind":"task","board":"granted","title":"Secret title"});
+    let item = h.fixture_rpc("create_item", task).await?["result"]["item"]["id"].clone();
+    let (held, release) = gate.hold_next_row();
+    let mut body = open_inbox_stream(&h, &token, None).await?;
+    let live = json!({"recipients":["event-reader"],"subject":"Live","body":"about",
+        "about":item});
+    h.fixture_rpc("send_message", live).await?;
+    tokio::time::timeout(Duration::from_secs(10), held).await??;
+    let to_board = json!({"item":item,"to_board":"hidden"});
+    h.fixture_rpc("move_item_board", to_board).await?;
+    let _ = release.send(());
+    assert_inbox_stream_ends(&mut body).await?;
+    h.finish().await
+}
+
+/// A stream with no message in flight ends after the move or the grant end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_inbox_sse_idle_stream_ends_after_a_grant_end() -> TestResult {
+    for moved in [true, false] {
+        let (h, _gate, token) = start_hosted_guard().await?;
+        let (item, _) = hosted_inbox_about_task(&h, &token).await?;
+        let mut body = open_inbox_stream(&h, &token, None).await?;
+        end_hosted_inbox_access(&h, &item, moved).await?;
+        assert_inbox_stream_ends(&mut body).await?;
+        h.finish().await?;
+    }
+    Ok(())
+}
+
+/// A move between two boards that the caller does not read ends nothing; a
+/// move off a board that it reads ends the stream in the same test.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_inbox_sse_stays_open_for_a_move_between_boards_the_caller_does_not_read()
+-> TestResult {
+    let (h, _gate, token) = start_hosted_guard().await?;
+    for slug in ["hidden", "elsewhere"] {
+        h.create_fixture_board(slug).await?;
+    }
+    let task = json!({"kind":"task","board":"hidden","title":"Elsewhere"});
+    let item = h.fixture_rpc("create_item", task).await?["result"]["item"]["id"].clone();
+    let mut body = open_inbox_stream(&h, &token, None).await?;
+    let to_board = json!({"item":item,"to_board":"elsewhere"});
+    h.fixture_rpc("move_item_board", to_board).await?;
+    let direct = json!({"recipients":["event-reader"],"subject":"After the move","body":"x"});
+    h.fixture_rpc("send_message", direct).await?;
+    let mut parser = SseParser::new();
+    let rows = inbox_stream_messages(&mut body, &mut parser, |rows| !rows.is_empty()).await?;
+    assert_eq!(rows[0]["subject"], "After the move", "{rows:?}");
+    let read = json!({"kind":"task","board":"granted","title":"Read"});
+    let read_item = h.fixture_rpc("create_item", read).await?["result"]["item"]["id"].clone();
+    let off = json!({"item":read_item,"to_board":"hidden"});
+    h.fixture_rpc("move_item_board", off).await?;
+    assert_inbox_stream_ends(&mut body).await?;
+    h.finish().await
+}
+
 /// `read_messages` (a first run and a keyed replay) and `inbox_after` give
 /// no item names of a task after a move or a grant end, and keep the
 /// subject of the direct message.
