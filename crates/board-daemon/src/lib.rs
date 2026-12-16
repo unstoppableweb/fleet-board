@@ -65,6 +65,7 @@ pub mod test_support {
         sweep_clock_ms: std::sync::atomic::AtomicI64,
         pub(crate) scope_inbox_reads: std::sync::atomic::AtomicUsize,
         pub(crate) fail_inbox_scoping: AtomicBool,
+        fail_ledger_read: AtomicBool,
     }
 
     /// The pending signal and the release of [`hold_next_credential_change`].
@@ -74,6 +75,11 @@ pub mod test_support {
     );
 
     impl Hooks {
+        /// Takes the one-shot "the next post-commit ledger read fails" flag.
+        pub(crate) fn take_fail_ledger_read(&self) -> bool {
+            self.fail_ledger_read.swap(false, Ordering::SeqCst)
+        }
+
         /// Takes the one-shot "the next revocation read fails" flag.
         pub(crate) fn take_fail_revocation_read(&self) -> bool {
             self.fail_revocation_read.swap(false, Ordering::SeqCst)
@@ -158,6 +164,11 @@ pub mod test_support {
     }
 
     /// The next post-commit revocation read (`revoke_stale`) fails.
+    pub fn fail_next_ledger_read(board: &Board) {
+        board.hooks().fail_ledger_read.store(true, Ordering::SeqCst);
+    }
+
+    /// The next revocation read fails.
     pub fn fail_next_revocation_read(board: &Board) {
         board
             .hooks()

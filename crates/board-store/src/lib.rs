@@ -171,6 +171,28 @@ pub fn attachment_add_fingerprint(
     Fingerprint::from_bytes(digest.finalize().into())
 }
 
+/// The identity of one ledger row: its cursor and the time the request
+/// wrote it. A later row under the same key can reuse the cursor, never
+/// the write time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LedgerRow {
+    /// Cursor of the mutation that wrote the row.
+    pub cursor: Cursor,
+    /// Time the request wrote the row.
+    pub created_at: Timestamp,
+}
+
+impl StoredResult {
+    /// The identity of the row that holds this result.
+    #[must_use]
+    pub const fn row(&self) -> LedgerRow {
+        LedgerRow {
+            cursor: self.cursor,
+            created_at: self.created_at,
+        }
+    }
+}
+
 /// A persisted mutation value and the exact cursor stored with it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredResult {

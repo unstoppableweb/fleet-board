@@ -213,11 +213,11 @@ impl<'a> HostedGate<'a> {
         };
         let matched = method == scope.method && fingerprint == identity.fingerprint.to_string();
         // A matched retry of a write that removes its own target (a deleted
-        // item or attachment, a released alias) checks the saved proof and
-        // does not resolve the target again.
+        // item, attachment or board, a released alias) checks the saved proof
+        // and does not resolve the target again.
         let removed_target = matches!(
             method.as_str(),
-            "delete_item" | "delete_attachment" | "release_board_alias"
+            "delete_item" | "delete_attachment" | "delete_board" | "release_board_alias"
         );
         let current = if !matched || !removed_target {
             Some(self.authorize(scope)?)
@@ -238,7 +238,9 @@ impl<'a> HostedGate<'a> {
         {
             return Err(item_missing());
         }
-        for (board, admin) in &saved.hosted_scope.boards {
+        // A matched board delete removed the board of its saved proof.
+        let removed_board = matched && method == "delete_board";
+        for (board, admin) in saved.hosted_scope.boards.iter().filter(|_| !removed_board) {
             self.board(*board)
                 .map_err(|error| queries::hosted_target_error(error, "item"))?;
             if *admin {

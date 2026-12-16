@@ -21825,3 +21825,71 @@ async fn a_parent_delete_releases_the_placeholder_reply_of_an_attachment_delete(
     assert_eq!(reply["error"]["details"]["read_first"], true);
     h.finish().await
 }
+
+/// Builds a keyed hosted delete of `case` on board `granted`, sent by
+/// event-reader as a board admin: a comment, an item, or the board by id
+/// or by slug.
+async fn hosted_delete_case(h: &Harness, case: &str) -> TestResult<Value> {
+    let admin = json!({"method":"set_member_role","params":{"board":"granted","agent":"event-reader","role":"admin"}});
+    h.fixture_admin(admin).await?;
+    let task = json!({"kind":"task","board":"granted","title":"Hosted delete"});
+    let item = h.fixture_rpc("create_item", task).await?["result"]["item"]["id"].clone();
+    let (method, params) = match case {
+        "comment" => {
+            let body = json!({"item":item,"body":"hosted"});
+            let added = h.fixture_rpc("add_comment", body).await?;
+            (
+                "delete_comment",
+                json!({"comment":added["result"]["comment"]["id"]}),
+            )
+        }
+        "item" => ("delete_item", json!({"item":item})),
+        "board-id" => {
+            let board = h
+                .fixture_rpc("get_board", json!({"board":"granted"}))
+                .await?;
+            (
+                "delete_board",
+                json!({"board":board["result"]["board"]["id"]}),
+            )
+        }
+        _ => ("delete_board", json!({"board":"granted"})),
+    };
+    let key = format!("hosted-{case}");
+    Ok(json!({"method":method,"params":params,"meta":{"idempotency_key":key}}))
+}
+
+/// A hosted keyed delete of a comment, an item or a board answers its own
+/// result after the erase. A board delete works by id and by slug.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hosted_keyed_delete_answers_its_own_result() -> TestResult {
+    for case in ["comment", "item", "board-id", "board-slug"] {
+        let (h, _gate, token) = start_hosted_guard().await?;
+        let request = hosted_delete_case(&h, case).await?;
+        let (status, reply) = h.rpc_as(true, Some(&token), request).await?;
+        assert_eq!(status, StatusCode::OK, "{case}: {reply}");
+        assert_eq!(reply["result"]["replayed"], false, "{case}");
+        h.finish().await?;
+    }
+    Ok(())
+}
+
+/// When the read of its ledger row fails after the commit, a hosted keyed
+/// delete answers the read-first `unavailable`: the release keeps it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hosted_delete_keeps_its_read_first_answer_through_the_release() -> TestResult {
+    for case in ["comment", "item", "board-slug"] {
+        let (h, _gate, token) = start_hosted_guard().await?;
+        let request = hosted_delete_case(&h, case).await?;
+        board_daemon::test_support::fail_next_ledger_read(&h.board);
+        let (status, reply) = h.rpc_as(true, Some(&token), request).await?;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{case}: {reply}");
+        assert_eq!(reply["error"]["retryable"], false, "{case}: {reply}");
+        assert_eq!(
+            reply["error"]["details"]["read_first"], true,
+            "{case}: {reply}"
+        );
+        h.finish().await?;
+    }
+    Ok(())
+}

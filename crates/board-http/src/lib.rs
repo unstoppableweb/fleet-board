@@ -1744,6 +1744,14 @@ fn rereads_ids(body: &RequestBody, error: &ApiError) -> bool {
             .is_some_and(|details| details["reread_ids"] == true)
 }
 
+/// Whether `error` is a read-first answer (`details.read_first`).
+fn read_first(error: &ApiError) -> bool {
+    error
+        .details
+        .as_ref()
+        .is_some_and(|details| details["read_first"] == true)
+}
+
 /// Whether `reply` is a first-run attachment delete's answer with the
 /// placeholder metadata, which holds no removable text.
 fn placeholder_attachment_delete(body: &RequestBody, reply: &serde_json::Value) -> bool {
@@ -1781,7 +1789,7 @@ async fn dispatch_checked(
     let mut runs = 0;
     // The first reply of a keyed replay: a run again only reads its stored
     // result (`replay_stored`), and never runs the mutation.
-    let mut replayed: Option<serde_json::Value> = None;
+    let mut replayed: Option<(serde_json::Value, Option<board_store::LedgerRow>)> = None;
     let hosted = member.is_some();
     let write = hosted
         && mutates
@@ -1829,9 +1837,16 @@ async fn dispatch_checked(
         let dispatch = Box::pin(board_store::write_scope::collect(
             board_store::commit_note::scope(async {
                 match &replayed {
-                    Some(first) => {
+                    Some((first, row)) => {
                         board
-                            .replay_stored_session(request.clone(), &actor, surface, session, first)
+                            .replay_stored_session(
+                                request.clone(),
+                                &actor,
+                                surface,
+                                session,
+                                first,
+                                *row,
+                            )
                             .await
                     }
                     None => {
@@ -1873,6 +1888,15 @@ async fn dispatch_checked(
             }
             last
         };
+        // A first-run reply or error with no removable text: the
+        // credential and a hosted watch decide, not the generation.
+        let released = || {
+            let mut last = check(ReplyKind::FirstRunData(method), None, LastCheck::Credential);
+            if let LastCheck::Hosted { own, .. } = &mut last {
+                *own = note.seq();
+            }
+            last
+        };
         let mut last = match &result {
             Ok(_) if shutdown => None,
             Ok(_) if probe => Some(check(ReplyKind::Global, None, LastCheck::Credential)),
@@ -1893,11 +1917,7 @@ async fn dispatch_checked(
             // metadata holds no removable text: the credential and a hosted
             // watch decide, not the generation.
             Ok(reply) if mutates && placeholder_attachment_delete(&request.body, reply) => {
-                let mut last = check(ReplyKind::FirstRunData(method), None, LastCheck::Credential);
-                if let LastCheck::Hosted { own, .. } = &mut last {
-                    *own = note.seq();
-                }
-                Some(last)
+                Some(released())
             }
             Ok(_) if mutates && !first_run_unchecked(&request.body) => {
                 let kind = if matches!(request.body, RequestBody::ReadMessages(_)) {
@@ -1910,6 +1930,9 @@ async fn dispatch_checked(
             Ok(_) if mutates => {
                 hosted.then(|| check(ReplyKind::FirstRunNoData, None, LastCheck::Credential))
             }
+            // A committed write whose answer it cannot establish answers
+            // `read_first`, with no data: the release keeps that answer.
+            Err(error) if mutates && read_first(error) => Some(released()),
             // A first-run `read_messages` marked its messages read before its
             // scoping read failed: the reply keeps `reread_ids`.
             Err(error) if hosted && rereads_ids(&request.body, error) => {
@@ -1958,7 +1981,7 @@ async fn dispatch_checked(
             && replayed.is_none()
             && let Ok(first) = result
         {
-            replayed = Some(first);
+            replayed = Some((first, note.row()));
         }
         runs += 1;
         if runs == RPC_REDACTION_RUNS {

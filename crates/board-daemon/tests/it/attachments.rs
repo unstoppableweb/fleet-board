@@ -3338,7 +3338,9 @@ async fn a_replay_read_again_runs_no_erasure_pass() -> TestResult {
         .await?
         .ok_or("no stored result")?;
     let first = json!({ "cursor": stored.cursor });
-    let again = board.replay_stored(request, &actor, None, &first).await?;
+    let again = board
+        .replay_stored(request, &actor, None, &first, Some(stored.row()))
+        .await?;
     assert!(again["replayed"] == true, "the read again is not a replay");
     assert!(
         holds_file(&local, SECRET).await?,
@@ -3400,7 +3402,9 @@ async fn a_replay_read_again_after_its_key_is_reused_reads_first() -> TestResult
         .await?;
 
     let request = serde_json::from_value::<Request>(keyed("first"))?;
-    let again = board.replay_stored(request, &actor, None, &first).await;
+    let again = board
+        .replay_stored(request, &actor, None, &first, None)
+        .await;
     assert!(
         matches!(
             &again,
@@ -4862,5 +4866,51 @@ async fn a_failed_parent_read_answers_the_committed_delete_without_metadata() ->
     assert!(!error.message.contains("same.bin"));
     assert!(board.store().get_attachment(id).await.is_err());
     assert!(!holds_file(&local, FILE).await?);
+    Ok(())
+}
+
+/// A transport's read again of a keyed replay answers only the ledger row
+/// that the first answer came from. A row at the same cursor with another
+/// write time and result, or a failed read, answers `read_first`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_replay_read_again_checks_the_ledger_row_identity() -> TestResult {
+    for fail in [false, true] {
+        let temp = tempfile::tempdir()?;
+        let local = Arc::new(LocalBlobStore::open(temp.path().join("attachments")).await?);
+        let (home, board, actor, item) = Box::pin(setup(local)).await?;
+        let comment = erase_case_comment(&board, &actor, item).await?;
+        let delete = json!({
+            "method":"delete_comment", "params":{"comment":comment},
+            "meta":{"idempotency_key":"same-cursor"}
+        });
+        let first = dispatch(&board, &actor, delete.clone()).await?;
+        let request = serde_json::from_value::<Request>(delete)?;
+        let row = board
+            .store()
+            .lookup_idempotency(
+                actor.id().ok_or("actor id")?,
+                &IdempotencyKey::parse("same-cursor")?,
+                "delete_comment",
+                &request.fingerprint(),
+                Timestamp::now(),
+            )
+            .await?
+            .map(|stored| stored.row());
+        if fail {
+            board_daemon::test_support::fail_next_ledger_read(&board);
+        } else {
+            let sql = "UPDATE idempotency SET created_at=created_at+1, \
+                result=json_set(result,'$.comment_count',7) WHERE key='same-cursor'";
+            rewrite_delete_ledger(&home, sql.to_owned(), None).await?;
+        }
+        let again = board
+            .replay_stored(request, &actor, None, &first, row)
+            .await;
+        let error = again.err().ok_or("the read again is not read-first")?;
+        assert_eq!(error.code, ErrorCode::Unavailable, "fail {fail}");
+        assert!(!error.retryable, "fail {fail}");
+        let details = error.details.ok_or("read-first details missing")?;
+        assert_eq!(details["read_first"], true, "fail {fail}");
+    }
     Ok(())
 }

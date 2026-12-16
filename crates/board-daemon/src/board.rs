@@ -39,8 +39,8 @@ use board_protocol::{
     },
 };
 use board_store::{
-    AgentListQuery, DeliveryReader, EventFilter, Idempotency, MemberListQuery, Store, StoreError,
-    StoredResult, WriteCtx, Written,
+    AgentListQuery, DeliveryReader, EventFilter, Idempotency, LedgerRow, MemberListQuery, Store,
+    StoreError, StoredResult, WriteCtx, Written,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -1456,15 +1456,18 @@ impl Board {
     /// (an expired key, a removed `create_item` key), the result is the
     /// read-first `unavailable` ([`ApiError::read_first`]): `retryable: false`
     /// and `details.read_first: true`, with a message that tells the client to
-    /// read the current state before it sends the request again.
+    /// read the current state before it sends the request again. `row` is
+    /// the ledger row of the first answer ([`board_store::commit_note`]):
+    /// the read again answers only that row.
     pub async fn replay_stored(
         &self,
         request: Request,
         actor: &ActorRef,
         surface: Option<board_core::Surface>,
         first: &Value,
+        row: Option<LedgerRow>,
     ) -> Result<Value, ApiError> {
-        Box::pin(self.replay_stored_session(request, actor, surface, None, first)).await
+        Box::pin(self.replay_stored_session(request, actor, surface, None, first, row)).await
     }
 
     /// [`Self::replay_stored`] with the request's reported caller session.
@@ -1475,11 +1478,13 @@ impl Board {
         surface: Option<board_core::Surface>,
         client_session: Option<String>,
         first: &Value,
+        row: Option<LedgerRow>,
     ) -> Result<Value, ApiError> {
         if !request.body.mutates() {
             return Err(ApiError::internal("only a mutation has a stored result"));
         }
-        Box::pin(self.dispatch_inner(request, actor, surface, client_session, Some(first))).await
+        let again = Some((first, row));
+        Box::pin(self.dispatch_inner(request, actor, surface, client_session, again)).await
     }
 
     async fn dispatch_inner(
@@ -1488,7 +1493,7 @@ impl Board {
         actor: &ActorRef,
         surface: Option<board_core::Surface>,
         client_session: Option<String>,
-        again: Option<&Value>,
+        again: Option<(&Value, Option<LedgerRow>)>,
     ) -> Result<Value, ApiError> {
         let member = self
             .hosted_read_member(actor)
@@ -1530,7 +1535,7 @@ impl Board {
         actor: &ActorRef,
         surface: Option<board_core::Surface>,
         client_session: Option<String>,
-        again: Option<&Value>,
+        again: Option<(&Value, Option<LedgerRow>)>,
     ) -> Result<Value, ApiError> {
         // The write-time token guard on the request's meta:
         // the idempotency key is stored with the result, so it is checked
@@ -1630,11 +1635,14 @@ impl Board {
                 .and_then(|value| board_core::parse_client_session(&value)),
         };
 
-        if let Some(stored) = self.lookup(&ctx, again.is_some()).await? {
-            // A replay read again must read the row that the first replay read.
-            if again.is_some_and(|first| {
-                first.get("cursor") != serde_json::to_value(stored.cursor).ok().as_ref()
-            }) {
+        let stored = match again {
+            // A read again answers only the ledger row of the first answer.
+            Some((_, Some(row))) => Some(self.read_own_row(&ctx, Some(row)).await?),
+            _ => self.lookup(&ctx, again.is_some()).await?,
+        };
+        if let Some(stored) = stored {
+            // A first answer that had no ledger row has none to read again.
+            if again.is_some_and(|(_, row)| row.is_none()) {
                 return Err(stored_result_gone());
             }
             tracing::debug!(method, actor = ctx.actor.name(), seq = %stored.cursor.seq, "daemon.dispatch.replayed");
@@ -1652,7 +1660,7 @@ impl Board {
                 .map_err(|error| ApiError::invalid_request(error.to_string()))?;
             refuse_token_text(&method, &body)?;
         }
-        if let Some(first) = again {
+        if let Some((first, _)) = again {
             return self
                 .replay_item_key_again(body, &ctx, key_fingerprint, first)
                 .await;
@@ -1739,32 +1747,38 @@ impl Board {
         ctx: &WriteCtx,
     ) -> Result<Value, ApiError> {
         let Some(deleted) = deleted.filter(|_| self.attachments.is_some()) else {
+            board_store::commit_note::record_row(stored.row());
             return replay_result(method, stored);
         };
         let deleted = stored.erasure.map_or(deleted, ReplayedDelete::Named);
         let erased = self
             .erase_after_replayed_delete(deleted, &stored.cursor, method)
             .await;
-        let current = self
-            .read_again(ctx, stored.cursor, Some(stored.created_at))
-            .await?;
+        let current = self.read_own_row(ctx, Some(stored.row())).await?;
         erased?;
         replay_result(method, current)
     }
 
-    /// Reads the ledger row of this request again: the row at `cursor`
-    /// written at `created_at`. Another row under the key, no row, or a
-    /// failed read answers `read_first`. A credential or visibility refusal
-    /// stays.
-    async fn read_again(
+    /// The one read of a request's own ledger row after its commit: it
+    /// answers only the row `row` names, by the request's lookup path, and
+    /// records that row in the commit note. No row to name, another row
+    /// under the key, no row, or a failed read answers `read_first`. A
+    /// credential or visibility refusal stays. It never runs an erase.
+    async fn read_own_row(
         &self,
         ctx: &WriteCtx,
-        cursor: Cursor,
-        created_at: Option<Timestamp>,
+        row: Option<LedgerRow>,
     ) -> Result<StoredResult, ApiError> {
-        let created_at = created_at.ok_or_else(stored_result_gone)?;
+        let row = row.ok_or_else(stored_result_gone)?;
+        #[cfg(feature = "test-support")]
+        if self.hooks.take_fail_ledger_read() {
+            return Err(stored_result_gone());
+        }
         match self.lookup(ctx, true).await {
-            Ok(Some(row)) if row.cursor == cursor && row.created_at == created_at => Ok(row),
+            Ok(Some(stored)) if stored.row() == row => {
+                board_store::commit_note::record_row(row);
+                Ok(stored)
+            }
             Err(error)
                 if matches!(
                     error.code,
@@ -1835,9 +1849,11 @@ impl Board {
         erased: Result<(), ApiError>,
     ) -> Result<Written<T>, ApiError> {
         let (value, inbox_cursor) = if self.attachments.is_some() && ctx.idempotency.is_some() {
-            let current = self
-                .read_again(ctx, written.cursor, written.value.created_at)
-                .await?;
+            let row = written.value.created_at.map(|created_at| LedgerRow {
+                cursor: written.cursor,
+                created_at,
+            });
+            let current = self.read_own_row(ctx, row).await?;
             erased?;
             let current = restored::<T>(current)?;
             (current.value, current.inbox_cursor)
