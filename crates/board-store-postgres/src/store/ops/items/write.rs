@@ -388,7 +388,7 @@ pub(in crate::store) fn create_item(
     }
     let (mut added, mut open_deps) = (Vec::new(), 0_u64);
     for dependency in &dependencies {
-        let item = deps::dependency(&mut m.c, *dependency)?;
+        let item = deps::dependency(m, *dependency)?;
         deps::capacity(m, *dependency, 1)?;
         open_deps += u64::from(item.card.status_category != Some(StatusCategory::Done));
         added.push(snapshot(&mut m.c, *dependency, new.board)?);
@@ -583,7 +583,7 @@ fn update_dependencies(
         remove.iter().map(|&d| d.into()).collect(),
     );
     for dependency in add.iter().chain(&remove) {
-        deps::dependency(&mut m.c, *dependency)?;
+        deps::dependency(m, *dependency)?;
     }
     let current = deps::edges(&mut m.c, id, true)?;
     let removals: Vec<_> = remove.into_iter().filter(|d| current.contains(d)).collect();

@@ -123,6 +123,10 @@ mod items {
         // Dependencies and claim-next order.
         claim_next_dependencies_contract, claim_next_ordering_contract, dependencies_contract,
         dependency_cycle_race_contract, cross_board_dependency_recount_contract,
+        hosted_dependent_capacity_contract,
+        // The slices of these contracts that need no inbox, `find_items` or item delete.
+        dependency_counter_transitions_contract, duplicate_dependency_repoint_without_inbox_contract,
+        owner_activity_list_contract,
         // `duplicate_repoint_large_closure_contract` is not listed for this backend.
         // Label deletes and status changes and deletes with items.
         duplicate_status_role_contract, item_change_values_contract, labels_contract,
@@ -1735,7 +1739,7 @@ mod graph {
     use board_core::{
         ActivityScope, AgentLookup, AnswerWait, BoardId, BoardRef, CommentKind, ConflictReason,
         Event, EventBody, EventKind, ItemId, ItemRef, PageRequest, SetWaiting, WaitState,
-        input::{MarkDuplicate, Precondition},
+        input::{ItemPatch, MarkDuplicate, Precondition},
     };
     use board_store::{
         Store, StoreError, WriteCtx,
@@ -1879,6 +1883,38 @@ mod graph {
             assert!(refused.iter().all(|r| matches!(r, Err(StoreError::NotFound { .. }))), "{refused:?}");
             assert!(run(eid, "set_waiting", at(a1), store.set_waiting(&ask, a1, wait()?, NONE)).await?.replayed);
             store.set_admin_grants_only(false);
+            Ok::<_, Box<dyn Error>>(())
+        })
+    }
+
+    /// A hosted dependency write checks the board of the other endpoint, for
+    /// an add, a removal and a create; a refusal is a missing item and
+    /// changes no version and no event.
+    #[test]
+    #[rustfmt::skip]
+    fn hosted_dependencies_check_endpoint_boards() -> TestResult {
+        let workspace = workspace()?;
+        let store = conformance_store(&workspace.runtime_config(), &workspace.schema, None)?;
+        runtime()?.block_on(async {
+            let (owner, editor) = (agent(&store, "hd-owner", 141).await?, agent(&store, "hd-editor", 142).await?);
+            let eid = id(&editor)?;
+            let (a, c) = (board(&store, &owner, "hd-a").await?, board(&store, &owner, "hd-c").await?);
+            store.add_member(&owner, a, AgentLookup::Id(eid), None).await?;
+            let (mine, near, far) = (task(&store, &owner, a, "mine").await?, task(&store, &owner, a, "near").await?, task(&store, &owner, c, "far").await?);
+            let patch = |field: &str, item: ItemId| input::<ItemPatch>(json!({ (field): [item] }));
+            store.update_item(&owner, mine, patch("add_dependencies", far)?, NONE).await?;
+            let versions = || async { let mut v = Vec::new(); for i in [mine, near, far] { v.push(store.get_item(i).await?.value.card.version); } Ok::<_, StoreError>(v) };
+            let (before, head) = (versions().await?, store.head().await?);
+            store.set_admin_grants_only(true);
+            let add = run(eid, "update_item", at(near), store.update_item(&editor, near, patch("add_dependencies", far)?, NONE)).await;
+            let remove = run(eid, "update_item", at(mine), store.update_item(&editor, mine, patch("remove_dependencies", far)?, NONE)).await;
+            let new = input(json!({ "board": a, "kind": "task", "title": "new", "creator_level": "none", "dependencies": [far] }))?;
+            let create = run(eid, "create_item", Target::Board(BoardRef::Id(a)), store.create_item(&editor, new, None)).await.map(drop);
+            assert!(missing(&add, "item") && missing(&remove, "item") && missing(&create, "item"), "{add:?} {remove:?} {create:?}");
+            assert_eq!((versions().await?, store.head().await?), (before, head));
+            run(eid, "update_item", at(mine), store.update_item(&editor, mine, patch("add_dependencies", near)?, NONE)).await?;
+            store.set_admin_grants_only(false);
+            assert_eq!(store.get_item(mine).await?.value.dependencies.len(), 2);
             Ok::<_, Box<dyn Error>>(())
         })
     }

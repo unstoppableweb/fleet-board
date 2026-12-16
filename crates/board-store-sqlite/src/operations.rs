@@ -860,6 +860,13 @@ fn ensure_dependent_capacity(
     if dependents + u64::try_from(additional).map_err(db::invalid)?
         > board_core::limits::MAX_DEPENDENTS as u64
     {
+        // The bound counts the dependents on every board: a hosted caller's
+        // refusal names no count.
+        if m.admin_grants_only && !m.ctx.actor.is_local_admin() {
+            return Err(StoreError::Invalid(
+                "dependency cannot take more dependents".into(),
+            ));
+        }
         return Err(StoreError::Invalid(format!(
             "dependency already blocks {} tasks",
             board_core::limits::MAX_DEPENDENTS
