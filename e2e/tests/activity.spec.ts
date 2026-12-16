@@ -245,6 +245,24 @@ test("the board activity panel filters by kind, pages older entries and stays li
   expect(errors).toEqual([]);
 });
 
+test("the signed-in chip stays passive without activity filters", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "activity-passive");
+  let personalRequests = 0;
+  page.on("request", (request) => {
+    if (new URL(request.url()).pathname !== "/api/v1/rpc") return;
+    const { method, params } = request.postDataJSON();
+    if (method === "activity" && params.all_boards) personalRequests += 1;
+  });
+  await openBoard(page, state, board);
+  const chip = page.getByTestId("signed-in");
+  await expect(chip).toBeVisible();
+  await expect(page.getByRole("button", { name: "My Activity" })).toHaveCount(0);
+  await chip.click();
+  await expect(activityPanel(page)).toHaveCount(0);
+  expect(personalRequests).toBe(0);
+});
+
 test("My Activity shows the viewer's actions across readable boards", async ({ page }) => {
   const state = readState();
   const viewer = await newAgent(state, "activity-viewer", "human");
