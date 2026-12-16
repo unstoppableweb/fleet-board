@@ -15422,6 +15422,169 @@ fn runbook_40_to_39() -> Result<String, Box<dyn std::error::Error>> {
     runbook_step("  -- 40 → 39: put back the 0037 count index.")
 }
 
+fn favorites_downgrade() -> TestResult<String> {
+    runbook_step("  -- Remove the empty favorites table.")
+}
+
+#[tokio::test]
+async fn favorites_upgrade_and_downgrade_guards() -> TestResult {
+    let ScopedReadFixture { dir, store, admin } = ScopedReadFixture::new().await?;
+    let path = dir.path().join("board.db");
+    let board = scoped_fixture_board(&store, &admin, "favorites").await?;
+    let agent = admin.actor.id().ok_or("agent")?;
+    let task = store
+        .create_item(&admin, task_input(board, "Task")?, None)
+        .await?
+        .value
+        .item;
+    let head = store.head().await?;
+    let private = store.inbox_head(agent).await?;
+    store.close().await?;
+    let step = favorites_downgrade()?;
+    let version = i64::from(SCHEMA_VERSION);
+    let conn = Connection::open(&path)?;
+    conn.pragma_update(None, "user_version", version + 1)?;
+    refused_44_to_43(&path, &step, "wrong favorites schema", version + 1)?;
+    conn.pragma_update(None, "user_version", version)?;
+    conn.execute(
+        "INSERT INTO favorites(agent,item) VALUES(?,?)",
+        params![agent.to_string(), task.id.to_string()],
+    )?;
+    refused_44_to_43(&path, &step, "favorites data remains", version)?;
+    conn.execute("DELETE FROM favorites", [])?;
+    drop(conn);
+    run_in_sqlite3_shell(&path, &step)?;
+    let predecessor = std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/migrations"))?
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let (number, _) = name.to_str()?.split_once('_')?;
+            number.parse::<u32>().ok()
+        })
+        .filter(|number| *number < SCHEMA_VERSION)
+        .max()
+        .ok_or("missing predecessor")?;
+    let count = board_store_sqlite::token_pass::count(&path, &std::fs::metadata(&path)?)?;
+    assert_eq!(count.schema_version, predecessor);
+    let store = SqliteStore::open(&path)?;
+    assert_eq!(store.store_id(), head.store_id);
+    assert_eq!(store.head().await?, head);
+    assert_eq!(store.inbox_head(agent).await?, private);
+    assert_eq!(store.get_item(task.id).await?.value.card, task);
+    let mut keyed = admin;
+    keyed.idempotency = Some(Idempotency {
+        key: board_core::IdempotencyKey::parse("favorite-key")?,
+        method: "favorite".into(),
+        fingerprint: board_core::Fingerprint::from_bytes([5; 32]),
+    });
+    store
+        .favorite(&keyed, board_core::ItemRef::Id(task.id))
+        .await?;
+    store.close().await?;
+    let conn = Connection::open(&path)?;
+    conn.execute("DELETE FROM favorites", [])?;
+    conn.execute_batch(
+        "CREATE TEMP TABLE saved_events AS SELECT * FROM inbox_events; DELETE FROM inbox_events;",
+    )?;
+    refused_44_to_43(&path, &step, "favorites data remains", version)?;
+    conn.execute("DELETE FROM idempotency WHERE method='favorite'", [])?;
+    conn.execute("INSERT INTO inbox_events SELECT * FROM saved_events", [])?;
+    refused_44_to_43(&path, &step, "favorites data remains", version)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn favorite_changes_roll_back_and_deletes_notify_each_recipient_once() -> TestResult {
+    use board_core::{InboxEventBody, ItemId, ItemRef};
+
+    let ScopedReadFixture { dir, store, admin } = ScopedReadFixture::new().await?;
+    let board = scoped_fixture_board(&store, &admin, "favorites").await?;
+    let first = WriteCtx {
+        actor: fixture_actor(&store, "first-reader", 23, 11).await?,
+        ..admin.clone()
+    };
+    let second = WriteCtx {
+        actor: fixture_actor(&store, "second-reader", 24, 11).await?,
+        ..admin.clone()
+    };
+    let reader = first.actor.id().ok_or("reader")?;
+    let other = second.actor.id().ok_or("other")?;
+    let observer = admin.actor.id().ok_or("observer")?;
+    let parent = store
+        .create_item(&admin, task_input(board, "Parent")?, None)
+        .await?
+        .value
+        .item;
+    let ItemId::Task(parent_id) = parent.id else {
+        return Err("expected task".into());
+    };
+    let mut input = task_input(board, "Child")?;
+    input.parent = Some(parent_id);
+    let child = store.create_item(&admin, input, None).await?.value.item;
+    let path = dir.path().join("board.db");
+    let before = store.inbox_head(reader).await?;
+    Connection::open(&path)?.execute_batch(
+        "CREATE TRIGGER reject_favorite AFTER INSERT ON inbox_events
+         WHEN NEW.kind='favorites_changed' BEGIN SELECT RAISE(ABORT,'rollback'); END;",
+    )?;
+    assert!(store.favorite(&first, ItemRef::Id(child.id)).await.is_err());
+    Connection::open(&path)?.execute_batch("DROP TRIGGER reject_favorite;")?;
+    let empty = store.list_favorites(reader, false, None, None).await?;
+    assert!(empty.items.is_empty());
+    assert_eq!(empty.inbox_cursor, before);
+    assert!(store.inbox_after(reader, &before, 10).await?.is_empty());
+    let unread = store.unread_count(reader).await?;
+    store.favorite(&first, ItemRef::Id(child.id)).await?;
+    store.favorite(&first, ItemRef::Id(parent.id)).await?;
+    store.favorite(&second, ItemRef::Id(child.id)).await?;
+    assert_eq!(store.unread_count(reader).await?, unread);
+    assert_eq!(store.get_item(child.id).await?.value.card.version, child.version);
+    for bulk in [false, true] {
+        if bulk {
+            for title in ["One", "Two"] {
+                let item = store
+                    .create_item(&admin, task_input(board, title)?, None)
+                    .await?
+                    .value
+                    .item;
+                for ctx in [&first, &second] {
+                    store.favorite(ctx, ItemRef::Id(item.id)).await?;
+                }
+            }
+        }
+        let heads = [
+            (reader, store.inbox_head(reader).await?),
+            (other, store.inbox_head(other).await?),
+            (observer, store.inbox_head(observer).await?),
+        ];
+        if bulk {
+            store.delete_board(&admin, board).await?;
+        } else {
+            store
+                .delete_item(&admin, parent.id, true, false, Precondition::default())
+                .await?;
+        }
+        for (agent, cursor) in heads {
+            let events = store.inbox_after(agent, &cursor, 10).await?;
+            assert_eq!(events.len(), usize::from(agent != observer));
+            for event in events {
+                assert_eq!(event.recipient, agent);
+                assert_eq!(event.body, InboxEventBody::FavoritesChanged {});
+            }
+            let page = store.list_favorites(agent, false, None, None).await?;
+            assert!(page.items.is_empty());
+        }
+        let rows: i64 = Connection::open(&path)?.query_row(
+            "SELECT count(*) FROM favorites",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(rows, 0);
+    }
+    store.close().await?;
+    Ok(())
+}
+
 fn runbook_46_to_45() -> Result<String, Box<dyn std::error::Error>> {
     runbook_step("  -- 46 → 45: remove item_waits and card.waits when single-wait compatible.")
 }
@@ -15438,6 +15601,7 @@ fn assert_wait_refusal(path: &std::path::Path, guard: &str, version: i64) -> Tes
 }
 
 fn check_active_wait_guards(source: &std::path::Path) -> TestResult {
+    run_in_sqlite3_shell(source, &favorites_downgrade()?)?;
     let projected = "active wait projections must match";
     let expiry = "the upgrade must reproduce active wait expiry";
     let original = Connection::open(source)?;
@@ -15483,6 +15647,7 @@ fn check_wait_downgrade_guards(
     member: board_core::AgentId,
 ) -> TestResult {
     use board_core::WaitClearKind::{Answered, Cleared, Commented, Duplicate, Forced, Replaced};
+    run_in_sqlite3_shell(source, &favorites_downgrade()?)?;
     let ended = "schema 45 must reproduce each ended wait";
     let single = "items must have at most one wait";
     let cases = [
@@ -15629,8 +15794,13 @@ fn check_wait_downgrade_guards(
     Ok(())
 }
 
+fn fixture_at_v45(path: &std::path::Path) -> TestResult {
+    run_in_sqlite3_shell(path, &favorites_downgrade()?)?;
+    run_in_sqlite3_shell(path, &runbook_46_to_45()?)
+}
+
 fn fixture_at_v44(path: &std::path::Path) -> TestResult {
-    run_in_sqlite3_shell(path, &runbook_46_to_45()?)?;
+    fixture_at_v45(path)?;
     let connection = Connection::open(path)?;
     let count: i64 = connection.query_row(
         "SELECT count(*) FROM events WHERE client_session IS NOT NULL",
@@ -15690,7 +15860,7 @@ async fn wiki_v43_upgrade_preserves_board_and_cursor() -> TestResult {
         .board;
     let head = store.head().await?;
     store.close().await?;
-    run_in_sqlite3_shell(&path, &runbook_46_to_45()?)?;
+    fixture_at_v45(&path)?;
     run_in_sqlite3_shell(&path, &runbook_45_to_44()?)?;
     let downgrade = runbook_44_to_43()?;
     run_in_sqlite3_shell(&path, &downgrade)?;
@@ -15794,7 +15964,7 @@ async fn client_session_v44_upgrade_preserves_store_and_records_session() -> Tes
     let head = store.head().await?;
     store.close().await?;
 
-    run_in_sqlite3_shell(&path, &runbook_46_to_45()?)?;
+    fixture_at_v45(&path)?;
     let downgrade = runbook_45_to_44()?;
     run_in_sqlite3_shell(&path, &downgrade)?;
     refused_44_to_43(&path, &downgrade, "this step needs user_version 45", 44)?;
@@ -15898,7 +16068,7 @@ async fn client_session_v44_upgrade_preserves_store_and_records_session() -> Tes
             .join("client-session-upgrade.db.pre-45.bak")
             .is_file()
     );
-    run_in_sqlite3_shell(&path, &runbook_46_to_45()?)?;
+    fixture_at_v45(&path)?;
     refused_44_to_43(&path, &downgrade, "client_session data must be absent", 45)?;
     Ok(())
 }
@@ -15978,7 +16148,7 @@ async fn wiki_v44_downgrade_refuses_data_events_and_keys() -> TestResult {
         .update_wiki_page(&ctx, board, page.id, 1, "replacement".into(), limits)
         .await?;
     store.close().await?;
-    run_in_sqlite3_shell(&path, &runbook_46_to_45()?)?;
+    fixture_at_v45(&path)?;
     run_in_sqlite3_shell(&path, &runbook_45_to_44()?)?;
 
     let step = runbook_44_to_43()?;
@@ -21650,7 +21820,7 @@ async fn item_waits_upgrade_preserves_waits_store_id_and_history() -> TestResult
     let struct_wait_id = w_struct.wait_id.ok_or("missing structured wait_id")?;
     store.close().await?;
 
-    run_in_sqlite3_shell(&path, &runbook_46_to_45()?)?;
+    fixture_at_v45(&path)?;
     assert_eq!(
         board_store_sqlite::token_pass::count(&path, &std::fs::metadata(&path)?)?.schema_version,
         45
@@ -21685,6 +21855,7 @@ async fn item_waits_upgrade_preserves_waits_store_id_and_history() -> TestResult
     let expiry_copy = dir.path().join("expiry-copy.db");
     migrated.backup(&expiry_copy).await?;
     migrated.close().await?;
+    run_in_sqlite3_shell(&expiry_copy, &favorites_downgrade()?)?;
     assert_wait_refusal(
         &expiry_copy,
         "the upgrade must reproduce active wait expiry",
@@ -21791,7 +21962,7 @@ async fn item_waits_upgrade_preserves_waits_store_id_and_history() -> TestResult
     let column_copy = dir.path().join("column-copy.db");
     column_store.backup(&column_copy).await?;
     column_store.close().await?;
-    run_in_sqlite3_shell(&column_copy, &runbook_46_to_45()?)?;
+    fixture_at_v45(&column_copy)?;
     let again = SqliteStore::open(&column_copy)?;
     assert_eq!(again.get_wait(task_plain.id).await?.wait, Some(wait));
     again.close().await?;
@@ -21939,7 +22110,7 @@ async fn item_waits_upgrade_preserves_waits_store_id_and_history() -> TestResult
     let compatible = dir.path().join("compatible.db");
     answers.backup(&compatible).await?;
     answers.close().await?;
-    run_in_sqlite3_shell(&compatible, &runbook_46_to_45()?)?;
+    fixture_at_v45(&compatible)?;
     assert_eq!(
         Connection::open(&compatible)?
             .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?,
@@ -22000,6 +22171,7 @@ async fn item_waits_upgrade_preserves_waits_store_id_and_history() -> TestResult
         assert_eq!(read.clear_kind, Some(expected), "wait history kind");
         let copy = sample.with_extension("check.db");
         history.backup(&copy).await?;
+        run_in_sqlite3_shell(&copy, &favorites_downgrade()?)?;
         let pre = Precondition::default();
         if matches!(expected, Commented | Cleared) {
             run_in_sqlite3_shell(&copy, &runbook_46_to_45()?)?;
@@ -22100,6 +22272,7 @@ async fn item_waits_upgrade_preserves_waits_store_id_and_history() -> TestResult
     let project_copy = dir.path().join("project-copy.db");
     projects.backup(&project_copy).await?;
     projects.close().await?;
+    run_in_sqlite3_shell(&project_copy, &favorites_downgrade()?)?;
     assert_wait_refusal(&project_copy, "structured project waits must be absent", 46)?;
     for (item, wait) in [(task_plain.id, plain), (structured, w_struct.wait_id)] {
         upgraded
@@ -22174,6 +22347,7 @@ async fn item_waits_upgrade_preserves_waits_store_id_and_history() -> TestResult
         if item == task_plain.id {
             let moved = dir.path().join("moved-end.db");
             upgraded.backup(&moved).await?;
+            run_in_sqlite3_shell(&moved, &favorites_downgrade()?)?;
             assert_wait_refusal(&moved, "ended waits must match the current board", 46)?;
         }
     }
@@ -22204,10 +22378,11 @@ async fn item_waits_upgrade_preserves_waits_store_id_and_history() -> TestResult
     let copy = dir.path().join("waits-upgrade-clean.db");
     upgraded.backup(&copy).await?;
     upgraded.close().await?;
+    run_in_sqlite3_shell(&copy, &favorites_downgrade()?)?;
     assert_wait_refusal(&copy, "ended waits must match the current board", 46)?;
     assert_eq!(
         board_store_sqlite::token_pass::count(&copy, &std::fs::metadata(&copy)?)?.schema_version,
-        SCHEMA_VERSION
+        46
     );
     Ok(())
 }

@@ -3617,6 +3617,28 @@ impl Store for SqliteStore {
         true
     }
 
+    fn supports_favorites(&self) -> bool {
+        true
+    }
+
+    async fn favorite(&self, ctx: &WriteCtx, item: ItemRef) -> Result<Written<()>> {
+        self.set_favorite(ctx, item, true).await
+    }
+
+    async fn unfavorite(&self, ctx: &WriteCtx, item: ItemRef) -> Result<Written<()>> {
+        self.set_favorite(ctx, item, false).await
+    }
+
+    async fn list_favorites(
+        &self,
+        agent: AgentId,
+        members_only: bool,
+        item: Option<ItemId>,
+        page: Option<PageRequest>,
+    ) -> Result<board_store::FavoritesPage> {
+        self.favorite_page(agent, members_only, item, page).await
+    }
+
     fn set_admin_grants_only(&self, enabled: bool) {
         self.admin_grants_only.store(enabled, Ordering::Relaxed);
     }
@@ -4956,6 +4978,7 @@ impl Store for SqliteStore {
                 vec![id.to_string().into()],
             )?;
             let deleted_items = item_ids.iter().copied().collect::<HashSet<_>>();
+            crate::favorites::notify_delete(m, &deleted_items)?;
             let mut removed_by_dependent = BTreeMap::<TaskId, Vec<ItemSnapshot>>::new();
             let mut removed_by_dependency =
                 BTreeMap::<TaskId, (Vec<ItemSnapshot>, Vec<ItemSnapshot>)>::new();
@@ -8451,6 +8474,7 @@ fn delete_tree(
         stack.extend(children.into_iter().rev().map(|child| (child, false)));
     }
 
+    crate::favorites::notify_delete(m, &deleted_ids)?;
     let mut removed_by_dependent: BTreeMap<TaskId, Vec<ItemSnapshot>> = BTreeMap::new();
     let mut removed_by_dependency =
         BTreeMap::<TaskId, (Vec<ItemSnapshot>, Vec<ItemSnapshot>)>::new();

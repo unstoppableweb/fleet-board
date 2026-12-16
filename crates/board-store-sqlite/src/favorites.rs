@@ -1,0 +1,87 @@
+use board_core::{AgentId, InboxEventBody, ItemId, ItemRef, PageRequest};
+use board_store::{FavoritesPage, Store, StoreError, WriteCtx, Written};
+use rusqlite::params;
+use std::collections::HashSet;
+
+use crate::{Result, SqliteStore, db, inbox, queries};
+
+impl SqliteStore {
+    pub(crate) async fn set_favorite(
+        &self,
+        ctx: &WriteCtx,
+        reference: ItemRef,
+        add: bool,
+    ) -> Result<Written<()>> {
+        self.write(ctx, move |mutation| {
+            let agent = mutation.ctx.actor.id().ok_or(StoreError::Unauthorized)?;
+            let item = if mutation.admin_grants_only {
+                queries::hosted_item(mutation.conn, &reference, agent)?
+            } else {
+                queries::item(mutation.conn, &reference)?
+            };
+            let sql = if add {
+                "INSERT INTO favorites(agent,item) VALUES(?,?) ON CONFLICT(agent,item) DO NOTHING"
+            } else {
+                "DELETE FROM favorites WHERE agent=? AND item=?"
+            };
+            let changed = mutation
+                .conn
+                .execute(sql, params![agent.to_string(), item.to_string()])
+                .map_err(db::error)?;
+            if changed != 0 {
+                inbox::emit(mutation, agent, InboxEventBody::FavoritesChanged {})?;
+            }
+            Ok(())
+        })
+        .await
+    }
+
+    pub(crate) async fn favorite_page(
+        &self,
+        agent: AgentId,
+        members_only: bool,
+        item: Option<ItemId>,
+        page: Option<PageRequest>,
+    ) -> Result<FavoritesPage> {
+        let (limit, after) = FavoritesPage::bounds(item, page.as_ref())?;
+        let scoped = members_only || self.admin_grants_only();
+        self.read(move |conn, store| {
+            let cursor = inbox::head(conn, store, agent)?;
+            let predicate = if item.is_some() { "=" } else { ">" };
+            let key = item.or(after).map(|id| id.to_string()).unwrap_or_default();
+            let items = db::rows(
+                conn,
+                &format!(
+                    "SELECT json_quote(f.item) FROM favorites f JOIN items i ON i.id=f.item \
+                     WHERE f.agent=?1 AND f.item{predicate}?2 AND (NOT ?3 OR EXISTS(\
+                     SELECT 1 FROM board_members WHERE board_id=i.board_id AND agent_id=?1)) \
+                     ORDER BY f.item LIMIT ?4"
+                ),
+                vec![
+                    agent.to_string().into(),
+                    key.into(),
+                    i64::from(scoped).into(),
+                    i64::from(limit + 1).into(),
+                ],
+            )?;
+            Ok(FavoritesPage::from_rows(items, limit, cursor))
+        })
+        .await
+    }
+}
+
+pub(crate) fn notify_delete(
+    mutation: &mut db::Mutation<'_>,
+    items: &HashSet<ItemId>,
+) -> Result<()> {
+    let agents = db::rows::<AgentId>(
+        mutation.conn,
+        "SELECT DISTINCT json_quote(agent) FROM favorites \
+         WHERE item IN (SELECT value FROM json_each(?)) ORDER BY agent",
+        vec![db::encode(items)?.into()],
+    )?;
+    for agent in agents {
+        inbox::emit(mutation, agent, InboxEventBody::FavoritesChanged {})?;
+    }
+    Ok(())
+}
