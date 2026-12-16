@@ -67,7 +67,8 @@ pub use attachments::{
     attachment_key_contract, attachment_owner_activity_contract, attachment_permissions_contract,
     attachment_quota_contract, attachment_quota_race_and_backup_contract,
     attachment_storage_full_contract, attachment_total_usage_contract, attachment_usage_contract,
-    fixture_blob_digest, idempotency_method_contract,
+    fixture_blob_digest, hosted_delete_replay_after_parent_delete_contract,
+    idempotency_method_contract,
 };
 mod comment_edits;
 pub use comment_edits::{
@@ -3207,6 +3208,7 @@ where
     attachment_storage_full_contract(factory().await).await?;
     idempotency_method_contract(factory().await).await?;
     attachment_usage_contract(factory().await).await?;
+    hosted_delete_replay_after_parent_delete_contract(factory().await).await?;
     attachment_owner_activity_contract(factory().await).await?;
     attachment_quota_race_and_backup_contract(factory().await).await?;
     move_board_identity_aliases_history_contract(factory().await).await?;
@@ -3448,6 +3450,13 @@ macro_rules! __conformance_tests {
                 let factory = $factory;
                 let $pattern = factory().await;
                 $crate::conformance::attachment_quota_race_and_backup_contract($store).await
+            }
+            #[tokio::test(flavor = "multi_thread")]
+            async fn hosted_delete_replay_after_parent_delete() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::hosted_delete_replay_after_parent_delete_contract($store)
+                    .await
             }
             #[tokio::test(flavor = "multi_thread")]
             async fn attachment_usage_contract() -> Result<(), $crate::StoreError> {

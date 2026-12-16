@@ -4742,7 +4742,7 @@ fn assert_deleted_file_metadata(reply: &Value, id: board_core::AttachmentId) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_parent_delete_during_the_erase_wait_redacts_the_attachment_answer() -> TestResult {
     const FILE: &[u8] = b"file removed before its parent";
-    for (keyed, on_comment) in [(false, false), (false, true), (true, false)] {
+    for (keyed, on_comment) in [(false, false), (false, true), (true, false), (true, true)] {
         let temp = tempfile::tempdir()?;
         let local = Arc::new(LocalBlobStore::open(temp.path().join("attachments")).await?);
         let gate = Arc::new(Gate::default());

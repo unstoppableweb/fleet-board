@@ -1945,8 +1945,19 @@ async fn dispatch_checked(
             )),
             _ => None,
         };
+        // A reply with no removable text (a placeholder answer or a
+        // read-first error) watches the grants only, never items: a delete
+        // of its item is what made it.
+        let data_free = match &result {
+            Ok(reply) => mutates && placeholder_attachment_delete(&request.body, reply),
+            Err(error) => mutates && read_first(error),
+        };
         let scoped = write
             && last.as_mut().is_some_and(|check| {
+                if data_free {
+                    check.watch_write(&[WriteDependency::AllGrants], false);
+                    return false;
+                }
                 scope_write(check, &request.body, result.as_ref().ok(), &seen)
             });
         if reread && let Some(auth) = &identity.0 {

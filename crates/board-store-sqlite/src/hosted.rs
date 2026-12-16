@@ -1,6 +1,7 @@
 use crate::{Result, db, queries};
 use board_core::{
-    AgentId, BoardId, BoardRef, CommentId, ConflictReason, ItemCard, ItemId, ItemRef, RelatedItem,
+    AgentId, Attachment, BoardId, BoardRef, CommentId, ConflictReason, ItemCard, ItemId, ItemRef,
+    RelatedItem,
 };
 use board_store::{
     ErasureSource, StoreError, StoredResult, WriteCtx,
@@ -213,11 +214,15 @@ impl<'a> HostedGate<'a> {
         };
         let matched = method == scope.method && fingerprint == identity.fingerprint.to_string();
         // A matched retry of a write that removes its own target (a deleted
-        // item, attachment or board, a released alias) checks the saved proof
-        // and does not resolve the target again.
+        // comment, item, attachment or board, a released alias) checks the
+        // saved proof and does not resolve the target again.
         let removed_target = matches!(
             method.as_str(),
-            "delete_item" | "delete_attachment" | "delete_board" | "release_board_alias"
+            "delete_comment"
+                | "delete_item"
+                | "delete_attachment"
+                | "delete_board"
+                | "release_board_alias"
         );
         let current = if !matched || !removed_target {
             Some(self.authorize(scope)?)
@@ -238,19 +243,25 @@ impl<'a> HostedGate<'a> {
         {
             return Err(item_missing());
         }
-        // A matched board delete removed the board of its saved proof.
-        let removed_board = matched && method == "delete_board";
-        for (board, admin) in saved.hosted_scope.boards.iter().filter(|_| !removed_board) {
+        // The saved proof decides. For a matched delete whose stored result
+        // holds no removable text, a saved board or item that a delete
+        // removed is removed, not refused; one that exists is checked.
+        let data_free = matched && data_free_result(&method, &saved.payload);
+        for (board, admin) in &saved.hosted_scope.boards {
+            if data_free && !self.exists("boards", &board.to_string())? {
+                continue;
+            }
             self.board(*board)
                 .map_err(|error| queries::hosted_target_error(error, "item"))?;
             if *admin {
                 db::require_board_admin(self.conn, *board, self.member)?;
             }
         }
-        if method != "delete_item" {
-            for item in &saved.hosted_scope.items {
-                self.item(&ItemRef::Id(*item))?;
+        for item in &saved.hosted_scope.items {
+            if data_free && !self.exists("items", &item.to_string())? {
+                continue;
             }
+            self.item(&ItemRef::Id(*item))?;
         }
         if !matched {
             self.finish(&method, Ok(saved.payload))?;
@@ -280,6 +291,14 @@ impl<'a> HostedGate<'a> {
                 .map(|value| value.parse().map_err(db::invalid))
                 .transpose()?,
         }))
+    }
+
+    /// Whether a row with `id` exists in `table` (`boards` or `items`).
+    fn exists(&self, table: &str, id: &str) -> Result<bool> {
+        let sql = format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE id=?1)");
+        self.conn
+            .query_row(&sql, params![id], |row| row.get(0))
+            .map_err(db::error)
     }
 
     pub(crate) fn finish(&self, method: &str, result: Result<Value>) -> Result<Value> {
@@ -525,4 +544,20 @@ fn project<T: Serialize + DeserializeOwned>(
 
 fn checked<T: Serialize + DeserializeOwned>(value: Value) -> Result<Value> {
     project::<T>(value, |_| Ok(()))
+}
+
+/// Whether a delete's stored result holds no removable text: a count, a
+/// comment tombstone, or an attachment with the placeholder metadata.
+fn data_free_result(method: &str, payload: &Value) -> bool {
+    match method {
+        "delete_item" | "delete_board" | "delete_comment" => true,
+        "delete_attachment" => {
+            serde_json::from_value::<Attachment>(payload.clone()).is_ok_and(|attachment| {
+                let mut placeholder = attachment.clone();
+                placeholder.redact_file_metadata();
+                placeholder == attachment
+            })
+        }
+        _ => false,
+    }
 }

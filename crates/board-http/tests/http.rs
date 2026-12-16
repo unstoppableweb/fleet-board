@@ -21893,3 +21893,74 @@ async fn a_hosted_delete_keeps_its_read_first_answer_through_the_release() -> Te
     }
     Ok(())
 }
+
+/// Hosted placeholder replies. A hosted member deletes an attachment, and
+/// its item or comment is deleted between the commit and the answer: the
+/// answer is 200 with the placeholder metadata, keyed and unkeyed, also
+/// when only the comment is gone and the item stays readable. A member
+/// who loses access before the hand-off gets the read-first answer with
+/// no attachment metadata.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_placeholder_replies_keep_the_hosted_release() -> TestResult {
+    let cases = [
+        (false, "item", false),
+        (true, "item", false),
+        (false, "comment", false),
+        (false, "item", true),
+    ];
+    for (keyed, parent, revoke) in cases {
+        let case = format!("keyed {keyed}, {parent}, revoke {revoke}");
+        let (h, gate, token) = start_hosted_guard().await?;
+        let admin = json!({"method":"set_member_role","params":{"board":"granted","agent":"event-reader","role":"admin"}});
+        h.fixture_admin(admin).await?;
+        let task = json!({"kind":"task","board":"granted","title":"Placeholder"});
+        let created = h.fixture_rpc("create_item", task).await?;
+        let item = created["result"]["item"]["id"]
+            .as_str()
+            .ok_or("item id")?
+            .to_owned();
+        let comment = add_comment(&h, &item, "with a file").await?;
+        let bytes = Bytes::from_static(b"report bytes");
+        let id = upload_to_comment(&h, &item, &comment, "report.txt", bytes).await?;
+        let mut remove = json!({"method":"delete_attachment","params":{"attachment":id}});
+        if keyed {
+            remove["meta"] = json!({"idempotency_key":"hosted-placeholder"});
+        }
+        let parent_delete = if parent == "item" {
+            json!({"method":"delete_item","params":{"item":item}})
+        } else {
+            json!({"method":"delete_comment","params":{"comment":comment}})
+        };
+        let (reached, release) = board_daemon::test_support::hold_next_erase_start(&h.board);
+        let step = async {
+            tokio::time::timeout(Duration::from_secs(10), reached).await??;
+            h.fixture_ok(None, parent_delete).await?;
+            // Armed after the parent delete, so only the remove's reply is held.
+            let guard = revoke.then(|| gate.hold_next_guard());
+            let _ = release.send(());
+            if let Some((held, release_guard)) = guard {
+                tokio::time::timeout(Duration::from_secs(10), held).await??;
+                h.fixture_membership("remove_member", "granted", "event-reader")
+                    .await?;
+                let _ = release_guard.send(());
+            }
+            TestResult::Ok(())
+        };
+        let (reply, step) = tokio::join!(h.rpc_as(true, Some(&token), remove), step);
+        step?;
+        let (status, reply) = reply?;
+        if revoke {
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{case}: {reply}");
+            assert_eq!(reply["error"]["details"]["read_first"], true, "{case}");
+            assert!(reply.get("result").is_none(), "{case}: {reply}");
+            assert!(!reply.to_string().contains("report.txt"), "{case}");
+        } else {
+            assert_eq!(status, StatusCode::OK, "{case}: {reply}");
+            let attachment = &reply["result"]["attachment"];
+            assert_eq!(attachment["name"], "deleted-attachment", "{case}");
+            assert_eq!(attachment["sha256"], "0".repeat(64), "{case}");
+        }
+        h.finish().await?;
+    }
+    Ok(())
+}
