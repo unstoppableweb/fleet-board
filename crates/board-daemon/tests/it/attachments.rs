@@ -3369,6 +3369,19 @@ async fn a_replay_read_again_after_its_key_is_reused_reads_first() -> TestResult
         })
     };
     let first = dispatch(&board, &actor, keyed("first")).await?;
+    let request = serde_json::from_value::<Request>(keyed("first"))?;
+    let row = board
+        .store()
+        .lookup_idempotency(
+            actor.id().ok_or("actor id")?,
+            &IdempotencyKey::parse(KEY)?,
+            "add_comment",
+            &request.fingerprint(),
+            Timestamp::now(),
+        )
+        .await?
+        .ok_or("no stored result")?
+        .row();
 
     // Past the retention, the writer prunes the row, and another request
     // takes the key.
@@ -3401,9 +3414,8 @@ async fn a_replay_read_again_after_its_key_is_reused_reads_first() -> TestResult
         )
         .await?;
 
-    let request = serde_json::from_value::<Request>(keyed("first"))?;
     let again = board
-        .replay_stored(request, &actor, None, &first, None)
+        .replay_stored(request, &actor, None, &first, Some(row))
         .await;
     assert!(
         matches!(
