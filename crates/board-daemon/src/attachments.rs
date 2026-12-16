@@ -294,7 +294,7 @@ impl AttachmentService {
     /// `reserve` with the item that the request's reference resolves to,
     /// before it reads a body byte. The upload goes to that item.
     pub async fn upload_with_session(
-        &self,
+        self: &Arc<Self>,
         request: UploadRequest,
         actor: &board_core::ActorRef,
         surface: Option<board_core::Surface>,
