@@ -91,13 +91,30 @@ pub(super) fn edges(c: &mut Conn<'_, '_>, task: ItemId, forward: bool) -> Result
         .collect()
 }
 
-/// A dependency, refused when it is not a task.
-pub(super) fn dependency(c: &mut Conn<'_, '_>, id: ItemId) -> Result<ItemDetail> {
-    let item = load(c, id, "item")?;
+/// A dependency, refused when it is not a task. A hosted caller that does
+/// not hold its board sees a missing item.
+fn dependency(m: &mut Mutation<'_, '_>, id: ItemId) -> Result<ItemDetail> {
+    let item = load(&mut m.c, id, "item")?;
+    if let Some(agent) = m.ctx.actor.id().filter(|_| m.admin_grants_only)
+        && !m.ctx.actor.is_local_admin()
+        && !super::relations::Grants::new(agent).holds(&mut m.c, item.card.board_id)?
+    {
+        return Err(StoreError::NotFound { what: "item" });
+    }
     if item.card.kind != ItemKind::Task {
         return Err(invalid("dependencies must be tasks"));
     }
     Ok(item)
+}
+
+/// Checks every dependency endpoint of a write before the write makes any
+/// change, and returns them in order. The unknown-item refusal of a hosted
+/// caller comes before any lock or row change.
+pub(super) fn preflight(
+    m: &mut Mutation<'_, '_>,
+    ids: impl IntoIterator<Item = ItemId>,
+) -> Result<Vec<ItemDetail>> {
+    ids.into_iter().map(|id| dependency(m, id)).collect()
 }
 
 /// Whether `task` is reachable from `dependency`.
@@ -404,7 +421,7 @@ pub(super) fn plan(
     canonical: ItemId,
     dependents: &[ItemId],
 ) -> Result<Plan> {
-    let (mut plan, mut reached) = (Plan::default(), None);
+    let mut plan = Plan::default();
     for dependent in dependents {
         let board = load(&mut m.c, *dependent, "dependent task")?.card.board_id;
         let held = match &m.ctx.actor {
@@ -423,12 +440,7 @@ pub(super) fn plan(
         {
             plan.actions.push((*dependent, false));
             None
-        } else if match &reached {
-            Some(reached) => reached,
-            None => reached.insert(reachable(&mut m.c, canonical)?),
-        }
-        .contains(dependent)
-        {
+        } else if cycle(&mut m.c, *dependent, canonical)? {
             Some(RepointReason::Cycle)
         } else {
             plan.actions.push((*dependent, true));
@@ -441,29 +453,6 @@ pub(super) fn plan(
     }
     plan.skipped.sort_by_key(|n| (n.item.number, n.item.id));
     Ok(plan)
-}
-
-/// The bound on the tasks that one repoint plan reads from the canonical's
-/// dependencies.
-const REACH: i64 = 4096;
-
-/// The tasks that `root` depends on, directly or not, with `root`: one
-/// statement, refused past [`REACH`] tasks.
-fn reachable(c: &mut Conn<'_, '_>, root: ItemId) -> Result<std::collections::BTreeSet<ItemId>> {
-    let rows = c.rows(
-        "WITH RECURSIVE reachable(id) AS (SELECT $1::text COLLATE \"C\" UNION \
-         SELECT d.depends_on FROM @.task_deps d JOIN reachable r ON d.task=r.id) \
-         SELECT id FROM reachable LIMIT $2",
-        &[&root.to_string(), &(REACH + 1)],
-    )?;
-    if rows.len() > usize::try_from(REACH).map_err(invalid)? {
-        return Err(invalid(
-            "the canonical task depends on too many tasks to repoint",
-        ));
-    }
-    rows.iter()
-        .map(|row| col::<&str>(row, 0)?.parse().map_err(invalid))
-        .collect()
 }
 
 /// The edges that a repoint changed, before its events.

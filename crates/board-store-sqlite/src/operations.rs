@@ -860,6 +860,13 @@ fn ensure_dependent_capacity(
     if dependents + u64::try_from(additional).map_err(db::invalid)?
         > board_core::limits::MAX_DEPENDENTS as u64
     {
+        // The bound counts the dependents on every board: a hosted caller's
+        // refusal names no count.
+        if m.admin_grants_only && !m.ctx.actor.is_local_admin() {
+            return Err(StoreError::Invalid(
+                "dependency cannot take more dependents".into(),
+            ));
+        }
         return Err(StoreError::Invalid(format!(
             "dependency already blocks {} tasks",
             board_core::limits::MAX_DEPENDENTS
@@ -4413,6 +4420,23 @@ impl Store for SqliteStore {
         &self,
         scope: board_store::VisibilityScope,
     ) -> Result<Arc<board_store::ReadWatch>> {
+        #[cfg(feature = "test-support")]
+        if matches!(
+            &scope,
+            board_store::VisibilityScope::Hosted {
+                boards,
+                items: board_store::ItemVisibility::AllItemMoves,
+                ..
+            } if boards.is_empty()
+        ) {
+            use std::sync::atomic::Ordering::SeqCst;
+            self.move_watch.calls.fetch_add(1, SeqCst);
+            if self.move_watch.fail.swap(false, SeqCst) {
+                return Err(StoreError::Unavailable(
+                    "the watch registration fails (test)".to_owned(),
+                ));
+            }
+        }
         let mut watches = self.read_watches.lock().await;
         watches.0.retain(|(_, watch)| watch.strong_count() > 0);
         let watch = Arc::new(board_store::ReadWatch::default());
@@ -4429,6 +4453,18 @@ impl Store for SqliteStore {
         self.read(move |conn, _| {
             crate::delivery::scope_item_names(conn, &mut payload, agent, summary_mode)?;
             Ok(payload)
+        })
+        .await
+    }
+    async fn scope_inbox_items(
+        &self,
+        agent: AgentId,
+        mut messages: Vec<board_core::MessageSummary>,
+    ) -> Result<Vec<board_core::MessageSummary>> {
+        let budget = std::time::Duration::from_millis(self.scope_budget_ms.load(Ordering::Relaxed));
+        self.read_within(budget, move |conn, _, _| {
+            crate::delivery::scope_inbox_names(conn, &mut messages, agent)?;
+            Ok(messages)
         })
         .await
     }
@@ -5806,10 +5842,8 @@ impl Store for SqliteStore {
             wait: expected,
             ..board_store::ClearWaiting::default()
         };
-        self.write(ctx, move |m| {
-            clear_waiting(m, id, &clear, WaitMode::Single, pre)
-        })
-        .await
+        self.write(ctx, move |m| clear_waiting(m, id, &clear, pre))
+            .await
     }
     async fn clear_waiting_with_options(
         &self,
@@ -5818,10 +5852,8 @@ impl Store for SqliteStore {
         clear: board_store::ClearWaiting,
         pre: Precondition,
     ) -> Result<Written<ItemCard>> {
-        self.write(ctx, move |m| {
-            clear_waiting(m, id, &clear, WaitMode::Multiple, pre)
-        })
-        .await
+        self.write(ctx, move |m| clear_waiting(m, id, &clear, pre))
+            .await
     }
     async fn reactivate_wait(
         &self,
@@ -7218,6 +7250,7 @@ impl Store for SqliteStore {
                 reply_to,
                 precondition: pre,
                 mentions_members_only,
+                clear_wait,
             } = options;
             let mut t: ItemDetail = db::one(m.conn, "items", id, "item")?;
             t.mentions = db::item_mentions(m.conn, id)?;
@@ -7229,7 +7262,17 @@ impl Store for SqliteStore {
                 .as_agent()
                 .cloned()
                 .ok_or_else(|| StoreError::Invalid("an agent is required".into()))?;
-            let cleared_wait = crate::waits::active_for_key(m.conn, id, author.id)?;
+            let cleared_wait = if let Some(wait_id) = clear_wait {
+                let row = crate::waits::get_by_id(m.conn, id, wait_id)?
+                    .filter(crate::waits::WaitRow::is_active)
+                    .ok_or(StoreError::Conflict(ConflictReason::WaitCleared))?;
+                if row.agent_id != author.id {
+                    return Err(StoreError::Forbidden(board_store::ForbiddenReason::WaitTargetOnly));
+                }
+                Some(row)
+            } else {
+                crate::waits::active_for_key(m.conn, id, author.id)?
+            };
             precondition(&t.card, pre)?;
             let quoted_root = if let Some(reply_to) = reply_to {
                 let target: Comment = db::one(m.conn, "comments", reply_to, "comment")?;
@@ -7704,6 +7747,23 @@ impl Store for SqliteStore {
         })
         .await
     }
+    async fn attachment_parent_deleted(
+        &self,
+        item: ItemId,
+        comment: Option<CommentId>,
+    ) -> Result<bool> {
+        self.read(move |conn, _| {
+            conn.query_row(
+                "SELECT NOT EXISTS(SELECT 1 FROM items WHERE id=?1)
+                     OR (?2 IS NOT NULL AND NOT EXISTS(
+                         SELECT 1 FROM comments WHERE id=?2 AND item_id=?1 AND deleted_at IS NULL))",
+                params![item.to_string(), comment.map(|id| id.to_string())],
+                |row| row.get(0),
+            )
+            .map_err(db::error)
+        })
+        .await
+    }
     async fn list_attachments(
         &self,
         item: ItemId,
@@ -7757,7 +7817,7 @@ impl Store for SqliteStore {
         .await
     }
     async fn pending_blob_erasures(&self) -> Result<Vec<String>> {
-        self.read(move |conn, _| {
+        self.read(|conn, _| {
             let mut statement = conn
                 .prepare("SELECT key FROM blob_erasures ORDER BY at,key")
                 .map_err(db::error)?;
@@ -7766,6 +7826,34 @@ impl Store for SqliteStore {
                 .map_err(db::error)?
                 .collect::<std::result::Result<Vec<_>, _>>()
                 .map_err(db::error)
+        })
+        .await
+    }
+    async fn checked_blob_erasures(&self) -> Result<Vec<(String, bool)>> {
+        let wal = Arc::clone(&self.wal);
+        self.read(move |conn, _| {
+            // Read the records and check their use in one snapshot.
+            let mut statement = conn
+                .prepare(
+                    "SELECT e.key, EXISTS(SELECT 1 FROM attachments a WHERE a.blob_key=e.key) \
+                     FROM blob_erasures e ORDER BY e.at,e.key",
+                )
+                .map_err(db::error)?;
+            let records = statement
+                .query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?))
+                })
+                .map_err(db::error)?
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .map_err(db::error)?;
+            // Sync after the read to cover each removal in the snapshot.
+            if !records.is_empty() {
+                wal.sync().map_err(|error| {
+                    tracing::error!(error_kind = ?error.kind(), "sqlite.wal_sync.failed");
+                    StoreError::Unavailable("the erasure records are not on disk yet".into())
+                })?;
+            }
+            Ok(records)
         })
         .await
     }
@@ -7823,12 +7911,21 @@ impl Store for SqliteStore {
         &self,
         source: board_store::ErasureSource,
     ) -> Result<Vec<String>> {
-        // `blob_erasure_sources.comment_id` holds the id of the delete that
-        // recorded the key: a comment, or a deleted item or board (#112).
+        #[cfg(feature = "test-support")]
+        if self
+            .next_delete_blob_erasures_error
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(StoreError::Unavailable(
+                "the delete erasure lookup fails (test)".to_owned(),
+            ));
+        }
+        // `blob_erasure_sources.comment_id` holds the id of the deleted object.
         let id = match source {
             board_store::ErasureSource::Comment(comment) => comment.to_string(),
             board_store::ErasureSource::Item(item) => item.to_string(),
             board_store::ErasureSource::Board(board) => board.to_string(),
+            board_store::ErasureSource::Attachment(attachment) => attachment.to_string(),
         };
         self.read(move |conn, _| {
             let mut statement = conn
@@ -7914,6 +8011,14 @@ impl Store for SqliteStore {
     ) -> Result<std::collections::BTreeSet<String>> {
         let keys = keys.to_vec();
         self.read(move |conn, _| attachments::keys_referenced(conn, &keys))
+            .await
+    }
+    async fn recorded_blob_erasures(
+        &self,
+        keys: &[String],
+    ) -> Result<std::collections::BTreeSet<String>> {
+        let keys = keys.to_vec();
+        self.read(move |conn, _| attachments::recorded_blob_erasures(conn, &keys))
             .await
     }
     async fn attachment_admission(
@@ -9165,6 +9270,7 @@ fn set_waiting(
         question,
         since: m.ctx.now,
         ended_at: None,
+        ended_by: None,
         ended_comment: None,
         target_expired: false,
         data: crate::waits::StoredWaitData {
@@ -9236,7 +9342,7 @@ fn answer_wait(
         )? {
             Some(ended)
                 if ended.wait_id == expected_wait
-                    && !ended.answered
+                    && ended.kind.allows_late_answer()
                     && item.card.duplicate_of.is_none() =>
             {
                 (None, Some(ended.snapshot))
@@ -9415,7 +9521,9 @@ fn reactivate_wait(
 ) -> Result<ItemCard> {
     let mut item: ItemDetail = db::one(m.conn, "items", id, "item")?;
     item.subscribers = db::item_subscribers(m.conn, id)?;
-    item_member(m, item.card.board_id)?;
+    if !m.ctx.actor.is_local_admin() {
+        item_member(m, item.card.board_id)?;
+    }
     if item.card.duplicate_of.is_some() {
         return Err(StoreError::Conflict(ConflictReason::WaitCleared));
     }
@@ -9433,12 +9541,10 @@ fn reactivate_wait(
                 precondition(&item.card, pre)?;
                 return Ok(item.card);
             }
-            Some(row) if row.is_reactivable() && hosted_board.is_none_or(|b| row.board_id == b) => {
-                (Some(row), None)
-            }
+            Some(row) if hosted_board.is_none_or(|b| row.board_id == b) => (Some(row), None),
             Some(_) => return Err(StoreError::Conflict(ConflictReason::WaitCleared)),
             None => match queries::ended_wait(m.conn, id, hosted_board.zip(m.ctx.actor.id()))? {
-                Some(ended) if !ended.answered && ended.wait_id == wid => (None, Some(ended)),
+                Some(ended) if ended.wait_id == wid => (None, Some(ended)),
                 _ => return Err(StoreError::Conflict(ConflictReason::WaitCleared)),
             },
         }
@@ -9457,23 +9563,25 @@ fn reactivate_wait(
             }));
         }
         match crate::waits::latest_ended(m.conn, id, None, None, hosted_board)? {
-            Some(row) if row.is_reactivable() => (Some(row), None),
-            Some(_) => return Err(StoreError::Conflict(ConflictReason::WaitCleared)),
+            Some(row) => (Some(row), None),
             None => match queries::ended_wait(m.conn, id, hosted_board.zip(m.ctx.actor.id()))? {
-                Some(ended) if !ended.answered => (None, Some(ended)),
-                _ => return Err(StoreError::Conflict(ConflictReason::WaitCleared)),
+                Some(ended) => (None, Some(ended)),
+                None => return Err(StoreError::Conflict(ConflictReason::WaitCleared)),
             },
         }
     };
 
-    let (wait_id, snapshot) = if let Some(row) = &stored_row {
-        (row.wait_id, row.to_snapshot())
-    } else if let Some(ended) = &fallback_ended {
-        (ended.wait_id, ended.snapshot.clone())
+    let (wait_id, snapshot, kind) = if let Some(row) = &stored_row {
+        (row.wait_id, row.to_snapshot(), row.effective_clear_kind())
+    } else if let Some(ended) = fallback_ended {
+        (ended.wait_id, ended.snapshot, Some(ended.kind))
     } else {
         return Err(StoreError::Conflict(ConflictReason::WaitCleared));
     };
     let asker_id = snapshot.asker.as_deref().map(|a| a.id);
+    if !kind.is_some_and(|kind| kind.allows_reactivation(&m.ctx.actor, asker_id)) {
+        return Err(StoreError::Conflict(ConflictReason::WaitCleared));
+    }
     check_wait_slot(match mode {
         WaitMode::Single => active.first(),
         WaitMode::Multiple => active.iter().find(|row| row.agent_id == snapshot.agent.id),
@@ -9514,6 +9622,7 @@ fn reactivate_wait(
             question: snapshot.question,
             since: m.ctx.now,
             ended_at: None,
+            ended_by: None,
             ended_comment: None,
             target_expired: false,
             data: crate::waits::StoredWaitData {
@@ -9556,19 +9665,16 @@ fn clear_waiting(
     m: &mut Mutation<'_>,
     id: ItemId,
     clear: &board_store::ClearWaiting,
-    mode: WaitMode,
     pre: Precondition,
 ) -> Result<ItemCard> {
     let reason =
         board_core::normalize_wait_clear_reason(clear.reason.as_deref()).map_err(db::invalid)?;
     let mut item: ItemDetail = db::one(m.conn, "items", id, "item")?;
     item.subscribers = db::item_subscribers(m.conn, id)?;
-    let is_local_admin = m.ctx.actor.is_local_admin();
-    if !is_local_admin {
+    if !m.ctx.actor.is_local_admin() {
         item_member(m, item.card.board_id)?;
     }
     let active = crate::waits::active_for_item(m.conn, id)?;
-    let require_force = matches!(mode, WaitMode::Multiple) || active.len() > 1;
 
     let target = if let Some(wid) = clear.wait {
         let matched = active.into_iter().find(|w| {
@@ -9619,37 +9725,22 @@ fn clear_waiting(
     };
 
     let actor_id = m.ctx.actor.id();
-    let is_recipient = actor_id == Some(target.agent_id);
-    let is_asker = target.asker_id.is_some() && actor_id == target.asker_id;
-    if require_force && !is_recipient && !is_asker && !is_local_admin && !clear.force {
-        return Err(StoreError::Forbidden(
-            board_store::ForbiddenReason::WaitClearRequiresForce {
-                wait_id: target.wait_id,
-                agent: Box::new(target.data.agent),
-                asker: target.data.asker.map(Box::new),
-            },
-        ));
-    }
+    let clear_kind = board_store::wait_clear_kind(
+        &m.ctx.actor,
+        Some(target.wait_id),
+        &target.data.agent,
+        target.data.asker.as_ref(),
+        clear.force,
+    )?;
     precondition(&item.card, pre)?;
-
-    let (state, clear_kind, forced, stored_reason) = if clear.force && !is_recipient && !is_asker {
-        ("forced", board_core::WaitClearKind::Forced, true, reason)
-    } else if matches!(mode, WaitMode::Multiple) && is_asker && !is_recipient {
-        (
-            "withdrawn",
-            board_core::WaitClearKind::Withdrawn,
-            false,
-            None,
-        )
-    } else {
-        ("cleared", board_core::WaitClearKind::Cleared, false, None)
-    };
+    let forced = clear_kind == board_core::WaitClearKind::Forced;
+    let stored_reason = reason.filter(|_| forced);
     let before = item.clone();
     let from = Some(target.to_snapshot());
     crate::waits::mark_ended(
         m.conn,
         &target,
-        state,
+        clear_kind.as_str(),
         m.ctx.now,
         actor_id,
         None,

@@ -989,6 +989,9 @@ enum ReplyKind {
     FirstRunReadMessages,
     /// A first-run write whose reply holds board data.
     FirstRunData(&'static str),
+    /// A first-run write's read-first error: released as
+    /// [`Self::FirstRunData`], never counted as a withheld reply.
+    FirstRunError,
     FirstRunNoData,
     /// The error of a scoped call, which can name protected state.
     ScopedError,
@@ -1225,19 +1228,15 @@ fn hosted_answer(release: ReleaseDecision<'_>, kind: ReplyKind) -> Result<Handof
     Err(match (release, kind) {
         (D::Allow(decision), _) => return Ok(decision),
         (D::Refused(error), _) if refused(&error) => error,
-        (_, K::FirstRunReadMessages) => ApiError::with_details(
-            board_protocol::ErrorCode::Unavailable,
-            "the messages are marked read, but the reply was not released; \
-             read the same ids again",
-            Some(serde_json::json!({ "reread_ids": true })),
-            true,
-        ),
-        (D::Redacted(_), K::FirstRunData(_)) => board_daemon::board::first_run_reply_withheld(),
-        (D::VisibilityChanged, K::FirstRunData(_)) => ApiError::read_first(
+        (_, K::FirstRunReadMessages) => board_daemon::board::first_run_messages_unreleased(),
+        (D::Redacted(_), K::FirstRunData(_) | K::FirstRunError) => {
+            board_daemon::board::first_run_reply_withheld()
+        }
+        (D::VisibilityChanged, K::FirstRunData(_) | K::FirstRunError) => ApiError::read_first(
             "the change committed, but board access changed before the reply was sent; \
              read the current state, and do not send this request again as it is",
         ),
-        (D::Refused(_), K::FirstRunData(_)) => ApiError::read_first(
+        (D::Refused(_), K::FirstRunData(_) | K::FirstRunError) => ApiError::read_first(
             "the change committed, but the credential check was inconclusive; \
              read the current state, and do not send this request again as it is",
         ),
@@ -1250,10 +1249,12 @@ fn hosted_answer(release: ReleaseDecision<'_>, kind: ReplyKind) -> Result<Handof
             ApiError::snapshot_required("board access changed; read a new snapshot")
         }
         (D::Redacted(_), K::KeyedReplay) => board_daemon::board::stored_result_gone(),
-        (D::DeadlineExceeded, K::KeyedReplay | K::FirstRunData(_)) => ApiError::read_first(
-            "the change committed, but its reply was not released in time; \
-             read the current state, and do not send this request again as it is",
-        ),
+        (D::DeadlineExceeded, K::KeyedReplay | K::FirstRunData(_) | K::FirstRunError) => {
+            ApiError::read_first(
+                "the change committed, but its reply was not released in time; \
+                 read the current state, and do not send this request again as it is",
+            )
+        }
         (D::DeadlineExceeded, _) => ApiError::unavailable(
             "the reply was not released in time; send the request again",
             true,
@@ -1740,6 +1741,40 @@ async fn dispatch_rpc(
     response
 }
 
+/// Whether `error` is the answer of a first-run `read_messages` whose
+/// messages are marked read: it carries `details.reread_ids`.
+fn rereads_ids(body: &RequestBody, error: &ApiError) -> bool {
+    matches!(body, RequestBody::ReadMessages(_))
+        && error
+            .details
+            .as_ref()
+            .is_some_and(|details| details["reread_ids"] == true)
+}
+
+/// Whether `error` is a read-first answer (`details.read_first`).
+fn read_first(error: &ApiError) -> bool {
+    error
+        .details
+        .as_ref()
+        .is_some_and(|details| details["read_first"] == true)
+}
+
+/// Whether `reply` is a first-run attachment delete's answer with the
+/// placeholder metadata, which holds no removable text.
+fn placeholder_attachment_delete(body: &RequestBody, reply: &serde_json::Value) -> bool {
+    if !matches!(body, RequestBody::DeleteAttachment(_)) {
+        return false;
+    }
+    let Ok(deleted) =
+        serde_json::from_value::<board_protocol::rpc::AttachmentDeleted>(reply.clone())
+    else {
+        return false;
+    };
+    let mut placeholder = deleted.attachment.clone();
+    placeholder.redact_file_metadata();
+    !deleted.replayed && placeholder == deleted.attachment
+}
+
 async fn dispatch_checked(
     board: &Board,
     identity: &Identity,
@@ -1761,7 +1796,7 @@ async fn dispatch_checked(
     let mut runs = 0;
     // The first reply of a keyed replay: a run again only reads its stored
     // result (`replay_stored`), and never runs the mutation.
-    let mut replayed: Option<serde_json::Value> = None;
+    let mut replayed: Option<(serde_json::Value, Option<board_store::LedgerRow>)> = None;
     let hosted = member.is_some();
     let write = hosted
         && mutates
@@ -1809,9 +1844,16 @@ async fn dispatch_checked(
         let dispatch = Box::pin(board_store::write_scope::collect(
             board_store::commit_note::scope(async {
                 match &replayed {
-                    Some(first) => {
+                    Some((first, row)) => {
                         board
-                            .replay_stored_session(request.clone(), &actor, surface, session, first)
+                            .replay_stored_session(
+                                request.clone(),
+                                &actor,
+                                surface,
+                                session,
+                                first,
+                                *row,
+                            )
                             .await
                     }
                     None => {
@@ -1841,6 +1883,27 @@ async fn dispatch_checked(
         // Hosted, a reply with board data is also checked against its watch,
         // and an error of a scoped call too.
         let (expected, method) = (note.expected().unwrap_or(generation), request.body.name());
+        let committed = |kind| {
+            let mut last = check(
+                kind,
+                Some(expected),
+                LastCheck::Committed { expected, method },
+            );
+            // The write's own commit alone does not end its watch.
+            if let LastCheck::Hosted { own, .. } = &mut last {
+                *own = note.seq();
+            }
+            last
+        };
+        // A first-run reply or error with no removable text: the
+        // credential and a hosted watch decide, not the generation.
+        let released = |kind| {
+            let mut last = check(kind, None, LastCheck::Credential);
+            if let LastCheck::Hosted { own, .. } = &mut last {
+                *own = note.seq();
+            }
+            last
+        };
         let mut last = match &result {
             Ok(_) if shutdown => None,
             Ok(_) if probe => Some(check(ReplyKind::Global, None, LastCheck::Credential)),
@@ -1857,25 +1920,33 @@ async fn dispatch_checked(
                 Some(generation),
                 LastCheck::Reply(generation),
             )),
+            // A first-run attachment delete that answers the placeholder
+            // metadata holds no removable text: the credential and a hosted
+            // watch decide, not the generation.
+            Ok(reply) if mutates && placeholder_attachment_delete(&request.body, reply) => {
+                Some(released(ReplyKind::FirstRunData(method)))
+            }
             Ok(_) if mutates && !first_run_unchecked(&request.body) => {
                 let kind = if matches!(request.body, RequestBody::ReadMessages(_)) {
                     ReplyKind::FirstRunReadMessages
                 } else {
                     ReplyKind::FirstRunData(method)
                 };
-                let mut last = check(
-                    kind,
-                    Some(expected),
-                    LastCheck::Committed { expected, method },
-                );
-                // The write's own commit alone does not end its watch.
-                if let LastCheck::Hosted { own, .. } = &mut last {
-                    *own = note.seq();
-                }
-                Some(last)
+                Some(committed(kind))
             }
             Ok(_) if mutates => {
                 hosted.then(|| check(ReplyKind::FirstRunNoData, None, LastCheck::Credential))
+            }
+            // A committed write whose answer it cannot establish answers
+            // `read_first`, with no data. Hosted, the release keeps that
+            // answer; in the default mode the error has no last check.
+            Err(error) if mutates && read_first(error) => {
+                hosted.then(|| released(ReplyKind::FirstRunError))
+            }
+            // A first-run `read_messages` marked its messages read before its
+            // scoping read failed: the reply keeps `reread_ids`.
+            Err(error) if hosted && rereads_ids(&request.body, error) => {
+                Some(committed(ReplyKind::FirstRunReadMessages))
             }
             Err(_) if membership.is_some() => Some(check(
                 ReplyKind::ScopedError,
@@ -1884,8 +1955,19 @@ async fn dispatch_checked(
             )),
             _ => None,
         };
+        // A reply with no removable text (a placeholder answer or a
+        // read-first error) watches the grants only, never items: a delete
+        // of its item is what made it.
+        let data_free = match &result {
+            Ok(reply) => mutates && placeholder_attachment_delete(&request.body, reply),
+            Err(error) => mutates && read_first(error),
+        };
         let scoped = write
             && last.as_mut().is_some_and(|check| {
+                if data_free {
+                    check.watch_write(&[WriteDependency::AllGrants], false);
+                    return false;
+                }
                 scope_write(check, &request.body, result.as_ref().ok(), &seen)
             });
         if reread && let Some(auth) = &identity.0 {
@@ -1920,7 +2002,7 @@ async fn dispatch_checked(
             && replayed.is_none()
             && let Ok(first) = result
         {
-            replayed = Some(first);
+            replayed = Some((first, note.row()));
         }
         runs += 1;
         if runs == RPC_REDACTION_RUNS {
@@ -2749,10 +2831,26 @@ async fn inbox_events(
             Err(error) => return api_error(map_store_error(error)),
         },
     };
-    let hosted_stream = match state.hosted_sse(&auth) {
+    let mut hosted_stream = match state.hosted_sse(&auth) {
         Ok(stream) => stream,
         Err(error) => return api_error(error),
     };
+    // The watch comes before every scoping read of the stream.
+    if let Some(stream) = &mut hosted_stream {
+        let by = release_deadline();
+        let actor = auth.actor();
+        let watch = watch_hosted(&state.board, &actor, false, None);
+        stream.visibility = match tokio::time::timeout_at(by, watch).await {
+            Ok(Ok(watch)) if tokio::time::Instant::now() < by => watch,
+            Ok(Err(_)) => {
+                return api_error(ApiError::unavailable("the stream could not start", true));
+            }
+            _ => return api_error(ApiError::unavailable("the read ran out of time", true)),
+        };
+    }
+    let visibility = hosted_stream
+        .as_ref()
+        .and_then(|stream| stream.visibility.clone());
     let subscription = state.board.inbox_stream_tagged(auth.agent.id, resume);
     let (presence_guard, presence_receiver) = state
         .board
@@ -2770,6 +2868,8 @@ async fn inbox_events(
     let shutdown = state.board.shutdown_receiver();
     let (sender, receiver) = tokio::sync::mpsc::channel::<EgressChunk>(256);
     let gate = state.egress.clone();
+    let board = Arc::clone(&state.board);
+    let actor = auth.actor();
     tokio::spawn(async move {
         let _presence_guard = presence_guard;
         tokio::pin!(subscription);
@@ -2780,6 +2880,13 @@ async fn inbox_events(
                 ()=wait_revoked(revoked.clone())=>break,
                 ()=sender.closed()=>break,
                 ()=wait_shutdown(shutdown.clone())=>break,
+                // A hosted stream ends when its access ends.
+                ()=async {
+                    match &visibility {
+                        Some(watch) => watch.ended().await,
+                        None => std::future::pending().await,
+                    }
+                }=>break,
                 _=heartbeat.tick()=>(sse::HEARTBEAT.to_owned(),None,false),
                 presence = async {
                     match presence_receiver.as_mut() {
@@ -2795,6 +2902,10 @@ async fn inbox_events(
                 },
                 item=subscription.next()=>match item {
                     Some((generation, board_daemon::InboxHubItem::Event(event)))=>{
+                        // The stream ends when the scoping read fails.
+                        let Ok(event) = board.scope_inbox_event(&actor, event).await else {
+                            break;
+                        };
                         let envelope=board_protocol::InboxEventEnvelope::from_event(store_id,&event);
                         (sse::format_inbox_event(&envelope),Some(generation),false)
                     }
@@ -2861,6 +2972,8 @@ struct HostedEvent {
 struct HostedSse {
     auth: Authenticated,
     selected: Vec<BoardId>,
+    /// The agent's grants and item moves, watched for the whole stream.
+    visibility: Option<Arc<board_store::ReadWatch>>,
     _permit: HostedStreamPermit,
 }
 
@@ -2901,12 +3014,59 @@ impl HttpState {
         Ok(Some(HostedSse {
             auth: auth.clone(),
             selected: Vec::new(),
+            visibility: None,
             _permit: HostedStreamPermit(Arc::clone(&self.hosted_streams), agent),
         }))
     }
 }
 
 async fn hosted_egress(
+    store: &dyn board_store::Store,
+    hosted: &HostedSse,
+    chunk: EgressChunk,
+    gate: Option<&test_support::Hold>,
+) -> Result<Option<EgressChunk>, ()> {
+    if hosted.visibility.is_some() {
+        hosted_inbox_egress(store, hosted, chunk, gate).await
+    } else {
+        hosted_board_egress(store, hosted, chunk, gate).await
+    }
+}
+
+/// The final check of an inbox stream chunk, a heartbeat too: one check with
+/// the stream watch, and a pending end of the access is waited for, within
+/// the deadline. Any answer but release ends the stream; the client resumes
+/// from its last cursor.
+async fn hosted_inbox_egress(
+    store: &dyn board_store::Store,
+    hosted: &HostedSse,
+    chunk: EgressChunk,
+    gate: Option<&test_support::Hold>,
+) -> Result<Option<EgressChunk>, ()> {
+    let auth = &hosted.auth;
+    let deadline = release_deadline();
+    if let Some(gate) = gate {
+        gate.row_held().await;
+    }
+    let watches: Vec<&board_store::ReadWatch> =
+        hosted.visibility.iter().map(AsRef::as_ref).collect();
+    let release = verify_before_release(
+        store,
+        (&watches, None),
+        None,
+        Some(auth.credential.as_ref()),
+        false,
+        || mcp::credential_answers(auth),
+        deadline,
+    )
+    .await;
+    let ReleaseDecision::Allow(_handoff) = release else {
+        return Err(());
+    };
+    Ok(Some(chunk))
+}
+
+async fn hosted_board_egress(
     store: &dyn board_store::Store,
     hosted: &HostedSse,
     chunk: EgressChunk,
@@ -3429,11 +3589,20 @@ pub mod test_support {
         /// A pause of the next hosted inbox match before the watch of its
         /// message's item registers.
         item_watch: std::sync::Mutex<Option<ReplyHold>>,
+        /// A pause of the next hosted inbox match before the read that
+        /// scopes its message.
+        scope_read: std::sync::Mutex<Option<ReplyHold>>,
         /// A pause of the next hosted inbox wait before its first watch
         /// registers.
         wait_watch: std::sync::Mutex<Option<ReplyHold>>,
         /// A pause of the next hosted inbox wait before its stream read.
         stream_read: std::sync::Mutex<Option<ReplyHold>>,
+        /// A pause of the next hosted `/mcp` stream's scoping read, after its
+        /// watch registration.
+        stream_scope: std::sync::Mutex<Option<ReplyHold>>,
+        /// A pause of the next hosted `/mcp` stream's inbox head read, after
+        /// its watch registration.
+        inbox_head_read: std::sync::Mutex<Option<ReplyHold>>,
         /// When each reported chunk was queued, with the chunk.
         queued_log: std::sync::Mutex<Vec<(std::time::Instant, axum::body::Bytes)>>,
         /// A pause of the next `/mcp` credential check before its store read.
@@ -3491,8 +3660,11 @@ pub mod test_support {
                     body_read: std::sync::Mutex::new(None),
                     before_dispatch: std::sync::Mutex::new(None),
                     item_watch: std::sync::Mutex::new(None),
+                    scope_read: std::sync::Mutex::new(None),
                     wait_watch: std::sync::Mutex::new(None),
                     stream_read: std::sync::Mutex::new(None),
+                    stream_scope: std::sync::Mutex::new(None),
+                    inbox_head_read: std::sync::Mutex::new(None),
                     queued_log: std::sync::Mutex::new(Vec::new()),
                     store_check: std::sync::Mutex::new(None),
                     at_lock: std::sync::Mutex::new(None),
@@ -3835,6 +4007,22 @@ pub mod test_support {
             Self::held(&self.item_watch).await;
         }
 
+        /// Holds the next hosted `/mcp` inbox match, one time, before the
+        /// read that scopes its message. As [`Self::hold_next_reply`].
+        #[must_use]
+        pub fn hold_next_scope_read(
+            &self,
+        ) -> (
+            tokio::sync::oneshot::Receiver<()>,
+            tokio::sync::oneshot::Sender<()>,
+        ) {
+            Self::arm(&self.scope_read)
+        }
+
+        pub(crate) async fn at_scope_read(&self) {
+            Self::held(&self.scope_read).await;
+        }
+
         /// Holds the next hosted `/mcp` inbox wait, one time, before its
         /// first watch registers. As [`Self::hold_next_reply`].
         #[must_use]
@@ -3865,6 +4053,41 @@ pub mod test_support {
 
         pub(crate) async fn at_stream_read(&self) {
             Self::held(&self.stream_read).await;
+        }
+
+        /// Holds the next hosted `/mcp` stream's inbox scoping read, one
+        /// time, after the stream's watch registration. As
+        /// [`Self::hold_next_reply`].
+        #[must_use]
+        pub fn hold_next_stream_scope(
+            &self,
+        ) -> (
+            tokio::sync::oneshot::Receiver<()>,
+            tokio::sync::oneshot::Sender<()>,
+        ) {
+            Self::arm(&self.stream_scope)
+        }
+
+        pub(crate) async fn at_stream_scope(&self) {
+            Self::held(&self.stream_scope).await;
+        }
+
+        /// Holds the next hosted `/mcp` stream's inbox head read (the
+        /// `list_inbox` read that starts a live stream), one time, before its
+        /// dispatch and after the stream's watch registration. As
+        /// [`Self::hold_next_reply`].
+        #[must_use]
+        pub fn hold_next_inbox_head_read(
+            &self,
+        ) -> (
+            tokio::sync::oneshot::Receiver<()>,
+            tokio::sync::oneshot::Sender<()>,
+        ) {
+            Self::arm(&self.inbox_head_read)
+        }
+
+        pub(crate) async fn at_inbox_head_read(&self) {
+            Self::held(&self.inbox_head_read).await;
         }
 
         /// Holds the next `/mcp` credential check of a read, a replay, a
@@ -4043,7 +4266,19 @@ mod test_support {
             match *self {}
         }
 
+        pub(crate) fn at_scope_read(&self) -> std::future::Ready<()> {
+            match *self {}
+        }
+
         pub(crate) fn at_stream_read(&self) -> std::future::Ready<()> {
+            match *self {}
+        }
+
+        pub(crate) fn at_stream_scope(&self) -> std::future::Ready<()> {
+            match *self {}
+        }
+
+        pub(crate) fn at_inbox_head_read(&self) -> std::future::Ready<()> {
             match *self {}
         }
 

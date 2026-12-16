@@ -3222,7 +3222,7 @@ expression: listed
       "openWorldHint": false,
       "readOnlyHint": false
     },
-    "description": "Clear an item's waiting state. `wait` (the card's `wait_id`) clears only that wait: another wait or no wait is `conflict` with `wait_cleared`.",
+    "description": "The recipient can clear without answering. The asker withdraws the wait. Everyone else, including administrators, needs force, which this tool does not offer. Set `wait` to the card's `wait_id` to clear only that wait. A different or absent wait returns `conflict/wait_cleared`.",
     "inputSchema": {
       "additionalProperties": false,
       "description": "Parameters for `clear_waiting`.",
@@ -3336,7 +3336,7 @@ expression: listed
           "description": "Expected item kind."
         },
         "wait": {
-          "description": "Clear only this wait (feature `wait.identity`): the `wait_id` from the\ncard that the caller read. A non-null `wait` turns on the identity\ncheck: another wait, or no wait, is `conflict/wait_cleared` and writes\nnothing. A missing or null `wait` turns the check off and clears any\ncurrent wait; null never means \"this wait has no `wait_id`\".\n`if_version` works with or without `wait`, and a replacement wait\nchanges the version. Every wait set after the change has a `wait_id`,\nand so does every structured wait, also one set before the change. Only\na plain wait set before the change (before the daemon announced\n`wait.identity`) has none: for it, the guard is `if_version` (MCP and\nRPC, and `--if-version` in the CLI).",
+          "description": "Clear only this wait (feature `wait.identity`): the `wait_id` from the\ncard that the caller read. A non-null `wait` turns on the identity\ncheck: another wait, or no wait, is `conflict/wait_cleared` and writes\nnothing. A missing or null `wait` turns off only the identity check.\nThe recipient clears, the asker withdraws and others need force.\n`if_version` works with or without `wait`, and a replacement wait\nchanges the version. Every wait set after the change has a `wait_id`,\nand so does every structured wait, also one set before the change. Only\na plain wait set before the change (before the daemon announced\n`wait.identity`) has none: for it, the guard is `if_version` (MCP and\nRPC, and `--if-version` in the CLI).",
           "type": [
             "string",
             "null"
@@ -3357,10 +3357,10 @@ expression: listed
       "openWorldHint": false,
       "readOnlyHint": false
     },
-    "description": "Reactivate a cleared wait with the same questions and asker. `wait` selects a `wait_id` from `board_item_get_wait`. Selecting the active ID changes nothing. With another wait active, SQLite returns `conflict/wait_exists` for an eligible cleared wait. PostgreSQL returns `conflict/wait_cleared` for a different ID while a wait is active. An answered or replaced wait or no wait returns `conflict/wait_cleared`.",
+    "description": "Reactivate a recipient clear, comment or duplicate end after reopening. Only the asker or a local administrator can reactivate a withdrawal. `wait` selects a `wait_id` from `board_item_get_wait`. Selecting the active ID changes nothing. With another wait active, SQLite returns `conflict/wait_exists` for an eligible cleared wait. PostgreSQL returns `conflict/wait_cleared` for a different ID while a wait is active. A missing or ineligible wait returns `conflict/wait_cleared`.",
     "inputSchema": {
       "additionalProperties": false,
-      "description": "Parameters for `reactivate_wait` (feature `wait.reactivate`): bring the\nlatest cleared wait of an item back as its active wait.",
+      "description": "Parameters for `reactivate_wait` (feature `wait.reactivate`): bring the\nselected eligible wait of an item back as its active wait.",
       "properties": {
         "idempotency_key": {
           "description": "Retry key for this change (1-128 characters, retained seven days). Retrying with the same key and arguments replays the first result instead of applying the change twice.",
@@ -3471,7 +3471,7 @@ expression: listed
           "description": "Expected item kind."
         },
         "wait": {
-          "description": "The wait to re-activate: the `wait_id` that the caller read (from\n`get_wait`, a notice or an event). Another wait, an answered wait or\nno wait is `conflict/wait_cleared` and writes nothing. When the wait\nis active already, nothing changes. Omitted: the latest cleared wait.",
+          "description": "The wait to re-activate: the `wait_id` that the caller read (from\n`get_wait`, a notice or an event). An active match changes nothing.\nOmitted: select the active wait or the latest end. Only the asker or\na local administrator can reactivate a withdrawal. A missing or\nineligible wait returns `conflict/wait_cleared` and writes nothing.",
           "type": [
             "string",
             "null"
@@ -3492,7 +3492,7 @@ expression: listed
       "openWorldHint": false,
       "readOnlyHint": true
     },
-    "description": "Read an item's latest wait: `state` is `active`, `cleared` (it can still be answered with `board_item_answer_wait` and re-activated) or `answered`, with its `wait_id` and questions. No `wait` in the result means the item has no wait that can be named.",
+    "description": "Read `wait_id`, questions and `state` (`active`, `cleared` or `answered`). For `cleared`, check `clear_kind`: `cleared`, `commented` and `duplicate` after reopening allow late answers and reactivation. `withdrawn` permits only reactivation by the asker or a local administrator. `forced`, `replaced`, `answered` and unknown kinds permit neither. No `wait` means no wait can be named.",
     "inputSchema": {
       "additionalProperties": false,
       "description": "Parameters for `get_wait` (feature `wait.reactivate`).",
@@ -3539,7 +3539,7 @@ expression: listed
       "openWorldHint": false,
       "readOnlyHint": false
     },
-    "description": "Answer a structured wait addressed to you and clear it. Give `wait` (the item's `wait_id`; required) and one answer per question id, with option indexes and/or freeform text.",
+    "description": "Answer a structured wait addressed to you while active or after a recipient clear, comment or reopening a duplicate. Give `wait` (the item's `wait_id`; required) and one answer per question id, with option indexes and/or freeform text.",
     "inputSchema": {
       "additionalProperties": false,
       "description": "Parameters for `answer_wait`.",

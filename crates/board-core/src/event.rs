@@ -521,7 +521,7 @@ pub enum ItemChange {
         /// and `to` hold the same snapshot (feature `wait.target_expired`).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         target_expired: bool,
-        /// How this wait ended (feature `wait.multi`).
+        /// How this wait ended, when known.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         clear_kind: Option<crate::wait::WaitClearKind>,
         /// True when a third party deliberately cleared this wait with

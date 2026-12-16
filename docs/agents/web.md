@@ -156,7 +156,7 @@ user-facing guards. Two growth guards follow:
 
 - **Each lazy chunk ≤ 40 KB** (`UI_CHUNK_BUDGET_KB`): every JS or CSS file
   `index.html` doesn't reference, so no one surface grows too big.
-- **Total at most 321,718 B** (about 314.2 KB) covers all JS and CSS in
+- **Total at most 321,948 B** (about 314.4 KB) covers all JS and CSS in
   `dist/`, lazy chunks included. `UI_TOTAL_BUDGET_KB` overrides it in whole
   KB. Lazy chunks are also listed on their own.
   It is only a growth alarm, not a measure of what a user loads: it counts
@@ -1163,10 +1163,11 @@ Every UI response carries
 
 ## Task references in saved Markdown
 
-The signed-in item panel enables references with `item.resolve_refs`.
-Only saved descriptions, comments and thread replies receive the panel scope.
-The editor, draft, preview, wait question, structured answer, feed excerpt and
-board instructions keep the original text. No write uses the rendered DOM.
+Signed-in views enable references with `item.resolve_refs`.
+Saved descriptions, comments and thread replies use the item scope.
+The instructions panel, join prompt and settings read view use the board scope.
+Editors, drafts, previews, wait questions, structured answers and feed excerpts
+keep the original text. No write uses the rendered DOM.
 
 `views/Markdown.tsx` checks the raw text before loading `views/TaskRefChips.tsx`
 and its CSS. A normal open loads neither file. The initial render uses ordinary

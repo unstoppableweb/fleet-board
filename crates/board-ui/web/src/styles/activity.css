@@ -147,7 +147,6 @@
   flex-wrap: wrap;
   gap: var(--space-tight);
   padding: var(--space-inline) var(--space-group);
-  border-bottom: 1px solid var(--line-primary);
 }
 
 .filter-chip {

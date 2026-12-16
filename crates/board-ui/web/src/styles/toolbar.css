@@ -6,7 +6,6 @@
   align-items: center;
   gap: var(--space-inline) var(--space-item);
   padding: var(--space-inline) var(--space-group);
-  border-bottom: 1px solid var(--line-primary);
   background: var(--bg-secondary);
 }
 
@@ -161,7 +160,6 @@
   align-items: center;
   gap: var(--space-inline);
   padding: var(--space-item) var(--space-group);
-  border-bottom: 1px solid var(--line-primary);
 }
 
 .panel-body {

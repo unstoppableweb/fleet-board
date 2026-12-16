@@ -4,6 +4,7 @@
 import { createMemo, createSignal, type JSX } from "solid-js";
 import type { AgentRef, MentionOccurrence } from "../api/types";
 import { buildMarkdown, mentionDom } from "../markdownDom";
+import { withStyles } from "../lazyStyles";
 import { mentionSpans, titleParts } from "../mentions";
 import type { TaskRefScope } from "./ItemPanel";
 import "./panelStyles";
@@ -11,10 +12,10 @@ import "./panelStyles";
 const [chips, setChips] = createSignal<typeof import("./TaskRefChips")>();
 let attempts = 0;
 
-function loadChips(load: TaskRefScope["load"]): void {
+function loadChips(): void {
   attempts++;
-  void load().then(setChips, () => {
-    if (attempts < 3) setTimeout(loadChips, 500, load);
+  void withStyles(() => import("./TaskRefChips")).then(setChips, () => {
+    if (attempts < 3) setTimeout(loadChips, 500);
     else attempts = 0;
   });
 }
@@ -34,10 +35,11 @@ export function Markdown(props: { text: string; class?: string; testid?: string;
     const namer = props.namer;
     const spans = namer ? mentionSpans(text, props.mentions) : [];
     const mentions = namer && spans.length > 0 ? { spans, label: namer } : undefined;
-    if (props.refs && /[a-z0-9-]#[1-9]/.test(text)) {
+    const refs = props.refs;
+    if (refs?.props.self && refs.props.features?.includes("item.resolve_refs") && /[a-z0-9-]#[1-9]/.test(text)) {
       const loaded = chips();
-      if (loaded) return loaded.render(props.refs, text, mentions, previous);
-      if (!attempts) loadChips(props.refs.load);
+      if (loaded) return loaded.render(refs, text, mentions, previous);
+      if (!attempts) loadChips();
     }
     return buildMarkdown<Node>(text, document, mentions);
   });

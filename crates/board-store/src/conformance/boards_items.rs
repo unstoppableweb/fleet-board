@@ -4823,3 +4823,71 @@ pub async fn expired_item_owner_release_contract(store: Arc<dyn Store>) -> CaseR
     assert_eq!(store.next_agent_expiry().await?, None);
     Ok(())
 }
+
+/// A member's keyed board delete replays from the saved proof of its own
+/// request after the board is gone, by id and by slug. Another agent with
+/// the same key reads no answer.
+pub async fn hosted_keyed_board_delete_replay_contract(store: Arc<dyn Store>) -> CaseResult {
+    use crate::write_scope::{Target, run};
+    for (now, by_slug) in [(1, false), (10, true)] {
+        let slug = if by_slug {
+            "hosted-delete-slug"
+        } else {
+            "hosted-delete-id"
+        };
+        let board = make_board(&store, slug, now).await?.board.id;
+        let mut member = context_as(store.as_ref(), &format!("{slug}-member"), now).await?;
+        let member_id = id(&member)?;
+        let local = WriteCtx {
+            actor: board_core::ActorRef::LocalAdmin,
+            ..context(store.as_ref(), now).await?
+        };
+        let lookup = AgentLookup::Id(member_id);
+        store
+            .add_member(&local, board, lookup, Some(BoardRole::Admin))
+            .await?;
+        member.idempotency = Some(crate::Idempotency {
+            key: "hosted-board-delete".parse()?,
+            method: "delete_board".into(),
+            fingerprint: Fingerprint::from_bytes([61; 32]),
+        });
+        let reference = if by_slug {
+            BoardRef::Slug(slug.parse()?)
+        } else {
+            BoardRef::Id(board)
+        };
+        let target = || Target::AdminBoard(reference.clone());
+        store.set_admin_grants_only(true);
+        let deleted = run(
+            member_id,
+            "delete_board",
+            target(),
+            store.delete_board(&member, board),
+        );
+        let deleted = deleted.await?;
+        let replay = run(
+            member_id,
+            "delete_board",
+            target(),
+            store.lookup_scoped_idempotency(&member),
+        );
+        let replay = replay
+            .await?
+            .ok_or(StoreError::NotFound { what: "replay" })?;
+        assert_eq!(replay.value, serde_json::json!(deleted.value), "{slug}");
+        assert_eq!(replay.cursor, deleted.cursor, "{slug}");
+        assert_eq!(replay.created_at, member.now, "{slug}");
+        let mut other = context_as(store.as_ref(), &format!("{slug}-other"), now).await?;
+        other.idempotency.clone_from(&member.idempotency);
+        let other_id = id(&other)?;
+        let foreign = run(
+            other_id,
+            "delete_board",
+            target(),
+            store.lookup_scoped_idempotency(&other),
+        );
+        assert!(matches!(foreign.await, Ok(None)), "{slug}");
+        store.set_admin_grants_only(false);
+    }
+    Ok(())
+}

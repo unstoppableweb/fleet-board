@@ -5917,6 +5917,7 @@ expression: "json!({\n    \"agent_delivery_channels\": agent_channels, \"deliver
             "id": "agt_00000000000000000000000000",
             "name": "protocol-agent"
           },
+          "clear_kind": "commented",
           "comment": "cmt_0000000000000000000000000o",
           "ended_at": 1700000000000,
           "question": "Which response API should we use?",

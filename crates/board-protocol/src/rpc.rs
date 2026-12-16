@@ -1605,8 +1605,8 @@ pub struct ClearWaitingParams {
     /// Clear only this wait (feature `wait.identity`): the `wait_id` from the
     /// card that the caller read. A non-null `wait` turns on the identity
     /// check: another wait, or no wait, is `conflict/wait_cleared` and writes
-    /// nothing. A missing or null `wait` turns the check off and clears any
-    /// current wait; null never means "this wait has no `wait_id`".
+    /// nothing. A missing or null `wait` turns off only the identity check.
+    /// The recipient clears, the asker withdraws and others need force.
     /// `if_version` works with or without `wait`, and a replacement wait
     /// changes the version. Every wait set after the change has a `wait_id`,
     /// and so does every structured wait, also one set before the change. Only
@@ -1645,7 +1645,7 @@ pub struct ClearWaitingParams {
 }
 
 /// Parameters for `reactivate_wait` (feature `wait.reactivate`): bring the
-/// latest cleared wait of an item back as its active wait.
+/// selected eligible wait of an item back as its active wait.
 #[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReactivateWaitParams {
@@ -1655,9 +1655,10 @@ pub struct ReactivateWaitParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<ItemKind>,
     /// The wait to re-activate: the `wait_id` that the caller read (from
-    /// `get_wait`, a notice or an event). Another wait, an answered wait or
-    /// no wait is `conflict/wait_cleared` and writes nothing. When the wait
-    /// is active already, nothing changes. Omitted: the latest cleared wait.
+    /// `get_wait`, a notice or an event). An active match changes nothing.
+    /// Omitted: select the active wait or the latest end. Only the asker or
+    /// a local administrator can reactivate a withdrawal. A missing or
+    /// ineligible wait returns `conflict/wait_cleared` and writes nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wait: Option<WaitId>,
     /// Apply only when the item still has this version.
@@ -1697,7 +1698,7 @@ pub struct GetWaitParams {
 }
 
 /// The result of `get_wait`: `{wait?: {state, wait_id, agent, asker?,
-/// question, questions?, since?, ended_at?, comment?}, cursor}`.
+/// question, questions?, since?, ended_at?, comment?, clear_kind?, reason?}, cursor}`.
 pub type GetWaitResult = board_core::WaitRead;
 
 /// Parameters for `remove_subscribers`.
@@ -3655,7 +3656,7 @@ pub enum RequestBody {
     ClearWaiting(ClearWaitingParams),
     /// Submit structured answers and clear the current wait atomically.
     AnswerWait(AnswerWaitParams),
-    /// Bring the latest cleared wait of an item back as its active wait.
+    /// Bring an eligible wait back as the active wait.
     ReactivateWait(ReactivateWaitParams),
     /// Read the latest wait of an item and its state.
     GetWait(GetWaitParams),

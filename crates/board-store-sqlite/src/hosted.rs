@@ -1,6 +1,7 @@
 use crate::{Result, db, queries};
 use board_core::{
-    AgentId, BoardId, BoardRef, CommentId, ConflictReason, ItemCard, ItemId, ItemRef, RelatedItem,
+    AgentId, Attachment, BoardId, BoardRef, CommentId, ConflictReason, DELETED_COMMENT_TEXT,
+    ItemCard, ItemId, ItemRef, RelatedItem,
 };
 use board_store::{
     ErasureSource, StoreError, StoredResult, WriteCtx,
@@ -204,20 +205,24 @@ impl<'a> HostedGate<'a> {
             return Ok(None);
         };
         let row = self.conn.query_row(
-            "SELECT method,fingerprint,result,cursor,inbox_cursor FROM idempotency WHERE agent=? AND key=? AND created_at>=?",
+            "SELECT method,fingerprint,result,cursor,inbox_cursor,created_at FROM idempotency WHERE agent=? AND key=? AND created_at>=?",
             params![self.member.to_string(), identity.key.as_str(), ctx.now.0.saturating_sub(board_core::limits::IDEMPOTENCY_KEY_RETENTION_MS)],
-            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?, row.get::<_, String>(3)?, row.get::<_, Option<String>>(4)?)),
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?, row.get::<_, String>(3)?, row.get::<_, Option<String>>(4)?, row.get::<_, i64>(5)?)),
         ).optional().map_err(db::error)?;
-        let Some((method, fingerprint, raw, cursor, inbox_cursor)) = row else {
+        let Some((method, fingerprint, raw, cursor, inbox_cursor, created_at)) = row else {
             return Ok(None);
         };
         let matched = method == scope.method && fingerprint == identity.fingerprint.to_string();
         // A matched retry of a write that removes its own target (a deleted
-        // item or attachment, a released alias) checks the saved proof and
-        // does not resolve the target again.
+        // comment, item, attachment or board, a released alias) checks the
+        // saved proof and does not resolve the target again.
         let removed_target = matches!(
             method.as_str(),
-            "delete_item" | "delete_attachment" | "release_board_alias"
+            "delete_comment"
+                | "delete_item"
+                | "delete_attachment"
+                | "delete_board"
+                | "release_board_alias"
         );
         let current = if !matched || !removed_target {
             Some(self.authorize(scope)?)
@@ -238,17 +243,28 @@ impl<'a> HostedGate<'a> {
         {
             return Err(item_missing());
         }
+        // The saved proof decides. For a matched delete whose stored result
+        // holds no removable text, a saved board or item that a delete
+        // removed is removed, not refused; one that exists is checked.
+        let data_free = matched && data_free_result(&method, &saved.payload);
+        let mut passed_over = false;
         for (board, admin) in &saved.hosted_scope.boards {
+            if data_free && !self.exists("boards", &board.to_string())? {
+                passed_over = true;
+                continue;
+            }
             self.board(*board)
                 .map_err(|error| queries::hosted_target_error(error, "item"))?;
             if *admin {
                 db::require_board_admin(self.conn, *board, self.member)?;
             }
         }
-        if method != "delete_item" {
-            for item in &saved.hosted_scope.items {
-                self.item(&ItemRef::Id(*item))?;
+        for item in &saved.hosted_scope.items {
+            if data_free && !self.exists("items", &item.to_string())? {
+                passed_over = true;
+                continue;
             }
+            self.item(&ItemRef::Id(*item))?;
         }
         if !matched {
             self.finish(&method, Ok(saved.payload))?;
@@ -266,17 +282,32 @@ impl<'a> HostedGate<'a> {
         } else {
             None
         };
+        let value = db::check_replayed_result(&method, saved.payload)?;
+        // A reply whose saved board or item a delete removed is the stored
+        // data-free reply: the saved proof is its check, and the reply is
+        // not resolved again against the live rows.
+        let value = if passed_over {
+            value
+        } else {
+            self.finish(&method, Ok(value))?
+        };
         Ok(Some(StoredResult {
             erasure,
-            value: self.finish(
-                &method,
-                Ok(db::check_replayed_result(&method, saved.payload)?),
-            )?,
+            value,
             cursor: cursor.parse().map_err(db::invalid)?,
+            created_at: board_core::Timestamp(created_at),
             inbox_cursor: inbox_cursor
                 .map(|value| value.parse().map_err(db::invalid))
                 .transpose()?,
         }))
+    }
+
+    /// Whether a row with `id` exists in `table` (`boards` or `items`).
+    fn exists(&self, table: &str, id: &str) -> Result<bool> {
+        let sql = format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE id=?1)");
+        self.conn
+            .query_row(&sql, params![id], |row| row.get(0))
+            .map_err(db::error)
     }
 
     pub(crate) fn finish(&self, method: &str, result: Result<Value>) -> Result<Value> {
@@ -522,4 +553,33 @@ fn project<T: Serialize + DeserializeOwned>(
 
 fn checked<T: Serialize + DeserializeOwned>(value: Value) -> Result<Value> {
     project::<T>(value, |_| Ok(()))
+}
+
+/// Whether a delete's stored result holds no removable text: a count, a
+/// comment tombstone with only placeholder attachments, or an attachment
+/// with the placeholder metadata.
+fn data_free_result(method: &str, payload: &Value) -> bool {
+    match method {
+        "delete_item" | "delete_board" => true,
+        "delete_comment" => serde_json::from_value::<board_store::CommentDeleted>(payload.clone())
+            .is_ok_and(|reply| {
+                let comment = &reply.comment;
+                comment.is_deleted()
+                    && comment.body.as_str() == DELETED_COMMENT_TEXT
+                    && comment.mentions.is_empty()
+                    && comment.structured.is_none()
+                    && comment.attachments.is_empty()
+                    && reply.removed_attachments.iter().all(is_placeholder)
+            }),
+        "delete_attachment" => serde_json::from_value::<Attachment>(payload.clone())
+            .is_ok_and(|attachment| is_placeholder(&attachment)),
+        _ => false,
+    }
+}
+
+/// Whether an attachment holds only the placeholder file metadata.
+fn is_placeholder(attachment: &Attachment) -> bool {
+    let mut placeholder = attachment.clone();
+    placeholder.redact_file_metadata();
+    placeholder == *attachment
 }

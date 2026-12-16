@@ -698,6 +698,46 @@ test("a label chip, a related item's title and an unlisted owner's handle show n
   expect(violations).toBe(0);
 });
 
+test("board instructions show plain text after the viewer leaves the board", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "access");
+  const visitor = await newAgent(state, "visitor", "human");
+  await joinBoard(state, board, visitor);
+  const task = await createTask(state, board, "Check scope");
+  const ref = `${board}#${task.item.number}`;
+  await rpc(state, "update_board", { board, instructions: ref });
+  await page.route("**/api/v1/hello", async (route) => {
+    const response = await route.fetch();
+    const json = await response.json();
+    json.manifest.features.push("board.join_requires_grant");
+    await route.fulfill({ response, json });
+  });
+  await openBoard(page, state, board, visitor);
+  await page.getByTestId("instructions-toggle").click();
+  const text = page.getByTestId("instructions-panel").getByTestId("instructions-text");
+  await expect(text.getByRole("link")).toHaveText(`${ref} Check scope`);
+  let calls = 0;
+  let finish!: () => void;
+  const sent = new Promise<void>((resolve) => { finish = resolve; });
+  await page.route("**/api/v1/rpc", async (route) => {
+    if (route.request().postDataJSON()?.method !== "resolve_items") return route.fallback();
+    if (++calls > 1) return route.fallback();
+    const response = await route.fetch();
+    await rpc(state, "leave_board", { board }, visitor);
+    await expect(page.getByTestId("join-prompt")).toBeVisible();
+    await route.fulfill({ response });
+    finish();
+  });
+  await rpc(state, "update_item", { item: ref, title: "Check plan" });
+  await expect(page.getByTestId("join-prompt")).toBeVisible();
+  await sent;
+  await expect(text).toHaveText(ref);
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await frames(page);
+  await expect(page.locator("a.md-ref-chip")).toHaveCount(0);
+  expect(calls).toBe(1);
+});
+
 test("quoted access links and long search input", async ({ page }) => {
   const state = readState();
   const board = uniqueSlug("quoted-links");
