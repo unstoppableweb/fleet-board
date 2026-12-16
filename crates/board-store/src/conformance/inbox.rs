@@ -3062,12 +3062,13 @@ fn check_wait_end_kinds(events: &[Arc<Event>], member: AgentId) -> CaseResult {
         .find_map(|event| crate::EndedWait::from_event(event).map(|end| (event.as_ref(), end)))
         .ok_or_else(|| StoreError::Internal("wait event".into()))?;
     let recipient = Some(end.snapshot.agent.id);
-    let asker = end
-        .snapshot
-        .asker
-        .as_ref()
-        .ok_or(StoreError::Unauthorized)?
-        .id;
+    let asker = Some(
+        end.snapshot
+            .asker
+            .as_ref()
+            .ok_or(StoreError::Unauthorized)?
+            .id,
+    );
     let check = |event: &Event, expected| {
         assert_eq!(
             crate::EndedWait::from_event(event).map(|end| end.kind),
@@ -3075,18 +3076,22 @@ fn check_wait_end_kinds(events: &[Arc<Event>], member: AgentId) -> CaseResult {
             "wait end kind"
         );
     };
-    for (actor, keep_asker, keep_comment, expected) in [
-        (Some(asker), true, false, Withdrawn),
-        (recipient, true, true, Commented),
-        (recipient, false, true, Commented),
-        (recipient, true, false, Cleared),
-        (None, false, false, Unknown),
-        (None, true, true, Unknown),
-        (Some(member), true, false, Unknown),
-        (Some(member), true, true, Unknown),
-        (None, true, true, Answered),
-        (None, true, false, Forced),
-        (None, true, false, Duplicate),
+    for (actor, source, keep_comment, recorded, expected) in [
+        (asker, asker, false, None, Withdrawn),
+        (recipient, asker, true, None, Commented),
+        (recipient, None, true, None, Commented),
+        (recipient, asker, false, None, Cleared),
+        (None, None, false, None, Unknown),
+        (None, asker, true, None, Unknown),
+        (Some(member), asker, false, None, Unknown),
+        (Some(member), asker, true, None, Unknown),
+        (None, asker, true, None, Answered),
+        (None, asker, false, None, Forced),
+        (None, asker, false, None, Duplicate),
+        (recipient, recipient, false, Some(Cleared), Cleared),
+        (recipient, asker, false, Some(Cleared), Cleared),
+        (None, None, false, Some(Cleared), Cleared),
+        (asker, asker, false, Some(Cleared), Withdrawn),
     ] {
         let mut sample = event.clone();
         sample.actor = actor;
@@ -3109,7 +3114,7 @@ fn check_wait_end_kinds(events: &[Arc<Event>], member: AgentId) -> CaseResult {
         else {
             return Err(StoreError::Internal("wait change".into()));
         };
-        *clear_kind = None;
+        *clear_kind = recorded;
         *forced = expected == Forced;
         if expected != Answered {
             *answers = None;
@@ -3117,8 +3122,10 @@ fn check_wait_end_kinds(events: &[Arc<Event>], member: AgentId) -> CaseResult {
         if !keep_comment {
             *comment = None;
         }
-        if !keep_asker {
+        if source.is_none() {
             snapshot.asker = None;
+        } else if source == recipient {
+            snapshot.asker = Some(Box::new(snapshot.agent.clone()));
         }
         if expected == Duplicate {
             let from_status = item.status_id;

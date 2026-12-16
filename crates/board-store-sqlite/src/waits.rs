@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{Result, db};
 
-const SELECT_COLS: &str = "wait_id,item_id,board_id,agent_id,asker_id,state,question,since,ended_at,ended_comment,target_expired,data";
+const SELECT_COLS: &str = "wait_id,item_id,board_id,agent_id,asker_id,state,question,since,ended_at,ended_comment,target_expired,data,ended_by";
 
 /// JSON payload stored in `item_waits.data`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -38,6 +38,7 @@ pub(crate) struct WaitRow {
     pub(crate) question: String,
     pub(crate) since: Timestamp,
     pub(crate) ended_at: Option<Timestamp>,
+    pub(crate) ended_by: Option<AgentId>,
     pub(crate) ended_comment: Option<CommentId>,
     pub(crate) target_expired: bool,
     pub(crate) data: StoredWaitData,
@@ -62,7 +63,7 @@ impl WaitRow {
     }
 
     pub(crate) fn effective_clear_kind(&self) -> Option<WaitClearKind> {
-        self.data.clear_kind.or_else(|| match self.state.as_str() {
+        let kind = self.data.clear_kind.or_else(|| match self.state.as_str() {
             "answered" => Some(WaitClearKind::Answered),
             "cleared" if self.ended_comment.is_some() => Some(WaitClearKind::Commented),
             "cleared" => Some(WaitClearKind::Cleared),
@@ -70,7 +71,12 @@ impl WaitRow {
             "forced" => Some(WaitClearKind::Forced),
             "replaced" => Some(WaitClearKind::Replaced),
             _ => None,
-        })
+        });
+        if kind == Some(WaitClearKind::Cleared) {
+            board_store::wait_clear_actor(self.ended_by, self.agent_id, self.asker_id).or(kind)
+        } else {
+            kind
+        }
     }
 
     pub(crate) fn to_snapshot(&self) -> WaitingSnapshot {
@@ -139,6 +145,7 @@ fn read_row(row: &Row<'_>) -> rusqlite::Result<Result<WaitRow>> {
     let ended_comment: Option<String> = row.get(9)?;
     let target_expired: i64 = row.get(10)?;
     let data: String = row.get(11)?;
+    let ended_by: Option<String> = row.get(12)?;
     Ok((|| {
         Ok(WaitRow {
             wait_id: wait_id.parse().map_err(db::invalid)?,
@@ -153,6 +160,10 @@ fn read_row(row: &Row<'_>) -> rusqlite::Result<Result<WaitRow>> {
             question,
             since: Timestamp(since),
             ended_at: ended_at.map(Timestamp),
+            ended_by: ended_by
+                .map(|value| value.parse())
+                .transpose()
+                .map_err(db::invalid)?,
             ended_comment: ended_comment
                 .map(|v| v.parse())
                 .transpose()
@@ -472,6 +483,7 @@ pub(crate) fn backfill_item_waits(conn: &Connection) -> Result<()> {
                 .or_else(|| since_col.map(Timestamp))
                 .unwrap_or(card.updated_at),
             ended_at: None,
+            ended_by: None,
             ended_comment: None,
             target_expired,
             data: StoredWaitData {

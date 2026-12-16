@@ -9171,6 +9171,7 @@ fn set_waiting(
         question,
         since: m.ctx.now,
         ended_at: None,
+        ended_by: None,
         ended_comment: None,
         target_expired: false,
         data: crate::waits::StoredWaitData {
@@ -9522,6 +9523,7 @@ fn reactivate_wait(
             question: snapshot.question,
             since: m.ctx.now,
             ended_at: None,
+            ended_by: None,
             ended_comment: None,
             target_expired: false,
             data: crate::waits::StoredWaitData {

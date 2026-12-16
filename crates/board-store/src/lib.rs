@@ -470,6 +470,20 @@ pub struct ClearWaiting {
     pub reason: Option<String>,
 }
 
+pub fn wait_clear_actor(
+    actor: Option<AgentId>,
+    recipient: AgentId,
+    asker: Option<AgentId>,
+) -> Option<board_core::WaitClearKind> {
+    if actor == Some(recipient) {
+        Some(board_core::WaitClearKind::Cleared)
+    } else if actor.is_some() && actor == asker {
+        Some(board_core::WaitClearKind::Withdrawn)
+    } else {
+        None
+    }
+}
+
 pub fn wait_clear_kind(
     actor: &ActorRef,
     wait_id: Option<board_core::WaitId>,
@@ -478,11 +492,8 @@ pub fn wait_clear_kind(
     force: bool,
 ) -> Result<board_core::WaitClearKind, StoreError> {
     use board_core::WaitClearKind;
-    let id = actor.id();
-    if id == Some(recipient.id) {
-        Ok(WaitClearKind::Cleared)
-    } else if asker.is_some_and(|agent| id == Some(agent.id)) {
-        Ok(WaitClearKind::Withdrawn)
+    if let Some(kind) = wait_clear_actor(actor.id(), recipient.id, asker.map(|agent| agent.id)) {
+        Ok(kind)
     } else if force {
         Ok(WaitClearKind::Forced)
     } else {
@@ -541,26 +552,21 @@ impl EndedWait {
                 ..
             }
         );
+        let actor_kind = wait_clear_actor(
+            event.actor,
+            snapshot.agent.id,
+            snapshot.asker.as_ref().map(|agent| agent.id),
+        );
         let kind = match clear_kind {
+            Some(WaitClearKind::Cleared) => actor_kind.unwrap_or(WaitClearKind::Cleared),
             Some(kind) => *kind,
             None if answers.is_some() => WaitClearKind::Answered,
             None if *forced => WaitClearKind::Forced,
             None if duplicate => WaitClearKind::Duplicate,
-            None if event.actor == Some(snapshot.agent.id) => {
-                if comment.is_some() {
-                    WaitClearKind::Commented
-                } else {
-                    WaitClearKind::Cleared
-                }
+            None if comment.is_some() && actor_kind == Some(WaitClearKind::Cleared) => {
+                WaitClearKind::Commented
             }
-            None if snapshot
-                .asker
-                .as_ref()
-                .is_some_and(|asker| event.actor == Some(asker.id)) =>
-            {
-                WaitClearKind::Withdrawn
-            }
-            None => WaitClearKind::Unknown,
+            None => actor_kind.unwrap_or(WaitClearKind::Unknown),
         };
         Some(Self {
             wait_id: snapshot.wait_id?,

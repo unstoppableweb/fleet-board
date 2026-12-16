@@ -15420,6 +15420,17 @@ fn check_wait_downgrade_guards(source: &std::path::Path) -> TestResult {
             46,
         ),
         (
+            "UPDATE item_waits SET ended_by=asker_id WHERE state='cleared'",
+            ended,
+            46,
+        ),
+        (
+            "UPDATE events SET actor=json_extract(data,'$.changes[0].from.asker.id') \
+             WHERE json_extract(data,'$.changes[0].clear_kind')='cleared'",
+            ended,
+            46,
+        ),
+        (
             "UPDATE item_waits SET data=json_set(data,'$.clear_kind','commented') WHERE state='cleared'",
             ended,
             46,
@@ -21266,7 +21277,7 @@ async fn hosted_keyed_retry_checks_expiry_at_the_store_clock() -> TestResult {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn item_waits_upgrade_preserves_waits_store_id_and_history() -> TestResult {
-    use board_core::WaitClearKind::{Commented, Unknown, Withdrawn};
+    use board_core::WaitClearKind::{Cleared, Commented, Unknown, Withdrawn};
     use board_store::write_scope::{Target, run};
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("waits-upgrade.db");
@@ -21660,25 +21671,47 @@ async fn item_waits_upgrade_preserves_waits_store_id_and_history() -> TestResult
             .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?,
         45
     );
-    for (actor, expected) in [
-        (target.actor.id(), Commented),
-        (writer.actor.id(), Withdrawn),
-        (None, Unknown),
+    for (source, actor, expected) in [
+        (&compatible, target.actor.id(), Commented),
+        (&compatible, writer.actor.id(), Withdrawn),
+        (&compatible, None, Unknown),
+        (&answer_path, target.actor.id(), Cleared),
+        (&answer_path, writer.actor.id(), Withdrawn),
     ] {
-        let sample = dir.path().join(format!("{}.db", expected.as_str()));
-        std::fs::copy(&compatible, &sample)?;
-        let count = Connection::open(&sample)?.execute(
+        let sample = source.with_extension(format!("{}.db", expected.as_str()));
+        Connection::open(source)?
+            .execute("VACUUM INTO ?", [sample.to_str().ok_or("fixture path")?])?;
+        let actor = actor.map(|id| id.to_string());
+        let connection = Connection::open(&sample)?;
+        let count = connection.execute(
             "UPDATE events SET actor=?1,data=json_remove(\
-             CASE WHEN ?2 THEN json_remove(data,'$.changes[0].comment') ELSE data END,\
-             '$.changes[0].clear_kind','$.changes[0].answers') \
-             WHERE item_id=?3 AND json_extract(data,'$.changes[0].answers') IS NOT NULL",
+             CASE WHEN ?2 THEN data ELSE json_remove(data,'$.changes[0].comment') END,\
+             '$.changes[0].answers','$.changes[0].clear_kind') \
+             WHERE item_id=?3 AND kind='item_updated' AND json_extract(data,'$.changes[0].from.wait_id')=?4 \
+             AND json_extract(data,'$.changes[0].answers') IS NOT NULL",
             params![
-                actor.map(|id| id.to_string()),
-                expected == Withdrawn,
-                structured.to_string()
+                actor,
+                matches!(expected, Commented | Unknown),
+                structured.to_string(),
+                struct_wait_id.to_string()
             ],
         )?;
-        assert_eq!(count, 1);
+        assert_eq!(count, 1, "structured answer event in {}", source.display());
+        if source.as_path() == answer_path.as_path() {
+            let changed = connection.execute(
+                "UPDATE item_waits SET ended_by=?1,state='cleared',ended_comment=NULL,\
+                 data=json_set(data,'$.clear_kind','cleared') WHERE wait_id=?2",
+                params![actor, struct_wait_id.to_string()],
+            )?;
+            assert_eq!(changed, 1);
+            let changed = connection.execute(
+                "UPDATE events SET data=json_set(data,'$.changes[0].clear_kind','cleared') \
+                 WHERE item_id=? AND json_extract(data,'$.changes[0].from.wait_id')=?",
+                params![structured.to_string(), struct_wait_id.to_string()],
+            )?;
+            assert_eq!(changed, 1);
+        }
+        drop(connection);
         let history = SqliteStore::open(&sample)?;
         let read = history
             .get_wait(structured)
@@ -21689,7 +21722,7 @@ async fn item_waits_upgrade_preserves_waits_store_id_and_history() -> TestResult
         let copy = sample.with_extension("check.db");
         history.backup(&copy).await?;
         let pre = Precondition::default();
-        if expected == Commented {
+        if matches!(expected, Commented | Cleared) {
             run_in_sqlite3_shell(&copy, &runbook_46_to_45()?)?;
             history
                 .answer_wait(&target, structured, answer(w_struct.wait_id), pre)

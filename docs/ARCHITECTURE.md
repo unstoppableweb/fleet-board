@@ -569,9 +569,12 @@ that duplicate's board.
     use the newest `waiting_on` change in the last `limits::WAIT_LOOKUP_EVENTS`
     (500) item events. Hosted fallback requires a visible event on the
     current board. Wire states are `active`, `cleared` and `answered`.
-    For `cleared`, check `clear_kind`, not the state alone. For a single-wait
-    event without a kind (including SQLite before 0046), use the recorded
-    answers, force flag or duplicate move or release, in that order. These
+    For `cleared`, check `clear_kind`, not the state alone. For a stored
+    `cleared` kind, compare the event actor or row `ended_by` with the
+    recipient first. A match keeps `cleared`. Otherwise a match with a
+    known asker means `withdrawn`. Other explicit kinds take priority.
+    For a single-wait event without a kind (including SQLite before 0046),
+    use the answers, force flag or duplicate move or release, in that order. These
     identify the outcome even without an actor. Otherwise compare the actor
     ID with the recipient first. A matching recipient's comment or explicit
     clear permits reactivation and a late answer to a structured question.
@@ -4430,14 +4433,18 @@ One database file `$BOARD_HOME/board.db`.
       ORDER BY seq DESC LIMIT 1)
     WHERE i.waiting_on IS NULL),
   ends AS MATERIALIZED (
-    SELECT *,coalesce(json_extract(delta,'$.clear_kind'),CASE
+    SELECT *,CASE
+      WHEN json_extract(delta,'$.clear_kind')='cleared'
+        AND actor=json_extract(delta,'$.from.asker.id')
+        AND actor<>json_extract(delta,'$.from.agent.id') THEN 'withdrawn'
+      WHEN json_extract(delta,'$.clear_kind') IS NOT NULL THEN json_extract(delta,'$.clear_kind')
       WHEN json_extract(delta,'$.answers') IS NOT NULL THEN 'answered'
       WHEN json_extract(delta,'$.forced') THEN 'forced'
       WHEN marked THEN 'duplicate'
       WHEN actor=json_extract(delta,'$.from.agent.id') THEN
         CASE WHEN json_extract(delta,'$.comment') IS NOT NULL THEN 'commented' ELSE 'cleared' END
       WHEN actor=json_extract(delta,'$.from.asker.id') THEN 'withdrawn'
-      ELSE 'unknown' END) AS outcome
+      ELSE 'unknown' END AS outcome
     FROM latest WHERE json_extract(delta,'$.to') IS NULL AND json_extract(delta,'$.from.wait_id') IS NOT NULL)
   INSERT INTO downgrade_waits_guard SELECT
     NOT EXISTS (SELECT 1 FROM item_waits GROUP BY item_id HAVING count(*) > 1),
@@ -4460,6 +4467,7 @@ One database file `$BOARD_HOME/board.db`.
           OR json_extract(delta,'$.reason') IS NOT json_extract(w.data,'$.clear_reason')
           OR outcome IS NOT coalesce(json_extract(w.data,'$.clear_kind'),CASE
             WHEN w.state='answered' THEN 'answered' WHEN w.ended_comment IS NOT NULL THEN 'commented' ELSE 'cleared' END)
+          OR (outcome='cleared' AND w.ended_by=w.asker_id AND w.ended_by<>w.agent_id)
           OR (outcome='answered')<>(w.state='answered')));
   CREATE TEMP TABLE downgrade_active_guard (
     projected INTEGER NOT NULL CONSTRAINT "active wait projections must match" CHECK (projected=1),
