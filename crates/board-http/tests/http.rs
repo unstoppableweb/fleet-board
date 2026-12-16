@@ -20872,8 +20872,9 @@ async fn keyed_replay_of_a_removed_result_is_read_first_during_a_credential_chan
 
 /// A keyed `create_item` replay in the default mode (not hosted): a delete
 /// of the item commits while the reply waits after the dispatch, the read
-/// again of its ledger row fails, and a credential change of the caller is
-/// pending at the reply's last check. The answer is the read-first
+/// again of its ledger row fails, and a credential change of the caller
+/// starts while the reply waits at the request guard, so it is pending at
+/// the reply's last check. The answer is the read-first
 /// `unavailable` (`retryable: false`, `details.read_first`), which comes
 /// before the retryable pending-change answer, and the mutation does not
 /// run again.
@@ -20894,9 +20895,9 @@ async fn a_read_first_error_comes_before_a_pending_credential_change() -> TestRe
         .as_str()
         .ok_or("missing item id")?
         .to_owned();
-    // The replay waits after its dispatch; the delete commits, the read
-    // again of the ledger row fails, and a credential change of the caller
-    // starts and stays pending.
+    // The replay waits after its dispatch while the delete commits; its
+    // read again of the ledger row fails. At the request guard, a
+    // credential change of the caller starts and stays pending.
     board_daemon::test_support::fail_next_ledger_read(&h.board);
     let (held, release) = gate.hold_next_dispatched();
     let replay = {
@@ -20908,10 +20909,15 @@ async fn a_read_first_error_comes_before_a_pending_credential_change() -> TestRe
         .rpc(json!({"method":"delete_item","params":{"item":item,"cascade":false}}))
         .await?;
     assert_eq!(status, StatusCode::OK, "delete_item failed");
-    let (rotate, release_change) = pending_change(&h, true).await?;
+    let (at_guard, release_guard) = gate.hold_next_guard();
     release
         .send(())
         .map_err(|()| "the replay stopped waiting")?;
+    tokio::time::timeout(Duration::from_secs(10), at_guard).await??;
+    let (rotate, release_change) = pending_change(&h, true).await?;
+    release_guard
+        .send(())
+        .map_err(|()| "the replay stopped waiting at the guard")?;
     let (status, reply) = tokio::time::timeout(Duration::from_secs(30), replay).await???;
     assert!(
         is_read_first(status, &reply),
