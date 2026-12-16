@@ -268,6 +268,7 @@ pub(crate) async fn serve(
         let check = calls.release();
         response.extensions_mut().insert(LastCheck::Hosted {
             kind: check.kind.unwrap_or(ReplyKind::Global),
+            item_deletes_watched: check.item_deletes_watched == Some(true),
             deadline: Some(check.deadline.unwrap_or_else(release_deadline)),
             noted: calls.generation(),
             visibility: check.visibility.clone(),
@@ -306,6 +307,7 @@ async fn serve_request(
     // Read the body (within the cap, also when chunked) to route a
     // cancellation to the call it names, then hand it to rmcp unchanged.
     let (parts, body) = request.into_parts();
+    let client_session = crate::client_session(&parts.headers);
     // Uploads are admitted within caps, read within a deadline, and end at
     // once on a revoked token or a daemon shutdown, so a stalled upload can
     // neither exhaust the daemon nor hold its shutdown.
@@ -317,13 +319,23 @@ async fn serve_request(
     if let Some(hold) = &hold {
         hold.at_body_read().await;
     }
+    let hosted = board.hosted_read_member(&auth.actor()).is_some();
+    // Hosted, only a confirmed revocation ends the body read. A pending or
+    // unknown credential change does not: the reply's release decision
+    // answers it.
+    let refusal = async {
+        let revoked = "the agent token was revoked during the request";
+        if hosted {
+            wait_confirmed_revocation(&auth).await;
+        } else {
+            wait_revoked(auth.revoked.clone()).await;
+        }
+        flag_refusal(&auth, revoked)
+    };
     let read = tokio::select! {
         biased;
-        () = wait_revoked(auth.revoked.clone()) => {
-            return refused_before_dispatch(
-                &auth,
-                flag_refusal(&auth, "the agent token was revoked during the request"),
-            );
+        error = refusal => {
+            return refused_before_dispatch(&auth, error);
         }
         () = wait_shutdown(board.shutdown_receiver()) => {
             return api_error(ApiError::unavailable("the board daemon is shutting down", true));
@@ -397,7 +409,6 @@ async fn serve_request(
                     }
                     // A hosted cancel meets a pending change at the release
                     // decision, which waits for the change.
-                    let hosted = board.hosted_read_member(&auth.actor()).is_some();
                     if let Err(error) = board.still_valid(&auth).await
                         && !(hosted && error == board_daemon::board::credential_change_pending())
                     {
@@ -419,7 +430,6 @@ async fn serve_request(
     let agent = auth.agent.id;
     // The cancellation's credential, for its last check before its effect.
     let canceller = cancels.is_some().then(|| auth.clone());
-    let hosted = board.hosted_read_member(&auth.actor()).is_some();
     let hosted_stream = events_stream && hosted;
     let shared = limits.for_agent(agent);
     let stream_timing = limits.stream_timing;
@@ -447,6 +457,7 @@ async fn serve_request(
         hosted,
         hosted_stream,
         unread,
+        client_session,
         wake_scan: Mutex::new(None),
     };
     // Built per request: the server is bound to this request's agent.
@@ -1018,6 +1029,27 @@ fn flag_refusal(auth: &Authenticated, revoked: &'static str) -> ApiError {
     }
 }
 
+/// Waits for a confirmed revocation of `auth`, and never ends for a pending
+/// change, an unknown outcome or a closed signal.
+async fn wait_confirmed_revocation(auth: &Authenticated) {
+    let confirmed = || {
+        auth.refusal()
+            .is_some_and(|error| error.code == ErrorCode::Unauthorized)
+    };
+    let mut flag = auth.revoked.clone();
+    loop {
+        if *flag.borrow_and_update() && confirmed() {
+            return;
+        }
+        if flag.changed().await.is_err() {
+            if confirmed() {
+                return;
+            }
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
 /// Waits until a wait or a stream of `auth` must end, and returns why: a
 /// confirmed revocation (`unauthorized`), or the retryable pending-change
 /// answer when the outcome is unknown or a change stays pending past
@@ -1162,6 +1194,8 @@ struct HttpBackend {
     hosted_stream: bool,
     /// The reply's unread budget, shared with the guard (R1-D01).
     unread: crate::UnreadBudget,
+    /// Caller session reported through `Board-Session` on this `/mcp` request.
+    client_session: Option<String>,
     /// The last private position of this stream's wake scan, with the watch,
     /// the grant snapshot and the grant watch it scans for.
     wake_scan: Mutex<Option<WakeScan>>,
@@ -1236,9 +1270,34 @@ impl WakeScan {
 #[derive(Debug, Default)]
 struct Release {
     kind: Option<ReplyKind>,
+    /// Whether every checked call of the request watches item deletes.
+    item_deletes_watched: Option<bool>,
     deadline: Option<tokio::time::Instant>,
     visibility: Vec<Arc<board_store::ReadWatch>>,
     own: Option<board_core::Seq>,
+}
+
+impl Release {
+    /// Drops the watches and the item-delete flag of the reads so far.
+    fn forget_reads(&mut self) {
+        self.visibility.clear();
+        self.item_deletes_watched = None;
+    }
+
+    /// Keeps the watches of a matched inbox message. The reads before the
+    /// match end with it when none of them ended before the watch of the
+    /// matched item registered.
+    fn hand_off(
+        &mut self,
+        watch: Arc<board_store::ReadWatch>,
+        item_watch: Option<Arc<board_store::ReadWatch>>,
+    ) {
+        if item_watch.is_none() || self.visibility.iter().all(|read| read.is_open()) {
+            self.forget_reads();
+        }
+        self.visibility.push(watch);
+        self.visibility.extend(item_watch);
+    }
 }
 
 #[derive(Debug)]
@@ -1286,9 +1345,12 @@ impl Calls {
             noted,
             visibility,
             own,
+            item_deletes_watched,
         } = check
         {
             let mut release = self.release();
+            release.item_deletes_watched =
+                Some(release.item_deletes_watched.unwrap_or(true) && item_deletes_watched);
             if let Some(before) = noted {
                 self.note(before);
             }
@@ -1321,7 +1383,7 @@ impl Calls {
         self.floor.store(u64::MAX, Ordering::Relaxed);
         let mut release = self.release();
         release.deadline = None;
-        release.visibility.clear();
+        release.forget_reads();
     }
 
     /// The generation that the reply's last check compares; `None` for a
@@ -1333,6 +1395,28 @@ impl Calls {
             noted => Some(noted),
         }
     }
+}
+
+/// Whether a restart clears the item-delete flag that an earlier check set.
+#[cfg(feature = "test-support")]
+pub(crate) fn restart_clears_item_deletes() -> bool {
+    let calls = Calls::default();
+    calls.release().item_deletes_watched = Some(true);
+    calls.restart();
+    calls.release().item_deletes_watched.is_none()
+}
+
+/// Whether the hand-off of a matched inbox message clears the item-delete
+/// flag that the reads before it set.
+#[cfg(feature = "test-support")]
+pub(crate) fn hand_off_clears_item_deletes() -> bool {
+    let calls = Calls::default();
+    calls.release().item_deletes_watched = Some(true);
+    let open = || Arc::new(board_store::ReadWatch::default());
+    calls.release().visibility.push(open());
+    calls.release().hand_off(open(), Some(open()));
+    let release = calls.release();
+    release.item_deletes_watched.is_none() && release.visibility.len() == 2
 }
 
 /// Clears the reply's data reads when a wait is dropped before it ends
@@ -1368,11 +1452,23 @@ impl HttpBackend {
         &self,
         scope: &VisibilityScope,
     ) -> Result<Option<Arc<board_store::ReadWatch>>, ApiError> {
+        self.hosted_watch_by(scope, self.calls.deadline()).await
+    }
+
+    /// A hosted watch for `scope`, within `by`.
+    async fn hosted_watch_by(
+        &self,
+        scope: &VisibilityScope,
+        by: tokio::time::Instant,
+    ) -> Result<Option<Arc<board_store::ReadWatch>>, ApiError> {
         let actor = self.auth.actor();
         let watch = super::watch_hosted(&self.board, &actor, false, Some(scope));
-        tokio::time::timeout_at(self.calls.deadline(), watch)
-            .await
-            .map_err(|_| ApiError::unavailable("the read ran out of time", true))?
+        // A timeout polls its future first: a result that came past `by`
+        // is no result.
+        match tokio::time::timeout_at(by, watch).await {
+            Ok(watch) if tokio::time::Instant::now() < by => watch,
+            _ => Err(ApiError::unavailable("the read ran out of time", true)),
+        }
     }
 
     /// A typed read through [`Backend::call`].
@@ -1446,18 +1542,57 @@ impl HttpBackend {
             },
         };
         let store_id = self.board.store().store_id();
-        loop {
+        let mut moves = None;
+        // The cursor of the last event that the wait read.
+        let mut resume = cursor;
+        'streams: loop {
+            // A watch on item moves covers the hand-off of a message, up to
+            // the registration of its item watch. It opens before the
+            // stream does. A committed end of it, while no message matched,
+            // opens a new watch and a new stream from `resume`. A failed
+            // registration does not leave the old watch in the reply's reads.
+            self.calls.restart();
+            moves = self.watch_item_moves(moves).await?;
             let stream = self
                 .board
-                .inbox_stream_tagged(self.auth.agent.id, Some(cursor));
+                .inbox_stream_tagged(self.auth.agent.id, Some(resume));
             futures::pin_mut!(stream);
             let reset = loop {
                 // A wait point: the reads before it hold none of the reply's
                 // data (a timeout result holds none).
                 self.calls.restart();
-                match stream.next().await {
+                // A watch that ended does not cover the events that the
+                // stream holds: the wait opens a new watch and a new stream.
+                if let Some(watch) = &moves {
+                    if !watch.is_open() {
+                        continue 'streams;
+                    }
+                    self.calls.release().visibility.push(Arc::clone(watch));
+                }
+                if self.hosted
+                    && let Some(hold) = &self.hold
+                {
+                    hold.at_stream_read().await;
+                }
+                let next = match moves.clone() {
+                    None => stream.next().await,
+                    Some(watch) => {
+                        tokio::select! {
+                            biased;
+                            () = watch.ended() => continue 'streams,
+                            next = stream.next() => next,
+                        }
+                    }
+                };
+                match next {
                     Some((generation, InboxHubItem::Event(event))) => {
+                        // A move may have ended the watch while the event was
+                        // read: drop it and read it again on a new stream.
+                        if moves.as_ref().is_some_and(|watch| !watch.is_open()) {
+                            continue 'streams;
+                        }
                         let envelope = InboxEventEnvelope::from_event(store_id, &event);
+                        resume = envelope.cursor;
                         if let Ok(Some(InboxEventBody::MessageReceived { message })) =
                             envelope.body()
                             && filters.matches(&message)
@@ -1477,6 +1612,9 @@ impl HttpBackend {
                     None => break false,
                 }
             };
+            // The answers below hold no stored data: the stream's watch
+            // ends no reply.
+            self.calls.restart();
             if !reset {
                 return Err(ApiError::unavailable(
                     "the inbox stream ended before a message arrived",
@@ -1496,9 +1634,33 @@ impl HttpBackend {
                         cursor: at,
                     });
                 }
-                (None, at) => cursor = at,
+                (None, at) => {
+                    cursor = at;
+                    resume = at;
+                }
             }
         }
+    }
+
+    /// Adds an open item move watch to the reply's reads: `held` when it is
+    /// open, else a new one. `None` when the request is not hosted.
+    async fn watch_item_moves(
+        &self,
+        held: Option<Arc<board_store::ReadWatch>>,
+    ) -> Result<Option<Arc<board_store::ReadWatch>>, ApiError> {
+        if !self.hosted {
+            return Ok(None);
+        }
+        let watch = if let Some(watch) = held.filter(|watch| watch.is_open()) {
+            Some(watch)
+        } else {
+            let items = board_store::ItemVisibility::AllItemMoves;
+            let scope = VisibilityScope::hosted(self.auth.agent.id, vec![], items);
+            // Its own bound: the reply deadline starts at the match.
+            self.hosted_watch_by(&scope, release_deadline()).await?
+        };
+        self.calls.release().visibility.extend(watch.clone());
+        Ok(watch)
     }
 
     /// Resolves the filters to ids once, so a later rename cannot change what
@@ -1551,7 +1713,11 @@ impl HttpBackend {
         filters: &InboxFilters,
     ) -> Result<(Option<MessageSummary>, Cursor), ApiError> {
         self.calls.floor.store(u64::MAX, Ordering::Relaxed);
-        let mut page = self.read::<ListInboxMethod>(filters.params(None)).await?;
+        // The filters match the stored messages: the caller scopes the one
+        // that it returns.
+        let mut page = self
+            .stored_inbox(self.read::<ListInboxMethod>(filters.params(None)))
+            .await?;
         let cursor = page.cursor;
         loop {
             if let Some(message) = page
@@ -1565,7 +1731,7 @@ impl HttpBackend {
                 return Ok((None, cursor));
             };
             page = self
-                .read::<ListInboxMethod>(filters.params(Some(next)))
+                .stored_inbox(self.read::<ListInboxMethod>(filters.params(Some(next))))
                 .await?;
         }
     }
@@ -2181,6 +2347,28 @@ impl Backend for HttpBackend {
         Ok(())
     }
 
+    fn stored_inbox<T: Send>(
+        &self,
+        read: impl Future<Output = T> + Send,
+    ) -> impl Future<Output = T> + Send {
+        Board::with_stored_inbox(read)
+    }
+
+    async fn scope_inbox_messages(
+        &self,
+        messages: Vec<MessageSummary>,
+    ) -> Result<Vec<MessageSummary>, ApiError> {
+        let actor = self.auth.actor();
+        let scope = self.board.scope_inbox_summaries(&actor, messages);
+        // A poll's reads end at the reply's deadline, as in `call`.
+        if self.hosted && !self.hosted_stream {
+            return tokio::time::timeout_at(self.calls.deadline(), scope)
+                .await
+                .map_err(|_| ApiError::unavailable("the read ran out of time", true))?;
+        }
+        scope.await
+    }
+
     async fn call(
         &self,
         body: RequestBody,
@@ -2217,6 +2405,7 @@ impl Backend for HttpBackend {
                 &identity,
                 self.hold.as_ref(),
                 board_core::Surface::Mcp,
+                self.client_session.as_deref(),
                 request,
             ));
             let (result, check) = if mutates {
@@ -2236,10 +2425,11 @@ impl Backend for HttpBackend {
         // `dispatch` is a large future: box it once here, not in every caller.
         // Every write records the client surface it came through
         // (ARCHITECTURE §5 "Client surface"): here, `mcp`.
-        let result = Box::pin(self.board.dispatch_from(
+        let result = Box::pin(self.board.dispatch_from_session(
             request,
             &self.auth.actor(),
             Some(board_core::Surface::Mcp),
+            self.client_session.clone(),
         ))
         .await;
         let reread = needs_credential_recheck(mutates, &result);
@@ -2278,34 +2468,58 @@ impl Backend for HttpBackend {
     }
 
     async fn inbox_wait(&self, filter: InboxWaitFilter) -> Result<InboxWaitMatch, ApiError> {
-        let mut visibility = None;
-        if self.hosted {
-            // The agent and its grants for the wait's lifetime: a delete or
-            // a move of an unrelated item does not end the wait.
-            let scope = VisibilityScope::grants(self.auth.agent.id, &[]);
-            visibility = self.hosted_watch(&scope).await?;
-        }
-        let result = self.while_valid(self.inbox_match(filter)).await;
+        // The registrations are part of the wait, so a deadline or a cancel
+        // before they end drops the reads of the wait.
+        let matching = async {
+            let mut visibility = None;
+            if self.hosted {
+                if let Some(hold) = &self.hold {
+                    hold.at_wait_watch().await;
+                }
+                // The agent and its grants for the wait's lifetime: a delete
+                // or a move of an unrelated item does not end the wait.
+                let scope = VisibilityScope::grants(self.auth.agent.id, &[]);
+                visibility = self.hosted_watch(&scope).await?;
+            }
+            let mut matched = self.inbox_match(filter).await?;
+            // The release decision watches the matched message's item.
+            let item = matched.message.reference.as_ref().and_then(|r| r.item);
+            let mut item_watch = None;
+            if let Some(item) = item.filter(|_| visibility.is_some()) {
+                if let Some(hold) = &self.hold {
+                    hold.at_item_watch().await;
+                }
+                // A duplicate or move notice is scoped with its other tasks
+                // too, so a move of any task ends the watch.
+                let items = match matched.message.topic {
+                    Some(Topic::Duplicate | Topic::Board) => {
+                        board_store::ItemVisibility::AllItemMoves
+                    }
+                    _ => board_store::ItemVisibility::Items(vec![item]),
+                };
+                let scope = VisibilityScope::hosted(self.auth.agent.id, vec![], items);
+                item_watch = self.hosted_watch(&scope).await?;
+            }
+            // The message gives its item names for the caller's current
+            // grants, read after the item watch registered.
+            if self.hosted {
+                let actor = self.auth.actor();
+                let message = matched.message;
+                matched.message = self.board.scope_inbox_summary(&actor, message).await?;
+            }
+            Ok((visibility, matched, item_watch))
+        };
         // The watch from before the wait opened guards a matched message. A
         // timeout, a cancel or an error holds no board data: the wait drops
         // the watches of its reads and keeps no watch.
-        if let (Some(watch), Ok(matched)) = (visibility, &result) {
-            let item = matched.message.reference.as_ref().and_then(|r| r.item);
-            // The matched message's item is watched until the release.
-            let item_watch = match item {
-                Some(item) => {
-                    let items = board_store::ItemVisibility::Items(vec![item]);
-                    let scope = VisibilityScope::hosted(self.auth.agent.id, vec![], items);
-                    self.hosted_watch(&scope).await?
-                }
-                None => None,
-            };
-            let mut release = self.calls.release();
-            release.kind = Some(ReplyKind::Read);
-            release.visibility.push(watch);
-            release.visibility.extend(item_watch);
-        }
-        result
+        let (visibility, matched, item_watch) = self.while_valid(matching).await?;
+        let Some(watch) = visibility else {
+            return Ok(matched);
+        };
+        let mut release = self.calls.release();
+        release.kind = Some(ReplyKind::Read);
+        release.hand_off(watch, item_watch);
+        Ok(matched)
     }
 
     async fn task_wait(

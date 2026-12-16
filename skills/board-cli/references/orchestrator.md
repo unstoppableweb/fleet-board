@@ -371,7 +371,7 @@ board task history "web/$RUN/api" --since "$CURSOR"
 
 A delegate asks with `board task ask "web/$RUN/api" orch "Which schema?"`.
 You get a `waiting_on` notice, and the wait shows on the card. Find every
-plain wait addressed to you, then answer by comment, which clears it:
+plain wait addressed to you, then answer by comment:
 
 ```bash
 board task find --waiting-on me
@@ -389,12 +389,14 @@ board task ask "web/$RUN/api" orch --questions questions.json
 board task answer "web/$RUN/api" --answers answers.json --json
 ```
 
-Keep the positional question form for a plain wait. A plain comment from the
-waited-on agent remains a quick reply and clears either kind of wait.
+Keep the positional question form for a plain wait. A comment clears a plain
+or structured wait only if exactly one active wait on the item targets its author.
 
-To pass a decision to the human, ask it again as a structured wait with them
-as the target. Ask one question for each decision. Each choice is an option
-with a label and a description. `recommended` is the zero-based index of the
+Answer or clear the delegate's wait before you ask the human. To clear it,
+set `WAIT_ID` to the delegate's wait ID and run
+`board task ask "web/$RUN/api" --clear --wait "$WAIT_ID"`.
+Then send the human a structured wait. Ask one question for each decision.
+Label and describe each option. `recommended` is the zero-based index of the
 option that you recommend, and `context` is the PR or document link. They see
 it under "Waiting on you" in the web UI and answer it there, or with `board
 task answer`. `decision.json`:
@@ -449,8 +451,8 @@ The asker's `waiting_on` inbox notice carries the same `answers` array:
 ```
 
 Use a plain wait (`board task ask "web/$RUN/api" alice "..."`) only for a
-question that has no options. Their comment clears it. `board task ask
-"web/$RUN/api" --clear` removes a wait that is no longer needed.
+question that has no options. `board task ask "web/$RUN/api" --clear`
+clears a sole wait. For multiple waits, specify `--wait WAIT_ID`.
 
 ### An owner has gone quiet
 
@@ -591,7 +593,7 @@ message text. Set `BOARD_NOTICE=0` when you parse stderr.
 | Exit | Meaning | What to do |
 |---|---|---|
 | 0 | Success, or a wait timed out | After a wait, re-check the state, then wait again or act |
-| 1 | Other error | Retry only when the error has `retryable: true` (`rate_limited`, and most `unavailable` errors): back off and retry with the same key. Do not retry an error with `retryable: false`. `unavailable` with `details.read_first: true`: a delete removed or replaced the stored result of your keyed retry, or a delete committed after your change and before its reply was sent (the change committed; the message says so). Read the current state first (`board task show`, `board task list`), then decide; never send the same command again without that read. `unavailable` with reason `query_budget`: make the filter or the scope smaller before you retry. `unavailable` with reason `query_busy`: retry the same command after a short wait. `agent show`, `agent list` and `board board members` already retry `query_busy` (3 times) and `query_budget` (1 time) by themselves, so an error from them means the daemon stayed busy. `snapshot_required`: re-list the inbox and wait from its new cursor. `unsupported`: the daemon is older than the CLI; restart a matching `boardd` |
+| 1 | Other error | Retry only when the error has `retryable: true` (`rate_limited`, and most `unavailable` errors): back off and retry with the same key. Do not retry an error with `retryable: false`. `unavailable` with `details.read_first: true`: the stored result of your retry is unavailable or the daemon withheld a committed change. The message gives the reason. Read the current state first (`board task show`, `board task list`), then decide; never send the same command again without that read. `unavailable` with reason `query_budget`: make the filter or the scope smaller before you retry. `unavailable` with reason `query_busy`: retry the same command after a short wait. `agent show`, `agent list` and `board board members` already retry `query_busy` (3 times) and `query_budget` (1 time) by themselves, so an error from them means the daemon stayed busy. `snapshot_required`: re-list the inbox and wait from its new cursor. `unsupported`: the daemon is older than the CLI; restart a matching `boardd` |
 | 2 | A wait's condition was met | Act on it |
 | 3 | Daemon not running (`board daemon status`) | `board daemon start` |
 | 4 | Conflict | See the reasons below |

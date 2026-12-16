@@ -11,9 +11,10 @@ import "./glyph.css";
 export type StatusCategory = "backlog" | "queued" | "active" | "review" | "blocked" | "done" | "duplicate" | "unknown";
 
 export function StatusGlyph(props: { category: StatusCategory | string; label?: string; size?: "sm" | "md"; color?: string; testid?: string }): JSX.Element {
-  const known = (): StatusCategory => {
-    const c = props.category;
-    return c === "backlog" || c === "queued" || c === "active" || c === "review" || c === "blocked" || c === "done" || c === "duplicate" ? c : "unknown";
+  const known = (): StatusCategory | "closed" => {
+    const category = props.category;
+    return category === "backlog" || category === "queued" || category === "active" || category === "review" || category === "blocked"
+      || category === "done" || category === "duplicate" || category === "closed" ? category : "unknown";
   };
   const px = (): number => (props.size === "md" ? 16 : 14);
   return (
@@ -30,7 +31,7 @@ export function StatusGlyph(props: { category: StatusCategory | string; label?: 
       // A status's own color (data-driven, docs/design/colors.md "the layer rule").
       style={props.color ? { "--glyph-ink": props.color } : undefined}
     >
-      <Switch>
+      <Switch fallback={<circle cx="7" cy="7" r="6.5" fill="currentColor" />}>
         <Match when={known() === "backlog" || known() === "unknown"}>
           <circle cx="7" cy="7" r="5.75" fill="none" stroke="currentColor" stroke-width="1.5" stroke-dasharray="2.2 1.8" />
         </Match>

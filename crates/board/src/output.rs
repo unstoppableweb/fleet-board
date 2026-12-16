@@ -1738,6 +1738,7 @@ mod inbox_tests {
             kind: kind.to_owned(),
             data,
             surface: None,
+            client_session: None,
             redacted: false,
         }
     }

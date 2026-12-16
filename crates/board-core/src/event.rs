@@ -46,6 +46,9 @@ pub struct Event {
     /// The client surface the write came through; absent on older events.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub surface: Option<Surface>,
+    /// Caller session reported through `Board-Session`; absent when not sent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_session: Option<String>,
     /// The board it concerns, absent for daemon-wide events.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub board: Option<BoardId>,
@@ -310,6 +313,32 @@ impl Surface {
     }
 }
 
+/// Maximum byte length accepted for a `Board-Session` value.
+pub const MAX_CLIENT_SESSION_BYTES: usize = 256;
+
+/// Returns whether `raw` is a valid caller session identifier for storage.
+///
+/// Accepts 1 to 256 ASCII bytes from `[A-Za-z0-9_.-]` and rejects any value
+/// that matches the agent token detector. Descriptive only: no access check
+/// reads it.
+#[must_use]
+pub fn is_valid_client_session(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= MAX_CLIENT_SESSION_BYTES
+        && bytes
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
+        && !crate::secret::holds_token(raw)
+}
+
+/// Parses a `Board-Session` value for storage, returning `None` when absent,
+/// malformed, or token-shaped.
+#[must_use]
+pub fn parse_client_session(raw: &str) -> Option<String> {
+    is_valid_client_session(raw).then(|| raw.to_owned())
+}
+
 /// Why ownership changed hands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -492,6 +521,16 @@ pub enum ItemChange {
         /// and `to` hold the same snapshot (feature `wait.target_expired`).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         target_expired: bool,
+        /// How this wait ended (feature `wait.multi`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        clear_kind: Option<crate::wait::WaitClearKind>,
+        /// True when a third party deliberately cleared this wait with
+        /// `force: true` (feature `wait.multi`).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        forced: bool,
+        /// Optional reason recorded on a deliberate clear (feature `wait.multi`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
     },
     /// Free-form fields were set (with their previous value, absent for a
     /// new key) or unset (with the value they had).
@@ -1444,6 +1483,7 @@ mod tests {
             waiting_questions: None,
             wait_id: None,
             waiting_since: None,
+            waits: Vec::new(),
             status_category: None,
             rank: Rank::first(),
             owner: None,
@@ -1497,6 +1537,7 @@ mod tests {
                 open_task_count: None,
             },
             surface: None,
+            client_session: None,
             redacted: false,
         };
         let json = serde_json::to_value(&event).unwrap();
@@ -1595,6 +1636,9 @@ mod tests {
                 answers: None,
                 reactivated: false,
                 target_expired: false,
+                clear_kind: None,
+                forced: false,
+                reason: None,
             },
         ];
 
@@ -1780,6 +1824,9 @@ mod tests {
             answers: None,
             reactivated: false,
             target_expired: true,
+            clear_kind: None,
+            forced: false,
+            reason: None,
         };
         let encoded = serde_json::to_value(&expired).unwrap();
         assert_eq!(
@@ -1799,6 +1846,9 @@ mod tests {
             answers: None,
             reactivated: false,
             target_expired: false,
+            clear_kind: None,
+            forced: false,
+            reason: None,
         };
         let encoded_active = serde_json::to_value(&active).unwrap();
         assert!(encoded_active.get("target_expired").is_none());

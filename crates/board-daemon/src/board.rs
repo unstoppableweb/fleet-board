@@ -108,6 +108,7 @@ struct IdentityState {
     /// One revocation signal per credential (token digest), so revoking one
     /// token never trips a newer, still-current one of the same agent.
     tokens: HashMap<TokenDigest, TokenSignal>,
+    harness_ref: Option<String>,
     last_touch: Option<Instant>,
     /// Last delivery recovery nudge sent to the worker.
     last_probe_nudge: Option<Instant>,
@@ -371,6 +372,16 @@ impl Drop for CredentialChangeGuard {
 }
 
 impl Authenticated {
+    /// Compares a reported session with this request's registration.
+    pub fn check_session_mismatch(&self, method: &str, client_session: Option<&str>) {
+        if let Some(session) =
+            client_session.filter(|value| board_core::is_valid_client_session(value))
+            && let Some(expected) = self.agent.harness_ref.as_deref()
+        {
+            log_session_mismatch(self.agent.id, method, session, expected);
+        }
+    }
+
     /// Carries the exact authenticated credential into transactional writes.
     pub fn actor(&self) -> ActorRef {
         ActorRef::Agent {
@@ -979,6 +990,7 @@ impl Board {
                 .lock()
                 .map_err(|_| ApiError::internal("identity lock poisoned"))?;
             let state = identities.entry(agent.id).or_default();
+            state.harness_ref.clone_from(&agent.harness_ref);
             let touch = state
                 .last_touch
                 .is_none_or(|t| t.elapsed() >= Duration::from_secs(60));
@@ -1409,7 +1421,19 @@ impl Board {
         actor: &ActorRef,
         surface: Option<board_core::Surface>,
     ) -> Result<Value, ApiError> {
-        Box::pin(self.dispatch_inner(request, actor, surface, None)).await
+        Box::pin(self.dispatch_inner(request, actor, surface, None, None)).await
+    }
+
+    /// `dispatch`, recording the client surface and caller session reported
+    /// through `Board-Session` on the events and comments it writes.
+    pub async fn dispatch_from_session(
+        &self,
+        request: Request,
+        actor: &ActorRef,
+        surface: Option<board_core::Surface>,
+        client_session: Option<String>,
+    ) -> Result<Value, ApiError> {
+        Box::pin(self.dispatch_inner(request, actor, surface, client_session, None)).await
     }
 
     /// Reads the stored result of a keyed mutation again, after `first`
@@ -1428,10 +1452,22 @@ impl Board {
         surface: Option<board_core::Surface>,
         first: &Value,
     ) -> Result<Value, ApiError> {
+        Box::pin(self.replay_stored_session(request, actor, surface, None, first)).await
+    }
+
+    /// [`Self::replay_stored`] with the request's reported caller session.
+    pub async fn replay_stored_session(
+        &self,
+        request: Request,
+        actor: &ActorRef,
+        surface: Option<board_core::Surface>,
+        client_session: Option<String>,
+        first: &Value,
+    ) -> Result<Value, ApiError> {
         if !request.body.mutates() {
             return Err(ApiError::internal("only a mutation has a stored result"));
         }
-        Box::pin(self.dispatch_inner(request, actor, surface, Some(first))).await
+        Box::pin(self.dispatch_inner(request, actor, surface, client_session, Some(first))).await
     }
 
     async fn dispatch_inner(
@@ -1439,6 +1475,7 @@ impl Board {
         request: Request,
         actor: &ActorRef,
         surface: Option<board_core::Surface>,
+        client_session: Option<String>,
         again: Option<&Value>,
     ) -> Result<Value, ApiError> {
         let member = self
@@ -1446,12 +1483,20 @@ impl Board {
             .filter(|_| request.body.mutates());
         let method = request.body.name();
         let target = member.map(|_| hosted_write_target(&request.body));
-        let dispatch = Box::pin(self.dispatch_checked(request, actor, surface, again));
-        if let Some((member, target)) = member.zip(target) {
+        let dispatch =
+            Box::pin(self.dispatch_checked(request, actor, surface, client_session, again));
+        let mut result = if let Some((member, target)) = member.zip(target) {
             board_store::write_scope::run(member, method, target, dispatch).await
         } else {
             dispatch.await
+        }?;
+        if matches!(
+            method,
+            "list_inbox" | "read_messages" | "inbox_hook" | "inbox_after"
+        ) {
+            self.scope_inbox_result(actor, method, &mut result).await?;
         }
+        Ok(result)
     }
 
     async fn dispatch_checked(
@@ -1459,6 +1504,7 @@ impl Board {
         request: Request,
         actor: &ActorRef,
         surface: Option<board_core::Surface>,
+        client_session: Option<String>,
         again: Option<&Value>,
     ) -> Result<Value, ApiError> {
         // The write-time token guard on the request's meta:
@@ -1555,7 +1601,8 @@ impl Board {
             now: Timestamp::now(),
             idempotency,
             surface,
-            client_session: None,
+            client_session: client_session
+                .and_then(|value| board_core::parse_client_session(&value)),
         };
 
         if let Some(stored) = self.lookup(&ctx, again.is_some()).await? {
@@ -1647,6 +1694,20 @@ impl Board {
             result => result,
         };
         if is_mutating {
+            if let Ok(value) = &result
+                && value.get("replayed").and_then(Value::as_bool) != Some(true)
+                && let Some(session) = ctx.stored_client_session()
+                && let ActorRef::Agent { agent, .. } = &ctx.actor
+            {
+                let expected = self
+                    .identities
+                    .lock()
+                    .ok()
+                    .and_then(|identities| identities.get(&agent.id)?.harness_ref.clone());
+                if let Some(expected) = expected {
+                    log_session_mismatch(agent.id, &method, session, &expected);
+                }
+            }
             let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
             tracing::debug!(
                 method,
@@ -2931,6 +2992,9 @@ impl Board {
                 )
             }
             RequestBody::SetWaiting(params) => {
+                if params.replace_wait.is_some() {
+                    return Err(ApiError::invalid_request("replace_wait is not supported"));
+                }
                 let item = self.item_of_kind(&params.item, params.kind).await?;
                 let agent = self.target_agent(Some(&params.agent), &ctx.actor).await?.id;
                 item_written(
@@ -2955,6 +3019,15 @@ impl Board {
                 )
             }
             RequestBody::ClearWaiting(params) => {
+                if params.agent.is_some()
+                    || params.asker.is_some()
+                    || params.force
+                    || params.reason.is_some()
+                {
+                    return Err(ApiError::invalid_request(
+                        "clear_waiting does not support agent, asker, force or reason",
+                    ));
+                }
                 let item = self.item_of_kind(&params.item, params.kind).await?;
                 item_written(
                     self.store
@@ -2977,7 +3050,7 @@ impl Board {
                 let item = self.item_of_kind(&params.item, params.kind).await?;
                 item_written(
                     self.store
-                        .reactivate_wait(
+                        .reactivate_wait_single(
                             ctx,
                             item,
                             params.wait,
@@ -2993,6 +3066,11 @@ impl Board {
                 )
             }
             RequestBody::GetWait(params) => {
+                if params.wait.is_some() || params.agent.is_some() || params.asker.is_some() {
+                    return Err(ApiError::invalid_request(
+                        "get_wait does not support wait, agent or asker",
+                    ));
+                }
                 let member = self.hosted_read_member(&ctx.actor);
                 let read = if let Some(member) = member {
                     self.store
@@ -3582,6 +3660,9 @@ impl Board {
                 value(&page)
             }
             RequestBody::FindItems(params) => {
+                if params.sort == board_core::ItemSort::Waiting {
+                    return Err(ApiError::invalid_request("sort waiting is not supported"));
+                }
                 let member = self.hosted_read_member(&ctx.actor);
                 let active_before = stale_cutoff(ctx.now, params.stale_for_secs)?;
                 let selector = match (params.pull_request.as_deref(), params.repo.as_deref()) {
@@ -4289,6 +4370,11 @@ impl Board {
                 })
             }
             RequestBody::AddComment(params) => {
+                if params.clear_wait.is_some() {
+                    return Err(ApiError::invalid_request(
+                        "add_comment does not support clear_wait",
+                    ));
+                }
                 let item = self
                     .store
                     .resolve_item(&params.item)
@@ -5669,7 +5755,7 @@ fn check_item_kind(item: ItemId, expected: Option<ItemKind>) -> Result<ItemId, A
     Ok(item)
 }
 
-fn hosted_write_target(body: &RequestBody) -> board_store::write_scope::Target {
+pub fn hosted_write_target(body: &RequestBody) -> board_store::write_scope::Target {
     use board_store::write_scope::Target;
     let item = match body {
         RequestBody::AddMember(params) => return Target::AdminBoard(params.board.clone()),
@@ -6721,6 +6807,23 @@ fn refuse_token_text(method: &str, body: &RequestBody) -> Result<(), ApiError> {
 pub(crate) fn token_refused(method: &str, field: &str) -> ApiError {
     tracing::warn!(method, field, "write.token_refused");
     ApiError::token_in_text(field)
+}
+
+fn log_session_mismatch(agent: AgentId, method: &str, session: &str, expected: &str) {
+    if expected != session {
+        let expected_session = if board_core::is_valid_client_session(expected) {
+            expected
+        } else {
+            "<redacted>"
+        };
+        tracing::warn!(
+            actor = %agent,
+            method,
+            client_session = %session,
+            expected_session = %expected_session,
+            "actor.session_mismatch"
+        );
+    }
 }
 
 /// Refuses exec channels whose `env` names `FLEET_*` or `CLAUDE_*` variables

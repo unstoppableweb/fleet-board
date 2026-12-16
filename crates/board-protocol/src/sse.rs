@@ -274,6 +274,7 @@ mod tests {
             kind: "future_event".to_owned(),
             data: serde_json::json!({ "text": "one\ntwo" }),
             surface: None,
+            client_session: None,
             redacted: false,
         };
         let formatted = format_event(&event);
@@ -320,6 +321,7 @@ mod tests {
                         created_at: Timestamp(123),
                         read_at: None,
                         answers: None,
+                        text_hidden: false,
                     },
                 },
             },

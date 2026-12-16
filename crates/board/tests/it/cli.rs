@@ -240,6 +240,19 @@ impl Board {
         self.json(&["board", "create", "web"])
     }
 
+    fn check_stdout_logs(&self, value: &str) -> Result<()> {
+        for entry in fs::read_dir(self.home.path())? {
+            let entry = entry?;
+            if entry.file_name().to_string_lossy().ends_with("-stdout.log") {
+                assert!(
+                    !fs::read_to_string(entry.path())?.contains(value),
+                    "unexpected credential in stdout capture"
+                );
+            }
+        }
+        Ok(())
+    }
+
     fn bootstraps_test_identity(&self, args: &[&str]) -> bool {
         args.starts_with(&["agent", "register", "test"])
             && !self.home.path().join("agents/test.token").exists()
@@ -277,6 +290,20 @@ fn with_local_admin_flag(args: &[&str]) -> Vec<String> {
     args
 }
 
+fn web_invocation(command: &Command) -> bool {
+    let mut args = command.get_args();
+    while let Some(arg) = args.next() {
+        match arg.as_encoded_bytes() {
+            b"--home" | b"--as" | b"--board" | b"-b" | b"--idempotency-key" => {
+                args.next();
+            }
+            [b'-', ..] => {}
+            name => return name == b"web",
+        }
+    }
+    false
+}
+
 impl Cli {
     fn command(&self) -> Command {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_board"));
@@ -292,6 +319,7 @@ impl Cli {
             .env("BOARD_AGENT", "test")
             .env_remove("BOARD_NOTICE")
             .env_remove("BOARD_AGENT_TOKEN")
+            .env_remove("BOARD_REQUIRE_TOKEN_ENV")
             .env_remove("BOARD_SLUG")
             .env_remove("BOARD_IDEMPOTENCY_KEY");
         for (name, _) in std::env::vars_os() {
@@ -405,22 +433,28 @@ impl Cli {
     ) -> Result<Output> {
         let stdout_path = self.spool_path("stdout");
         let stderr_path = self.spool_path("stderr");
-        let stdout = File::create(&stdout_path)
-            .with_context(|| format!("create stdout spool for {line}"))?;
+        let capture = if web_invocation(&command)
+            || command
+                .get_args()
+                .any(|arg| arg == "--no-save" || arg == "--print-token")
+        {
+            command.stdout(Stdio::piped());
+            StdoutCapture::Stream(Arc::new(AtomicU64::new(0)))
+        } else {
+            let stdout = File::create(&stdout_path)
+                .with_context(|| format!("create stdout spool for {line}"))?;
+            command.stdout(stdout);
+            StdoutCapture::File(stdout_path.clone())
+        };
         let stderr = File::create(&stderr_path)
             .with_context(|| format!("create stderr spool for {line}"))?;
         let command_info = ActiveCommand {
             line: line.to_owned(),
-            stdout: StdoutCapture::File(stdout_path.clone()),
+            stdout: capture,
             stderr_path: stderr_path.clone(),
         };
         self.set_active(command_info.clone());
-        let mut child = match command
-            .stdin(stdin)
-            .stdout(Stdio::from(stdout))
-            .stderr(Stdio::from(stderr))
-            .spawn()
-        {
+        let mut child = match command.stdin(stdin).stderr(Stdio::from(stderr)).spawn() {
             Ok(child) => child,
             Err(error) => {
                 self.clear_active();
@@ -428,6 +462,13 @@ impl Cli {
                     .with_context(|| format!("failed to spawn {line}\n{}", self.diagnostics()));
             }
         };
+        let reader = child.stdout.take().map(|mut pipe| {
+            thread::spawn(move || -> Result<Vec<u8>> {
+                let mut bytes = Vec::new();
+                pipe.read_to_end(&mut bytes)?;
+                Ok(bytes)
+            })
+        });
         let deadline = Instant::now() + timeout;
         loop {
             if self.cancelled() {
@@ -442,8 +483,16 @@ impl Cli {
             match child.try_wait() {
                 Ok(Some(status)) => {
                     self.clear_active();
-                    let stdout = fs::read(&stdout_path)
-                        .with_context(|| format!("read stdout spool for {line}"))?;
+                    let stdout = match reader {
+                        Some(reader) => {
+                            join_worker(reader, self, "stdout reader", CLEANUP_TIMEOUT)?
+                        }
+                        None => fs::read(&stdout_path)
+                            .with_context(|| format!("read stdout spool for {line}"))?,
+                    };
+                    if let StdoutCapture::Stream(count) = &command_info.stdout {
+                        count.store(stdout.len() as u64, Ordering::Relaxed);
+                    }
                     let stderr = fs::read(&stderr_path)
                         .with_context(|| format!("read stderr spool for {line}"))?;
                     return Ok(Output {
@@ -1234,6 +1283,7 @@ fn daemon_lifecycle_and_web() -> Result<()> {
     // Keep token-bearing stdout inside this assertion; never print credentials.
     let web = board.output(&["web", "--as", "person"], 0)?;
     assert!(String::from_utf8(web.stdout)?.contains("/#token="));
+    board.check_stdout_logs("/#token=")?;
     let restart = board.json(&["daemon", "restart"])?;
     assert_ne!(restart["pid"], start["pid"]);
     assert_eq!(board.json(&["daemon", "stop"])?, json!({}));
@@ -4029,16 +4079,37 @@ fn missing_ambiguous_and_invalid_identity_exit_seven() -> Result<()> {
         .cli()
         .with_identity(&["whoami"], Some("test"), Some(""), 7)?;
     let other = fs::read_to_string(board.home.path().join("agents/other.token"))?;
-    let out = board.cli().with_identity(
+    let mismatch = board.cli().with_identity(
         &["--json", "--as", "test", "whoami"],
         Some("test"),
         Some(other.trim()),
-        0,
+        7,
     )?;
+    assert_eq!(
+        serde_json::from_slice::<Value>(&mismatch.stderr)?["error"]["code"],
+        "unauthorized"
+    );
+    let out = board
+        .cli()
+        .with_identity(&["--json", "whoami"], None, Some(other.trim()), 0)?;
     assert_eq!(
         serde_json::from_slice::<Value>(&out.stdout)?["agent"]["name"],
         "other"
     );
+    Ok(())
+}
+
+#[test]
+fn multi_wait_feature_reserves_the_cli_topic() -> Result<()> {
+    let board = Board::new()?;
+    board.board()?;
+    for args in [
+        ["inbox", "list", "--topic", "wait_requested"],
+        ["agent", "update", "--immediate", "wait_requested"],
+        ["agent", "update", "--digest-topics", "wait_requested"],
+    ] {
+        board.output(&args, 64)?;
+    }
     Ok(())
 }
 
@@ -4953,7 +5024,7 @@ fn mention_json_results_list_current_sources_and_unresolved_names() -> Result<()
 }
 
 #[test]
-fn web_links_require_a_human_and_use_that_humans_file() -> Result<()> {
+fn web_links_require_a_human_and_use_the_resolved_credential() -> Result<()> {
     let board = Board::new()?;
     board.json(&["agent", "register", "test"])?;
     board.json(&["agent", "register", "person", "--kind", "human"])?;
@@ -4969,18 +5040,44 @@ fn web_links_require_a_human_and_use_that_humans_file() -> Result<()> {
         "web link has wrong credential"
     );
     assert_eq!(out.stderr, Vec::<u8>::new());
-    let selected_by_token = board.cli().with_identity(
-        &["web", "--as", "test"],
+    let mismatch = board.cli().with_identity(
+        &["--json", "web", "--as", "test"],
         Some("test"),
         Some(token.trim()),
-        0,
+        7,
     )?;
+    assert_eq!(
+        serde_json::from_slice::<Value>(&mismatch.stderr)?["error"]["code"],
+        "unauthorized"
+    );
+    let selected_by_token = board
+        .cli()
+        .with_identity(&["web"], None, Some(token.trim()), 0)?;
     assert!(
         String::from_utf8(selected_by_token.stdout)?
             .trim_end()
             .ends_with(&format!("/#token={}", token.trim())),
         "web token precedence failed"
     );
+    let file = board.home.path().join("agents/person.token");
+    fs::remove_file(&file)?;
+    let env_only = [("BOARD_REQUIRE_TOKEN_ENV", "1")];
+    let args = ["web", "--as", "person"];
+    for local_file in [None, Some(format!("{}_{}", "bat", "a".repeat(52)))] {
+        if let Some(local_file) = local_file {
+            fs::write(&file, local_file)?;
+        }
+        let out = board
+            .cli()
+            .with_identity_env(&args, None, Some(token.trim()), 0, &env_only)?;
+        assert!(
+            String::from_utf8(out.stdout)?
+                .trim_end()
+                .ends_with(&format!("/#token={}", token.trim())),
+            "web link has wrong credential"
+        );
+    }
+    board.check_stdout_logs("/#token=")?;
     Ok(())
 }
 
@@ -9673,5 +9770,527 @@ fn list_footers_paste_back_as_the_exact_token() -> Result<()> {
     }
 
     assert!(failed.is_empty(), "footer rows that fail: {failed:?}");
+    Ok(())
+}
+
+#[test]
+fn no_save_register_and_rotate_omit_token_files() -> Result<()> {
+    let board = Board::new()?;
+
+    // Register with --no-save (--json): returns token, omits credential_file,
+    // writes no file on disk and prints no token on stderr.
+    let reg_out = board.cli().with_identity(
+        &["--json", "agent", "register", "ephem-a", "--no-save"],
+        None,
+        None,
+        0,
+    )?;
+    let reg: Value = serde_json::from_slice(&reg_out.stdout)?;
+    let reg_token = reg["token"]
+        .as_str()
+        .context("token missing from register --no-save --json")?
+        .to_owned();
+    assert!(reg.get("credential_file").is_none());
+    board.check_stdout_logs(&reg_token)?;
+    assert!(!board.home.path().join("agents/ephem-a.token").exists());
+    assert!(
+        !String::from_utf8_lossy(&reg_out.stderr).contains(&reg_token),
+        "register stderr holds the token"
+    );
+    let who = board
+        .cli()
+        .with_identity(&["--json", "whoami"], None, Some(&reg_token), 0)?;
+    let who: Value = serde_json::from_slice(&who.stdout)?;
+    assert_eq!(who["agent"]["name"], "ephem-a");
+
+    // Register with --no-save (text): prints token on stdout, writes no file.
+    let text_out = board.cli().with_identity(
+        &["agent", "register", "ephem-b", "--no-save"],
+        None,
+        None,
+        0,
+    )?;
+    let text_stdout = String::from_utf8(text_out.stdout)?;
+    let text_token = text_stdout
+        .lines()
+        .last()
+        .context("missing token line")?
+        .trim()
+        .to_owned();
+    assert!(text_token.starts_with("bat_"));
+    board.check_stdout_logs(&text_token)?;
+    assert!(!board.home.path().join("agents/ephem-b.token").exists());
+    assert!(
+        !String::from_utf8_lossy(&text_out.stderr).contains(&text_token),
+        "text register stderr holds the token"
+    );
+
+    // Register saved agent, then rotate with --no-save: removes existing file
+    // and replaces the token.
+    let _saved = board.cli().with_identity(
+        &["--json", "agent", "register", "saved-agent"],
+        None,
+        None,
+        0,
+    )?;
+    let token_path = board.home.path().join("agents/saved-agent.token");
+    assert!(token_path.is_file());
+    let old_token = fs::read_to_string(&token_path)?.trim().to_owned();
+
+    let rot_out = board.cli().with_identity(
+        &[
+            "--json",
+            "agent",
+            "rotate-token",
+            "saved-agent",
+            "--admin",
+            "--no-save",
+        ],
+        None,
+        None,
+        0,
+    )?;
+    let rot: Value = serde_json::from_slice(&rot_out.stdout)?;
+    let new_token = rot["token"]
+        .as_str()
+        .context("token missing from rotate-token --no-save --json")?
+        .to_owned();
+    assert!(rot.get("credential_file").is_none());
+    assert!(!token_path.exists(), "rotate --no-save kept old token file");
+    board.check_stdout_logs(&new_token)?;
+    assert!(
+        new_token != old_token,
+        "rotation must issue a different token"
+    );
+    assert!(
+        !String::from_utf8_lossy(&rot_out.stderr).contains(&new_token),
+        "rotate stderr holds the token"
+    );
+
+    let _ = board
+        .cli()
+        .with_identity(&["--json", "whoami"], None, Some(&old_token), 7)?;
+    let ok = board
+        .cli()
+        .with_identity(&["--json", "whoami"], None, Some(&new_token), 0)?;
+    let ok: Value = serde_json::from_slice(&ok.stdout)?;
+    assert_eq!(ok["agent"]["name"], "saved-agent");
+
+    let other_token = format!("{}_{}", "bat", "b".repeat(52));
+    fs::write(&token_path, &other_token)?;
+    let _ = board.cli().with_identity(
+        &["--json", "agent", "rotate-token", "--no-save"],
+        None,
+        Some(&new_token),
+        0,
+    )?;
+    assert!(
+        fs::read_to_string(&token_path).is_ok_and(|saved| saved == other_token),
+        "rotation must preserve a different credential"
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        struct RestoreMode(PathBuf);
+        impl Drop for RestoreMode {
+            fn drop(&mut self) {
+                let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o700));
+            }
+        }
+
+        let _locked = board.cli().with_identity(
+            &["--json", "agent", "register", "locked-agent"],
+            None,
+            None,
+            0,
+        )?;
+        let agents_dir = board.home.path().join("agents");
+        let locked_path = agents_dir.join("locked-agent.token");
+        let old_locked = fs::read_to_string(&locked_path)?.trim().to_owned();
+        let restore = RestoreMode(agents_dir.clone());
+        fs::set_permissions(&agents_dir, fs::Permissions::from_mode(0o500))?;
+
+        let rot_out = board.cli().with_identity(
+            &[
+                "--json",
+                "agent",
+                "rotate-token",
+                "locked-agent",
+                "--admin",
+                "--no-save",
+            ],
+            None,
+            None,
+            0,
+        )?;
+        let rot: Value = serde_json::from_slice(&rot_out.stdout)?;
+        let new_locked = rot["token"]
+            .as_str()
+            .context("token missing when old file removal fails")?
+            .to_owned();
+        assert!(rot.get("credential_file").is_none());
+        assert!(
+            new_locked != old_locked,
+            "rotation must issue a different token"
+        );
+        let stderr = String::from_utf8_lossy(&rot_out.stderr);
+        assert!(stderr.contains("locked-agent.token"), "missing file name");
+        assert!(stderr.contains("dead token"), "missing cleanup warning");
+        assert!(
+            !stderr.contains(&new_locked),
+            "rotate stderr holds the token"
+        );
+
+        drop(restore);
+        let _ = board
+            .cli()
+            .with_identity(&["--json", "whoami"], None, Some(&old_locked), 7)?;
+        let ok = board
+            .cli()
+            .with_identity(&["--json", "whoami"], None, Some(&new_locked), 0)?;
+        let ok: Value = serde_json::from_slice(&ok.stdout)?;
+        assert_eq!(ok["agent"]["name"], "locked-agent");
+    }
+
+    Ok(())
+}
+
+#[test]
+fn rotation_waits_for_credential_publication() -> Result<()> {
+    check_rotation_publication(false)?;
+    check_rotation_publication(true)
+}
+
+fn check_rotation_publication(env_only: bool) -> Result<()> {
+    let board = Board::new()?;
+    let cli = board.cli();
+    cli.with_identity(&["agent", "register", "writer"], None, None, 0)?;
+    let directory = board.home.path().join("agents");
+    let file = directory.join("writer.token");
+    let pending = directory.join("pending");
+    let lock = File::open(&directory)?;
+    lock.lock()?;
+    fs::rename(&file, &pending)?;
+    let (send, receive) = mpsc::channel();
+    let worker = cli.clone();
+    let rotation = thread::spawn(move || {
+        let result = worker.with_identity_env(
+            &["agent", "rotate-token", "writer", "--admin", "--no-save"],
+            None,
+            None,
+            0,
+            &[("BOARD_REQUIRE_TOKEN_ENV", if env_only { "1" } else { "0" })],
+        );
+        let _ = send.send(());
+        result.map(drop)
+    });
+    let early = receive.recv_timeout(Duration::from_secs(1)).is_ok();
+    fs::rename(pending, &file)?;
+    drop(lock);
+    join_worker(rotation, &cli, "rotation", THREAD_JOIN_TIMEOUT)?;
+    assert!(!early, "rotation completed during publication");
+    assert_eq!(file.exists(), env_only, "unexpected credential file state");
+    Ok(())
+}
+
+#[test]
+fn token_env_mismatch_and_require_token_env_refuse_wrong_identity() -> Result<()> {
+    let board = Board::new()?;
+
+    let alpha_out = board.cli().with_identity(
+        &["--json", "agent", "register", "alpha", "--no-save"],
+        None,
+        None,
+        0,
+    )?;
+    let alpha_token = serde_json::from_slice::<Value>(&alpha_out.stdout)?["token"]
+        .as_str()
+        .context("alpha token")?
+        .to_owned();
+    let _ = board
+        .cli()
+        .with_identity(&["--json", "agent", "register", "beta"], None, None, 0)?;
+    assert!(board.home.path().join("agents/beta.token").is_file());
+
+    let selection = format!("{}_{}", "bat", "c".repeat(52));
+    for args in [&["whoami"][..], &["--json", "whoami"]] {
+        let out = board
+            .cli()
+            .with_identity(args, Some(&selection), Some(&alpha_token), 7)?;
+        assert!(!String::from_utf8_lossy(&out.stderr).contains(&selection));
+    }
+
+    let _ = board.cli().with_identity(
+        &["--json", "board", "create", "sec"],
+        None,
+        Some(&alpha_token),
+        0,
+    )?;
+
+    // BOARD_AGENT_TOKEN for alpha with BOARD_AGENT=beta refuses before RPC.
+    let mismatch_env = board.cli().with_identity(
+        &["--json", "task", "create", "-b", "sec", "must not create"],
+        Some("beta"),
+        Some(&alpha_token),
+        7,
+    )?;
+    assert!(
+        String::from_utf8_lossy(&mismatch_env.stderr).contains("does not match BOARD_AGENT_TOKEN")
+    );
+
+    // BOARD_AGENT_TOKEN for alpha with --as beta refuses before RPC.
+    let mismatch_flag = board.cli().with_identity(
+        &[
+            "--json",
+            "--as",
+            "beta",
+            "task",
+            "create",
+            "-b",
+            "sec",
+            "must not create",
+        ],
+        None,
+        Some(&alpha_token),
+        7,
+    )?;
+    assert!(
+        String::from_utf8_lossy(&mismatch_flag.stderr).contains("does not match BOARD_AGENT_TOKEN")
+    );
+
+    // Verify neither refused command created a task.
+    let listed = board.cli().with_identity(
+        &["--json", "task", "list", "-b", "sec"],
+        None,
+        Some(&alpha_token),
+        0,
+    )?;
+    let listed: Value = serde_json::from_slice(&listed.stdout)?;
+    assert_eq!(listed["items"].as_array().map(Vec::len), Some(0));
+
+    // BOARD_REQUIRE_TOKEN_ENV=1 refuses reading beta.token (exit 7).
+    let refused_named = board.cli().with_identity_env(
+        &["--json", "whoami"],
+        Some("beta"),
+        None,
+        7,
+        &[("BOARD_REQUIRE_TOKEN_ENV", "1")],
+    )?;
+    assert!(
+        String::from_utf8_lossy(&refused_named.stderr)
+            .contains("token files disabled in this session")
+    );
+
+    let refused_join = board.cli().with_identity_env(
+        &["--json", "board", "join", "sec"],
+        None,
+        None,
+        7,
+        &[("BOARD_REQUIRE_TOKEN_ENV", "1")],
+    )?;
+    assert!(
+        String::from_utf8_lossy(&refused_join.stderr)
+            .contains("token files disabled in this session")
+    );
+
+    let _ = board.cli().with_identity(
+        &["--json", "board", "create", "members"],
+        Some("beta"),
+        None,
+        0,
+    )?;
+    let add = ["--json", "board", "add-member", "members", "alpha"];
+    let refuse_membership = || -> Result<()> {
+        let out = board.cli().with_identity_env(
+            &add,
+            None,
+            None,
+            7,
+            &[("BOARD_REQUIRE_TOKEN_ENV", "1")],
+        )?;
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("token files disabled in this session")
+        );
+        Ok(())
+    };
+    refuse_membership()?;
+    let file = board.home.path().join("agents/beta.token");
+    let saved = file.with_extension("saved");
+    fs::rename(&file, &saved)?;
+    refuse_membership()?;
+    fs::rename(&saved, &file)?;
+    let _ = board.cli().with_identity(&add, None, None, 0)?;
+
+    // BOARD_REQUIRE_TOKEN_ENV=1 succeeds when BOARD_AGENT_TOKEN is supplied.
+    let allowed = board.cli().with_identity_env(
+        &["--json", "whoami"],
+        Some("alpha"),
+        Some(&alpha_token),
+        0,
+        &[("BOARD_REQUIRE_TOKEN_ENV", "1")],
+    )?;
+    let allowed: Value = serde_json::from_slice(&allowed.stdout)?;
+    assert_eq!(allowed["agent"]["name"], "alpha");
+
+    Ok(())
+}
+
+#[test]
+fn fleet_session_id_records_client_session_and_logs_mismatch() -> Result<()> {
+    let board = Board::new()?;
+    let reg_out = board.cli().with_identity(
+        &[
+            "--json",
+            "agent",
+            "register",
+            "session-fixture",
+            "--harness",
+            "fleet",
+            "--harness-ref",
+            "ses_expected_1",
+            "--no-save",
+        ],
+        None,
+        None,
+        0,
+    )?;
+    let registration = serde_json::from_slice::<Value>(&reg_out.stdout)?;
+    let agent_id = registration["agent"]["id"].as_str().context("worker id")?;
+    let token = registration["token"]
+        .as_str()
+        .context("worker token")?
+        .to_owned();
+
+    let _ = board.cli().with_identity_env(
+        &["--json", "board", "create", "sess"],
+        None,
+        Some(&token),
+        0,
+        &[("FLEET_SESSION_ID", "ses_actual_2")],
+    )?;
+    let create = [
+        "--json",
+        "task",
+        "create",
+        "-b",
+        "sess",
+        "session check",
+        "--key",
+        "session-task",
+    ];
+    let task_out = board.cli().with_identity_env(
+        &create,
+        None,
+        Some(&token),
+        0,
+        &[("FLEET_SESSION_ID", "ses_actual_2")],
+    )?;
+    let retry = board.cli().with_identity_env(
+        &create,
+        None,
+        Some(&token),
+        0,
+        &[("FLEET_SESSION_ID", "ses_retry_3")],
+    )?;
+    assert_eq!(
+        serde_json::from_slice::<Value>(&retry.stdout)?["replayed"],
+        true
+    );
+    let task_id = serde_json::from_slice::<Value>(&task_out.stdout)?["item"]["id"]
+        .as_str()
+        .context("task id")?
+        .to_owned();
+
+    let _ = board.cli().with_identity_env(
+        &["--json", "comment", "add", &task_id, "posted from session"],
+        None,
+        Some(&token),
+        0,
+        &[("FLEET_SESSION_ID", "ses_actual_2")],
+    )?;
+
+    // Token-shaped FLEET_SESSION_ID must never be stored.
+    let _ = board.cli().with_identity_env(
+        &["--json", "comment", "add", &task_id, "token env filtered"],
+        None,
+        Some(&token),
+        0,
+        &[("FLEET_SESSION_ID", &token)],
+    )?;
+
+    let history_out = board.cli().with_identity(
+        &["--json", "task", "history", &task_id],
+        None,
+        Some(&token),
+        0,
+    )?;
+    let history: Value = serde_json::from_slice(&history_out.stdout)?;
+    let events = history["items"].as_array().context("history items")?;
+    assert_eq!(events.len(), 3);
+    assert_eq!(events[0]["client_session"], "ses_actual_2");
+    assert_eq!(events[1]["client_session"], "ses_actual_2");
+    assert!(events[2].get("client_session").is_none());
+    assert!(!history.to_string().contains(&token));
+
+    let comments_out = board.cli().with_identity(
+        &["--json", "comment", "list", &task_id],
+        None,
+        Some(&token),
+        0,
+    )?;
+    let comments: Value = serde_json::from_slice(&comments_out.stdout)?;
+    let comment_items = comments["items"].as_array().context("comment items")?;
+    assert_eq!(comment_items.len(), 2);
+    assert_eq!(comment_items[0]["client_session"], "ses_actual_2");
+    assert!(comment_items[1].get("client_session").is_none());
+
+    let reference = "unavailable reference";
+    let _ = board.cli().with_identity(
+        &["--json", "agent", "update", "--harness-ref", reference],
+        None,
+        Some(&token),
+        0,
+    )?;
+    let _ = board.cli().with_identity_env(
+        &["--json", "comment", "add", &task_id, "session check"],
+        None,
+        Some(&token),
+        0,
+        &[("FLEET_SESSION_ID", "ses_actual_2")],
+    )?;
+
+    // Stop daemon and verify daemon log recorded actor.session_mismatch without
+    // printing the bearer token.
+    let _ = board
+        .cli()
+        .with_identity(&["daemon", "stop"], None, None, 0)?;
+    let log_path = board.home.path().join("logs/boardd.log");
+    let log = fs::read_to_string(&log_path)
+        .with_context(|| format!("read daemon log {}", log_path.display()))?;
+    assert!(
+        log.contains("actor.session_mismatch")
+            && log.contains("ses_actual_2")
+            && log.contains("ses_expected_1"),
+        "expected actor.session_mismatch warning in boardd.log"
+    );
+    assert!(!log.contains(&token), "boardd.log holds the agent token");
+    for line in log
+        .lines()
+        .filter(|line| line.contains("actor.session_mismatch"))
+    {
+        assert!(line.contains(agent_id), "missing agent id");
+        assert!(!line.contains("ses_retry_3"), "unexpected replay warning");
+        assert!(!line.contains("session-fixture"), "unexpected agent name");
+    }
+    assert!(log.lines().any(|line| {
+        line.contains("actor.session_mismatch") && line.contains("expected_session=<redacted>")
+    }));
+    assert!(
+        !log.contains(reference),
+        "boardd.log holds a harness reference"
+    );
+
     Ok(())
 }

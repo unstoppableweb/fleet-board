@@ -15,7 +15,7 @@ pub use board::{
     Authenticated, Board, CredentialLock, DaemonMeta, map_store_error, store_error_class,
 };
 pub use hub::{EventHub, HubItem};
-pub use wiki::WikiWriteTarget;
+pub use wiki::{WikiWriteMeta, WikiWriteTarget};
 
 mod inbox_hub;
 pub use inbox_hub::InboxHubItem;
@@ -63,6 +63,7 @@ pub mod test_support {
         hold_commit: Mutex<Option<ChangeHold>>,
         hold_erase_start: Mutex<Option<ChangeHold>>,
         sweep_clock_ms: std::sync::atomic::AtomicI64,
+        pub(crate) scope_inbox_reads: std::sync::atomic::AtomicUsize,
     }
 
     /// The pending signal and the release of [`hold_next_credential_change`].
@@ -140,6 +141,11 @@ pub mod test_support {
 
     pub fn refusal_reads(auth: &Authenticated) -> usize {
         auth.credential.refusal_reads.load(Ordering::SeqCst)
+    }
+
+    /// How many store reads have scoped hosted inbox messages on `board`.
+    pub fn scope_inbox_reads(board: &Board) -> usize {
+        board.hooks().scope_inbox_reads.load(Ordering::SeqCst)
     }
 
     /// The next post-commit revocation read (`revoke_stale`) fails.

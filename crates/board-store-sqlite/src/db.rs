@@ -55,9 +55,14 @@ const DELIVERY_LANES_SCHEMA_VERSION: u32 = 43;
 
 /// Migration 0044 adds local wiki pages, retained revisions and vault usage.
 pub(crate) const WIKI_SCHEMA_VERSION: u32 = 44;
+/// Migration 0045 records the caller session reported through `Board-Session` on events.
+pub(crate) const CLIENT_SESSION_SCHEMA_VERSION: u32 = 45;
+
+/// Migration 0046 adds the `item_waits` table for multiple active waits per item.
+pub(crate) const ITEM_WAITS_SCHEMA_VERSION: u32 = 46;
 
 /// Latest SQLite schema version understood by this backend.
-pub(crate) const CURRENT_SCHEMA_VERSION: u32 = WIKI_SCHEMA_VERSION;
+pub(crate) const CURRENT_SCHEMA_VERSION: u32 = ITEM_WAITS_SCHEMA_VERSION;
 
 /// The message the `0026` triggers raise when a write would make a board's
 /// current slug another board's alias.
@@ -1012,6 +1017,28 @@ fn apply_latest_migrations(conn: &Connection, from: u32) -> Result<()> {
         conn.pragma_update(None, "user_version", WIKI_SCHEMA_VERSION)
             .map_err(error)?;
     }
+    if from < CLIENT_SESSION_SCHEMA_VERSION {
+        let present: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('events') WHERE name='client_session')",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(error)?;
+        if !present {
+            conn.execute_batch(include_str!("../migrations/0045_client_session.sql"))
+                .map_err(error)?;
+        }
+        conn.pragma_update(None, "user_version", CLIENT_SESSION_SCHEMA_VERSION)
+            .map_err(error)?;
+    }
+    if from < ITEM_WAITS_SCHEMA_VERSION {
+        conn.execute_batch(include_str!("../migrations/0046_item_waits.sql"))
+            .map_err(error)?;
+        crate::waits::backfill_item_waits(conn)?;
+        conn.pragma_update(None, "user_version", ITEM_WAITS_SCHEMA_VERSION)
+            .map_err(error)?;
+    }
     Ok(())
 }
 
@@ -1312,6 +1339,7 @@ pub(crate) fn save_item(
     stored_detail.dependencies.clear();
     stored_detail.dependents.clear();
     stored_detail.relations = board_core::ItemRelations::default();
+    stored_detail.active_waits.clear();
     let detail_data = encode(&stored_detail)?;
     let prior_subscribers = item_subscribers(conn, c.id)?;
     let prior_levels = prior_subscribers
@@ -2102,7 +2130,8 @@ impl Mutation<'_> {
             .actor
             .is_on_behalf_of()
             .then_some(board_core::EventVia::LocalAdmin);
-        self.conn.execute("INSERT INTO events(tag,at,board_id,item_id,project_id,from_project_id,actor,actor_name,actor_parent,via,surface,kind,data) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)", params![tag.0,self.ctx.now.0,board.map(|v|v.to_string()),item.map(|v|v.to_string()),project_id,from_project_id,self.ctx.actor.id().map(|v|v.to_string()),self.ctx.actor.name(),actor_parent.map(|v: AgentId|v.to_string()),via.as_ref().map(enum_text).transpose()?,self.ctx.stored_surface().map(board_core::Surface::as_str),body.kind().as_str(),encode(data)?]).map_err(error)?;
+        let client_session = self.ctx.stored_client_session();
+        self.conn.execute("INSERT INTO events(tag,at,board_id,item_id,project_id,from_project_id,actor,actor_name,actor_parent,via,surface,client_session,kind,data) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)", params![tag.0,self.ctx.now.0,board.map(|v|v.to_string()),item.map(|v|v.to_string()),project_id,from_project_id,self.ctx.actor.id().map(|v|v.to_string()),self.ctx.actor.name(),actor_parent.map(|v: AgentId|v.to_string()),via.as_ref().map(enum_text).transpose()?,self.ctx.stored_surface().map(board_core::Surface::as_str),client_session,body.kind().as_str(),encode(data)?]).map_err(error)?;
         let event = Event {
             seq: Seq(u64::try_from(self.conn.last_insert_rowid()).map_err(invalid)?),
             tag,
@@ -2115,6 +2144,7 @@ impl Mutation<'_> {
             item,
             body,
             surface: self.ctx.stored_surface(),
+            client_session: client_session.map(str::to_owned),
             redacted: false,
         };
         let mentions_changed = match &event.body {

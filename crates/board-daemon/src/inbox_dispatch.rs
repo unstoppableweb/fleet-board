@@ -1,9 +1,12 @@
 //! Inbox request validation and backend-neutral dispatch.
 use crate::{Board, map_store_error};
-use board_core::{AgentId, PageRequest};
+use board_core::{
+    ActorRef, AgentId, HIDDEN_BOARD_NOTICE_BODY, HIDDEN_NOTICE_BODY, InboxEvent, InboxEventBody,
+    MessageKind, MessageSummary, PageRequest, overflow_digest_counts,
+};
 use board_protocol::{ApiError, RequestBody, inbox};
 use board_store::{InboxFilter, WriteCtx};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::Arc;
 
@@ -84,7 +87,201 @@ fn caller(ctx: &WriteCtx) -> Result<AgentId, ApiError> {
         .ok_or_else(|| ApiError::unauthorized("an agent token is required"))
 }
 
+fn names_item(message: &MessageSummary) -> bool {
+    message
+        .reference
+        .as_ref()
+        .is_some_and(|reference| reference.item.is_some())
+}
+
+/// Replaces the generated text of a notice with `body`, and drops the
+/// answers copied into it.
+fn hide_generated_text(row: &mut serde_json::Map<String, Value>, body: &str) {
+    row.remove("answers");
+    row.remove("instructions");
+    if row.contains_key("body") {
+        row.insert("body".into(), body.into());
+    }
+}
+
+/// Cuts the per-item entries from the body of an overflow digest; its topic
+/// counts stay.
+fn cut_overflow_items(row: &mut Value) {
+    if row.get("topic").and_then(Value::as_str) != Some("overflow") {
+        return;
+    }
+    let Some(body) = row.get("body").and_then(Value::as_str) else {
+        return;
+    };
+    let counts = overflow_digest_counts(body).to_owned();
+    row["body"] = Value::String(counts);
+}
+
+/// The message objects of a `list_inbox`, `read_messages`, `inbox_hook` or
+/// `inbox_after` result.
+fn message_rows<'a>(method: &str, result: &'a mut Value) -> Vec<&'a mut Value> {
+    let key = match method {
+        "list_inbox" => "items",
+        "read_messages" | "inbox_hook" => "messages",
+        _ => "events",
+    };
+    let Some(rows) = result.get_mut(key).and_then(Value::as_array_mut) else {
+        return Vec::new();
+    };
+    if method != "inbox_after" {
+        return rows.iter_mut().collect();
+    }
+    rows.iter_mut()
+        .filter(|row| row["kind"] == "message_received")
+        .filter_map(|row| row.get_mut("data")?.get_mut("message"))
+        .collect()
+}
+
+/// Writes the scoped names into the rows they came from. The store returns
+/// one message for each row it was given, in the same order; any other
+/// count, or a row that is not an object, is an error and no row changes.
+fn write_scoped(rows: Vec<&mut Value>, scoped: Vec<MessageSummary>) -> Result<(), ApiError> {
+    if scoped.len() != rows.len() {
+        return Err(ApiError::internal(if scoped.len() < rows.len() {
+            "inbox scoping returned fewer messages than it was given"
+        } else {
+            "inbox scoping returned more messages than it was given"
+        }));
+    }
+    if rows.iter().any(|row| !row.is_object()) {
+        return Err(ApiError::internal(
+            "inbox scoping met a message row that is not an object",
+        ));
+    }
+    for (row, message) in rows.into_iter().zip(scoped) {
+        let Some(row) = row.as_object_mut() else {
+            continue;
+        };
+        let has_item = names_item(&message);
+        row.remove("subject");
+        if let Some(subject) = message.subject {
+            row.insert("subject".into(), encode(&subject)?);
+        }
+        row.remove("ref");
+        let hidden = message.text_hidden || !has_item;
+        if let Some(reference) = message.reference {
+            row.insert("ref".into(), encode(&reference)?);
+        }
+        if hidden && message.kind != MessageKind::Direct {
+            // A notice about a readable task names a board that the caller
+            // cannot read; any other hidden notice is about an unreadable task.
+            let body = if has_item {
+                HIDDEN_BOARD_NOTICE_BODY
+            } else {
+                HIDDEN_NOTICE_BODY
+            };
+            hide_generated_text(row, body);
+        }
+    }
+    Ok(())
+}
+
+tokio::task_local! {
+    /// Set while a read returns inbox messages as stored, for a caller that
+    /// matches filters on them and scopes each message that it sends on.
+    static STORED_INBOX: ();
+}
+
 impl Board {
+    /// Runs `read` so that hosted `list_inbox` and `inbox_after` results
+    /// keep the stored item names. The caller scopes every message that
+    /// leaves with [`Self::scope_inbox_summary`].
+    pub async fn with_stored_inbox<T>(read: impl Future<Output = T>) -> T {
+        STORED_INBOX.scope((), read).await
+    }
+
+    /// Scopes the item names of hosted inbox messages by the caller's
+    /// current grants (`Store::scope_inbox_items`). A local caller's
+    /// messages and a message without an item reference stay as they are.
+    pub async fn scope_inbox_summaries(
+        &self,
+        actor: &ActorRef,
+        messages: Vec<MessageSummary>,
+    ) -> Result<Vec<MessageSummary>, ApiError> {
+        let Some(agent) = self.hosted_read_member(actor) else {
+            return Ok(messages);
+        };
+        if !messages.iter().any(names_item) {
+            return Ok(messages);
+        }
+        #[cfg(feature = "test-support")]
+        self.hooks()
+            .scope_inbox_reads
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let store = self.store();
+        store
+            .scope_inbox_items(agent, messages)
+            .await
+            .map_err(map_store_error)
+    }
+
+    /// [`Self::scope_inbox_summaries`] for one message.
+    pub async fn scope_inbox_summary(
+        &self,
+        actor: &ActorRef,
+        message: MessageSummary,
+    ) -> Result<MessageSummary, ApiError> {
+        let scoped = self.scope_inbox_summaries(actor, vec![message]).await?;
+        let Ok([message]) = <[MessageSummary; 1]>::try_from(scoped) else {
+            return Err(ApiError::internal(
+                "inbox scoping did not return exactly one message",
+            ));
+        };
+        Ok(message)
+    }
+
+    /// [`Self::scope_inbox_summary`] for the message of a private stream
+    /// event.
+    pub async fn scope_inbox_event(
+        &self,
+        actor: &ActorRef,
+        event: Arc<InboxEvent>,
+    ) -> Result<Arc<InboxEvent>, ApiError> {
+        let InboxEventBody::MessageReceived { message } = &event.body else {
+            return Ok(event);
+        };
+        if self.hosted_read_member(actor).is_none() || !names_item(message) {
+            return Ok(event);
+        }
+        let message = self.scope_inbox_summary(actor, message.clone()).await?;
+        let mut scoped = (*event).clone();
+        scoped.body = InboxEventBody::MessageReceived { message };
+        Ok(Arc::new(scoped))
+    }
+
+    /// Scopes the messages of a hosted `list_inbox`, `read_messages`,
+    /// `inbox_hook` or `inbox_after` result, a replayed one too.
+    pub(crate) async fn scope_inbox_result(
+        &self,
+        actor: &ActorRef,
+        method: &str,
+        result: &mut Value,
+    ) -> Result<(), ApiError> {
+        if self.hosted_read_member(actor).is_none() || STORED_INBOX.try_with(|()| ()).is_ok() {
+            return Ok(());
+        }
+        let mut rows = message_rows(method, result);
+        for row in &mut rows {
+            cut_overflow_items(row);
+        }
+        rows.retain(|row| row.pointer("/ref/item").is_some());
+        let messages = rows
+            .iter()
+            .map(|row| MessageSummary::deserialize(&**row))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| ApiError::internal("stored inbox message invalid"))?;
+        if messages.is_empty() {
+            return Ok(());
+        }
+        let scoped = self.scope_inbox_summaries(actor, messages).await?;
+        write_scoped(rows, scoped)
+    }
+
     pub(crate) async fn dispatch_inbox(
         &self,
         body: &RequestBody,
@@ -279,6 +476,11 @@ impl Board {
                 })?
             }
             RequestBody::ListInbox(params) => {
+                if params.topic == Some(board_core::Topic::WaitRequested) {
+                    return Err(ApiError::invalid_request(
+                        "unsupported inbox topic: wait_requested",
+                    ));
+                }
                 // A hosted caller's board filter resolves inside the list read.
                 let member = self.hosted_read_member(&ctx.actor);
                 let board = match &params.board {
@@ -419,8 +621,8 @@ impl Board {
 mod tests {
     use crate::{Board, DaemonMeta};
     use board_core::{
-        ActorRef, AgentKind, AgentName, AgentRef, Cursor, MessageBody, NewAgent, Timestamp,
-        TokenDigest,
+        ActorRef, AgentKind, AgentName, AgentRef, Cursor, MessageBody, MessageSummary, NewAgent,
+        Timestamp, TokenDigest,
     };
     use board_protocol::{RequestBody, inbox::InboxAfterParams};
     use board_store::{SendMessage, Store, WriteCtx};
@@ -548,6 +750,41 @@ mod tests {
             .as_array()
             .map(|events| events.iter().map(|event| event["seq"].clone()).collect())
             .unwrap_or_default()
+    }
+
+    /// The scoped names go into the rows only when the store returns one
+    /// message for each row; any other count is an error and no row changes.
+    #[test]
+    fn scoped_names_are_written_only_when_the_counts_match() -> TestResult {
+        let row = json!({
+            "id": "msg_06h7l4g6slpo3dtl37d7btt640",
+            "recipient": "agt_06h7l4g6ndrgbcjdtc2k9v09l8",
+            "kind": "direct",
+            "subject": "Hand written",
+            "ref": {"board": "brd_06h7l4g6o1pit9n5hk8o632lbo",
+                "item": "tsk_06h7l4g6s1q2p25fgvqiagnpis"},
+            "created_at": 1,
+        });
+        let message: MessageSummary = serde_json::from_value(row.clone())?;
+        let (mut first, mut second) = (row.clone(), row.clone());
+        let fewer = super::write_scoped(vec![&mut first, &mut second], vec![message.clone()]);
+        assert!(format!("{fewer:?}").contains("fewer"), "{fewer:?}");
+        let more = super::write_scoped(vec![&mut first], vec![message.clone(), message.clone()]);
+        assert!(format!("{more:?}").contains("more"), "{more:?}");
+        assert_eq!((&first, &second), (&row, &row), "an error leaves the rows");
+        let hidden = MessageSummary {
+            reference: None,
+            ..message.clone()
+        };
+        let mut text = json!("not an object");
+        let scoped = vec![hidden.clone(), message];
+        let odd = super::write_scoped(vec![&mut first, &mut text], scoped);
+        assert!(format!("{odd:?}").contains("not an object"), "{odd:?}");
+        assert_eq!(first, row, "an error leaves the first row unchanged");
+        super::write_scoped(vec![&mut first], vec![hidden]).map_err(|e| format!("{e:?}"))?;
+        assert_eq!(first.get("ref"), None);
+        assert_eq!(first["subject"], "Hand written");
+        Ok(())
     }
 
     /// The page limit counts returned
@@ -712,6 +949,68 @@ mod tests {
         assert_eq!(end["events"], json!([]));
         assert_eq!(end["cursor"], after, "an empty end keeps the cursor");
         assert_eq!(end.get("more"), None);
+        Ok(())
+    }
+
+    /// A hosted caller's overflow digest keeps its topic counts and lists
+    /// no items; a local caller's digest is unchanged.
+    #[tokio::test]
+    async fn a_hosted_overflow_digest_has_no_item_entries() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("board.db");
+        let store =
+            tokio::task::spawn_blocking(move || board_store_sqlite::SqliteStore::open(&path))
+                .await??;
+        let board = Board::new(
+            Arc::new(store),
+            DaemonMeta {
+                version: "test".to_owned(),
+                build: "test-build".to_owned(),
+                pid: 1,
+                started_at: Timestamp(1),
+                http_url: None,
+                fleet_bin: None,
+            },
+        );
+        let register = json!({"method":"register_agent","params":{"name":"digest-reader"}});
+        let registered = board
+            .dispatch(serde_json::from_value(register)?, &ActorRef::LocalAdmin)
+            .await
+            .map_err(|error| format!("{error:?}"))?;
+        let token = registered["token"].as_str().ok_or("no token")?;
+        let actor = board
+            .authenticate(token)
+            .await
+            .map_err(|error| format!("{error:?}"))?
+            .actor();
+        let digest = format!(
+            "Counts by topic:\n- comment: 3\n{}- web#1 (tsk_x): 3\nand 2 more items\n",
+            board_core::OVERFLOW_ITEMS_HEADING
+        );
+        let result =
+            || json!({"messages":[{"topic":"overflow","kind":"notification","body":digest}]});
+        let scope = |mut result: Value| {
+            let board = &board;
+            let actor = &actor;
+            async move {
+                board
+                    .scope_inbox_result(actor, "read_messages", &mut result)
+                    .await
+                    .map_err(|error| format!("{error:?}"))?;
+                TestResult::Ok(result)
+            }
+        };
+        board.store().set_admin_grants_only(true);
+        let hosted = scope(result()).await?;
+        let text = hosted["messages"][0]["body"].as_str().ok_or("no body")?;
+        assert!(text.contains("comment: 3"), "{text}");
+        assert!(
+            !text.contains("web#1") && !text.contains("more items"),
+            "{text}"
+        );
+        board.store().set_admin_grants_only(false);
+        let local = scope(result()).await?;
+        assert_eq!(local["messages"][0]["body"], digest);
         Ok(())
     }
 }

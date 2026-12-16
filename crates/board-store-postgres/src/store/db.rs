@@ -540,18 +540,19 @@ impl Mutation<'_, '_> {
                 .row("SELECT COALESCE(MAX(seq), 0) + 1 FROM @.events", &[])?,
             0,
         )?;
+        let client_session = self.ctx.stored_client_session();
         #[rustfmt::skip]
         let params: Params<'_> = &[
             &seq, &i64::from(tag.0), &self.ctx.now.0, &board.map(|board| board.to_string()),
             &actor.map(|actor| actor.to_string()), &self.ctx.actor.name(),
             &actor_parent.map(|parent| parent.to_string()),
             &via.as_ref().map(enum_text).transpose()?,
-            &self.ctx.stored_surface().map(board_core::Surface::as_str), &body.kind().as_str(),
-            &encode(&json["data"])?,
+            &self.ctx.stored_surface().map(board_core::Surface::as_str), &client_session,
+            &body.kind().as_str(), &encode(&json["data"])?,
         ];
         self.c.exec(
             "INSERT INTO @.events(seq,tag,at,board_id,actor,actor_name,actor_parent,via,surface,\
-             kind,data) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)",
+             client_session,kind,data) VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)",
             params,
         )?;
         if let Some(board) = board {
@@ -569,6 +570,7 @@ impl Mutation<'_, '_> {
             item: None,
             body,
             surface: self.ctx.stored_surface(),
+            client_session: client_session.map(str::to_owned),
             redacted: false,
         }));
         Ok(())
@@ -653,12 +655,11 @@ pub(crate) fn events(
 }
 
 /// The columns that [`event`] reads, in its order.
-pub(crate) const EVENT_COLUMNS: &str =
-    "seq,tag,at,board_id,item_id,actor,actor_name,actor_parent,via,surface,redacted,kind,data";
+pub(crate) const EVENT_COLUMNS: &str = "seq,tag,at,board_id,item_id,actor,actor_name,actor_parent,via,surface,client_session,redacted,kind,data";
 
 /// One event from a row of [`EVENT_COLUMNS`].
 pub(crate) fn event(row: &Row) -> Result<Event> {
-    let kind: &str = col(row, 11)?;
+    let kind: &str = col(row, 12)?;
     Ok(Event {
         seq: Seq(unsigned(col(row, 0)?)?),
         tag: EventTag(u32::try_from(col::<i64>(row, 1)?).map_err(invalid)?),
@@ -673,8 +674,9 @@ pub(crate) fn event(row: &Row) -> Result<Event> {
             _ => board_core::EventVia::Unknown,
         }),
         surface: col::<Option<&str>>(row, 9)?.map(board_core::Surface::parse),
-        redacted: col::<i64>(row, 10)? == 1,
-        body: EventBody::decode(kind, decode(col(row, 12)?)?)
+        client_session: col(row, 10)?,
+        redacted: col::<i64>(row, 11)? == 1,
+        body: EventBody::decode(kind, decode(col(row, 13)?)?)
             .map_err(json_error)?
             .ok_or_else(|| StoreError::Internal("unknown stored event".into()))?,
     })

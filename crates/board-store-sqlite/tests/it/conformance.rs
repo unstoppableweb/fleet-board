@@ -44,6 +44,22 @@ board_store::conformance_tests!(
 );
 
 #[tokio::test(flavor = "multi_thread")]
+async fn multi_wait_concurrency_contract() -> Result<(), Box<dyn Error>> {
+    let directory = tempfile::tempdir()?;
+    let store = Arc::new(SqliteStore::open(&directory.path().join("board.db"))?);
+    board_store::conformance::multi_wait_concurrency_contract(store).await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn multi_wait_duplicate_contract() -> Result<(), Box<dyn Error>> {
+    let directory = tempfile::tempdir()?;
+    let store = Arc::new(SqliteStore::open(&directory.path().join("board.db"))?);
+    board_store::conformance::multi_wait_duplicate_contract(store).await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn wiki_revision_expiry() -> Result<(), Box<dyn Error>> {
     let directory = tempfile::tempdir()?;
     let store = Arc::new(SqliteStore::open(&directory.path().join("board.db"))?);

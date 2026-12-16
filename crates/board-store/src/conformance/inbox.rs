@@ -2294,6 +2294,14 @@ pub async fn waiting_on_contract(store: Arc<dyn Store>) -> CaseResult {
         Some("waiting-on#1 Waiting task: Waiting on you")
     );
     assert_eq!(target_notice.items[0].body.as_str(), question.as_str());
+    assert!(first.value.wait_id.is_some());
+    assert_eq!(
+        target_notice.items[0]
+            .reference
+            .as_ref()
+            .and_then(|notice| notice.wait),
+        first.value.wait_id
+    );
 
     store
         .add_subscribers(
@@ -2307,7 +2315,7 @@ pub async fn waiting_on_contract(store: Arc<dyn Store>) -> CaseResult {
     let next_question = WaitingQuestion::parse("Can you confirm the response shape?")?;
     let reasked = store
         .set_waiting(
-            &reasker,
+            &asker,
             item.id,
             board_core::SetWaiting {
                 agent: replacement_target_id,
@@ -2319,7 +2327,7 @@ pub async fn waiting_on_contract(store: Arc<dyn Store>) -> CaseResult {
         .await?;
     assert_eq!(
         reasked.value.waiting_by.as_ref().map(|agent| agent.id),
-        Some(actor_id(&reasker)?)
+        Some(actor_id(&asker)?)
     );
     assert_eq!(
         reasked.value.waiting_on.as_ref().map(|agent| agent.id),
@@ -2375,12 +2383,7 @@ pub async fn waiting_on_contract(store: Arc<dyn Store>) -> CaseResult {
                 .is_some_and(|subject| subject.as_str().contains("No longer waiting on you"))
         })
         .ok_or_else(|| StoreError::Internal("previous target notice missing".into()))?;
-    assert!(
-        previous_target_notice
-            .body
-            .as_str()
-            .contains("@wait-reasker")
-    );
+    assert!(previous_target_notice.body.as_str().contains("@wait-asker"));
     assert!(
         previous_target_notice
             .body
@@ -2413,6 +2416,98 @@ pub async fn waiting_on_contract(store: Arc<dyn Store>) -> CaseResult {
         .await?,
         0
     );
+    let pre = Precondition::default();
+    let ask = board_core::SetWaiting {
+        agent: target_id,
+        question: question.clone(),
+        questions: None,
+    };
+    let first = store.set_waiting(&asker, item.id, ask.clone(), pre).await?;
+    store.mark_read(&replacement_target, None).await?;
+    let added_second = store
+        .set_waiting_with_replace(
+            &reasker,
+            item.id,
+            board_core::SetWaiting {
+                agent: replacement_target_id,
+                question: next_question.clone(),
+                questions: None,
+            },
+            None,
+            Precondition::default(),
+        )
+        .await?;
+    // The single-wait fields show the oldest wait.
+    assert_eq!(added_second.value.waits.len(), 2);
+    assert_eq!(
+        added_second.value.waiting_on.as_ref().map(|agent| agent.id),
+        Some(target_id)
+    );
+    assert_eq!(
+        unread_topic_count(store.as_ref(), replacement_target_id, Topic::WaitingOn).await?,
+        1,
+        "the second waited-on agent gets a waiting_on notice"
+    );
+    // Untargeted clear while 2 waits are active is refused with AmbiguousWait.
+    assert!(matches!(
+        store
+            .clear_waiting(&asker, item.id, None, Precondition::default())
+            .await,
+        Err(StoreError::Conflict(ConflictReason::AmbiguousWait {
+            count: 2
+        }))
+    ));
+    let first_wait_id = first
+        .value
+        .wait_id
+        .ok_or_else(|| StoreError::Internal("wait_id".into()))?;
+    let second_wait_id = added_second
+        .value
+        .waits
+        .iter()
+        .find(|w| w.agent.id == replacement_target_id)
+        .map(|w| w.wait_id)
+        .ok_or_else(|| StoreError::Internal("second wait_id".into()))?;
+    // Asker withdraws only its own wait; third-party clear without force is refused.
+    let withdrawn = store
+        .clear_waiting_with_options(
+            &asker,
+            item.id,
+            crate::ClearWaiting {
+                wait: Some(first_wait_id),
+                ..Default::default()
+            },
+            Precondition::default(),
+        )
+        .await?;
+    assert_eq!(withdrawn.value.waits.len(), 1);
+    assert_eq!(
+        withdrawn.value.waiting_on.as_ref().map(|agent| agent.id),
+        Some(replacement_target_id)
+    );
+    let head = store.head().await?;
+    let activate = || store.reactivate_wait_single(&asker, item.id, Some(first_wait_id), pre);
+    let blocked = [activate().await, store.set_waiting(&asker, item.id, ask.clone(), pre).await]
+        .map(|result| matches!(result, Err(StoreError::Conflict(ConflictReason::WaitExists { wait_id, .. })) if wait_id == second_wait_id));
+    assert_eq!(blocked, [true, true]);
+    assert_eq!(store.head().await?, head);
+    assert_eq!(store.get_item(item.id).await?.value.card, withdrawn.value);
+    assert!(matches!(
+        store
+            .clear_waiting_with_options(
+                &asker,
+                item.id,
+                crate::ClearWaiting {
+                    wait: Some(second_wait_id),
+                    ..crate::ClearWaiting::default()
+                },
+                Precondition::default()
+            )
+            .await,
+        Err(StoreError::Forbidden(
+            crate::ForbiddenReason::WaitClearRequiresForce { .. }
+        ))
+    ));
     store.mark_read(&target, None).await?;
     store.mark_read(&replacement_target, None).await?;
     for recipient in [
@@ -2425,19 +2520,38 @@ pub async fn waiting_on_contract(store: Arc<dyn Store>) -> CaseResult {
         store.mark_read(recipient, None).await?;
     }
 
+    // Deliberate third-party clear with force: true records forced + reason.
     let cleared = store
-        .clear_waiting(&asker, item.id, None, Precondition::default())
+        .clear_waiting_with_options(
+            &asker,
+            item.id,
+            crate::ClearWaiting {
+                wait: Some(second_wait_id),
+                force: true,
+                reason: Some("Handled out of band.".into()),
+                ..crate::ClearWaiting::default()
+            },
+            Precondition::default(),
+        )
         .await?;
     assert_eq!(cleared.value.waiting_on, None);
     assert_eq!(cleared.value.waiting_by, None);
     assert_eq!(cleared.value.waiting_question, None);
     assert_eq!(cleared.value.waiting_since, None);
+    assert_eq!(cleared.value.waits.len(), 0);
     assert!(cleared.events.iter().any(|event| matches!(
         &event.body,
         EventBody::ItemUpdated { changes: Some(changes), .. }
             if changes.iter().any(|change| matches!(change,
-                ItemChange::WaitingOn { from: Some(from), to: None, comment: None, .. }
-                    if from.question == next_question.as_str()
+                ItemChange::WaitingOn {
+                    from: Some(from),
+                    to: None,
+                    comment: None,
+                    forced: true,
+                    clear_kind: Some(board_core::WaitClearKind::Forced),
+                    reason: Some(reason),
+                    ..
+                } if from.question == next_question.as_str() && reason == "Handled out of band."
             ))
     )));
     for agent in [
@@ -2485,8 +2599,12 @@ pub async fn waiting_on_contract(store: Arc<dyn Store>) -> CaseResult {
         target_clear_notice
             .body
             .as_str()
-            .contains("@wait-asker cleared the wait for @wait-human-next explicitly.")
+            .contains("@wait-asker deliberately cleared the wait for @wait-human-next.")
     );
+    assert_eq!(activate().await?.value.wait_id, Some(first_wait_id));
+    store
+        .clear_waiting(&asker, item.id, Some(first_wait_id), pre)
+        .await?;
     store.mark_read(&replacement_target, None).await?;
     for recipient in [
         &owner,
@@ -2649,8 +2767,7 @@ pub async fn waiting_on_contract(store: Arc<dyn Store>) -> CaseResult {
             && comment.is_none()
     }));
     assert!(waiting_changes.iter().any(|(from, to, comment)| {
-        from.as_ref()
-            .is_some_and(|snapshot| snapshot.question == question.as_str())
+        from.is_none()
             && to.as_ref().is_some_and(|snapshot| {
                 snapshot.agent.id == replacement_target_id
                     && snapshot.question == next_question.as_str()
@@ -2666,6 +2783,129 @@ pub async fn waiting_on_contract(store: Arc<dyn Store>) -> CaseResult {
     assert!(waiting_changes.iter().any(|(from, to, comment)| {
         from.is_some() && to.is_none() && comment.is_some_and(|id| id == answer.value.comment.id)
     }));
+
+    let mut input = super::item_input(
+        board.board.id,
+        None,
+        "Waiting project",
+        Position::Bottom,
+        None,
+        None,
+    )?;
+    input.kind = board_core::ItemKind::Project;
+    input.create_missing = false;
+    input.creator_level = None;
+    let project = store.create_item(&asker, input, None).await?.value.item;
+    let at = |ctx: &WriteCtx, time| WriteCtx {
+        now: Timestamp(time),
+        ..ctx.clone()
+    };
+    let extra = board_core::SetWaiting {
+        agent: replacement_target_id,
+        ..ask.clone()
+    };
+    let w1 = store
+        .set_waiting(&at(&asker, 1000), item.id, ask.clone(), pre)
+        .await?
+        .value
+        .wait_id
+        .ok_or_else(|| StoreError::Internal("w1 id".into()))?;
+    let head = store.head().await?;
+    for expected in [None, Some(w1)] {
+        let result = store
+            .set_waiting_with_replace(&reasker, item.id, ask.clone(), expected, pre)
+            .await;
+        assert!(
+            matches!(result, Err(StoreError::Conflict(ConflictReason::WaitExists { wait_id, .. })) if wait_id == w1)
+        );
+    }
+    assert_eq!(store.head().await?, head);
+    let w2_card = store
+        .set_waiting_with_replace(&at(&reasker, 1010), item.id, extra.clone(), None, pre)
+        .await?
+        .value;
+    assert_eq!(w2_card.waits.len(), 2);
+    assert_eq!(
+        w2_card.wait_id,
+        Some(w1),
+        "oldest wait stays in the single-wait projection"
+    );
+    let w2 = w2_card.waits[1].wait_id;
+
+    assert!(matches!(
+        store
+            .set_waiting_with_replace(&asker, item.id, ask.clone(), Some(w2), pre)
+            .await,
+        Err(StoreError::Conflict(ConflictReason::WaitCleared))
+    ));
+    let replaced = store
+        .set_waiting_with_replace(
+            &at(&asker, 1020),
+            item.id,
+            board_core::SetWaiting {
+                question: WaitingQuestion::parse("Revised question")?,
+                ..ask.clone()
+            },
+            Some(w1),
+            pre,
+        )
+        .await?
+        .value;
+    assert_eq!(replaced.waits.len(), 2);
+    assert_eq!(replaced.wait_id, Some(w2), "w2 is the oldest");
+    let w1_new = replaced.waits[1].wait_id;
+    assert_ne!(w1_new, w1);
+
+    store
+        .add_comment(
+            &replacement_target,
+            item.id,
+            CommentBody::parse("Clarifying the question")?,
+            CommentKind::Comment,
+            None,
+            Precondition::default(),
+        )
+        .await?;
+    let after_targeted = store.get_item(item.id).await?.value;
+    assert_eq!(after_targeted.active_waits.len(), 1);
+    assert_eq!(after_targeted.active_waits[0].wait_id, w1_new);
+
+    store
+        .set_waiting(&asker, project.id, ask.clone(), pre)
+        .await?;
+
+    store
+        .clear_waiting(&owner, item.id, Some(w1_new), pre)
+        .await?;
+    for actor in [
+        ActorRef::LocalAdmin,
+        ActorRef::LocalAdminOnBehalfOf {
+            agent: owner
+                .actor
+                .as_agent()
+                .cloned()
+                .ok_or(StoreError::Unauthorized)?,
+        },
+    ] {
+        store.set_waiting(&asker, item.id, ask.clone(), pre).await?;
+        let admin = WriteCtx {
+            actor,
+            ..owner.clone()
+        };
+        let cleared = store
+            .clear_waiting_with_options(&admin, item.id, crate::ClearWaiting::default(), pre)
+            .await?;
+        assert_eq!(cleared.value.waits, []);
+    }
+    store
+        .set_waiting_with_replace(&asker, project.id, extra, None, pre)
+        .await?;
+    assert!(matches!(
+        store.set_waiting(&asker, project.id, ask, pre).await,
+        Err(StoreError::Conflict(ConflictReason::AmbiguousWait {
+            count: 2
+        }))
+    ));
     Ok(())
 }
 
@@ -3067,6 +3307,7 @@ pub async fn structured_wait_contract(store: Arc<dyn Store>) -> CaseResult {
                     answers: Some(answers),
                     reactivated: false,
                     target_expired: false,
+                    ..
                 } if snapshot.wait_id == Some(wait_id)
                     && *comment == written.comment.id
                     && answers.as_ref() == structured.answers.as_slice()
@@ -3566,8 +3807,8 @@ pub async fn structured_wait_contract(store: Arc<dyn Store>) -> CaseResult {
         .await?
         .value
         .item;
-    let before_project_head = store.head().await?;
-    let result = store
+    // Structured waits and answers are supported on projects in MVP.
+    let project_wait = store
         .set_waiting(
             &asker,
             project.id,
@@ -3578,45 +3819,54 @@ pub async fn structured_wait_contract(store: Arc<dyn Store>) -> CaseResult {
             },
             Precondition::default(),
         )
-        .await;
-    assert!(
-        matches!(result, Err(StoreError::Invalid(message)) if message == "structured questions are only supported on tasks"),
-        "structured project wait must be invalid"
-    );
-    assert_eq!(store.get_item(project.id).await?.value.card, project);
-    assert_eq!(store.head().await?, before_project_head);
-    let plain_project = store
-        .set_waiting(
-            &asker,
+        .await?
+        .value;
+    let project_wait_id = project_wait
+        .wait_id
+        .ok_or_else(|| StoreError::Internal("project structured wait_id missing".into()))?;
+    assert!(project_wait.waiting_questions.is_some());
+    let project_answered = store
+        .answer_wait(
+            &target,
             project.id,
-            board_core::SetWaiting {
-                agent: actor_id(&target)?,
-                question: WaitingQuestion::parse("Plain project question")?,
-                questions: None,
+            board_core::AnswerWait {
+                wait: Some(project_wait_id),
+                answers: structured_answers(),
             },
             Precondition::default(),
         )
         .await?
         .value;
-    assert!(plain_project.waiting_on.is_some());
-    assert_eq!(plain_project.waiting_questions, None);
-    let before_project_answer_head = store.head().await?;
-    let result = store
-        .answer_wait(
-            &target,
-            project.id,
-            board_core::AnswerWait {
-                wait: Some(board_core::WaitId::new()),
-                answers: structured_answers(),
-            },
-            Precondition::default(),
-        )
-        .await;
-    assert!(
-        matches!(result, Err(StoreError::Invalid(message)) if message == "structured questions are only supported on tasks")
-    );
-    assert_eq!(store.get_item(project.id).await?.value.card, plain_project);
-    assert_eq!(store.head().await?, before_project_answer_head);
+    assert_eq!(project_answered.item.waiting_on, None);
+    assert!(project_answered.comment.structured.is_some());
+
+    let pre = Precondition::default();
+    let ask = board_core::SetWaiting {
+        agent: actor_id(&target)?,
+        question: rendered_question,
+        questions: Some(questions),
+    };
+    let wait = store
+        .set_waiting(&asker, project.id, ask, pre)
+        .await?
+        .value
+        .wait_id;
+    let answer = board_core::AnswerWait {
+        wait,
+        answers: structured_answers(),
+    };
+    store
+        .clear_waiting_with_options(&asker, project.id, crate::ClearWaiting::default(), pre)
+        .await?;
+    assert!(matches!(
+        store
+            .answer_wait(&target, project.id, answer.clone(), pre)
+            .await,
+        Err(StoreError::Conflict(ConflictReason::WaitCleared))
+    ));
+    store.reactivate_wait(&asker, project.id, wait, pre).await?;
+    store.clear_waiting(&asker, project.id, wait, pre).await?;
+    store.answer_wait(&target, project.id, answer, pre).await?;
 
     // An old client that sends only a regular comment still clears a structured wait.
     store.mark_read(&asker, None).await?;
@@ -3659,6 +3909,7 @@ pub async fn structured_wait_contract(store: Arc<dyn Store>) -> CaseResult {
                     answers: None,
                     reactivated: false,
                     target_expired: false,
+                    ..
                 } if snapshot.wait_id == next.value.wait_id && *id == legacy_answer.value.comment.id
             ))
     )));
@@ -3933,6 +4184,7 @@ pub async fn wait_reactivate_contract(store: Arc<dyn Store>) -> CaseResult {
                         answers: None,
                         reactivated: true,
                         target_expired: false,
+                        ..
                     } if to.wait_id == Some(wait) && to.agent.id == target_id
                 ))
     ));
@@ -4073,7 +4325,7 @@ pub async fn wait_reactivate_contract(store: Arc<dyn Store>) -> CaseResult {
         Some(actor_id(&other)?)
     );
 
-    // The lookup reads only the newest events of the item.
+    // Ended waits persist in `item_waits` even past `WAIT_LOOKUP_EVENTS` updates.
     store
         .clear_waiting(&asker, item.id, None, Precondition::default())
         .await?;
@@ -4093,17 +4345,17 @@ pub async fn wait_reactivate_contract(store: Arc<dyn Store>) -> CaseResult {
             assert_eq!(
                 store.get_wait(item.id).await?.wait.map(|view| view.state),
                 Some(WaitState::Cleared),
-                "a recent cleared wait is found"
+                "a recent withdrawn wait is found"
             );
         }
     }
-    assert_eq!(store.get_wait(item.id).await?.wait, None);
-    assert!(matches!(
-        store
-            .reactivate_wait(&asker, item.id, None, Precondition::default())
-            .await,
-        Err(StoreError::Conflict(ConflictReason::WaitCleared))
-    ));
+    assert_eq!(
+        store.get_wait(item.id).await?.wait.map(|view| view.state),
+        Some(WaitState::Cleared)
+    );
+    store
+        .reactivate_wait(&asker, item.id, None, Precondition::default())
+        .await?;
 
     let admin = WriteCtx {
         actor: ActorRef::LocalAdmin,
@@ -4221,7 +4473,7 @@ pub async fn wait_reactivate_concurrency_contract(store: Arc<dyn Store>) -> Case
         .wait_id
         .ok_or_else(|| StoreError::Internal("structured wait has no id".into()))?;
     store
-        .clear_waiting(&asker, item.id, Some(wait), Precondition::default())
+        .clear_waiting(&target, item.id, Some(wait), Precondition::default())
         .await?;
 
     // Two re-activations and one answer at once.
@@ -4279,6 +4531,113 @@ pub async fn wait_reactivate_concurrency_contract(store: Arc<dyn Store>) -> Case
         store.get_wait(item.id).await?.wait.map(|view| view.state),
         Some(board_core::WaitState::Answered)
     );
+    Ok(())
+}
+
+pub async fn multi_wait_concurrency_contract(store: Arc<dyn Store>) -> CaseResult {
+    type Attempt = CaseResult<crate::Written<board_core::ItemCard>>;
+    let asker = context(store.as_ref(), 600).await?;
+    let target = context_as(store.as_ref(), "concurrent-target", 601).await?;
+    let board = make_board(&store, "mw-concurrent", 600).await?.board.id;
+    let item = make_item(&store, board, None, "Concurrent", 600)
+        .await?
+        .item;
+    let one_winner = |pair: (Attempt, Attempt)| match pair {
+        (Ok(win), Err(StoreError::Conflict(reason)))
+        | (Err(StoreError::Conflict(reason)), Ok(win)) => {
+            assert_eq!(win.events.len(), 1);
+            Ok((win.value, reason))
+        }
+        _ => Err(StoreError::Internal("expected one conflict".into())),
+    };
+    let pre = Precondition::default();
+    let recipient = actor_id(&target)?;
+    let question = WaitingQuestion::parse("Ready?")?;
+    let set = |agent, expected| {
+        let next = board_core::SetWaiting {
+            agent,
+            question: question.clone(),
+            questions: None,
+        };
+        store.set_waiting_with_replace(&asker, item.id, next, expected, pre)
+    };
+    let clear = |id| store.clear_waiting(&target, item.id, Some(id), pre);
+    let resume = |id| store.reactivate_wait(&asker, item.id, Some(id), pre);
+    let initial = set(recipient, None).await?.value.waits[0].wait_id;
+    let replace = || set(recipient, Some(initial));
+    let (winner, reason) = one_winner(tokio::join!(replace(), replace()))?;
+    assert!(matches!(reason, ConflictReason::WaitCleared));
+    let first = winner.waits[0].wait_id;
+    assert_ne!(first, initial);
+    clear(first).await?;
+    let other = context_as(store.as_ref(), "second-asker", 602).await?;
+    store.join_board(&other, board).await?;
+    let ask = board_core::SetWaiting {
+        agent: recipient,
+        question: question.clone(),
+        questions: None,
+    };
+    let other_ask = || store.set_waiting_with_replace(&other, item.id, ask.clone(), None, pre);
+    for single in [true, false] {
+        let head = store.head().await?;
+        let attempts = if single {
+            tokio::join!(
+                store.set_waiting(&other, item.id, ask.clone(), pre),
+                store.reactivate_wait_single(&asker, item.id, Some(first), pre)
+            )
+        } else {
+            tokio::join!(other_ask(), set(recipient, None))
+        };
+        let (chosen, reason) = one_winner(attempts)?;
+        assert_eq!(store.head().await?.seq.0, head.seq.0 + 1);
+        assert_eq!(chosen.waits.len(), 1);
+        assert_eq!(
+            store.get_item(item.id).await?.value.card.waits,
+            chosen.waits
+        );
+        let selected_id = chosen.waits[0].wait_id;
+        assert!(
+            matches!(reason, ConflictReason::WaitExists { wait_id, .. } if wait_id == selected_id)
+        );
+        clear(selected_id).await?;
+    }
+    let second = other_ask().await?.value.waits[0].wait_id;
+    clear(second).await?;
+    let (winner, reason) = one_winner(tokio::join!(resume(first), resume(second)))?;
+    assert_eq!(winner.waits.len(), 1);
+    let active = winner.waits[0].wait_id;
+    assert!([first, second].contains(&active));
+    assert!(matches!(reason, ConflictReason::WaitExists { wait_id, .. } if wait_id == active));
+    let mut cleared = Vec::new();
+    for index in 0..32 {
+        let ctx = context_as(store.as_ref(), &format!("wait-slot-{index}"), 602).await?;
+        let agent = actor_id(&ctx)?;
+        let card = set(agent, None).await?.value;
+        if index < 2 {
+            let found = card.waits.iter().find(|entry| entry.agent.id == agent);
+            let id = found
+                .ok_or_else(|| StoreError::Internal("missing wait".into()))?
+                .wait_id;
+            store.clear_waiting(&ctx, item.id, Some(id), pre).await?;
+            cleared.push(id);
+        }
+    }
+    let (winner, reason) = one_winner(tokio::join!(resume(cleared[0]), resume(cleared[1])))?;
+    assert!(matches!(reason, ConflictReason::TooManyWaits { limit: 32 }));
+    assert_eq!(winner.waits.len(), 32);
+    let ids = winner.waits.iter().map(|entry| entry.wait_id);
+    let mut selected = ids.filter(|id| cleared.contains(id));
+    let wait = selected
+        .next()
+        .ok_or_else(|| StoreError::Internal("missing active wait".into()))?;
+    assert_eq!(selected.next(), None);
+    let stored = store.get_item(item.id).await?.value.card;
+    assert_eq!(stored.waits, winner.waits);
+    let head = store.head().await?;
+    assert!(matches!(clear(wait).await,
+        Err(StoreError::Forbidden(crate::ForbiddenReason::WaitClearRequiresForce { wait_id, .. })) if wait_id == wait));
+    assert_eq!(store.head().await?, head);
+    assert_eq!(store.get_item(item.id).await?.value.card, stored);
     Ok(())
 }
 
@@ -5413,6 +5772,7 @@ pub async fn wait_target_expired_contract(store: Arc<dyn Store>) -> CaseResult {
                     answers: None,
                     reactivated: false,
                     target_expired: true,
+                    ..
                 } if from == to
                     && to.agent.id == sweep_target_id
                     && to.wait_id == before_card.wait_id
@@ -6283,7 +6643,7 @@ pub async fn wait_lookup_ignores_custom_field_contract(store: Arc<dyn Store>) ->
         .wait_id
         .ok_or_else(|| StoreError::Internal("wait has no id".into()))?;
     store
-        .clear_waiting(&asker, item.id, Some(wait), Precondition::default())
+        .clear_waiting(&target, item.id, Some(wait), Precondition::default())
         .await?;
 
     let mut set_fields = board_core::ItemFields::new();
@@ -6386,6 +6746,100 @@ pub async fn wait_reactivate_duplicate_active_contract(store: Arc<dyn Store>) ->
     ));
     assert_eq!(store.head().await?, before_head);
     assert_eq!(store.get_item(duplicate.id).await?.value.card, before_card);
+    Ok(())
+}
+
+pub async fn multi_wait_duplicate_contract(store: Arc<dyn Store>) -> CaseResult {
+    let asker = context(store.as_ref(), 760).await?;
+    let board = make_board(&store, "mw-dup", 760).await?.board.id;
+    let source = make_item(&store, board, None, "Source", 762).await?.item.id;
+    let copy = make_item(&store, board, None, "Copy", 763).await?.item.id;
+    let pre = Precondition::default();
+    let group = (0..7)
+        .map(|index| WaitQuestion {
+            id: format!("part-{index}"),
+            question: "\"".repeat(2000),
+            ..structured_questions()[0].clone()
+        })
+        .collect();
+    let (questions, question) = board_core::render_wait_questions(group)?;
+    for index in 0..32 {
+        let agent = super::owner(store.as_ref(), &format!("duplicate-recipient-{index}")).await?;
+        let ask = board_core::SetWaiting {
+            agent,
+            question: question.clone(),
+            questions: Some(questions.clone()),
+        };
+        store
+            .set_waiting_with_replace(&asker, copy, ask, None, pre)
+            .await?;
+    }
+    let card = store.get_item(copy).await?.value.card;
+    let mut waits = card.waits;
+    assert_eq!(waits.len(), 32);
+    let resume = Some(waits[0].wait_id);
+    let target = context_as(store.as_ref(), waits[1].agent.name.as_str(), 764).await?;
+    let answer = board_core::AnswerWait {
+        wait: Some(waits[1].wait_id),
+        answers: questions
+            .iter()
+            .map(|part| WaitAnswer {
+                question_id: part.id.clone(),
+                selected: vec![0],
+                freeform: None,
+            })
+            .collect(),
+    };
+    let options = MarkDuplicate {
+        repoint_deps: false,
+        message: None,
+        precondition: pre,
+    };
+    let marked = store.mark_duplicate(&asker, copy, source, options).await?;
+    let transition = marked
+        .events
+        .iter()
+        .find(|event| matches!(event.body, EventBody::ItemMoved { .. }))
+        .ok_or_else(|| StoreError::Internal("missing duplicate move".into()))?;
+    let size = serde_json::to_vec(transition.as_ref())
+        .map_err(|error| StoreError::Internal(error.to_string()))?
+        .len();
+    assert!(size < 1024 * 1024, "duplicate event: {size} bytes");
+    let preview = board_core::wait_question_preview(question.as_str()).0;
+    if let EventBody::ItemMoved { changes, .. } = &transition.body {
+        let changes = changes.as_deref().unwrap_or_default();
+        for change in changes {
+            if let ItemChange::WaitingOn {
+                from: Some(from),
+                clear_kind: Some(board_core::WaitClearKind::Duplicate),
+                ..
+            } = change
+            {
+                assert_eq!(from.question, preview);
+                assert_eq!(from.questions, None);
+                waits.retain(|entry| Some(entry.wait_id) != from.wait_id);
+            }
+        }
+    }
+    assert_eq!(waits, []);
+    let ended = store
+        .get_wait(copy)
+        .await?
+        .wait
+        .ok_or_else(|| StoreError::Internal("missing ended wait".into()))?;
+    assert_eq!(ended.questions, Some(questions));
+    assert_eq!(ended.state, board_core::WaitState::Cleared);
+    assert_eq!(ended.clear_kind, Some(board_core::WaitClearKind::Duplicate));
+    let open = MoveTo {
+        status: card.status_id,
+        position: Position::Bottom,
+    };
+    store.move_item(&asker, copy, open, None, pre).await?;
+    let active = store.reactivate_wait(&asker, copy, resume, pre).await;
+    let late = store.answer_wait(&target, copy, answer, pre).await;
+    assert_eq!([active.is_ok(), late.is_ok()], [true, true]);
+    assert_eq!(active?.value.wait_id, resume);
+    assert!(late?.value.comment.structured.is_some());
     Ok(())
 }
 

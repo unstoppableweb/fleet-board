@@ -1328,7 +1328,13 @@ fn scrub_item_object(map: &mut Map<String, Value>) -> bool {
             changed |= link.remove("title").is_some();
         }
     }
-    for key in ["waiting_question", "waiting_questions", "mentions"] {
+    for key in [
+        "waiting_question",
+        "waiting_questions",
+        "waits",
+        "active_waits",
+        "mentions",
+    ] {
         changed |= map.remove(key).is_some();
     }
     changed
@@ -1422,6 +1428,9 @@ fn scrub_change(map: &mut Map<String, Value>) -> bool {
         }
         "waiting_on" => {
             changed |= map.remove("answers").is_some();
+            if map.contains_key("reason") {
+                changed |= set_string(map, "reason", DELETED_ITEM_TEXT);
+            }
             for key in ["from", "to"] {
                 if let Some(Value::Object(waiting)) = map.get_mut(key) {
                     changed |= set_string(waiting, "question", DELETED_ITEM_TEXT);

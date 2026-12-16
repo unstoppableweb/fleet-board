@@ -406,7 +406,7 @@ pub(in crate::store) fn create_item(
         estimate: new.estimate, due: new.due, id, board_id: new.board, kind: new.kind,
         duplicate_of: None, number: unsigned(number)?, key: new.key, title: new.title,
         status_id: status.id, waiting_on: None, waiting_by: None, waiting_question: None,
-        waiting_questions: None, wait_id: None, waiting_since: None,
+        waiting_questions: None, wait_id: None, waiting_since: None, waits: Vec::new(),
         status_category: Some(status.category), rank, owner_active_at: owner.as_ref().map(|_| now),
         owner, subscriber_count, attachment_count: 0, subscriber_ids: subscribers,
         priority: new.priority, labels, pull_requests: new.pull_requests, fields: new.fields,
@@ -422,6 +422,7 @@ pub(in crate::store) fn create_item(
         card: card.clone(), description: new.description, mentions: Vec::new(), links: new.links,
         subscribers: initial, dependencies: Vec::new(), dependents: Vec::new(),
         relations: board_core::ItemRelations::default(),
+        active_waits: Vec::new(),
     };
     save(&mut m.c, &detail, fingerprint.as_ref())?;
     for dependency in &dependencies {

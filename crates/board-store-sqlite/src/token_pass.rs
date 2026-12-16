@@ -153,6 +153,7 @@ pub const COLUMNS: &[(&str, &str, Handling)] = &[
     ("events", "actor_parent", ID),
     ("events", "via", ENUM),
     ("events", "surface", ENUM),
+    ("events", "client_session", Special(25)),
     ("hook_cursors", "agent", ID),
     ("hook_cursors", "session", Special(25)),
     ("idempotency", "agent", ID),
@@ -201,6 +202,16 @@ pub const COLUMNS: &[(&str, &str, Handling)] = &[
     ("item_subscribers", "item", ID),
     ("item_subscribers", "agent", ID),
     ("item_subscribers", "level", ENUM),
+    ("item_waits", "wait_id", ID),
+    ("item_waits", "item_id", ID),
+    ("item_waits", "board_id", ID),
+    ("item_waits", "agent_id", ID),
+    ("item_waits", "asker_id", ID),
+    ("item_waits", "state", ENUM),
+    ("item_waits", "question", Text(1)),
+    ("item_waits", "ended_by", ID),
+    ("item_waits", "ended_comment", ID),
+    ("item_waits", "data", Json(2)),
     ("items", "id", ID),
     ("items", "board_id", ID),
     ("items", "kind", ENUM),
@@ -519,6 +530,7 @@ pub fn count(path: &Path, approved: &std::fs::Metadata) -> std::result::Result<C
             .is_ok()
             || (schema_version < db::WIKI_SCHEMA_VERSION
                 && matches!(*table, "wiki_pages" | "wiki_revisions" | "wiki_vault_usage"))
+            || (schema_version < db::ITEM_WAITS_SCHEMA_VERSION && *table == "item_waits")
     }) {
         return Err(Refused::NotABoardDatabase);
     }
