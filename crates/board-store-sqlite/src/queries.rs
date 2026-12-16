@@ -2232,7 +2232,7 @@ fn activity_sql(
     match &query.scope {
         ActivityScope::AllBoards => {
             sql = format!(
-                "SELECT {PROJECTION} FROM events WHERE board_id IS NOT NULL AND (item_id IS NOT NULL OR kind IN {BOARD_ACTIVITY_KINDS})"
+                "SELECT {PROJECTION} FROM events WHERE EXISTS(SELECT 1 FROM boards b WHERE b.id=events.board_id) AND (item_id IS NOT NULL OR kind IN {BOARD_ACTIVITY_KINDS})"
             );
             values = Vec::new();
             append_activity_filters(

@@ -903,6 +903,29 @@ pub async fn board_delete_redaction_contract(store: Arc<dyn Store>) -> CaseResul
     let deleted = store
         .delete_board(&at(admin.clone(), 130), board.id)
         .await?;
+    let activity = board_core::ActivityQuery {
+        scope: board_core::ActivityScope::AllBoards,
+        kinds: Vec::new(),
+        since: None,
+        filters: board_core::ActivityFilters::default(),
+    };
+    let mut request = PageRequest::first();
+    let mut found = false;
+    loop {
+        let page = store.activity(activity.clone(), request.clone()).await?;
+        for event in page.items {
+            assert!(
+                event.board == Some(other.id),
+                "activity requires a current board"
+            );
+            found |= event.item == Some(kept.id);
+        }
+        request.after = page.next;
+        if request.after.is_none() {
+            break;
+        }
+    }
+    assert!(found, "activity includes the retained task");
     // The two items and the claim that moved onto the board.
     assert_eq!(deleted.value, 3);
     let published = deleted
