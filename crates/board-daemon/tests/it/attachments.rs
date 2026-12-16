@@ -3136,6 +3136,414 @@ async fn a_file_that_keeps_failing_never_blocks_another_comments_delete() -> Tes
     Ok(())
 }
 
+/// R2-D03: a keyed delete's replay read again (`Board::replay_stored`, after
+/// a delete began while a transport prepared the replay) only reads its
+/// stored result: it never runs the attachment-erasure pass, which the
+/// request already ran. A failed erase leaves its record and the file, and
+/// the read again keeps both.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_replay_read_again_runs_no_erasure_pass() -> TestResult {
+    const SECRET: &[u8] = b"ghp_R2D03ReadAgainSecret012345678";
+    const KEY: &str = "read-again-erase";
+    let temp = tempfile::tempdir()?;
+    let local = Arc::new(LocalBlobStore::open(temp.path().join("attachments")).await?);
+    let controlled = ControlledBlobStore::plain(Arc::clone(&local));
+    let failing = Arc::clone(&controlled.failing_deletes);
+    let blobs: Arc<dyn BlobStore> = Arc::new(controlled);
+    let (_board_home, board, actor, item) = Box::pin(setup(blobs)).await?;
+    let comment = erase_case_comment(&board, &actor, item).await?;
+    erase_case_upload(&board, &actor, item, &comment, SECRET).await?;
+    failing.store(1, Ordering::Release);
+    let delete = json!({
+        "method":"delete_comment",
+        "params":{"comment":comment},
+        "meta":{"idempotency_key":KEY}
+    });
+    let failed = dispatch(&board, &actor, delete.clone()).await;
+    assert!(failed.is_err(), "the erase did not fail");
+    assert!(holds_file(&local, SECRET).await?);
+
+    let request = serde_json::from_value::<Request>(delete)?;
+    let stored = board
+        .store()
+        .lookup_idempotency(
+            actor.id().ok_or("actor id")?,
+            &IdempotencyKey::parse(KEY)?,
+            "delete_comment",
+            &request.fingerprint(),
+            Timestamp::now(),
+        )
+        .await?
+        .ok_or("no stored result")?;
+    let first = json!({ "cursor": stored.cursor });
+    let again = board.replay_stored(request, &actor, None, &first).await?;
+    assert!(again["replayed"] == true, "the read again is not a replay");
+    assert!(
+        holds_file(&local, SECRET).await?,
+        "the read again ran the erasure pass"
+    );
+    assert_eq!(board.store().pending_blob_erasures().await?.len(), 1);
+    Ok(())
+}
+
+/// R2-D04: a keyed mutation's ledger row expires, and another request with
+/// the same key replaces it, while the first request's replay is read
+/// again. The read again answers the read-first `unavailable`
+/// (`retryable: false`, `details.read_first`), not a key-reuse conflict.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_replay_read_again_after_its_key_is_reused_reads_first() -> TestResult {
+    const KEY: &str = "reused-key";
+    let temp = tempfile::tempdir()?;
+    let local = Arc::new(LocalBlobStore::open(temp.path().join("attachments")).await?);
+    let blobs: Arc<dyn BlobStore> = Arc::new(ControlledBlobStore::plain(local));
+    let (_board_home, board, actor, item) = Box::pin(setup(blobs)).await?;
+    let keyed = |body: &str| {
+        json!({
+            "method":"add_comment",
+            "params":{"item":item,"body":body},
+            "meta":{"idempotency_key":KEY}
+        })
+    };
+    let first = dispatch(&board, &actor, keyed("first")).await?;
+
+    // Past the retention, the writer prunes the row, and another request
+    // takes the key.
+    let later = Timestamp(
+        Timestamp::now()
+            .0
+            .saturating_add(board_core::limits::IDEMPOTENCY_KEY_RETENTION_MS)
+            .saturating_add(3_600_000),
+    );
+    let other = serde_json::from_value::<Request>(keyed("other"))?;
+    board
+        .store()
+        .add_comment(
+            &board_store::WriteCtx {
+                actor: actor.clone(),
+                now: later,
+                idempotency: Some(board_store::Idempotency {
+                    key: IdempotencyKey::parse(KEY)?,
+                    method: "add_comment".to_owned(),
+                    fingerprint: other.fingerprint(),
+                }),
+                surface: None,
+                client_session: None,
+            },
+            item,
+            board_core::CommentBody::parse("other")?,
+            board_core::CommentKind::Comment,
+            None,
+            board_core::input::Precondition::default(),
+        )
+        .await?;
+
+    let request = serde_json::from_value::<Request>(keyed("first"))?;
+    let again = board.replay_stored(request, &actor, None, &first).await;
+    assert!(
+        matches!(
+            &again,
+            Err(ApiError {
+                code: ErrorCode::Unavailable,
+                retryable: false,
+                message,
+                details: Some(details),
+            }) if message.contains("read the current state")
+                && details["read_first"] == true
+        ),
+        "a replaced row is not the read-first answer (ok: {})",
+        again.is_ok()
+    );
+    Ok(())
+}
+
+/// A cancelled collection or erase keeps the exclusive blob lock until its
+/// queued unlink finishes. An upload of the same digest waits for it, and its
+/// blob is kept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelled_collection_keeps_exclusive_lock_until_queued_unlink_finishes() -> TestResult {
+    async fn run_case(bytes: &'static [u8], use_erase_pass: bool) -> TestResult {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("attachments");
+        let local = Arc::new(LocalBlobStore::open(&root).await?);
+        let mut old_body = Cursor::new(bytes.to_vec());
+        let old_stage = local.stage(&mut old_body, 1024).await?;
+        let old_blob = local.publish(old_stage).await?;
+        let shard_dir = root.join("sha256").join(&old_blob.sha256[..2]);
+        let syncs_before = board_blob::directory_syncs(&shard_dir);
+
+        let admitted = Arc::new(Notify::new());
+        let admitted_hook: board_daemon::attachments::UploadHook = {
+            let admitted = Arc::clone(&admitted);
+            Arc::new(move || {
+                let admitted = Arc::clone(&admitted);
+                Box::pin(async move {
+                    admitted.notify_one();
+                })
+            })
+        };
+        let lock = BlobLock::default();
+        let blobs: Arc<dyn BlobStore> = Arc::clone(&local) as Arc<dyn BlobStore>;
+        let (_board_home, board, actor, item, _) = Box::pin(setup_with_lock(
+            blobs,
+            lock.clone(),
+            Some(admitted_hook),
+            None,
+        ))
+        .await?;
+        let service = Arc::clone(board.attachments().ok_or("attachments were not enabled")?);
+        local.write_store_id(board.store().store_id()).await?;
+        service.set_collection_grace_for_testing(Duration::ZERO);
+        if use_erase_pass {
+            board
+                .store()
+                .record_blob_erasure(old_blob.key.to_string())
+                .await?;
+        }
+
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        board_blob::after_leaf_check(&old_blob.sha256, move || {
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv();
+        });
+
+        let collector_service = Arc::clone(&service);
+        let collector = tokio::spawn(async move {
+            if use_erase_pass {
+                let _ = collector_service.erase_pending_blobs().await;
+            } else {
+                let _ = collector_service.collect_garbage().await;
+            }
+        });
+        let wait = Duration::from_secs(15);
+        timeout(wait, entered_rx)
+            .await
+            .map_err(|_| "timed out waiting for queued unlink")??;
+
+        // Cancel the collection/erase future while the blocking unlink is paused.
+        collector.abort();
+        let _ = collector.await;
+
+        // Directly verify the exclusive blob lock and shutdown drain stay blocked
+        // after cancellation until the queued unlink completes.
+        let lock_still_held =
+            futures::FutureExt::now_or_never(std::pin::pin!(lock.shared())).is_none();
+        let drain_still_blocked =
+            futures::FutureExt::now_or_never(std::pin::pin!(service.drain())).is_none();
+
+        let upload_service = Arc::clone(&service);
+        let upload_actor = actor.clone();
+        let upload_size = u64::try_from(bytes.len())?;
+        let mut upload = tokio::spawn(async move {
+            let mut body = Cursor::new(bytes.to_vec());
+            upload_service
+                .upload(
+                    upload_request(item, upload_size),
+                    &upload_actor,
+                    None,
+                    &mut body,
+                )
+                .await
+        });
+        timeout(wait, admitted.notified())
+            .await
+            .map_err(|_| "timed out waiting for upload admission")?;
+
+        // Release the paused unlink after the upload is admitted.
+        let finished_early = if lock_still_held {
+            tokio::task::yield_now().await;
+            None
+        } else {
+            Some(
+                timeout(wait, &mut upload)
+                    .await
+                    .map_err(|_| "timed out waiting for unguarded upload")???,
+            )
+        };
+        let _ = release_tx.send(());
+
+        let deadline = tokio::time::Instant::now() + wait;
+        while board_blob::directory_syncs(&shard_dir) <= syncs_before {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "queued unlink did not complete"
+            );
+            sleep(Duration::from_millis(5)).await;
+        }
+
+        let uploaded = match finished_early {
+            Some(uploaded) => uploaded,
+            None => timeout(wait, upload)
+                .await
+                .map_err(|_| "timed out waiting for guarded upload")???,
+        };
+        assert_eq!(uploaded.attachment.size, upload_size);
+        let stat = local.stat(&old_blob.key).await.map_err(|error| {
+            format!("published blob did not survive cancelled unlink (use_erase_pass={use_erase_pass}): {error}")
+        })?;
+        assert_eq!(stat.size, upload_size);
+        assert!(
+            lock_still_held,
+            "exclusive blob lock was released while queued unlink was still running (use_erase_pass={use_erase_pass})"
+        );
+        assert!(
+            drain_still_blocked,
+            "attachment drain did not wait for queued unlink after cancellation (use_erase_pass={use_erase_pass})"
+        );
+        service.drain().await;
+        Ok(())
+    }
+
+    run_case(b"cancelled-collector-page-unlink-blob", false).await?;
+    run_case(b"cancelled-erase-pass-unlink-blob", true).await?;
+    Ok(())
+}
+
+/// Concurrency guard: shutdown drain waits for a spawned request-triggered
+/// erase even while paused prior to its first exclusive blob-lock poll.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shutdown_drain_waits_for_spawned_erase_prior_to_lock_acquisition() -> TestResult {
+    const BYTES: &[u8] = b"spawned-erase-drain-pending-blob";
+    let temp = tempfile::tempdir()?;
+    let local = Arc::new(LocalBlobStore::open(temp.path().join("attachments")).await?);
+    let blobs: Arc<dyn BlobStore> = Arc::clone(&local) as Arc<dyn BlobStore>;
+    let (_board_home, board, actor, item) = Box::pin(setup(blobs)).await?;
+    let service = Arc::clone(board.attachments().ok_or("attachments were not enabled")?);
+    let comment = erase_case_comment(&board, &actor, item).await?;
+    erase_case_upload(&board, &actor, item, &comment, BYTES).await?;
+
+    let (entered, release) = board_daemon::test_support::hold_next_erase_start(&board);
+    let request = tokio::spawn({
+        let (board, actor) = (Arc::clone(&board), actor.clone());
+        async move {
+            dispatch(
+                &board,
+                &actor,
+                json!({"method":"delete_comment","params":{"comment":comment}}),
+            )
+            .await
+        }
+    });
+    let wait = Duration::from_secs(15);
+    timeout(wait, entered)
+        .await
+        .map_err(|_| "timed out waiting for spawned erase start")??;
+
+    // Detach the caller request while the spawned erase pauses prior to taking the lock.
+    request.abort();
+    let _ = request.await;
+
+    let drain_blocked_immediately =
+        futures::FutureExt::now_or_never(std::pin::pin!(service.drain())).is_none();
+    let drain = tokio::spawn({
+        let service = Arc::clone(&service);
+        async move {
+            service.drain().await;
+        }
+    });
+    tokio::task::yield_now().await;
+    let drain_stayed_pending = !drain.is_finished();
+
+    let _ = release.send(());
+    timeout(wait, drain)
+        .await
+        .map_err(|_| "timed out waiting for attachment drain")??;
+
+    assert!(
+        drain_blocked_immediately && drain_stayed_pending,
+        "shutdown drain returned while a spawned erase had not acquired the blob lock"
+    );
+    assert!(
+        !holds_file(&local, BYTES).await?,
+        "spawned erase did not remove the blob prior to drain completion"
+    );
+    assert!(
+        board.store().pending_blob_erasures().await?.is_empty(),
+        "pending blob erasure remained after drain completion"
+    );
+    Ok(())
+}
+
+/// Concurrency guard: once shutdown drain closes erase admission, a late
+/// delete with a pending erasure commits without starting a blob unlink and
+/// leaves its erasure record pending for the next daemon startup pass, and a
+/// late delete with no pending erasure of its own (a plain comment or a
+/// completed keyed replay) succeeds while that record is pending.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn late_delete_after_shutdown_drain_skips_unlink_and_keeps_erasure_pending() -> TestResult {
+    const BYTES: &[u8] = b"late-delete-after-shutdown-drain-blob";
+    const COMPLETED_BYTES: &[u8] = b"completed-before-shutdown-drain-blob";
+    const COMPLETED_KEY: &str = "late-delete-completed-replay";
+    let temp = tempfile::tempdir()?;
+    let local = Arc::new(LocalBlobStore::open(temp.path().join("attachments")).await?);
+    let blobs: Arc<dyn BlobStore> = Arc::clone(&local) as Arc<dyn BlobStore>;
+    let (_board_home, board, actor, item) = Box::pin(setup(blobs)).await?;
+    let service = Arc::clone(board.attachments().ok_or("attachments were not enabled")?);
+    let plain_comment = erase_case_comment(&board, &actor, item).await?;
+    let completed_comment = erase_case_comment(&board, &actor, item).await?;
+    erase_case_upload(&board, &actor, item, &completed_comment, COMPLETED_BYTES).await?;
+    let completed_request = json!({
+        "method": "delete_comment",
+        "params": {"comment": completed_comment},
+        "meta": {"idempotency_key": COMPLETED_KEY}
+    });
+    dispatch(&board, &actor, completed_request.clone()).await?;
+    assert!(
+        !holds_file(&local, COMPLETED_BYTES).await?,
+        "pre-drain keyed delete did not erase its blob"
+    );
+    let comment = erase_case_comment(&board, &actor, item).await?;
+    erase_case_upload(&board, &actor, item, &comment, BYTES).await?;
+
+    service.drain().await;
+
+    let answer = dispatch(
+        &board,
+        &actor,
+        json!({"method":"delete_comment","params":{"comment":comment}}),
+    )
+    .await;
+    assert!(
+        matches!(
+            &answer,
+            Err(ApiError {
+                code: ErrorCode::Unavailable,
+                retryable: true,
+                ..
+            })
+        ),
+        "late delete after drain must report pending erasure: {answer:?}"
+    );
+
+    let plain_answer = dispatch(
+        &board,
+        &actor,
+        json!({"method":"delete_comment","params":{"comment":plain_comment}}),
+    )
+    .await;
+    assert!(
+        plain_answer.is_ok(),
+        "late delete without attachments must succeed after drain while another erasure is pending: {plain_answer:?}"
+    );
+
+    let replay_answer = dispatch(&board, &actor, completed_request).await;
+    assert!(
+        replay_answer.is_ok(),
+        "keyed replay with finished erasure must succeed after drain while another erasure is pending: {replay_answer:?}"
+    );
+
+    assert!(
+        holds_file(&local, BYTES).await?,
+        "late delete after drain unlinked the blob"
+    );
+    assert_eq!(
+        board.store().pending_blob_erasures().await?.len(),
+        1,
+        "late delete after drain did not leave the erasure record pending"
+    );
+    Ok(())
+}
+
 /// A failed WAL sync keeps the file and its erasure record.
 /// The next sweep erases both after the sync succeeds.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3825,413 +4233,5 @@ async fn a_delete_dropped_after_its_commit_still_erases_the_file() -> TestResult
             sleep(Duration::from_millis(20)).await;
         }
     }
-    Ok(())
-}
-
-/// R2-D03: a keyed delete's replay read again (`Board::replay_stored`, after
-/// a delete began while a transport prepared the replay) only reads its
-/// stored result: it never runs the attachment-erasure pass, which the
-/// request already ran. A failed erase leaves its record and the file, and
-/// the read again keeps both.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_replay_read_again_runs_no_erasure_pass() -> TestResult {
-    const SECRET: &[u8] = b"ghp_R2D03ReadAgainSecret012345678";
-    const KEY: &str = "read-again-erase";
-    let temp = tempfile::tempdir()?;
-    let local = Arc::new(LocalBlobStore::open(temp.path().join("attachments")).await?);
-    let controlled = ControlledBlobStore::plain(Arc::clone(&local));
-    let failing = Arc::clone(&controlled.failing_deletes);
-    let blobs: Arc<dyn BlobStore> = Arc::new(controlled);
-    let (_board_home, board, actor, item) = Box::pin(setup(blobs)).await?;
-    let comment = erase_case_comment(&board, &actor, item).await?;
-    erase_case_upload(&board, &actor, item, &comment, SECRET).await?;
-    failing.store(1, Ordering::Release);
-    let delete = json!({
-        "method":"delete_comment",
-        "params":{"comment":comment},
-        "meta":{"idempotency_key":KEY}
-    });
-    let failed = dispatch(&board, &actor, delete.clone()).await;
-    assert!(failed.is_err(), "the erase did not fail");
-    assert!(holds_file(&local, SECRET).await?);
-
-    let request = serde_json::from_value::<Request>(delete)?;
-    let stored = board
-        .store()
-        .lookup_idempotency(
-            actor.id().ok_or("actor id")?,
-            &IdempotencyKey::parse(KEY)?,
-            "delete_comment",
-            &request.fingerprint(),
-            Timestamp::now(),
-        )
-        .await?
-        .ok_or("no stored result")?;
-    let first = json!({ "cursor": stored.cursor });
-    let again = board.replay_stored(request, &actor, None, &first).await?;
-    assert!(again["replayed"] == true, "the read again is not a replay");
-    assert!(
-        holds_file(&local, SECRET).await?,
-        "the read again ran the erasure pass"
-    );
-    assert_eq!(board.store().pending_blob_erasures().await?.len(), 1);
-    Ok(())
-}
-
-/// R2-D04: a keyed mutation's ledger row expires, and another request with
-/// the same key replaces it, while the first request's replay is read
-/// again. The read again answers the read-first `unavailable`
-/// (`retryable: false`, `details.read_first`), not a key-reuse conflict.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_replay_read_again_after_its_key_is_reused_reads_first() -> TestResult {
-    const KEY: &str = "reused-key";
-    let temp = tempfile::tempdir()?;
-    let local = Arc::new(LocalBlobStore::open(temp.path().join("attachments")).await?);
-    let blobs: Arc<dyn BlobStore> = Arc::new(ControlledBlobStore::plain(local));
-    let (_board_home, board, actor, item) = Box::pin(setup(blobs)).await?;
-    let keyed = |body: &str| {
-        json!({
-            "method":"add_comment",
-            "params":{"item":item,"body":body},
-            "meta":{"idempotency_key":KEY}
-        })
-    };
-    let first = dispatch(&board, &actor, keyed("first")).await?;
-
-    // Past the retention, the writer prunes the row, and another request
-    // takes the key.
-    let later = Timestamp(
-        Timestamp::now()
-            .0
-            .saturating_add(board_core::limits::IDEMPOTENCY_KEY_RETENTION_MS)
-            .saturating_add(3_600_000),
-    );
-    let other = serde_json::from_value::<Request>(keyed("other"))?;
-    board
-        .store()
-        .add_comment(
-            &board_store::WriteCtx {
-                actor: actor.clone(),
-                now: later,
-                idempotency: Some(board_store::Idempotency {
-                    key: IdempotencyKey::parse(KEY)?,
-                    method: "add_comment".to_owned(),
-                    fingerprint: other.fingerprint(),
-                }),
-                surface: None,
-                client_session: None,
-            },
-            item,
-            board_core::CommentBody::parse("other")?,
-            board_core::CommentKind::Comment,
-            None,
-            board_core::input::Precondition::default(),
-        )
-        .await?;
-
-    let request = serde_json::from_value::<Request>(keyed("first"))?;
-    let again = board.replay_stored(request, &actor, None, &first).await;
-    assert!(
-        matches!(
-            &again,
-            Err(ApiError {
-                code: ErrorCode::Unavailable,
-                retryable: false,
-                message,
-                details: Some(details),
-            }) if message.contains("read the current state")
-                && details["read_first"] == true
-        ),
-        "a replaced row is not the read-first answer (ok: {})",
-        again.is_ok()
-    );
-    Ok(())
-}
-
-/// A cancelled collection or erase keeps the exclusive blob lock until its
-/// queued unlink finishes. An upload of the same digest waits for it, and its
-/// blob is kept.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn cancelled_collection_keeps_exclusive_lock_until_queued_unlink_finishes() -> TestResult {
-    async fn run_case(bytes: &'static [u8], use_erase_pass: bool) -> TestResult {
-        let temp = tempfile::tempdir()?;
-        let root = temp.path().join("attachments");
-        let local = Arc::new(LocalBlobStore::open(&root).await?);
-        let mut old_body = Cursor::new(bytes.to_vec());
-        let old_stage = local.stage(&mut old_body, 1024).await?;
-        let old_blob = local.publish(old_stage).await?;
-        let shard_dir = root.join("sha256").join(&old_blob.sha256[..2]);
-        let syncs_before = board_blob::directory_syncs(&shard_dir);
-
-        let admitted = Arc::new(Notify::new());
-        let admitted_hook: board_daemon::attachments::UploadHook = {
-            let admitted = Arc::clone(&admitted);
-            Arc::new(move || {
-                let admitted = Arc::clone(&admitted);
-                Box::pin(async move {
-                    admitted.notify_one();
-                })
-            })
-        };
-        let lock = BlobLock::default();
-        let blobs: Arc<dyn BlobStore> = Arc::clone(&local) as Arc<dyn BlobStore>;
-        let (_board_home, board, actor, item, _) = Box::pin(setup_with_lock(
-            blobs,
-            lock.clone(),
-            Some(admitted_hook),
-            None,
-        ))
-        .await?;
-        let service = Arc::clone(board.attachments().ok_or("attachments were not enabled")?);
-        local.write_store_id(board.store().store_id()).await?;
-        service.set_collection_grace_for_testing(Duration::ZERO);
-        if use_erase_pass {
-            board
-                .store()
-                .record_blob_erasure(old_blob.key.to_string())
-                .await?;
-        }
-
-        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
-        let (release_tx, release_rx) = std::sync::mpsc::channel();
-        board_blob::after_leaf_check(&old_blob.sha256, move || {
-            let _ = entered_tx.send(());
-            let _ = release_rx.recv();
-        });
-
-        let collector_service = Arc::clone(&service);
-        let collector = tokio::spawn(async move {
-            if use_erase_pass {
-                let _ = collector_service.erase_pending_blobs().await;
-            } else {
-                let _ = collector_service.collect_garbage().await;
-            }
-        });
-        let wait = Duration::from_secs(15);
-        timeout(wait, entered_rx)
-            .await
-            .map_err(|_| "timed out waiting for queued unlink")??;
-
-        // Cancel the collection/erase future while the blocking unlink is paused.
-        collector.abort();
-        let _ = collector.await;
-
-        // Directly verify the exclusive blob lock and shutdown drain stay blocked
-        // after cancellation until the queued unlink completes.
-        let lock_still_held =
-            futures::FutureExt::now_or_never(std::pin::pin!(lock.shared())).is_none();
-        let drain_still_blocked =
-            futures::FutureExt::now_or_never(std::pin::pin!(service.drain())).is_none();
-
-        let upload_service = Arc::clone(&service);
-        let upload_actor = actor.clone();
-        let upload_size = u64::try_from(bytes.len())?;
-        let mut upload = tokio::spawn(async move {
-            let mut body = Cursor::new(bytes.to_vec());
-            upload_service
-                .upload(
-                    upload_request(item, upload_size),
-                    &upload_actor,
-                    None,
-                    &mut body,
-                )
-                .await
-        });
-        timeout(wait, admitted.notified())
-            .await
-            .map_err(|_| "timed out waiting for upload admission")?;
-
-        // Release the paused unlink after the upload is admitted.
-        let finished_early = if lock_still_held {
-            tokio::task::yield_now().await;
-            None
-        } else {
-            Some(
-                timeout(wait, &mut upload)
-                    .await
-                    .map_err(|_| "timed out waiting for unguarded upload")???,
-            )
-        };
-        let _ = release_tx.send(());
-
-        let deadline = tokio::time::Instant::now() + wait;
-        while board_blob::directory_syncs(&shard_dir) <= syncs_before {
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "queued unlink did not complete"
-            );
-            sleep(Duration::from_millis(5)).await;
-        }
-
-        let uploaded = match finished_early {
-            Some(uploaded) => uploaded,
-            None => timeout(wait, upload)
-                .await
-                .map_err(|_| "timed out waiting for guarded upload")???,
-        };
-        assert_eq!(uploaded.attachment.size, upload_size);
-        let stat = local.stat(&old_blob.key).await.map_err(|error| {
-            format!("published blob did not survive cancelled unlink (use_erase_pass={use_erase_pass}): {error}")
-        })?;
-        assert_eq!(stat.size, upload_size);
-        assert!(
-            lock_still_held,
-            "exclusive blob lock was released while queued unlink was still running (use_erase_pass={use_erase_pass})"
-        );
-        assert!(
-            drain_still_blocked,
-            "attachment drain did not wait for queued unlink after cancellation (use_erase_pass={use_erase_pass})"
-        );
-        service.drain().await;
-        Ok(())
-    }
-
-    run_case(b"cancelled-collector-page-unlink-blob", false).await?;
-    run_case(b"cancelled-erase-pass-unlink-blob", true).await?;
-    Ok(())
-}
-
-/// Concurrency guard: shutdown drain waits for a spawned request-triggered
-/// erase even while paused prior to its first exclusive blob-lock poll.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn shutdown_drain_waits_for_spawned_erase_prior_to_lock_acquisition() -> TestResult {
-    const BYTES: &[u8] = b"spawned-erase-drain-pending-blob";
-    let temp = tempfile::tempdir()?;
-    let local = Arc::new(LocalBlobStore::open(temp.path().join("attachments")).await?);
-    let blobs: Arc<dyn BlobStore> = Arc::clone(&local) as Arc<dyn BlobStore>;
-    let (_board_home, board, actor, item) = Box::pin(setup(blobs)).await?;
-    let service = Arc::clone(board.attachments().ok_or("attachments were not enabled")?);
-    let comment = erase_case_comment(&board, &actor, item).await?;
-    erase_case_upload(&board, &actor, item, &comment, BYTES).await?;
-
-    let (entered, release) = board_daemon::test_support::hold_next_erase_start(&board);
-    let request = tokio::spawn({
-        let (board, actor) = (Arc::clone(&board), actor.clone());
-        async move {
-            dispatch(
-                &board,
-                &actor,
-                json!({"method":"delete_comment","params":{"comment":comment}}),
-            )
-            .await
-        }
-    });
-    let wait = Duration::from_secs(15);
-    timeout(wait, entered)
-        .await
-        .map_err(|_| "timed out waiting for spawned erase start")??;
-
-    // Detach the caller request while the spawned erase pauses prior to taking the lock.
-    request.abort();
-    let _ = request.await;
-
-    let drain_blocked_immediately =
-        futures::FutureExt::now_or_never(std::pin::pin!(service.drain())).is_none();
-    let drain = tokio::spawn({
-        let service = Arc::clone(&service);
-        async move {
-            service.drain().await;
-        }
-    });
-    tokio::task::yield_now().await;
-    let drain_stayed_pending = !drain.is_finished();
-
-    let _ = release.send(());
-    timeout(wait, drain)
-        .await
-        .map_err(|_| "timed out waiting for attachment drain")??;
-
-    assert!(
-        drain_blocked_immediately && drain_stayed_pending,
-        "shutdown drain returned while a spawned erase had not acquired the blob lock"
-    );
-    assert!(
-        !holds_file(&local, BYTES).await?,
-        "spawned erase did not remove the blob prior to drain completion"
-    );
-    assert!(
-        board.store().pending_blob_erasures().await?.is_empty(),
-        "pending blob erasure remained after drain completion"
-    );
-    Ok(())
-}
-
-/// Concurrency guard: once shutdown drain closes erase admission, a late
-/// delete with a pending erasure commits without starting a blob unlink and
-/// leaves its erasure record pending for the next daemon startup pass, and a
-/// late delete with no pending erasure of its own (a plain comment or a
-/// completed keyed replay) succeeds while that record is pending.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn late_delete_after_shutdown_drain_skips_unlink_and_keeps_erasure_pending() -> TestResult {
-    const BYTES: &[u8] = b"late-delete-after-shutdown-drain-blob";
-    const COMPLETED_BYTES: &[u8] = b"completed-before-shutdown-drain-blob";
-    const COMPLETED_KEY: &str = "late-delete-completed-replay";
-    let temp = tempfile::tempdir()?;
-    let local = Arc::new(LocalBlobStore::open(temp.path().join("attachments")).await?);
-    let blobs: Arc<dyn BlobStore> = Arc::clone(&local) as Arc<dyn BlobStore>;
-    let (_board_home, board, actor, item) = Box::pin(setup(blobs)).await?;
-    let service = Arc::clone(board.attachments().ok_or("attachments were not enabled")?);
-    let plain_comment = erase_case_comment(&board, &actor, item).await?;
-    let completed_comment = erase_case_comment(&board, &actor, item).await?;
-    erase_case_upload(&board, &actor, item, &completed_comment, COMPLETED_BYTES).await?;
-    let completed_request = json!({
-        "method": "delete_comment",
-        "params": {"comment": completed_comment},
-        "meta": {"idempotency_key": COMPLETED_KEY}
-    });
-    dispatch(&board, &actor, completed_request.clone()).await?;
-    assert!(
-        !holds_file(&local, COMPLETED_BYTES).await?,
-        "pre-drain keyed delete did not erase its blob"
-    );
-    let comment = erase_case_comment(&board, &actor, item).await?;
-    erase_case_upload(&board, &actor, item, &comment, BYTES).await?;
-
-    service.drain().await;
-
-    let answer = dispatch(
-        &board,
-        &actor,
-        json!({"method":"delete_comment","params":{"comment":comment}}),
-    )
-    .await;
-    assert!(
-        matches!(
-            &answer,
-            Err(ApiError {
-                code: ErrorCode::Unavailable,
-                retryable: true,
-                ..
-            })
-        ),
-        "late delete after drain must report pending erasure: {answer:?}"
-    );
-
-    let plain_answer = dispatch(
-        &board,
-        &actor,
-        json!({"method":"delete_comment","params":{"comment":plain_comment}}),
-    )
-    .await;
-    assert!(
-        plain_answer.is_ok(),
-        "late delete without attachments must succeed after drain while another erasure is pending: {plain_answer:?}"
-    );
-
-    let replay_answer = dispatch(&board, &actor, completed_request).await;
-    assert!(
-        replay_answer.is_ok(),
-        "keyed replay with finished erasure must succeed after drain while another erasure is pending: {replay_answer:?}"
-    );
-
-    assert!(
-        holds_file(&local, BYTES).await?,
-        "late delete after drain unlinked the blob"
-    );
-    assert_eq!(
-        board.store().pending_blob_erasures().await?.len(),
-        1,
-        "late delete after drain did not leave the erasure record pending"
-    );
     Ok(())
 }
