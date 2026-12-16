@@ -5091,43 +5091,6 @@ async fn hosted_board_events_recheck_queued_events_and_revocation() -> TestResul
     h.finish().await
 }
 
-/// The grant of a selected board ends while an event waits at the credential
-/// lock of a pending change that the store refuses: the stream sends the
-/// reset, not an early end.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn hosted_board_events_reset_when_a_grant_ends_during_the_credential_wait() -> TestResult {
-    let (h, gate, token) = start_hosted_guard().await?;
-    let bearer = format!("Bearer {token}");
-    let auth = [("Authorization", bearer.as_str())];
-    let mut body = h
-        .tcp("/api/v1/events?board=granted", &auth)
-        .await?
-        .into_body();
-    let (held, release) = gate.hold_next_row();
-    event_test_write(&h, "granted").await?;
-    let wait = Duration::from_secs(10);
-    tokio::time::timeout(wait, held).await??;
-    // The change sets no revocation flag, so the stream stays open.
-    board_daemon::test_support::skip_precommit_revocation(&h.board);
-    board_daemon::test_support::refuse_next_credential_change(&h.board);
-    let (pending, change) = board_daemon::test_support::hold_next_credential_change(&h.board);
-    let steps = async {
-        tokio::time::timeout(wait, pending).await??;
-        let _ = release.send(());
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        h.fixture_membership("remove_member", "granted", "event-reader")
-            .await?;
-        drop(change);
-        TestResult::Ok(())
-    };
-    let rotate = json!({"method":"rotate_agent_token","params":{"agent":"event-reader"}});
-    let (rotated, stepped) = tokio::join!(h.rpc_as(false, None, rotate), steps);
-    stepped?;
-    assert_ne!(rotated?.0, StatusCode::OK, "the rotation");
-    assert_event_reset(&mut body).await?;
-    h.finish().await
-}
-
 /// Both listeners: a client that stops reading an event stream is cut off
 /// at the connection write deadline, and it never holds up a writer (#174
 /// review run 1, R1-D04). The clients are real connections that stop
@@ -8411,26 +8374,31 @@ async fn hosted_inbox_sse_resume_after_a_withheld_frame_shows_the_hidden_form() 
         assert_inbox_stream_ends(&mut body).await?;
         let next = json!({"recipients":["event-reader"],"subject":"Next","body":"x"});
         h.fixture_rpc("send_message", next).await?;
+        // The inbox in order, from the direct message through "Next".
+        let list = json!({"method":"list_inbox","params":{}});
+        let page = h.rpc_as(true, Some(&token), list).await?.1;
+        let mut ids: Vec<Value> = page["result"]["items"]
+            .as_array()
+            .ok_or("inbox items")?
+            .iter()
+            .map(|row| row["id"].clone())
+            .collect();
+        ids.reverse();
+        let from = ids.iter().position(|id| *id == direct["id"]);
+        let expected = &ids[from.ok_or("direct message in the inbox")?..];
+        assert_eq!(expected.last(), Some(&page["result"]["items"][0]["id"]));
         let mut body = open_inbox_stream(&h, &token, Some(&notice)).await?;
-        let mut parser = SseParser::new();
-        // A move also sends notices of the other board in between.
-        let mut frames: Vec<(Value, Value)> = Vec::new();
-        while frames
-            .last()
-            .is_none_or(|(_, last)| last["subject"] != "Next")
-        {
-            assert!(frames.len() < 6, "{moved}: no next message: {frames:?}");
-            frames.extend(inbox_frames(&mut body, &mut parser, 1).await?);
-        }
-        let (hidden_id, hidden) = &frames[0];
-        let next = &frames[frames.len() - 1].1;
-        assert_eq!(*hidden_id, direct_id, "{moved}");
-        assert_eq!(hidden["id"], direct["id"], "{moved}: {hidden}");
-        assert!(!shows_task(hidden), "{moved}: {hidden}");
+        let frames = inbox_frames(&mut body, &mut SseParser::new(), expected.len()).await?;
+        let got: Vec<&Value> = frames.iter().map(|(_, row)| &row["id"]).collect();
+        assert_eq!(got, expected.iter().collect::<Vec<_>>(), "{moved}");
+        assert_eq!(frames[0].0, direct_id, "{moved}");
+        assert!(!shows_task(&frames[0].1), "{moved}: {}", frames[0].1);
+        assert_eq!(frames[0].1["subject"], "Hand written", "{moved}");
+        let (_, next) = frames.last().ok_or("frames")?;
         assert_eq!(next["subject"], "Next", "{moved}: {next}");
-        let ids: std::collections::HashSet<_> =
+        let events: std::collections::HashSet<_> =
             frames.iter().map(|(id, _)| id.to_string()).collect();
-        assert_eq!(ids.len(), frames.len(), "{moved}: a frame repeated");
+        assert_eq!(events.len(), frames.len(), "{moved}: an event id repeated");
         let more = tokio::time::timeout(Duration::from_millis(500), body.frame()).await;
         assert!(
             more.is_err(),

@@ -2938,107 +2938,36 @@ impl HttpState {
     }
 }
 
-/// The outcome of one pass of [`hosted_egress`].
-enum EgressPass {
-    /// The chunk is withheld.
-    Withheld,
-    /// The chunk leaves, or the reset in its place.
-    Release(Option<Cursor>),
-    /// A grant ended while the pass waited: read the grants again.
-    Again,
-}
-
 async fn hosted_egress(
     store: &dyn board_store::Store,
     hosted: &HostedSse,
     chunk: EgressChunk,
     gate: Option<&test_support::Hold>,
 ) -> Result<Option<EgressChunk>, ()> {
-    let deadline = release_deadline();
-    loop {
-        match hosted_egress_pass(store, hosted, &chunk, gate, deadline).await? {
-            EgressPass::Withheld => return Ok(None),
-            EgressPass::Release(None) => return Ok(Some(chunk)),
-            EgressPass::Release(Some(cursor)) => {
-                return Ok(Some(EgressChunk {
-                    generation: None,
-                    access: None,
-                    end: true,
-                    bytes: Bytes::from(sse::format_reset("snapshot_required", &cursor)),
-                }));
-            }
-            EgressPass::Again => {}
-        }
+    if hosted.visibility.is_some() {
+        hosted_inbox_egress(store, hosted, chunk, gate).await
+    } else {
+        hosted_board_egress(store, hosted, chunk, gate).await
     }
 }
 
-async fn hosted_egress_pass(
+/// The final check of an inbox stream chunk, a heartbeat too: one check with
+/// the stream watch, and a pending end of the access is waited for, within
+/// the deadline. Any answer but release ends the stream; the client resumes
+/// from its last cursor.
+async fn hosted_inbox_egress(
     store: &dyn board_store::Store,
     hosted: &HostedSse,
-    chunk: &EgressChunk,
+    chunk: EgressChunk,
     gate: Option<&test_support::Hold>,
-    deadline: tokio::time::Instant,
-) -> Result<EgressPass, ()> {
+) -> Result<Option<EgressChunk>, ()> {
     let auth = &hosted.auth;
-    let boards = chunk
-        .access
-        .as_ref()
-        .map_or(&[][..], |event| event.boards.as_slice());
-    let mut required = Vec::new();
-    if !chunk.end {
-        required.extend_from_slice(boards);
-        required.extend_from_slice(&hosted.selected);
-    }
-    let membership = if required.is_empty() {
-        None
-    } else {
-        Some(
-            store
-                .watch_visibility(VisibilityScope::grants(auth.agent.id, &required))
-                .await
-                .map_err(|_| ())?,
-        )
-    };
-    let granted = if required.is_empty() {
-        None
-    } else {
-        Some(
-            store
-                .board_memberships(auth.agent.id, &required)
-                .await
-                .map_err(|_| ())?,
-        )
-    };
+    let deadline = release_deadline();
     if let Some(gate) = gate {
         gate.row_held().await;
     }
-    let reset = match granted {
-        Some(granted) if !hosted.selected.iter().all(|board| granted.contains(board)) => {
-            Some(store.head().await.map_err(|_| ())?)
-        }
-        Some(granted) if !boards.iter().all(|board| granted.contains(board)) => {
-            if !chunk
-                .access
-                .as_ref()
-                .and_then(|event| event.reconcile)
-                .is_some_and(|board| granted.contains(&board))
-            {
-                return Ok(EgressPass::Withheld);
-            }
-            // The reset names a head read after the grant check, never
-            // the cursor of the withheld event.
-            Some(store.head().await.map_err(|_| ())?)
-        }
-        _ => None,
-    };
-    // The one final check of every chunk, a heartbeat too: a pending end of
-    // a watched access is waited for, within the deadline.
-    let watches: Vec<&board_store::ReadWatch> = membership
-        .iter()
-        .chain(&hosted.visibility)
-        .map(AsRef::as_ref)
-        .collect();
-    let open = watches.iter().all(|watch| watch.is_open());
+    let watches: Vec<&board_store::ReadWatch> =
+        hosted.visibility.iter().map(AsRef::as_ref).collect();
     let release = verify_before_release(
         store,
         (&watches, None),
@@ -3049,17 +2978,98 @@ async fn hosted_egress_pass(
         deadline,
     )
     .await;
-    match release {
-        ReleaseDecision::Allow(_handoff) => Ok(EgressPass::Release(reset)),
-        // A board stream reads its grants again when they end during the
-        // wait. Any other answer, and any answer on the inbox stream, ends
-        // the stream; the client resumes from its last cursor.
-        ReleaseDecision::VisibilityChanged
-            if open && hosted.visibility.is_none() && tokio::time::Instant::now() < deadline =>
+    let ReleaseDecision::Allow(_handoff) = release else {
+        return Err(());
+    };
+    Ok(Some(chunk))
+}
+
+async fn hosted_board_egress(
+    store: &dyn board_store::Store,
+    hosted: &HostedSse,
+    chunk: EgressChunk,
+    gate: Option<&test_support::Hold>,
+) -> Result<Option<EgressChunk>, ()> {
+    let auth = &hosted.auth;
+    let boards = chunk
+        .access
+        .as_ref()
+        .map_or(&[][..], |event| event.boards.as_slice());
+    let mut required = Vec::new();
+    if !chunk.end {
+        required.extend_from_slice(boards);
+        required.extend_from_slice(&hosted.selected);
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let membership = if required.is_empty() {
+            None
+        } else {
+            Some(
+                store
+                    .watch_visibility(VisibilityScope::grants(auth.agent.id, &required))
+                    .await
+                    .map_err(|_| ())?,
+            )
+        };
+        let reset = if required.is_empty() {
+            None
+        } else {
+            let granted = store
+                .board_memberships(auth.agent.id, &required)
+                .await
+                .map_err(|_| ())?;
+            if let Some(gate) = gate {
+                gate.row_held().await;
+            }
+            if !hosted.selected.iter().all(|board| granted.contains(board)) {
+                Some(store.head().await.map_err(|_| ())?)
+            } else if !boards.iter().all(|board| granted.contains(board)) {
+                if !chunk
+                    .access
+                    .as_ref()
+                    .and_then(|event| event.reconcile)
+                    .is_some_and(|board| granted.contains(&board))
+                {
+                    return Ok(None);
+                }
+                // The reset names a head read after the grant check, never
+                // the cursor of the withheld event.
+                Some(store.head().await.map_err(|_| ())?)
+            } else {
+                None
+            }
+        };
+        // A pending grant end is waited for; one that begins after this
+        // wait counts as an end.
+        if let Some(watch) = &membership
+            && watch.revoked().await
         {
-            Ok(EgressPass::Again)
+            return Err(());
         }
-        _ => Err(()),
+        if let Some(_decision) = auth.credential.try_decide() {
+            let (refused, pending) = mcp::credential_answers(auth);
+            return if refused.is_none()
+                && pending.is_none()
+                && membership.as_ref().is_none_or(|watch| watch.is_open())
+            {
+                Ok(Some(match reset {
+                    Some(cursor) => EgressChunk {
+                        generation: None,
+                        access: None,
+                        end: true,
+                        bytes: Bytes::from(sse::format_reset("snapshot_required", &cursor)),
+                    },
+                    None => chunk,
+                }))
+            } else {
+                Err(())
+            };
+        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() || auth.credential.decide(remaining).await.is_none() {
+            return Err(());
+        }
     }
 }
 
