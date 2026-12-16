@@ -989,6 +989,9 @@ enum ReplyKind {
     FirstRunReadMessages,
     /// A first-run write whose reply holds board data.
     FirstRunData(&'static str),
+    /// A first-run write's read-first error: released as
+    /// [`Self::FirstRunData`], never counted as a withheld reply.
+    FirstRunError,
     FirstRunNoData,
     /// The error of a scoped call, which can name protected state.
     ScopedError,
@@ -1226,12 +1229,14 @@ fn hosted_answer(release: ReleaseDecision<'_>, kind: ReplyKind) -> Result<Handof
         (D::Allow(decision), _) => return Ok(decision),
         (D::Refused(error), _) if refused(&error) => error,
         (_, K::FirstRunReadMessages) => board_daemon::board::first_run_messages_unreleased(),
-        (D::Redacted(_), K::FirstRunData(_)) => board_daemon::board::first_run_reply_withheld(),
-        (D::VisibilityChanged, K::FirstRunData(_)) => ApiError::read_first(
+        (D::Redacted(_), K::FirstRunData(_) | K::FirstRunError) => {
+            board_daemon::board::first_run_reply_withheld()
+        }
+        (D::VisibilityChanged, K::FirstRunData(_) | K::FirstRunError) => ApiError::read_first(
             "the change committed, but board access changed before the reply was sent; \
              read the current state, and do not send this request again as it is",
         ),
-        (D::Refused(_), K::FirstRunData(_)) => ApiError::read_first(
+        (D::Refused(_), K::FirstRunData(_) | K::FirstRunError) => ApiError::read_first(
             "the change committed, but the credential check was inconclusive; \
              read the current state, and do not send this request again as it is",
         ),
@@ -1244,10 +1249,12 @@ fn hosted_answer(release: ReleaseDecision<'_>, kind: ReplyKind) -> Result<Handof
             ApiError::snapshot_required("board access changed; read a new snapshot")
         }
         (D::Redacted(_), K::KeyedReplay) => board_daemon::board::stored_result_gone(),
-        (D::DeadlineExceeded, K::KeyedReplay | K::FirstRunData(_)) => ApiError::read_first(
-            "the change committed, but its reply was not released in time; \
-             read the current state, and do not send this request again as it is",
-        ),
+        (D::DeadlineExceeded, K::KeyedReplay | K::FirstRunData(_) | K::FirstRunError) => {
+            ApiError::read_first(
+                "the change committed, but its reply was not released in time; \
+                 read the current state, and do not send this request again as it is",
+            )
+        }
         (D::DeadlineExceeded, _) => ApiError::unavailable(
             "the reply was not released in time; send the request again",
             true,
@@ -1890,8 +1897,8 @@ async fn dispatch_checked(
         };
         // A first-run reply or error with no removable text: the
         // credential and a hosted watch decide, not the generation.
-        let released = || {
-            let mut last = check(ReplyKind::FirstRunData(method), None, LastCheck::Credential);
+        let released = |kind| {
+            let mut last = check(kind, None, LastCheck::Credential);
             if let LastCheck::Hosted { own, .. } = &mut last {
                 *own = note.seq();
             }
@@ -1917,7 +1924,7 @@ async fn dispatch_checked(
             // metadata holds no removable text: the credential and a hosted
             // watch decide, not the generation.
             Ok(reply) if mutates && placeholder_attachment_delete(&request.body, reply) => {
-                Some(released())
+                Some(released(ReplyKind::FirstRunData(method)))
             }
             Ok(_) if mutates && !first_run_unchecked(&request.body) => {
                 let kind = if matches!(request.body, RequestBody::ReadMessages(_)) {
@@ -1933,7 +1940,9 @@ async fn dispatch_checked(
             // A committed write whose answer it cannot establish answers
             // `read_first`, with no data. Hosted, the release keeps that
             // answer; in the default mode the error has no last check.
-            Err(error) if mutates && read_first(error) => hosted.then(released),
+            Err(error) if mutates && read_first(error) => {
+                hosted.then(|| released(ReplyKind::FirstRunError))
+            }
             // A first-run `read_messages` marked its messages read before its
             // scoping read failed: the reply keeps `reread_ids`.
             Err(error) if hosted && rereads_ids(&request.body, error) => {
