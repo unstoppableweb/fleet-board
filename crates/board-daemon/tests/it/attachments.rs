@@ -4725,3 +4725,142 @@ async fn a_failed_ledger_read_answers_read_first_after_the_erase() -> TestResult
     }
     Ok(())
 }
+
+/// Checks that `reply` names attachment `id` with the placeholder metadata.
+fn assert_deleted_file_metadata(reply: &Value, id: board_core::AttachmentId) {
+    let attachment = &reply["attachment"];
+    assert_eq!(attachment["id"], id.to_string());
+    assert_eq!(attachment["name"], "deleted-attachment");
+    assert_eq!(attachment["content_type"], "application/octet-stream");
+    assert_eq!(attachment["sha256"], "0".repeat(64));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_parent_delete_during_the_erase_wait_redacts_the_attachment_answer() -> TestResult {
+    const FILE: &[u8] = b"file removed before its parent";
+    for (keyed, on_comment) in [(false, false), (false, true), (true, false)] {
+        let temp = tempfile::tempdir()?;
+        let local = Arc::new(LocalBlobStore::open(temp.path().join("attachments")).await?);
+        let gate = Arc::new(Gate::default());
+        let armed = Arc::new(AtomicBool::new(false));
+        let hook = armed_hook(&gate, &armed);
+        let (_home, board, actor, item) =
+            Box::pin(setup_with(local.clone(), None, Some(hook))).await?;
+        let mut upload = upload_request(item, u64::try_from(FILE.len())?);
+        upload.name = "report.txt".into();
+        upload.content_type = Some("text/plain".into());
+        let parent = if on_comment {
+            let comment = erase_case_comment(&board, &actor, item).await?;
+            upload.comment = Some(comment.parse()?);
+            json!({"method":"delete_comment","params":{"comment":comment}})
+        } else {
+            json!({"method":"delete_item","params":{"item":item}})
+        };
+        let file = board
+            .attachments()
+            .ok_or("attachments were not enabled")?
+            .upload(upload, &actor, None, &mut Cursor::new(FILE.to_vec()))
+            .await?;
+        let id = file.attachment.id;
+        let mut remove = json!({"method":"delete_attachment","params":{"attachment":id}});
+        if keyed {
+            remove["meta"] = json!({"idempotency_key":"removed-file"});
+        }
+        let release = ReleaseGate(&gate);
+        armed.store(true, Ordering::Release);
+        let pending = tokio::spawn({
+            let (board, actor) = (Arc::clone(&board), actor.clone());
+            async move { dispatch(&board, &actor, remove).await }
+        });
+        timeout(Duration::from_secs(10), gate.entered.notified()).await?;
+        dispatch(&board, &actor, parent).await?;
+        drop(release);
+        let reply = timeout(Duration::from_secs(10), pending).await???;
+        assert_eq!(reply["replayed"], false);
+        assert_deleted_file_metadata(&reply, id);
+        assert!(!holds_file(&local, FILE).await?);
+    }
+
+    // A keyed replay after a failed erase, with the item deleted while the
+    // replay's erase waits.
+    let temp = tempfile::tempdir()?;
+    let local = Arc::new(LocalBlobStore::open(temp.path().join("attachments")).await?);
+    let gate = Arc::new(Gate::default());
+    let armed = Arc::new(AtomicBool::new(false));
+    let controlled = ControlledBlobStore {
+        delete_gate: Some(Arc::clone(&gate)),
+        delete_once: Some(Arc::clone(&armed)),
+        ..ControlledBlobStore::plain(Arc::clone(&local))
+    };
+    let failing = Arc::clone(&controlled.failing_deletes);
+    let (_home, board, actor, item) = Box::pin(setup(Arc::new(controlled))).await?;
+    let comment = erase_case_comment(&board, &actor, item).await?;
+    let file = erase_case_upload(&board, &actor, item, &comment, FILE).await?;
+    let id = file.attachment.id;
+    let remove = json!({
+        "method":"delete_attachment", "params":{"attachment":id},
+        "meta":{"idempotency_key":"removed-file"}
+    });
+    failing.store(1, Ordering::Release);
+    assert!(dispatch(&board, &actor, remove.clone()).await.is_err());
+    let release = ReleaseGate(&gate);
+    armed.store(true, Ordering::Release);
+    let pending = tokio::spawn({
+        let (board, actor) = (Arc::clone(&board), actor.clone());
+        async move { dispatch(&board, &actor, remove).await }
+    });
+    timeout(Duration::from_secs(10), gate.entered.notified()).await?;
+    let ctx = board_store::WriteCtx {
+        actor: actor.clone(),
+        now: Timestamp::now(),
+        idempotency: None,
+        surface: None,
+        client_session: None,
+    };
+    let precondition = board_core::input::Precondition::default();
+    board
+        .store()
+        .delete_item(&ctx, item, false, false, precondition)
+        .await?;
+    drop(release);
+    let reply = timeout(Duration::from_secs(10), pending).await???;
+    assert_eq!(reply["replayed"], true);
+    assert_deleted_file_metadata(&reply, id);
+    assert!(!holds_file(&local, FILE).await?);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_parent_read_answers_the_committed_delete_without_metadata() -> TestResult {
+    const FILE: &[u8] = b"file whose parent read fails";
+    let temp = tempfile::tempdir()?;
+    let local = Arc::new(LocalBlobStore::open(temp.path().join("attachments")).await?);
+    let blobs: Arc<dyn BlobStore> = Arc::clone(&local) as Arc<dyn BlobStore>;
+    let (_home, board, actor, item) = Box::pin(setup(Arc::clone(&blobs))).await?;
+    let comment = erase_case_comment(&board, &actor, item).await?;
+    let file = erase_case_upload(&board, &actor, item, &comment, FILE).await?;
+    let gate = super::retry::GateStore::around(Arc::clone(board.store())).fail_parent_read();
+    let raced = Board::new(Arc::new(gate), meta()).with_attachments(
+        blobs,
+        BlobLock::default(),
+        AttachmentLimits::new(1024 * 1024, 4 * 1024 * 1024)?,
+    );
+    let id = file.attachment.id;
+    let request = json!({"method":"delete_attachment","params":{"attachment":id}});
+    let error = dispatch(&raced, &actor, request)
+        .await
+        .err()
+        .ok_or("a failed parent read did not fail the answer")?;
+    assert_eq!(error.code, ErrorCode::Unavailable);
+    assert!(!error.retryable);
+    assert!(
+        error.message.starts_with("the attachment is deleted"),
+        "{}",
+        error.message
+    );
+    assert_eq!(error.details, None);
+    assert!(!error.message.contains("same.bin"));
+    assert!(board.store().get_attachment(id).await.is_err());
+    assert!(!holds_file(&local, FILE).await?);
+    Ok(())
+}

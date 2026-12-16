@@ -671,7 +671,7 @@ pub(crate) fn remove_comment_attachments(
             Some(attachment.item_id),
             EventBody::AttachmentRemoved {
                 item: item.card.clone(),
-                attachment: redacted_attachment(attachment)?,
+                attachment: redacted_attachment(attachment),
             },
         )?;
     }
@@ -680,27 +680,19 @@ pub(crate) fn remove_comment_attachments(
     record_unused_erasures(mutation, &keys, &[comment.to_string().as_str()])?;
     // The removal events and the delete's own stored result keep only the
     // safe metadata: never the name, the declared type or the hash.
-    removed.iter().map(redacted_attachment).collect()
+    Ok(removed.iter().map(redacted_attachment).collect())
 }
 
-/// The name a removed comment attachment shows in events and stored
-/// results after a comment delete.
-pub(crate) const DELETED_ATTACHMENT_NAME: &str = "deleted-attachment";
-/// The declared type and the hash that replace a removed attachment's.
-pub(crate) const DELETED_ATTACHMENT_TYPE: &str = "application/octet-stream";
-pub(crate) const DELETED_ATTACHMENT_SHA256: &str =
-    "0000000000000000000000000000000000000000000000000000000000000000";
+pub(crate) use board_core::attachment::{
+    DELETED_ATTACHMENT_NAME, DELETED_ATTACHMENT_SHA256, DELETED_ATTACHMENT_TYPE,
+};
 
-/// A removed comment attachment with the metadata that the user chose or
-/// that comes from the file (name, declared type, hash) replaced; id,
-/// board, item, comment, size, uploader and time stay.
-fn redacted_attachment(attachment: &Attachment) -> Result<Attachment> {
-    Ok(Attachment {
-        name: AttachmentName::sanitize(DELETED_ATTACHMENT_NAME),
-        content_type: ContentType::parse(DELETED_ATTACHMENT_TYPE).map_err(db::invalid)?,
-        sha256: Sha256Hex::parse(DELETED_ATTACHMENT_SHA256).map_err(db::invalid)?,
-        ..attachment.clone()
-    })
+/// A removed comment attachment with the placeholder metadata
+/// ([`Attachment::redact_file_metadata`]).
+fn redacted_attachment(attachment: &Attachment) -> Attachment {
+    let mut attachment = attachment.clone();
+    attachment.redact_file_metadata();
+    attachment
 }
 
 pub(crate) fn subtract_item_quota(

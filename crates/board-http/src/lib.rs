@@ -1740,6 +1740,22 @@ async fn dispatch_rpc(
     response
 }
 
+/// Whether `reply` is a first-run attachment delete's answer with the
+/// placeholder metadata, which holds no removable text.
+fn placeholder_attachment_delete(body: &RequestBody, reply: &serde_json::Value) -> bool {
+    if !matches!(body, RequestBody::DeleteAttachment(_)) {
+        return false;
+    }
+    let Ok(deleted) =
+        serde_json::from_value::<board_protocol::rpc::AttachmentDeleted>(reply.clone())
+    else {
+        return false;
+    };
+    let mut placeholder = deleted.attachment.clone();
+    placeholder.redact_file_metadata();
+    !deleted.replayed && placeholder == deleted.attachment
+}
+
 async fn dispatch_checked(
     board: &Board,
     identity: &Identity,
@@ -1857,6 +1873,16 @@ async fn dispatch_checked(
                 Some(generation),
                 LastCheck::Reply(generation),
             )),
+            // A first-run attachment delete that answers the placeholder
+            // metadata holds no removable text: the credential and a hosted
+            // watch decide, not the generation.
+            Ok(reply) if mutates && placeholder_attachment_delete(&request.body, reply) => {
+                let mut last = check(ReplyKind::FirstRunData(method), None, LastCheck::Credential);
+                if let LastCheck::Hosted { own, .. } = &mut last {
+                    *own = note.seq();
+                }
+                Some(last)
+            }
             Ok(_) if mutates && !first_run_unchecked(&request.body) => {
                 let kind = if matches!(request.body, RequestBody::ReadMessages(_)) {
                     ReplyKind::FirstRunReadMessages

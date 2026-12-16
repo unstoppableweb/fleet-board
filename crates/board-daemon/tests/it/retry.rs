@@ -51,6 +51,8 @@ pub(super) struct LedgerGate {
     /// Fails the lookup with this number (0 is the first) once.
     fail: Option<usize>,
     failed: AtomicBool,
+    /// Fails the next attachment parent read once.
+    fail_parent: AtomicBool,
 }
 
 impl GateStore {
@@ -81,6 +83,12 @@ impl GateStore {
     /// Fails idempotency lookup `number` (0 is the first) once.
     pub(super) fn fail_lookup(mut self, number: usize) -> Self {
         self.ledger.fail = Some(number);
+        self
+    }
+
+    /// Fails the next attachment parent read once.
+    pub(super) fn fail_parent_read(self) -> Self {
+        self.ledger.fail_parent.store(true, Ordering::Release);
         self
     }
 }
@@ -1141,6 +1149,11 @@ impl Store for GateStore {
         item: board_core::ItemId,
         comment: Option<board_core::CommentId>,
     ) -> Result<bool, StoreError> {
+        if self.ledger.fail_parent.swap(false, Ordering::AcqRel) {
+            return Err(StoreError::Unavailable(
+                "scripted parent read failure".to_owned(),
+            ));
+        }
         self.inner.attachment_parent_deleted(item, comment).await
     }
     async fn attachment_admission(

@@ -4830,8 +4830,32 @@ impl Board {
                     attachments.note_released(written.value.value.size);
                 }
                 let written = self.delete_answer(ctx, written, erased).await?;
+                let mut attachment = written.value;
+                // An unkeyed delete has no ledger row that a parent delete
+                // rewrites: it reads the parent after the erase.
+                if ctx.idempotency.is_none() {
+                    let parent = self
+                        .store
+                        .attachment_parent_deleted(attachment.item_id, attachment.comment_id)
+                        .await;
+                    match parent {
+                        Ok(false) => {}
+                        Ok(true) => attachment.redact_file_metadata(),
+                        Err(error) => {
+                            tracing::warn!(
+                                error_class = store_error_class(&error),
+                                "attachment.delete.parent_read_failed"
+                            );
+                            return Err(ApiError::unavailable(
+                                "the attachment is deleted, but its answer could not be \
+                                 checked; do not send the delete again",
+                                false,
+                            ));
+                        }
+                    }
+                }
                 value(&AttachmentDeleted {
-                    attachment: written.value,
+                    attachment,
                     cursor: written.cursor,
                     replayed: written.replayed,
                 })

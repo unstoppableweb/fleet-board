@@ -21545,3 +21545,69 @@ fn the_unread_summary_limit_compares_full_precision() {
         "a line a full second after the last one"
     );
 }
+
+/// Uploads a file to a comment on a new item. Returns the item and the
+/// attachment id.
+async fn placeholder_case(h: &Harness, slug: &str) -> TestResult<(String, String)> {
+    let item = create_item(h, slug).await?;
+    let comment = add_comment(h, &item, "with a file").await?;
+    let bytes = Bytes::from_static(b"report bytes");
+    let id = upload_to_comment(h, &item, &comment, "report.txt", bytes).await?;
+    Ok((item, id))
+}
+
+/// A first-run attachment delete whose item is deleted between its commit
+/// and its answer answers the placeholder metadata, which holds no
+/// removable text: the reply goes out. A reply with the original
+/// metadata, held in the request guard while the item is deleted, is
+/// withheld.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_parent_delete_releases_the_placeholder_reply_of_an_attachment_delete() -> TestResult {
+    for keyed in [false, true] {
+        let (h, _gate) = start_reply_gated(1024).await?;
+        let (item, id) = placeholder_case(&h, "placeholder").await?;
+        let mut remove = json!({"method":"delete_attachment","params":{"attachment":id}});
+        if keyed {
+            remove["meta"] = json!({"idempotency_key":"placeholder-reply"});
+        }
+        let (reached, release) = board_daemon::test_support::hold_next_erase_start(&h.board);
+        let parent = json!({"method":"delete_item","params":{"item":item}});
+        let step = async {
+            tokio::time::timeout(Duration::from_secs(10), reached).await??;
+            let (status, _) = h.rpc(parent).await?;
+            assert_eq!(status, StatusCode::OK, "delete_item failed");
+            let _ = release.send(());
+            TestResult::Ok(())
+        };
+        let (reply, step) = tokio::join!(h.rpc(remove), step);
+        step?;
+        let (status, reply) = reply?;
+        assert_eq!(status, StatusCode::OK, "keyed {keyed}: {reply}");
+        assert_eq!(reply["result"]["replayed"], false);
+        let attachment = &reply["result"]["attachment"];
+        assert_eq!(attachment["id"], id.as_str());
+        assert_eq!(attachment["name"], "deleted-attachment");
+        assert_eq!(attachment["content_type"], "application/octet-stream");
+        assert_eq!(attachment["sha256"], "0".repeat(64));
+        h.finish().await?;
+    }
+
+    let (h, gate) = start_reply_gated(1024).await?;
+    let (item, id) = placeholder_case(&h, "original").await?;
+    let (held, release) = gate.hold_next_guard();
+    let remove = json!({"method":"delete_attachment","params":{"attachment":id}});
+    let parent = json!({"method":"delete_item","params":{"item":item}});
+    let step = async {
+        tokio::time::timeout(Duration::from_secs(10), held).await??;
+        let (status, _) = h.rpc(parent).await?;
+        assert_eq!(status, StatusCode::OK, "delete_item failed");
+        let _ = release.send(());
+        TestResult::Ok(())
+    };
+    let (reply, step) = tokio::join!(h.rpc(remove), step);
+    step?;
+    let (status, reply) = reply?;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{reply}");
+    assert_eq!(reply["error"]["details"]["read_first"], true);
+    h.finish().await
+}
