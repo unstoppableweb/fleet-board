@@ -857,6 +857,20 @@ pub async fn activity_paging_filters_and_scope_contract(store: Arc<dyn Store>) -
         .await?;
     assert!(page.next.is_some());
     let resume = page_request(1, page.next);
+    let mut local = across.clone();
+    local.filters.viewer = Some(member);
+    assert!(matches!(
+        store.activity(local.clone(), resume.clone()).await,
+        Err(StoreError::SnapshotRequired)
+    ));
+    let local_page = store.activity(local, page_request(1, None)).await?;
+    assert!(local_page.next.is_some());
+    assert!(matches!(
+        store
+            .activity(across.clone(), page_request(1, local_page.next))
+            .await,
+        Err(StoreError::SnapshotRequired)
+    ));
     let mut changed = across.clone();
     changed.filters.viewer = Some(member);
     assert!(matches!(
@@ -990,6 +1004,33 @@ pub async fn activity_paging_filters_and_scope_contract(store: Arc<dyn Store>) -
             .iter()
             .all(|event| event.item == Some(second.id))
     );
+    let mut projects = Vec::new();
+    let writer = context(store.as_ref(), 70).await?;
+    for title in ["Source", "Destination"] {
+        let created = store
+            .create_item(&writer, project_input(board.board.id, title)?, None)
+            .await?;
+        let id = project_id(created.value.item.id)?;
+        projects.push(id);
+        let change = ItemPatch {
+            project: Some(Some(id)),
+            ..ItemPatch::default()
+        };
+        store
+            .update_item(&writer, first.id, change, Precondition::default())
+            .await?;
+    }
+    let mut edits = query(ActivityScope::AllBoards, vec![ActivityKind::Edits], None);
+    edits.filters.source = writer.actor.id();
+    edits.filters.boards = Some(vec![board.board.id]);
+    for count in [2, 1] {
+        projects.truncate(count);
+        edits.filters.projects = Some(projects.clone());
+        let moves = collect_activity(store.as_ref(), edits.clone(), 1).await?;
+        assert_eq!(moves.len(), 2);
+        assert!(moves.iter().all(|event| event.item == Some(first.id)));
+        assert!(moves[0].seq > moves[1].seq);
+    }
     Ok(())
 }
 
