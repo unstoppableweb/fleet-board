@@ -4605,13 +4605,6 @@ One database file `$BOARD_HOME/board.db`.
   rotate any secret that a deleted comment held even so. The same holds for
   every older `board.db.pre-<N>.bak` and for `board backup` output.
 
-  The step also refuses while `meta.vacuum_pending` exists. Start the
-  daemon again to finish compaction. The store tries when it opens.
-  If it cannot finish then, the writer tries again when idle. The store removes the
-  marker only after `VACUUM` and a verified WAL truncate. Do not remove
-  the marker by hand. Wait for the store to remove it. Then stop the
-  daemon and run the downgrade from the current schema version.
-
   Stop the daemon and every agent that can start it, in the launchd order
   above. To return to the schema-37 binary, run 44 → 43, 43 → 42, 42 → 41,
   41 → 40, 40 → 39 and 39 → 38 (above), then 38 → 37. For an older
@@ -4625,12 +4618,8 @@ One database file `$BOARD_HOME/board.db`.
   PRAGMA foreign_keys=ON;
   PRAGMA ignore_check_constraints=OFF;
   BEGIN IMMEDIATE;
-  CREATE TEMP TABLE downgrade_guard (
-    compacted INTEGER NOT NULL
-      CONSTRAINT "Compaction is not complete. Finish it and retry." CHECK(compacted=1),
-    safe INTEGER NOT NULL CHECK(safe=1));
+  CREATE TEMP TABLE downgrade_guard (safe INTEGER NOT NULL CHECK(safe=1));
   INSERT INTO downgrade_guard SELECT
-    NOT EXISTS (SELECT 1 FROM meta WHERE key='vacuum_pending'),
     (SELECT user_version FROM pragma_user_version)=38
     AND NOT EXISTS (
       SELECT 1 FROM events WHERE redacted=1

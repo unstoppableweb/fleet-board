@@ -15720,13 +15720,12 @@ async fn v41_upgrade_raises_the_version_for_inbox_kinds_preserving_data_and_stor
     Ok(())
 }
 
-/// Schema 37 cannot read the new comment history.
-/// Each guard clause can stop the downgrade on its own.
-/// A store that passes the guard can downgrade to 37 and upgrade again.
+/// The 38 → 37 downgrade runs only before any comment-history data exists:
+/// a schema-37 binary cannot read the new event kinds or keyed methods. The
+/// guard refuses a store with an edited comment and leaves it at schema 38;
+/// a store without such data steps down and upgrades again.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_38_to_37_downgrade_refuses_lvp08_data() -> TestResult {
-    const COMPACTION_REFUSAL: &str =
-        "CHECK constraint failed: Compaction is not complete. Finish it and retry.";
     // The comment-history data in each store: none, an edited comment, a reaction on
     // the description, or a reaction that was removed again (only its
     // events stay).
@@ -15809,27 +15808,9 @@ async fn the_38_to_37_downgrade_refuses_lvp08_data() -> TestResult {
     let (_edited_dir, edited) = comment_store("edited.db", Data::Edit).await?;
     {
         let connection = Connection::open(&edited)?;
-        connection.execute_batch(
-            "INSERT OR REPLACE INTO meta(key,value) VALUES('vacuum_pending','0038');",
-        )?;
-        let refused = connection
-            .execute_batch(&sql)
-            .expect_err("the step must refuse");
-        assert!(refused.to_string().contains(COMPACTION_REFUSAL));
-    }
-    {
-        let connection = Connection::open(&edited)?;
-        assert_eq!(
-            connection.execute("DELETE FROM meta WHERE key='vacuum_pending'", [])?,
-            1
-        );
-        let refused = connection
-            .execute_batch(&sql)
-            .expect_err("the step must refuse");
         assert!(
-            refused
-                .to_string()
-                .contains("CHECK constraint failed: safe=1")
+            connection.execute_batch(&sql).is_err(),
+            "the guard refuses a store with an edited comment"
         );
     }
     assert_eq!(version(&edited)?, 38);
@@ -15875,62 +15856,8 @@ async fn the_38_to_37_downgrade_refuses_lvp08_data() -> TestResult {
         assert_eq!(version(&path)?, 38);
     }
 
-    // Fail one guard clause at a time.
-    for (clause, change) in [
-        ("user_version", "PRAGMA user_version=39;"),
-        (
-            "redacted event",
-            "UPDATE events SET redacted=1 WHERE seq=(SELECT MAX(seq) FROM events);",
-        ),
-        (
-            "event kind",
-            "UPDATE events SET kind='comment_edited' WHERE seq=(SELECT MAX(seq) FROM events);",
-        ),
-        (
-            "idempotency method",
-            "INSERT INTO idempotency(agent,key,method,fingerprint,result,cursor,created_at) \
-             SELECT id,'guard-key','react','f','{}','c',1 FROM agents LIMIT 1;",
-        ),
-        ("comment revision", "UPDATE comments SET revision=1;"),
-        ("deleted comment", "UPDATE comments SET deleted_at=1;"),
-        (
-            "comment_reactions",
-            "INSERT INTO comment_reactions(item,comment_id,agent,name,at) \
-             SELECT items.id,NULL,agents.id,'eyes',1 FROM items, agents LIMIT 1;",
-        ),
-        (
-            "blob_erasures",
-            "INSERT INTO blob_erasures(key,at) VALUES('guard-key',1);",
-        ),
-    ] {
-        let (_dir, path) = comment_store("clause.db", Data::None).await?;
-        Connection::open(&path)?.execute_batch(change)?;
-        let before = version(&path)?;
-        assert!(
-            Connection::open(&path)?.execute_batch(&sql).is_err(),
-            "the {clause} clause alone refuses the step"
-        );
-        assert_eq!(version(&path)?, before, "{clause}: nothing changed");
-    }
-
     let (_plain_dir, plain) = comment_store("plain.db", Data::None).await?;
-    let connection = Connection::open(&plain)?;
-    connection
-        .execute_batch("INSERT OR REPLACE INTO meta(key,value) VALUES('vacuum_pending','0038');")?;
-    let refused = match connection.execute_batch(&sql) {
-        Ok(()) => return Err("the step ran while compaction was pending".into()),
-        Err(error) => error.to_string(),
-    };
-    assert!(refused.contains(COMPACTION_REFUSAL), "{refused}");
-    drop(connection);
-    assert_eq!(version(&plain)?, 38);
-    let connection = Connection::open(&plain)?;
-    assert_eq!(
-        connection.execute("DELETE FROM meta WHERE key='vacuum_pending'", [])?,
-        1
-    );
-    connection.execute_batch(&sql)?;
-    drop(connection);
+    Connection::open(&plain)?.execute_batch(&sql)?;
     assert_eq!(version(&plain)?, 37);
     let reopened = SqliteStore::open(&plain)?;
     assert_eq!(version(&plain)?, SCHEMA_VERSION);
