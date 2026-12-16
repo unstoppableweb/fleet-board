@@ -312,7 +312,9 @@ messages and enforces ownership.
   `board` and `about` filters and the page keys read the stored message, and
   a page keeps every row it matched. The SQLite scoping read has its own
   5 s time budget, not the `query_items` page budget, and an exhausted budget
-  is the retryable `unavailable` (`details.reason` `query_budget`). A matched
+  is the retryable `unavailable` (`details.reason` `query_budget`). It takes
+  a `query_items` permit, so behind slow pages it can wait and then fail with
+  `details.reason` `query_busy`. A matched
   inbox wait scopes its message within the reply deadline. A local daemon
   gives messages as stored. The PostgreSQL store refuses a hosted inbox
   read. A hosted delivery names an item, and a fleet mention

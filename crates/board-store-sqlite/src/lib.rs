@@ -47,7 +47,8 @@ const READERS: usize = 5;
 
 /// The read connections that budgeted pages (`query_items`) can hold at one
 /// time. The other connections stay free for the other reads: the board
-/// view, `get_item` and the inbox always get a connection.
+/// view, `get_item` and the inbox always get a connection. The hosted inbox
+/// scoping read (`scope_inbox_items`) takes one of these permits.
 const QUERY_READERS: usize = 2;
 
 /// The read connections that `stats` reads can hold at one time. They never
