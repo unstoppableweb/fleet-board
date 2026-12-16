@@ -20870,6 +20870,65 @@ async fn keyed_replay_of_a_removed_result_is_read_first_during_a_credential_chan
     finish_shared(h).await
 }
 
+/// A keyed `create_item` replay in the default mode (not hosted): a delete
+/// of the item commits while the reply waits after the dispatch, the read
+/// again of its ledger row fails, and a credential change of the caller is
+/// pending at the reply's last check. The answer is the read-first
+/// `unavailable` (`retryable: false`, `details.read_first`), which comes
+/// before the retryable pending-change answer, and the mutation does not
+/// run again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_read_first_error_comes_before_a_pending_credential_change() -> TestResult {
+    let (h, gate) = start_mcp_held(Duration::from_secs(10)).await?;
+    let (status, _) = h
+        .rpc(json!({"method":"create_board","params":{"slug":"read-first-pending"}}))
+        .await?;
+    assert_eq!(status, StatusCode::OK, "create_board failed");
+    let keyed = json!({
+        "method":"create_item",
+        "params":{"board":"read-first-pending","kind":"task","title":"keyed","key":"read-first"}
+    });
+    let (status, first) = h.rpc(keyed.clone()).await?;
+    assert_eq!(status, StatusCode::OK, "create_item failed");
+    let item = first["result"]["item"]["id"]
+        .as_str()
+        .ok_or("missing item id")?
+        .to_owned();
+    // The replay waits after its dispatch; the delete commits, the read
+    // again of the ledger row fails, and a credential change of the caller
+    // starts and stays pending.
+    board_daemon::test_support::fail_next_ledger_read(&h.board);
+    let (held, release) = gate.hold_next_dispatched();
+    let replay = {
+        let h = Arc::clone(&h);
+        tokio::spawn(async move { h.rpc(keyed).await })
+    };
+    tokio::time::timeout(Duration::from_secs(10), held).await??;
+    let (status, _) = h
+        .rpc(json!({"method":"delete_item","params":{"item":item,"cascade":false}}))
+        .await?;
+    assert_eq!(status, StatusCode::OK, "delete_item failed");
+    let (rotate, release_change) = pending_change(&h, true).await?;
+    release
+        .send(())
+        .map_err(|()| "the replay stopped waiting")?;
+    let (status, reply) = tokio::time::timeout(Duration::from_secs(30), replay).await???;
+    assert!(
+        is_read_first(status, &reply),
+        "the replay during the change: status {status}, error {}, retryable {}, read_first {}",
+        reply["error"]["code"],
+        reply["error"]["retryable"],
+        reply["error"]["details"]["read_first"]
+    );
+    refused_change(rotate, release_change).await?;
+    assert_eq!(
+        task_count(&h, "read-first-pending").await?,
+        0,
+        "the mutation ran again"
+    );
+    finish_shared(h).await
+}
+
 /// A keyed `/mcp` `board_item_create` replay whose stored result a delete
 /// removed while the request guard holds it, with a credential change of
 /// the caller pending at the reply's last check: the answer is the

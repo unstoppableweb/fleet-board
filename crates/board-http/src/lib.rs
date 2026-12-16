@@ -1931,8 +1931,9 @@ async fn dispatch_checked(
                 hosted.then(|| check(ReplyKind::FirstRunNoData, None, LastCheck::Credential))
             }
             // A committed write whose answer it cannot establish answers
-            // `read_first`, with no data: the release keeps that answer.
-            Err(error) if mutates && read_first(error) => Some(released()),
+            // `read_first`, with no data. Hosted, the release keeps that
+            // answer; in the default mode the error has no last check.
+            Err(error) if mutates && read_first(error) => hosted.then(released),
             // A first-run `read_messages` marked its messages read before its
             // scoping read failed: the reply keeps `reread_ids`.
             Err(error) if hosted && rereads_ids(&request.body, error) => {
