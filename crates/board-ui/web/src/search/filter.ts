@@ -17,12 +17,15 @@ interface Entry {
   matched: boolean;
 }
 
-const cards = new WeakMap<ItemCard, Entry>();
+let cards = new WeakMap<ItemCard, Entry>();
 
 /** The filter for a query; null when it is blank. */
 export function cardFilter(query: string): CardFilter | null {
   const prepared = prepare(query);
-  if (prepared === null) return null;
+  if (prepared === null) {
+    cards = new WeakMap();
+    return null;
+  }
   return (card, slug, labelName) => {
     let entry = cards.get(card);
     if (!entry || entry.version !== card.version || entry.slug !== slug ||
