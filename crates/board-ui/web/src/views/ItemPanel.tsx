@@ -57,7 +57,6 @@ import { allowsBoardSelfJoin, allowsBoardSelfJoinAfterRefusal, boardMembershipGu
 import "./panelStyles";
 import "../styles/properties.css";
 import { withStyles } from "../lazyStyles";
-import { ConfirmDialog } from "../ui/ConfirmDialog";
 import { HiddenDialog } from "../ui/layers";
 import { keyLabel, registerShortcut } from "../ui/shortcuts";
 import { dueLabel, dueMark, todaySignal } from "../due";
@@ -1074,6 +1073,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
 
 /** "Move to board…" (phase 17), its own chunk: loaded the first time the dialog opens. */
 const LazyMoveBoardDialog = lazyPanel(() => import("./MoveBoardDialog").then((m) => m.default), "the move dialog");
+const ConfirmDialog = lazyPanel(() => import("../ui/ConfirmDialog").then((module) => module.ConfirmDialog), "the confirmation dialog");
 
 type Write = (what: string, busy: (value: boolean) => void, run: () => Promise<unknown>) => Promise<boolean>;
 
@@ -1779,6 +1779,15 @@ function Fields(p: { lead?: () => boolean; card: ItemCard; props: ItemPanelProps
  * closing the panel, and focus returns to the Owner field.
  */
 function StealConfirm(p: { ask: StealAsk & { to: string | null }; answer: (yes: boolean) => void }): JSX.Element {
+  const cancelPending = (event: KeyboardEvent): void => {
+    if (event.key !== "Escape" || event.defaultPrevented) return;
+    if (event.target instanceof Element && event.target.closest("[role=alertdialog]")) return;
+    event.preventDefault();
+    event.stopPropagation();
+    p.answer(false);
+  };
+  document.addEventListener("keydown", cancelPending, true);
+  onCleanup(() => document.removeEventListener("keydown", cancelPending, true));
   return (
     <ConfirmDialog
       open
