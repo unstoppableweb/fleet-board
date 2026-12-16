@@ -3602,6 +3602,10 @@ impl SqliteStore {
 
 #[async_trait]
 impl Store for SqliteStore {
+    fn supports_activity_filters(&self) -> bool {
+        true
+    }
+
     fn admin_grants_only(&self) -> bool {
         self.admin_grants_only.load(Ordering::Relaxed)
     }

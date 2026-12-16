@@ -41,6 +41,10 @@ use super::{
 
 #[async_trait]
 impl Store for PgStore {
+    fn supports_activity_filters(&self) -> bool {
+        true
+    }
+
     #[rustfmt::skip]    fn store_id(&self) -> StoreId { self.store_id }
     #[rustfmt::skip]    fn feed(&self) -> EventFeed { EventFeed::new(self.feed.subscribe()) }
     /// Empty until the inbox is in this backend.

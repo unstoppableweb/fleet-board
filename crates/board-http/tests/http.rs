@@ -2281,6 +2281,135 @@ async fn hosted_board_events_partial_move_resets_live_and_replay() -> TestResult
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_activity_filters_follow_membership() -> TestResult {
+    let harness = Harness::start_gated(None, None, "127.0.0.1:0", McpMode::Off, None, true).await?;
+    let reader = event_test_boards(&harness, &["granted", "hidden"]).await?;
+    let granted = harness
+        .board
+        .store()
+        .resolve_board(&"granted".parse()?)
+        .await?;
+    let (peer, _) = harness.fixture_agent("activity-peer").await?;
+    harness
+        .fixture_membership("add_member", "hidden", &peer)
+        .await?;
+    for slug in ["granted", "hidden"] {
+        harness
+            .fixture_ok(
+                None,
+                json!({"method":"create_item","params":{
+                    "board":slug,"kind":"project","title":"Project"
+                }}),
+            )
+            .await?;
+        harness
+            .fixture_ok(
+                None,
+                json!({"method":"create_item","params":{
+                    "board":slug,"kind":"task","title":"Task","project":format!("{slug}#1")
+                }}),
+            )
+            .await?;
+    }
+    let own = harness
+        .fixture_ok(
+            Some(&reader),
+            json!({"method":"create_item","params":{
+                "board":"granted","kind":"task","title":"Reader task"
+            }}),
+        )
+        .await?;
+    let own_id = fixture_id(&own, "item")?;
+    let read = |params| {
+        harness.rpc_as(
+            true,
+            Some(&reader),
+            json!({"method":"activity","params":params}),
+        )
+    };
+    for params in [
+        json!({"all_boards":true}),
+        json!({"all_boards":true,"boards":["granted"]}),
+        json!({"all_boards":true,"projects":["granted#1"]}),
+        json!({"all_boards":true,"source":"test-agent"}),
+        json!({"all_boards":true,"source":"me"}),
+        json!({"all_boards":true,"source":"test-agent","boards":["granted"],"projects":["granted#1"]}),
+    ] {
+        let (status, reply) = read(params.clone()).await?;
+        assert_eq!(status, StatusCode::OK, "activity accepts member filters");
+        let items = reply["result"]["items"]
+            .as_array()
+            .ok_or("activity items")?;
+        assert_ne!(items.len(), 0);
+        assert!(items.iter().all(|event| event["board"] == json!(granted)));
+        if params["source"] == "me" {
+            assert!(
+                items
+                    .iter()
+                    .all(|event| event["actor_name"] == "event-reader")
+            );
+            assert!(items.iter().any(|event| event["item"] == own_id));
+        } else if params["source"].is_string() || params["projects"].is_array() {
+            assert!(items.iter().all(|event| event["item"] != own_id));
+        }
+    }
+    for (field, first, second) in [
+        ("boards", json!(["hidden"]), json!(["missing"])),
+        ("projects", json!(["hidden#1"]), json!(["missing#1"])),
+        ("source", json!("activity-peer"), json!("missing-peer")),
+    ] {
+        let mut messages = Vec::new();
+        for reference in [first, second] {
+            let (status, reply) = read(json!({"all_boards":true,(field):reference})).await?;
+            assert_eq!(status, StatusCode::NOT_FOUND);
+            assert_eq!(reply["error"]["code"], "not_found");
+            let text = reply["error"]["message"].as_str().ok_or("error message")?;
+            messages.push(text.to_owned());
+        }
+        assert_eq!(messages[0], messages[1]);
+    }
+    harness.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_activity_cursor_requires_same_viewer_scope_and_filters() -> TestResult {
+    let harness = Harness::start_gated(None, None, "127.0.0.1:0", McpMode::Off, None, true).await?;
+    let reader = event_test_boards(&harness, &["granted"]).await?;
+    event_test_write(&harness, "granted").await?;
+    event_test_write(&harness, "granted").await?;
+    let (status, first) = harness
+        .rpc_as(
+            true,
+            Some(&reader),
+            json!({
+                "method":"activity","params":{"all_boards":true,"limit":1}
+            }),
+        )
+        .await?;
+    assert_eq!(status, StatusCode::OK, "activity accepts a member page");
+    let after = first["result"]["next"]
+        .as_str()
+        .ok_or("activity continuation")?;
+    for (viewer, mut params) in [
+        (&harness.token, json!({"all_boards":true})),
+        (&reader, json!({"board":"granted"})),
+        (&reader, json!({"all_boards":true,"source":"test-agent"})),
+    ] {
+        params["after"] = json!(after);
+        params["limit"] = json!(1);
+        let (_, reply) = harness
+            .rpc_as(
+                true,
+                Some(viewer),
+                json!({"method":"activity","params":params}),
+            )
+            .await?;
+        assert_eq!(reply["error"]["code"], "snapshot_required");
+    }
+    harness.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hosted_history_pages_only_count_granted_events() -> TestResult {
     let h = Harness::start_gated(None, None, "127.0.0.1:0", McpMode::Off, None, true).await?;
     let token = event_test_boards(&h, &["granted", "hidden"]).await?;
