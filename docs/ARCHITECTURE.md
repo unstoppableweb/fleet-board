@@ -361,6 +361,13 @@ messages and enforces ownership.
   download the grant on its attachment's board from before its content
   opens. A read whose watch ends while it runs runs again with a new
   watch. Hosted HTTP MCP tools use the same checks as RPC (§5).
+  A hosted `/mcp` `events/stream` that reads the inbox registers one watch
+  on the agent, its grants and item moves before its first scoping read,
+  within the 5 s decision budget; a timeout or an error is a retryable
+  `unavailable`. The frame gate checks that watch for every frame, as it
+  checks the board membership watch: a committed end or the end of the
+  frame's budget ends the stream, and the client resumes from its last
+  cursor. A board subscription and a local daemon do not change.
   A hosted download reads the watch of its own
   attachment, which a delete of the attachment, its comment, item or board,
   or an end of the caller's grant ends; a delete elsewhere does not end it.

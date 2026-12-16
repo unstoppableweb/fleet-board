@@ -669,6 +669,10 @@ pub struct SqliteStore {
     pub(crate) next_events_after_error: Mutex<Option<StoreError>>,
     #[cfg(feature = "test-support")]
     next_delete_blob_erasures_error: AtomicBool,
+    /// The registrations of the watch over every grant and item move, and a
+    /// failure for the next one (`test_support::move_watch_calls`).
+    #[cfg(feature = "test-support")]
+    move_watch: MoveWatchProbe,
     pub(crate) redaction: Arc<RedactionCounters>,
     /// The WAL file that [`board_store::Store::checked_blob_erasures`] syncs.
     pub(crate) wal: Arc<WalFile>,
@@ -676,6 +680,16 @@ pub struct SqliteStore {
     /// The compaction's counters and hooks (`test_support` reads them).
     #[cfg(feature = "test-support")]
     compaction: Arc<CompactionHooks>,
+}
+
+/// Counts the registrations of the watch over every grant and item move
+/// ([`board_store::ItemVisibility::AllItemMoves`] with no board), and fails
+/// the next one when `fail` is set.
+#[cfg(feature = "test-support")]
+#[derive(Debug, Default)]
+struct MoveWatchProbe {
+    calls: AtomicUsize,
+    fail: AtomicBool,
 }
 
 struct ReadConnection {
@@ -820,6 +834,8 @@ impl SqliteStore {
             next_events_after_error: Mutex::new(None),
             #[cfg(feature = "test-support")]
             next_delete_blob_erasures_error: AtomicBool::new(false),
+            #[cfg(feature = "test-support")]
+            move_watch: MoveWatchProbe::default(),
             redaction,
             wal,
             read_watches,
@@ -2094,6 +2110,24 @@ pub mod test_support {
             .wal
             .fail
             .store(fail, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Makes the next registration of the watch over every grant and item
+    /// move return a store error, once.
+    pub fn fail_next_move_watch(store: &crate::SqliteStore) {
+        store
+            .move_watch
+            .fail
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// How many registrations of the watch over every grant and item move
+    /// the store has seen, those that failed too.
+    pub fn move_watch_calls(store: &crate::SqliteStore) -> usize {
+        store
+            .move_watch
+            .calls
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// Sets or clears a failure for the next delete erasure lookup.

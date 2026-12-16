@@ -855,6 +855,10 @@ impl EgressGate {
                     } else {
                         None
                     };
+                    let stream_watch = calls
+                        .as_ref()
+                        .and_then(|(calls, _)| calls.stream_watch.get())
+                        .and_then(Option::as_ref);
                     let _decision = loop {
                         let left = deadline.saturating_duration_since(tokio::time::Instant::now());
                         if left.is_zero() {
@@ -881,7 +885,10 @@ impl EgressGate {
                             ENDED_BY_REDACTION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             return (frame, Verdict::End);
                         }
-                        let Some(watch) = membership.as_ref().filter(|watch| !watch.is_open())
+                        let Some(watch) = [membership.as_ref(), stream_watch]
+                            .into_iter()
+                            .flatten()
+                            .find(|watch| !watch.is_open())
                         else {
                             break decision;
                         };
@@ -1308,6 +1315,10 @@ pub(crate) struct Calls {
     floor: AtomicU64,
     release: Mutex<Release>,
     event_boards: OnceLock<Vec<BoardId>>,
+    /// The caller's grants and item moves, watched for the whole of a hosted
+    /// stream that reads the inbox. Set before the stream's first scoping
+    /// read.
+    stream_watch: tokio::sync::OnceCell<Option<Arc<board_store::ReadWatch>>>,
     /// A credential check of this request answered the retryable
     /// pending-change error: the reply's last check answers the same, also
     /// when the change has ended since.
@@ -1322,6 +1333,7 @@ impl Default for Calls {
             floor: AtomicU64::new(u64::MAX),
             release: Mutex::default(),
             event_boards: OnceLock::new(),
+            stream_watch: tokio::sync::OnceCell::new(),
             pending: std::sync::atomic::AtomicBool::default(),
         }
     }
@@ -2342,6 +2354,25 @@ pub async fn recheck<T>(
     result
 }
 
+impl HttpBackend {
+    /// Registers the watch of a hosted stream that reads the inbox, once,
+    /// before the stream's first inbox read. A failed registration leaves
+    /// the cell empty, so the next read tries again.
+    async fn ensure_stream_watch(&self) -> Result<(), ApiError> {
+        let actor = self.auth.actor();
+        let by = release_deadline();
+        let watch = self
+            .calls
+            .stream_watch
+            .get_or_try_init(|| super::watch_hosted(&self.board, &actor, false, None));
+        match tokio::time::timeout_at(by, watch).await {
+            Ok(Ok(_)) if tokio::time::Instant::now() < by => Ok(()),
+            Ok(Err(_)) => Err(ApiError::unavailable("the stream could not start", true)),
+            _ => Err(ApiError::unavailable("the read ran out of time", true)),
+        }
+    }
+}
+
 impl Backend for HttpBackend {
     fn manifest(&self) -> &Manifest {
         &self.manifest
@@ -2370,6 +2401,12 @@ impl Backend for HttpBackend {
         messages: Vec<MessageSummary>,
     ) -> Result<Vec<MessageSummary>, ApiError> {
         let actor = self.auth.actor();
+        if self.hosted_stream {
+            self.ensure_stream_watch().await?;
+            if let Some(hold) = &self.hold {
+                hold.at_stream_scope().await;
+            }
+        }
         let scope = self.board.scope_inbox_summaries(&actor, messages);
         // A poll's reads end at the reply's deadline, as in `call`.
         if self.hosted && !self.hosted_stream {
@@ -2409,6 +2446,14 @@ impl Backend for HttpBackend {
                 on_behalf_of: None,
             },
         };
+        if self.hosted_stream && matches!(request.body, RequestBody::ListInbox(_)) {
+            // The head read of a live inbox stream scopes its result: the
+            // stream's watch comes first.
+            Box::pin(self.ensure_stream_watch()).await?;
+            if let Some(hold) = &self.hold {
+                hold.at_inbox_head_read().await;
+            }
+        }
         if self.hosted && !self.hosted_stream {
             let identity = super::Identity(Some(self.auth.clone()));
             let dispatch = Box::pin(super::dispatch_checked(
