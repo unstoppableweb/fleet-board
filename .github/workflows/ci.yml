@@ -118,9 +118,10 @@ jobs:
     timeout-minutes: 30
     services:
       postgres:
-        # The official image, tag 17.12, pinned by its index digest
-        # (Docker Hub, 2026-12-10).
-        image: postgres:17.12@sha256:97fb53376be3e4fb1a8a61421daa69dcc3bf2fa39bda3259f5245f9a455af1a9
+        # The official image, tag 17.12, pinned by its index digest. The
+        # Amazon ECR Public mirror of the official images serves the same
+        # digest and needs no login; Docker Hub limits anonymous pulls.
+        image: public.ecr.aws/docker/library/postgres:17.12@sha256:97fb53376be3e4fb1a8a61421daa69dcc3bf2fa39bda3259f5245f9a455af1a9
         env:
           POSTGRES_HOST_AUTH_METHOD: trust
         # Loopback only: the trust-only server is not reachable from outside
