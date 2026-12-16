@@ -1288,6 +1288,33 @@ async fn an_unreadable_shard_is_not_an_empty_root() -> TestResult {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stray_entry_after_an_unreadable_shard_blocks_adoption() -> TestResult {
+    if nix::unistd::geteuid().is_root() {
+        return Ok(());
+    }
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("attachments");
+    let local = Arc::new(LocalBlobStore::open(&root).await?);
+    let (_board_home, board, actor, item) = Box::pin(setup(local)).await?;
+    let service = board.attachments().ok_or("attachments were not enabled")?;
+    fs::create_dir_all(root.join("sha256/ab"))?;
+    let stray = root.join("sha256/ab/stray");
+    fs::write(&stray, b"not a blob")?;
+    let shard = root.join("sha256/00");
+    fs::DirBuilder::new().mode(0o000).create(&shard)?;
+
+    let mut body = Cursor::new(b"new upload");
+    let upload = service
+        .upload(upload_request(item, 10), &actor, None, &mut body)
+        .await;
+    fs::set_permissions(&shard, fs::Permissions::from_mode(0o700))?;
+    assert_storage_refusal(upload, false, UNADOPTED)?;
+    assert!(!root.join("store_id").exists());
+    assert_eq!(fs::read(&stray)?, b"not a blob");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_unreadable_shard_beside_a_blob_blocks_adoption() -> TestResult {
     if nix::unistd::geteuid().is_root() {
         return Ok(());

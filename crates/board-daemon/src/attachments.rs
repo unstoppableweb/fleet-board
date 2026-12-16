@@ -1353,17 +1353,19 @@ impl AttachmentService {
         path: Gate,
     ) -> Result<OwnerProof, ApiError> {
         let page = pin.list_group(None).await.map_err(|_| gate_unavailable())?;
+        // An entry that is not a blob refuses at once. Blob keys beside a
+        // part that cannot be read give the retryable answer.
+        if page.skipped && page.unexpected == 0 {
+            return Err(ApiError::unavailable(
+                "attachment storage could not be inspected; retry later",
+                true,
+            ));
+        }
         if !page.keys.is_empty() || page.unexpected > 0 {
             let count = page.unexpected.saturating_add(page.keys.len() as u64);
             return refuse_adoption(pin, self.store.store_id(), path, count)
                 .await
                 .map(|()| OwnerProof::Same);
-        }
-        if page.skipped {
-            return Err(ApiError::unavailable(
-                "attachment storage could not be inspected; retry later",
-                true,
-            ));
         }
         Ok(OwnerProof::Absent)
     }
