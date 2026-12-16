@@ -247,8 +247,10 @@ impl<'a> HostedGate<'a> {
         // holds no removable text, a saved board or item that a delete
         // removed is removed, not refused; one that exists is checked.
         let data_free = matched && data_free_result(&method, &saved.payload);
+        let mut passed_over = false;
         for (board, admin) in &saved.hosted_scope.boards {
             if data_free && !self.exists("boards", &board.to_string())? {
+                passed_over = true;
                 continue;
             }
             self.board(*board)
@@ -259,6 +261,7 @@ impl<'a> HostedGate<'a> {
         }
         for item in &saved.hosted_scope.items {
             if data_free && !self.exists("items", &item.to_string())? {
+                passed_over = true;
                 continue;
             }
             self.item(&ItemRef::Id(*item))?;
@@ -279,12 +282,18 @@ impl<'a> HostedGate<'a> {
         } else {
             None
         };
+        let value = db::check_replayed_result(&method, saved.payload)?;
+        // A reply whose saved board or item a delete removed is the stored
+        // data-free reply: the saved proof is its check, and the reply is
+        // not resolved again against the live rows.
+        let value = if passed_over {
+            value
+        } else {
+            self.finish(&method, Ok(value))?
+        };
         Ok(Some(StoredResult {
             erasure,
-            value: self.finish(
-                &method,
-                Ok(db::check_replayed_result(&method, saved.payload)?),
-            )?,
+            value,
             cursor: cursor.parse().map_err(db::invalid)?,
             created_at: board_core::Timestamp(created_at),
             inbox_cursor: inbox_cursor
