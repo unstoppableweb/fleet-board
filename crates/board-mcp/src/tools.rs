@@ -700,7 +700,7 @@ static TOOLS: LazyLock<Vec<ToolSpec>> = LazyLock::new(|| {
         ToolSpec::rpc::<GetDescriptionRevisionMethod>(Items, "board_item_description_revision", "Get one earlier revision of an item's description."),
         ToolSpec::rpc::<PurgeDescriptionRevisionsMethod>(Items, "board_item_purge_description_revisions", "Delete an item's earlier description revisions; the current text stays.").destructive(),
         ToolSpec::rpc::<GetUnifiedColumnMethod>(Items, "board_unified_column", "One status category's items across several boards."),
-        ToolSpec::rpc::<ActivityMethod>(Items, "board_activity", "A board's activity feed, grouped by kind, since a cursor or time."),
+        ToolSpec::rpc::<ActivityMethod>(Items, "board_activity", "Read activity for one board, project, item or all readable boards. Filter by source, boards, projects, kind and time.").gate(&[("all_boards", board_protocol::feature::ACTIVITY_FILTERS), ("source", board_protocol::feature::ACTIVITY_FILTERS), ("boards", board_protocol::feature::ACTIVITY_FILTERS), ("projects", board_protocol::feature::ACTIVITY_FILTERS)]),
         ToolSpec::rpc::<MentionsOfMethod>(Items, "board_mentions", "Comments and descriptions that mention an agent."),
         ToolSpec::rpc::<ListAttachmentsMethod>(Items, "board_attachment_list", "List an item's attachments (metadata only)."),
         ToolSpec::rpc::<GetAttachmentMethod>(Items, "board_attachment_get", "Get one attachment's metadata (not its content)."),

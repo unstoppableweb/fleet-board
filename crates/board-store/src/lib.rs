@@ -795,6 +795,11 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         false
     }
 
+    /// Reports support for cross-board activity and its filters.
+    fn supports_activity_filters(&self) -> bool {
+        false
+    }
+
     /// Reports whether this store implements [`Store::resolve_items`].
     fn supports_resolve_items(&self) -> bool {
         false

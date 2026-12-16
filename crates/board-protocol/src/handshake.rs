@@ -145,6 +145,8 @@ pub mod feature {
     pub const INBOX_STREAM: &str = "inbox.stream";
     /// The daemon exposes item and project activity feeds.
     pub const ACTIVITY: &str = "activity";
+    /// Activity supports all readable boards and source, board and project filters.
+    pub const ACTIVITY_FILTERS: &str = "activity.filters";
     /// Item mutations support owner guards and explicit stealing or reopening.
     pub const ITEM_OWNER_GUARD: &str = "item.owner_guard";
     /// Degraded delivery channels are probed and recover; registrations and
@@ -434,6 +436,7 @@ impl Manifest {
                 feature::INBOX_DELIVERY,
                 feature::INBOX_HOOK,
                 feature::ACTIVITY,
+                feature::ACTIVITY_FILTERS,
                 feature::ITEM_OWNER_GUARD,
                 feature::ATTACHMENTS,
                 feature::WIKI_WRITE,

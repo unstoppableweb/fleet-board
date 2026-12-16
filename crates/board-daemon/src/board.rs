@@ -894,6 +894,11 @@ impl Board {
                 .features
                 .push(feature::BOARD_JOIN_REQUIRES_GRANT.to_owned());
         }
+        if !self.store.supports_activity_filters() {
+            manifest
+                .features
+                .retain(|name| *name != feature::ACTIVITY_FILTERS);
+        }
         if !self.store.supports_resolve_items() {
             manifest
                 .features
@@ -4191,6 +4196,14 @@ impl Board {
                 self.event_page(events, member.is_some())
             }
             RequestBody::Activity(params) => {
+                if !self.store.supports_activity_filters()
+                    && (params.all_boards.is_some()
+                        || params.source.is_some()
+                        || params.boards.is_some()
+                        || params.projects.is_some())
+                {
+                    return Err(ApiError::unsupported("activity filters are unavailable"));
+                }
                 let member = self.hosted_read_member(&ctx.actor);
                 let scope_count = usize::from(params.board.is_some())
                     + usize::from(params.project.is_some())
