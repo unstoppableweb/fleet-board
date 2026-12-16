@@ -1,4 +1,5 @@
 import { createSignal, onCleanup, type JSX } from "solid-js";
+import { errorCode } from "../api/client";
 import { TITLE_SEARCH_FEATURE, type BoardSummary, type PageToken, type Rpc } from "../api/types";
 import { redactText } from "../safeLinks";
 import { Combobox } from "../ui/Combobox";
@@ -70,10 +71,14 @@ export function ProjectActivityFilter(props: {
       rows.push(option(card.id, redactText(`${slug ?? "Board"}#${card.number} ${card.title}`)));
     };
     if (/^[\w-]+(?:#\d+|\/[\w.:/-]{1,128})$/.test(title)) {
-      const { item } = await props.rpc("get_item", { item: title }, signal);
+      const result = await props.rpc("get_item", { item: title }, signal).catch((error) => {
+        const code = errorCode(error);
+        if (code !== "not_found") throw error;
+      });
       signal.throwIfAborted();
-      if (item.kind === "project") add(item);
-    } else if (titleSearch) {
+      if (result?.item.kind === "project") add(result.item);
+    }
+    if (!rows.length && titleSearch) {
       let after: PageToken | undefined;
       for (let page = 0; page < 5 && rows.length < 20; page += 1) {
         const result = await props.rpc("find_items", { title, kind: "project", limit: 20 - rows.length, after }, signal);
