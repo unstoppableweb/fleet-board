@@ -903,6 +903,40 @@ test("owner and subscriber pickers, and Subscribe / Unsubscribe for the signed-i
   await expect.poll(async () => (await item()).subscriber_ids ?? []).toEqual([]);
   // Clearing another agent's ownership is a release: it asks first (phase 02's owner guard).
   const confirm = page.locator('[data-testid="steal-confirm"]');
+  const picker = panel.getByTestId("owner-picker");
+  const palette = page.getByTestId("palette");
+  await page.keyboard.press("ControlOrMeta+k");
+  await expect(palette).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(palette).toHaveCount(0);
+  const chunk = /\/ConfirmDialog-[\w-]+\.js$/;
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => (release = resolve));
+  await page.route(chunk, async (route) => {
+    await held;
+    await route.continue();
+  }, { times: 1 });
+  const before = ownerWrites.length;
+  const requested = page.waitForRequest(chunk);
+  try {
+    await picker.selectOption(state.agent.id);
+    await requested;
+    await page.keyboard.press("ControlOrMeta+k");
+    await frames(page);
+    await expect(palette, "Quick open must stay closed during owner confirmation").toHaveCount(0);
+    await page.keyboard.press("Escape");
+    await expect(picker).toBeEnabled();
+    await expect(panel).toBeVisible();
+    expect((await item()).owner?.name).toBe(owner.agent.name);
+  } finally {
+    release();
+  }
+  const response = await (await requested).response();
+  expect(response?.ok()).toBe(true);
+  await response?.finished();
+  await frames(page);
+  await expect(confirm).toHaveCount(0);
+  expect(ownerWrites).toHaveLength(before + 1);
   await panel.locator('[data-testid="owner-picker"]').selectOption("");
   await expect(confirm).toHaveAttribute("data-release", "true");
   // The question keeps the keyboard (ConfirmDialog, #33 P3): Tab stays inside it, and Esc
