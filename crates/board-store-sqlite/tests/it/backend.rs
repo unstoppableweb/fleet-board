@@ -21727,6 +21727,7 @@ async fn item_waits_upgrade_preserves_waits_store_id_and_history() -> TestResult
     let expiry_copy = dir.path().join("expiry-copy.db");
     migrated.backup(&expiry_copy).await?;
     migrated.close().await?;
+    run_in_sqlite3_shell(&expiry_copy, &runbook_47_to_46()?)?;
     assert_wait_refusal(
         &expiry_copy,
         "the upgrade must reproduce active wait expiry",
@@ -21833,7 +21834,7 @@ async fn item_waits_upgrade_preserves_waits_store_id_and_history() -> TestResult
     let column_copy = dir.path().join("column-copy.db");
     column_store.backup(&column_copy).await?;
     column_store.close().await?;
-    run_in_sqlite3_shell(&column_copy, &runbook_46_to_45()?)?;
+    fixture_at_v45(&column_copy)?;
     let again = SqliteStore::open(&column_copy)?;
     assert_eq!(again.get_wait(task_plain.id).await?.wait, Some(wait));
     again.close().await?;
@@ -21950,6 +21951,7 @@ async fn item_waits_upgrade_preserves_waits_store_id_and_history() -> TestResult
     };
     let answer_path = dir.path().join("answer.db");
     upgraded.backup(&answer_path).await?;
+    run_in_sqlite3_shell(&answer_path, &runbook_47_to_46()?)?;
     check_active_wait_guards(&answer_path)?;
     let answers = SqliteStore::open(&answer_path)?;
     let written = answers
@@ -22042,6 +22044,7 @@ async fn item_waits_upgrade_preserves_waits_store_id_and_history() -> TestResult
         assert_eq!(read.clear_kind, Some(expected), "wait history kind");
         let copy = sample.with_extension("check.db");
         history.backup(&copy).await?;
+        run_in_sqlite3_shell(&copy, &runbook_47_to_46()?)?;
         let pre = Precondition::default();
         if matches!(expected, Commented | Cleared) {
             run_in_sqlite3_shell(&copy, &runbook_46_to_45()?)?;
@@ -22143,6 +22146,7 @@ async fn item_waits_upgrade_preserves_waits_store_id_and_history() -> TestResult
     let project_copy = dir.path().join("project-copy.db");
     projects.backup(&project_copy).await?;
     projects.close().await?;
+    run_in_sqlite3_shell(&project_copy, &runbook_47_to_46()?)?;
     assert_wait_refusal(&project_copy, "structured project waits must be absent", 46)?;
     for (item, wait) in [(task_plain.id, plain), (structured, w_struct.wait_id)] {
         upgraded
@@ -22217,6 +22221,7 @@ async fn item_waits_upgrade_preserves_waits_store_id_and_history() -> TestResult
         if item == task_plain.id {
             let moved = dir.path().join("moved-end.db");
             upgraded.backup(&moved).await?;
+            run_in_sqlite3_shell(&moved, &runbook_47_to_46()?)?;
             assert_wait_refusal(&moved, "ended waits must match the current board", 46)?;
         }
     }
@@ -22247,7 +22252,10 @@ async fn item_waits_upgrade_preserves_waits_store_id_and_history() -> TestResult
     let copy = dir.path().join("waits-upgrade-clean.db");
     upgraded.backup(&copy).await?;
     upgraded.close().await?;
-    assert_wait_refusal(&copy, "ended waits must match the current board", 46)?;
+    let guard_copy = dir.path().join("waits-guard.db");
+    std::fs::copy(&copy, &guard_copy)?;
+    run_in_sqlite3_shell(&guard_copy, &runbook_47_to_46()?)?;
+    assert_wait_refusal(&guard_copy, "ended waits must match the current board", 46)?;
     assert_eq!(
         board_store_sqlite::token_pass::count(&copy, &std::fs::metadata(&copy)?)?.schema_version,
         SCHEMA_VERSION
