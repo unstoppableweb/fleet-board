@@ -401,6 +401,8 @@ pub enum InboxEventBody {
         /// Original frozen member ids.
         message_ids: Vec<MessageId>,
     },
+    /// The recipient's favorites changed. Do not expose item IDs on replay.
+    FavoritesChanged {},
     /// Hook output was successfully written through a session position.
     HookAcknowledged {
         /// Harness session.
@@ -433,7 +435,8 @@ pub enum InboxEventBody {
 }
 
 /// The kinds that this build decodes; any other is `Unknown`.
-const INBOX_KINDS: [&str; 6] = [
+const INBOX_KINDS: [&str; 7] = [
+    "favorites_changed",
     "message_received",
     "messages_read",
     "messages_removed",
@@ -470,6 +473,7 @@ impl InboxEventBody {
         match self {
             Self::DeliveryFailed { .. } => "delivery_failed",
             Self::DeliveryMaybeStarted { .. } => "delivery_maybe_started",
+            Self::FavoritesChanged {} => "favorites_changed",
             Self::HookAcknowledged { .. } => "hook_acknowledged",
             Self::MessageReceived { .. } => "message_received",
             Self::MessagesRead { .. } => "messages_read",
