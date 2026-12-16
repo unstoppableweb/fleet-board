@@ -15538,9 +15538,25 @@ async fn favorite_changes_roll_back_and_deletes_notify_each_recipient_once() -> 
     store.favorite(&first, ItemRef::Id(parent.id)).await?;
     store.favorite(&second, ItemRef::Id(child.id)).await?;
     assert_eq!(store.unread_count(reader).await?, unread);
-    assert_eq!(store.get_item(child.id).await?.value.card.version, child.version);
+    let current = store.get_item(child.id).await?.value.card;
+    assert_eq!(current.version, child.version);
     for bulk in [false, true] {
         if bulk {
+            let single = store
+                .create_item(&admin, task_input(board, "Single")?, None)
+                .await?
+                .value
+                .item;
+            store.favorite(&first, ItemRef::Id(single.id)).await?;
+            let cursor = store.inbox_head(reader).await?;
+            store
+                .delete_item(&admin, single.id, false, false, Precondition::default())
+                .await?;
+            let events = store.inbox_after(reader, &cursor, 10).await?;
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].body, InboxEventBody::FavoritesChanged {});
+            let page = store.list_favorites(reader, false, None, None).await?;
+            assert!(page.items.is_empty());
             for title in ["One", "Two"] {
                 let item = store
                     .create_item(&admin, task_input(board, title)?, None)
