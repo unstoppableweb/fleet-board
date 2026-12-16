@@ -58,7 +58,7 @@ pub use delivery::{
 mod activity;
 pub use activity::{
     disable_agent_releases_owned_items_contract, heartbeat_idempotency_contract,
-    heartbeat_steal_race_contract, owner_activity_queries_contract,
+    heartbeat_steal_race_contract, owner_activity_list_contract, owner_activity_queries_contract,
     owner_activity_refresh_contract, write_surface_contract,
 };
 mod attachments;
@@ -179,8 +179,9 @@ mod dependencies;
 pub use dependencies::{
     claim_next_dependencies_contract, cross_board_dependency_contract,
     cross_board_dependency_recount_contract, dependencies_contract,
-    dependency_counter_maintenance_contract, dependency_cycle_race_contract,
-    dependency_notifications_contract, duplicate_repoint_large_closure_contract,
+    dependency_counter_maintenance_contract, dependency_counter_transitions_contract,
+    dependency_cycle_race_contract, dependency_notifications_contract,
+    duplicate_repoint_large_closure_contract, hosted_dependent_capacity_contract,
 };
 mod ownership;
 pub use ownership::{
@@ -196,9 +197,10 @@ pub use mentions::{
 };
 mod relations;
 pub use relations::{
-    duplicate_dependency_repoint_contract, duplicate_mark_and_reopen_contract,
-    duplicate_permission_and_races_contract, duplicate_replacement_and_deletion_contract,
-    duplicate_status_role_contract, related_items_contract,
+    duplicate_dependency_repoint_contract, duplicate_dependency_repoint_without_inbox_contract,
+    duplicate_mark_and_reopen_contract, duplicate_permission_and_races_contract,
+    duplicate_replacement_and_deletion_contract, duplicate_status_role_contract,
+    related_items_contract,
 };
 mod resolve_refs;
 pub use resolve_refs::resolve_items_contract;
@@ -1209,6 +1211,7 @@ pub async fn status_delete_rank_contract(store: Arc<dyn Store>) -> CaseResult {
     for item_id in [first.item.id, second.item.id] {
         assert_eq!(store.get_item(item_id).await?.value.card.status_id, queued);
     }
+    child_counters::status_delete_counter_events(&store).await?;
 
     let before_column = store
         .create_status(
@@ -3307,8 +3310,9 @@ where
     dependency_notifications_contract(factory().await).await?;
     claim_next_dependencies_contract(factory().await).await?;
     dependency_cycle_race_contract(factory().await).await?;
-    cross_board_dependency_recount_contract(factory().await).await?;
+    Box::pin(cross_board_dependency_recount_contract(factory().await)).await?;
     duplicate_repoint_large_closure_contract(factory().await).await?;
+    hosted_dependent_capacity_contract(factory().await).await?;
     status_delete_rank_contract(factory().await).await?;
     pagination_board_contract(factory().await).await?;
     client_session_contract(factory().await).await?;
@@ -3627,6 +3631,13 @@ macro_rules! __conformance_tests {
                 let factory = $factory;
                 let $pattern = factory().await;
                 $crate::conformance::duplicate_repoint_large_closure_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn hosted_dependent_capacity_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::hosted_dependent_capacity_contract($store).await
             }
 
             #[tokio::test(flavor = "multi_thread")]

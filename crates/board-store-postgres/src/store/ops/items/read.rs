@@ -305,6 +305,9 @@ fn ordered(
 ) -> Result<board_core::Page<ItemCard>> {
     const ACTIVITY: &str = "(items.owner_active_at IS NULL),\
         COALESCE(items.owner_active_at,9223372036854775807),items.id";
+    // The order of the `items_board_kind_activity` index.
+    const ACTIVITY_ORDER: &str = "(items.owner_active_at IS NULL) NULLS FIRST,\
+        COALESCE(items.owner_active_at,9223372036854775807) NULLS FIRST,items.id";
     let mut query = Query::new(
         "SELECT items.card,s.category FROM @.items items JOIN @.statuses s ON s.id=items.status_id \
          WHERE items.board_id=$1 AND items.kind=$2",
@@ -334,7 +337,7 @@ fn ordered(
         query.bind(",?)", id);
     }
     let order = if activity {
-        ACTIVITY
+        ACTIVITY_ORDER
     } else {
         "s.position,items.rank,items.id"
     };
