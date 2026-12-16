@@ -1225,13 +1225,7 @@ fn hosted_answer(release: ReleaseDecision<'_>, kind: ReplyKind) -> Result<Handof
     Err(match (release, kind) {
         (D::Allow(decision), _) => return Ok(decision),
         (D::Refused(error), _) if refused(&error) => error,
-        (_, K::FirstRunReadMessages) => ApiError::with_details(
-            board_protocol::ErrorCode::Unavailable,
-            "the messages are marked read, but the reply was not released; \
-             read the same ids again",
-            Some(serde_json::json!({ "reread_ids": true })),
-            true,
-        ),
+        (_, K::FirstRunReadMessages) => board_daemon::board::first_run_messages_unreleased(),
         (D::Redacted(_), K::FirstRunData(_)) => board_daemon::board::first_run_reply_withheld(),
         (D::VisibilityChanged, K::FirstRunData(_)) => ApiError::read_first(
             "the change committed, but board access changed before the reply was sent; \
@@ -3435,6 +3429,9 @@ pub mod test_support {
         /// A pause of the next hosted inbox match before the watch of its
         /// message's item registers.
         item_watch: std::sync::Mutex<Option<ReplyHold>>,
+        /// A pause of the next hosted inbox match before the read that
+        /// scopes its message.
+        scope_read: std::sync::Mutex<Option<ReplyHold>>,
         /// A pause of the next hosted inbox wait before its first watch
         /// registers.
         wait_watch: std::sync::Mutex<Option<ReplyHold>>,
@@ -3497,6 +3494,7 @@ pub mod test_support {
                     body_read: std::sync::Mutex::new(None),
                     before_dispatch: std::sync::Mutex::new(None),
                     item_watch: std::sync::Mutex::new(None),
+                    scope_read: std::sync::Mutex::new(None),
                     wait_watch: std::sync::Mutex::new(None),
                     stream_read: std::sync::Mutex::new(None),
                     queued_log: std::sync::Mutex::new(Vec::new()),
@@ -3841,6 +3839,22 @@ pub mod test_support {
             Self::held(&self.item_watch).await;
         }
 
+        /// Holds the next hosted `/mcp` inbox match, one time, before the
+        /// read that scopes its message. As [`Self::hold_next_reply`].
+        #[must_use]
+        pub fn hold_next_scope_read(
+            &self,
+        ) -> (
+            tokio::sync::oneshot::Receiver<()>,
+            tokio::sync::oneshot::Sender<()>,
+        ) {
+            Self::arm(&self.scope_read)
+        }
+
+        pub(crate) async fn at_scope_read(&self) {
+            Self::held(&self.scope_read).await;
+        }
+
         /// Holds the next hosted `/mcp` inbox wait, one time, before its
         /// first watch registers. As [`Self::hold_next_reply`].
         #[must_use]
@@ -4046,6 +4060,10 @@ mod test_support {
         }
 
         pub(crate) fn at_wait_watch(&self) -> std::future::Ready<()> {
+            match *self {}
+        }
+
+        pub(crate) fn at_scope_read(&self) -> std::future::Ready<()> {
             match *self {}
         }
 

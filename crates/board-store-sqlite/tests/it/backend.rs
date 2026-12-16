@@ -3639,6 +3639,7 @@ async fn scoped_fixture_board(
 #[tokio::test]
 async fn inbox_scoping_clears_messages_about_a_missing_item() -> TestResult {
     use board_store::{SendMessage, Store};
+    use board_store_sqlite::test_support::{self, Step};
     let ScopedReadFixture {
         dir: _dir,
         store,
@@ -3705,6 +3706,22 @@ async fn inbox_scoping_clears_messages_about_a_missing_item() -> TestResult {
     }
     assert_eq!(rows[0].subject, row.subject, "a direct message");
     assert!(rows[1].subject.is_none(), "a notice");
+
+    // The read has its own time budget. A probe that pauses at the end of
+    // the read's work spends it: the page budget does not apply.
+    let pause = std::time::Duration::from_millis(400);
+    test_support::set_scope_budget(&store, std::time::Duration::from_millis(300));
+    let (_, probe) = watch(Step::End, 1, pause);
+    test_support::set_query_probe(&store, Some(probe));
+    let spent = store.scope_inbox_items(reader, vec![row.clone()]).await;
+    test_support::set_query_probe(&store, None);
+    assert!(
+        matches!(spent, Err(StoreError::QueryBudget(_))),
+        "{spent:?}"
+    );
+    test_support::set_scope_budget(&store, std::time::Duration::from_secs(60));
+    let scoped = store.scope_inbox_items(reader, vec![row.clone()]).await?;
+    assert_eq!(scoped, std::slice::from_ref(&row), "within the budget");
     Ok(())
 }
 

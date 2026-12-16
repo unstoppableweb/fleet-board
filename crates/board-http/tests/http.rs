@@ -8566,6 +8566,84 @@ async fn hosted_mcp_inbox_event_page_scopes_its_messages_in_one_read() -> TestRe
     h.finish().await
 }
 
+/// A scoping read that fails after the first run of `read_messages` marked
+/// its messages read gives the retryable reread answer, keyed or not. A
+/// keyed replay holds no marking: its failure is a plain retryable error.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_read_messages_scoping_failure_after_commit_keeps_reread_ids() -> TestResult {
+    let (h, _gate, token) = start_hosted_guard().await?;
+    hosted_inbox_about_task(&h, &token).await?;
+    let list = json!({"method":"list_inbox","params":{}});
+    let listed = h.rpc_as(true, Some(&token), list).await?.1;
+    let rows = listed["result"]["items"].as_array().ok_or("items")?;
+    let ids: Vec<Value> = rows.iter().map(|row| row["id"].clone()).collect();
+    let count = Some(ids.len());
+    let plain = json!({"method":"read_messages","params":{"ids":ids}});
+    let mut keyed = plain.clone();
+    keyed["meta"] = json!({"idempotency_key":"scoping"});
+    let send = |request: &Value| h.rpc_as(true, Some(&token), request.clone());
+    for (request, keyed) in [(&plain, false), (&keyed, true)] {
+        board_daemon::test_support::fail_next_inbox_scoping(&h.board);
+        let (status, reply) = send(request).await?;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{keyed}: {reply}");
+        assert_eq!(reply["error"]["retryable"], true, "{keyed}: {reply}");
+        assert_eq!(
+            reply["error"]["details"]["reread_ids"], true,
+            "{keyed}: {reply}"
+        );
+        // The same ids read the messages again.
+        let (status, again) = send(request).await?;
+        assert_eq!(status, StatusCode::OK, "{keyed}: {again}");
+        let messages = again["result"]["messages"].as_array().map(Vec::len);
+        assert_eq!(messages, count, "{keyed}: {again}");
+    }
+    // The second keyed call was a replay of the stored result.
+    board_daemon::test_support::fail_next_inbox_scoping(&h.board);
+    let (status, reply) = send(&keyed).await?;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{reply}");
+    assert_eq!(reply["error"]["retryable"], true, "{reply}");
+    assert!(reply["error"]["details"]["reread_ids"].is_null(), "{reply}");
+    h.finish().await
+}
+
+/// A matched message whose scoping read is held past the reply deadline
+/// ends the wait with a retryable `unavailable`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_mcp_inbox_wait_scoping_read_past_the_deadline_is_unavailable() -> TestResult {
+    let (h, gate, token) = start_hosted_guard().await?;
+    let list = json!({"method":"list_inbox","params":{}});
+    let after = h.rpc_as(true, Some(&token), list).await?.1["result"]["cursor"].clone();
+    let sent = json!({"recipients":["event-reader"],"body":"about","about":"granted#1"});
+    h.fixture_rpc("send_message", sent).await?;
+    // The wait matches in its first read. Its scoping read stays held: only the
+    // reply deadline of five seconds ends the wait before its own timeout.
+    let wait = mcp_call(
+        1,
+        "board_inbox_wait",
+        &json!({"after":after,"timeout_secs":20}),
+    );
+    let (reading, _stalled) = gate.hold_next_scope_read();
+    let call = async {
+        let call = h.mcp(true, Some(&token), &wait);
+        tokio::time::timeout(Duration::from_secs(12), call).await?
+    };
+    let held = async {
+        tokio::time::timeout(Duration::from_secs(10), reading).await??;
+        TestResult::Ok(())
+    };
+    let (reply, ()) = tokio::try_join!(call, held)?;
+    assert_eq!(
+        reply.status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{}",
+        reply.body
+    );
+    assert_eq!(reply.body["error"]["code"], "unavailable", "{}", reply.body);
+    assert_eq!(reply.body["error"]["retryable"], true, "{}", reply.body);
+    assert!(reply.body.get("result").is_none(), "{}", reply.body);
+    h.finish().await
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hosted_mcp_inbox_wait_stream_match_ignores_an_unrelated_move_that_commits_first()
 -> TestResult {

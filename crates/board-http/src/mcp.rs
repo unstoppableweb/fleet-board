@@ -1439,6 +1439,19 @@ impl Drop for ReadsUnlessEnded<'_> {
     }
 }
 
+/// Runs `read` within `by`: `unavailable`, retryable, when it ends later.
+/// A timeout polls its future first: a result that came past `by` is no
+/// result.
+async fn within<T>(
+    by: tokio::time::Instant,
+    read: impl Future<Output = Result<T, ApiError>>,
+) -> Result<T, ApiError> {
+    match tokio::time::timeout_at(by, read).await {
+        Ok(read) if tokio::time::Instant::now() < by => read,
+        _ => Err(ApiError::unavailable("the read ran out of time", true)),
+    }
+}
+
 impl HttpBackend {
     /// The saved position of this stream's wake scan.
     fn wake_scan(&self) -> std::sync::MutexGuard<'_, Option<WakeScan>> {
@@ -1462,13 +1475,11 @@ impl HttpBackend {
         by: tokio::time::Instant,
     ) -> Result<Option<Arc<board_store::ReadWatch>>, ApiError> {
         let actor = self.auth.actor();
-        let watch = super::watch_hosted(&self.board, &actor, false, Some(scope));
-        // A timeout polls its future first: a result that came past `by`
-        // is no result.
-        match tokio::time::timeout_at(by, watch).await {
-            Ok(watch) if tokio::time::Instant::now() < by => watch,
-            _ => Err(ApiError::unavailable("the read ran out of time", true)),
-        }
+        within(
+            by,
+            super::watch_hosted(&self.board, &actor, false, Some(scope)),
+        )
+        .await
     }
 
     /// A typed read through [`Backend::call`].
@@ -2505,7 +2516,13 @@ impl Backend for HttpBackend {
             if self.hosted {
                 let actor = self.auth.actor();
                 let message = matched.message;
-                matched.message = self.board.scope_inbox_summary(&actor, message).await?;
+                let scoping = async {
+                    if let Some(hold) = &self.hold {
+                        hold.at_scope_read().await;
+                    }
+                    self.board.scope_inbox_summary(&actor, message).await
+                };
+                matched.message = within(self.calls.deadline(), scoping).await?;
             }
             Ok((visibility, matched, item_watch))
         };

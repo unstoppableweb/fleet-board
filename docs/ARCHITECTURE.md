@@ -310,9 +310,12 @@ messages and enforces ownership.
   A hosted overflow digest keeps its
   topic counts and has no per-item entries. The
   `board` and `about` filters and the page keys read the stored message, and
-  a page keeps every row it matched. A local daemon gives messages as
-  stored. The PostgreSQL store refuses a hosted inbox read. A hosted delivery
-  names an item, and a fleet mention
+  a page keeps every row it matched. The SQLite scoping read has its own
+  5 s time budget, not the `query_items` page budget, and an exhausted budget
+  is the retryable `unavailable` (`details.reason` `query_budget`). A matched
+  inbox wait scopes its message within the reply deadline. A local daemon
+  gives messages as stored. The PostgreSQL store refuses a hosted inbox
+  read. A hosted delivery names an item, and a fleet mention
   summary quotes a comment, only while the recipient holds a grant on its
   current board. A duplicate notice names the other task only to a recipient
   with a grant on that task's board. A hosted `mark_duplicate` needs a grant on
@@ -2819,7 +2822,10 @@ generation right before they send:
   a data-free 410. At a passed deadline, a read, a wait, a poll or a
   cancel gets the retryable `unavailable`; a first-run write with board data
   or a keyed replay gets the read-first `unavailable` (`retryable: false`);
-  a first-run `read_messages` gets `details.reread_ids`. A client follows
+  a first-run `read_messages` gets `details.reread_ids`. A scoping read of
+  a first-run `read_messages` that fails after the messages are marked read
+  gets the same answer; the failure of a keyed replay is a plain retryable
+  `unavailable`. A client follows
   `retryable` and the recovery details, not the status code. A wiki write
   reply holds no stored text. The hand-off
   is in process: the credential decision covers the return of the
