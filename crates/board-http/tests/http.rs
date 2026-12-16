@@ -8040,6 +8040,52 @@ async fn hosted_mcp_inbox_wait_match_refuses_a_move_of_its_item_before_the_item_
     Ok(())
 }
 
+/// A matched duplicate notice is scoped with the other task of its event. A
+/// move of that task off the caller's boards, after the scoping and before
+/// the reply goes out, withholds the reply.
+async fn duplicate_wait_refuses_a_move_of_the_other_task(with_after: bool) -> TestResult {
+    let (h, gate, token) = start_hosted_guard().await?;
+    h.create_fixture_board("hidden").await?;
+    let list = json!({"method":"list_inbox","params":{}});
+    let after = h.rpc_as(true, Some(&token), list).await?.1["result"]["cursor"].clone();
+    let copy = json!({"kind":"task","board":"granted","title":"Copy",
+        "subscribers":["event-reader"]});
+    let copy = h.fixture_rpc("create_item", copy).await?["result"]["item"]["id"].clone();
+    let other = json!({"kind":"task","board":"other","title":"Original"});
+    let other = h.fixture_rpc("create_item", other).await?["result"]["item"]["id"].clone();
+    h.fixture_rpc("mark_duplicate", json!({"item":copy,"of":other}))
+        .await?;
+    let moved = json!({"method":"move_item_board","params":{"item":other,"to_board":"hidden"}});
+    let mut params = json!({"topic":"duplicate","timeout_secs":5});
+    if with_after {
+        params["after"] = after;
+    }
+    let wait = mcp_call(1, "board_inbox_wait", &params);
+    let call = h.mcp(true, Some(&token), &wait);
+    let (reply, status) = at_guard(&h, &gate, call, moved).await?;
+    assert_eq!(status, StatusCode::OK);
+    let body = &reply.body;
+    assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(body["error"]["code"], "unavailable", "{body}");
+    assert_eq!(body["error"]["retryable"], true, "{body}");
+    let message = body["error"]["message"].to_string();
+    assert!(message.contains("board access changed"), "{body}");
+    assert!(body.get("result").is_none(), "{body}");
+    h.finish().await
+}
+
+/// The scan of unread messages matches the notice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_mcp_inbox_wait_duplicate_scan_refuses_a_move_of_the_other_task() -> TestResult {
+    duplicate_wait_refuses_a_move_of_the_other_task(false).await
+}
+
+/// The stream, replayed from `after`, matches the notice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_mcp_inbox_wait_duplicate_stream_refuses_a_move_of_the_other_task() -> TestResult {
+    duplicate_wait_refuses_a_move_of_the_other_task(true).await
+}
+
 /// A hosted inbox with a subscriber notice about a new task and a direct
 /// message about the same task with a subject. Returns the task's id and
 /// the inbox cursor from before both.
@@ -8224,6 +8270,8 @@ async fn hosted_read_messages_and_inbox_after_hide_a_task_after_a_move_or_a_gran
                 "{moved}: {reply}"
             );
             assert_eq!(direct["subject"], "Hand written", "{moved}");
+            assert_eq!(notice["body"], board_core::HIDDEN_NOTICE_BODY, "{moved}");
+            assert_eq!(direct["body"], "about", "{moved}");
         }
         let after = json!({"method":"inbox_after","params":{"after":before}});
         let batch = h.rpc_as(true, Some(&token), after).await?.1;
@@ -8241,6 +8289,45 @@ async fn hosted_read_messages_and_inbox_after_hide_a_task_after_a_move_or_a_gran
         assert_eq!(direct["subject"], "Hand written", "{moved}");
         h.finish().await?;
     }
+    Ok(())
+}
+
+/// A subscriber notice written on one board, then the task moves to a second
+/// board and the caller keeps only that one: the reply keeps the task and
+/// its current board, and gives neither the generated subject nor the body.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_read_messages_keeps_a_readable_moved_task_but_hides_the_notice_text() -> TestResult
+{
+    let (h, _gate, token) = start_hosted_guard().await?;
+    let (item, _) = hosted_inbox_about_task(&h, &token).await?;
+    let list = json!({"method":"list_inbox","params":{}});
+    let listed = h.rpc_as(true, Some(&token), list).await?.1;
+    let rows = listed["result"]["items"].as_array().ok_or("items")?;
+    let ids: Vec<Value> = rows.iter().map(|row| row["id"].clone()).collect();
+    let (notice, _) = notice_and_direct(rows)?;
+    let stored = notice["ref"]["board"].clone();
+    let to_board = json!({"item":item,"to_board":"hidden"});
+    h.fixture_rpc("move_item_board", to_board).await?;
+    let join = json!({"method":"add_member","params":{"board":"hidden","agent":"event-reader"}});
+    h.rpc_as(false, None, join).await?;
+    h.fixture_membership("remove_member", "granted", "event-reader")
+        .await?;
+    let read = json!({"method":"read_messages","params":{"ids":ids}});
+    let fresh = h.rpc_as(true, Some(&token), read).await?.1;
+    let rows = fresh["result"]["messages"].as_array().ok_or("messages")?;
+    let (notice, direct) = notice_and_direct(rows)?;
+    assert_eq!(notice["ref"]["item"], item, "{fresh}");
+    assert!(notice["ref"]["board"].is_string(), "{fresh}");
+    assert_ne!(notice["ref"]["board"], stored, "{fresh}");
+    assert!(notice.get("subject").is_none(), "{notice}");
+    assert_eq!(
+        notice["body"],
+        board_core::HIDDEN_BOARD_NOTICE_BODY,
+        "{notice}"
+    );
+    assert!(!notice.to_string().contains("Secret title"), "{notice}");
+    assert_eq!(direct["subject"], "Hand written");
+    h.finish().await?;
     Ok(())
 }
 
@@ -8268,6 +8355,67 @@ async fn hosted_inbox_hook_hides_a_task_after_a_move_or_a_grant_end() -> TestRes
         );
         assert!(notice.get("subject").is_none(), "{moved}: {notice}");
         assert_eq!(direct["subject"], "Hand written", "{moved}");
+        h.finish().await?;
+    }
+    Ok(())
+}
+
+/// A wait-answer notice keeps its copied answers while the caller reads the
+/// task and loses them, in a list and in a keyed replay, after a move or a
+/// grant end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_wait_answers_drop_after_a_move_or_a_grant_end() -> TestResult {
+    for moved in [true, false] {
+        let (h, _gate, token) = start_hosted_guard().await?;
+        let (item, _) = hosted_inbox_about_task(&h, &token).await?;
+        let (questions, rendered) =
+            board_core::render_wait_questions(vec![board_core::WaitQuestion {
+                id: "q".to_owned(),
+                header: "Q".to_owned(),
+                question: "Choose one".to_owned(),
+                options: vec![board_core::WaitOption {
+                    label: "A".to_owned(),
+                    description: None,
+                }],
+                multi_select: false,
+                recommended: None,
+                context: None,
+            }])?;
+        let ask = json!({"method":"set_waiting","params":{"item":item,"agent":"test-agent",
+            "question":rendered,"questions":questions}});
+        let (status, asked) = h.rpc_as(true, Some(&token), ask).await?;
+        assert_eq!(status, StatusCode::OK, "{asked}");
+        let answer = json!({"item":item,"wait":asked["result"]["item"]["wait_id"],"answers":[
+            {"question_id":"q","selected":[0],"freeform":"copied answer"}]});
+        h.fixture_rpc("answer_wait", answer).await?;
+        let answered = |reply: &Value, key: &str| {
+            let rows = reply["result"][key].as_array();
+            rows.map(|rows| {
+                rows.iter()
+                    .filter(|row| row.get("answers").is_some())
+                    .count()
+            })
+        };
+        let list = json!({"method":"list_inbox","params":{}});
+        let listed = h.rpc_as(true, Some(&token), list.clone()).await?.1;
+        assert_eq!(answered(&listed, "items"), Some(1), "{listed}");
+        let ids: Vec<Value> = listed["result"]["items"]
+            .as_array()
+            .ok_or("items")?
+            .iter()
+            .map(|row| row["id"].clone())
+            .collect();
+        let mut keyed = json!({"method":"read_messages","params":{"ids":ids}});
+        keyed["meta"] = json!({"idempotency_key":"answers-read"});
+        let first = h.rpc_as(true, Some(&token), keyed.clone()).await?.1;
+        assert_eq!(answered(&first, "messages"), Some(1), "{first}");
+        end_hosted_inbox_access(&h, &item, moved).await?;
+        let listed = h.rpc_as(true, Some(&token), list).await?.1;
+        assert_eq!(answered(&listed, "items"), Some(0), "{moved}: {listed}");
+        let replay = h.rpc_as(true, Some(&token), keyed).await?.1;
+        assert_eq!(replay["result"]["replayed"], true, "{moved}: {replay}");
+        assert_eq!(answered(&replay, "messages"), Some(0), "{moved}: {replay}");
+        assert!(!replay.to_string().contains("copied answer"), "{replay}");
         h.finish().await?;
     }
     Ok(())
