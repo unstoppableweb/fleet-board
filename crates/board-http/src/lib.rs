@@ -2800,13 +2800,22 @@ async fn inbox_events(
     let gate = state.egress.clone();
     let board = Arc::clone(&state.board);
     let actor = auth.actor();
+    // A hosted stream scopes a page of events in one read; a local stream
+    // sends each event on its own.
+    let page = if hosted_stream.is_some() {
+        INBOX_SCOPE_PAGE
+    } else {
+        1
+    };
     tokio::spawn(async move {
         let _presence_guard = presence_guard;
         tokio::pin!(subscription);
+        // The result of a read of the subscription that no page has used.
+        let mut held = None;
         let mut heartbeat = tokio::time::interval(Duration::from_secs(15));
         heartbeat.tick().await;
-        loop {
-            let (chunk, generation, end) = tokio::select! {
+        'stream: loop {
+            let chunks: Vec<(String, Option<u64>, bool)> = tokio::select! {
                 ()=wait_revoked(revoked.clone())=>break,
                 ()=sender.closed()=>break,
                 ()=wait_shutdown(shutdown.clone())=>break,
@@ -2817,49 +2826,80 @@ async fn inbox_events(
                         None => std::future::pending().await,
                     }
                 }=>break,
-                _=heartbeat.tick()=>(sse::HEARTBEAT.to_owned(),None,false),
+                _=heartbeat.tick()=>vec![(sse::HEARTBEAT.to_owned(),None,false)],
                 presence = async {
                     match presence_receiver.as_mut() {
                         Some(receiver) => receiver.recv().await,
                         None => std::future::pending().await,
                     }
                 }, if presence_opt_in => match presence {
-                    Ok(frame) => (sse::format_presence(&frame), None, false),
+                    Ok(frame) => vec![(sse::format_presence(&frame), None, false)],
                     Err(error) => match presence_error_chunk(&error) {
-                        Some(chunk) => (chunk, None, false),
+                        Some(chunk) => vec![(chunk, None, false)],
                         None => break,
                     },
                 },
-                item=subscription.next()=>match item {
-                    Some((generation, board_daemon::InboxHubItem::Event(event)))=>{
-                        // The stream ends when the scoping read fails.
-                        let Ok(event) = board.scope_inbox_event(&actor, event).await else {
-                            break;
-                        };
-                        let envelope=board_protocol::InboxEventEnvelope::from_event(store_id,&event);
-                        (sse::format_inbox_event(&envelope),Some(generation),false)
+                item=async {
+                    match held.take() {
+                        Some(item) => item,
+                        None => subscription.next().await,
                     }
-                    Some((_, board_daemon::InboxHubItem::Reset(cursor)))=>(sse::format_reset("snapshot_required",&cursor),None,true),
+                }=>match item {
+                    Some((generation, board_daemon::InboxHubItem::Event(event)))=>{
+                        let events = ready_inbox_events(&mut subscription, &mut held, page, generation, event);
+                        let by = release_deadline();
+                        let scoping = async {
+                            if let Some(gate) = &gate {
+                                gate.at_inbox_scope().await;
+                            }
+                            board.scope_inbox_events(&actor, events).await
+                        };
+                        // The scoping read ends with the stream, and with the
+                        // release deadline; the client resumes from its last id.
+                        let scoped = tokio::select! {
+                            biased;
+                            ()=wait_revoked(revoked.clone())=>break,
+                            ()=sender.closed()=>break,
+                            ()=wait_shutdown(shutdown.clone())=>break,
+                            ()=async {
+                                match &visibility {
+                                    Some(watch) => watch.ended().await,
+                                    None => std::future::pending().await,
+                                }
+                            }=>break,
+                            scoped=tokio::time::timeout_at(by,scoping)=>match scoped {
+                                Ok(Ok(events)) if tokio::time::Instant::now() < by =>events,
+                                _=>break,
+                            },
+                        };
+                        scoped.iter().map(|event|{
+                            let envelope=board_protocol::InboxEventEnvelope::from_event(store_id,event);
+                            (sse::format_inbox_event(&envelope),Some(generation),false)
+                        }).collect()
+                    }
+                    Some((_, board_daemon::InboxHubItem::Reset(cursor)))=>vec![(sse::format_reset("snapshot_required",&cursor),None,true)],
                     None=>break,
                 }
             };
-            let chunk = EgressChunk {
-                generation,
-                access: None,
-                end,
-                bytes: Bytes::from(chunk),
-            };
-            let queued = gate.as_ref().map(|_| chunk.bytes.clone());
-            tokio::select! {
-                ()=wait_revoked(revoked.clone())=>break,
-                ()=wait_shutdown(shutdown.clone())=>break,
-                result=sender.send(chunk)=>if result.is_err(){break;},
-            }
-            if let (Some(gate), Some(bytes)) = (&gate, queued) {
-                gate.queued(bytes);
-            }
-            if end {
-                break;
+            for (chunk, generation, end) in chunks {
+                let chunk = EgressChunk {
+                    generation,
+                    access: None,
+                    end,
+                    bytes: Bytes::from(chunk),
+                };
+                let queued = gate.as_ref().map(|_| chunk.bytes.clone());
+                tokio::select! {
+                    ()=wait_revoked(revoked.clone())=>break 'stream,
+                    ()=wait_shutdown(shutdown.clone())=>break 'stream,
+                    result=sender.send(chunk)=>if result.is_err(){break 'stream;},
+                }
+                if let (Some(gate), Some(bytes)) = (&gate, queued) {
+                    gate.queued(bytes);
+                }
+                if end {
+                    break 'stream;
+                }
             }
         }
     });
@@ -2881,6 +2921,40 @@ async fn inbox_events(
         ),
     )
         .into_response()
+}
+
+/// The most inbox events that one scoping read covers.
+const INBOX_SCOPE_PAGE: usize = 100;
+
+/// One read of the inbox subscription: an item, or `None` at its end.
+type InboxPolled = Option<(u64, board_daemon::InboxHubItem)>;
+
+/// `first` and the events of its generation that the subscription has ready
+/// after it, up to `page` events in all. The first item that is not such an
+/// event, and the end of the subscription, is kept in `held` for the next
+/// turn.
+fn ready_inbox_events(
+    subscription: &mut (impl futures::Stream<Item = (u64, board_daemon::InboxHubItem)> + Unpin),
+    held: &mut Option<InboxPolled>,
+    page: usize,
+    generation: u64,
+    first: Arc<board_core::InboxEvent>,
+) -> Vec<Arc<board_core::InboxEvent>> {
+    use futures::FutureExt as _;
+    let mut events = vec![first];
+    while events.len() < page {
+        match subscription.next().now_or_never() {
+            Some(Some((tag, board_daemon::InboxHubItem::Event(event)))) if tag == generation => {
+                events.push(event);
+            }
+            Some(item) => {
+                *held = Some(item);
+                break;
+            }
+            None => break,
+        }
+    }
+    events
 }
 
 /// One SSE chunk in a stream's egress queue. `generation` is the redaction
@@ -3087,7 +3161,9 @@ async fn hosted_board_egress(
 
 /// The body of an SSE response: the chunks of the egress queue, in order,
 /// until a chunk's payload may be stale. A slow client lets up to
-/// 256 chunks (and one more in the producer) wait in boardd's memory. When a
+/// 256 chunks wait in the queue, and the producer holds up to 100 more: the
+/// formatted chunks of one page of a hosted inbox stream (one chunk on any
+/// other stream), all in boardd's memory. When a
 /// comment delete or purge began after the hub checked a queued payload,
 /// `redaction_generation().started` no longer equals the chunk's tag: the
 /// stream ends there and drops the queue, so no copy read before the delete
@@ -3530,6 +3606,8 @@ pub mod test_support {
         /// A pause of the next hosted `/mcp` stream's scoping read, after its
         /// watch registration.
         stream_scope: std::sync::Mutex<Option<ReplyHold>>,
+        /// A pause of the next hosted inbox event stream's scoping read.
+        inbox_scope: std::sync::Mutex<Option<ReplyHold>>,
         /// A pause of the next hosted `/mcp` stream's inbox head read, after
         /// its watch registration.
         inbox_head_read: std::sync::Mutex<Option<ReplyHold>>,
@@ -3594,6 +3672,7 @@ pub mod test_support {
                     wait_watch: std::sync::Mutex::new(None),
                     stream_read: std::sync::Mutex::new(None),
                     stream_scope: std::sync::Mutex::new(None),
+                    inbox_scope: std::sync::Mutex::new(None),
                     inbox_head_read: std::sync::Mutex::new(None),
                     queued_log: std::sync::Mutex::new(Vec::new()),
                     store_check: std::sync::Mutex::new(None),
@@ -4002,6 +4081,23 @@ pub mod test_support {
             Self::held(&self.stream_scope).await;
         }
 
+        /// Holds the next hosted inbox event stream's scoping read, one time,
+        /// inside the read that ends with the stream. As
+        /// [`Self::hold_next_reply`].
+        #[must_use]
+        pub fn hold_next_inbox_scope(
+            &self,
+        ) -> (
+            tokio::sync::oneshot::Receiver<()>,
+            tokio::sync::oneshot::Sender<()>,
+        ) {
+            Self::arm(&self.inbox_scope)
+        }
+
+        pub(crate) async fn at_inbox_scope(&self) {
+            Self::held(&self.inbox_scope).await;
+        }
+
         /// Holds the next hosted `/mcp` stream's inbox head read (the
         /// `list_inbox` read that starts a live stream), one time, before its
         /// dispatch and after the stream's watch registration. As
@@ -4209,6 +4305,10 @@ mod test_support {
         }
 
         pub(crate) fn at_inbox_head_read(&self) -> std::future::Ready<()> {
+            match *self {}
+        }
+
+        pub(crate) fn at_inbox_scope(&self) -> std::future::Ready<()> {
             match *self {}
         }
 

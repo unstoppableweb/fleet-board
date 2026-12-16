@@ -8493,6 +8493,154 @@ async fn hosted_inbox_sse_stays_open_for_a_move_between_boards_the_caller_does_n
     h.finish().await
 }
 
+/// A replay of N messages about a task that the caller reads costs one
+/// scoping read, and the frames keep their order.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_inbox_sse_replay_of_n_messages_scopes_in_one_store_read() -> TestResult {
+    let (h, _gate, token) = start_hosted_guard().await?;
+    let (item, before) = hosted_inbox_about_task(&h, &token).await?;
+    for n in 0..3 {
+        let direct = json!({"recipients":["event-reader"],"subject":format!("More {n}"),
+            "body":"about","about":item});
+        h.fixture_rpc("send_message", direct).await?;
+    }
+    let reads = board_daemon::test_support::scope_inbox_reads(&h.board);
+    let mut body = open_inbox_stream(&h, &token, Some(&before)).await?;
+    let frames = inbox_frames(&mut body, &mut SseParser::new(), 5).await?;
+    let reads = board_daemon::test_support::scope_inbox_reads(&h.board) - reads;
+    let subjects: Vec<&Value> = frames.iter().map(|(_, row)| &row["subject"]).collect();
+    assert_eq!(frames[0].1["kind"], "notification", "{frames:?}");
+    assert_eq!(frames[0].1["topic"], "subscribe", "{frames:?}");
+    assert_eq!(
+        subjects[1..],
+        ["Hand written", "More 0", "More 1", "More 2"]
+    );
+    assert!(frames.iter().all(|(_, row)| shows_task(row)), "{frames:?}");
+    let ids: std::collections::HashSet<String> = frames
+        .iter()
+        .filter_map(|(id, _)| id.as_str().map(str::to_owned))
+        .collect();
+    assert_eq!(ids.len(), 5, "five distinct event ids: {frames:?}");
+    assert_eq!(reads, 1, "scoping reads for a replay of 5 messages");
+    drop(body);
+    h.finish().await
+}
+
+/// How a stream with a scoping read in flight ends.
+#[derive(Clone, Copy, Debug)]
+enum ScopingEnd {
+    /// The client closes the connection.
+    Client,
+    /// Only the task moves to a board without a grant; every grant stays.
+    Moved,
+    /// The grant on the task's board ends.
+    Grant,
+}
+
+/// A hosted inbox with a direct message about a new task that has no
+/// subscriber. Returns the task's id and the inbox cursor from before.
+async fn hosted_inbox_about_unsubscribed_task(
+    h: &Harness,
+    token: &str,
+) -> TestResult<(Value, Value)> {
+    h.create_fixture_board("hidden").await?;
+    let list = json!({"method":"list_inbox","params":{}});
+    let before = h.rpc_as(true, Some(token), list).await?.1["result"]["cursor"].clone();
+    let task = json!({"kind":"task","board":"granted","title":"Secret title"});
+    let item = h.fixture_rpc("create_item", task).await?["result"]["item"]["id"].clone();
+    let direct = json!({"recipients":["event-reader"],"subject":"Hand written",
+        "body":"about","about":item});
+    h.fixture_rpc("send_message", direct).await?;
+    Ok((item, before))
+}
+
+/// The scoping read of a stream is held and never released. The stream ends
+/// with its client or its access: the producer drops the held read, well
+/// before the release deadline, and the body ends with no frame.
+async fn scoping_read_ends_with_the_stream(end: ScopingEnd) -> TestResult {
+    let (h, gate, token) = start_hosted_guard().await?;
+    let (item, before) = match end {
+        ScopingEnd::Moved => hosted_inbox_about_unsubscribed_task(&h, &token).await?,
+        ScopingEnd::Client | ScopingEnd::Grant => hosted_inbox_about_task(&h, &token).await?,
+    };
+    let (held, mut release) = gate.hold_next_inbox_scope();
+    let opened = open_inbox_stream(&h, &token, Some(&before));
+    let mut body = Some(within_12s("open the stream", opened).await?);
+    within_12s("the scoping read", async { Ok(held.await?) }).await?;
+    let held_at = tokio::time::Instant::now();
+    match end {
+        ScopingEnd::Client => drop(body.take()),
+        ScopingEnd::Moved => {
+            let to_board = json!({"item":item,"to_board":"hidden"});
+            let moved = async { h.fixture_rpc("move_item_board", to_board).await };
+            within_12s("move the task", moved).await?;
+        }
+        ScopingEnd::Grant => {
+            let ended = end_hosted_inbox_access(&h, &item, false);
+            within_12s("end the grant", ended).await?;
+        }
+    }
+    let ended = tokio::time::timeout(Duration::from_secs(2), release.closed()).await;
+    assert!(ended.is_ok(), "{end:?}: the producer waits for the read");
+    // The release deadline, 5 s after the read began, has not passed.
+    let closed_after = held_at.elapsed();
+    assert!(
+        closed_after < Duration::from_millis(3500),
+        "{end:?}: the hold closed {closed_after:?} after it fired"
+    );
+    if let Some(body) = &mut body {
+        assert_inbox_stream_ends(body).await?;
+    }
+    drop(body);
+    h.finish().await
+}
+
+/// A held scoping read ends when the client closes the connection.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_inbox_sse_scoping_read_ends_with_the_stream_when_the_client_closes() -> TestResult {
+    scoping_read_ends_with_the_stream(ScopingEnd::Client).await
+}
+
+/// A held scoping read ends when only the task moves.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_inbox_sse_scoping_read_ends_with_the_stream_when_the_task_moves() -> TestResult {
+    scoping_read_ends_with_the_stream(ScopingEnd::Moved).await
+}
+
+/// A held scoping read ends when the grant on the task's board ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_inbox_sse_scoping_read_ends_with_the_stream_when_the_grant_ends() -> TestResult {
+    scoping_read_ends_with_the_stream(ScopingEnd::Grant).await
+}
+
+/// A scoping read that outlasts the release deadline ends the stream with no
+/// frame; the client resumes from its last cursor.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_inbox_sse_scoping_read_past_the_deadline_ends_the_stream() -> TestResult {
+    let (h, gate, token) = start_hosted_guard().await?;
+    let (_, before) = hosted_inbox_about_task(&h, &token).await?;
+    let (held, release) = gate.hold_next_inbox_scope();
+    let opened = open_inbox_stream(&h, &token, Some(&before));
+    let mut body = within_12s("open the stream", opened).await?;
+    let start = tokio::time::Instant::now();
+    within_12s("the scoping read", async { Ok(held.await?) }).await?;
+    let mut parser = SseParser::new();
+    let read = async {
+        while let Some(frame) = body.frame().await {
+            let Ok(bytes) = frame?.into_data() else {
+                continue;
+            };
+            assert!(parser.feed(&bytes).is_empty(), "the stream sent a frame");
+        }
+        TestResult::Ok(())
+    };
+    tokio::time::timeout(Duration::from_secs(9), read).await??;
+    let waited = start.elapsed();
+    assert!(waited >= Duration::from_secs(3), "ended after {waited:?}");
+    drop(release);
+    h.finish().await
+}
+
 /// How the caller's access to the task of [`hosted_mcp_inbox_task`] ends
 /// while a frame waits.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
