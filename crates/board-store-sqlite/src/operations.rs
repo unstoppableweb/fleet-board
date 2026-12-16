@@ -7739,6 +7739,23 @@ impl Store for SqliteStore {
         })
         .await
     }
+    async fn attachment_parent_deleted(
+        &self,
+        item: ItemId,
+        comment: Option<CommentId>,
+    ) -> Result<bool> {
+        self.read(move |conn, _| {
+            conn.query_row(
+                "SELECT NOT EXISTS(SELECT 1 FROM items WHERE id=?1)
+                     OR (?2 IS NOT NULL AND NOT EXISTS(
+                         SELECT 1 FROM comments WHERE id=?2 AND item_id=?1 AND deleted_at IS NULL))",
+                params![item.to_string(), comment.map(|id| id.to_string())],
+                |row| row.get(0),
+            )
+            .map_err(db::error)
+        })
+        .await
+    }
     async fn list_attachments(
         &self,
         item: ItemId,

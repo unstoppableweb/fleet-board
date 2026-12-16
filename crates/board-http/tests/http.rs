@@ -21329,6 +21329,71 @@ async fn keyed_replay_of_a_removed_result_is_read_first_during_a_credential_chan
     finish_shared(h).await
 }
 
+/// A keyed `create_item` replay in the default mode (not hosted): a delete
+/// of the item commits while the reply waits after the dispatch, the read
+/// again of its ledger row fails, and a credential change of the caller
+/// starts while the reply waits at the request guard, so it is pending at
+/// the reply's last check. The answer is the read-first
+/// `unavailable` (`retryable: false`, `details.read_first`), which comes
+/// before the retryable pending-change answer, and the mutation does not
+/// run again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_read_first_error_comes_before_a_pending_credential_change() -> TestResult {
+    let (h, gate) = start_mcp_held(Duration::from_secs(10)).await?;
+    let (status, _) = h
+        .rpc(json!({"method":"create_board","params":{"slug":"read-first-pending"}}))
+        .await?;
+    assert_eq!(status, StatusCode::OK, "create_board failed");
+    let keyed = json!({
+        "method":"create_item",
+        "params":{"board":"read-first-pending","kind":"task","title":"keyed","key":"read-first"}
+    });
+    let (status, first) = h.rpc(keyed.clone()).await?;
+    assert_eq!(status, StatusCode::OK, "create_item failed");
+    let item = first["result"]["item"]["id"]
+        .as_str()
+        .ok_or("missing item id")?
+        .to_owned();
+    // The replay waits after its dispatch while the delete commits; its
+    // read again of the ledger row fails. At the request guard, a
+    // credential change of the caller starts and stays pending.
+    board_daemon::test_support::fail_next_ledger_read(&h.board);
+    let (held, release) = gate.hold_next_dispatched();
+    let replay = {
+        let h = Arc::clone(&h);
+        tokio::spawn(async move { h.rpc(keyed).await })
+    };
+    tokio::time::timeout(Duration::from_secs(10), held).await??;
+    let (status, _) = h
+        .rpc(json!({"method":"delete_item","params":{"item":item,"cascade":false}}))
+        .await?;
+    assert_eq!(status, StatusCode::OK, "delete_item failed");
+    let (at_guard, release_guard) = gate.hold_next_guard();
+    release
+        .send(())
+        .map_err(|()| "the replay stopped waiting")?;
+    tokio::time::timeout(Duration::from_secs(10), at_guard).await??;
+    let (rotate, release_change) = pending_change(&h, true).await?;
+    release_guard
+        .send(())
+        .map_err(|()| "the replay stopped waiting at the guard")?;
+    let (status, reply) = tokio::time::timeout(Duration::from_secs(30), replay).await???;
+    assert!(
+        is_read_first(status, &reply),
+        "the replay during the change: status {status}, error {}, retryable {}, read_first {}",
+        reply["error"]["code"],
+        reply["error"]["retryable"],
+        reply["error"]["details"]["read_first"]
+    );
+    refused_change(rotate, release_change).await?;
+    assert_eq!(
+        task_count(&h, "read-first-pending").await?,
+        0,
+        "the mutation ran again"
+    );
+    finish_shared(h).await
+}
+
 /// A keyed `/mcp` `board_item_create` replay whose stored result a delete
 /// removed while the request guard holds it, with a credential change of
 /// the caller pending at the reply's last check: the answer is the
@@ -22217,4 +22282,220 @@ fn the_unread_summary_limit_compares_full_precision() {
         unread_log_due(1_000_900_000, 2_000_900_000),
         "a line a full second after the last one"
     );
+}
+
+/// Uploads a file to a comment on a new item. Returns the item and the
+/// attachment id.
+async fn placeholder_case(h: &Harness, slug: &str) -> TestResult<(String, String)> {
+    let item = create_item(h, slug).await?;
+    let comment = add_comment(h, &item, "with a file").await?;
+    let bytes = Bytes::from_static(b"report bytes");
+    let id = upload_to_comment(h, &item, &comment, "report.txt", bytes).await?;
+    Ok((item, id))
+}
+
+/// A first-run attachment delete whose item is deleted between its commit
+/// and its answer answers the placeholder metadata, which holds no
+/// removable text: the reply goes out. A reply with the original
+/// metadata, held in the request guard while the item is deleted, is
+/// withheld.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_parent_delete_releases_the_placeholder_reply_of_an_attachment_delete() -> TestResult {
+    for keyed in [false, true] {
+        let (h, _gate) = start_reply_gated(1024).await?;
+        let (item, id) = placeholder_case(&h, "placeholder").await?;
+        let mut remove = json!({"method":"delete_attachment","params":{"attachment":id}});
+        if keyed {
+            remove["meta"] = json!({"idempotency_key":"placeholder-reply"});
+        }
+        let (reached, release) = board_daemon::test_support::hold_next_erase_start(&h.board);
+        let parent = json!({"method":"delete_item","params":{"item":item}});
+        let step = async {
+            tokio::time::timeout(Duration::from_secs(10), reached).await??;
+            let (status, _) = h.rpc(parent).await?;
+            assert_eq!(status, StatusCode::OK, "delete_item failed");
+            let _ = release.send(());
+            TestResult::Ok(())
+        };
+        let (reply, step) = tokio::join!(h.rpc(remove), step);
+        step?;
+        let (status, reply) = reply?;
+        assert_eq!(status, StatusCode::OK, "keyed {keyed}: {reply}");
+        assert_eq!(reply["result"]["replayed"], false);
+        let attachment = &reply["result"]["attachment"];
+        assert_eq!(attachment["id"], id.as_str());
+        assert_eq!(attachment["name"], "deleted-attachment");
+        assert_eq!(attachment["content_type"], "application/octet-stream");
+        assert_eq!(attachment["sha256"], "0".repeat(64));
+        h.finish().await?;
+    }
+
+    let (h, gate) = start_reply_gated(1024).await?;
+    let (item, id) = placeholder_case(&h, "original").await?;
+    let (held, release) = gate.hold_next_guard();
+    let remove = json!({"method":"delete_attachment","params":{"attachment":id}});
+    let parent = json!({"method":"delete_item","params":{"item":item}});
+    let step = async {
+        tokio::time::timeout(Duration::from_secs(10), held).await??;
+        let (status, _) = h.rpc(parent).await?;
+        assert_eq!(status, StatusCode::OK, "delete_item failed");
+        let _ = release.send(());
+        TestResult::Ok(())
+    };
+    let (reply, step) = tokio::join!(h.rpc(remove), step);
+    step?;
+    let (status, reply) = reply?;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{reply}");
+    assert_eq!(reply["error"]["details"]["read_first"], true);
+    h.finish().await
+}
+
+/// Builds a keyed hosted delete of `case` on board `granted`, sent by
+/// event-reader as a board admin: a comment, an item, or the board by id
+/// or by slug.
+async fn hosted_delete_case(h: &Harness, case: &str) -> TestResult<Value> {
+    let admin = json!({"method":"set_member_role","params":{"board":"granted","agent":"event-reader","role":"admin"}});
+    h.fixture_admin(admin).await?;
+    let task = json!({"kind":"task","board":"granted","title":"Hosted delete"});
+    let item = h.fixture_rpc("create_item", task).await?["result"]["item"]["id"].clone();
+    let (method, params) = match case {
+        "comment" => {
+            let body = json!({"item":item,"body":"hosted"});
+            let added = h.fixture_rpc("add_comment", body).await?;
+            (
+                "delete_comment",
+                json!({"comment":added["result"]["comment"]["id"]}),
+            )
+        }
+        "item" => ("delete_item", json!({"item":item})),
+        "board-id" => {
+            let board = h
+                .fixture_rpc("get_board", json!({"board":"granted"}))
+                .await?;
+            (
+                "delete_board",
+                json!({"board":board["result"]["board"]["id"]}),
+            )
+        }
+        _ => ("delete_board", json!({"board":"granted"})),
+    };
+    let key = format!("hosted-{case}");
+    Ok(json!({"method":method,"params":params,"meta":{"idempotency_key":key}}))
+}
+
+/// A hosted keyed delete of a comment, an item or a board answers its own
+/// result after the erase. A board delete works by id and by slug.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hosted_keyed_delete_answers_its_own_result() -> TestResult {
+    for case in ["comment", "item", "board-id", "board-slug"] {
+        let (h, _gate, token) = start_hosted_guard().await?;
+        let request = hosted_delete_case(&h, case).await?;
+        let (status, reply) = h.rpc_as(true, Some(&token), request).await?;
+        assert_eq!(status, StatusCode::OK, "{case}: {reply}");
+        assert_eq!(reply["result"]["replayed"], false, "{case}");
+        h.finish().await?;
+    }
+    Ok(())
+}
+
+/// When the read of its ledger row fails after the commit, a hosted keyed
+/// delete answers the read-first `unavailable`: the release keeps it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hosted_delete_keeps_its_read_first_answer_through_the_release() -> TestResult {
+    for case in ["comment", "item", "board-slug"] {
+        let (h, _gate, token) = start_hosted_guard().await?;
+        let request = hosted_delete_case(&h, case).await?;
+        board_daemon::test_support::fail_next_ledger_read(&h.board);
+        let (status, reply) = h.rpc_as(true, Some(&token), request).await?;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{case}: {reply}");
+        assert_eq!(reply["error"]["retryable"], false, "{case}: {reply}");
+        assert_eq!(
+            reply["error"]["details"]["read_first"], true,
+            "{case}: {reply}"
+        );
+        h.finish().await?;
+    }
+    Ok(())
+}
+
+/// Hosted placeholder replies. A hosted member deletes an attachment, and
+/// its item or comment is deleted between the commit and the answer: the
+/// answer is 200 with the placeholder metadata, keyed and unkeyed, also
+/// when only the comment is gone and the item stays readable. A member
+/// who loses access before the hand-off gets the read-first answer with
+/// no attachment metadata. A move of the item to a board the member
+/// cannot see is not a grant change: the answer is the placeholder.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_placeholder_replies_keep_the_hosted_release() -> TestResult {
+    let cases = [
+        (false, "item", "none"),
+        (true, "item", "none"),
+        (false, "comment", "none"),
+        (false, "item", "revoke"),
+        (false, "comment", "move"),
+    ];
+    for (keyed, parent, after) in cases {
+        let case = format!("keyed {keyed}, {parent}, then {after}");
+        let revoke = after == "revoke";
+        let (h, gate, token) = start_hosted_guard().await?;
+        h.create_fixture_board("elsewhere").await?;
+        let admin = json!({"method":"set_member_role","params":{"board":"granted","agent":"event-reader","role":"admin"}});
+        h.fixture_admin(admin).await?;
+        let task = json!({"kind":"task","board":"granted","title":"Placeholder"});
+        let created = h.fixture_rpc("create_item", task).await?;
+        let item = created["result"]["item"]["id"]
+            .as_str()
+            .ok_or("item id")?
+            .to_owned();
+        let comment = add_comment(&h, &item, "with a file").await?;
+        let bytes = Bytes::from_static(b"report bytes");
+        let id = upload_to_comment(&h, &item, &comment, "report.txt", bytes).await?;
+        let mut remove = json!({"method":"delete_attachment","params":{"attachment":id}});
+        if keyed {
+            remove["meta"] = json!({"idempotency_key":"hosted-placeholder"});
+        }
+        let parent_delete = if parent == "item" {
+            json!({"method":"delete_item","params":{"item":item}})
+        } else {
+            json!({"method":"delete_comment","params":{"comment":comment}})
+        };
+        let (reached, release) = board_daemon::test_support::hold_next_erase_start(&h.board);
+        let step = async {
+            tokio::time::timeout(Duration::from_secs(10), reached).await??;
+            h.fixture_ok(None, parent_delete).await?;
+            // Armed after the parent delete, so only the remove's reply is held.
+            let guard = (after != "none").then(|| gate.hold_next_guard());
+            let _ = release.send(());
+            if let Some((held, release_guard)) = guard {
+                tokio::time::timeout(Duration::from_secs(10), held).await??;
+                if revoke {
+                    h.fixture_membership("remove_member", "granted", "event-reader")
+                        .await?;
+                } else {
+                    let to = json!({"item":item,"to_board":"elsewhere"});
+                    h.fixture_rpc("move_item_board", to).await?;
+                }
+                let _ = release_guard.send(());
+            }
+            TestResult::Ok(())
+        };
+        let (reply, step) = tokio::join!(h.rpc_as(true, Some(&token), remove), step);
+        step?;
+        let (status, reply) = reply?;
+        if revoke {
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{case}: {reply}");
+            assert_eq!(reply["error"]["details"]["read_first"], true, "{case}");
+            assert!(reply.get("result").is_none(), "{case}: {reply}");
+            assert!(!reply.to_string().contains("report.txt"), "{case}");
+        } else {
+            assert_eq!(status, StatusCode::OK, "{case}: {reply}");
+            let attachment = &reply["result"]["attachment"];
+            assert_eq!(attachment["name"], "deleted-attachment", "{case}");
+            assert_eq!(attachment["sha256"], "0".repeat(64), "{case}");
+            assert!(!reply.to_string().contains("report.txt"), "{case}");
+            assert!(!reply.to_string().contains("elsewhere"), "{case}");
+        }
+        h.finish().await?;
+    }
+    Ok(())
 }

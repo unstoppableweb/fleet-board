@@ -39,8 +39,8 @@ use board_protocol::{
     },
 };
 use board_store::{
-    AgentListQuery, DeliveryReader, EventFilter, Idempotency, MemberListQuery, Store, StoreError,
-    StoredResult, WriteCtx, Written,
+    AgentListQuery, DeliveryReader, EventFilter, Idempotency, LedgerRow, MemberListQuery, Store,
+    StoreError, StoredResult, WriteCtx, Written,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -1456,15 +1456,18 @@ impl Board {
     /// (an expired key, a removed `create_item` key), the result is the
     /// read-first `unavailable` ([`ApiError::read_first`]): `retryable: false`
     /// and `details.read_first: true`, with a message that tells the client to
-    /// read the current state before it sends the request again.
+    /// read the current state before it sends the request again. `row` is
+    /// the ledger row of the first answer ([`board_store::commit_note`]):
+    /// the read again answers only that row.
     pub async fn replay_stored(
         &self,
         request: Request,
         actor: &ActorRef,
         surface: Option<board_core::Surface>,
         first: &Value,
+        row: Option<LedgerRow>,
     ) -> Result<Value, ApiError> {
-        Box::pin(self.replay_stored_session(request, actor, surface, None, first)).await
+        Box::pin(self.replay_stored_session(request, actor, surface, None, first, row)).await
     }
 
     /// [`Self::replay_stored`] with the request's reported caller session.
@@ -1475,11 +1478,13 @@ impl Board {
         surface: Option<board_core::Surface>,
         client_session: Option<String>,
         first: &Value,
+        row: Option<LedgerRow>,
     ) -> Result<Value, ApiError> {
         if !request.body.mutates() {
             return Err(ApiError::internal("only a mutation has a stored result"));
         }
-        Box::pin(self.dispatch_inner(request, actor, surface, client_session, Some(first))).await
+        let again = Some((first, row));
+        Box::pin(self.dispatch_inner(request, actor, surface, client_session, again)).await
     }
 
     async fn dispatch_inner(
@@ -1488,7 +1493,7 @@ impl Board {
         actor: &ActorRef,
         surface: Option<board_core::Surface>,
         client_session: Option<String>,
-        again: Option<&Value>,
+        again: Option<(&Value, Option<LedgerRow>)>,
     ) -> Result<Value, ApiError> {
         let member = self
             .hosted_read_member(actor)
@@ -1530,7 +1535,7 @@ impl Board {
         actor: &ActorRef,
         surface: Option<board_core::Surface>,
         client_session: Option<String>,
-        again: Option<&Value>,
+        again: Option<(&Value, Option<LedgerRow>)>,
     ) -> Result<Value, ApiError> {
         // The write-time token guard on the request's meta:
         // the idempotency key is stored with the result, so it is checked
@@ -1630,26 +1635,23 @@ impl Board {
                 .and_then(|value| board_core::parse_client_session(&value)),
         };
 
-        if let Some(stored) = self.lookup(&ctx, again.is_some()).await? {
-            // A replay read again must read the row that the first replay read.
-            if again.is_some_and(|first| {
-                first.get("cursor") != serde_json::to_value(stored.cursor).ok().as_ref()
-            }) {
+        let stored = match again {
+            // A read again answers only the ledger row of the first answer.
+            Some((_, Some(row))) => Some(self.read_own_row(&ctx, Some(row)).await?),
+            _ => self.lookup(&ctx, again.is_some()).await?,
+        };
+        if let Some(stored) = stored {
+            // A first answer that had no ledger row has none to read again.
+            if again.is_some_and(|(_, row)| row.is_none()) {
                 return Err(stored_result_gone());
             }
             tracing::debug!(method, actor = ctx.actor.name(), seq = %stored.cursor.seq, "daemon.dispatch.replayed");
             // A replay read again only reads: the first replay ran the erasure.
-            if let Some(deleted) = deleted
-                && again.is_none()
-            {
-                self.erase_after_replayed_delete(
-                    stored.erasure.map_or(deleted, ReplayedDelete::Named),
-                    &stored.cursor,
-                    &method,
-                )
-                .await?;
-            }
-            return replay_result(&method, stored);
+            return if again.is_some() {
+                replay_result(&method, stored)
+            } else {
+                self.replay(deleted, stored, &method, &ctx).await
+            };
         }
         if is_mutating {
             // Sizes and counts first, with their usual errors: each text
@@ -1658,7 +1660,7 @@ impl Board {
                 .map_err(|error| ApiError::invalid_request(error.to_string()))?;
             refuse_token_text(&method, &body)?;
         }
-        if let Some(first) = again {
+        if let Some((first, _)) = again {
             return self
                 .replay_item_key_again(body, &ctx, key_fingerprint, first)
                 .await;
@@ -1702,17 +1704,7 @@ impl Board {
                 ) && ctx.idempotency.is_some() =>
             {
                 match self.lookup(&ctx, false).await? {
-                    Some(stored) => {
-                        if let Some(deleted) = deleted {
-                            self.erase_after_replayed_delete(
-                                stored.erasure.map_or(deleted, ReplayedDelete::Named),
-                                &stored.cursor,
-                                &method,
-                            )
-                            .await?;
-                        }
-                        replay_result(&method, stored)
-                    }
+                    Some(stored) => self.replay(deleted, stored, &method, &ctx).await,
                     None => Err(error),
                 }
             }
@@ -1743,6 +1735,140 @@ impl Board {
             );
         }
         result
+    }
+
+    /// Answers a keyed replay. A delete runs its erase, then answers from
+    /// its own ledger row, which a delete during the erase can rewrite.
+    async fn replay(
+        &self,
+        deleted: Option<ReplayedDelete>,
+        stored: StoredResult,
+        method: &str,
+        ctx: &WriteCtx,
+    ) -> Result<Value, ApiError> {
+        let Some(deleted) = deleted.filter(|_| self.attachments.is_some()) else {
+            board_store::commit_note::record_row(stored.row());
+            return replay_result(method, stored);
+        };
+        let deleted = stored.erasure.map_or(deleted, ReplayedDelete::Named);
+        let erased = self
+            .erase_after_replayed_delete(deleted, &stored.cursor, method)
+            .await;
+        let current = self.read_own_row(ctx, Some(stored.row())).await?;
+        erased?;
+        replay_result(method, current)
+    }
+
+    /// The one read of a request's own ledger row after its commit: it
+    /// answers only the row `row` names, by the request's lookup path, and
+    /// records that row in the commit note. No row to name, another row
+    /// under the key, no row, or a failed read answers `read_first`. A
+    /// credential or visibility refusal stays. It never runs an erase.
+    async fn read_own_row(
+        &self,
+        ctx: &WriteCtx,
+        row: Option<LedgerRow>,
+    ) -> Result<StoredResult, ApiError> {
+        let row = row.ok_or_else(stored_result_gone)?;
+        #[cfg(feature = "test-support")]
+        if self.hooks.take_fail_ledger_read() {
+            return Err(stored_result_gone());
+        }
+        match self.lookup(ctx, true).await {
+            Ok(Some(stored)) if stored.row() == row => {
+                board_store::commit_note::record_row(row);
+                Ok(stored)
+            }
+            Err(error)
+                if matches!(
+                    error.code,
+                    board_protocol::ErrorCode::Unauthorized
+                        | board_protocol::ErrorCode::Forbidden
+                        | board_protocol::ErrorCode::NotFound
+                ) =>
+            {
+                Err(error)
+            }
+            Ok(_) | Err(_) => Err(stored_result_gone()),
+        }
+    }
+
+    /// Runs a delete with [`Self::delete_and_erase`] and gets the write time
+    /// of its ledger row after the write. A failed read gives no time.
+    async fn delete_with_ledger<T, W>(
+        &self,
+        ctx: &WriteCtx,
+        what: &'static str,
+        replayed: Option<board_store::DeletedKind>,
+        write: W,
+        source: board_store::ErasureSource,
+    ) -> Result<(Written<DeleteAnswer<T>>, Result<(), ApiError>), ApiError>
+    where
+        T: Send + 'static,
+        W: std::future::Future<Output = Result<Written<T>, StoreError>> + Send + 'static,
+    {
+        let store = Arc::clone(&self.store);
+        let hosted = self.hosted_read_member(&ctx.actor).is_some();
+        let ledger = (self.attachments.is_some() && ctx.idempotency.is_some()).then(|| ctx.clone());
+        self.delete_and_erase(
+            what,
+            ctx.idempotency.is_some(),
+            replayed,
+            async move {
+                let written = write.await?;
+                let created_at = match &ledger {
+                    Some(ctx) => {
+                        let (replayed, cursor) = (written.replayed, written.cursor);
+                        ledger_row_created_at(store.as_ref(), ctx, hosted, replayed, cursor).await
+                    }
+                    None => None,
+                };
+                Ok(Written {
+                    erasure: written.erasure,
+                    value: DeleteAnswer {
+                        value: written.value,
+                        created_at,
+                    },
+                    events: written.events,
+                    cursor: written.cursor,
+                    inbox_cursor: written.inbox_cursor,
+                    replayed: written.replayed,
+                })
+            },
+            move |_| source,
+        )
+        .await
+    }
+
+    /// Answers a delete after its erase. A keyed delete answers from its
+    /// own ledger row.
+    async fn delete_answer<T: serde::de::DeserializeOwned>(
+        &self,
+        ctx: &WriteCtx,
+        written: Written<DeleteAnswer<T>>,
+        erased: Result<(), ApiError>,
+    ) -> Result<Written<T>, ApiError> {
+        let (value, inbox_cursor) = if self.attachments.is_some() && ctx.idempotency.is_some() {
+            let row = written.value.created_at.map(|created_at| LedgerRow {
+                cursor: written.cursor,
+                created_at,
+            });
+            let current = self.read_own_row(ctx, row).await?;
+            erased?;
+            let current = restored::<T>(current)?;
+            (current.value, current.inbox_cursor)
+        } else {
+            erased?;
+            (written.value.value, written.inbox_cursor)
+        };
+        Ok(Written {
+            erasure: written.erasure,
+            value,
+            events: written.events,
+            cursor: written.cursor,
+            inbox_cursor,
+            replayed: written.replayed,
+        })
     }
 
     /// Runs the erase for a keyed replay. For a number, key or slug, it gets
@@ -2695,24 +2821,23 @@ impl Board {
                     .map_err(map_store_error)?;
                 // Erase the board's files in the same task as the write.
                 // A replay from the writer gets the board id from the delete event.
-                let (store, ctx) = (Arc::clone(&self.store), ctx.clone());
+                let (store, owned) = (Arc::clone(&self.store), ctx.clone());
                 let (written, erased) = self
-                    .delete_and_erase(
+                    .delete_with_ledger(
+                        ctx,
                         "board",
-                        ctx.idempotency.is_some(),
                         Some(board_store::DeletedKind::Board),
-                        async move { store.delete_board(&ctx, board).await },
-                        move |_| board_store::ErasureSource::Board(board),
+                        async move { store.delete_board(&owned, board).await },
+                        board_store::ErasureSource::Board(board),
                     )
                     .await?;
-                erased?;
                 let Written {
                     value: deleted,
                     cursor,
                     inbox_cursor,
                     replayed,
                     ..
-                } = written;
+                } = self.delete_answer(ctx, written, erased).await?;
                 value(&Deleted {
                     deleted,
                     cursor,
@@ -4241,28 +4366,27 @@ impl Board {
                 let (cascade, detach) = (params.cascade, params.detach);
                 // Erase files of the deleted items in the same task as the write.
                 // A replay from the writer gets the item id from the delete event.
-                let (store, ctx) = (Arc::clone(&self.store), ctx.clone());
+                let (store, owned) = (Arc::clone(&self.store), ctx.clone());
                 let (written, erased) = self
-                    .delete_and_erase(
+                    .delete_with_ledger(
+                        ctx,
                         "item",
-                        ctx.idempotency.is_some(),
                         Some(board_store::DeletedKind::Item),
                         async move {
                             store
-                                .delete_item(&ctx, item, cascade, detach, precondition)
+                                .delete_item(&owned, item, cascade, detach, precondition)
                                 .await
                         },
-                        move |_| board_store::ErasureSource::Item(item),
+                        board_store::ErasureSource::Item(item),
                     )
                     .await?;
-                erased?;
                 let Written {
                     value: deleted,
                     cursor,
                     inbox_cursor,
                     replayed,
                     ..
-                } = written;
+                } = self.delete_answer(ctx, written, erased).await?;
                 value(&Deleted {
                     deleted,
                     cursor,
@@ -4545,20 +4669,21 @@ impl Board {
             }
             RequestBody::DeleteComment(params) => {
                 let comment = params.comment;
-                let (store, ctx) = (Arc::clone(&self.store), ctx.clone());
+                let (store, owned) = (Arc::clone(&self.store), ctx.clone());
                 let (written, erased) = self
-                    .delete_and_erase(
+                    .delete_with_ledger(
+                        ctx,
                         "comment",
-                        ctx.idempotency.is_some(),
                         None,
-                        async move { store.delete_comment(&ctx, comment).await },
-                        move |_| board_store::ErasureSource::Comment(comment),
+                        async move { store.delete_comment(&owned, comment).await },
+                        board_store::ErasureSource::Comment(comment),
                     )
                     .await?;
                 if !written.replayed
                     && let Some(attachments) = self.attachments.as_ref()
                 {
                     let released = written
+                        .value
                         .value
                         .removed_attachments
                         .iter()
@@ -4568,8 +4693,7 @@ impl Board {
                         attachments.note_released(released);
                     }
                 }
-                erased?;
-                comment_delete_result(written)
+                comment_delete_result(self.delete_answer(ctx, written, erased).await?)
             }
             RequestBody::PurgeCommentRevisions(params) => {
                 let written = self
@@ -4723,20 +4847,44 @@ impl Board {
                 // Erase the file in the same task as the write if it has no other use.
                 let (store, owned) = (Arc::clone(&self.store), ctx.clone());
                 let (written, erased) = self
-                    .delete_and_erase(
+                    .delete_with_ledger(
+                        ctx,
                         "attachment",
-                        ctx.idempotency.is_some(),
                         None,
                         async move { store.delete_attachment(&owned, attachment, if_owner).await },
-                        move |_| board_store::ErasureSource::Attachment(attachment),
+                        board_store::ErasureSource::Attachment(attachment),
                     )
                     .await?;
                 if !written.replayed {
-                    attachments.note_released(written.value.size);
+                    attachments.note_released(written.value.value.size);
                 }
-                erased?;
+                let written = self.delete_answer(ctx, written, erased).await?;
+                let mut attachment = written.value;
+                // An unkeyed delete has no ledger row that a parent delete
+                // rewrites: it reads the parent after the erase.
+                if ctx.idempotency.is_none() {
+                    let parent = self
+                        .store
+                        .attachment_parent_deleted(attachment.item_id, attachment.comment_id)
+                        .await;
+                    match parent {
+                        Ok(false) => {}
+                        Ok(true) => attachment.redact_file_metadata(),
+                        Err(error) => {
+                            tracing::warn!(
+                                error_class = store_error_class(&error),
+                                "attachment.delete.parent_read_failed"
+                            );
+                            return Err(ApiError::unavailable(
+                                "the attachment is deleted, but its answer could not be \
+                                 checked; do not send the delete again",
+                                false,
+                            ));
+                        }
+                    }
+                }
                 value(&AttachmentDeleted {
-                    attachment: written.value,
+                    attachment,
                     cursor: written.cursor,
                     replayed: written.replayed,
                 })
@@ -6321,6 +6469,46 @@ fn known_reaction(name: board_core::ReactionName) -> Result<board_core::Reaction
     } else {
         Ok(name)
     }
+}
+
+/// A delete's result with the write time of its ledger row, if known.
+struct DeleteAnswer<T> {
+    value: T,
+    created_at: Option<Timestamp>,
+}
+
+/// The write time of the ledger row at `cursor`. A first write wrote the
+/// row at `ctx.now`. A writer replay reads the row by the path of
+/// [`Board::lookup`]: scoped for a hosted agent. A row at another cursor,
+/// a replaced row or a failed read gives no time.
+async fn ledger_row_created_at(
+    store: &dyn Store,
+    ctx: &WriteCtx,
+    hosted: bool,
+    replayed: bool,
+    cursor: Cursor,
+) -> Option<Timestamp> {
+    if !replayed {
+        return Some(ctx.now);
+    }
+    let (identity, agent) = (ctx.idempotency.as_ref()?, ctx.actor.id()?);
+    let row = if hosted {
+        store.lookup_scoped_idempotency(ctx).await
+    } else {
+        store
+            .lookup_idempotency(
+                agent,
+                &identity.key,
+                &identity.method,
+                &identity.fingerprint,
+                ctx.now,
+            )
+            .await
+    };
+    row.ok()
+        .flatten()
+        .filter(|row| row.cursor == cursor)
+        .map(|row| row.created_at)
 }
 
 fn restored<T: serde::de::DeserializeOwned>(stored: StoredResult) -> Result<Written<T>, ApiError> {

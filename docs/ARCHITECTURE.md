@@ -2653,11 +2653,25 @@ of every deleted item (below, "What an item or board delete clears").
   which can now name another item or board. The daemon tries the pending
   erase again at its next start and at each collector pass.
   An unkeyed attachment delete also answers `retryable: false` after commit.
-  A repeat answers `not_found`.
+  A repeat answers `not_found`. After the erase, an unkeyed attachment
+  delete reads its item and comment again. If the item is gone, or the
+  comment is gone or deleted, the answer has the placeholder metadata
+  (`deleted-attachment`, `application/octet-stream`, a zero hash). If that
+  read fails, the answer is a non-retryable `unavailable` that names no
+  file metadata. Without a key, `board attach rm` sends the fixed key
+  `attach-rm:<attachment>`, so the same command replays the delete.
   If a delete has committed and the owner of the blob root refuses the file
   erase, the answer is a non-retryable `unavailable`.
   The file and its pending record stay until the operator resolves the owner
   or follows the restore guide.
+  A keyed delete reads its own ledger row again after the erase and answers
+  from it, so the answer has a redaction that a parent delete made during
+  the erase. The row must have the cursor and the write time (`created_at`)
+  of the request. A first write wrote its row at the request time. A writer
+  replay reads the time of its row by the lookup path of the request
+  (scoped for a hosted agent). If the row is gone, another row has the key,
+  or a read of the row fails, the delete answers the read-first
+  `unavailable` after the erase. A credential or visibility refusal stays.
   A keyed retry of an item or board delete that
   named its target by number, key or slug cannot resolve that reference
   any more: it reads the deleted id from the delete's own `item_deleted`
@@ -2871,7 +2885,10 @@ generation right before they send:
   store records it in a commit note that the transport opens around the
   dispatch (a task-local scope in `board-store`). So a request's own delete
   does not withhold its reply. A delete that commits after the request's
-  commit and before the check does. The global check includes deletes
+  commit and before the check does. A first-run attachment delete whose
+  answer has the placeholder metadata holds no removable text: only the
+  credential check and a hosted watch decide its release. The global check
+  includes deletes
   of other text. For a hosted write or replay that watches the items in
   its result, the watches cover item deletes. Its generation check uses
   the last commit excluding item deletes. Board deletes, comment deletes
@@ -3771,7 +3788,8 @@ fn feed(&self) -> EventFeed;
 - `WriteCtx { actor, now, idempotency: Option<Idempotency { key, method,
   fingerprint }> }`.
 - `lookup_idempotency(agent, key, method, fingerprint, now) -> Option<StoredResult
-  { value, cursor }>` (records are keyed by `(agent, key)`, so one agent can
+  { value, cursor, created_at }>`
+  (records are keyed by `(agent, key)`, so one agent can
   never replay another's result; results that carry a token are never stored) lets the daemon answer a retried mutation **before**
   resolving its refs: a retried `delete_board web` must replay its stored
   result even though `web` no longer resolves. The daemon checks it first
@@ -5241,7 +5259,10 @@ under the lock.
   root only if it holds no files. An entry in the object directory
   (`attachments/sha256/`) that is not part of the blob layout also counts.
   If the unmarked root holds files, the daemon answers with a non-retryable
-  `unavailable`. It deletes nothing in the root. A delete never writes a
+  `unavailable`. It deletes nothing in the root. The listing goes on after
+  a shard or a leaf that it cannot read. If a part cannot be read and every
+  entry found is a blob, the answer is a retryable `unavailable`; an entry
+  that is not a blob gives the non-retryable answer. A delete never writes a
   marker. Without a marker, a standalone attachment delete proceeds only if
   the root is empty. A comment, item or board delete commits. The erase
   pass then refuses, and keeps the erasure records and the files. The

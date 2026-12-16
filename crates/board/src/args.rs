@@ -1465,6 +1465,8 @@ pub(crate) enum Attach {
         output: Option<PathBuf>,
     },
     /// Remove one attachment.
+    ///
+    /// Without --idempotency-key, it sends the fixed key `attach-rm:<attachment>`.
     Rm {
         attachment: AttachmentId,
         #[arg(long)]

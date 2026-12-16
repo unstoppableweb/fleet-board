@@ -989,6 +989,9 @@ enum ReplyKind {
     FirstRunReadMessages,
     /// A first-run write whose reply holds board data.
     FirstRunData(&'static str),
+    /// A first-run write's read-first error: released as
+    /// [`Self::FirstRunData`], never counted as a withheld reply.
+    FirstRunError,
     FirstRunNoData,
     /// The error of a scoped call, which can name protected state.
     ScopedError,
@@ -1226,12 +1229,14 @@ fn hosted_answer(release: ReleaseDecision<'_>, kind: ReplyKind) -> Result<Handof
         (D::Allow(decision), _) => return Ok(decision),
         (D::Refused(error), _) if refused(&error) => error,
         (_, K::FirstRunReadMessages) => board_daemon::board::first_run_messages_unreleased(),
-        (D::Redacted(_), K::FirstRunData(_)) => board_daemon::board::first_run_reply_withheld(),
-        (D::VisibilityChanged, K::FirstRunData(_)) => ApiError::read_first(
+        (D::Redacted(_), K::FirstRunData(_) | K::FirstRunError) => {
+            board_daemon::board::first_run_reply_withheld()
+        }
+        (D::VisibilityChanged, K::FirstRunData(_) | K::FirstRunError) => ApiError::read_first(
             "the change committed, but board access changed before the reply was sent; \
              read the current state, and do not send this request again as it is",
         ),
-        (D::Refused(_), K::FirstRunData(_)) => ApiError::read_first(
+        (D::Refused(_), K::FirstRunData(_) | K::FirstRunError) => ApiError::read_first(
             "the change committed, but the credential check was inconclusive; \
              read the current state, and do not send this request again as it is",
         ),
@@ -1244,10 +1249,12 @@ fn hosted_answer(release: ReleaseDecision<'_>, kind: ReplyKind) -> Result<Handof
             ApiError::snapshot_required("board access changed; read a new snapshot")
         }
         (D::Redacted(_), K::KeyedReplay) => board_daemon::board::stored_result_gone(),
-        (D::DeadlineExceeded, K::KeyedReplay | K::FirstRunData(_)) => ApiError::read_first(
-            "the change committed, but its reply was not released in time; \
-             read the current state, and do not send this request again as it is",
-        ),
+        (D::DeadlineExceeded, K::KeyedReplay | K::FirstRunData(_) | K::FirstRunError) => {
+            ApiError::read_first(
+                "the change committed, but its reply was not released in time; \
+                 read the current state, and do not send this request again as it is",
+            )
+        }
         (D::DeadlineExceeded, _) => ApiError::unavailable(
             "the reply was not released in time; send the request again",
             true,
@@ -1744,6 +1751,30 @@ fn rereads_ids(body: &RequestBody, error: &ApiError) -> bool {
             .is_some_and(|details| details["reread_ids"] == true)
 }
 
+/// Whether `error` is a read-first answer (`details.read_first`).
+fn read_first(error: &ApiError) -> bool {
+    error
+        .details
+        .as_ref()
+        .is_some_and(|details| details["read_first"] == true)
+}
+
+/// Whether `reply` is a first-run attachment delete's answer with the
+/// placeholder metadata, which holds no removable text.
+fn placeholder_attachment_delete(body: &RequestBody, reply: &serde_json::Value) -> bool {
+    if !matches!(body, RequestBody::DeleteAttachment(_)) {
+        return false;
+    }
+    let Ok(deleted) =
+        serde_json::from_value::<board_protocol::rpc::AttachmentDeleted>(reply.clone())
+    else {
+        return false;
+    };
+    let mut placeholder = deleted.attachment.clone();
+    placeholder.redact_file_metadata();
+    !deleted.replayed && placeholder == deleted.attachment
+}
+
 async fn dispatch_checked(
     board: &Board,
     identity: &Identity,
@@ -1765,7 +1796,7 @@ async fn dispatch_checked(
     let mut runs = 0;
     // The first reply of a keyed replay: a run again only reads its stored
     // result (`replay_stored`), and never runs the mutation.
-    let mut replayed: Option<serde_json::Value> = None;
+    let mut replayed: Option<(serde_json::Value, Option<board_store::LedgerRow>)> = None;
     let hosted = member.is_some();
     let write = hosted
         && mutates
@@ -1813,9 +1844,16 @@ async fn dispatch_checked(
         let dispatch = Box::pin(board_store::write_scope::collect(
             board_store::commit_note::scope(async {
                 match &replayed {
-                    Some(first) => {
+                    Some((first, row)) => {
                         board
-                            .replay_stored_session(request.clone(), &actor, surface, session, first)
+                            .replay_stored_session(
+                                request.clone(),
+                                &actor,
+                                surface,
+                                session,
+                                first,
+                                *row,
+                            )
                             .await
                     }
                     None => {
@@ -1857,6 +1895,15 @@ async fn dispatch_checked(
             }
             last
         };
+        // A first-run reply or error with no removable text: the
+        // credential and a hosted watch decide, not the generation.
+        let released = |kind| {
+            let mut last = check(kind, None, LastCheck::Credential);
+            if let LastCheck::Hosted { own, .. } = &mut last {
+                *own = note.seq();
+            }
+            last
+        };
         let mut last = match &result {
             Ok(_) if shutdown => None,
             Ok(_) if probe => Some(check(ReplyKind::Global, None, LastCheck::Credential)),
@@ -1873,6 +1920,12 @@ async fn dispatch_checked(
                 Some(generation),
                 LastCheck::Reply(generation),
             )),
+            // A first-run attachment delete that answers the placeholder
+            // metadata holds no removable text: the credential and a hosted
+            // watch decide, not the generation.
+            Ok(reply) if mutates && placeholder_attachment_delete(&request.body, reply) => {
+                Some(released(ReplyKind::FirstRunData(method)))
+            }
             Ok(_) if mutates && !first_run_unchecked(&request.body) => {
                 let kind = if matches!(request.body, RequestBody::ReadMessages(_)) {
                     ReplyKind::FirstRunReadMessages
@@ -1883,6 +1936,12 @@ async fn dispatch_checked(
             }
             Ok(_) if mutates => {
                 hosted.then(|| check(ReplyKind::FirstRunNoData, None, LastCheck::Credential))
+            }
+            // A committed write whose answer it cannot establish answers
+            // `read_first`, with no data. Hosted, the release keeps that
+            // answer; in the default mode the error has no last check.
+            Err(error) if mutates && read_first(error) => {
+                hosted.then(|| released(ReplyKind::FirstRunError))
             }
             // A first-run `read_messages` marked its messages read before its
             // scoping read failed: the reply keeps `reread_ids`.
@@ -1896,8 +1955,19 @@ async fn dispatch_checked(
             )),
             _ => None,
         };
+        // A reply with no removable text (a placeholder answer or a
+        // read-first error) watches the grants only, never items: a delete
+        // of its item is what made it.
+        let data_free = match &result {
+            Ok(reply) => mutates && placeholder_attachment_delete(&request.body, reply),
+            Err(error) => mutates && read_first(error),
+        };
         let scoped = write
             && last.as_mut().is_some_and(|check| {
+                if data_free {
+                    check.watch_write(&[WriteDependency::AllGrants], false);
+                    return false;
+                }
                 scope_write(check, &request.body, result.as_ref().ok(), &seen)
             });
         if reread && let Some(auth) = &identity.0 {
@@ -1932,7 +2002,7 @@ async fn dispatch_checked(
             && replayed.is_none()
             && let Ok(first) = result
         {
-            replayed = Some(first);
+            replayed = Some((first, note.row()));
         }
         runs += 1;
         if runs == RPC_REDACTION_RUNS {

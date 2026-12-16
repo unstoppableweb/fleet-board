@@ -6969,6 +6969,9 @@ fn attachments_upload_replay_download_and_remove() -> Result<()> {
     assert_eq!(fs::read(output_path)?, first_bytes);
 
     board.output(&["-b", "web", "attach", "rm", attachment_id], 0)?;
+    // The same command sends the same default key: it replays the remove.
+    let again = board.json(&["-b", "web", "attach", "rm", attachment_id])?;
+    assert_eq!(again["replayed"], true);
     let listed = board.json(&["-b", "web", "attach", "list", item_id])?;
     assert_eq!(
         listed["items"].as_array().context("attachment page")?.len(),

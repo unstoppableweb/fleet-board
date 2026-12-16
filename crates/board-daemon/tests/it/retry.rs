@@ -40,6 +40,19 @@ pub(super) struct GateStore {
     before_credential_gate: AtomicBool,
     delete_before_create: Option<ItemId>,
     key_miss_gate: AtomicBool,
+    ledger: LedgerGate,
+}
+
+/// Pauses or fails one later idempotency lookup of a test.
+#[derive(Debug, Default)]
+pub(super) struct LedgerGate {
+    /// Pauses the second lookup before it reads, as the first after its miss.
+    pause_second: bool,
+    /// Fails the lookup with this number (0 is the first) once.
+    fail: Option<usize>,
+    failed: AtomicBool,
+    /// Fails the next attachment parent read once.
+    fail_parent: AtomicBool,
 }
 
 impl GateStore {
@@ -57,7 +70,26 @@ impl GateStore {
             before_credential_gate: AtomicBool::new(false),
             delete_before_create: None,
             key_miss_gate: AtomicBool::new(false),
+            ledger: LedgerGate::default(),
         }
+    }
+
+    /// Pauses the second idempotency lookup before it reads.
+    pub(super) fn pause_second_lookup(mut self) -> Self {
+        self.ledger.pause_second = true;
+        self
+    }
+
+    /// Fails idempotency lookup `number` (0 is the first) once.
+    pub(super) fn fail_lookup(mut self, number: usize) -> Self {
+        self.ledger.fail = Some(number);
+        self
+    }
+
+    /// Fails the next attachment parent read once.
+    pub(super) fn fail_parent_read(self) -> Self {
+        self.ledger.fail_parent.store(true, Ordering::Release);
+        self
     }
 }
 
@@ -402,6 +434,16 @@ impl Store for GateStore {
         fingerprint: &Fingerprint,
         now: Timestamp,
     ) -> Result<Option<StoredResult>, StoreError> {
+        let number = self.lookups.load(Ordering::Relaxed);
+        if self.ledger.fail == Some(number) && !self.ledger.failed.swap(true, Ordering::AcqRel) {
+            return Err(StoreError::Unavailable(
+                "scripted ledger read failure".to_owned(),
+            ));
+        }
+        if self.ledger.pause_second && number == 1 {
+            self.missed.notify_one();
+            self.committed.notified().await;
+        }
         let result = self
             .inner
             .lookup_idempotency(agent, key, method, fingerprint, now)
@@ -1102,6 +1144,18 @@ impl Store for GateStore {
     ) -> Result<std::collections::BTreeSet<String>, StoreError> {
         self.inner.recorded_blob_erasures(keys).await
     }
+    async fn attachment_parent_deleted(
+        &self,
+        item: board_core::ItemId,
+        comment: Option<board_core::CommentId>,
+    ) -> Result<bool, StoreError> {
+        if self.ledger.fail_parent.swap(false, Ordering::AcqRel) {
+            return Err(StoreError::Unavailable(
+                "scripted parent read failure".to_owned(),
+            ));
+        }
+        self.inner.attachment_parent_deleted(item, comment).await
+    }
     async fn attachment_admission(
         &self,
         item: board_core::ItemId,
@@ -1179,6 +1233,7 @@ async fn retries_lookup_again_when_a_concurrent_delete_removes_the_reference() -
         before_credential_gate: AtomicBool::new(false),
         delete_before_create: None,
         key_miss_gate: AtomicBool::new(false),
+        ledger: LedgerGate::default(),
     });
     let board = Board::new(gate.clone(), meta());
     let delete = request(
@@ -1810,6 +1865,7 @@ async fn key_deleted_between_lookup_and_create_cannot_insert_with_unresolved_def
         before_credential_gate: AtomicBool::new(false),
         delete_before_create: Some(id),
         key_miss_gate: AtomicBool::new(false),
+        ledger: LedgerGate::default(),
     });
     let board = Board::new(gate.clone(), meta());
     // The fake commits the concurrent deletion after resolve_item(Key) but
@@ -1887,6 +1943,7 @@ async fn rotation_between_token_lookup_and_revocation_subscription_refuses_old_t
         before_credential_gate: AtomicBool::new(false),
         delete_before_create: None,
         key_miss_gate: AtomicBool::new(false),
+        ledger: LedgerGate::default(),
     });
     let board = Arc::new(Board::new(gate.clone(), meta()));
     let registration = board
@@ -2012,6 +2069,7 @@ async fn cancelled_credential_requests_still_revoke_after_commit() -> TestResult
         before_credential_gate: AtomicBool::new(false),
         delete_before_create: None,
         key_miss_gate: AtomicBool::new(false),
+        ledger: LedgerGate::default(),
     });
     let board = Arc::new(Board::new(gate.clone(), meta()));
     for method in ["rotate_agent_token", "disable_agent"] {
@@ -2109,6 +2167,7 @@ async fn held_self_rotation_cannot_replace_an_admin_rotation_or_disable() -> Tes
         before_credential_gate: AtomicBool::new(false),
         delete_before_create: None,
         key_miss_gate: AtomicBool::new(false),
+        ledger: LedgerGate::default(),
     });
     let board = Arc::new(Board::new(gate.clone(), meta()));
     for method in ["rotate_agent_token", "disable_agent"] {
@@ -2204,6 +2263,7 @@ async fn key_created_after_preflight_miss_replays_across_reference_changes() -> 
             before_credential_gate: AtomicBool::new(false),
             delete_before_create: None,
             key_miss_gate: AtomicBool::new(true),
+            ledger: LedgerGate::default(),
         });
         let waiting = Board::new(gate.clone(), meta());
         let pending = create.clone();
@@ -2273,6 +2333,7 @@ async fn keyed_retry_replays_when_its_key_now_names_the_other_kind() -> TestResu
         before_credential_gate: AtomicBool::new(false),
         delete_before_create: None,
         key_miss_gate: AtomicBool::new(false),
+        ledger: LedgerGate::default(),
     });
     let board = Board::new(gate.clone(), meta());
     let delete = request(json!({

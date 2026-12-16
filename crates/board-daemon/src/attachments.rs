@@ -1352,18 +1352,38 @@ impl AttachmentService {
         pin: &Arc<dyn PinnedBlobRoot>,
         path: Gate,
     ) -> Result<OwnerProof, ApiError> {
-        let page = pin.list_group(None).await.map_err(|_| gate_unavailable())?;
-        if !page.keys.is_empty() || page.unexpected > 0 {
-            let count = page.unexpected.saturating_add(page.keys.len() as u64);
-            return refuse_adoption(pin, self.store.store_id(), path, count)
+        // The inspection reads every group: a page ends at a group with
+        // keys, and a later group can hold an entry that is not a blob.
+        // It ends at the first page with such an entry: the refusal is
+        // certain.
+        let (mut keys, mut unexpected, mut skipped) = (0_u64, 0_u64, false);
+        let mut after = None;
+        loop {
+            let page = pin
+                .list_group(after.as_ref())
                 .await
-                .map(|()| OwnerProof::Same);
+                .map_err(|_| gate_unavailable())?;
+            keys = keys.saturating_add(page.keys.len() as u64);
+            unexpected = unexpected.saturating_add(page.unexpected);
+            skipped |= page.skipped;
+            let Some(last) = page.keys.last().filter(|_| unexpected == 0) else {
+                break;
+            };
+            after = Some(last.clone());
         }
-        if page.skipped {
+        // An entry that is not a blob refuses at once. Blob keys beside a
+        // part that cannot be read give the retryable answer.
+        if skipped && unexpected == 0 {
             return Err(ApiError::unavailable(
                 "attachment storage could not be inspected; retry later",
                 true,
             ));
+        }
+        if keys > 0 || unexpected > 0 {
+            let count = unexpected.saturating_add(keys);
+            return refuse_adoption(pin, self.store.store_id(), path, count)
+                .await
+                .map(|()| OwnerProof::Same);
         }
         Ok(OwnerProof::Absent)
     }

@@ -556,6 +556,62 @@ async fn a_group_listing_counts_entries_that_are_not_blobs() -> TestResult {
 }
 
 #[tokio::test]
+async fn a_group_listing_keeps_scanning_after_an_unreadable_shard() -> TestResult {
+    if nix::unistd::geteuid().is_root() {
+        return Ok(());
+    }
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().join("blobs");
+    let store = open_store(&root).await?;
+    let unreadable = root.join("sha256/00");
+    let later = root.join("sha256/ab");
+    fs::create_dir(&unreadable)?;
+    fs::create_dir(&later)?;
+    fs::write(later.join("stray"), b"This is not a blob.")?;
+    let pinned = store.pin_root().await?;
+
+    fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000))?;
+    let page = pinned.list_group(None).await;
+    fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o700))?;
+
+    let page = page?;
+    assert!(page.skipped);
+    assert!(page.unexpected > 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_group_listing_counts_unexpected_entries_after_a_skipped_lookup() -> TestResult {
+    if nix::unistd::geteuid().is_root() {
+        return Ok(());
+    }
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().join("blobs");
+    let store = open_store(&root).await?;
+    let shard = root.join("sha256/00");
+    fs::create_dir(&shard)?;
+    // The stray entry is in a later shard, which the listing reads after
+    // the failed lookups.
+    fs::create_dir(root.join("sha256/ab"))?;
+    fs::write(root.join("sha256/ab/stray"), b"Not a blob.")?;
+    fs::write(shard.join("00".repeat(32)), b"First leaf.")?;
+    fs::write(
+        shard.join(format!("00{}", "11".repeat(31))),
+        b"Second leaf.",
+    )?;
+    let pinned = store.pin_root().await?;
+
+    fs::set_permissions(&shard, fs::Permissions::from_mode(0o400))?;
+    let page = pinned.list_group(None).await;
+    fs::set_permissions(&shard, fs::Permissions::from_mode(0o700))?;
+
+    let page = page?;
+    assert!(page.skipped);
+    assert!(page.unexpected > 0);
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_group_listing_reports_an_inaccessible_shard() -> TestResult {
     if nix::unistd::geteuid().is_root() {
         return Ok(());
@@ -574,7 +630,7 @@ async fn a_group_listing_reports_an_inaccessible_shard() -> TestResult {
 
     let page = page?;
     assert!(page.skipped);
-    assert_eq!(page.keys, Vec::<BlobKey>::new());
+    assert_eq!(page.keys.as_slice(), std::slice::from_ref(&second));
 
     let page = pinned.list_group(None).await?;
     assert!(!page.skipped);
@@ -1153,4 +1209,19 @@ impl AsyncRead for PausingReader {
         }
         Poll::Ready(Ok(()))
     }
+}
+
+#[tokio::test]
+async fn a_group_listing_goes_on_after_a_shard_open_error() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().join("blobs");
+    let store = open_store(&root).await?;
+    fs::create_dir(root.join("sha256/00"))?;
+    fs::create_dir(root.join("sha256/ab"))?;
+    fs::write(root.join("sha256/ab/stray"), b"Not a blob.")?;
+    board_blob::fail_next_shard_open(&root, "00");
+    let page = store.pin_root().await?.list_group(None).await?;
+    assert!(page.skipped);
+    assert!(page.unexpected > 0);
+    Ok(())
 }
