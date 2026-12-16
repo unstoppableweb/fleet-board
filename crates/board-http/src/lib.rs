@@ -2759,10 +2759,10 @@ async fn inbox_events(
         let actor = auth.actor();
         let watch = watch_hosted(&state.board, &actor, false, None);
         stream.visibility = match tokio::time::timeout_at(by, watch).await {
-            Ok(watch) if tokio::time::Instant::now() < by => match watch {
-                Ok(watch) => watch,
-                Err(error) => return api_error(error),
-            },
+            Ok(Ok(watch)) if tokio::time::Instant::now() < by => watch,
+            Ok(Err(_)) => {
+                return api_error(ApiError::unavailable("the stream could not start", true));
+            }
             _ => return api_error(ApiError::unavailable("the read ran out of time", true)),
         };
     }
@@ -2938,12 +2938,47 @@ impl HttpState {
     }
 }
 
+/// The outcome of one pass of [`hosted_egress`].
+enum EgressPass {
+    /// The chunk is withheld.
+    Withheld,
+    /// The chunk leaves, or the reset in its place.
+    Release(Option<Cursor>),
+    /// A grant ended while the pass waited: read the grants again.
+    Again,
+}
+
 async fn hosted_egress(
     store: &dyn board_store::Store,
     hosted: &HostedSse,
     chunk: EgressChunk,
     gate: Option<&test_support::Hold>,
 ) -> Result<Option<EgressChunk>, ()> {
+    let deadline = release_deadline();
+    loop {
+        match hosted_egress_pass(store, hosted, &chunk, gate, deadline).await? {
+            EgressPass::Withheld => return Ok(None),
+            EgressPass::Release(None) => return Ok(Some(chunk)),
+            EgressPass::Release(Some(cursor)) => {
+                return Ok(Some(EgressChunk {
+                    generation: None,
+                    access: None,
+                    end: true,
+                    bytes: Bytes::from(sse::format_reset("snapshot_required", &cursor)),
+                }));
+            }
+            EgressPass::Again => {}
+        }
+    }
+}
+
+async fn hosted_egress_pass(
+    store: &dyn board_store::Store,
+    hosted: &HostedSse,
+    chunk: &EgressChunk,
+    gate: Option<&test_support::Hold>,
+    deadline: tokio::time::Instant,
+) -> Result<EgressPass, ()> {
     let auth = &hosted.auth;
     let boards = chunk
         .access
@@ -2954,7 +2989,6 @@ async fn hosted_egress(
         required.extend_from_slice(boards);
         required.extend_from_slice(&hosted.selected);
     }
-    let deadline = release_deadline();
     let membership = if required.is_empty() {
         None
     } else {
@@ -2989,7 +3023,7 @@ async fn hosted_egress(
                 .and_then(|event| event.reconcile)
                 .is_some_and(|board| granted.contains(&board))
             {
-                return Ok(None);
+                return Ok(EgressPass::Withheld);
             }
             // The reset names a head read after the grant check, never
             // the cursor of the withheld event.
@@ -2998,13 +3032,13 @@ async fn hosted_egress(
         _ => None,
     };
     // The one final check of every chunk, a heartbeat too: a pending end of
-    // a watched access is waited for, within the deadline. Any answer but
-    // release ends the stream; the client resumes from its last cursor.
+    // a watched access is waited for, within the deadline.
     let watches: Vec<&board_store::ReadWatch> = membership
         .iter()
         .chain(&hosted.visibility)
         .map(AsRef::as_ref)
         .collect();
+    let open = watches.iter().all(|watch| watch.is_open());
     let release = verify_before_release(
         store,
         (&watches, None),
@@ -3015,18 +3049,18 @@ async fn hosted_egress(
         deadline,
     )
     .await;
-    let ReleaseDecision::Allow(_handoff) = release else {
-        return Err(());
-    };
-    Ok(Some(match reset {
-        Some(cursor) => EgressChunk {
-            generation: None,
-            access: None,
-            end: true,
-            bytes: Bytes::from(sse::format_reset("snapshot_required", &cursor)),
-        },
-        None => chunk,
-    }))
+    match release {
+        ReleaseDecision::Allow(_handoff) => Ok(EgressPass::Release(reset)),
+        // A board stream reads its grants again when they end during the
+        // wait. Any other answer, and any answer on the inbox stream, ends
+        // the stream; the client resumes from its last cursor.
+        ReleaseDecision::VisibilityChanged
+            if open && hosted.visibility.is_none() && tokio::time::Instant::now() < deadline =>
+        {
+            Ok(EgressPass::Again)
+        }
+        _ => Err(()),
+    }
 }
 
 /// The body of an SSE response: the chunks of the egress queue, in order,
