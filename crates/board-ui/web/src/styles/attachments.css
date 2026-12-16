@@ -142,7 +142,6 @@ button.file-chip:focus-visible {
   align-items: flex-start;
   gap: var(--space-item);
   padding: var(--space-item) var(--space-group);
-  border-bottom: 1px solid var(--line-primary);
 }
 
 .preview-heading {
