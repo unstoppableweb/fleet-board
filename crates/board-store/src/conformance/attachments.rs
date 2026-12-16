@@ -631,12 +631,30 @@ pub async fn attachment_usage_contract(store: Arc<dyn Store>) -> CaseResult {
         ])
         .await?;
     assert_eq!(store.pending_blob_erasures().await?, Vec::<String>::new());
-    // A deleted item is a gone parent, with or without a comment.
+    // A deleted item is a gone parent, with or without a comment, also
+    // with a comment of another item. That comment on its own live item is
+    // not gone.
+    let elsewhere = add_comment(store.as_ref(), &actor, other.id, 17).await?;
     let precondition = Precondition::default();
     store
         .delete_item(&actor, item.id, false, false, precondition)
         .await?;
     assert!(store.attachment_parent_deleted(item.id, None).await?);
+    assert!(
+        store
+            .attachment_parent_deleted(item.id, Some(keeper))
+            .await?
+    );
+    assert!(
+        store
+            .attachment_parent_deleted(item.id, Some(elsewhere))
+            .await?
+    );
+    assert!(
+        !store
+            .attachment_parent_deleted(other.id, Some(elsewhere))
+            .await?
+    );
     Ok(())
 }
 
