@@ -1758,6 +1758,64 @@ async fn an_invalid_blob_key_stays_pending() -> TestResult {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn attachment_erase_drain_waits_for_failed_upload_cleanup() -> TestResult {
+    const BYTES: &[u8] = b"failed upload cleanup";
+    let temp = tempfile::tempdir()?;
+    let local = Arc::new(LocalBlobStore::open(temp.path().join("attachments")).await?);
+    let publish_gate = Arc::new(Gate::default());
+    let cleanup_gate = Arc::new(Gate::default());
+    let cleanup_hook = armed_hook(&cleanup_gate, &Arc::new(AtomicBool::new(true)));
+    let blobs: Arc<dyn BlobStore> = Arc::new(ControlledBlobStore {
+        publish_gate: Some(Arc::clone(&publish_gate)),
+        ..ControlledBlobStore::plain(Arc::clone(&local))
+    });
+    let (_home, board, actor, item) = Box::pin(setup(blobs)).await?;
+    board
+        .attachments()
+        .ok_or("attachments were not enabled")?
+        .set_cleanup_hook_for_testing(cleanup_hook);
+    let comment = erase_case_comment(&board, &actor, item).await?;
+    let upload = tokio::spawn({
+        let board = Arc::clone(&board);
+        let actor = actor.clone();
+        let comment = comment.clone();
+        async move { erase_case_upload(&board, &actor, item, &comment, BYTES).await }
+    });
+    timeout(Duration::from_secs(10), publish_gate.entered.notified()).await?;
+    board
+        .store()
+        .delete_comment(
+            &board_store::WriteCtx {
+                actor: actor.clone(),
+                now: Timestamp::now(),
+                idempotency: None,
+                surface: None,
+                client_session: None,
+            },
+            comment.parse()?,
+        )
+        .await?;
+    publish_gate.release.notify_one();
+    timeout(Duration::from_secs(10), cleanup_gate.entered.notified()).await?;
+    let service = board.attachments().ok_or("attachments were not enabled")?;
+    let mut drain = std::pin::pin!(service.drain());
+    assert!(
+        futures::poll!(&mut drain).is_pending(),
+        "drain must wait for cleanup"
+    );
+    cleanup_gate.release.notify_one();
+    timeout(Duration::from_secs(10), &mut drain).await?;
+    let result = timeout(Duration::from_secs(10), upload).await??;
+    assert!(result.is_err(), "the attachment commit must fail");
+    assert!(!holds_file(&local, BYTES).await?);
+    assert_eq!(
+        board.store().pending_blob_erasures().await?,
+        Vec::<String>::new()
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_erase_pass_and_the_collector_delete_through_the_checked_handle() -> TestResult {
     let temp = tempfile::tempdir()?;
     let root = temp.path().join("attachments");
