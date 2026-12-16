@@ -2473,7 +2473,7 @@ function Activity(p: { controller: ItemController; track: () => void; blocked: (
   );
   const projectPage = (): boolean => p.props.layout === "page" && p.props.kind === "project";
   return (
-    <section class="item-section" aria-labelledby="item-activity-head" data-testid="activity-section" ref={section}>
+    <section class="item-section item-activity" aria-labelledby="item-activity-head" data-testid="activity-section" ref={section}>
       <div class="section-head">
         <h3 id="item-activity-head" tabindex="-1" ref={headEl}>
           {projectPage() ? "Project activity" : "Activity"}{" "}
