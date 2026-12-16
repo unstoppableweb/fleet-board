@@ -590,7 +590,10 @@ async fn a_group_listing_counts_unexpected_entries_after_a_skipped_lookup() -> T
     let store = open_store(&root).await?;
     let shard = root.join("sha256/00");
     fs::create_dir(&shard)?;
-    fs::write(shard.join("stray"), b"Not a blob.")?;
+    // The stray entry is in a later shard, which the listing reads after
+    // the failed lookups.
+    fs::create_dir(root.join("sha256/ab"))?;
+    fs::write(root.join("sha256/ab/stray"), b"Not a blob.")?;
     fs::write(shard.join("00".repeat(32)), b"First leaf.")?;
     fs::write(
         shard.join(format!("00{}", "11".repeat(31))),
@@ -1206,4 +1209,19 @@ impl AsyncRead for PausingReader {
         }
         Poll::Ready(Ok(()))
     }
+}
+
+#[tokio::test]
+async fn a_group_listing_goes_on_after_a_shard_open_error() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let root = directory.path().join("blobs");
+    let store = open_store(&root).await?;
+    fs::create_dir(root.join("sha256/00"))?;
+    fs::create_dir(root.join("sha256/ab"))?;
+    fs::write(root.join("sha256/ab/stray"), b"Not a blob.")?;
+    board_blob::fail_next_shard_open(&root, "00");
+    let page = store.pin_root().await?.list_group(None).await?;
+    assert!(page.skipped);
+    assert!(page.unexpected > 0);
+    Ok(())
 }

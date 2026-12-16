@@ -776,6 +776,33 @@ pub fn after_leaf_check(digest_hex: &str, hook: impl FnOnce() + Send + 'static) 
 type DirectoryKey = (u64, u64);
 
 #[cfg(feature = "conformance")]
+static SHARD_OPEN_FAILURES: LazyLock<Mutex<Vec<(DirectoryKey, String)>>> =
+    LazyLock::new(Mutex::default);
+
+#[cfg(feature = "conformance")]
+/// Fails the next listing open of `shard` under this root with an I/O error.
+pub fn fail_next_shard_open(path: &Path, shard: &str) {
+    if let Ok(metadata) = fs::metadata(path)
+        && let Ok(mut failures) = SHARD_OPEN_FAILURES.lock()
+    {
+        failures.push(((metadata.dev(), metadata.ino()), shard.to_owned()));
+    }
+}
+
+#[cfg(feature = "conformance")]
+fn take_shard_open_failure(root: &File, shard: &str) -> bool {
+    let Ok(metadata) = root.metadata() else {
+        return false;
+    };
+    let wanted = ((metadata.dev(), metadata.ino()), shard.to_owned());
+    let Ok(mut failures) = SHARD_OPEN_FAILURES.lock() else {
+        return false;
+    };
+    let found = failures.iter().position(|failure| *failure == wanted);
+    found.map(|index| failures.remove(index)).is_some()
+}
+
+#[cfg(feature = "conformance")]
 type MarkerParseHook = Box<dyn FnOnce() + Send>;
 
 #[cfg(feature = "conformance")]
@@ -1114,8 +1141,20 @@ fn list_group_at(root: &File, after: Option<&BlobKey>) -> Result<BlobPage, BlobE
     let first_shard = after.map(|key| &key.digest_hex()[..2]);
     let keep = |name: &str| first_shard.is_none_or(|first| name > first);
     let mut page = BlobPage::default();
-    for name in list_shards_at(&objects, keep, &mut page.unexpected)? {
-        let shard = match open_dir_at_with(&objects, &name, map_listing_directory_open) {
+    let mut top = 0;
+    let shards = list_shards_at(&objects, keep, &mut top)?;
+    if after.is_none() {
+        page.unexpected = top;
+    }
+    for name in shards {
+        let opened = open_dir_at_with(&objects, &name, map_listing_directory_open);
+        #[cfg(feature = "conformance")]
+        let opened = if take_shard_open_failure(root, &name) {
+            Err(map_io(io::Error::other("injected shard open failure")))
+        } else {
+            opened
+        };
+        let shard = match opened {
             Ok(shard) => shard,
             Err(BlobError::Corrupt(message)) if message == SHARD_NOT_ACCESSIBLE => {
                 tracing::warn!("blob.list.shard_not_accessible");
@@ -1133,7 +1172,11 @@ fn list_group_at(root: &File, after: Option<&BlobKey>) -> Result<BlobPage, BlobE
                 continue;
             }
             Err(BlobError::NotFound) => continue,
-            Err(error) => return Err(error),
+            Err(_) => {
+                tracing::warn!("blob.list.shard_not_readable");
+                page.skipped = true;
+                continue;
+            }
         };
         #[cfg(feature = "conformance")]
         if let Ok(metadata) = root.metadata()
@@ -1187,11 +1230,21 @@ fn list_shard_at(
     keys: &mut BTreeSet<BlobKey>,
     unexpected: &mut u64,
 ) -> Result<bool, BlobError> {
-    let mut stream = Dir::from_fd(shard.try_clone().map_err(map_io)?.into())
-        .map_err(|error| map_io(error.into()))?;
+    let stream = shard
+        .try_clone()
+        .ok()
+        .and_then(|shard| Dir::from_fd(shard.into()).ok());
+    let Some(mut stream) = stream else {
+        tracing::warn!("blob.list.shard_not_readable");
+        return Ok(true);
+    };
     let mut skipped = false;
     for entry in stream.iter() {
-        let entry = entry.map_err(|error| map_io(error.into()))?;
+        let Ok(entry) = entry else {
+            tracing::warn!("blob.list.shard_not_readable");
+            skipped = true;
+            break;
+        };
         let leaf = entry.file_name();
         if matches!(leaf.to_bytes(), b"." | b"..") {
             continue;

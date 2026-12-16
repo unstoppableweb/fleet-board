@@ -4914,3 +4914,46 @@ async fn a_replay_read_again_checks_the_ledger_row_identity() -> TestResult {
     }
     Ok(())
 }
+
+/// An unmarked root with an unreadable shard `00`, a blob in a later shard
+/// and a stray entry in shard `ff`: upload, collection and a standalone
+/// delete refuse with the non-retryable answer and keep the files.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stray_entry_after_a_blob_and_an_unreadable_shard_blocks_adoption() -> TestResult {
+    if nix::unistd::geteuid().is_root() {
+        return Ok(());
+    }
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("attachments");
+    let local = Arc::new(LocalBlobStore::open(&root).await?);
+    let (_board_home, board, actor, item) = Box::pin(setup(local.clone())).await?;
+    let service = board.attachments().ok_or("attachments were not enabled")?;
+    let mut body = Cursor::new(b"first blob");
+    let uploaded = service
+        .upload(upload_request(item, 10), &actor, None, &mut body)
+        .await?;
+    let blob_shard = uploaded.attachment.sha256.to_string()[..2].to_owned();
+    assert!(blob_shard.as_str() > "00" && blob_shard.as_str() < "ff");
+    fs::remove_file(root.join("store_id"))?;
+    fs::create_dir(root.join("sha256/ff"))?;
+    fs::write(root.join("sha256/ff/stray"), b"not a blob")?;
+    let unreadable = root.join("sha256/00");
+    fs::DirBuilder::new().mode(0o000).create(&unreadable)?;
+
+    let mut body = Cursor::new(b"new upload");
+    let upload = service
+        .upload(upload_request(item, 10), &actor, None, &mut body)
+        .await;
+    let collection = service.collect_garbage().await;
+    let id = uploaded.attachment.id;
+    let delete = json!({"method":"delete_attachment","params":{"attachment":id}});
+    let delete = dispatch(&board, &actor, delete).await;
+    fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o700))?;
+    assert_storage_refusal(upload, false, UNADOPTED)?;
+    assert_storage_refusal(collection, false, UNADOPTED)?;
+    assert_storage_refusal(delete, false, UNADOPTED)?;
+    assert!(!root.join("store_id").exists());
+    assert_eq!(fs::read(root.join("sha256/ff/stray"))?, b"not a blob");
+    assert_eq!(board.store().get_attachment(id).await?.value.id, id);
+    Ok(())
+}
