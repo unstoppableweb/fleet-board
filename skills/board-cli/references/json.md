@@ -200,13 +200,10 @@ An active wait adds `wait_id` to the item card, and an active structured
 wait also adds `waiting_questions`. The clear contract: A non-null `wait`
 turns on the identity check: another wait, or no wait, is
 `conflict/wait_cleared` and writes nothing. A missing or null `wait` turns
-the check off and clears any current wait; null never means "this wait has
-no `wait_id`". `if_version` works with or without `wait`, and a replacement
-wait changes the version. Every wait set after the change has a `wait_id`,
-and so does every structured wait, also one set before the change. Only a
-plain wait set before the change (before the daemon announced
-`wait.identity`) has none: for it, the guard is `if_version` (MCP and RPC,
-and `--if-version` in the CLI). Each question has `id`, `header`, `question`, `options`,
+the check off. A clear without a target returns `conflict/ambiguous_wait`
+for multiple active waits. `if_version` works with or without `wait`, and
+a replacement changes the version. If a plain wait has no ID, use
+`--if-version` in the CLI. Each question has `id`, `header`, `question`, `options`,
 `multi_select`, and optional `recommended` and `context`. The legacy
 `waiting_question` field remains a readable Markdown rendering.
 `task answer` returns the cleared item and a comment with
@@ -219,6 +216,8 @@ labels and optional freeform response, without repeating the prompt. The
 structured payload retains the question ids and resolved selections.
 The asker's `waiting_on` inbox notice carries the same resolved `answers`
 array; plain-comment quick replies have no fabricated structured answers.
+On a wait notice, optional `ref.wait` gives the `wait_id` of the affected
+wait. A notice without this field does not identify a specific wait.
 When a non-human wait target expires, the wait stays on the card, the expiry
 sweep records a `waiting_on` change with `target_expired: true` (`from` and
 `to` hold the same snapshot), and only the asker gets one `waiting_on` notice
@@ -239,12 +238,12 @@ comment exceeds 16 KiB, its error reports the excess. During an interactive
 answer, the CLI also lets you choose one answer to edit while keeping the
 rest. Malformed JSON is `invalid_request` (exit 64); an unreadable input path
 follows the existing `unavailable` convention (exit 1).
-These bounds are also announced in the handshake manifest. A second submit
-for a cleared or replaced wait returns `conflict/wait_cleared` (exit 4);
+The handshake manifest lists these bounds. Active and cleared waits accept
+answers. An answered or replaced wait returns `conflict/wait_cleared` (exit 4);
 same-key retries return the original result. The CLI always sends the current
 wait id or the explicit `--wait`; direct `answer_wait` RPC calls require
-`wait` from the task card (omission is `invalid_request`). Structured waits
-and answers are task-only, enforced by the daemon too.
+`wait` from the item (omission is `invalid_request`). The CLI limits structured
+waits and answers to tasks. The daemon accepts them on projects only with SQLite.
 
 A complete `--questions` file is a JSON array of one to ten questions. This
 example shows every field. `options`, `multi_select`, `recommended` and
@@ -508,7 +507,7 @@ A keyed retry (the same `--idempotency-key`, or a `task create --key`) whose sto
 {"error":{"code":"unavailable","message":"a delete committed while the reply was prepared, and the stored result is gone; read the current state before you send this request again","details":{"read_first":true},"retryable":false}}
 ```
 
-The same error comes for a first run, keyed or not, when a delete committed after your change and before its reply was sent. Your change committed (the message says so), but the reply is not sent, because it can hold the deleted text. Do not send the same command again as it is: read the current state first, then decide.
+For a first run, keyed or not, `details.read_first` means your change committed but the daemon withheld the reply. The message gives the reason. A delete can remove text from the reply. On a hosted board, access can also change or the release check can run out of time. Read the current state before you decide what to do. Do not repeat the change as it is.
 
 `rate_limited` is an error with `retryable: true`; it exits 1 so callers can inspect JSON and retry. `conflict/inbox_full` is exit 4. A forbidden `settings set` by an agent-kind identity exits 7. `board inbox wait` and `board task wait` have no JSON success result: they exit 2 when their condition is met, and 0 when the timeout expires or Ctrl-C is pressed. One exception: a `task wait` that skipped events (its event stream reset) and then times out prints `{"matched":false,"reason":"timeout","may_have_missed":true}` on stdout with `--json`, still with exit 0, because the task may have reached and left the condition meanwhile. Check the task before you rely on it. A task wait follows the task to a new board, evaluating `--status` and `--category` against the destination's task statuses; if the move reaches the condition it exits 2, otherwise it keeps waiting there. `task wait` exits 5 if the task is deleted. A stale `inbox wait --after` cursor is `snapshot_required` and exits 1.
 

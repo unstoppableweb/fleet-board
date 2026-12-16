@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::agent::AgentRef;
-use crate::id::{AgentId, BoardId, StatusId, TaskId};
+use crate::id::{AgentId, BoardId, StatusId, TaskId, WaitId};
 use crate::item::ItemId;
 use crate::status::StatusCategory;
 
@@ -63,6 +63,29 @@ pub enum ConflictReason {
     /// The wait group was cleared or replaced before its answer was submitted.
     #[error("the wait was already answered, cleared or replaced")]
     WaitCleared,
+    /// An active wait already exists for this `(item, agent, asker)` tuple.
+    #[error("an active wait already exists on {agent} ({wait_id})")]
+    WaitExists {
+        /// Existing active wait id.
+        wait_id: WaitId,
+        /// Recipient of the existing wait.
+        agent: Box<AgentRef>,
+        /// Asker of the existing wait, when known.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        asker: Option<Box<AgentRef>>,
+    },
+    /// Multiple active waits matched an untargeted clear.
+    #[error("{count} active waits match; specify wait, agent or asker")]
+    AmbiguousWait {
+        /// Number of matching active waits.
+        count: u64,
+    },
+    /// Adding another wait would exceed the per-item active wait limit.
+    #[error("an item may have at most {limit} active waits")]
+    TooManyWaits {
+        /// Maximum active waits allowed on one item.
+        limit: u64,
+    },
     /// An idempotency key was reused with different parameters.
     #[error("idempotency key reused for a different request")]
     IdempotencyKeyReused,

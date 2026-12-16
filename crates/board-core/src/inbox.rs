@@ -10,7 +10,7 @@ use crate::comment::CommentBody;
 use crate::cursor::{EventTag, Seq};
 use crate::error::CoreError;
 use crate::event::{EventBody, HandOffReason, ItemChange, MoveReason, RelationChangeReason};
-use crate::id::{AgentId, BoardId, CommentId, MessageId};
+use crate::id::{AgentId, BoardId, CommentId, MessageId, WaitId};
 use crate::item::{
     CreatorLevel, ItemCard, ItemId, ItemTitle, RelatedItem, RelationKind, SubscriptionLevel,
 };
@@ -19,7 +19,7 @@ use crate::status::StatusName;
 use crate::text::{multi_line, single_line, validated_string};
 use crate::time::Timestamp;
 use crate::urgency::{RecipientRole, Urgency};
-use crate::wait::ResolvedWaitAnswer;
+use crate::wait::{ResolvedWaitAnswer, WaitClearKind};
 
 mod system_sender {
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -115,6 +115,9 @@ pub enum Topic {
     DepsCleared,
     /// An item began or stopped waiting on an agent.
     WaitingOn,
+    /// A new or reactivated wait expects a response from this recipient.
+    #[cfg_attr(feature = "json-schema", schemars(skip))]
+    WaitRequested,
     /// An agent was added as a subscriber.
     Subscribe,
     /// An agent was automatically added to a board.
@@ -171,6 +174,7 @@ impl Topic {
             Self::Owner => "owner",
             Self::DepsCleared => "deps_cleared",
             Self::WaitingOn => "waiting_on",
+            Self::WaitRequested => "wait_requested",
             Self::Subscribe => "subscribe",
             Self::Mentioned => "mentioned",
             Self::ItemCreated => "item_created",
@@ -218,6 +222,9 @@ pub struct MessageRef {
     /// with no control characters.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub channel: Option<String>,
+    /// Wait id associated with a wait notification, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait: Option<WaitId>,
 }
 
 impl MessageRef {
@@ -317,6 +324,10 @@ pub struct MessageSummary {
     /// Resolved structured answers on a wait-answer notice.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answers: Option<Vec<ResolvedWaitAnswer>>,
+    /// Set by inbox scoping when the generated text of the message must be
+    /// hidden though its item reference stays. Never on the wire.
+    #[serde(skip)]
+    pub text_hidden: bool,
 }
 
 impl From<&Message> for MessageSummary {
@@ -333,6 +344,7 @@ impl From<&Message> for MessageSummary {
             created_at: message.created_at,
             read_at: message.read_at,
             answers: message.answers.clone(),
+            text_hidden: false,
         }
     }
 }
@@ -362,6 +374,10 @@ pub enum MessageRemovalReason {
     tag = "kind",
     content = "data",
     rename_all = "snake_case"
+)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "MessageReceived is the common inbox event"
 )]
 pub enum InboxEventBody {
     /// A batch exhausted retries or was permanently refused.
@@ -1149,20 +1165,34 @@ pub fn notifications(change: NotificationChange<'_>) -> Vec<Notification> {
                 );
             }
 
-            if let Some(previous_wait) =
-                changes
-                    .as_deref()
-                    .unwrap_or_default()
-                    .iter()
-                    .find_map(|change| match change {
-                        ItemChange::WaitingOn {
-                            from: Some(previous),
-                            to: None,
-                            ..
-                        } => Some(previous),
-                        _ => None,
-                    })
-            {
+            let changes = changes.as_deref().unwrap_or_default();
+            let multi_wait = has_multiple_wait_changes(changes);
+            for item_change in changes {
+                let ItemChange::WaitingOn {
+                    from: Some(previous_wait),
+                    to: None,
+                    ..
+                } = item_change
+                else {
+                    continue;
+                };
+                let reference = wait_reference(
+                    change.board.id,
+                    item.id,
+                    None,
+                    change.seq,
+                    previous_wait.wait_id,
+                );
+                let body = match previous_wait.asker.as_ref() {
+                    Some(asker) if multi_wait && Some(asker.id) != change.actor => format!(
+                        "@{} cleared the wait for @{}. Asked by @{}.",
+                        change.actor_name, previous_wait.agent.name, asker.name
+                    ),
+                    _ => format!(
+                        "@{} cleared the wait for @{}.",
+                        change.actor_name, previous_wait.agent.name
+                    ),
+                };
                 let recipients = filter_recipients(&change, [previous_wait.agent.id]);
                 push_notifications(
                     &mut out,
@@ -1174,12 +1204,32 @@ pub fn notifications(change: NotificationChange<'_>) -> Vec<Notification> {
                     ),
                     Topic::WaitingOn,
                     &item_subject(&change.board.slug, item, "No longer waiting on you"),
-                    &format!(
-                        "@{} cleared the wait for @{}.",
-                        change.actor_name, previous_wait.agent.name
-                    ),
-                    &item_reference(change.board.id, item.id, None, change.seq),
+                    &body,
+                    &reference,
                 );
+                if multi_wait
+                    && let Some(asker) = previous_wait.asker.as_ref()
+                    && asker.id != previous_wait.agent.id
+                {
+                    let asker_recipients = filter_recipients(&change, [asker.id]);
+                    push_notifications(
+                        &mut out,
+                        targets(
+                            &change,
+                            Topic::WaitingOn,
+                            asker_recipients,
+                            Roles::All(RecipientRole::Asker),
+                        ),
+                        Topic::WaitingOn,
+                        &item_subject(
+                            &change.board.slug,
+                            item,
+                            &format!("No longer waiting on @{}", previous_wait.agent.name),
+                        ),
+                        &body,
+                        &reference,
+                    );
+                }
             }
         }
         EventBody::ItemBoardChanged {
@@ -1302,30 +1352,25 @@ pub fn notifications(change: NotificationChange<'_>) -> Vec<Notification> {
             }
         }
         EventBody::ItemUpdated { item, changes, .. } if item.board_id == change.board.id => {
-            if let Some((from, to, comment, reactivated, target_expired)) = changes
-                .as_deref()
-                .unwrap_or_default()
-                .iter()
-                .find_map(|change| match change {
-                    crate::ItemChange::WaitingOn {
-                        from,
-                        to,
-                        comment,
-                        reactivated,
-                        target_expired,
-                        ..
-                    } => Some((
-                        from.as_ref(),
-                        to.as_ref(),
-                        comment,
-                        *reactivated,
-                        *target_expired,
-                    )),
-                    _ => None,
-                })
-            {
-                if target_expired {
-                    if let Some(snapshot) = to.or(from)
+            let wait_changes = changes.as_deref().unwrap_or_default();
+            let multi_wait = has_multiple_wait_changes(wait_changes);
+            for item_change in wait_changes {
+                let crate::ItemChange::WaitingOn {
+                    from,
+                    to,
+                    comment,
+                    answers,
+                    reactivated,
+                    target_expired,
+                    clear_kind,
+                    forced,
+                    reason,
+                } = item_change
+                else {
+                    continue;
+                };
+                if *target_expired {
+                    if let Some(snapshot) = to.as_ref().or(from.as_ref())
                         && let Some(asker) = snapshot.asker.as_ref()
                     {
                         let recipients = filter_recipients(&change, [asker.id]);
@@ -1343,18 +1388,27 @@ pub fn notifications(change: NotificationChange<'_>) -> Vec<Notification> {
                                 "@{} cannot answer the wait on {}#{}: its credential expired. Ask another agent or clear the wait.",
                                 snapshot.agent.name, change.board.slug, item.number
                             ),
-                            &item_reference(change.board.id, item.id, None, change.seq),
+                            &wait_reference(
+                                change.board.id,
+                                item.id,
+                                None,
+                                change.seq,
+                                snapshot.wait_id,
+                            ),
                         );
                     }
-                    return out;
+                    continue;
                 }
-                if let Some(target) = to {
-                    let previous_target =
-                        from.filter(|previous| previous.agent.id != target.agent.id);
+                if let Some(target) = to.as_ref() {
+                    let previous_target = from
+                        .as_ref()
+                        .filter(|previous| previous.agent.id != target.agent.id);
                     let recipients =
                         item_recipients(&change, Some(target.agent.id), SubscriptionFloor::Status);
+                    let reference =
+                        wait_reference(change.board.id, item.id, None, change.seq, target.wait_id);
                     let waiting_for = format!("Waiting on @{}", target.agent.name);
-                    if !(reactivated && change.actor == Some(target.agent.id)) {
+                    if !(*reactivated && change.actor == Some(target.agent.id)) {
                         push_notifications(
                             &mut out,
                             targets(
@@ -1370,7 +1424,7 @@ pub fn notifications(change: NotificationChange<'_>) -> Vec<Notification> {
                             Topic::WaitingOn,
                             &item_subject(&change.board.slug, item, "Waiting on you"),
                             &target.question,
-                            &item_reference(change.board.id, item.id, None, change.seq),
+                            &reference,
                         );
                     }
                     push_notifications(
@@ -1391,7 +1445,7 @@ pub fn notifications(change: NotificationChange<'_>) -> Vec<Notification> {
                         Topic::WaitingOn,
                         &item_subject(&change.board.slug, item, &waiting_for),
                         &target.question,
-                        &item_reference(change.board.id, item.id, None, change.seq),
+                        &reference,
                     );
                     if let Some(previous) = previous_target {
                         let recipients = item_recipients(
@@ -1417,10 +1471,16 @@ pub fn notifications(change: NotificationChange<'_>) -> Vec<Notification> {
                             Topic::WaitingOn,
                             &item_subject(&change.board.slug, item, "No longer waiting on you"),
                             &body,
-                            &item_reference(change.board.id, item.id, None, change.seq),
+                            &wait_reference(
+                                change.board.id,
+                                item.id,
+                                None,
+                                change.seq,
+                                previous.wait_id,
+                            ),
                         );
                     }
-                } else if let Some(previous) = from {
+                } else if let Some(previous) = from.as_ref() {
                     let mut recipients = item_recipients(
                         &change,
                         Some(previous.agent.id),
@@ -1435,37 +1495,69 @@ pub fn notifications(change: NotificationChange<'_>) -> Vec<Notification> {
                         recipients.sort_unstable();
                         recipients.dedup();
                     }
-                    let body = if comment.is_some() {
+                    let asker_suffix = previous
+                        .asker
+                        .as_ref()
+                        .filter(|_| multi_wait)
+                        .map(|agent| format!(" Asked by @{}.", agent.name))
+                        .unwrap_or_default();
+                    let is_forced = *forced || *clear_kind == Some(WaitClearKind::Forced);
+                    let body = if is_forced {
+                        let mut text = format!(
+                            "@{} deliberately cleared the wait for @{}.{asker_suffix}",
+                            change.actor_name, previous.agent.name
+                        );
+                        if let Some(reason_text) = reason.as_deref() {
+                            text.push_str("\n\nReason: ");
+                            text.push_str(reason_text);
+                        }
+                        text
+                    } else if *clear_kind == Some(WaitClearKind::Withdrawn) {
                         format!(
-                            "@{} answered the question for @{} by comment.",
+                            "@{} withdrew the wait for @{}.{asker_suffix}",
+                            change.actor_name, previous.agent.name
+                        )
+                    } else if comment.is_some() {
+                        format!(
+                            "@{} answered the question for @{} by comment.{asker_suffix}",
                             change.actor_name, previous.agent.name
                         )
                     } else {
                         format!(
-                            "@{} cleared the wait for @{} explicitly.",
+                            "@{} cleared the wait for @{} explicitly.{asker_suffix}",
                             change.actor_name, previous.agent.name
                         )
                     };
-                    let subject = item_subject(
-                        &change.board.slug,
-                        item,
-                        &format!("No longer waiting on @{}", previous.agent.name),
-                    );
-                    let reference = item_reference(change.board.id, item.id, None, change.seq);
-                    let answers = match change.event {
-                        EventBody::ItemUpdated { changes, .. } => changes
-                            .as_deref()
-                            .unwrap_or_default()
-                            .iter()
-                            .find_map(|change| match change {
-                                crate::ItemChange::WaitingOn {
-                                    answers: Some(answers),
-                                    ..
-                                } => Some(answers.to_vec()),
-                                _ => None,
-                            }),
-                        _ => None,
+                    let default_subject = if is_forced {
+                        item_subject(
+                            &change.board.slug,
+                            item,
+                            &format!(
+                                "Wait on @{} cleared by @{}",
+                                previous.agent.name, change.actor_name
+                            ),
+                        )
+                    } else {
+                        item_subject(
+                            &change.board.slug,
+                            item,
+                            &format!("No longer waiting on @{}", previous.agent.name),
+                        )
                     };
+                    let waited_on_subject =
+                        if is_forced || *clear_kind == Some(WaitClearKind::Withdrawn) {
+                            item_subject(&change.board.slug, item, "No longer waiting on you")
+                        } else {
+                            default_subject.clone()
+                        };
+                    let reference = wait_reference(
+                        change.board.id,
+                        item.id,
+                        None,
+                        change.seq,
+                        previous.wait_id,
+                    );
+                    let answers_vec = answers.as_ref().map(|items| items.to_vec());
                     let asker_roles = asker.map(|asker| (asker, RecipientRole::Asker));
                     let waited_on = [(previous.agent.id, RecipientRole::WaitedOn)];
                     let explicit: Vec<_> = waited_on.into_iter().chain(asker_roles).collect();
@@ -1475,18 +1567,23 @@ pub fn notifications(change: NotificationChange<'_>) -> Vec<Notification> {
                         recipients,
                         Roles::Item(&explicit),
                     ) {
-                        let mut notification = notification(
+                        let subject = if recipient == previous.agent.id {
+                            &waited_on_subject
+                        } else {
+                            &default_subject
+                        };
+                        let mut notice = notification(
                             recipient,
                             role,
                             Topic::WaitingOn,
-                            &subject,
+                            subject,
                             &body,
                             &reference,
                         );
                         if Some(recipient) == asker {
-                            notification.answers.clone_from(&answers);
+                            notice.answers.clone_from(&answers_vec);
                         }
-                        out.push(notification);
+                        out.push(notice);
                     }
                 }
             }
@@ -1682,6 +1779,80 @@ pub fn overflow_digest(
 /// Subject shared by every backend's overflow digest.
 pub const OVERFLOW_SUBJECT: &str = "Inbox notification overflow";
 
+/// Heading of the per-item entries in an overflow digest body.
+pub const OVERFLOW_ITEMS_HEADING: &str = "\nMost-notified items:\n";
+
+/// Body that replaces the generated text of a notice about an item that the
+/// reader cannot read.
+pub const HIDDEN_NOTICE_BODY: &str = "This notice is about a task that you cannot read.";
+
+/// Body that replaces the generated text of a notice about a task that the
+/// reader can read, when the text named a board that the reader cannot read.
+pub const HIDDEN_BOARD_NOTICE_BODY: &str =
+    "This notice named a board that you cannot read. Read the task for its current state.";
+
+/// The topic counts of an overflow digest body: the text before the
+/// per-item entries.
+#[must_use]
+pub fn overflow_digest_counts(body: &str) -> &str {
+    body.split_once(OVERFLOW_ITEMS_HEADING)
+        .map_or(body, |(counts, _)| counts)
+}
+
+/// The tasks and boards that a notice built from `body` can name besides the
+/// task in its reference: the event's own task, the tasks that it relates,
+/// and the boards that the event records for them (a moved task's source and
+/// target boards included). A duplicate notice is built from an item move or
+/// release or a relation change, and a move notice from a board change; an
+/// event of another kind gives `None`.
+#[must_use]
+pub fn quoted_items(topic: Topic, body: &EventBody) -> Option<(Vec<ItemId>, Vec<BoardId>)> {
+    let (mut items, mut boards) = (Vec::new(), Vec::new());
+    match (topic, body) {
+        (
+            Topic::Duplicate,
+            EventBody::ItemMoved { item, changes, .. }
+            | EventBody::ItemReleased { item, changes, .. },
+        ) => {
+            items.push(item.id);
+            boards.push(item.board_id);
+            items.extend(item.duplicate_of.iter().map(|duplicate| duplicate.id));
+            boards.extend(item.duplicate_of.iter().map(|duplicate| duplicate.board_id));
+            for change in changes.as_deref().unwrap_or_default() {
+                if let ItemChange::Relations { added, .. } = change {
+                    items.extend(added.iter().map(|relation| relation.item.id));
+                    boards.extend(added.iter().map(|relation| relation.item.board_id));
+                }
+            }
+        }
+        (
+            Topic::Duplicate,
+            EventBody::RelationsChanged {
+                item_id,
+                item,
+                added,
+                ..
+            },
+        ) => {
+            items.push(*item_id);
+            boards.extend(item.iter().map(|card| card.board_id));
+            let duplicates = item.iter().filter_map(|card| card.duplicate_of.as_ref());
+            for duplicate in duplicates {
+                items.push(duplicate.id);
+                boards.push(duplicate.board_id);
+            }
+            items.extend(added.iter().map(|relation| relation.item.id));
+            boards.extend(added.iter().map(|relation| relation.item.board_id));
+        }
+        (Topic::Board, EventBody::ItemBoardChanged { item, from, to, .. }) => {
+            items.push(item.id);
+            boards.extend([from.board_id, to.board_id]);
+        }
+        _ => return None,
+    }
+    Some((items, boards))
+}
+
 /// Renders a digest from indexed topic counts and only the highest-count items.
 /// `top_items` should already be limited by the store query; rendering is
 /// bounded to 50 entries even if a larger slice is supplied.
@@ -1703,7 +1874,7 @@ pub fn overflow_digest_top(
     let mut items: Vec<_> = top_items.iter().take(limits::MAX_OVERFLOW_ITEMS).collect();
     items.sort_by(|a, b| overflow_item_order(a, b));
     if !items.is_empty() {
-        text.push_str("\nMost-notified items:\n");
+        text.push_str(OVERFLOW_ITEMS_HEADING);
         for item in &items {
             use std::fmt::Write as _;
             let _ = writeln!(
@@ -2076,6 +2247,14 @@ fn generated_body(raw: &str) -> MessageBody {
     MessageBody(body)
 }
 
+fn has_multiple_wait_changes(changes: &[ItemChange]) -> bool {
+    changes
+        .iter()
+        .filter(|change| matches!(change, ItemChange::WaitingOn { .. }))
+        .nth(1)
+        .is_some()
+}
+
 fn item_subject(board: &BoardSlug, item: &ItemCard, suffix: &str) -> String {
     format!("{board}#{} {}: {suffix}", item.number, item.title)
 }
@@ -2086,11 +2265,22 @@ fn item_reference(
     comment: Option<CommentId>,
     seq: Seq,
 ) -> MessageRef {
+    wait_reference(board, item, comment, seq, None)
+}
+
+fn wait_reference(
+    board: BoardId,
+    item: ItemId,
+    comment: Option<CommentId>,
+    seq: Seq,
+    wait: Option<WaitId>,
+) -> MessageRef {
     MessageRef {
         board: Some(board),
         item: Some(item),
         comment,
         seq: Some(seq),
+        wait,
         ..MessageRef::default()
     }
 }
@@ -2201,6 +2391,7 @@ mod tests {
             waiting_questions: None,
             wait_id: None,
             waiting_since: None,
+            waits: Vec::new(),
             status_category: None,
             rank: Rank::first(),
             owner,
@@ -2331,6 +2522,7 @@ mod tests {
             attachments: Vec::new(),
             structured: None,
             surface: None,
+            client_session: None,
             revision: 0,
             edited_at: None,
             deleted_at: None,
@@ -2659,6 +2851,9 @@ mod tests {
                 answers: None,
                 reactivated: false,
                 target_expired: false,
+                clear_kind: None,
+                forced: false,
+                reason: None,
             }]),
             dependency_recount_boards: Vec::new(),
         };
@@ -2716,6 +2911,9 @@ mod tests {
                 answers: None,
                 reactivated: true,
                 target_expired: false,
+                clear_kind: None,
+                forced: false,
+                reason: None,
             }]),
             dependency_recount_boards: Vec::new(),
         };
@@ -2831,6 +3029,9 @@ mod tests {
                     answers: None,
                     reactivated: false,
                     target_expired: true,
+                    clear_kind: None,
+                    forced: false,
+                    reason: None,
                 }]),
                 dependency_recount_boards: Vec::new(),
             };
@@ -2886,6 +3087,9 @@ mod tests {
                 answers: None,
                 reactivated: false,
                 target_expired: true,
+                clear_kind: None,
+                forced: false,
+                reason: None,
             }]),
             dependency_recount_boards: Vec::new(),
         };
@@ -2959,6 +3163,7 @@ mod tests {
             Topic::Owner,
             Topic::DepsCleared,
             Topic::WaitingOn,
+            Topic::WaitRequested,
             Topic::Subscribe,
             Topic::Duplicate,
             Topic::Board,
@@ -3015,5 +3220,85 @@ mod tests {
             50
         );
         assert!(top.as_str().contains("and 5 more items"));
+
+        let counts = overflow_digest_counts(top.as_str());
+        assert!(counts.contains("comment: 70"), "{counts}");
+        assert!(!counts.contains("Most-notified"), "{counts}");
+        assert!(!counts.contains("web#") && !counts.contains("more items"));
+        assert_eq!(overflow_digest_counts("no entries"), "no entries");
+    }
+
+    #[test]
+    fn quoted_items_names_the_other_tasks_and_the_source_board() {
+        let canonical = state(None, vec![], "Open").item;
+        let mut duplicate = state(None, vec![], "Open").item;
+        duplicate.duplicate_of = Some(crate::item::DuplicateOf {
+            id: canonical.id,
+            board_id: canonical.board_id,
+            number: canonical.number,
+        });
+        let moved = EventBody::ItemMoved {
+            item: duplicate.clone(),
+            from_status: duplicate.status_id,
+            reason: MoveReason::MarkedDuplicate,
+            message: None,
+            changes: None,
+            cleared_relation: None,
+        };
+        assert_eq!(
+            quoted_items(Topic::Duplicate, &moved),
+            Some((
+                vec![duplicate.id, canonical.id],
+                vec![duplicate.board_id, canonical.board_id]
+            ))
+        );
+        assert_eq!(quoted_items(Topic::Board, &moved), None);
+
+        let related = crate::item::Relation {
+            kind: RelationKind::DuplicatedBy,
+            item: RelatedItem {
+                id: duplicate.id,
+                board_id: duplicate.board_id,
+                number: duplicate.number,
+                title: duplicate.title.clone(),
+                status_category: None,
+            },
+        };
+        let relations = EventBody::RelationsChanged {
+            item_id: canonical.id,
+            item: None,
+            added: vec![related],
+            removed: vec![],
+            reason: RelationChangeReason::Marked,
+            derived: false,
+        };
+        assert_eq!(
+            quoted_items(Topic::Duplicate, &relations),
+            Some((vec![canonical.id, duplicate.id], vec![duplicate.board_id]))
+        );
+
+        let position = |board_id| crate::event::ItemBoardPosition {
+            board_id,
+            slug: BoardSlug::parse("web").unwrap(),
+            number: 1,
+        };
+        let source = BoardId::new();
+        let board_changed = EventBody::ItemBoardChanged {
+            item: canonical.clone(),
+            departure: false,
+            from: position(source),
+            to: position(canonical.board_id),
+            message: None,
+            changes: vec![],
+        };
+        assert_eq!(
+            quoted_items(Topic::Board, &board_changed),
+            Some((vec![canonical.id], vec![source, canonical.board_id]))
+        );
+        assert_eq!(quoted_items(Topic::Duplicate, &board_changed), None);
+        let reranked = EventBody::ColumnReranked {
+            status_id: StatusId::new(),
+        };
+        assert_eq!(quoted_items(Topic::Duplicate, &reranked), None);
     }
 }

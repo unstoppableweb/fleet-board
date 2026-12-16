@@ -56,8 +56,8 @@ pub use error::CoreError;
 pub use event::{
     ActivityKind, ActivityQuery, ActivityScope, ActivitySince, DescriptionRevision, Event,
     EventBody, EventKind, EventVia, HandOffReason, ItemBoardPosition, ItemChange, ItemSnapshot,
-    LabelSnapshot, MoveReason, RelationChangeReason, ReleaseDetail, StatusSnapshot, Surface,
-    WaitingSnapshot,
+    LabelSnapshot, MAX_CLIENT_SESSION_BYTES, MoveReason, RelationChangeReason, ReleaseDetail,
+    StatusSnapshot, Surface, WaitingSnapshot, is_valid_client_session, parse_client_session,
 };
 pub use field::{
     FieldFilter, FieldKey, FieldValue, FieldValueChange, ItemFields, LinkFilter,
@@ -72,8 +72,10 @@ pub use inbox::{
     InboxSettingsPatch, Message, MessageBody, MessageKind, MessageRef, MessageRemovalReason,
     MessageSubject, MessageSummary, Notification, NotificationChange, NotificationItemState,
     OverflowItemCount, Settings, SettingsPatch, SubscriptionSettings, SubscriptionSettingsPatch,
-    Topic, notifications, overflow_digest, overflow_digest_top,
+    Topic, notifications, overflow_digest, overflow_digest_counts, overflow_digest_top,
+    quoted_items,
 };
+pub use inbox::{HIDDEN_BOARD_NOTICE_BODY, HIDDEN_NOTICE_BODY, OVERFLOW_ITEMS_HEADING};
 pub use input::{
     AddSubscribers, AnswerWait, ClaimItem, ClaimNext, ClaimNextOwner, ItemPatch, ItemQuery,
     ItemSort, LabelPatch, LabelQuery, MarkDuplicate, MoveTo, NewItem, NewLabel, NewStatus,
@@ -109,9 +111,10 @@ pub use urgency::{
     DeliveryLane, DeliveryPrefs, DeliveryPrefsPatch, RecipientRole, Urgency, classify,
 };
 pub use wait::{
-    ResolvedWaitAnswer, ResolvedWaitOption, StructuredWaitAnswers, WaitAnswer, WaitOption,
-    WaitQuestion, WaitRead, WaitState, WaitView, render_wait_answers, render_wait_questions,
-    resolve_wait_answers,
+    ResolvedWaitAnswer, ResolvedWaitOption, StructuredWaitAnswers, WaitAnswer, WaitCardEntry,
+    WaitClearKind, WaitOption, WaitQuestion, WaitRead, WaitState, WaitView,
+    normalize_wait_clear_reason, render_wait_answers, render_wait_questions, resolve_wait_answers,
+    wait_question_preview,
 };
 pub use wiki::{WikiLimits, WikiPath};
 

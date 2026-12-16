@@ -27,6 +27,9 @@ pub enum ItemSort {
     Rank,
     /// Least recently active owners first, with unowned items last.
     Activity,
+    /// Oldest active wait first for the queried recipient (`find_items { waiting_on }`).
+    #[cfg_attr(feature = "json-schema", schemars(skip))]
+    Waiting,
 }
 
 #[expect(
@@ -736,6 +739,12 @@ impl ItemQuery {
             return Err(CoreError::invalid(
                 "owner_state",
                 "must be active or disabled",
+            ));
+        }
+        if self.sort == ItemSort::Waiting {
+            return Err(CoreError::invalid(
+                "sort",
+                "waiting sort requires find_items with waiting_on",
             ));
         }
         if self.kind == ItemKind::Project

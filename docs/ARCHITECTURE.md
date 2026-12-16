@@ -289,7 +289,30 @@ messages and enforces ownership.
 - The global agent directory, presence and recipient-private inbox keep their
   read access rules. A hosted inbox board filter resolves against the caller's
   grant in the list snapshot: a missing board and an ungranted board give the
-  same `not_found`. A hosted delivery names an item, and a fleet mention
+  same `not_found`. A hosted inbox list, `read_messages` result,
+  `inbox_after` batch, inbox event stream (live and replay) and inbox wait
+  result set the item names of each message from the item's current board
+  (`Store::scope_inbox_items`, one read snapshot). A message about an item
+  on a board where the caller holds a grant keeps its item reference, and
+  `ref.board` is the item's current board. Otherwise the message has no item
+  and board reference, a board-generated notice has no subject, and a direct
+  message keeps its subject. A deleted item counts as a board without a
+  grant. A notice that is not a direct message and stored a board that the
+  caller cannot read keeps the readable item but has no subject, no answers
+  and a fixed body line; a duplicate or move notice with such a board is
+  hidden. A duplicate or move notice is also hidden when its event (read at
+  `ref.seq`) is missing or is not of a kind that fits the topic. When that
+  event names a task or board that the caller cannot read (the other task,
+  the destination board, the event's own item board or the source board), the
+  notice keeps the readable item and has no subject, no answers and a fixed
+  body line. A hidden notice has no `answers`, and the daemon replaces the
+  `body` of a full message with a fixed line and drops its `instructions`.
+  A hosted overflow digest keeps its
+  topic counts and has no per-item entries. The
+  `board` and `about` filters and the page keys read the stored message, and
+  a page keeps every row it matched. A local daemon gives messages as
+  stored. The PostgreSQL store refuses a hosted inbox read. A hosted delivery
+  names an item, and a fleet mention
   summary quotes a comment, only while the recipient holds a grant on its
   current board. A duplicate notice names the other task only to a recipient
   with a grant on that task's board. A hosted `mark_duplicate` needs a grant on
@@ -305,7 +328,22 @@ messages and enforces ownership.
   agent, its grants and item moves or deletes on readable boards. Board
   metadata reads watch only the named board. Reads confined to
   one stable item id watch only that item's moves and deletes, plus all
-  grants. `get_agent`, `list_agents` and `list_members` also watch for a
+  grants. A hosted write registers before dispatch, including a keyed
+  replay and an upload. The writer records pending changes by grant and
+  item. The reply selects the watches for its result. This includes
+  changes during the store call, even when the store selects the task.
+  Board writes watch the named grant. Claims and creates also watch the
+  returned item. Their replays watch all grants as the item can move.
+  A single-item write or upload watches its item and all grants. The
+  upload reserves the item's watch before the body transfer, from the item
+  that its own admission resolves (the request resolves its reference one
+  time), and checks the returned item id. A card also watches its parent,
+  project and duplicate target. A related id that does not parse gives the
+  wider check. An ambiguous scope keeps the wider check. Each
+  request holds up to 64 distinct keys plus two fallback watches for
+  all grants and all items. Keys beyond that bound use the fallback. An
+  item move or delete on a board that the agent does not read adds no key.
+  `get_agent`, `list_agents` and `list_members` also watch for a
   member leaving or changing role on any board the caller reads. A shared
   board can permit the caller to see a peer's delivery health. A departure,
   role change or deletion of that board ends the watch even if access
@@ -419,8 +457,9 @@ history, status changes and notifications are implemented once.
 | `status_category` | both | the current status's category, projected on every card read and emitted card, never stored (§3 "Fields and search") |
 | `owner` | both | optional agent: the one accountable for the item (formerly `assignee`) |
 | `subscribers` | both | set of ≤ 64 agents who follow the item; each chooses `all`, `status` (default) or `none`; the owner is never also a subscriber. `get_item` returns the agent and level for each subscriber |
-| `waiting_on`, `waiting_by`, `waiting_question`, `waiting_since` | both | optional current wait target, asker, readable question rendering (≤ 16 KiB), and timestamp; all are omitted when the wait is clear |
-| `waiting_questions`, `wait_id` | both | optional structured question group of the current wait, and the wait's opaque ID (every new wait has one, see "Wait identity"); both are omitted when the wait is clear |
+| `waiting_on`, `waiting_by`, `waiting_question`, `waiting_since` | both | optional single-wait projection of the oldest active wait (`since ASC, wait_id ASC`): target, asker, readable question rendering (≤ 16 KiB), and timestamp; all are omitted when no wait is active |
+| `waiting_questions`, `wait_id` | both | optional structured question group and opaque ID of the oldest active wait (see "Wait identity" and "Multiple waits"); omitted when no wait is active |
+| `waits`, `active_waits` | both | optional active wait list ordered oldest first (`since ASC, wait_id ASC`, ≤ 32 per item): compact `WaitCardEntry` summaries on `ItemCard.waits` and full `WaitView` records on `ItemDetail.active_waits`; omitted when empty |
 | `priority`, `links` | both | as before |
 | `estimate` | both | optional whole number of points, 0 to 64 (feature `item.estimate`); absent means "not estimated". The number means the same on every board; the board's `estimate_scale` gives its label (Linear's model). `create_item` and `update_item` take it (`null` clears it) and accept a new value only when the board's scale has it (`invalid_request` otherwise, also while the scale is `off`); the store reads the scale in the write transaction, so a concurrent scale change cannot let a refused value through. Clearing is always accepted; `if_version` guards the write like any field. A scale change keeps every stored value, so a value can be off the current scale: readers (CLI, MCP, web) show its points and never fail on it. `move_item` to another board keeps an estimate the target board's scale accepts and clears any other in the move transaction, recording `ItemChange::Estimate { from, to: null }` in the move's changes. The `items.estimate` column (migration `0036`) mirrors the card for the `estimate` filter and order of `query_items` (see "query_items" below). The web UI (feature `item.estimate`) shows the scale as a select in board settings (General, admins), an Estimate row in the item panel's properties (a native select, only while the scale is on; a value off the scale shows as "3 (off the scale)"), the label as plain text on cards, `estimate a → b` in history, and `estimate` in the collapsed feed's field order (shared with the CLI's `--compact`). |
 | `due` | both | optional due date (feature `item.due`): a calendar date `YYYY-MM-DD`, 1970-01-01 to 9999-12-31, with no time and no time zone; absent means "no due date". Every reader sees the same date. "Overdue" (before today) and "due soon" (today to 7 days after it) compare it with the reader's own local date: the web UI uses the browser's zone, the CLI its machine's zone, and the daemon stores no "today" and no board zone (a later overdue notice adds a board zone). A completed item shows no mark (Linear's rule). `create_item` and `update_item` take it (`null` clears it); any valid date is accepted on any board, and anything else is `invalid_request`. `if_version` guards the write like any field, and the change is `ItemChange::Due { from, to }`. A project shows it as its target date (Linear's name). `move_item` to another board keeps it, with no due change in the move. The CLI's `--due` also reads `today`, `tomorrow`, `+3d`, `+2w` and a weekday (the next one) in its machine's zone, and sends only the date. The `items.due` column (migration `0039`) mirrors the card for the later `due` filter and order. The web UI (feature `item.due`) shows a Due date row in the item panel (Target date on a project). Its button opens a lazy picker: a text field for natural input (`fri`, `in 2w`, `dec 3`) and a month grid that works with the keyboard; `Shift D` opens it too. Cards show the short date (`Nov 20`), in the destructive ink when overdue and the warning ink when due soon, with no mark on a completed item. History shows `due a → b` (`target date` on a project), and the collapsed feed names it `due date`, after `estimate` (shared with the CLI's `--compact`). |
@@ -491,29 +530,29 @@ that duplicate's board.
       mentions do.
     - No migration: the setting lives in the settings row, and a row
       without it reads as `all`.
-  - `set_waiting { item, agent, question, questions? }` sets or replaces the
-    current wait; a non-member target is auto-joined with the board's
-    instructions. Structured groups are task-only, enforced by the store,
-    and are validated and rendered into the legacy `question` field so older
-    clients can still read the prompt. Question ids contain 1–64 printable
+  - `set_waiting { item, agent, question, questions? }` sets a wait or
+    replaces the asker's sole wait. On SQLite, another asker's active wait
+    gives `conflict/wait_exists`. PostgreSQL replaces the active wait
+    regardless of the asker. A non-member target joins with the board's
+    instructions. Both stores accept structured groups on tasks. Only
+    SQLite accepts structured groups on projects. The store
+    validates them and renders them into `question` for clients that read
+    plain text. Question ids contain 1–64 printable
     ASCII characters without spaces or control characters. Context URLs
     reject control characters and are stored normalized; attachment contexts
     must name an attachment on the item's own board. Generated headers and
     option labels render as literal text; prompts and descriptions keep
     Markdown.
-    `clear_waiting` clears the wait. A comment by the waited-on agent clears
-    the wait in the same transaction and leaves structured answers absent.
-  - `answer_wait { item, wait, answers, if_version? }` is task-only. It records
+    A comment clears a wait only if exactly one wait on the item targets its author.
+  - `answer_wait { item, wait, answers, if_version? }` on a task or project records
     one structured answer comment and clears the wait in one transaction. It
     resolves option labels into the comment and the asker's `waiting_on` notice. `wait` must
-    be the `wait_id` from the task card; omission is `invalid_request`
+    be the `wait_id` of the selected wait; omission is `invalid_request`
     (the field remains optional in the wire shape for compatibility). It
     rejects submissions for a replaced wait; an unkeyed or differently keyed
     second submit returns `conflict/wait_cleared`, checked before `if_version`.
     A same-key retry returns the original comment, events and cursor.
-  - Structured waits are stored in the existing JSON item card, event,
-    comment and message payloads; the denormalized SQLite wait columns remain
-    unchanged, so no migration is needed. The optional `wait_id`, structured
+  - `item_waits` stores full groups. Cards list previews. Optional `wait_id`, structured
     questions, comment answers and notice `answers` fields keep protocol 4
     additive.
   - **Wait identity** (feature `wait.identity`): every new wait has a `wait_id`,
@@ -522,55 +561,65 @@ that duplicate's board.
     wait (with its `wait_id`) in `from`, and the event's envelope names the
     actor. This holds for `clear_waiting`, `answer_wait`, a comment by the
     waited-on agent and a replacement by `set_waiting`.
+    When `mark_duplicate` ends several waits, one event names each wait
+    in a separate change. Each `from` keeps the ID, recipient, asker and
+    a 500-character question preview. It omits structured groups to bound
+    the SSE frame. The ended rows retain the full questions.
     `clear_waiting` takes an optional `wait` (the `wait_id` the caller
     read). A client checks the feature first, because an older daemon
     ignores the field. The clear contract: A non-null `wait` turns on the
     identity check: another wait, or no wait, is `conflict/wait_cleared` and
-    writes nothing. A missing or null `wait` turns the check off and clears
-    any current wait; null never means "this wait has no `wait_id`".
+    writes nothing. A missing or null `wait` turns the check off. A clear
+    without a target requires at most one active wait on the item.
     `if_version` works with or without `wait`, and a replacement wait
-    changes the version. Every wait set after the change has a `wait_id`,
-    and so does every structured wait, also one set before the change. Only
-    a plain wait set before the change (before the daemon announced
-    `wait.identity`) has none: for it, the guard is `if_version` (MCP and
-    RPC, and `--if-version` in the CLI). A plain wait set before the change
-    keeps no `wait_id` until it ends (no migration).
+    changes the version. Migration `0046` assigns IDs to active plain waits
+    without one. With a daemon that lacks `wait.identity`, use `if_version`.
   - **Wait re-activation** (feature `wait.reactivate`): the questions of a
     wait that a comment or `clear_waiting` ended stay answerable, and the wait
-    can come back. The card blanks the wait fields as before, but the event
-    that ended the wait keeps the whole wait in the `from` of its `waiting_on`
-    change, so the state is derived from the events and needs no new column or
-    migration. The latest ended wait of an item is the newest
-    `waiting_on` change in its last `limits::WAIT_LOOKUP_EVENTS` (500) events,
-    found through the `events(item_id, seq)` index; an older wait is not
-    found. `get_wait { item }` reads it with its state: `active` (the card
-    waits now), `cleared` (a comment or a clear ended it) or `answered` (an
-    answer ended it). `reactivate_wait { item, wait?, if_version?, if_owner? }`
+    can come back. `get_wait { item }` reads the oldest active row, else
+    the visible end with greatest `ended_seq`. Only items without rows
+    use the newest `waiting_on` change in the last `limits::WAIT_LOOKUP_EVENTS`
+    (500) item events. Hosted fallback requires a visible event on the
+    current board. Wire states are `active`, `cleared` and `answered`.
+    `reactivate_wait { item, wait?, if_version?, if_owner? }`
     makes a `cleared` wait the active wait again in one transaction: the same
     `wait_id`, questions and asker, `waiting_since` now, and one
     `item_updated` event whose `waiting_on` change has `from: null`, a `to` and
     `reactivated: true`. The notice rules read that change, so the waited-on
     agent gets a "Waiting on you" notice, unless that agent re-activated the
     wait itself, and the "Waiting on you" view reads the card as before.
-    Re-activating the wait that is active already writes
-    nothing. Another wait, an answered wait, a duplicate item or no wait is
+    Reactivating the active wait writes nothing. If another wait is active,
+    SQLite returns `conflict/wait_exists` for an eligible cleared wait.
+    PostgreSQL returns `conflict/wait_cleared` if the request names an ID
+    other than the active ID. An answered wait, a duplicate item or no wait is
     `conflict/wait_cleared` and writes nothing. `answer_wait` also accepts a
     `cleared` wait with the same `wait_id`: it records the answer comment and
     the `waiting_on` change (`from` is the ended wait) as for an active wait,
     and the wait is then `answered`. An answered wait stays answered when its
     answer comment is deleted. Writes to one item run on the single
     writer, so a re-activation and an answer in any order give a valid result;
-    keyed retries use the existing idempotency. No new event kind and no new
-    conflict reason: protocol 4 stays, and `reactivated` is an optional field.
+    keyed retries use the existing idempotency. Protocol 4 keeps `reactivated` optional.
+  - **Multiple waits** (SQLite `0046`, `wait.multi` not announced): a task or project
+    holds up to 32 active waits, one per recipient. Single-wait fields
+    mirror the oldest by `(since, wait_id)`. `set_waiting_with_replace` replaces
+    only the caller's wait on that recipient. A different asker or a competing
+    reactivation gets `conflict/wait_exists`. Members can use `clear_waiting`;
+    an untargeted clear of several waits returns `conflict/ambiguous_wait`.
+    A single-wait clear by the asker records `cleared`. The options path
+    records `withdrawn` if the asker is not the recipient.
+    `clear_waiting_with_options` requires `force: true` from anyone other than the
+    recipient, asker or local admin (`forbidden/wait_clear_requires_force`). It
+    records `clear_kind: "forced"`, `forced: true` and the optional reason.
+    `reactivate_wait` accepts cleared and withdrawn waits. `answer_wait` accepts
+    active and cleared waits only (`conflict/wait_cleared` otherwise).
   - **Expired wait targets** (feature `wait.target_expired`): the expiry sweep
     disables a non-human agent and, in the same write, records its active
-    waits. It finds every item with an active wait on the agent through the
-    `items_waiting_since` index and writes one `item_updated` event for each
-    item, in the order the waits began (`waiting_since`, then the item id).
+    waits. It reads `item_waits_active_agent_since` in `(since, item_id,
+    wait_id)` order and writes one `item_updated` event per active wait.
     The `waiting_on` change of that event has `from` and `to` equal to the
-    unchanged wait snapshot and `target_expired: true`. The card does not
-    change: no save, no version bump, and `waiting_on`, `wait_id` and the
-    question stay. The sweep reads the ids of the waits first and then one
+    unchanged wait snapshot and `target_expired: true`. The sweep saves
+    the flag on that wait row and its card entry without changing the
+    item version or `updated_at`. It reads the wait ids and then one
     stored card at a time. A wait whose card cannot be shown, or whose marker
     cannot be written, gets no marker and is counted in the log by class; the
     agent is still disabled. The notice rules send one `waiting_on` notice to
@@ -723,7 +772,8 @@ again by it (maintainer decision 6).
   `owner`, `subscriber`, `waiting_on` and `category`, together with the
   pull-request selectors (§3 "Pull-request references") and the owner-liveness
   filters (`stale_for_secs`, `owner_state`); every criterion given must hold.
-  `waiting_on` alone is a bounded search using the `items_waiting_on` index.
+  `waiting_on` uses `item_waits_active_agent_since` and returns each item
+  once. `find_items` rejects `sort: "waiting"`.
   The CLI's `task find --mine` is `find_items { owner: <caller> }` without a
   board (N2). Fields are
   indexed by `(key, value)` and links by `(kind, target)`, so each lookup
@@ -897,8 +947,8 @@ search per end (the primary key `(kind, a, b)`, then the reverse index
   comment and on the asker's clear notice in the same transaction. The comment
   is compact: each answer shows its escaped header, selected option labels and
   optional freeform response, without repeating the prompt. A combined comment
-  over 16 KiB is rejected with its excess byte count. A plain comment from the
-  target still clears either kind of wait without fabricated answers.
+  over 16 KiB is rejected with its excess byte count. A plain comment clears
+  a wait only if exactly one active wait on the item targets the commenter.
   Asker-supplied headers and labels in both generated renderings escape every
   ASCII punctuation character, including backslashes and `@`, so they remain
   literal text without links or mentions. Authored freeform text keeps Markdown
@@ -948,7 +998,8 @@ search per end (the primary key `(kind, a, b)`, then the reverse index
   Mentions retain their existing routing. A blockquote line copied from the
   root does not issue a fresh mention notice. An explicit mention outside
   that copied quotation still does.
-  Waits are unchanged: any comment from the waited-on agent clears the wait.
+  A comment clears a wait automatically only for a single active wait
+  addressed to the commenter on the item.
 - **Comment edits** (`comment.edit`). Only the
   comment's author edits it, agents and humans alike. Nobody edits words in
   another author's name: a board admin and the local administrator get
@@ -1162,11 +1213,11 @@ Every agent has an **inbox** of **messages** (`msg_…`):
 | `id`, `recipient` | one row per recipient; a direct message to several agents gives each row the same `thread` id, so replies can be grouped |
 | `sender` | an agent, or `system` for notifications |
 | `kind` | `direct` (`send_message`) or `notification` (generated by the board) |
-| `topic` | for notifications: `comment`, `status`, `owner`, `subscribe`, `item_created`, `board`, `board_joined`, `instructions_changed`, `deps_cleared`, `waiting_on`, `overflow`, `delivery_degraded`, `delivery_recovered`, `delivery_repointed`, `delivery_repoint_refused`, `mentioned`, `duplicate`, `member_removed`, `reaction`, `role_changed` (leaf enum) |
+| `topic` | for notifications: `comment`, `status`, `owner`, `subscribe`, `item_created`, `board`, `board_joined`, `instructions_changed`, `deps_cleared`, `waiting_on`, `wait_requested`, `overflow`, `delivery_degraded`, `delivery_recovered`, `delivery_repointed`, `delivery_repoint_refused`, `mentioned`, `duplicate`, `member_removed`, `reaction`, `role_changed` (leaf enum) |
 | `subject` | optional, ≤ 200 characters; generated for notifications ("web#42 Build API: In Progress → In Review", "@writer commented on web#42 Build API") |
 | `body` | markdown ≤ 16 KiB |
 | `answers` | optional resolved `answers[]` on a structured wait-clear notice; includes question ids, selected option indexes and labels, and freeform explanations |
-| `ref` | optional `{board, item, comment, seq, instruction_version, agent, channel}`: what it is about (`agent` and `channel` name the delivery channel of a `delivery_degraded` or `delivery_recovered` notice), and the event it came from (a direct message gets `{board, item}` from `send_message`'s optional `about` item ref); `read_messages` returns the referenced instruction text with `instructions_changed` and `board_joined` messages |
+| `ref` | optional `{board, item, comment, seq, instruction_version, agent, channel, wait}`: what it is about (`agent` and `channel` name the delivery channel of a `delivery_degraded` or `delivery_recovered` notice), and the event it came from (a direct message gets `{board, item}` from `send_message`'s optional `about` item ref). On a wait notice, optional `ref.wait` identifies the affected wait by its `wait_id`. `read_messages` returns the referenced instruction text with `instructions_changed` and `board_joined` messages |
 | `created_at`, `read_at` | unread while `read_at` is absent |
 | `role`, `urgency` | optional (feature `delivery.urgency`): why the recipient got the message (`owner`, `new_owner`, `previous_owner`, `subscriber`, `participant`, `mentioned`, `waited_on`, `asker`, `member`, `escalation`, `direct`; an overflow aggregate, which folds notices of many items, is `member`) and the classifier's `immediate` or `digest` (an overflow aggregate is always `digest`, also when a human's change folded last); absent on a message stored before the classifier existed (§8.5, "Typed urgency") |
 | `urgent` | `true` on a direct message its sender marked urgent (`send_message { urgent }`, §8.5) |
@@ -1689,8 +1740,12 @@ optional `stale_for_secs`, `owner_state` and `sort` (`rank` or `activity`)
 parameters of `list_items` and `find_items` (§7 "Owner liveness").
 
 The manifest feature `item.resolve_refs` announces `resolve_items` when the
-store implements it. The method is meant for inline task-reference chips in
-the web UI. No client calls it. Params `{ refs }`: 1 to 100 strings in the
+store implements it. The web UI calls it for `slug#number` in saved board
+instructions, descriptions, comments and thread replies. Each document contributes at most
+50 distinct strings. The panel batches reads across documents. It displays
+only the row for the exact requested spelling. It leaves an omitted reference
+as text. Events invalidate results but never supply display data. The panel
+does not write the rendered text back. Params `{ refs }`: 1 to 100 strings in the
 forms `get_item` takes (item id, `<board>#<number>`, `<board>/<key>`, former
 board slugs, a moved item's former number or key). Zero refs or over 100 is
 `invalid_request`. The result `{ items: [{ ref, item }], cursor }` comes from
@@ -2313,6 +2368,22 @@ recorded on board events and comments only. Private inbox events
 (`message_received`, `hook_acknowledged` and the other inbox kinds) have no
 surface, so the acknowledgement that `board inbox hook` writes carries none;
 adding one needs an `inbox_events` migration and is not planned.
+
+**Client session** (feature `event.client_session`).
+`client_session` records the caller session reported through the
+`Board-Session` request header (sent by `board-client` when
+`FLEET_SESSION_ID` is set). The HTTP layer and store accept a single
+header of 1 to 256 ASCII bytes from `[A-Za-z0-9_.-]` that passes the
+agent token detector (`board_core::is_valid_client_session`); absent,
+duplicate, malformed or token-shaped values are dropped and never enter
+storage or logs. Like `surface`, `client_session` is a descriptive
+client claim and never an access-control boundary. The store stamps it
+in the write transaction on every emitted event (`events.client_session`,
+SQLite migration `0045` and PostgreSQL migration `0006`) and on comments
+(`Comment.client_session`). When an authenticated agent mutation carries
+a `client_session` that differs from the agent's registered
+`harness_ref`, the daemon emits a structured `actor.session_mismatch`
+warning log without blocking the request.
 The web feed shows each actor with an `ActorTag` (`views/ActorTag.tsx`): a
 person or agent badge from the agent's `kind`, "delegate of @parent" from the
 event's `actor_parent` (else the agent's own parent), "via web" from
@@ -2767,7 +2838,12 @@ generation right before they send:
   credential answer, then the retryable `unavailable`; a keyed replay 410
   `snapshot_required` for a changed access and read-first for a delete or
   a passed deadline; a download 410; an error that names protected state
-  a data-free 410. A wiki write reply holds no stored text. The hand-off
+  a data-free 410. At a passed deadline, a read, a wait, a poll or a
+  cancel gets the retryable `unavailable`; a first-run write with board data
+  or a keyed replay gets the read-first `unavailable` (`retryable: false`);
+  a first-run `read_messages` gets `details.reread_ids`. A client follows
+  `retryable` and the recovery details, not the status code. A wiki write
+  reply holds no stored text. The hand-off
   is in process: the credential decision covers the return of the
   serialized response or the transfer of a chunk into its body frame.
   Every local reply keeps the immediate last check above.
@@ -2780,16 +2856,29 @@ generation right before they send:
   store records it in a commit note that the transport opens around the
   dispatch (a task-local scope in `board-store`). So a request's own delete
   does not withhold its reply. A delete that commits after the request's
-  commit and before the check does, also a delete of other text (the store
-  has one generation for all text). The answer is the read-first
-  `unavailable` (`retryable: false`, `details.read_first`), and its message
+  commit and before the check does. The global check includes deletes
+  of other text. For a hosted write or replay that watches the items in
+  its result, the watches cover item deletes. Its generation check uses
+  the last commit excluding item deletes. Board deletes, comment deletes
+  and purges stay global. A write that names its target by reference
+  watches the id that its dispatch resolved for that reference. A keyed
+  replay of a delete by id watches that id. A card with dependency counts
+  gets the watches of every grant and item. A watch that a
+  credential change ends waits for the outcome of that change first, and the
+  answer is 401, the credential check refusal or an expired deadline. A
+  hosted replay only spends a reload attempt on a committed redaction. The
+  answer is the read-first `unavailable` (`retryable: false`, `details.read_first`), and its message
   says that the change committed: the client reads the current state and
   does not send the request again as it is. The mutation never runs again,
   for a keyed request too, because the delete can have removed what the
-  key would replay. The check does not check the credential again: the
-  write checked it in its own transaction (§9). Each withheld reply is
-  logged as `rpc.first_run_reply_withheld` with the method name and a
-  count, never text or ids. When the note has no generation (no write
+  key would replay. The local check uses the credential decision from
+  the write transaction (§9). A hosted refusal names the cause: a
+  committed redaction, changed access, a credential check without a
+  decision or an expired deadline. Each first-run read-first refusal
+  increments one process counter and logs `rpc.first_run_reply_withheld`
+  with only the method and count. This includes uploads and hosted wiki
+  writes. It excludes 401, replays and hosted `read_messages` replies
+  with `details.reread_ids`. When the note has no generation (no write
   committed, a write ran in a spawned task, or another redacting commit
   came between two writes of the request), the check uses `finished` as
   noted before the dispatch, so it withholds more replies, never fewer.
@@ -2821,10 +2910,25 @@ generation right before they send:
   all its reads. An inbox wait watches the agent and its grants before it
   opens, not item moves. A delete or a move of an unrelated item does
   not end it. A matched result keeps that watch, and adds a watch on the
-  item that the message names. A timeout or cancel answer holds no board data
+  item that the message names. The scan of unread messages keeps its read
+  watches through the registration of the item watch. They end with the
+  scan when none of them ended before that registration; when one ended,
+  the reply is refused as a read that lost access. The wait on the inbox
+  stream keeps a watch on item moves from before each hand-off of a
+  message to the registration of the item watch, and applies the same
+  rule. That watch registers within its own bound of 5 s, before the
+  stream opens. While no message has matched, a committed end of that
+  watch comes first: the wait opens a new watch and a new stream from
+  the cursor of the last event that it read. After a message has matched,
+  the watch stays, and its end refuses the reply. The wait scopes the
+  matched message by the caller's current grants after the item watch
+  registers. Both registrations are
+  inside the wait: a tool deadline or a cancel during a registration drops
+  the reads of the wait. A timeout or cancel answer holds no board data
   and keeps no watch of a read: a delete or a move that commits while the
-  wait is open does not refuse it. Time spent waiting for a message does
-  not count against the result's release budget.
+  wait is open does not refuse it. The release budget of the result
+  starts at the match, before the registration of the item watch. Time
+  spent waiting for a message does not count against it.
   Discovery and early errors need only the credential decision. HTTP 401
   includes the bearer challenge.
   Locally, every JSON reply (a `tools/call` or `events/poll` result, a
@@ -2864,14 +2968,23 @@ generation right before they send:
   cancel waits for it at most 100 ms (`CANCEL_DECISION_RETRY`,
   `crates/board-http/src/mcp.rs`) and then takes effect; at that bound it
   answers the retryable `unavailable` (HTTP 503). A cancel that answers
-  503 took no effect, and the client sends it again after a short
-  backoff. A cancel reply holds no data and gets no last check. These are
-  the local rules. A hosted cancel takes no lock of its own: its reply gets
+  503 took no effect. A client retries a cancelled or timed-out call only
+  while the original call is outstanding, and sends a new request id for
+  any later call; it never reuses the id of a finished call. A cancel reply
+  holds no data and gets no last check. These are the local rules. A hosted cancel takes no lock of its own: its reply gets
   the hosted release decision, and the request guard ends the call under
   that decision, with no await between the decision and the hand-off of the
-  202. A pending change at the first credential check does not drop a hosted
-  cancel: the release decision waits for the change. A decision that fails (a pending change at the deadline, a
-  revocation or an expiry) leaves the call open and answers 503 or 401.
+  202. A pending change at the body read or at the first credential check
+  does not drop a hosted cancel: the release decision waits for the change.
+  Only a confirmed revocation ends the body read. A write that runs while
+  a credential change is pending at its body read gets HTTP 401 when that
+  change commits, with no `read_first` detail. This applies to a reply
+  that gets the credential check. A successful first-run write with no
+  board data skips that check and is not withheld. The write may have
+  committed before its reply got the 401, and the status does not tell the
+  client whether it did. A decision that fails (a pending change at the
+  deadline, a revocation or an expiry) leaves the call open and answers
+  503 or 401.
 - **Attachment download.** The handler notes `finished` before it opens
   the file, and opens it again when `started` changed after its credential
   check (at most three times, then a retryable `unavailable`). The request
@@ -4190,7 +4303,28 @@ One database file `$BOARD_HOME/board.db`.
     The Store binds the fingerprint to the operation and its page arguments.
     It checks the credential and board access in the same transaction before
     replay. The downgrade refuses any wiki data, events or retry results.
-    `CURRENT_SCHEMA_VERSION = 44` (exported as
+  - `0045` (client session) adds nullable `events.client_session` (text)
+    to record the caller session from `Board-Session` (§5 "Client session").
+    Existing events keep `NULL`. The migration preserves data, the
+    `store_id` and cursors, and its upgrade test starts at version 44.
+    The downgrade refuses when any event records a `client_session`.
+  - `0046` (multi-wait items) adds `WITHOUT ROWID` table `item_waits` and
+    six partial indexes (`item_waits_active_key` enforcing one active wait
+    per `(item_id, agent_id)`, `item_waits_active_item`,
+    `item_waits_active_agent_since`, `item_waits_active_agent_rank`,
+    `item_waits_item_ended` and the board-scoped `item_waits_board_ended`
+    ordered by monotonic `ended_seq`). The rank index orders each recipient's
+    active waits by `(board_id, item_number)`. Inserts, backfill, reactivation
+    and board moves copy both values from the item. The unconditional
+    `item_waits_item` index covers cascading deletes. Backfill reads one item
+    per step, takes the expiry flag from the latest matching `waiting_on`
+    change and copies active waits from `items` into
+    `item_waits` and `card.waits`, preserving data, `store_id`, item versions,
+    events, and cursors; its upgrade test starts at version 45
+    (`item_waits_upgrade_preserves_waits_store_id_and_history`). All ten text
+    columns of `item_waits` are registered in `token_pass.rs`. The downgrade
+    checks that schema 45 can read the current wait from the item or its events.
+    `CURRENT_SCHEMA_VERSION = 46` (exported as
     `board_store_sqlite::SCHEMA_VERSION`). A committed guard requires the
     migration files to be exactly `0001` through that version, so two
     branches that each add the next number cannot both land unrenumbered.
@@ -4278,6 +4412,88 @@ One database file `$BOARD_HOME/board.db`.
   ALTER TABLE comments DROP COLUMN reply_to;
   PRAGMA user_version=31;
   DROP TABLE downgrade_guard;
+  COMMIT;
+  ```
+
+  **46 → 45 downgrade (multi-wait items).** Stop the daemon and every agent
+  that can start it. Keep the schema 45 backup. Use the file-based
+  procedure above. This step requires version 46, at most one active wait
+  per item and no active structured project wait. It keeps events, including
+  expiry markers, and deletes the wait rows. Schema 45 reads an active wait
+  from the item. Otherwise it reads the first `waiting_on` change in the
+  newest matching event among the last 500 item events. That change must
+  reproduce the latest stored end, including its questions and outcome.
+  Schema 45 cannot distinguish withdrawal or forced closure from a clear.
+  A refusal changes nothing. Rehearse the procedure on a copy.
+
+  ```sql
+  -- 46 → 45: remove item_waits and card.waits when single-wait compatible.
+  .bail on
+  PRAGMA foreign_keys=ON;
+  PRAGMA ignore_check_constraints=OFF;
+  BEGIN IMMEDIATE;
+  CREATE TEMP TABLE downgrade_version_guard (
+    v INTEGER NOT NULL CONSTRAINT "this step needs user_version 46" CHECK (v=46));
+  INSERT INTO downgrade_version_guard SELECT user_version FROM pragma_user_version;
+  CREATE TEMP TABLE downgrade_waits_guard (
+    single_active INTEGER NOT NULL CONSTRAINT "items must have at most one active wait" CHECK (single_active=1),
+    no_project_structured INTEGER NOT NULL CONSTRAINT "structured project waits must be absent" CHECK (no_project_structured=1),
+    readable INTEGER NOT NULL CONSTRAINT "schema 45 must reproduce the latest ended wait" CHECK (readable=1));
+  INSERT INTO downgrade_waits_guard SELECT
+    NOT EXISTS (SELECT 1 FROM item_waits WHERE state='active' GROUP BY item_id HAVING count(*) > 1),
+    NOT EXISTS (SELECT 1 FROM item_waits w JOIN items i ON i.id=w.item_id
+      WHERE i.kind='project' AND w.state='active' AND json_extract(w.data,'$.questions') IS NOT NULL),
+    NOT EXISTS (SELECT 1 FROM items i JOIN item_waits w ON w.wait_id=(
+      SELECT wait_id FROM item_waits WHERE item_id=i.id AND state!='active'
+      ORDER BY ended_seq DESC, wait_id DESC LIMIT 1)
+      WHERE i.waiting_on IS NULL AND (w.state NOT IN ('cleared','answered') OR (
+        SELECT e.at=w.ended_at AND json_extract(c.value,'$.to') IS NULL
+          AND json_extract(c.value,'$.from.wait_id')=w.wait_id
+          AND json_extract(c.value,'$.from.agent') IS json_extract(w.data,'$.agent')
+          AND json_extract(c.value,'$.from.asker') IS json_extract(w.data,'$.asker')
+          AND json_extract(c.value,'$.from.question')=w.question
+          AND json_extract(c.value,'$.from.questions') IS json_extract(w.data,'$.questions')
+          AND json_extract(c.value,'$.comment') IS w.ended_comment
+          AND (json_extract(c.value,'$.answers') IS NOT NULL)=(w.state='answered')
+        FROM events e CROSS JOIN json_each(e.data,'$.changes') c
+        WHERE e.item_id=i.id AND e.kind IN ('item_updated','item_moved','item_released')
+          AND e.seq>=coalesce((SELECT seq FROM events WHERE item_id=i.id
+            ORDER BY seq DESC LIMIT 1 OFFSET 499),0)
+          AND json_extract(c.value,'$.field')='waiting_on'
+        ORDER BY e.seq DESC,c.key LIMIT 1) IS NOT 1));
+  DELETE FROM item_waits WHERE state!='active';
+  UPDATE items SET card=json_remove(card,'$.waits'), data=json_remove(data,'$.waits')
+    WHERE json_extract(card,'$.waits') IS NOT NULL OR json_extract(data,'$.waits') IS NOT NULL;
+  DROP TABLE item_waits;
+  PRAGMA user_version=45;
+  DROP TABLE downgrade_waits_guard;
+  DROP TABLE downgrade_version_guard;
+  COMMIT;
+  ```
+
+  **45 → 44 downgrade (client session).** Stop the daemon and every agent
+  that can start it. Keep the backup from before the upgrade. Use the
+  file-based procedure above. This step refuses if `user_version` is not
+  45 or if any event row stores a `client_session`. A refusal changes
+  nothing. Rehearse the procedure on a copy.
+
+  ```sql
+  -- 45 → 44: remove the events.client_session column.
+  .bail on
+  PRAGMA foreign_keys=ON;
+  PRAGMA ignore_check_constraints=OFF;
+  BEGIN IMMEDIATE;
+  CREATE TEMP TABLE downgrade_version_guard (
+    v INTEGER NOT NULL CONSTRAINT "this step needs user_version 45" CHECK (v=45));
+  INSERT INTO downgrade_version_guard SELECT user_version FROM pragma_user_version;
+  CREATE TEMP TABLE downgrade_session_guard (
+    sessions_empty INTEGER NOT NULL CONSTRAINT "client_session data must be absent" CHECK (sessions_empty=1));
+  INSERT INTO downgrade_session_guard SELECT
+    NOT EXISTS (SELECT 1 FROM events WHERE client_session IS NOT NULL);
+  ALTER TABLE events DROP COLUMN client_session;
+  PRAGMA user_version=44;
+  DROP TABLE downgrade_session_guard;
+  DROP TABLE downgrade_version_guard;
   COMMIT;
   ```
 
@@ -4606,7 +4822,7 @@ One database file `$BOARD_HOME/board.db`.
   every older `board.db.pre-<N>.bak` and for `board backup` output.
 
   Stop the daemon and every agent that can start it, in the launchd order
-  above. To return to the schema-37 binary, run 44 → 43, 43 → 42, 42 → 41,
+  above. To return to the schema-37 binary, run 46 → 45, 45 → 44, 44 → 43, 43 → 42, 42 → 41,
   41 → 40, 40 → 39 and 39 → 38 (above), then 38 → 37. For an older
   binary, run it first, then the 37 → 36 step below, the 36 → 35 step
   (the `0036` estimate note above) and the older steps, newest first. Use
@@ -5348,9 +5564,15 @@ board admin backup <dir>                                # local administrator: a
 - **Global options:**
   - `--json`;
   - `--home DIR` (`$BOARD_HOME`);
-  - `--as NAME` (`$BOARD_AGENT`): the registered agent to act as; its token is
-    read from `$BOARD_HOME/agents/<name>.token`;
-  - `$BOARD_AGENT_TOKEN`: a token given directly, which takes precedence;
+  - `--as NAME` (`$BOARD_AGENT`) selects the registered agent. The CLI can
+    read its token from `$BOARD_HOME/agents/<name>.token`.
+  - `$BOARD_AGENT_TOKEN` supplies the token directly. The authenticated
+    `hello` identifies the token owner. If the selected name differs from
+    the token owner's name, the CLI exits 7 and skips the command RPC.
+  - `BOARD_REQUIRE_TOKEN_ENV=1` disables reading token files, including for
+    `board web`. Commands that need an agent credential exit 7 if
+    `BOARD_AGENT_TOKEN` is absent or empty. On either credential error,
+    `board inbox hook` exits 0 silently without fetching messages.
   - `-b/--board B` (`$BOARD_SLUG`), so an agent sets its board once;
   - `--idempotency-key K` (`$BOARD_IDEMPOTENCY_KEY`);
   - `$BOARD_REQUEST_TIMEOUT`, the per-request client timeout (30 s by
@@ -5633,7 +5855,7 @@ Decision record: `docs/decisions/0001-web-ui-stack.md`.
   typical task open (160 KB: the first load, the board view, the task panel,
   its lazy sections and the comment box, measured by a Playwright case in
   CI, never listed). Two more guard growth: each lazy chunk stays ≤ 40 KB,
-  and the total JS and CSS stays at or below 316,393 B (about 309.0 KB)
+  and the total JS and CSS stays at or below 321,948 B (about 314.4 KB)
   (`scripts/check-ui-budget.sh`). The total is only a growth alarm: it
   counts code no session loads at once and the overhead of splitting (the
   same code as one bundle measured 205,674 B against 230,954 B split), so it
@@ -5730,16 +5952,18 @@ its 250 ms budget is left out of that reply).
   the RPC error envelope as `structuredContent`), except `unauthorized` (HTTP
   401 at the transport for a token that fails when the request arrives,
   and for a token revoked during a read, a keyed replay, a wait or a poll,
-  at the reply's last check; a change still pending at that check is HTTP
-  503, retryable, after an expiry or a confirmed revocation (401) and
+  at the reply's last check; a change pending at that local check is
+  HTTP 503, retryable, after an expiry or a confirmed revocation (401) and
   after the read-first answer of a keyed replay whose stored result a
   delete removed (§5); a local first-run write has no last check, so its
   transaction's refusal of a revoked token stays an `unauthorized` tool
   error at HTTP 200, an open path of §5; a hosted first-run write that
   returns board data gets the release decision of §5. A confirmed
   revocation or expiry is HTTP 401 first. Otherwise a decision that fails
-  is the read-first answer, and for `board_inbox_read` the retryable
-  `unavailable` with `details.reread_ids`), `unsupported` (`-32602` unknown tool) and `internal` (`-32603`). Agent tokens in an error's message or details are
+  is the read-first answer, and for a first run of `board_inbox_read` the
+  retryable `unavailable` with `details.reread_ids`. A hosted reply follows
+  the hosted retry rules of §5: `retryable` and the recovery details
+  decide, not the status code), `unsupported` (`-32602` unknown tool) and `internal` (`-32603`). Agent tokens in an error's message or details are
   redacted. A change sent without an `idempotency_key` whose response was
   lost or timed out is `unavailable` with `details.outcome: "unknown"` and
   `retryable: false`. `board mcp` retries a keyed change once with the same
@@ -5815,8 +6039,9 @@ its 250 ms budget is left out of that reply).
   waits at most 100 ms
   (`CANCEL_DECISION_RETRY`) for another cancel or stream frame of the same
   agent, never for a credential change, then answers the same retryable
-  503 (§5). These are the local rules. A hosted cancel waits for a pending
-  change within the 5 s release budget, and takes effect under the
+  503 (§5). These are the local rules. A hosted cancel meets a pending
+  change at its body read and its credential check without an end. It
+  waits for the change within the 5 s release budget, and takes effect under the
   decision that hands off its 202 (§5).
   Each request gets its own MCP server bound to the authenticated agent;
   the call and wait caps are per agent across both listeners. Without the
@@ -6469,7 +6694,12 @@ is held back (manifest feature `delivery.urgency`).
   item's owner: a blocker on an agent's own item is an action item for
   that agent, while other recipients follow the item and act through its
   owner; `deps_cleared`; `mentioned`; `member_removed`; `role_changed`;
-  the four delivery escalation topics. `digest`: `comment`, `status` (to recipients
+  the four delivery escalation topics. A `wait_requested` notice asks for
+  a response, so the classifier always assigns it `immediate` urgency.
+  The protocol reserves `wait_requested` for `wait.multi`. Without this
+  feature, the daemon omits the topic from the manifest and rejects it
+  in delivery preferences and inbox filters.
+  `digest`: `comment`, `status` (to recipients
   other than the owner, and to the owner for every other category), `subscribe`, `item_created`, `board`, `duplicate`,
   `reaction`, `instructions_changed`, `board_joined`, `overflow`, and
   `owner` to the previous owner and subscribers. A human's move is
@@ -6684,6 +6914,7 @@ default is a later step.
 - **The web UI is a human agent.**
   - `board web --as <name>` prints `http://127.0.0.1:<port>/#token=<that
     agent's token>`, for an agent registered with `--kind human`.
+    It uses the token that authenticated the CLI.
   - The token travels in the fragment and is kept in `localStorage`, as
     before. The UI strips every token parameter from the address at once
     (fragment and query, in the spellings `linkToken.ts` recognises: any
@@ -6769,9 +7000,11 @@ default is a later step.
   `X-Content-Type-Options: nosniff`). `img-src` adds `blob:` for one reason:
   attachment previews (§8.2) are raster images fetched with the bearer header
   and shown through object URLs, which no other origin can name. No script,
-  style, frame or connection source changes. Links become clickable only
+  style, frame or connection source changes. Markdown destinations become clickable only
   for `http`, `https` and `mailto` targets; anything else (`javascript:`,
-  `data:`, fleet ids) is shown as text. A link that would hand an access
+  `data:`, fleet ids) is shown as text. A resolved item reference is a separate
+  internal link. The client builds its route from validated `resolve_items`
+  fields, not from a Markdown destination. A link that would hand an access
   token to this daemon (this page's origin, or `http:` with a host on the
   daemon's Host allowlist, `127.0.0.1`, `localhost` or `[::1]`, on its
   port, with a `token=` parameter in the fragment or the query in a

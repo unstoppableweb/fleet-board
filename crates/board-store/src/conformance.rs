@@ -40,7 +40,7 @@ mod hosted_notices;
 pub use hosted_notices::{
     hosted_delivery_retry_scope_contract, hosted_delivery_scope_contract,
     hosted_delivery_watch_contract, hosted_duplicate_summary_contract,
-    hosted_inbox_board_filter_contract, hosted_notice_scope_contract,
+    hosted_inbox_board_filter_contract, hosted_inbox_scope_contract, hosted_notice_scope_contract,
 };
 mod delivery;
 pub use delivery::{
@@ -94,6 +94,7 @@ pub use inbox::{
     wait_target_expired_contract, wait_target_expired_delivery_contract,
     wait_target_expired_stored_text_contract, waiting_on_contract,
 };
+pub use inbox::{multi_wait_concurrency_contract, multi_wait_duplicate_contract};
 mod history;
 pub use history::{
     activity_paging_filters_and_scope_contract, description_revisions_contract,
@@ -1511,6 +1512,79 @@ pub async fn pagination_board_contract(store: Arc<dyn Store>) -> CaseResult {
     assert_eq!(boards_second.items[0].slug.as_str(), "page-board");
     assert_eq!(boards_second.next, None);
     assert_eq!(boards_first.cursor, boards_second.cursor);
+    Ok(())
+}
+
+/// Checks caller sessions on events and comments.
+#[doc(hidden)]
+pub async fn client_session_contract(store: Arc<dyn Store>) -> CaseResult {
+    let board = make_board(&store, "session-contract", 700).await?.board.id;
+    let item = make_item(&store, board, None, "Session item", 701)
+        .await?
+        .item
+        .id;
+    let recipient_name = "session-recipient";
+    let recipient = context_as(store.as_ref(), recipient_name, 702).await?;
+    store.join_board(&recipient, board).await?;
+
+    let start = store.head().await?;
+    let mut ctx = context(store.as_ref(), 703).await?;
+    ctx.client_session = Some("ses_contract_single".into());
+    let single = store
+        .update_board(
+            &ctx,
+            board,
+            BoardPatch {
+                name: Some("Session board".into()),
+                ..BoardPatch::default()
+            },
+        )
+        .await?;
+    assert_eq!(single.events.len(), 1);
+    assert_eq!(
+        single.events[0].client_session.as_deref(),
+        Some("ses_contract_single")
+    );
+
+    ctx.now = Timestamp(704);
+    ctx.client_session = Some("ses_contract_batch".into());
+    let comment = store
+        .add_comment(
+            &ctx,
+            item,
+            CommentBody::parse(&format!("Review with @{recipient_name}"))?,
+            CommentKind::Comment,
+            None,
+            Precondition::default(),
+        )
+        .await?;
+    assert_eq!(
+        comment.value.comment.client_session.as_deref(),
+        Some("ses_contract_batch")
+    );
+    for kind in [EventKind::CommentAdded, EventKind::SubscribersChanged] {
+        assert!(comment.events.iter().any(|event| event.body.kind() == kind));
+    }
+    assert_eq!(
+        comment
+            .events
+            .iter()
+            .map(|event| event.client_session.as_deref())
+            .collect::<Vec<_>>(),
+        vec![Some("ses_contract_batch"); comment.events.len()]
+    );
+    let comments = store.list_comments(item, PageRequest::first()).await?;
+    assert_eq!(comments.items, vec![comment.value.comment]);
+
+    let events = store
+        .events_after(&start, &EventFilter::default(), 20)
+        .await?;
+    let written = [single.events, comment.events].concat();
+    assert_eq!(events.len(), written.len());
+    for (event, written) in events.iter().zip(&written) {
+        assert_eq!(event.seq, written.seq);
+        assert_eq!(event.client_session, written.client_session);
+    }
     Ok(())
 }
 
@@ -3106,6 +3180,7 @@ fn test_event(seq: u64) -> Event {
             board_id: BoardId::new(),
         },
         surface: None,
+        client_session: None,
         redacted: false,
     }
 }
@@ -3197,7 +3272,7 @@ where
     delivery_repoint_contract(factory().await).await?;
     owner_activity_queries_contract(factory().await).await?;
     inbox_board_access_local_contract(factory().await).await?;
-    waiting_on_contract(factory().await).await?;
+    Box::pin(waiting_on_contract(factory().await)).await?;
     Box::pin(structured_wait_contract(factory().await)).await?;
     structured_wait_answer_race_contract(factory().await).await?;
     Box::pin(wait_reactivate_contract(factory().await)).await?;
@@ -3236,6 +3311,7 @@ where
     duplicate_repoint_large_closure_contract(factory().await).await?;
     status_delete_rank_contract(factory().await).await?;
     pagination_board_contract(factory().await).await?;
+    client_session_contract(factory().await).await?;
     comments_counters_contract(factory().await).await?;
     commit_generation_contract(factory().await).await?;
     Box::pin(mentions_side_effects_and_current_search_contract(
@@ -3268,6 +3344,7 @@ where
     hosted_delivery_scope_contract(factory().await).await?;
     hosted_delivery_watch_contract(factory().await).await?;
     hosted_duplicate_summary_contract(factory().await).await?;
+    hosted_inbox_scope_contract(factory().await).await?;
     token_rotation_contract(factory().await).await?;
     sole_admin_departure_contract(factory().await).await?;
     feed_error_contract(factory().await).await?;
@@ -4228,6 +4305,13 @@ macro_rules! __conformance_tests {
             }
 
             #[tokio::test(flavor = "multi_thread")]
+            async fn hosted_inbox_scope_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::hosted_inbox_scope_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
             async fn token_rotation_contract() -> Result<(), $crate::StoreError> {
                 let factory = $factory;
                 let $pattern = factory().await;
@@ -4563,6 +4647,13 @@ macro_rules! __conformance_tests {
                 let factory = $factory;
                 let $pattern = factory().await;
                 $crate::conformance::pagination_board_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn client_session_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::client_session_contract($store).await
             }
 
             #[tokio::test(flavor = "multi_thread")]

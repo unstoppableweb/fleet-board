@@ -32,6 +32,10 @@ pub struct EventEnvelope {
     /// `event.surface`): `cli`, `web`, `mcp`, `hook` or `api`; absent on older events.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub surface: Option<board_core::Surface>,
+    /// Caller session reported through `Board-Session` (feature
+    /// `event.client_session`); absent when not sent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_session: Option<String>,
     /// Board affected, absent for daemon-wide events.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub board: Option<BoardId>,
@@ -66,6 +70,7 @@ impl EventEnvelope {
             actor_parent: event.actor_parent,
             via: event.via,
             surface: event.surface,
+            client_session: event.client_session.clone(),
             board: event.board,
             item: event.item,
             kind: event.body.kind().as_str().to_owned(),

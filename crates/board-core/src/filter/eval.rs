@@ -125,10 +125,12 @@ fn condition_holds(condition: &ResolvedCondition, card: &ItemCard) -> Option<boo
         }
         (FilterField::Subscriber, ResolvedValues::None) => set(op, &card.subscriber_ids, &[]),
         (FilterField::WaitingOn, ResolvedValues::Agents(ids)) => {
-            single(op, card.waiting_on.as_ref().map(|w| &w.id), ids)
+            let have = wait_agent_ids(card);
+            set(op, &have, ids)
         }
         (FilterField::WaitingOn, ResolvedValues::None) => {
-            single(op, card.waiting_on.as_ref().map(|w| &w.id), &[])
+            let have = wait_agent_ids(card);
+            set(op, &have, &[])
         }
         (FilterField::Project, values) => {
             let project = card.project_id.map(ItemId::from);
@@ -252,4 +254,17 @@ fn condition_holds(condition: &ResolvedCondition, card: &ItemCard) -> Option<boo
         }
         _ => None,
     }
+}
+
+fn wait_agent_ids(card: &ItemCard) -> Vec<crate::id::AgentId> {
+    if card.waits.is_empty() {
+        return card.waiting_on.as_ref().map(|w| w.id).into_iter().collect();
+    }
+    let mut ids = Vec::with_capacity(card.waits.len());
+    for wait in &card.waits {
+        if !ids.contains(&wait.agent.id) {
+            ids.push(wait.agent.id);
+        }
+    }
+    ids
 }

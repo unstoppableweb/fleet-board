@@ -18,6 +18,7 @@ mod queries;
 mod query;
 mod stats;
 pub mod token_pass;
+mod waits;
 mod wiki;
 
 use board_core::{
@@ -87,7 +88,12 @@ struct CommitProbeSlot(
     Arc<AtomicBool>,
     Arc<AtomicBool>,
     Arc<Mutex<Option<RevokingCommitHold>>>,
-    Arc<(AtomicU64, AtomicBool, AtomicU64)>,
+    Arc<(
+        AtomicU64,
+        AtomicBool,
+        AtomicU64,
+        Mutex<Vec<board_core::ItemRef>>,
+    )>,
     Arc<Mutex<Option<RevokingCommitHold>>>,
 );
 
@@ -155,6 +161,14 @@ impl CommitProbeSlot {
     /// Counts one board member check of a watch over every read board.
     fn roster_check(&self) {
         self.4.2.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Records one item reference that `resolve_item` or
+    /// `resolve_item_for_member` resolves.
+    fn item_resolution(&self, reference: &board_core::ItemRef) {
+        if let Ok(mut resolved) = self.4.3.lock() {
+            resolved.push(reference.clone());
+        }
     }
 }
 
@@ -262,6 +276,7 @@ pub(crate) struct RedactionCounters {
     started: AtomicU64,
     finished: AtomicU64,
     committed: AtomicU64,
+    committed_except_item_deletes: AtomicU64,
     pub(crate) settled: tokio::sync::Notify,
 }
 
@@ -272,11 +287,14 @@ impl RedactionCounters {
         // which keeps the generation of the last committed batch.
         let finished = self.finished.load(std::sync::atomic::Ordering::SeqCst);
         let committed = self.committed.load(std::sync::atomic::Ordering::SeqCst);
+        let committed_except_item_deletes =
+            self.committed_except_item_deletes.load(Ordering::SeqCst);
         let started = self.started.load(std::sync::atomic::Ordering::SeqCst);
         board_store::RedactionGeneration {
             started,
             finished,
             committed,
+            committed_except_item_deletes,
         }
     }
 }
@@ -323,12 +341,22 @@ impl ReadWatchLists {
         })
     }
 
-    /// Whether a live watch follows item changes on every board its agent
-    /// reads: only such a watch needs the readers of an item change.
+    /// Whether a live watch needs the readers of an item change: one that
+    /// follows item changes on every board its agent reads, and a write
+    /// reply watch, which skips the item changes of boards that its agent
+    /// does not read.
     fn reads_item_moves(&self) -> bool {
-        self.0
-            .iter()
-            .any(|(scope, watch)| watch.strong_count() > 0 && follows_item_moves(scope))
+        self.0.iter().any(|(scope, watch)| {
+            watch.strong_count() > 0
+                && (follows_item_moves(scope)
+                    || matches!(
+                        scope,
+                        board_store::VisibilityScope::Hosted {
+                            items: board_store::ItemVisibility::WriteReply,
+                            ..
+                        }
+                    ))
+        })
     }
 }
 
@@ -370,6 +398,26 @@ enum ReadRevocation {
 type Revocation = (Option<board_core::Seq>, ReadRevocation);
 
 impl ReadRevocation {
+    fn write_dependencies(
+        &self,
+        agent: AgentId,
+        mut mark: impl FnMut(board_store::WriteDependency),
+    ) {
+        use board_store::WriteDependency::{AllGrants, AllItems, Grant, Item};
+        match self {
+            Self::Grant(id, board) if *id == agent => {
+                mark(AllGrants);
+                mark(Grant(*board));
+            }
+            Self::Board(board) => mark(Grant(*board)),
+            Self::Item { item, .. } => {
+                mark(AllItems);
+                mark(Item(*item));
+            }
+            _ => {}
+        }
+    }
+
     fn peer_boards(changes: &[Revocation]) -> Vec<Revocation> {
         let mut boards: Vec<_> = changes
             .iter()
@@ -447,6 +495,13 @@ impl ReadRevocation {
             (Self::Agent(id), Scope::Hosted { agent, .. } | Scope::Attachment { agent, .. }) => {
                 id == agent
             }
+            (
+                Self::Grant(..),
+                Scope::Hosted {
+                    items: Items::WriteReply,
+                    ..
+                },
+            ) => false,
             (Self::Grant(id, board), Scope::Hosted { agent, boards, .. }) => {
                 id == agent && (boards.is_empty() || boards.contains(board))
             }
@@ -1253,7 +1308,57 @@ fn writer_loop(
         // that end it: one that ended already is marked as ending again.
         let mut pending = Vec::new();
         if let Some(watches) = &fence {
+            // The members of a board, or `None` when any member read of
+            // that board in this batch failed.
+            let mut item_readers = std::collections::HashMap::new();
+            for (_, change) in &revocations {
+                if let ReadRevocation::ItemBoard { board, readers } = change {
+                    item_readers
+                        .entry(*board)
+                        .and_modify(|known| {
+                            if readers.is_none() {
+                                *known = None;
+                            }
+                        })
+                        .or_insert(readers.as_ref());
+                }
+            }
             for (scope, watch) in &watches.0 {
+                if let board_store::VisibilityScope::Hosted {
+                    agent,
+                    items: board_store::ItemVisibility::WriteReply,
+                    ..
+                } = scope
+                    && let Some(parent) = watch.upgrade()
+                {
+                    let mut children = std::collections::HashMap::new();
+                    for (seq, change) in &revocations {
+                        // A change on a board that the agent does not read
+                        // adds no key to the watch.
+                        if let ReadRevocation::Item { board, .. } = change
+                            && item_readers
+                                .get(board)
+                                .copied()
+                                .flatten()
+                                .is_some_and(|readers| !readers.contains(agent))
+                        {
+                            continue;
+                        }
+                        change.write_dependencies(*agent, |key| {
+                            let child = parent.dependency(key);
+                            let (_, seqs) = children
+                                .entry(Arc::as_ptr(&child))
+                                .or_insert_with(|| (child, Vec::new()));
+                            if seqs.last() != Some(seq) {
+                                seqs.push(*seq);
+                            }
+                        });
+                    }
+                    for (child, seqs) in children.into_values() {
+                        let marked = child.begin_end();
+                        pending.push((child, marked, seqs));
+                    }
+                }
                 let mut seqs: Vec<_> = revocations
                     .iter()
                     .chain(&peers)
@@ -1285,6 +1390,20 @@ fn writer_loop(
         if redacting {
             let started = redaction.started.load(std::sync::atomic::Ordering::SeqCst);
             if committed.is_ok() {
+                let item_delete = replies
+                    .iter()
+                    .filter_map(|(_, result)| result.as_ref().ok())
+                    .flat_map(|outcome| &outcome.events)
+                    .any(|event| matches!(event.body, EventBody::ItemDeleted { .. }));
+                if !item_delete
+                    || revocations
+                        .iter()
+                        .any(|(_, change)| matches!(change, ReadRevocation::Board(_)))
+                {
+                    redaction
+                        .committed_except_item_deletes
+                        .store(started, Ordering::SeqCst);
+                }
                 redaction
                     .committed
                     .store(started, std::sync::atomic::Ordering::SeqCst);
@@ -1910,6 +2029,8 @@ pub mod test_support {
     pub const WAIT_BOUND_SQL: &str = crate::queries::WAIT_BOUND_SQL;
     /// The wait lookup statement used by the plan test.
     pub const ENDED_WAIT_SQL: &str = crate::queries::ENDED_WAIT_SQL;
+    pub const MARK_ENDED_SQL: &str = crate::waits::MARK_ENDED_SQL;
+    pub const BOARD_ENDED_SOURCE: &str = crate::waits::BOARD_ENDED_SOURCE;
 
     /// Replaces a non-empty `answers` list on a waiting-on event change with
     /// an empty list, for the redaction idempotency test.
@@ -2016,6 +2137,14 @@ pub mod test_support {
             .load(std::sync::atomic::Ordering::SeqCst)
     }
 
+    /// How many times `resolve_item` and `resolve_item_for_member`
+    /// resolved `reference`.
+    pub fn item_resolutions(store: &crate::SqliteStore, reference: &board_core::ItemRef) -> usize {
+        store.commit_probe.4.3.lock().map_or(0, |resolved| {
+            resolved.iter().filter(|r| *r == reference).count()
+        })
+    }
+
     /// Fails the next board member read of the writer for item watches.
     pub fn fail_next_reader_query(store: &crate::SqliteStore) {
         let probe = &store.commit_probe.4;
@@ -2031,6 +2160,10 @@ pub mod test_support {
             .started
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
             + 1;
+        store
+            .redaction
+            .committed_except_item_deletes
+            .store(started, std::sync::atomic::Ordering::SeqCst);
         store
             .redaction
             .committed

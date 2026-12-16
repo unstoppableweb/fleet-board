@@ -847,6 +847,7 @@ pub(crate) fn item_detail(
     detail.mentions = db::item_mentions(conn, id)?;
     detail.subscribers = db::item_subscribers(conn, id)?;
     detail.relations = item_relations(conn, id)?;
+    detail.active_waits = crate::waits::active_wait_views(conn, id)?;
     if let Some(member) = member {
         let visible = |item: &RelatedItem| db::is_board_member(conn, item.board_id, member);
         detail.relations.related = visible_relations(detail.relations.related, visible)?;
@@ -1355,7 +1356,7 @@ pub(crate) fn events(
         return Err(StoreError::Invalid("event limit must be 1 to 500".into()));
     }
     let mut sql = String::from(
-        "SELECT seq,tag,at,board_id,item_id,actor,actor_name,actor_parent,via,surface,redacted,kind,data FROM events WHERE seq>?",
+        "SELECT seq,tag,at,board_id,item_id,actor,actor_name,actor_parent,via,surface,client_session,redacted,kind,data FROM events WHERE seq>?",
     );
     let mut values = vec![Value::Integer(
         i64::try_from(cursor.seq.0).map_err(db::invalid)?,
@@ -1424,7 +1425,22 @@ pub(crate) struct EndedWait {
 /// change at or after it (a descending index range, `LIMIT 1`, no sort).
 /// `None` when the newest wait change is not an end of a wait with a
 /// `wait_id`, or when there is none inside the bound.
-pub(crate) fn ended_wait(conn: &Connection, item: ItemId) -> Result<Option<EndedWait>> {
+pub(crate) fn ended_wait(
+    conn: &Connection,
+    item: ItemId,
+    scope: Option<(BoardId, AgentId)>,
+) -> Result<Option<EndedWait>> {
+    let has_rows: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM item_waits WHERE item_id=?1 AND state='active') \
+         OR EXISTS(SELECT 1 FROM item_waits WHERE item_id=?1 AND state!='active')",
+            [item.to_string()],
+            |row| row.get(0),
+        )
+        .map_err(db::error)?;
+    if has_rows {
+        return Ok(None);
+    }
     let bound: Option<i64> = conn
         .query_row(
             WAIT_BOUND_SQL,
@@ -1445,6 +1461,12 @@ pub(crate) fn ended_wait(conn: &Connection, item: ItemId) -> Result<Option<Ended
         return Ok(None);
     };
     let found = event(row)?;
+    if let Some((board, member)) = scope
+        && (found.board != Some(board)
+            || !event_scope_visible(conn, &found, member, &mut HashMap::new())?)
+    {
+        return Ok(None);
+    }
     let changes = match &found.body {
         EventBody::ItemUpdated { changes, .. }
         | EventBody::ItemMoved { changes, .. }
@@ -1489,13 +1511,14 @@ pub(crate) const WAIT_BOUND_SQL: &str =
     "SELECT seq FROM events WHERE item_id=?1 ORDER BY seq DESC LIMIT 1 OFFSET ?2";
 
 /// The statement of [`ended_wait`] after the bound (the plan test reads it).
-pub(crate) const ENDED_WAIT_SQL: &str = "SELECT seq,tag,at,board_id,item_id,actor,actor_name,actor_parent,via,surface,redacted,kind,data FROM events WHERE item_id=?1 AND seq>=?2 AND kind IN ('item_updated','item_moved','item_released') AND EXISTS (SELECT 1 FROM json_each(events.data,'$.changes') AS c WHERE json_extract(c.value,'$.field')='waiting_on') ORDER BY seq DESC LIMIT 1";
+pub(crate) const ENDED_WAIT_SQL: &str = "SELECT seq,tag,at,board_id,item_id,actor,actor_name,actor_parent,via,surface,client_session,redacted,kind,data FROM events WHERE item_id=?1 AND seq>=?2 AND kind IN ('item_updated','item_moved','item_released') AND EXISTS (SELECT 1 FROM json_each(events.data,'$.changes') AS c WHERE json_extract(c.value,'$.field')='waiting_on') ORDER BY seq DESC LIMIT 1";
 
-/// `get_wait`: the latest wait of an item.
+/// `get_wait`: active and ended waits of an item, optionally filtered.
 pub(crate) fn wait_read(
     conn: &Connection,
     timeline: StoreId,
     item: ItemId,
+    filter: board_store::WaitFilter,
     member: Option<AgentId>,
 ) -> Result<WaitRead> {
     let detail: ItemDetail = db::one(conn, "items", item, "item")?;
@@ -1503,42 +1526,70 @@ pub(crate) fn wait_read(
     if let Some(member) = member {
         db::require_board_member(conn, card.board_id, member)?;
     }
-    let view = |state, wait_id, snapshot: WaitingSnapshot| WaitView {
-        state,
-        wait_id,
-        agent: snapshot.agent,
-        asker: snapshot.asker.map(|asker| *asker),
-        question: snapshot.question,
-        questions: snapshot.questions.map(Vec::from),
-        since: None,
-        ended_at: None,
-        comment: None,
+    let hosted_board = member.map(|_| card.board_id);
+    let matches_filter = |view: &WaitView| {
+        filter.agent.is_none_or(|a| view.agent.id == a)
+            && filter
+                .asker
+                .is_none_or(|k| view.asker.as_ref().is_some_and(|a| a.id == k))
     };
-    let wait = if card.waiting_on.is_some() {
-        match (card.wait_id, crate::operations::waiting_snapshot(&card)) {
-            (Some(wait_id), Some(snapshot)) => Some(WaitView {
-                since: card.waiting_since,
-                ..view(WaitState::Active, wait_id, snapshot)
-            }),
-            _ => None,
-        }
-    } else {
-        ended_wait(conn, item)?.map(|ended| WaitView {
-            ended_at: Some(ended.at),
-            comment: ended.comment,
-            ..view(
-                if ended.answered {
+    let fallback = || -> Result<Option<WaitView>> {
+        Ok(ended_wait(conn, item, hosted_board.zip(member))?
+            .filter(|ended| filter.wait.is_none_or(|id| id == ended.wait_id))
+            .map(|ended| WaitView {
+                state: if ended.answered {
                     WaitState::Answered
                 } else {
                     WaitState::Cleared
                 },
-                ended.wait_id,
-                ended.snapshot,
-            )
-        })
+                wait_id: ended.wait_id,
+                agent: ended.snapshot.agent,
+                asker: ended.snapshot.asker.map(|asker| *asker),
+                question: ended.snapshot.question,
+                questions: ended.snapshot.questions.map(Vec::from),
+                since: None,
+                ended_at: Some(ended.at),
+                comment: ended.comment,
+                clear_kind: None,
+                reason: None,
+                target_expired: false,
+            })
+            .filter(matches_filter))
+    };
+
+    let (wait, waits) = if let Some(wait_id) = filter.wait {
+        if let Some(row) = crate::waits::get_by_id(conn, item, wait_id)? {
+            let visible = row.is_active() || hosted_board.is_none_or(|b| row.board_id == b);
+            let view = visible.then(|| row.to_view()).filter(matches_filter);
+            let active = view
+                .as_ref()
+                .filter(|v| v.state == WaitState::Active)
+                .cloned()
+                .into_iter()
+                .collect();
+            (view, active)
+        } else {
+            (fallback()?, Vec::new())
+        }
+    } else {
+        let active: Vec<WaitView> = crate::waits::active_for_item(conn, item)?
+            .iter()
+            .map(crate::waits::WaitRow::to_view)
+            .filter(matches_filter)
+            .collect();
+        if !active.is_empty() {
+            (Some(active[0].clone()), active)
+        } else if let Some(row) =
+            crate::waits::latest_ended(conn, item, filter.agent, filter.asker, hosted_board)?
+        {
+            (Some(row.to_view()), Vec::new())
+        } else {
+            (fallback()?, Vec::new())
+        }
     };
     Ok(WaitRead {
         wait,
+        waits,
         cursor: db::head(conn, timeline)?,
     })
 }
@@ -1551,6 +1602,7 @@ type EventRow = (
     Option<String>,
     Option<String>,
     String,
+    Option<String>,
     Option<String>,
     Option<String>,
     Option<String>,
@@ -1571,6 +1623,7 @@ fn event(
         actor_parent,
         via,
         surface,
+        client_session,
         redacted,
         kind,
         data,
@@ -1595,6 +1648,7 @@ fn event(
             .map_err(db::json_error)?
             .ok_or_else(|| StoreError::Internal("unknown stored event".into()))?,
         surface: surface.as_deref().map(board_core::Surface::parse),
+        client_session,
         redacted,
     })
 }
@@ -1614,6 +1668,7 @@ fn event_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<EventRow> {
         row.get(10)?,
         row.get(11)?,
         row.get(12)?,
+        row.get(13)?,
     ))
 }
 
@@ -1883,7 +1938,7 @@ pub(crate) fn history_newest_first(
 /// `since` also bounds `at`.
 pub(crate) fn history_sql(newest_first: bool, continuation: bool, since_at: bool) -> String {
     let mut sql = String::from(
-        "SELECT seq,tag,at,board_id,item_id,actor,actor_name,actor_parent,via,surface,redacted,kind,data FROM events WHERE item_id=? AND seq>? AND kind<>'owner_activity' AND NOT (kind='item_board_changed' AND json_extract(data,'$.departure')=1)",
+        "SELECT seq,tag,at,board_id,item_id,actor,actor_name,actor_parent,via,surface,client_session,redacted,kind,data FROM events WHERE item_id=? AND seq>? AND kind<>'owner_activity' AND NOT (kind='item_board_changed' AND json_extract(data,'$.departure')=1)",
     );
     if newest_first && continuation {
         sql.push_str(" AND seq<?");
@@ -2154,8 +2209,7 @@ fn activity_sql(
     extra_filters: ActivityExtraFilters,
     fetch_limit: i64,
 ) -> Result<(String, Vec<Value>)> {
-    const PROJECTION: &str =
-        "seq,tag,at,board_id,item_id,actor,actor_name,actor_parent,via,surface,redacted,kind,data";
+    const PROJECTION: &str = "seq,tag,at,board_id,item_id,actor,actor_name,actor_parent,via,surface,client_session,redacted,kind,data";
     let mut sql;
     let mut values;
     let limit = |sql: &mut String, values: &mut Vec<Value>| {
@@ -2907,7 +2961,7 @@ fn search_source(search: &ItemSearch, card: &str, values: &mut Vec<Value>) -> Re
     if let Some(waiting_on) = search.waiting_on {
         values.push(waiting_on.to_string().into());
         return Ok(format!(
-            "{card} FROM items i INDEXED BY items_waiting_on WHERE i.waiting_on=?"
+            "{card} FROM (SELECT DISTINCT item_id FROM item_waits INDEXED BY item_waits_active_agent_since WHERE agent_id=? AND state='active') w CROSS JOIN items i ON i.id=w.item_id WHERE 1=1"
         ));
     }
     if let Some(field) = search.fields.first() {
@@ -2995,7 +3049,9 @@ fn append_search_filters(
         values.push(mentioned.to_string().into());
     }
     if let Some(waiting_on) = search.waiting_on {
-        sql.push_str(" AND i.waiting_on=?");
+        sql.push_str(
+            " AND EXISTS(SELECT 1 FROM item_waits w2 INDEXED BY item_waits_active_item WHERE w2.item_id=i.id AND w2.agent_id=? AND w2.state='active')",
+        );
         values.push(waiting_on.to_string().into());
     }
     if let Some(category) = search.category {

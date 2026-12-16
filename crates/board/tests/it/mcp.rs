@@ -66,6 +66,8 @@ impl Home {
             .env("TOKIO_WORKER_THREADS", "2")
             .env_remove("BOARD_AGENT")
             .env_remove("BOARD_AGENT_TOKEN")
+            .env_remove("BOARD_REQUIRE_TOKEN_ENV")
+            .env_remove("FLEET_SESSION_ID")
             .env_remove("BOARD_SLUG")
             .env_remove("BOARD_IDEMPOTENCY_KEY")
             .env_remove("BOARD_NOTICE");
@@ -548,12 +550,17 @@ fn mcp_refuses_a_credential_file_that_names_another_agent() -> Result<()> {
     Ok(())
 }
 
-/// `board_task_wait` reports a task deleted while it waits, and follows a
-/// task that moves to another board before its old board is deleted, never
-/// reporting it as deleted.
+/// `board_task_wait` reports a deleted task and follows a live task across boards.
 #[test]
 fn mcp_task_wait_reports_deletion_and_follows_a_move() -> Result<()> {
     let home = setup()?;
+    let ops = home.ok(Some("alice"), &["board", "create", "ops", "--name", "Ops"])?;
+    let destination = ops["board"]["id"].as_str().context("destination board")?;
+    let (arrived, rebound) = mpsc::channel();
+    relay_event_streams(
+        home.path(),
+        StreamAction::Observe(destination.to_owned(), arrived),
+    )?;
     let mut mcp = home.mcp(Some("alice"))?;
     let task_id = |created: &Value| -> Result<String> {
         Ok(created["item"]["id"]
@@ -561,12 +568,26 @@ fn mcp_task_wait_reports_deletion_and_follows_a_move() -> Result<()> {
             .context("item id")?
             .to_owned())
     };
-    let wait = |mcp: &mut Mcp, item: &str| {
-        mcp.send(
+    let subscribers = |expected: u64| -> Result<()> {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while home.ok(None, &["daemon", "status"])?["subscribers"] != expected {
+            ensure!(
+                std::time::Instant::now() < deadline,
+                "expected {expected} event streams"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+        Ok(())
+    };
+    let wait = |mcp: &mut Mcp, item: &str| -> Result<u64> {
+        subscribers(0)?;
+        let pending = mcp.send(
             "tools/call",
             json!({ "name": "board_task_wait",
                 "arguments": { "item": item, "status": "done", "timeout_secs": 60 } }),
-        )
+        )?;
+        subscribers(1)?;
+        Ok(pending)
     };
 
     let doomed = task_id(&home.ok(Some("alice"), &["-b", "web", "task", "create", "Doomed"])?)?;
@@ -585,7 +606,6 @@ fn mcp_task_wait_reports_deletion_and_follows_a_move() -> Result<()> {
         "the unknown status error repeats the status: {unknown_status}"
     );
     let pending = wait(&mut mcp, &doomed)?;
-    thread::sleep(Duration::from_millis(300));
     home.ok(Some("bob"), &["task", "delete", "--yes", &doomed])?;
     let deleted = mcp.reply(pending)?;
     assert_eq!(
@@ -594,20 +614,23 @@ fn mcp_task_wait_reports_deletion_and_follows_a_move() -> Result<()> {
         "{deleted}"
     );
 
-    home.ok(Some("alice"), &["board", "create", "ops", "--name", "Ops"])?;
     let mover = task_id(&home.ok(Some("alice"), &["-b", "web", "task", "create", "Mover"])?)?;
     let pending = wait(&mut mcp, &mover)?;
-    thread::sleep(Duration::from_millis(300));
     home.ok(
         Some("alice"),
         &["task", "move-board", &mover, "--to", "ops"],
     )?;
+    rebound
+        .recv_timeout(Duration::from_secs(10))
+        .context("destination event stream")?;
     home.ok(Some("alice"), &["board", "delete", "--yes", "web"])?;
     home.ok(Some("alice"), &["task", "move", &mover, "done"])?;
     let matched = mcp.reply(pending)?;
     let result = &matched["result"]["structuredContent"];
     assert_eq!(result["matched"], true, "{matched}");
+    assert_ne!(result["reason"], "item_deleted", "{matched}");
     assert_eq!(result["item"]["item"]["id"], mover.as_str(), "{matched}");
+    assert_eq!(result["item"]["item"]["board_id"], destination);
     Ok(())
 }
 
@@ -706,7 +729,8 @@ fn mcp_task_wait_timeout_after_a_credential_retry_says_so() -> Result<()> {
         .context("item id")?
         .to_owned();
     // Workaround: waits until the new token is saved before the wait reconnects.
-    let release_stream = hold_event_stream_close(home.path())?;
+    let (release_stream, held) = mpsc::channel();
+    relay_event_streams(home.path(), StreamAction::HoldClose(held))?;
     let mut mcp = home.mcp(Some("alice"))?;
     let pending = mcp.send(
         "tools/call",
@@ -735,27 +759,31 @@ fn mcp_task_wait_timeout_after_a_credential_retry_says_so() -> Result<()> {
     Ok(())
 }
 
-fn hold_event_stream_close(home: &Path) -> Result<mpsc::Sender<()>> {
+enum StreamAction {
+    HoldClose(mpsc::Receiver<()>),
+    Observe(String, mpsc::Sender<()>),
+}
+
+fn relay_event_streams(home: &Path, action: StreamAction) -> Result<()> {
     let info: Value = serde_json::from_slice(&std::fs::read(home.join("run/daemon.json"))?)?;
     let socket = PathBuf::from(info["socket"].as_str().context("daemon socket")?);
     let upstream = socket.with_file_name("up.sock");
     std::fs::rename(&socket, &upstream)?;
     let listener = UnixListener::bind(&socket)?;
-    let (release, held_close) = mpsc::channel();
-    let held_close = Arc::new(Mutex::new(Some(held_close)));
+    let action = Arc::new(Mutex::new(Some(action)));
     thread::spawn(move || {
         for client in listener.incoming().flatten() {
-            let (upstream, held_close) = (upstream.clone(), Arc::clone(&held_close));
-            thread::spawn(move || relay_until_close(client, &upstream, &held_close));
+            let (upstream, action) = (upstream.clone(), Arc::clone(&action));
+            thread::spawn(move || relay_until_close(client, &upstream, &action));
         }
     });
-    Ok(release)
+    Ok(())
 }
 
 fn relay_until_close(
     mut client: UnixStream,
     upstream: &Path,
-    held_close: &Mutex<Option<mpsc::Receiver<()>>>,
+    action: &Mutex<Option<StreamAction>>,
 ) -> Result<()> {
     let Some((mut head, body)) = read_http(&mut BufReader::new(&client))? else {
         return Ok(());
@@ -764,21 +792,25 @@ fn relay_until_close(
         .lines()
         .next()
         .filter(|line| line.starts_with("GET ") && line.contains(board_protocol::PATH_EVENTS))
-        .and_then(|_| {
-            held_close
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .take()
+        .and_then(|line| {
+            let mut action = action.lock().unwrap_or_else(PoisonError::into_inner);
+            action.take_if(|action| match action {
+                StreamAction::HoldClose(_) => true,
+                StreamAction::Observe(board, _) => line.contains(&format!("?board={board}&")),
+            })
         });
-    if release.is_some() {
+    if matches!(&release, Some(StreamAction::HoldClose(_))) {
         head = head.replacen(" HTTP/1.1\r\n", " HTTP/1.0\r\n", 1);
     }
     head.insert_str(head.len() - 2, "connection: close\r\n");
     let mut daemon = UnixStream::connect(upstream)?;
     daemon.write_all(head.as_bytes())?;
     daemon.write_all(&body)?;
+    if let Some(StreamAction::Observe(_, arrived)) = &release {
+        arrived.send(())?;
+    }
     std::io::copy(&mut daemon, &mut client)?;
-    if let Some(release) = release {
+    if let Some(StreamAction::HoldClose(release)) = release {
         release.recv_timeout(REPLY_TIMEOUT)?;
     }
     Ok(())

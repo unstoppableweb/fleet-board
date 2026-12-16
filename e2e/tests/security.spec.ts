@@ -630,6 +630,10 @@ const OLDER = { label: "s6".repeat(26), about: "t7".repeat(26), related: "u2".re
 
 test("a label chip, a related item's title and an unlisted owner's handle show no token", async ({ page }) => {
   const state = readState();
+  let violations = 0;
+  page.on("console", (message) => {
+    if (/Content Security Policy/i.test(message.text())) violations++;
+  });
   const tail = Array.from(randomBytes(52), (byte) => "abcdefghijklmnopqrstuvwxyz234567"[byte % 32]).join("");
   // boardd refuses a token in caller text: it stores seeds, and the page gets the tokens.
   const shown = new Shown();
@@ -641,10 +645,13 @@ test("a label chip, a related item's title and an unlisted owner's handle show n
   await joinBoard(state, board, shaped);
   await rpc(state, "create_label", { board, name: labelName, description: `Rotate ${shown.seed(`bat_${OLDER.about}`)}` });
   const project = await rpc(state, "create_item", { board, kind: "project", title: `Roll out ${shown.seed(`bat_${OLDER.related}`)}` });
+  const peer = await createTask(state, board, `Check <img src=x> ${shown.seed(`bat_${tail}`)}`);
+  const target = `${board}#${peer.item.number}`;
   const created = await rpc(state, "create_item", {
     board,
     kind: "task",
     title: "Plain title",
+    description: `See ${target} or \`${target}\``,
     owner: handle,
     labels: [labelName],
     project: `${board}#${project.item.number}`,
@@ -670,8 +677,65 @@ test("a label chip, a related item's title and an unlisted owner's handle show n
   const panel = page.locator('[data-testid="item-panel"]');
   await expect(panel).toHaveAttribute("data-loaded", "true", { timeout: 15_000 });
   await showsText(panel.locator('[data-testid="item-project"]'), `#${project.item.number} Roll out bat_…`, "equals", "the related title redacted");
+  const description = panel.getByTestId("item-description");
+  const chip = description.getByRole("link");
+  await showsText(chip, `${target} Check <img src=x> bat_\u2026`, "equals", "the reference title redacted");
+  expect(await chip.getAttribute("href") === `#/b/${board}/i/${peer.item.number}`).toBe(true);
+  expect(await chip.getAttribute("target") === null).toBe(true);
+  expect(await description.locator("img, code a, a a").count()).toBe(0);
   await expect(panel.locator(`[data-testid="owner-picker"] option[value="${shaped.agent.id}"]`), "the unlisted owner's own option").toHaveCount(1);
   expect(await tokenOnPage(page, secrets), "item panel: the related title, the owner picker, the labels").toEqual({ text: false, html: false, values: false, copied: false });
+  await page.route("**/api/v1/rpc", async (route) => {
+    if (route.request().postDataJSON()?.method !== "resolve_items") return route.fallback();
+    const response = await route.fetch();
+    const json = await response.json();
+    json.result.items = [];
+    await route.fulfill({ response, json });
+  });
+  await rpc(state, "update_item", { item: target, title: "Withdrawn title" });
+  await showsText(description, `See ${target} or ${target}`, "equals", "an omitted reference stays text");
+  expect(await chip.count()).toBe(0);
+  expect(violations).toBe(0);
+});
+
+test("board instructions show plain text after the viewer leaves the board", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "access");
+  const visitor = await newAgent(state, "visitor", "human");
+  await joinBoard(state, board, visitor);
+  const task = await createTask(state, board, "Check scope");
+  const ref = `${board}#${task.item.number}`;
+  await rpc(state, "update_board", { board, instructions: ref });
+  await page.route("**/api/v1/hello", async (route) => {
+    const response = await route.fetch();
+    const json = await response.json();
+    json.manifest.features.push("board.join_requires_grant");
+    await route.fulfill({ response, json });
+  });
+  await openBoard(page, state, board, visitor);
+  await page.getByTestId("instructions-toggle").click();
+  const text = page.getByTestId("instructions-panel").getByTestId("instructions-text");
+  await expect(text.getByRole("link")).toHaveText(`${ref} Check scope`);
+  let calls = 0;
+  let finish!: () => void;
+  const sent = new Promise<void>((resolve) => { finish = resolve; });
+  await page.route("**/api/v1/rpc", async (route) => {
+    if (route.request().postDataJSON()?.method !== "resolve_items") return route.fallback();
+    if (++calls > 1) return route.fallback();
+    const response = await route.fetch();
+    await rpc(state, "leave_board", { board }, visitor);
+    await expect(page.getByTestId("join-prompt")).toBeVisible();
+    await route.fulfill({ response });
+    finish();
+  });
+  await rpc(state, "update_item", { item: ref, title: "Check plan" });
+  await expect(page.getByTestId("join-prompt")).toBeVisible();
+  await sent;
+  await expect(text).toHaveText(ref);
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await frames(page);
+  await expect(page.locator("a.md-ref-chip")).toHaveCount(0);
+  expect(calls).toBe(1);
 });
 
 test("quoted access links and long search input", async ({ page }) => {
@@ -2260,12 +2324,21 @@ test("unified list row links redact a token-shaped search query", async ({ brows
 
     const statusTitleBody = seededBody(0x4605, 52);
     const statusName = `Status ${prefix}${statusTitleBody.slice(0, 12)}`;
+    const statusTitle = `%0A${statusTitleBody.slice(12)} Row title`;
     await rpc(state, "create_status", { board: slug, kind: "task", name: statusName, category: "queued" });
-    const statusTitleTask = await createTask(state, slug, `%0A${statusTitleBody.slice(12)} Row title`, { status: statusName });
+    const statusTitleTask = await createTask(state, slug, statusTitle, { status: statusName });
     const statusTitleRow = page.locator(`a.grouped-row[data-task="${statusTitleTask.item.id}"]`);
     await expect(statusTitleRow).toHaveAccessibleName(/Row title Status bat_/);
-    const wrappedName = page.getByRole("link", { name: /Status bat_[a-z2-7]{12} %0A[a-z2-7]{40}/ });
-    expect(await statusTitleRow.and(wrappedName).count(), "the row link name masks wrapped values").toBe(0);
+
+    // Board List puts the custom status before the title in the shared row.
+    // Open List directly; the cards from the earlier checks do not render.
+    await page.evaluate((id: string) => localStorage.setItem(`board.view.${id}`, JSON.stringify({ list: true })), statusTitleTask.item.board_id);
+    await openBoard(page, state, slug);
+    await expect(statusTitleRow).toBeVisible();
+    const wrappedName = page.getByRole("link", { name: `${statusName} ${statusTitle}` });
+    expect(await statusTitleRow.and(wrappedName).count(), "The row link name contains a wrapped value").toBe(0);
+    const maskedName = page.getByRole("link", { name: "Status bat_… Row title" });
+    await expect(statusTitleRow.and(maskedName)).toHaveCount(1);
 
     await flagsArrived(page, hits);
     expect(hits.filter((where) => where !== "value of input"), "no backstop hit outside the search field").toEqual([]);

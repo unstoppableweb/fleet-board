@@ -51,6 +51,9 @@ pub const CONFLICT_REASONS: &[&str] = &[
     "last_admin",
     "storage_full",
     "wait_cleared",
+    "wait_exists",
+    "ambiguous_wait",
+    "too_many_waits",
     "comment_deleted",
     "revision_mismatch",
     "wiki_revision_mismatch",
@@ -247,6 +250,12 @@ pub mod feature {
     /// snapshots, and sends one `waiting_on` notice to its asker.
     /// `set_waiting` and `reactivate_wait` refuse an expired target.
     pub const WAIT_TARGET_EXPIRED: &str = "wait.target_expired";
+    /// Each task or project holds at most one active wait per recipient.
+    /// Includes structured waits on projects, `ItemCard.waits`,
+    /// `ItemDetail.active_waits`, `WaitRead.waits`, `Topic::WaitRequested`,
+    /// `ItemSort::Waiting`, deliberate third-party clear with `force: true`,
+    /// and `AddCommentParams.clear_wait`.
+    pub const WAIT_MULTI: &str = "wait.multi";
     /// `list_comments` and `item_history` take `newest_first`: the page
     /// lists the newest items first, and its `next` token pages to older ones.
     pub const LIST_NEWEST_FIRST: &str = "list.newest_first";
@@ -254,6 +263,9 @@ pub mod feature {
     /// (`surface`: `cli`, `web`, `mcp`, `hook` or `api`, from the
     /// `Board-Client` request header).
     pub const EVENT_SURFACE: &str = "event.surface";
+    /// Events and comments record the caller session reported through the
+    /// `Board-Session` request header (`client_session`).
+    pub const EVENT_CLIENT_SESSION: &str = "event.client_session";
     /// Items have an optional `estimate` in points, and boards an
     /// `estimate_scale` (`off`, `exponential`, `fibonacci`, `linear`,
     /// `tshirt`) that `update_board` sets.
@@ -451,6 +463,7 @@ impl Manifest {
                 feature::QUERY,
                 feature::COMMENT_THREADS,
                 feature::EVENT_SURFACE,
+                feature::EVENT_CLIENT_SESSION,
                 feature::ITEM_ESTIMATE,
                 feature::COMMENT_EDIT,
                 feature::COMMENT_DELETE,
