@@ -8606,6 +8606,142 @@ async fn hosted_read_messages_scoping_failure_after_commit_keeps_reread_ids() ->
     h.finish().await
 }
 
+/// The requests of the scoping-failure tests: a hosted caller with two
+/// unread messages, read as a plain call, as a keyed call and over `/mcp`.
+struct ScopingRead {
+    h: Harness,
+    gate: Arc<board_http::test_support::EgressGate>,
+    token: String,
+    plain: Value,
+    keyed: Value,
+    mcp: Value,
+    count: Option<usize>,
+}
+
+impl ScopingRead {
+    async fn start() -> TestResult<Self> {
+        let (h, gate, token) = start_hosted_guard().await?;
+        hosted_inbox_about_task(&h, &token).await?;
+        let list = json!({"method":"list_inbox","params":{}});
+        let listed = h.rpc_as(true, Some(&token), list).await?.1;
+        let rows = listed["result"]["items"].as_array().ok_or("items")?;
+        let ids: Vec<Value> = rows.iter().map(|row| row["id"].clone()).collect();
+        let plain = json!({"method":"read_messages","params":{"ids":ids}});
+        let mut keyed = plain.clone();
+        keyed["meta"] = json!({"idempotency_key":"ends"});
+        Ok(Self {
+            mcp: mcp_call(1, "board_inbox_read", &json!({"ids":ids})),
+            count: Some(ids.len()),
+            h,
+            gate,
+            token,
+            plain,
+            keyed,
+        })
+    }
+
+    async fn send(&self, request: &Value) -> TestResult<(StatusCode, Value)> {
+        self.h
+            .rpc_as(true, Some(&self.token), request.clone())
+            .await
+    }
+
+    /// Runs `reply` with a failing scoping read, and moves a task off the
+    /// caller's board while the dispatch is held.
+    async fn read_while_the_watch_ends<T>(
+        &self,
+        what: &str,
+        reply: impl std::future::Future<Output = TestResult<T>>,
+    ) -> TestResult<T> {
+        // The change is built before the hold: its own calls pass the gate.
+        let moved = json!({"kind":"task","board":"granted","title":"Moved"});
+        let created = self.h.fixture_rpc("create_item", moved);
+        let item = within_12s("build the move", created).await?["result"]["item"]["id"].clone();
+        let change = json!({"method":"move_item_board","params":{"item":item,"to_board":"other"}});
+        board_daemon::test_support::fail_next_inbox_scoping(&self.h.board);
+        let held = self.gate.hold_next_dispatched();
+        let (reply, moved) = within_12s(what, at_hold(&self.h, held, reply, change, None)).await?;
+        assert_eq!(moved, StatusCode::OK, "{what}");
+        Ok(reply)
+    }
+}
+
+/// A scoping read that failed after the first run of `read_messages` marked
+/// its messages read keeps `reread_ids` when the watch of the read ends
+/// before the reply is released, plain or keyed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_read_messages_scoping_failure_keeps_reread_ids_when_the_watch_ends() -> TestResult {
+    let s = ScopingRead::start().await?;
+    for (request, what) in [(&s.plain, "plain read"), (&s.keyed, "keyed read")] {
+        let (status, reply) = s.read_while_the_watch_ends(what, s.send(request)).await?;
+        assert_eq!(
+            reply["error"]["details"]["reread_ids"], true,
+            "the answer did not carry reread_ids: {what}: {reply}"
+        );
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{what}: {reply}");
+        assert_eq!(reply["error"]["retryable"], true, "{what}: {reply}");
+        let (status, again) = within_12s("reread", s.send(request)).await?;
+        assert_eq!(status, StatusCode::OK, "{what}: {again}");
+        let messages = again["result"]["messages"].as_array().map(Vec::len);
+        assert_eq!(messages, s.count, "{what}: {again}");
+    }
+    s.h.finish().await
+}
+
+/// The same over `/mcp` `board_inbox_read`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_mcp_inbox_read_scoping_failure_keeps_reread_ids_when_the_watch_ends() -> TestResult
+{
+    let s = ScopingRead::start().await?;
+    let call = s.h.mcp(true, Some(&s.token), &s.mcp);
+    let reply = s.read_while_the_watch_ends("mcp read", call).await?;
+    assert_eq!(
+        reply.body["error"]["details"]["reread_ids"], true,
+        "the answer did not carry reread_ids: {}",
+        reply.body
+    );
+    assert_eq!(
+        reply.status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{}",
+        reply.body
+    );
+    assert_eq!(reply.body["error"]["retryable"], true, "{}", reply.body);
+    s.h.finish().await
+}
+
+/// A keyed replay holds no marking to reread, and a credential that a
+/// rotation ended is refused: neither answer carries `reread_ids`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_read_messages_scoping_failure_keeps_replay_and_refusal_answers() -> TestResult {
+    let s = ScopingRead::start().await?;
+    let (status, first) = within_12s("keyed first run", s.send(&s.keyed)).await?;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    let replay = s.send(&s.keyed);
+    let (_, reply) = s.read_while_the_watch_ends("keyed replay", replay).await?;
+    assert!(reply["error"]["details"]["reread_ids"].is_null(), "{reply}");
+    assert!(reply["error"].is_object(), "{reply}");
+
+    board_daemon::test_support::fail_next_inbox_scoping(&s.h.board);
+    let held = s.gate.hold_next_guard();
+    let rotated = at_rotation(&s.h, held, s.send(&s.plain), 300, false);
+    let (status, reply) = within_12s("refused credential", rotated).await?;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{reply}");
+    assert!(reply["error"]["details"]["reread_ids"].is_null(), "{reply}");
+    s.h.finish().await
+}
+
+/// Runs `step` within 12 s: a step with no answer fails the test and names
+/// itself, and the test does not hang.
+async fn within_12s<T>(
+    what: &str,
+    step: impl std::future::Future<Output = TestResult<T>>,
+) -> TestResult<T> {
+    tokio::time::timeout(Duration::from_secs(12), step)
+        .await
+        .map_err(|_| format!("{what}: no answer within 12 s"))?
+}
+
 /// A matched message whose scoping read is held past the reply deadline
 /// ends the wait with a retryable `unavailable`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

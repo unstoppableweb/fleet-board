@@ -1734,6 +1734,16 @@ async fn dispatch_rpc(
     response
 }
 
+/// Whether `error` is the answer of a first-run `read_messages` whose
+/// messages are marked read: it carries `details.reread_ids`.
+fn rereads_ids(body: &RequestBody, error: &ApiError) -> bool {
+    matches!(body, RequestBody::ReadMessages(_))
+        && error
+            .details
+            .as_ref()
+            .is_some_and(|details| details["reread_ids"] == true)
+}
+
 async fn dispatch_checked(
     board: &Board,
     identity: &Identity,
@@ -1835,6 +1845,18 @@ async fn dispatch_checked(
         // Hosted, a reply with board data is also checked against its watch,
         // and an error of a scoped call too.
         let (expected, method) = (note.expected().unwrap_or(generation), request.body.name());
+        let committed = |kind| {
+            let mut last = check(
+                kind,
+                Some(expected),
+                LastCheck::Committed { expected, method },
+            );
+            // The write's own commit alone does not end its watch.
+            if let LastCheck::Hosted { own, .. } = &mut last {
+                *own = note.seq();
+            }
+            last
+        };
         let mut last = match &result {
             Ok(_) if shutdown => None,
             Ok(_) if probe => Some(check(ReplyKind::Global, None, LastCheck::Credential)),
@@ -1857,19 +1879,15 @@ async fn dispatch_checked(
                 } else {
                     ReplyKind::FirstRunData(method)
                 };
-                let mut last = check(
-                    kind,
-                    Some(expected),
-                    LastCheck::Committed { expected, method },
-                );
-                // The write's own commit alone does not end its watch.
-                if let LastCheck::Hosted { own, .. } = &mut last {
-                    *own = note.seq();
-                }
-                Some(last)
+                Some(committed(kind))
             }
             Ok(_) if mutates => {
                 hosted.then(|| check(ReplyKind::FirstRunNoData, None, LastCheck::Credential))
+            }
+            // A first-run `read_messages` marked its messages read before its
+            // scoping read failed: the reply keeps `reread_ids`.
+            Err(error) if hosted && rereads_ids(&request.body, error) => {
+                Some(committed(ReplyKind::FirstRunReadMessages))
             }
             Err(_) if membership.is_some() => Some(check(
                 ReplyKind::ScopedError,
