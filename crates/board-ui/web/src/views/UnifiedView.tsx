@@ -62,7 +62,7 @@ import { createMultiBoardPanelState, MultiBoardItemPanel, MultiBoardStream, read
 import { propertyPicker, propertyShortcuts } from "./properties";
 import type { PresenceUi } from "./Presence";
 import { hasPullRequests } from "./PullRequests";
-import { createToast, Topbar } from "./Topbar";
+import { createToast, Topbar, type Drawer } from "./Topbar";
 import type { WaitingUi } from "./Waiting";
 import type { Identity } from "../session";
 import { redactText } from "../safeLinks";
@@ -705,8 +705,14 @@ function Unified(props: UnifiedViewProps & { boards: readonly BoardSummary[] }):
     };
   };
   const openItem = (entry: Entry, number: number, id?: string): void => opener.open(openable(entry, number, id));
+  const drawer = createSignal<Drawer>(null);
+  createEffect(() => {
+    if (props.item() !== null) drawer[1](null);
+  });
+  const itemExit = (): string | undefined => props.item() === null ? undefined : withQuery(UNIFIED_HASH, egressText(query()));
   const closeItem = (): void => {
-    if (props.item() !== null) setHash(withQuery(UNIFIED_HASH, egressText(query())));
+    const to = itemExit();
+    if (to !== undefined) setHash(to);
   };
   const pageOpen = (): boolean => opener.pageOpen();
   const pageRequested = (): boolean => pageOpen() || ((open() !== null || aliasPending()) && opener.layout() === "page");
@@ -986,6 +992,8 @@ function Unified(props: UnifiedViewProps & { boards: readonly BoardSummary[] }):
       <Topbar
         client={props.client}
         identity={props.identity}
+        drawer={drawer}
+        itemExit={itemExit}
         title="Unified"
         afterTitle={<span class="board-slug">{`${entries().length} ${entries().length === 1 ? "board" : "boards"}`}</span>}
         waiting={props.waiting}

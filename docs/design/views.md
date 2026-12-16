@@ -38,7 +38,14 @@ Every view opens with one top bar, in this order:
 4. What concerns the viewer across boards: "Waiting on you", then the
    inbox.
 5. Who the tab is signed in as, or the "Not signed in" / "Reconnecting…"
-   chip.
+   chip. When the daemon offers My Activity, the signed-in chip opens it.
+
+My Activity shows the signed-in viewer's own actions across readable
+boards. It opens in the same side panel as board Activity. Board chips
+identify where actions occurred. Item links use the item's current
+location. Boards, Projects and action types narrow the feed. Older reads
+the next page. Window focus refreshes the feed. Escape closes the innermost
+control first. Closing the drawer returns focus to the signed-in chip.
 
 The top bar never recreates navigation the switcher already gives, and
 never adds a speculative utility. A view's own actions (New task, filters,

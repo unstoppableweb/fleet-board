@@ -142,6 +142,13 @@
   white-space: nowrap;
 }
 
+button.signed-in {
+  background: transparent;
+  border: 0;
+  padding: 0;
+  cursor: pointer;
+}
+
 .signed-in-kind {
   padding: 0 var(--space-tight);
   border-radius: var(--radius-sm);
@@ -269,7 +276,8 @@ button.signed-out {
   border-color: var(--fg-warning);
 }
 
-button.signed-out:focus-visible {
+button.signed-out:focus-visible,
+button.signed-in:focus-visible {
   outline: 2px solid var(--line-focus);
   outline-offset: 1px;
 }

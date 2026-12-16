@@ -244,3 +244,71 @@ test("the board activity panel filters by kind, pages older entries and stays li
   await expect(panel).toHaveCount(0);
   expect(errors).toEqual([]);
 });
+
+test("My Activity shows the viewer's actions across readable boards", async ({ page }) => {
+  const state = readState();
+  const viewer = await newAgent(state, "activity-viewer", "human");
+  const main = await createBoard(state, "personal-main");
+  const other = await createBoard(state, "personal-other");
+  await joinBoard(state, main, viewer);
+  await joinBoard(state, other, viewer);
+  const project = (await createProjectItem(state, main, "Release scope")).item;
+  const task = (await createTask(state, main, "Release work", { project: project.id })).item;
+  const removed = (await createTask(state, other, "Remove this")).item;
+  await rpc(state, "add_comment", { item: task.id, body: "My comment" }, viewer);
+  await rpc(state, "add_comment", { item: task.id, body: "Other comment" });
+  await rpc(state, "delete_item", { item: removed.id }, viewer);
+
+  let native = false;
+  await page.route("**/api/v1/hello", async (route) => {
+    const response = await route.fetch();
+    const welcome = await response.json();
+    native = welcome.manifest.features.includes("activity.filters");
+    if (!native) welcome.manifest.features.push("activity.filters");
+    await route.fulfill({ response, json: welcome });
+  });
+  await page.route("**/api/v1/rpc", async (route) => {
+    const { method, params } = route.request().postDataJSON();
+    if (method !== "activity" || !params.all_boards || native) return route.fallback();
+    expect(params).toMatchObject({ all_boards: true, source: "me", limit: 50 });
+    expect(params.board).toBeUndefined();
+    const pages = await Promise.all([main, other].map((board) => rpc(state, "activity", { board, limit: 50 }, viewer)));
+    const items = pages.flatMap((page) => page.items).filter((row) =>
+      row.actor === viewer.agent.id && (!params.boards || params.boards.includes(row.board)) &&
+      (!params.projects || (params.projects.includes(project.id) && row.item === task.id)),
+    ).sort((left, right) => right.seq - left.seq);
+    const result = { items, cursor: pages[0].cursor };
+    await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ ok: true, result }) });
+  });
+
+  await openBoard(page, state, main, viewer);
+  const chip = page.getByRole("button", { name: "My Activity" });
+  await chip.press("Enter");
+  const panel = activityPanel(page);
+  const entries = panel.getByTestId("activity-entry");
+  const deleted = panel.locator('[data-testid="activity-entry"][data-kind="item_deleted"]');
+  await expect(entries.filter({ hasText: "My comment" }).getByTestId("board-chip")).toHaveText(main);
+  await expect(deleted.getByTestId("board-chip")).toHaveText(other);
+  await expect(deleted.getByTestId("activity-item")).toHaveCount(0);
+  await expect(entries.filter({ hasText: "Other comment" })).toHaveCount(0);
+
+  await panel.getByRole("combobox", { name: "Boards" }).fill(other);
+  await page.getByRole("option", { name: "E2E personal-other" }).click();
+  await expect(entries.filter({ hasText: "My comment" })).toHaveCount(0);
+  await expect(deleted.getByTestId("board-chip")).toHaveText(other);
+  await panel.getByRole("combobox", { name: "Projects" }).fill("Release scope");
+  await page.getByRole("listbox", { name: "Projects" }).getByRole("option").filter({ hasText: "Release scope" }).click();
+  await expect(panel.getByTestId("activity-empty")).toHaveText("No matching activity.");
+  await panel.getByRole("combobox", { name: "Boards" }).fill(other);
+  await page.getByRole("option", { name: "E2E personal-other" }).click();
+  await expect(deleted).toHaveCount(0);
+  await expect(entries.filter({ hasText: "My comment" }).getByTestId("activity-item")).toContainText("Release work");
+  const count = await entries.count();
+  await rpc(state, "add_comment", { item: task.id, body: "My new comment" }, viewer);
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await expect(entries.first()).toContainText("My new comment");
+  await expect(entries).toHaveCount(count + 1);
+  await panel.getByTestId("activity-close").press("Escape");
+  await expect(panel).toHaveCount(0);
+  await expect(chip).toBeFocused();
+});
