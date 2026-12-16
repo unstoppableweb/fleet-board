@@ -1929,20 +1929,84 @@ async fn deletes_keep_rows_when_the_owner_differs() -> TestResult {
     assert_eq!(store.pending_blob_erasures().await?, Vec::<String>::new());
     assert!(holds_file(&local, b"retained blob").await?);
     assert_eq!(fs::read_to_string(&marker)?, other_id);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unmarked_root_refuses_only_a_standalone_attachment_delete() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("attachments");
+    let local = Arc::new(LocalBlobStore::open(&root).await?);
+    let (_board_home, board, actor, item) = Box::pin(setup(local.clone())).await?;
+    let service = board.attachments().ok_or("attachments were not enabled")?;
+    let store = board.store();
+    let comment = erase_case_comment(&board, &actor, item).await?;
+    let on_comment = erase_case_upload(&board, &actor, item, &comment, b"comment blob").await?;
+    let mut body = Cursor::new(b"standalone blob");
+    let standalone = service
+        .upload(upload_request(item, 15), &actor, None, &mut body)
+        .await?
+        .attachment;
+    let marker = root.join("store_id");
     fs::remove_file(&marker)?;
-    let attachment = store.get_attachment(attachment).await?.value;
-    assert_deletes_refused(
+    let erase_refused =
+        |what: &str| format!("the {what} is deleted, but its file erase was refused: {UNADOPTED}");
+
+    let params = json!({"attachment":standalone.id});
+    let refused = dispatch(
         &board,
         &actor,
-        item,
-        &comment,
-        &attachment,
-        false,
-        UNADOPTED,
+        json!({"method":"delete_attachment","params":params}),
+    )
+    .await;
+    assert_storage_refusal(refused, false, UNADOPTED)?;
+    assert_eq!(store.get_attachment(standalone.id).await?.value, standalone);
+    assert!(holds_file(&local, b"standalone blob").await?);
+    assert_eq!(store.pending_blob_erasures().await?, Vec::<String>::new());
+
+    let params = json!({"comment":comment});
+    let answer = dispatch(
+        &board,
+        &actor,
+        json!({"method":"delete_comment","params":params}),
+    )
+    .await;
+    let removed = store.get_attachment(on_comment.attachment.id).await;
+    assert!(removed.is_err(), "the comment delete must commit");
+    assert_storage_refusal(answer, false, &erase_refused("comment"))?;
+    let params = json!({"item":item});
+    let answer = dispatch(
+        &board,
+        &actor,
+        json!({"method":"delete_item","params":params}),
+    )
+    .await;
+    assert!(store.resolve_item(&ItemRef::Id(item)).await.is_err());
+    assert_storage_refusal(answer, false, &erase_refused("item"))?;
+    let board_ref = board_core::BoardRef::Id(standalone.board_id);
+    let params = json!({"board":board_ref});
+    dispatch(
+        &board,
+        &actor,
+        json!({"method":"delete_board","params":params}),
     )
     .await?;
+    assert!(store.resolve_board(&board_ref).await.is_err());
+
+    assert_storage_refusal(service.erase_pending_blobs().await, false, UNADOPTED)?;
+    let mut pending = store.pending_blob_erasures().await?;
+    pending.sort();
+    let mut expected = [&on_comment.attachment, &standalone]
+        .map(|attachment| format!("sha256/{}", attachment.sha256))
+        .to_vec();
+    expected.sort();
+    assert_eq!(pending, expected);
+    assert!(holds_file(&local, b"comment blob").await?);
+    assert!(holds_file(&local, b"standalone blob").await?);
     assert!(!marker.exists());
-    assert!(holds_file(&local, b"retained blob").await?);
+    local.write_store_id(store.store_id()).await?;
+    assert_eq!(service.erase_pending_blobs().await?.erased, 2);
+    assert_eq!(store.pending_blob_erasures().await?, Vec::<String>::new());
     Ok(())
 }
 
@@ -2098,7 +2162,11 @@ async fn an_empty_marker_is_a_retryable_refusal() -> TestResult {
             .upload(upload_request(item, 10), &actor, None, &mut body)
             .await;
         assert_storage_refusal(upload, retryable, message)?;
-        assert_storage_refusal(service.check_blob_root_owner().await, retryable, message)?;
+        assert_storage_refusal(
+            service.check_blob_root_owner(true).await,
+            retryable,
+            message,
+        )?;
         assert_storage_refusal(service.erase_pending_blobs().await, retryable, message)?;
         assert_storage_refusal(service.collect_garbage().await, retryable, message)?;
         assert_eq!(store.pending_blob_erasures().await?, pending);
@@ -2238,7 +2306,7 @@ async fn a_foreign_marker_answers_non_retryable_even_when_a_sync_would_fail() ->
     fs::write(&marker, foreign_id.to_string())?;
 
     board_blob::fail_marker_sync(&root);
-    assert_storage_refusal(service.check_blob_root_owner().await, false, ANOTHER)?;
+    assert_storage_refusal(service.check_blob_root_owner(true).await, false, ANOTHER)?;
     assert_eq!(fs::read_to_string(&marker)?, foreign_id.to_string());
     let pinned = local.pin_root().await?;
     assert!(matches!(

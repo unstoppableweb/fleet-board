@@ -691,13 +691,17 @@ impl AttachmentService {
     }
 
     /// Checks the marker before a delete changes the database.
-    pub async fn check_blob_root_owner(&self) -> Result<(), ApiError> {
+    /// A root without a marker refuses only a `standalone` attachment delete
+    /// when it holds files. Another delete commits, and the erase pass keeps
+    /// its records.
+    pub async fn check_blob_root_owner(&self, standalone: bool) -> Result<(), ApiError> {
         let pinned = self.blobs.pin_root().await.map_err(|error| {
             tracing::error!(error = %blob_error_kind(&error), "attachment.delete_gate.pin_failed");
             refuse(OwnerProof::Io, Gate::Delete)
         })?;
         match prove_owner(&pinned, self.store.store_id()).await {
             OwnerProof::Same => Ok(()),
+            OwnerProof::Absent if !standalone => Ok(()),
             OwnerProof::Absent => self
                 .check_unmarked_root(&pinned, Gate::Delete)
                 .await

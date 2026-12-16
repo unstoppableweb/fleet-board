@@ -5204,7 +5204,8 @@ under the lock.
   Each erase, collection pass, upload adoption and delete request pins the
   attachments directory once and checks the owner of the blob root through that
   handle. When the owner of the blob root is not proven, an erase pass, a
-  collection pass and a delete request refuse and change nothing. The answer is
+  collection pass and a delete request refuse and change nothing. An
+  unmarked root is the exception for a delete (below). The answer is
   a retryable `unavailable` while the owner can still be proven, and a
   non-retryable `unavailable` when another database owns the root. An upload
   checks the owner before it reads its body, and publishes through the pin that
@@ -5215,7 +5216,10 @@ under the lock.
   (`attachments/sha256/`) that is not part of the blob layout also counts.
   If the unmarked root holds files, the daemon answers with a non-retryable
   `unavailable`. It deletes nothing in the root. A delete never writes a
-  marker. A delete can proceed without a marker only if the root is empty.
+  marker. Without a marker, a standalone attachment delete proceeds only if
+  the root is empty. A comment, item or board delete commits. The erase
+  pass then refuses, and keeps the erasure records and the files. The
+  delete answers a non-retryable `unavailable` when it owns such a record.
   The files do not show which database
   wrote them. Write the marker only when you know that every file in
   `attachments/` belongs to this database. After a restore, copy
