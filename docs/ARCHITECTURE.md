@@ -3563,14 +3563,37 @@ when the claim also steals, and the previous owner remains recorded.
 refs and current owner in the event card preserve their display names.
 
 **Reads.** `item_history {item, since?, limit?, after?, newest_first?}` is oldest first, and newest first with `newest_first: true` (feature `list.newest_first`; `list_comments {item, limit?, after?, newest_first?}` takes the option too): `next` then pages to older items, `since` stays the lower bound, and a token of the other order is `invalid_request`. A newest-first token names its read, its item and its `since`, so a token that another read, item or `since` made is `invalid_request` (send the same item and `since` with each `next`); forward tokens do not name them. A newest-first read walks the same indexes in descending order: `(item_id, seq)` for the history and `(item_id, created_at, id)` for the comments. The walk is live: each page reads the rows that exist when it runs, below its token.
-`activity {board?, project?, item?, kinds?, since?, limit?, after?}` requires
-exactly one scope and returns newest first. Both return
+`activity {board?, project?, item?, all_boards?, source?, boards?, projects?, kinds?, since?, limit?, after?}`
+requires exactly one scope and returns newest first. Both reads return
 `{items: [EventEnvelope], next?, cursor}`; the cursor is the snapshot log
 head, and `after` is an opaque keyset token. Limits default to 100, maximum
 500. `since` is either a cursor string (exclusive sequence bound, validated
 against the store and event tag) or integer milliseconds (inclusive timestamp
 bound). Invalid timeline cursors require a new snapshot. Clients gate the new
 `item_history.since` behavior on feature `activity` too.
+
+**Activity filters.** A store that supports `activity.filters` lets the
+daemon announce this feature alongside `activity`. Select one `board`,
+`project`, `item` or `all_boards: true`. The last scope combines the
+feeds of current boards the caller can read. The other optional fields
+restrict any scope. Different filters must all match. Within a list,
+one match is sufficient.
+
+- `source` selects the event actor by name or ID. `me` selects the
+  caller. Hosted callers can select themselves or a user or agent who
+  shares a board with them.
+- `boards` accepts 1 to 200 board references. `projects` accepts 1 to 50
+  project references and matches the event's project or, for a move, its old project.
+  The daemon checks list sizes before it removes duplicates. An empty
+  or oversized list returns `invalid_request`.
+
+Each page checks current grants. Missing and unavailable references
+return `not_found`. An activity continuation belongs to the viewer,
+read mode, timeline, scope and filters. A mismatch returns
+`snapshot_required`. A sparse filter can return a short page within the
+read deadline. Continue with `next` as `after` until `next` is absent.
+SQLite migration `0047` and PostgreSQL migration `0007` add the
+`events_actor` index on `events(actor, seq)` for reads by source.
 
 | `kinds` group | Selected events |
 |---|---|
@@ -3589,8 +3612,10 @@ bound). Invalid timeline cursors require a new snapshot. Clients gate the new
 Omitted or empty `kinds` includes all events in the requested scope. Board
 feeds include board-level membership, role and policy changes; item and project
 feeds include their item-scoped events.
-Reads use the existing registered-agent read access; they require no board
-membership. A deleted item no longer resolves by reference, but board and
+Local reads require a registered identity but not board membership.
+Hosted reads apply the same board grants and redaction rules in each
+scope. Neither local administrator form can read activity.
+A deleted item does not resolve by reference, but board and
 project feeds retain its committed events.
 
 **Historical projects.** Migration `0008` adds `events.project_id` and

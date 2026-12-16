@@ -83,7 +83,7 @@ case. Pass `from` if neither default exists or to name another source.
 | `board_item_description_revision` | `get_description_revision` | Get one earlier revision of an item's description. |
 | `board_item_purge_description_revisions` | `purge_description_revisions` | Delete an item's earlier description revisions; the current text stays. |
 | `board_unified_column` | `get_unified_column` | One status category's items across several boards. |
-| `board_activity` | `activity` | A board's activity feed, grouped by kind, since a cursor or time. |
+| `board_activity` | `activity` | Read one board, project or item, newest first. With `activity.filters`, `all_boards: true` selects all readable boards. Combine `source` (`me`, name or ID), `boards` (1 to 200), `projects` (1 to 50), `kinds` and `since`. |
 | `board_mentions` | `mentions_of` | Comments and descriptions that mention an agent. |
 | `board_attachment_list` | `list_attachments` | List an item's attachments (metadata only). |
 | `board_attachment_get` | `get_attachment` | Get one attachment's metadata (not its content). |
