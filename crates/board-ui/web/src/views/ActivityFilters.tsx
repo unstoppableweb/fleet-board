@@ -4,8 +4,6 @@ import { redactText } from "../safeLinks";
 import { Combobox } from "../ui/Combobox";
 import type { MenuItem } from "../ui/Menu";
 
-const looksLikeRef = (text: string): boolean => /^(?:#?\d+|[\w-]+#\d+)$/.test(text.trim());
-
 export function toggleChoice(ids: readonly string[], id: string, max: number): readonly string[] {
   if (ids.includes(id)) return ids.filter((value) => value !== id);
   return ids.length < max ? [...ids, id] : ids;
@@ -71,7 +69,11 @@ export function ProjectActivityFilter(props: {
       const slug = props.boards.get(card.board_id)?.slug;
       rows.push(option(card.id, redactText(`${slug ?? "Board"}#${card.number} ${card.title}`)));
     };
-    if (titleSearch) {
+    if (/^[\w-]+(?:#\d+|\/[\w.:/-]{1,128})$/.test(title)) {
+      const { item } = await props.rpc("get_item", { item: title }, signal);
+      signal.throwIfAborted();
+      if (item.kind === "project") add(item);
+    } else if (titleSearch) {
       let after: PageToken | undefined;
       for (let page = 0; page < 5 && rows.length < 20; page += 1) {
         const result = await props.rpc("find_items", { title, kind: "project", limit: 20 - rows.length, after }, signal);
@@ -80,10 +82,6 @@ export function ProjectActivityFilter(props: {
         after = result.next;
         if (after === undefined) break;
       }
-    } else if (looksLikeRef(title)) {
-      const { item } = await props.rpc("get_item", { item: title }, signal);
-      signal.throwIfAborted();
-      if (item.kind === "project") add(item);
     }
     return rows;
   };
