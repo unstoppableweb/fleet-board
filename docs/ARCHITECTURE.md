@@ -586,15 +586,40 @@ that duplicate's board.
     `if_version` works with or without `wait`, and a replacement wait
     changes the version. Migration `0046` assigns IDs to active plain waits
     without one. With a daemon that lacks `wait.identity`, use `if_version`.
-  - **Wait re-activation** (feature `wait.reactivate`): the questions of a
-    wait that a comment or `clear_waiting` ended stay answerable, and the wait
-    can come back. `get_wait { item }` reads the oldest active row, else
+  - **Wait ends**: both stores use the actor's role, not the method, to
+    distinguish a reply from a withdrawal. The recipient can answer
+    (`answered`), comment (`commented`) or explicitly clear (`cleared`).
+    An asker who is not the recipient withdraws the wait (`withdrawn`).
+    All others, including board and local administrators, need `force: true`
+    (`forbidden/wait_clear_requires_force` otherwise). A deliberate clear
+    records `forced: true`, `clear_kind: "forced"` and any supplied reason.
+    Only the SQLite options method accepts force until `wait.multi` ships.
+  - **Wait re-activation** (feature `wait.reactivate`): a member can reactivate
+    a recipient clear or comment, or a duplicate end after the item reopens.
+    The recipient can also answer those structured waits late. Only the asker
+    or a local administrator can reactivate a withdrawal. It takes no late
+    answer. Forced, replaced, answered and unknown ends allow neither action.
+    `get_wait { item }` reads the oldest active row, else
     the visible end with greatest `ended_seq`. Only items without rows
     use the newest `waiting_on` change in the last `limits::WAIT_LOOKUP_EVENTS`
     (500) item events. Hosted fallback requires a visible event on the
     current board. Wire states are `active`, `cleared` and `answered`.
+    For `cleared`, check `clear_kind`, not the state alone. For a stored
+    `cleared` kind, compare the event actor or row `ended_by` with the
+    recipient first. A match keeps `cleared`. Otherwise a match with a
+    known asker means `withdrawn`. An absent or unmatched ender classifies
+    as `unknown`. Other explicit kinds take priority.
+    For a single-wait event without a kind (including SQLite before 0046),
+    use the answers, force flag or duplicate move or release, in that order. These
+    identify the outcome even without an actor. Otherwise compare the actor
+    ID with the recipient first. A matching recipient's comment or explicit
+    clear permits reactivation and a late answer to a structured question.
+    A match with a known asker means withdrawal. With no match or no actor,
+    the outcome is `unknown`, even with a comment ID. Neither action applies.
+    The shared contract covers 12 untyped ends: four operation records,
+    three recipient ends, one withdrawal and four unknown ends.
     `reactivate_wait { item, wait?, if_version?, if_owner? }`
-    makes a `cleared` wait the active wait again in one transaction: the same
+    makes an eligible wait active in one transaction: the same
     `wait_id`, questions and asker, `waiting_since` now, and one
     `item_updated` event whose `waiting_on` change has `from: null`, a `to` and
     `reactivated: true`. The notice rules read that change, so the waited-on
@@ -605,7 +630,7 @@ that duplicate's board.
     PostgreSQL returns `conflict/wait_cleared` if the request names an ID
     other than the active ID. An answered wait, a duplicate item or no wait is
     `conflict/wait_cleared` and writes nothing. `answer_wait` also accepts a
-    `cleared` wait with the same `wait_id`: it records the answer comment and
+    late answer with the same `wait_id`: it records the answer comment and
     the `waiting_on` change (`from` is the ended wait) as for an active wait,
     and the wait is then `answered`. An answered wait stays answered when its
     answer comment is deleted. Writes to one item run on the single
@@ -617,13 +642,6 @@ that duplicate's board.
     only the caller's wait on that recipient. A different asker or a competing
     reactivation gets `conflict/wait_exists`. Members can use `clear_waiting`;
     an untargeted clear of several waits returns `conflict/ambiguous_wait`.
-    A single-wait clear by the asker records `cleared`. The options path
-    records `withdrawn` if the asker is not the recipient.
-    `clear_waiting_with_options` requires `force: true` from anyone other than the
-    recipient, asker or local admin (`forbidden/wait_clear_requires_force`). It
-    records `clear_kind: "forced"`, `forced: true` and the optional reason.
-    `reactivate_wait` accepts cleared and withdrawn waits. `answer_wait` accepts
-    active and cleared waits only (`conflict/wait_cleared` otherwise).
   - **Expired wait targets** (feature `wait.target_expired`): the expiry sweep
     disables a non-human agent and, in the same write, records its active
     waits. It reads `item_waits_active_agent_since` in `(since, item_id,
@@ -785,7 +803,8 @@ again by it (maintainer decision 6).
   pull-request selectors (§3 "Pull-request references") and the owner-liveness
   filters (`stale_for_secs`, `owner_state`); every criterion given must hold.
   `waiting_on` uses `item_waits_active_agent_since` and returns each item
-  once. `find_items` rejects `sort: "waiting"`.
+  once. On SQLite, `find_items` with `sort: "waiting"` requires `waiting_on`
+  and pages by the recipient's active wait start time and item ID.
   The CLI's `task find --mine` is `find_items { owner: <caller> }` without a
   board (N2). Fields are
   indexed by `(key, value)` and links by `(kind, target)`, so each lookup
@@ -1011,7 +1030,8 @@ search per end (the primary key `(kind, a, b)`, then the reverse index
   root does not issue a fresh mention notice. An explicit mention outside
   that copied quotation still does.
   A comment clears a wait automatically only for a single active wait
-  addressed to the commenter on the item.
+  addressed to the commenter on the item. On SQLite, the store option
+  `clear_wait` requires that exact active wait ID in the same transaction.
 - **Comment edits** (`comment.edit`). Only the
   comment's author edits it, agents and humans alike. Nobody edits words in
   another author's name: a board admin and the local administrator get
@@ -1722,8 +1742,8 @@ the optional `wait_id`, question, comment and notice fields, the
 `wait_cleared` conflict reason and the structured wait limits above. It does
 not add a migration: new fields are persisted in the existing JSON item,
 event, comment and message payloads. The feature `wait.reactivate` announces
-the `get_wait` and `reactivate_wait` methods, the late `answer_wait` of a
-cleared wait and the optional `reactivated` field of the `waiting_on` change.
+the `get_wait` and `reactivate_wait` methods, the late `answer_wait` of an
+eligible wait and the optional `reactivated` field of the `waiting_on` change.
 The feature `wait.target_expired` announces the optional `target_expired` field
 of the `waiting_on` change, the expiry-sweep event and asker notice for active
 waits on an expired non-human agent, and the expiry check in `set_waiting` and
@@ -2185,7 +2205,7 @@ One structure and one text grammar serve every list, filter bar, saved view, CLI
   - `rank`: one board only, status position then rank (the board's columns). It is the default for one board. A board named twice (or by slug and id) counts as one. Across boards it is `invalid_request`, because manual order exists only within one status column of one board. With a grouping other than `status` (or with a sub-grouping) it is `invalid_request` too.
   - `unified`: priority (urgent first, unknown last), board slug and id, status position and id, rank. It is the default for several boards or `all_boards`.
   - `priority`, `created`, `updated`, `status_changed`, `title` (ASCII letters compared without case, then bytewise), `completed` (cards that are not complete come last in both directions), `estimate` (points; cards with no estimate come last in both directions, read as a second index range like `completed`) and `due` (the due date; cards with no due date come last in both directions, read the same way over migration 0039's indexes), each ascending or `_desc`.
-  - `waiting` (feature `query.waiting_order`): when the current wait started (`waiting_since`), each ascending or `_desc`. `waiting_desc` with `waiting:@me` is the "Waiting on you" list, newest first. The filter must have a top-level `waiting:` condition that names agents (or an OR group of only such conditions), so every card of the page has a wait; any other filter is `invalid_request`. A few waits read through the small set (`items_waiting_on`). Above the small-set cap, the page seeks in `items_waiting_since (waiting_on, waiting_since, id)` (migration `0041`) and never sorts all the waits: a top-level `waiting:` condition with one agent reads that agent's waits in key order from its token; several agents or an OR group read at most limit + 1 matching waits of each agent, one read per agent from the same token, and merge each read into the page by `(waiting_since, id)` (the page keeps at most limit + 1 rows plus one read). A read also visits that agent's waits that the scope or another condition rejects, under the page deadline. The token is the same on every path, so a page can continue on another path. A page never reads every task. `docs/perf/query-items-bench.md` measures each shape at 10,000 waits.
+  - `waiting` (feature `query.waiting_order`): the earliest active wait on each item among the recipients of the first qualifying term, ascending or `_desc`. `waiting_desc` with `waiting:@me` is the "Waiting on you" list, newest first. The filter must have a top-level `waiting:` condition that names agents (or an OR group of only such conditions), so every card of the page has a wait; any other filter is `invalid_request`. The small set groups active rows by item and uses `MIN(since)`. The other path seeks in `item_waits_active_agent_since`, checks for earlier selected waits with `item_waits_active_item`, and merges at most limit + 1 matches per recipient by `(since, item_id)`. A read also visits that agent's waits that the scope or another condition rejects, under the page deadline. The token is the same on every path, so a page can continue on another path. A page never reads every task. `docs/perf/query-items-bench.md` measures each shape at 10,000 waits.
   - Every order breaks ties by item id, in the order's direction.
 - **Result:** `{items, next?, cursor}`, the shape of a page (`Page<ItemCard>`). Each card carries its `status_category`. Agent references carry `presence`, as on the board view and `get_unified_column` (an optional field). The `cursor` is the one the page's snapshot is consistent with.
 - **Grouping:** `group_by` takes `status`, `status_category`, `owner`, `priority`, `label_group:NAME`, `project`, `parent` or `board`. `sub_group_by` takes another of them.
@@ -2250,7 +2270,7 @@ One structure and one text grammar serve every list, filter bar, saved view, CLI
   - A stop in the wait for a query permit or a read connection is `QueryBusy`. A stop after the page started, a lock wait included, is `QueryBudget`.
   - The page removes the handlers and puts the usual busy timeout (5 s) back when it ends, also after an error.
   - **The small set** (PR G). A selective filter, for example a rare owner, matches few cards. But the walk and the keyed range read each row that the filter rejects. So the page first does a probe:
-    - Some conditions of the top-level AND have an index: `owner`, `creator`, `waiting`, `parent` and `project` with a list of ids (`items_owner`, `items_created_by`, `items_waiting_on`, `items_parent`, `items_project`), and `label` with `includes_any` or `includes_all` (`item_labels_label`). A condition in an OR group, a negated condition and `empty` are not candidates.
+    - Some conditions of the top-level AND have an index: `owner`, `creator`, `waiting`, `parent` and `project` with a list of ids (`items_owner`, `items_created_by`, `item_waits_active_agent_since`, `items_parent`, `items_project`), and `label` with `includes_any` or `includes_all` (`item_labels_label`). A condition in an OR group, a negated condition and `empty` are not candidates.
     - Each condition gives one candidate, but `label` with `includes_all` gives one candidate for each of its values. The probe uses one order: the filter's terms in order, and inside an `includes_all` condition its label groups in order. For each candidate, the page counts the index entries, but reads at most `limits::QUERY_SMALL_SET_CAP + 1` (1,001) of them. The page counts at most `limits::QUERY_SMALL_SET_PROBES` (8) candidates, so the probe reads at most about 8,008 index entries. The order of the terms gives no selectivity guarantee: the store does not reorder them. So put the most selective term first. A candidate that the bound-value check skips is not a count, because it reads nothing. When no counted candidate fits, the page uses the walk or the keyed range, with no error. The first candidate with 1,000 entries or fewer selects the page's rows. The count includes every board and kind, because the read reads each entry of the index.
     - At or below the cap, one statement reads only the counted range of that index. Its `FROM` clause is a subquery that holds only the counted values, as the outer loop (`CROSS JOIN`). So another condition on the same column never becomes the index range. It applies the full filter. It sorts the rows with the order's full key and the same keyset predicate. `unified` sorts by `(-priority, board slug BINARY, board id, status position, status id, rank, id)` and `rank` by `(status position, status id, rank, id)`. The keyed orders, `completed` too, use their usual statements.
     - Above the cap, the page uses the walk or the keyed range. A filter that matches many rows fills a page fast there.
@@ -4450,13 +4470,25 @@ One database file `$BOARD_HOME/board.db`.
 
   **46 → 45 downgrade (multi-wait items).** Stop the daemon and every agent
   that can start it. Keep the schema 45 backup. Use the file-based
-  procedure above. This step requires version 46, at most one active wait
-  per item and no active structured project wait. It keeps events, including
-  expiry markers, and deletes the wait rows. Schema 45 reads an active wait
-  from the item. Otherwise it reads the first `waiting_on` change in the
-  newest matching event among the last 500 item events. That change must
-  reproduce the latest stored end, including its questions and outcome.
-  Schema 45 cannot distinguish withdrawal or forced closure from a clear.
+  procedure above. This step requires version 46. It keeps events and
+  deletes the wait rows. Schema 45 reads one active wait from the item.
+  Otherwise it reads the first `waiting_on` change in the newest matching
+  event among the last 500 item events. It cannot read an end beside an
+  active wait, or more than one end. The event must reproduce the stored
+  end on the current board, including questions, time, comment and outcome.
+  The board check also applies to items with only event history.
+
+  Schema 45 reads comments and duplicate ends as clears. The event keeps
+  the exact kind for the next upgrade. Schema 45 cannot enforce withdrawal,
+  forced closure or replacement, or recover expiry on an ended wait. The
+  step refuses those ends. It also refuses active or cleared structured
+  project waits because schema 45 cannot answer them after reactivation.
+
+  The card, item detail and item columns must agree with the active wait.
+  Schema 45 keeps the events, not the expiry flag. The next upgrade must
+  recover that flag from the newest `waiting_on` change. An expiry marker
+  without the assigned wait ID or a later change for another recipient
+  can prevent recovery. In that case the step refuses the downgrade.
   A refusal changes nothing. Rehearse the procedure on a copy.
 
   ```sql
@@ -4469,36 +4501,94 @@ One database file `$BOARD_HOME/board.db`.
     v INTEGER NOT NULL CONSTRAINT "this step needs user_version 46" CHECK (v=46));
   INSERT INTO downgrade_version_guard SELECT user_version FROM pragma_user_version;
   CREATE TEMP TABLE downgrade_waits_guard (
-    single_active INTEGER NOT NULL CONSTRAINT "items must have at most one active wait" CHECK (single_active=1),
+    single_wait INTEGER NOT NULL CONSTRAINT "items must have at most one wait" CHECK (single_wait=1),
     no_project_structured INTEGER NOT NULL CONSTRAINT "structured project waits must be absent" CHECK (no_project_structured=1),
-    readable INTEGER NOT NULL CONSTRAINT "schema 45 must reproduce the latest ended wait" CHECK (readable=1));
+    same_board INTEGER NOT NULL CONSTRAINT "ended waits must match the current board" CHECK (same_board=1),
+    readable INTEGER NOT NULL CONSTRAINT "schema 45 must reproduce each ended wait" CHECK (readable=1));
+  WITH latest AS MATERIALIZED (
+    SELECT i.id,i.kind,i.board_id,e.board_id AS origin,e.at,e.actor,
+      e.kind IN ('item_moved','item_released') AND json_extract(e.data,'$.reason')='marked_duplicate' AS marked,
+      (SELECT value FROM json_each(e.data,'$.changes') WHERE json_extract(value,'$.field')='waiting_on'
+       ORDER BY key LIMIT 1) AS delta
+    FROM items i JOIN events e ON e.seq=(
+      SELECT seq FROM events WHERE item_id=i.id AND kind IN ('item_updated','item_moved','item_released')
+        AND seq>=coalesce((SELECT seq FROM events WHERE item_id=i.id ORDER BY seq DESC LIMIT 1 OFFSET 499),0)
+        AND EXISTS (SELECT 1 FROM json_each(events.data,'$.changes') WHERE json_extract(value,'$.field')='waiting_on')
+      ORDER BY seq DESC LIMIT 1)
+    WHERE i.waiting_on IS NULL),
+  ends AS MATERIALIZED (
+    SELECT *,CASE
+      WHEN json_extract(delta,'$.clear_kind')='cleared' THEN CASE
+        WHEN actor=json_extract(delta,'$.from.agent.id') THEN 'cleared'
+        WHEN actor=json_extract(delta,'$.from.asker.id') THEN 'withdrawn'
+        ELSE 'unknown' END
+      WHEN json_extract(delta,'$.clear_kind') IS NOT NULL THEN json_extract(delta,'$.clear_kind')
+      WHEN json_extract(delta,'$.answers') IS NOT NULL THEN 'answered'
+      WHEN json_extract(delta,'$.forced') THEN 'forced'
+      WHEN marked THEN 'duplicate'
+      WHEN actor=json_extract(delta,'$.from.agent.id') THEN
+        CASE WHEN json_extract(delta,'$.comment') IS NOT NULL THEN 'commented' ELSE 'cleared' END
+      WHEN actor=json_extract(delta,'$.from.asker.id') THEN 'withdrawn'
+      ELSE 'unknown' END AS outcome
+    FROM latest WHERE json_extract(delta,'$.to') IS NULL AND json_extract(delta,'$.from.wait_id') IS NOT NULL)
   INSERT INTO downgrade_waits_guard SELECT
-    NOT EXISTS (SELECT 1 FROM item_waits WHERE state='active' GROUP BY item_id HAVING count(*) > 1),
+    NOT EXISTS (SELECT 1 FROM item_waits GROUP BY item_id HAVING count(*) > 1),
     NOT EXISTS (SELECT 1 FROM item_waits w JOIN items i ON i.id=w.item_id
-      WHERE i.kind='project' AND w.state='active' AND json_extract(w.data,'$.questions') IS NOT NULL),
-    NOT EXISTS (SELECT 1 FROM items i JOIN item_waits w ON w.wait_id=(
-      SELECT wait_id FROM item_waits WHERE item_id=i.id AND state!='active'
-      ORDER BY ended_seq DESC, wait_id DESC LIMIT 1)
-      WHERE i.waiting_on IS NULL AND (w.state NOT IN ('cleared','answered') OR (
-        SELECT e.at=w.ended_at AND json_extract(c.value,'$.to') IS NULL
-          AND json_extract(c.value,'$.from.wait_id')=w.wait_id
-          AND json_extract(c.value,'$.from.agent') IS json_extract(w.data,'$.agent')
-          AND json_extract(c.value,'$.from.asker') IS json_extract(w.data,'$.asker')
-          AND json_extract(c.value,'$.from.question')=w.question
-          AND json_extract(c.value,'$.from.questions') IS json_extract(w.data,'$.questions')
-          AND json_extract(c.value,'$.comment') IS w.ended_comment
-          AND (json_extract(c.value,'$.answers') IS NOT NULL)=(w.state='answered')
-        FROM events e CROSS JOIN json_each(e.data,'$.changes') c
-        WHERE e.item_id=i.id AND e.kind IN ('item_updated','item_moved','item_released')
-          AND e.seq>=coalesce((SELECT seq FROM events WHERE item_id=i.id
-            ORDER BY seq DESC LIMIT 1 OFFSET 499),0)
-          AND json_extract(c.value,'$.field')='waiting_on'
-        ORDER BY e.seq DESC,c.key LIMIT 1) IS NOT 1));
+      WHERE i.kind='project' AND w.state IN ('active','cleared') AND json_extract(w.data,'$.questions') IS NOT NULL)
+      AND NOT EXISTS (SELECT 1 FROM ends WHERE kind='project' AND json_extract(delta,'$.answers') IS NULL
+        AND json_extract(delta,'$.from.questions') IS NOT NULL),
+    NOT EXISTS (SELECT 1 FROM ends WHERE origin IS NOT board_id),
+    NOT EXISTS (SELECT 1 FROM ends WHERE outcome NOT IN ('cleared','commented','duplicate','answered')
+      OR (outcome='answered')<>(json_extract(delta,'$.answers') IS NOT NULL))
+      AND NOT EXISTS (SELECT 1 FROM item_waits w LEFT JOIN ends ON ends.id=w.item_id
+        WHERE w.state!='active' AND (w.state NOT IN ('cleared','answered') OR w.target_expired
+          OR origin IS NOT w.board_id OR at IS NOT w.ended_at
+          OR json_extract(delta,'$.from.wait_id') IS NOT w.wait_id
+          OR json_extract(delta,'$.from.agent') IS NOT json_extract(w.data,'$.agent')
+          OR json_extract(delta,'$.from.asker') IS NOT json_extract(w.data,'$.asker')
+          OR json_extract(delta,'$.from.question') IS NOT w.question
+          OR json_extract(delta,'$.from.questions') IS NOT json_extract(w.data,'$.questions')
+          OR json_extract(delta,'$.comment') IS NOT w.ended_comment
+          OR json_extract(delta,'$.reason') IS NOT json_extract(w.data,'$.clear_reason')
+          OR outcome IS NOT coalesce(json_extract(w.data,'$.clear_kind'),CASE
+            WHEN w.state='answered' THEN 'answered' WHEN w.ended_comment IS NOT NULL THEN 'commented' ELSE 'cleared' END)
+          OR ((outcome='cleared' OR (outcome='commented' AND json_extract(w.data,'$.clear_kind') IS NULL))
+            AND w.ended_by IS NOT w.agent_id)
+          OR (outcome='answered')<>(w.state='answered')));
+  CREATE TEMP TABLE downgrade_active_guard (
+    projected INTEGER NOT NULL CONSTRAINT "active wait projections must match" CHECK (projected=1),
+    expiry INTEGER NOT NULL CONSTRAINT "the upgrade must reproduce active wait expiry" CHECK (expiry=1));
+  WITH copies AS (SELECT id,card AS body FROM items UNION ALL SELECT id,data FROM items)
+  INSERT INTO downgrade_active_guard SELECT
+    NOT EXISTS (SELECT 1 FROM item_waits w WHERE w.state='active' AND NOT EXISTS (
+      SELECT 1 FROM items i WHERE i.id=w.item_id AND i.board_id=w.board_id AND i.number=w.item_number))
+    AND NOT EXISTS (SELECT 1 FROM items i LEFT JOIN item_waits w ON w.item_id=i.id AND w.state='active'
+      WHERE i.waiting_on IS NOT w.agent_id OR i.waiting_by IS NOT w.asker_id
+        OR i.waiting_question IS NOT w.question OR i.waiting_since IS NOT w.since)
+    AND NOT EXISTS (SELECT 1 FROM copies p LEFT JOIN item_waits w ON w.item_id=p.id AND w.state='active'
+      WHERE json_extract(body,'$.wait_id') IS NOT w.wait_id
+        OR json_extract(body,'$.waiting_on') IS NOT json_extract(w.data,'$.agent')
+        OR json_extract(body,'$.waiting_by') IS NOT json_extract(w.data,'$.asker')
+        OR json_extract(body,'$.waiting_on.id') IS NOT w.agent_id
+        OR json_extract(body,'$.waiting_by.id') IS NOT w.asker_id
+        OR json_extract(body,'$.waiting_question') IS NOT w.question
+        OR json_extract(body,'$.waiting_questions') IS NOT json_extract(w.data,'$.questions')
+        OR json_extract(body,'$.waiting_since') IS NOT w.since
+        OR (w.wait_id IS NOT NULL AND (json_extract(body,'$.id') IS NOT w.item_id
+          OR json_extract(body,'$.board_id') IS NOT w.board_id OR json_extract(body,'$.number') IS NOT w.item_number))),
+    NOT EXISTS (SELECT 1 FROM item_waits w WHERE w.state='active' AND w.target_expired IS NOT coalesce((
+      SELECT json_extract(c.value,'$.target_expired')=1 AND json_extract(c.value,'$.to.wait_id') IS w.wait_id
+        AND json_extract(c.value,'$.to.agent.id')=w.agent_id AND json_extract(c.value,'$.to.asker.id') IS w.asker_id
+        AND json_extract(c.value,'$.to.question')=w.question
+      FROM events e CROSS JOIN json_each(e.data,'$.changes') c
+      WHERE e.item_id=w.item_id AND e.kind IN ('item_updated','item_moved','item_released')
+        AND json_extract(c.value,'$.field')='waiting_on' ORDER BY e.seq DESC,c.key LIMIT 1),0));
   DELETE FROM item_waits WHERE state!='active';
   UPDATE items SET card=json_remove(card,'$.waits'), data=json_remove(data,'$.waits')
     WHERE json_extract(card,'$.waits') IS NOT NULL OR json_extract(data,'$.waits') IS NOT NULL;
   DROP TABLE item_waits;
   PRAGMA user_version=45;
+  DROP TABLE downgrade_active_guard;
   DROP TABLE downgrade_waits_guard;
   DROP TABLE downgrade_version_guard;
   COMMIT;
@@ -5676,6 +5766,7 @@ on the owner event; message options accept `-` to read stdin.
     `last_admin`), `5` not found, `6` nothing to claim, `7` not registered or not authenticated, or
     `forbidden` (`admin_required`, `attachment_removal`, `move_board_source`,
     `author_required`, `structured_answer`, `comment_delete_required`,
+    `wait_clear_requires_force`,
     `urgent_sender_required` (an urgent send by an agent outside
     `delivery.urgent_senders`), or a refused `settings` change), `8` not a member of the board (the hint
     names `board board join`) or `conflict/too_many_aliases` (release an

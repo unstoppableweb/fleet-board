@@ -15426,9 +15426,65 @@ fn runbook_46_to_45() -> Result<String, Box<dyn std::error::Error>> {
     runbook_step("  -- 46 → 45: remove item_waits and card.waits when single-wait compatible.")
 }
 
-fn check_wait_downgrade_guards(source: &std::path::Path) -> TestResult {
-    let step = runbook_46_to_45()?;
-    let ended = "schema 45 must reproduce the latest ended wait";
+fn assert_wait_refusal(path: &std::path::Path, guard: &str, version: i64) -> TestResult {
+    let before = std::fs::read(path)?;
+    refused_44_to_43(path, &runbook_46_to_45()?, guard, version)?;
+    assert!(
+        before == std::fs::read(path)?,
+        "downgrade fixture {}",
+        path.display()
+    );
+    Ok(())
+}
+
+fn check_active_wait_guards(source: &std::path::Path) -> TestResult {
+    let projected = "active wait projections must match";
+    let expiry = "the upgrade must reproduce active wait expiry";
+    let original = Connection::open(source)?;
+    for (index, (setup, guard)) in [
+        ("UPDATE items SET card=json_remove(card,'$.wait_id')", projected),
+        ("UPDATE items SET data=json_remove(data,'$.waiting_questions')", projected),
+        ("UPDATE items SET data=json_set(data,'$.wait_id','other')", projected),
+        ("UPDATE items SET card=json_remove(card,'$.waiting_on')", projected),
+        ("UPDATE items SET data=json_remove(data,'$.waiting_by')", projected),
+        ("UPDATE items SET card=json_set(card,'$.waiting_question','other')", projected),
+        ("UPDATE items SET data=json_set(data,'$.waiting_since',0)", projected),
+        ("UPDATE items SET waiting_on=waiting_by", projected),
+        ("UPDATE items SET waiting_by=NULL", projected),
+        ("UPDATE items SET waiting_question=NULL", projected),
+        ("UPDATE items SET waiting_since=0", projected),
+        ("DELETE FROM item_waits WHERE target_expired=0", projected),
+        ("UPDATE item_waits SET target_expired=0 WHERE target_expired=1", expiry),
+        (
+            "INSERT INTO events(tag,at,board_id,item_id,actor_name,kind,data) \
+             SELECT tag,at+1,board_id,item_id,actor_name,kind,json_set(\
+             json_remove(data,'$.changes[0].target_expired','$.changes[0].from'),\
+             '$.changes[0].to.agent.id',json_extract(data,'$.changes[0].to.asker.id'),\
+             '$.changes[0].to.wait_id',(SELECT wait_id FROM item_waits WHERE target_expired=0 LIMIT 1)) \
+             FROM events WHERE json_extract(data,'$.changes[0].target_expired')=1",
+            expiry,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let path = source.with_extension(format!("active-{index}.db"));
+        original.execute("VACUUM INTO ?", [path.to_str().ok_or("fixture path")?])?;
+        assert!(Connection::open(&path)?.execute(setup, [])? > 0);
+        assert_wait_refusal(&path, guard, 46)?;
+    }
+    Ok(())
+}
+
+fn check_wait_downgrade_guards(
+    source: &std::path::Path,
+    recipient: board_core::AgentId,
+    asker: board_core::AgentId,
+    member: board_core::AgentId,
+) -> TestResult {
+    use board_core::WaitClearKind::{Answered, Cleared, Commented, Duplicate, Forced, Replaced};
+    let ended = "schema 45 must reproduce each ended wait";
+    let single = "items must have at most one wait";
     let cases = [
         (
             "PRAGMA user_version=45",
@@ -15438,7 +15494,7 @@ fn check_wait_downgrade_guards(source: &std::path::Path) -> TestResult {
         (
             "UPDATE item_waits SET state='active',agent_id=asker_id,\
           item_id=(SELECT item_id FROM item_waits WHERE state='active') WHERE state='cleared'",
-            "items must have at most one active wait",
+            single,
             46,
         ),
         (
@@ -15454,6 +15510,24 @@ fn check_wait_downgrade_guards(source: &std::path::Path) -> TestResult {
         ),
         (
             "UPDATE item_waits SET state='withdrawn' WHERE state='cleared'",
+            ended,
+            46,
+        ),
+        (
+            "UPDATE item_waits SET target_expired=1 WHERE state='cleared'",
+            ended,
+            46,
+        ),
+        (
+            "UPDATE item_waits SET data=json_set(data,'$.clear_kind','commented') WHERE state='cleared'",
+            ended,
+            46,
+        ),
+        (
+            "UPDATE events SET data=json_set(data,'$.changes[0].clear_kind','withdrawn') \
+             WHERE item_id=(SELECT item_id FROM item_waits WHERE state='cleared') \
+             AND json_extract(data,'$.changes[0].clear_kind')='cleared'; \
+             DELETE FROM item_waits WHERE state='cleared'",
             ended,
             46,
         ),
@@ -15478,13 +15552,79 @@ fn check_wait_downgrade_guards(source: &std::path::Path) -> TestResult {
         ),
     ];
     let original = Connection::open(source)?;
+    // Schema 45 must reproduce the Rust outcome for both the row and the event.
+    for (index, (recorded, actor)) in [
+        (Cleared, Some(recipient)),
+        (Cleared, Some(asker)),
+        (Cleared, Some(member)),
+        (Cleared, None),
+        (Answered, Some(member)),
+        (Forced, Some(member)),
+        (Duplicate, Some(member)),
+        (Commented, Some(member)),
+        (Replaced, Some(member)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let kind = board_store::effective_wait_clear_kind(
+            Some(recorded),
+            actor,
+            recipient,
+            Some(asker),
+            None,
+        );
+        let state = if recorded == Answered {
+            "answered"
+        } else {
+            "cleared"
+        };
+        for event in [false, true] {
+            let path = source.with_extension(format!("kind-{index}-{event}.db"));
+            original.execute("VACUUM INTO ?", [path.to_str().ok_or("fixture path")?])?;
+            let copy = Connection::open(&path)?;
+            let actor = actor.map(|id| id.to_string());
+            let rows = copy.execute(
+                "UPDATE item_waits SET ended_by=CASE WHEN ?1 THEN ended_by ELSE ?2 END,\
+                 data=json_set(data,'$.clear_kind',?3) WHERE state=?4",
+                params![event, actor, recorded.as_str(), state],
+            )?;
+            let events = copy.execute(
+                "UPDATE events SET actor=CASE WHEN ?1 THEN ?2 ELSE actor END,\
+                 data=json_set(data,'$.changes[0].clear_kind',?3) \
+                 WHERE json_extract(data,'$.changes[0].clear_kind')=?4",
+                params![event, actor, recorded.as_str(), state],
+            )?;
+            assert_eq!((rows, events), (1, 1));
+            drop(copy);
+            if matches!(kind, Cleared | Commented | Duplicate | Answered) {
+                run_in_sqlite3_shell(&path, &runbook_46_to_45()?)?;
+            } else {
+                assert_wait_refusal(&path, ended, 46)?;
+            }
+        }
+    }
+    for (newer, older) in [
+        ("active", "cleared"),
+        ("answered", "cleared"),
+        ("answered", "forced"),
+        ("answered", "withdrawn"),
+    ] {
+        let path = source.with_extension(format!("{newer}-{older}.db"));
+        original.execute("VACUUM INTO ?", [path.to_str().ok_or("fixture path")?])?;
+        let changed = Connection::open(&path)?.execute(
+            "UPDATE item_waits SET item_id=(SELECT item_id FROM item_waits WHERE state=?1),\
+             ended_seq=0,state=?2,data=json_set(data,'$.clear_kind',?2) WHERE state='cleared'",
+            [newer, older],
+        )?;
+        assert_eq!(changed, 1);
+        assert_wait_refusal(&path, single, 46)?;
+    }
     for (index, (setup, guard, version)) in cases.into_iter().enumerate() {
         let path = source.with_extension(format!("{index}.db"));
         original.execute("VACUUM INTO ?", [path.to_str().ok_or("fixture path")?])?;
         Connection::open(&path)?.execute_batch(setup)?;
-        let before = std::fs::read(&path)?;
-        refused_44_to_43(&path, &step, guard, version)?;
-        assert!(before == std::fs::read(&path)?, "downgrade fixture {index}");
+        assert_wait_refusal(&path, guard, version)?;
     }
     Ok(())
 }
@@ -21411,6 +21551,7 @@ async fn hosted_keyed_retry_checks_expiry_at_the_store_clock() -> TestResult {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn item_waits_upgrade_preserves_waits_store_id_and_history() -> TestResult {
+    use board_core::WaitClearKind::{Cleared, Commented, Unknown, Withdrawn};
     use board_store::write_scope::{Target, run};
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("waits-upgrade.db");
@@ -21527,6 +21668,29 @@ async fn item_waits_upgrade_preserves_waits_store_id_and_history() -> TestResult
     )?;
     assert_eq!(markers, 1);
 
+    let legacy = dir.path().join("expiry-without-id.db");
+    fixture.execute("VACUUM INTO ?", [legacy.to_str().ok_or("fixture path")?])?;
+    Connection::open(&legacy)?.execute_batch(
+        "UPDATE items SET card=json_remove(card,'$.wait_id'),data=json_remove(data,'$.wait_id') WHERE kind='project';
+         UPDATE events SET data=json_remove(data,'$.changes[0].from.wait_id','$.changes[0].to.wait_id')
+         WHERE json_extract(data,'$.changes[0].target_expired')=1",
+    )?;
+    let migrated = SqliteStore::open(&legacy)?;
+    let expired = migrated
+        .get_wait(proj.id)
+        .await?
+        .wait
+        .ok_or("expired project wait")?;
+    assert!(expired.target_expired);
+    let expiry_copy = dir.path().join("expiry-copy.db");
+    migrated.backup(&expiry_copy).await?;
+    migrated.close().await?;
+    assert_wait_refusal(
+        &expiry_copy,
+        "the upgrade must reproduce active wait expiry",
+        46,
+    )?;
+
     let mut sources = Vec::new();
     for card in [&w_struct, &w_plain, &w_proj] {
         let json: String = fixture.query_row(
@@ -21543,28 +21707,95 @@ async fn item_waits_upgrade_preserves_waits_store_id_and_history() -> TestResult
         [],
         |row| row.get(0),
     )?;
+    let projections = || {
+        fixture.query_row(
+            "SELECT group_concat(hex(card)||':'||hex(data),',') FROM (SELECT card,data FROM items ORDER BY id)",
+            [],
+            |row| row.get::<_, String>(0),
+        )
+    };
+    let mut diagnostics = Vec::new();
     for column in ["card", "data"] {
         let original: String = fixture.query_row(
             &format!("SELECT {column} FROM items WHERE id=?"),
             [&last],
             |row| row.get(0),
         )?;
-        let update = format!("UPDATE items SET {column}=? WHERE id=?");
-        fixture.execute(&update, [r#""fixture payload""#, &last])?;
         let expected =
             format!("cannot decode items.{column} for item {last} during wait migration");
-        assert!(
-            matches!(SqliteStore::open(&path), Err(StoreError::Internal(message)) if message == expected)
-        );
-        let rolled_back: bool = fixture.query_row(
-            "SELECT user_version=45 AND NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='item_waits') \
-             AND NOT EXISTS(SELECT 1 FROM items WHERE json_extract(card,'$.waits') IS NOT NULL \
-             OR json_extract(data,'$.waits') IS NOT NULL) FROM pragma_user_version",
-            [], |row| row.get(0),
-        )?;
-        assert!(rolled_back);
-        fixture.execute(&update, [&original, &last])?;
+        for (shape, value) in [
+            ("shape", "'[]'"),
+            ("blob", "X'7B7D'"),
+            ("utf8", "CAST(X'FF' AS TEXT)"),
+        ] {
+            fixture.execute(
+                &format!("UPDATE items SET {column}={value} WHERE id=?"),
+                [&last],
+            )?;
+            let before = projections()?;
+            if !matches!(SqliteStore::open(&path), Err(StoreError::Internal(message)) if message == expected)
+            {
+                diagnostics.push((column, shape));
+            }
+            let rolled_back: bool = fixture.query_row(
+                "SELECT user_version=45 AND NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='item_waits') \
+                 FROM pragma_user_version",
+                [], |row| row.get(0),
+            )?;
+            assert!(rolled_back && projections()? == before);
+            fixture.execute(
+                &format!("UPDATE items SET {column}=? WHERE id=?"),
+                [&original, &last],
+            )?;
+        }
     }
+    assert!(
+        diagnostics.is_empty(),
+        "migration diagnostics: {diagnostics:?}"
+    );
+
+    let columns = dir.path().join("wait-from-columns.db");
+    fixture.execute("VACUUM INTO ?", [columns.to_str().ok_or("fixture path")?])?;
+    let changed = Connection::open(&columns)?.execute(
+        "UPDATE items SET waiting_by=NULL,\
+         card=json_remove(card,'$.waiting_on','$.waiting_by','$.waiting_question','$.waiting_since','$.wait_id'),\
+         data=json_remove(data,'$.waiting_on','$.waiting_by','$.waiting_question','$.waiting_since','$.wait_id') \
+         WHERE id=?",
+        [task_plain.id.to_string()],
+    )?;
+    assert_eq!(changed, 1);
+    let column_store = SqliteStore::open(&columns)?;
+    let detail = column_store.get_item(task_plain.id).await?.value;
+    let wait = column_store
+        .get_wait(task_plain.id)
+        .await?
+        .wait
+        .ok_or("wait from columns")?;
+    assert_eq!(column_store.store_id(), store_id);
+    assert_eq!(column_store.head().await?, head);
+    assert_eq!(detail.card.version, w_plain.version);
+    assert_eq!(wait.agent.id, recipient_id);
+    assert_eq!(wait.asker, None);
+    assert_eq!(Some(&wait.question), w_plain.waiting_question.as_ref());
+    assert_eq!(wait.since, w_plain.waiting_since);
+    assert_eq!(
+        detail.card.waiting_on.as_ref(),
+        Some(&wait.agent),
+        "recipient from item column"
+    );
+    assert_eq!(detail.card.waiting_by, None);
+    assert_eq!(detail.card.waiting_question, w_plain.waiting_question);
+    assert_eq!(detail.card.waiting_since, wait.since);
+    assert_eq!(detail.card.wait_id, Some(wait.wait_id));
+    assert_eq!(detail.card.waits[0].wait_id, wait.wait_id);
+    let column_copy = dir.path().join("column-copy.db");
+    column_store.backup(&column_copy).await?;
+    column_store.close().await?;
+    run_in_sqlite3_shell(&column_copy, &runbook_46_to_45()?)?;
+    let again = SqliteStore::open(&column_copy)?;
+    assert_eq!(again.get_wait(task_plain.id).await?.wait, Some(wait));
+    again.close().await?;
+
     let upgraded = SqliteStore::open(&path)?;
     assert_eq!(upgraded.store_id(), store_id);
     assert_eq!(upgraded.head().await?, head);
@@ -21622,9 +21853,27 @@ async fn item_waits_upgrade_preserves_waits_store_id_and_history() -> TestResult
         |row| row.get(0),
     )?;
     assert_eq!(key, "item_id,agent_id");
+    let found = upgraded
+        .find_items(
+            board_store::FindItemsQuery {
+                sort: board_core::ItemSort::Waiting,
+                ..board_store::FindItemsQuery::from_search(board_store::ItemSearch {
+                    waiting_on: Some(recipient_id),
+                    ..board_store::ItemSearch::default()
+                })
+            },
+            PageRequest::first(),
+        )
+        .await?;
+    let found_ids: Vec<_> = found.items.iter().map(|c| c.id).collect();
+    assert_eq!(found_ids, vec![task_struct.id, task_plain.id, proj.id]);
+    assert_eq!(found.items[1].wait_id, plain);
+
+    assert_eq!(ranked()?, 3);
+    let second = ctx(second_asker, 40);
     let added = upgraded
         .set_waiting_with_replace(
-            &ctx(second_asker, 40),
+            &second,
             task_struct.id,
             wait_in("Second asker question", None)?,
             None,
@@ -21659,6 +21908,7 @@ async fn item_waits_upgrade_preserves_waits_store_id_and_history() -> TestResult
     };
     let answer_path = dir.path().join("answer.db");
     upgraded.backup(&answer_path).await?;
+    check_active_wait_guards(&answer_path)?;
     let answers = SqliteStore::open(&answer_path)?;
     let written = answers
         .answer_wait(
@@ -21695,6 +21945,104 @@ async fn item_waits_upgrade_preserves_waits_store_id_and_history() -> TestResult
             .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?,
         45
     );
+    for (index, (source, actor, expected)) in [
+        (&compatible, target.actor.id(), Commented),
+        (&compatible, writer.actor.id(), Withdrawn),
+        (&compatible, None, Unknown),
+        (&answer_path, target.actor.id(), Cleared),
+        (&answer_path, writer.actor.id(), Withdrawn),
+        (&answer_path, second.actor.id(), Unknown),
+        (&answer_path, None, Unknown),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let sample = source.with_extension(format!("history-{index}.db"));
+        Connection::open(source)?
+            .execute("VACUUM INTO ?", [sample.to_str().ok_or("fixture path")?])?;
+        let actor = actor.map(|id| id.to_string());
+        let connection = Connection::open(&sample)?;
+        let count = connection.execute(
+            "UPDATE events SET actor=?1,data=json_remove(\
+             CASE WHEN ?2 THEN data ELSE json_remove(data,'$.changes[0].comment') END,\
+             '$.changes[0].answers','$.changes[0].clear_kind') \
+             WHERE item_id=?3 AND kind='item_updated' AND json_extract(data,'$.changes[0].from.wait_id')=?4 \
+             AND json_extract(data,'$.changes[0].answers') IS NOT NULL",
+            params![
+                actor,
+                source == &compatible && matches!(expected, Commented | Unknown),
+                structured.to_string(),
+                struct_wait_id.to_string()
+            ],
+        )?;
+        assert_eq!(count, 1, "structured answer event in {}", source.display());
+        if source.as_path() == answer_path.as_path() {
+            let changed = connection.execute(
+                "UPDATE item_waits SET ended_by=?1,state='cleared',ended_comment=NULL,\
+                 data=json_set(data,'$.clear_kind','cleared') WHERE wait_id=?2",
+                params![actor, struct_wait_id.to_string()],
+            )?;
+            assert_eq!(changed, 1);
+            let changed = connection.execute(
+                "UPDATE events SET data=json_set(data,'$.changes[0].clear_kind','cleared') \
+                 WHERE item_id=? AND json_extract(data,'$.changes[0].from.wait_id')=?",
+                params![structured.to_string(), struct_wait_id.to_string()],
+            )?;
+            assert_eq!(changed, 1);
+        }
+        drop(connection);
+        let history = SqliteStore::open(&sample)?;
+        let read = history
+            .get_wait(structured)
+            .await?
+            .wait
+            .ok_or("wait history")?;
+        assert_eq!(read.clear_kind, Some(expected), "wait history kind");
+        let copy = sample.with_extension("check.db");
+        history.backup(&copy).await?;
+        let pre = Precondition::default();
+        if matches!(expected, Commented | Cleared) {
+            run_in_sqlite3_shell(&copy, &runbook_46_to_45()?)?;
+            history
+                .answer_wait(&target, structured, answer(w_struct.wait_id), pre)
+                .await?;
+        } else {
+            assert_wait_refusal(&copy, "schema 45 must reproduce each ended wait", 46)?;
+            let results = [
+                history
+                    .answer_wait(&target, structured, answer(w_struct.wait_id), pre)
+                    .await
+                    .err(),
+                history
+                    .reactivate_wait(&second, structured, w_struct.wait_id, pre)
+                    .await
+                    .err(),
+            ];
+            for result in results {
+                assert!(matches!(
+                    result,
+                    Some(StoreError::Conflict(
+                        board_core::ConflictReason::WaitCleared
+                    ))
+                ));
+            }
+            assert_eq!(history.head().await?, cursor);
+            let result = history
+                .reactivate_wait(&writer, structured, w_struct.wait_id, pre)
+                .await;
+            if expected == Withdrawn {
+                assert_eq!(result?.value.wait_id, w_struct.wait_id);
+            } else {
+                assert!(matches!(
+                    result,
+                    Err(StoreError::Conflict(
+                        board_core::ConflictReason::WaitCleared
+                    ))
+                ));
+            }
+        }
+        history.close().await?;
+    }
     let reopened = SqliteStore::open(&compatible)?;
     assert_eq!(reopened.head().await?, cursor);
     let answered = reopened.get_wait(structured).await?.wait.ok_or("answer")?;
@@ -21717,7 +22065,42 @@ async fn item_waits_upgrade_preserves_waits_store_id_and_history() -> TestResult
             .target_expired
     );
     reopened.close().await?;
-    check_wait_downgrade_guards(&answer_path)?;
+    check_wait_downgrade_guards(
+        &answer_path,
+        recipient_id,
+        writer.actor.id().ok_or("asker")?,
+        second.actor.id().ok_or("member")?,
+    )?;
+    let projects = SqliteStore::open(&answer_path)?;
+    let mut project = task_input(board.id, "Structured project")?;
+    project.kind = ItemKind::Project;
+    let project_id = projects
+        .create_item(&writer, project, None)
+        .await?
+        .value
+        .item
+        .id;
+    let project_wait = projects
+        .set_waiting(
+            &writer,
+            project_id,
+            wait_in("Choice", w_struct.waiting_questions.clone())?,
+            Precondition::default(),
+        )
+        .await?
+        .value;
+    projects
+        .clear_waiting(
+            &target,
+            project_id,
+            project_wait.wait_id,
+            Precondition::default(),
+        )
+        .await?;
+    let project_copy = dir.path().join("project-copy.db");
+    projects.backup(&project_copy).await?;
+    projects.close().await?;
+    assert_wait_refusal(&project_copy, "structured project waits must be absent", 46)?;
     for (item, wait) in [(task_plain.id, plain), (structured, w_struct.wait_id)] {
         upgraded
             .clear_waiting(&target, item, wait, Precondition::default())
@@ -21788,10 +22171,40 @@ async fn item_waits_upgrade_preserves_waits_store_id_and_history() -> TestResult
         ));
         assert_eq!(upgraded.head().await?, head);
         assert_eq!(upgraded.get_item(item).await?.value.card, card);
+        if item == task_plain.id {
+            let moved = dir.path().join("moved-end.db");
+            upgraded.backup(&moved).await?;
+            assert_wait_refusal(&moved, "ended waits must match the current board", 46)?;
+        }
     }
+    assert_eq!(ranked()?, 1);
+    let admin = ctx(
+        ActorRef::LocalAdminOnBehalfOf {
+            agent: w_plain.waiting_on.ok_or("recipient")?,
+        },
+        45,
+    );
+    upgraded
+        .reactivate_wait(&admin, task_plain.id, plain, Precondition::default())
+        .await?;
+    assert_eq!(ranked()?, 2);
+    upgraded
+        .move_item_board(
+            &admin,
+            task_plain.id,
+            board.id,
+            None,
+            None,
+            None,
+            Precondition::default(),
+            u64::MAX,
+        )
+        .await?;
+    assert_eq!(ranked()?, 2);
     let copy = dir.path().join("waits-upgrade-clean.db");
     upgraded.backup(&copy).await?;
     upgraded.close().await?;
+    assert_wait_refusal(&copy, "ended waits must match the current board", 46)?;
     assert_eq!(
         board_store_sqlite::token_pass::count(&copy, &std::fs::metadata(&copy)?)?.schema_version,
         SCHEMA_VERSION

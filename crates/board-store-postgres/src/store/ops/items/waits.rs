@@ -5,10 +5,10 @@
 
 use board_core::{
     AgentId, AgentRef, AnswerWait, CommentBody, ConflictReason, EventBody, ItemCard, ItemChange,
-    ItemDetail, ItemId, ItemKind, SetWaiting, StoreId, StructuredWaitAnswers, Timestamp, WaitId,
-    WaitQuestion, WaitRead, WaitState, WaitView, WaitingSnapshot, input::Precondition,
+    ItemDetail, ItemId, ItemKind, SetWaiting, StoreId, StructuredWaitAnswers, WaitClearKind,
+    WaitId, WaitQuestion, WaitRead, WaitState, WaitView, WaitingSnapshot, input::Precondition,
 };
-use board_store::{ForbiddenReason, StoreError, WaitAnswered};
+use board_store::{EndedWait, ForbiddenReason, StoreError, WaitAnswered};
 
 use super::{
     comments::{Ending, post},
@@ -78,11 +78,15 @@ fn wait_event(card: &ItemCard, change: ItemChange) -> EventBody {
     }
 }
 
-const fn change(from: Option<WaitingSnapshot>, to: Option<WaitingSnapshot>) -> ItemChange {
+const fn change(
+    from: Option<WaitingSnapshot>,
+    to: Option<WaitingSnapshot>,
+    clear_kind: Option<WaitClearKind>,
+) -> ItemChange {
     #[rustfmt::skip]
     return ItemChange::WaitingOn {
         from, to, comment: None, answers: None, reactivated: false, target_expired: false,
-        clear_kind: None, forced: false, reason: None,
+        clear_kind, forced: false, reason: None,
     };
 }
 
@@ -178,10 +182,12 @@ fn hosted(m: &Mutation<'_, '_>) -> Option<AgentId> {
         .filter(|_| m.admin_grants_only && !m.ctx.actor.is_local_admin())
 }
 
-fn item(m: &mut Mutation<'_, '_>, id: ItemId) -> Result<ItemDetail> {
+fn item(m: &mut Mutation<'_, '_>, id: ItemId, allow_local_admin: bool) -> Result<ItemDetail> {
     let mut t = load(&mut m.c, id, "item")?;
     t.subscribers = subscribers(&mut m.c, id)?;
-    member(m, t.card.board_id, "item")?;
+    if !(allow_local_admin && m.ctx.actor.is_local_admin()) {
+        member(m, t.card.board_id, "item")?;
+    }
     Ok(t)
 }
 
@@ -189,23 +195,12 @@ fn gone() -> StoreError {
     StoreError::Conflict(ConflictReason::WaitCleared)
 }
 
-/// The latest wait of an item that is not active, and how it ended.
-pub(super) struct Ended {
-    snapshot: WaitingSnapshot,
-    wait_id: WaitId,
-    answered: bool,
-    at: Timestamp,
-    comment: Option<board_core::CommentId>,
-    /// The board of the ending event: the item's board when the wait ended.
-    origin: Option<board_core::BoardId>,
-}
-
 /// The newest wait change in the newest `WAIT_LOOKUP_EVENTS` events of an
 /// item, when it ends a wait that has an id: two statements on the
 /// `events` item index.
 /// A hosted `member` reads it only when it holds each board that the
 /// event names.
-fn ended(c: &mut Conn<'_, '_>, item: ItemId, member: Option<AgentId>) -> Result<Option<Ended>> {
+fn ended(c: &mut Conn<'_, '_>, item: ItemId, member: Option<AgentId>) -> Result<Option<EndedWait>> {
     let id = item.to_string();
     let bound: Option<i64> = c
         .opt(
@@ -229,31 +224,7 @@ fn ended(c: &mut Conn<'_, '_>, item: ItemId, member: Option<AgentId>) -> Result<
     {
         return Ok(None);
     }
-    let changes = match &found.body {
-        EventBody::ItemUpdated { changes, .. }
-        | EventBody::ItemMoved { changes, .. }
-        | EventBody::ItemReleased { changes, .. } => changes.as_deref(),
-        _ => None,
-    };
-    let change = changes
-        .unwrap_or_default()
-        .iter()
-        .find_map(|change| match change {
-            ItemChange::WaitingOn {
-                from,
-                to,
-                comment,
-                answers,
-                ..
-            } => Some((from, to, comment, answers)),
-            _ => None,
-        });
-    let Some((Some(snapshot), None, comment, answers)) = change else {
-        return Ok(None);
-    };
-    let (snapshot, comment, answered) = (snapshot.clone(), *comment, answers.is_some());
-    #[rustfmt::skip]
-    return Ok(snapshot.wait_id.map(|wait_id| Ended { snapshot, wait_id, answered, at: found.at, comment, origin: found.board }));
+    Ok(EndedWait::from_event(&found))
 }
 
 /// The latest wait of an item.
@@ -263,40 +234,25 @@ pub(in crate::store) fn wait_read(
     (id, member): (ItemId, Option<AgentId>),
 ) -> Result<WaitRead> {
     let card = c.data::<ItemDetail>("items", id, "item")?.card;
-    let view = |state, wait_id, w: WaitingSnapshot| WaitView {
-        state,
-        wait_id,
-        agent: w.agent,
-        asker: w.asker.map(|a| *a),
-        question: w.question,
-        questions: w.questions.map(Vec::from),
-        since: None,
-        ended_at: None,
-        comment: None,
-        clear_kind: None,
-        reason: None,
-        target_expired: false,
-    };
     let wait = if card.waiting_on.is_some() {
         card.wait_id
             .zip(snapshot(&card))
-            .map(|(wait_id, w)| WaitView {
+            .map(|(wait_id, active)| WaitView {
+                state: WaitState::Active,
+                wait_id,
+                agent: active.agent,
+                asker: active.asker.map(|asker| *asker),
+                question: active.question,
+                questions: active.questions.map(Vec::from),
                 since: card.waiting_since,
-                ..view(WaitState::Active, wait_id, w)
+                ended_at: None,
+                comment: None,
+                clear_kind: None,
+                reason: None,
+                target_expired: false,
             })
     } else {
-        ended(c, id, member)?.map(|e| {
-            let state = if e.answered {
-                WaitState::Answered
-            } else {
-                WaitState::Cleared
-            };
-            WaitView {
-                ended_at: Some(e.at),
-                comment: e.comment,
-                ..view(state, e.wait_id, e.snapshot)
-            }
-        })
+        ended(c, id, member)?.map(EndedWait::into_view)
     };
     Ok(WaitRead {
         wait,
@@ -312,7 +268,7 @@ pub(in crate::store) fn set_waiting(
     (id, waiting, pre): (ItemId, SetWaiting, Precondition),
 ) -> Result<ItemCard> {
     let waiting = waiting.validate()?;
-    let mut t = item(m, id)?;
+    let mut t = item(m, id, false)?;
     if waiting.questions.is_some() && t.card.kind != ItemKind::Task {
         return Err(invalid("structured questions are only supported on tasks"));
     }
@@ -335,7 +291,8 @@ pub(in crate::store) fn set_waiting(
     card.waiting_questions = waiting.questions;
     card.waiting_since = Some(m.ctx.now);
     save(m, &mut t)?;
-    let change = change(from, snapshot(&t.card));
+    let kind = from.as_ref().map(|_| WaitClearKind::Replaced);
+    let change = change(from, snapshot(&t.card), kind);
     emit(m, t.card.board_id, id, wait_event(&t.card, change))?;
     Ok(t.card)
 }
@@ -346,21 +303,29 @@ pub(in crate::store) fn clear_waiting(
     m: &mut Mutation<'_, '_>,
     (id, expected, pre): (ItemId, Option<WaitId>, Precondition),
 ) -> Result<ItemCard> {
-    let mut t = item(m, id)?;
+    let mut t = item(m, id, true)?;
     if expected.is_some_and(|w| t.card.waiting_on.is_none() || t.card.wait_id != Some(w)) {
         return Err(gone());
     }
-    precondition(&t.card, pre)?;
     let Some(from) = snapshot(&t.card) else {
+        precondition(&t.card, pre)?;
         return Ok(t.card);
     };
+    let kind = board_store::wait_clear_kind(
+        &m.ctx.actor,
+        from.wait_id,
+        &from.agent,
+        from.asker.as_deref(),
+        false,
+    )?;
+    precondition(&t.card, pre)?;
     clear(&mut t.card);
     save(m, &mut t)?;
     emit(
         m,
         t.card.board_id,
         id,
-        wait_event(&t.card, change(Some(from), None)),
+        wait_event(&t.card, change(Some(from), None, Some(kind))),
     )?;
     Ok(t.card)
 }
@@ -370,7 +335,7 @@ pub(in crate::store) fn reactivate_wait(
     m: &mut Mutation<'_, '_>,
     (id, expected, pre): (ItemId, Option<WaitId>, Precondition),
 ) -> Result<ItemCard> {
-    let mut t = item(m, id)?;
+    let mut t = item(m, id, true)?;
     if t.card.duplicate_of.is_some() {
         return Err(gone());
     }
@@ -389,7 +354,11 @@ pub(in crate::store) fn reactivate_wait(
     // A hosted caller does not bring back a wait that ended on another board.
     let ended = ended(&mut m.c, id, member)?.ok_or_else(gone)?;
     let elsewhere = member.is_some() && ended.origin != Some(t.card.board_id);
-    if ended.answered || elsewhere || expected.is_some_and(|w| w != ended.wait_id) {
+    let asker = ended.snapshot.asker.as_deref().map(|agent| agent.id);
+    if !ended.kind.allows_reactivation(&m.ctx.actor, asker)
+        || elsewhere
+        || expected.is_some_and(|w| w != ended.wait_id)
+    {
         return Err(gone());
     }
     if refused(m, Some(&ended.snapshot), &t.card)? {
@@ -428,7 +397,7 @@ pub(in crate::store) fn answer_wait(
     let expected = answer
         .wait
         .ok_or_else(|| invalid("wait is required: pass the wait_id from the task card"))?;
-    let t = item(m, id)?;
+    let t = item(m, id, false)?;
     if t.card.kind != ItemKind::Task {
         return Err(invalid("structured questions are only supported on tasks"));
     }
@@ -439,7 +408,7 @@ pub(in crate::store) fn answer_wait(
             // A hosted caller does not answer a wait that ended on another board.
             Some(e)
                 if e.wait_id == expected
-                    && !e.answered
+                    && e.kind.allows_late_answer()
                     && t.card.duplicate_of.is_none()
                     && (member.is_none() || e.origin == Some(t.card.board_id)) =>
             {

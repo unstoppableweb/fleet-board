@@ -2081,6 +2081,34 @@ fn tasks_projects_messages_counters_and_deletion() -> Result<()> {
     assert_eq!(waiting["item"]["waiting_by"]["name"], "test");
     assert_eq!(waiting["item"]["waiting_question"], "Need an API decision");
     assert!(waiting["item"]["waiting_since"].is_number());
+    board.json(&["agent", "register", "wait-member"])?;
+    board.json_as("wait-member", &["board", "join", "web"])?;
+    let project_wait = board.json(&[
+        "-b",
+        "web",
+        "project",
+        "ask",
+        pid,
+        "wait-owner",
+        "Project status",
+    ])?;
+    for (noun, item, active) in [("task", tid, &waiting), ("project", pid, &project_wait)] {
+        let wait = active["item"]["wait_id"].as_str().context("wait id")?;
+        let output = board.output_as(
+            "wait-member",
+            &[
+                "--json", "-b", "web", noun, "ask", item, "--clear", "--wait", wait,
+            ],
+            7,
+        )?;
+        let refusal: Value = serde_json::from_slice(&output.stderr)?;
+        assert_eq!(refusal["error"]["code"], "forbidden");
+        assert_eq!(
+            refusal["error"]["details"]["reason"],
+            "wait_clear_requires_force"
+        );
+    }
+    board.json(&["-b", "web", "project", "ask", pid, "--clear"])?;
     let cleared = board.json(&["-b", "web", "task", "ask", tid, "--clear"])?;
     assert!(cleared["item"].get("waiting_on").is_none());
     assert!(cleared["item"].get("waiting_by").is_none());
@@ -2088,6 +2116,22 @@ fn tasks_projects_messages_counters_and_deletion() -> Result<()> {
         .as_str()
         .context("plain wait id")?
         .to_owned();
+    let withdrawn = board.output_as(
+        "wait-owner",
+        &[
+            "--json",
+            "-b",
+            "web",
+            "task",
+            "answer",
+            tid,
+            "--wait",
+            &plain_wait_id,
+        ],
+        4,
+    )?;
+    let error: Value = serde_json::from_slice(&withdrawn.stderr)?;
+    assert_eq!(error["error"]["details"]["reason"], "wait_cleared");
     let reactivated = board.json(&[
         "-b",
         "web",

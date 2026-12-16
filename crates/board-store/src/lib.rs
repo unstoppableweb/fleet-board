@@ -474,6 +474,9 @@ pub struct CommentOptions {
     pub precondition: Precondition,
     /// Allow mention notices and automatic subscriptions only for board members.
     pub mentions_members_only: bool,
+    /// Clear this exact active wait addressed to the commenting agent in the
+    /// same transaction (feature `wait.multi`).
+    pub clear_wait: Option<board_core::WaitId>,
 }
 
 /// Target and options for [`Store::clear_waiting_with_options`].
@@ -489,6 +492,154 @@ pub struct ClearWaiting {
     pub force: bool,
     /// Optional reason recorded on a deliberate clear.
     pub reason: Option<String>,
+}
+
+pub fn wait_clear_actor(
+    actor: Option<AgentId>,
+    recipient: AgentId,
+    asker: Option<AgentId>,
+) -> Option<board_core::WaitClearKind> {
+    if actor == Some(recipient) {
+        Some(board_core::WaitClearKind::Cleared)
+    } else if actor.is_some() && actor == asker {
+        Some(board_core::WaitClearKind::Withdrawn)
+    } else {
+        None
+    }
+}
+
+pub fn effective_wait_clear_kind(
+    recorded: Option<board_core::WaitClearKind>,
+    actor: Option<AgentId>,
+    recipient: AgentId,
+    asker: Option<AgentId>,
+    comment: Option<CommentId>,
+) -> board_core::WaitClearKind {
+    use board_core::WaitClearKind;
+    let actor_kind = wait_clear_actor(actor, recipient, asker);
+    match recorded {
+        None if comment.is_some() && actor_kind == Some(WaitClearKind::Cleared) => {
+            WaitClearKind::Commented
+        }
+        None | Some(WaitClearKind::Cleared) => actor_kind.unwrap_or(WaitClearKind::Unknown),
+        Some(kind) => kind,
+    }
+}
+
+pub fn wait_clear_kind(
+    actor: &ActorRef,
+    wait_id: Option<board_core::WaitId>,
+    recipient: &AgentRef,
+    asker: Option<&AgentRef>,
+    force: bool,
+) -> Result<board_core::WaitClearKind, StoreError> {
+    use board_core::WaitClearKind;
+    if let Some(kind) = wait_clear_actor(actor.id(), recipient.id, asker.map(|agent| agent.id)) {
+        Ok(kind)
+    } else if force {
+        Ok(WaitClearKind::Forced)
+    } else {
+        Err(StoreError::Forbidden(
+            ForbiddenReason::WaitClearRequiresForce {
+                wait_id: wait_id.ok_or(StoreError::Conflict(ConflictReason::WaitCleared))?,
+                agent: Box::new(recipient.clone()),
+                asker: asker.cloned().map(Box::new),
+            },
+        ))
+    }
+}
+
+#[derive(Debug)]
+pub struct EndedWait {
+    pub snapshot: board_core::WaitingSnapshot,
+    pub wait_id: board_core::WaitId,
+    pub kind: board_core::WaitClearKind,
+    pub reason: Option<String>,
+    pub at: Timestamp,
+    pub comment: Option<CommentId>,
+    pub origin: Option<BoardId>,
+}
+
+impl EndedWait {
+    pub fn from_event(event: &Event) -> Option<Self> {
+        use board_core::{EventBody, ItemChange, WaitClearKind};
+        let changes = match &event.body {
+            EventBody::ItemUpdated { changes, .. }
+            | EventBody::ItemMoved { changes, .. }
+            | EventBody::ItemReleased { changes, .. } => changes.as_deref()?,
+            _ => return None,
+        };
+        let ItemChange::WaitingOn {
+            from: Some(snapshot),
+            to: None,
+            comment,
+            answers,
+            clear_kind,
+            forced,
+            reason,
+            ..
+        } = changes
+            .iter()
+            .find(|change| matches!(change, ItemChange::WaitingOn { .. }))?
+        else {
+            return None;
+        };
+        let duplicate = matches!(
+            &event.body,
+            EventBody::ItemMoved {
+                reason: board_core::MoveReason::MarkedDuplicate,
+                ..
+            } | EventBody::ItemReleased {
+                reason: Some(board_core::HandOffReason::MarkedDuplicate),
+                ..
+            }
+        );
+        let recorded = match clear_kind {
+            Some(kind) => Some(*kind),
+            None if answers.is_some() => Some(WaitClearKind::Answered),
+            None if *forced => Some(WaitClearKind::Forced),
+            None if duplicate => Some(WaitClearKind::Duplicate),
+            None => None,
+        };
+        let kind = effective_wait_clear_kind(
+            recorded,
+            event.actor,
+            snapshot.agent.id,
+            snapshot.asker.as_ref().map(|agent| agent.id),
+            *comment,
+        );
+        Some(Self {
+            wait_id: snapshot.wait_id?,
+            snapshot: snapshot.clone(),
+            kind,
+            reason: reason.clone(),
+            at: event.at,
+            comment: *comment,
+            origin: event.board,
+        })
+    }
+
+    pub fn into_view(self) -> board_core::WaitView {
+        use board_core::{WaitClearKind, WaitState, WaitView};
+        WaitView {
+            state: if self.kind == WaitClearKind::Answered {
+                WaitState::Answered
+            } else {
+                WaitState::Cleared
+            },
+            wait_id: self.wait_id,
+            agent: self.snapshot.agent,
+            asker: self.snapshot.asker.map(|asker| *asker),
+            question: self.snapshot.question,
+            questions: self.snapshot.questions.map(Vec::from),
+            since: None,
+            ended_at: Some(self.at),
+            comment: self.comment,
+            clear_kind: Some(self.kind),
+            reason: self.reason,
+            target_expired: false,
+        }
+    }
 }
 
 /// Optional filter for [`Store::get_wait_filtered`].
@@ -1539,7 +1690,11 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         level: board_core::SubscriptionLevel,
         pre: Precondition,
     ) -> Result<Written<ItemCard>, StoreError>;
-    /// Sets or replaces the agent and question an item is waiting on.
+    /// Sets a single wait. SQLite lets the asker replace their sole active
+    /// wait, including a change to a different recipient. An active wait by
+    /// another asker gives `WaitExists`; several active waits by the caller
+    /// alone give `AmbiguousWait`. PostgreSQL replaces the active wait
+    /// regardless of the asker.
     async fn set_waiting(
         &self,
         ctx: &WriteCtx,
@@ -1558,14 +1713,13 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         replace_wait: Option<board_core::WaitId>,
         pre: Precondition,
     ) -> Result<Written<ItemCard>, StoreError> {
-        if replace_wait.is_some() {
-            return Err(StoreError::Unavailable(
-                "wait replacement guard is not supported by this store".into(),
-            ));
-        }
-        self.set_waiting(ctx, item, waiting, pre).await
+        let _ = (ctx, item, waiting, replace_wait, pre);
+        Err(StoreError::Unavailable(
+            "multi-wait set is not supported by this store".into(),
+        ))
     }
-    /// Clears an item's waiting state; clearing an unset wait is a no-op.
+    /// A recipient clears a wait; an asker withdraws it. Other actors need
+    /// `force` through `clear_waiting_with_options`. Clearing an unset wait is a no-op.
     /// With `expected`, it clears only that wait (its `wait_id`): another
     /// wait, or no wait, is `Conflict(WaitCleared)` and writes nothing.
     async fn clear_waiting(
@@ -1584,20 +1738,24 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         clear: ClearWaiting,
         pre: Precondition,
     ) -> Result<Written<ItemCard>, StoreError> {
-        if clear.agent.is_some() || clear.asker.is_some() || clear.force || clear.reason.is_some() {
-            return Err(StoreError::Unavailable(
-                "targeted multi-wait clear is not supported by this store".into(),
-            ));
-        }
-        self.clear_waiting(ctx, item, clear.wait, pre).await
+        let _ = (ctx, item, clear, pre);
+        Err(StoreError::Unavailable(
+            "multi-wait clear is not supported by this store".into(),
+        ))
     }
-    /// Brings the latest cleared wait of an item back as its active wait
-    /// (feature `wait.reactivate`): the same `wait_id`, questions and asker,
-    /// and `waiting_since` is now. One `item_updated` event records it.
-    /// An item that already has that wait active is a no-op that returns the
-    /// card and writes nothing. With `expected`, only that wait is
-    /// re-activated. Any other case (another wait, an answered wait, no
-    /// wait, a duplicate item) is `Conflict(WaitCleared)` and writes nothing.
+    /// Reactivates an eligible wait (`wait.reactivate`) with the same
+    /// `wait_id`, questions and asker. Sets `waiting_since` to the write
+    /// time and emits one `item_updated` event. Selecting an active ID is
+    /// a no-op. Without `expected`, a sole active wait is a no-op and several
+    /// give `AmbiguousWait`. If none is active, select the latest visible end.
+    /// Only the asker or a local administrator can reactivate a withdrawal.
+    /// A missing or ineligible wait or a duplicate item gives `WaitCleared`.
+    ///
+    /// For an eligible end, SQLite returns `WaitExists` if the same recipient
+    /// has an active wait.
+    /// Waits for other recipients can coexist up to 32 active waits per item;
+    /// another gives `TooManyWaits`. PostgreSQL returns `WaitCleared` if
+    /// `expected` differs from the active ID.
     async fn reactivate_wait(
         &self,
         ctx: &WriteCtx,
@@ -1605,6 +1763,10 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         expected: Option<board_core::WaitId>,
         pre: Precondition,
     ) -> Result<Written<ItemCard>, StoreError>;
+    /// Single-wait form of [`Self::reactivate_wait`]. SQLite returns
+    /// `WaitExists` if any active wait would coexist with the selected
+    /// eligible end, even for a different recipient. PostgreSQL uses the
+    /// default delegation and returns `WaitCleared` for a different active ID.
     async fn reactivate_wait_single(
         &self,
         ctx: &WriteCtx,
@@ -1655,8 +1817,8 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         ))
     }
     /// Stores one structured answer comment and clears its wait atomically.
-    /// A cleared wait that [`Store::get_wait`] reads as cleared can still be
-    /// answered: the comment and the answers are recorded the same way.
+    /// The recipient may answer after a comment, a recipient clear or
+    /// reopening a duplicate. Other ends do not accept a late answer.
     async fn answer_wait(
         &self,
         ctx: &WriteCtx,
@@ -3164,8 +3326,10 @@ impl FindItemsQuery {
                 board_core::limits::MAX_FIELD_FILTERS
             )));
         }
-        if self.sort == ItemSort::Waiting {
-            return Err(StoreError::Invalid("sort waiting is not supported".into()));
+        if self.sort == ItemSort::Waiting && self.search.waiting_on.is_none() {
+            return Err(StoreError::Invalid(
+                "sort waiting requires waiting_on".into(),
+            ));
         }
         if self.search.title.is_some() && self.sort != ItemSort::Rank {
             return Err(StoreError::Invalid(

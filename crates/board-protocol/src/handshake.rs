@@ -237,12 +237,10 @@ pub mod feature {
     /// `stats` gives day series of item counts and activity over a date
     /// range (at most 180 days), with board, project and owner filters.
     pub const STATS: &str = "stats";
-    /// A cleared wait stays answerable and can be brought back. `get_wait`
-    /// reads the latest wait of an item and its state (`active`, `cleared`
-    /// or `answered`). `reactivate_wait` makes the latest cleared wait the
-    /// active wait again, with the same `wait_id`, questions and asker.
-    /// `answer_wait` also accepts a cleared wait. The `waiting_on` change of
-    /// the event of a re-activation has `reactivated: true`.
+    /// `get_wait` reads the wait and its state. For `cleared`, use
+    /// `clear_kind` to check late answers and reactivation. `reactivate_wait`
+    /// gives an eligible wait the same `wait_id`, questions and asker.
+    /// Its `waiting_on` change has `reactivated: true`.
     pub const WAIT_REACTIVATE: &str = "wait.reactivate";
     /// When the expiry sweep disables a non-human agent with active waits,
     /// each wait stays on its card, receives one `item_updated` event whose

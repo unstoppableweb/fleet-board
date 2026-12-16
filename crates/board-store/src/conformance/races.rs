@@ -2308,6 +2308,22 @@ pub async fn wait_identity_contract(store: Arc<dyn Store>) -> Result {
     );
     // A replacement gets a new identity and names the old one.
     let second = set(other, 11).await?;
+    let kind = |events: &[Arc<board_core::Event>]| {
+        events.iter().find_map(|event| match &event.body {
+            EventBody::ItemUpdated {
+                changes: Some(changes),
+                ..
+            } => changes.iter().find_map(|change| match change {
+                board_core::ItemChange::WaitingOn { clear_kind, .. } => *clear_kind,
+                _ => None,
+            }),
+            _ => None,
+        })
+    };
+    assert_eq!(
+        kind(&second.events),
+        Some(board_core::WaitClearKind::Replaced)
+    );
     let second_wait = second
         .value
         .wait_id
@@ -2379,6 +2395,10 @@ pub async fn wait_identity_contract(store: Arc<dyn Store>) -> Result {
     assert_eq!(store.head().await?, head, "a refused clear writes no event");
     // The current wait clears; the event names it and the actor.
     let cleared = clear(Some(second_wait), 13).await?;
+    assert_eq!(
+        kind(&cleared.events),
+        Some(board_core::WaitClearKind::Withdrawn)
+    );
     assert_eq!(cleared.value.waiting_on, None);
     assert_eq!(
         wait_change(&cleared.events),
@@ -2465,6 +2485,11 @@ pub async fn wait_identity_contract(store: Arc<dyn Store>) -> Result {
                     Some(None)
                 );
                 let clear_seq = written.events.iter().map(|event| event.seq).max();
+                assert_eq!(
+                    kind(&written.events),
+                    Some(board_core::WaitClearKind::Withdrawn)
+                );
+                assert_eq!(kind(&replaced.events), None);
                 let set_seq = replaced.events.iter().map(|event| event.seq).min();
                 assert!(
                     clear_seq < set_seq,
@@ -2473,6 +2498,10 @@ pub async fn wait_identity_contract(store: Arc<dyn Store>) -> Result {
             }
             Err(StoreError::Conflict(board_core::ConflictReason::WaitCleared)) => {
                 // The replacement committed first and named the read wait.
+                assert_eq!(
+                    kind(&replaced.events),
+                    Some(board_core::WaitClearKind::Replaced)
+                );
                 assert_eq!(
                     wait_change(&replaced.events).map(|change| change.0),
                     Some(Some(read))
