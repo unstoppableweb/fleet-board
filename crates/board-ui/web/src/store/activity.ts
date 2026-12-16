@@ -1,6 +1,5 @@
-// The board activity panel's state: `activity { board, kinds?, limit, after }`
-// newest first, keyset-paged with "Older", and kept live from the board
-// stream. Framework-agnostic and unit-tested.
+// Activity panels show the newest events first. Only board and project
+// feeds use the board stream. The daemon filters My Activity by actor.
 //
 // Rules:
 // - a kind filter change or a reload (after the board view reset) starts a
@@ -18,7 +17,7 @@ import { hasLevelChange, hasMentionChange, isSubscriberEcho } from "../history";
 import { itemHash } from "../route";
 import { redactText } from "../safeLinks";
 import { errorCode } from "../api/client";
-import { cursorSeq, cursorStoreId, type ActivityKind, type EventEnvelope, type ItemKind, type PageToken, type Rpc } from "../api/types";
+import { cursorSeq, cursorStoreId, type ActivityKind, type ActivityParams, type EventEnvelope, type ItemKind, type PageToken, type Rpc } from "../api/types";
 
 export const ACTIVITY_PAGE = 50;
 export const PROJECT_ACTIVITY_PAGE = 200;
@@ -106,7 +105,10 @@ export class ActivityFeed {
   /** Whether the first page of the current epoch is in. */
   loaded = false;
   loading = false;
+  restarting = false;
   error: unknown = null;
+  private readonly scope: ActivityParams;
+  private readonly resolveRefs: boolean;
   private filter: ActivityKind[] = [];
   private epoch = 0;
   private seqs = new Set<number>();
@@ -118,20 +120,20 @@ export class ActivityFeed {
   private disposed = false;
   private readonly infos = new Map<string, ItemInfo & { seq: number }>();
   private readonly lookups = new Map<string, "pending" | "failed">();
-  /** Bumped by a reload: a lookup answered for an older generation is dropped. */
-  private generation = 0;
   private readonly listeners = new Set<() => void>();
-  private readonly abort = new AbortController();
+  private abort = new AbortController();
+  private readonly queued: string[] = [];
 
   constructor(
     private readonly rpc: Rpc,
-    /** The board's `brd_…` id (or slug). */
-    private readonly board: string,
-    /** The project whose task activity to read instead of the board's activity. */
-    private readonly scope?: { project: string },
+    target: string | { mine: true; resolveRefs?: boolean },
+    project?: { project: string },
     /** Page size for `activity` reads (default: `ACTIVITY_PAGE`). */
     private readonly limit = ACTIVITY_PAGE,
-  ) {}
+  ) {
+    this.scope = typeof target === "string" ? project ?? { board: target } : { all_boards: true, source: "me" };
+    this.resolveRefs = typeof target !== "string" && target.resolveRefs === true;
+  }
 
   subscribe(fn: () => void): () => void {
     this.listeners.add(fn);
@@ -149,7 +151,24 @@ export class ActivityFeed {
   dispose(): void {
     this.disposed = true;
     this.epoch += 1;
-    this.abort.abort();
+    if (!this.scope.all_boards) return this.abort.abort();
+    this.reset();
+    this.loading = false;
+    this.restarting = false;
+    this.error = null;
+    this.filter = [];
+    delete this.scope.boards;
+    delete this.scope.projects;
+    this.listeners.clear();
+  }
+
+  setFilters(boards: readonly string[], projects: readonly string[], kinds: readonly ActivityKind[] = this.filter): Promise<void> {
+    if (!this.scope.all_boards) throw new Error("These filters require My Activity.");
+    if (boards.length) this.scope.boards = [...boards];
+    else delete this.scope.boards;
+    if (projects.length) this.scope.projects = [...projects];
+    else delete this.scope.projects;
+    return this.setKinds(kinds);
   }
 
   /** Changes the kind filter (empty: everything) and reads the first page again. */
@@ -158,24 +177,21 @@ export class ActivityFeed {
     return this.load();
   }
 
-  /**
-   * The reload after a board reset: events were missed, so the item names
-   * learned so far (titles, numbers, deletions) may be stale. They are
-   * forgotten, lookups in flight are disowned, and the first page is read
-   * again; names come back from its cards and from new lookups.
-   */
-  reload(): Promise<void> {
-    this.generation += 1;
+  private forgetItems(): void {
+    this.abort.abort();
+    if (!this.disposed) this.abort = new AbortController();
     this.infos.clear();
     this.lookups.clear();
-    this.notify();
+    this.queued.length = 0;
+  }
+
+  reload(): Promise<void> {
+    if (!this.scope.all_boards) this.forgetItems();
     return this.load();
   }
 
-  /** Reads the first page (a new epoch: the list empties): a filter change, a retry, or `reload`. */
-  async load(): Promise<void> {
-    if (this.disposed) return;
-    const epoch = ++this.epoch;
+  private reset(): void {
+    if (this.scope.all_boards) this.forgetItems();
     this.items = [];
     this.seqs.clear();
     this.next = undefined;
@@ -183,6 +199,13 @@ export class ActivityFeed {
     this.mark = -1;
     this.held = [];
     this.heldOverflow = false;
+  }
+
+  /** Reads the first page (a new epoch: the list empties): a filter change, a retry, or `reload`. */
+  async load(): Promise<void> {
+    if (this.disposed) return;
+    const epoch = ++this.epoch;
+    this.reset();
     await this.page(epoch, undefined);
   }
 
@@ -205,7 +228,7 @@ export class ActivityFeed {
     try {
       const page = await this.rpc(
         "activity",
-        { ...(this.scope ?? { board: this.board }), limit: this.limit, ...(kinds.length > 0 ? { kinds: [...kinds] } : {}), ...(after !== undefined ? { after } : {}) },
+        { ...this.scope, limit: this.limit, ...(kinds.length > 0 ? { kinds: [...kinds] } : {}), ...(after !== undefined ? { after } : {}) },
         this.abort.signal,
       );
       if (epoch !== this.epoch) return;
@@ -215,7 +238,8 @@ export class ActivityFeed {
         this.mark = cursorSeq(page.cursor);
       }
       for (const event of page.items) {
-        this.learn(event);
+        if (!this.scope.all_boards || event.kind === "item_deleted") this.learn(event);
+        if (epoch !== this.epoch) return;
         if (this.seqs.has(event.seq) || NOT_ACTIVITY.has(event.kind) || isSubscriberEcho(event)) continue;
         this.seqs.add(event.seq);
         this.items.push(event);
@@ -236,12 +260,21 @@ export class ActivityFeed {
       }
     } catch (error) {
       if (epoch === this.epoch && !this.disposed) {
-        if (after !== undefined && errorCode(error) === "snapshot_required") this.next = undefined;
+        const code = errorCode(error);
+        if (after !== undefined && code === "snapshot_required") {
+          if (this.scope.all_boards) {
+            this.restarting = true;
+            return this.load();
+          }
+          this.next = undefined;
+        }
+        if (this.scope.all_boards && (code === "not_found" || code === "forbidden" || code === "unauthorized" || code === "invalid_request")) this.reset();
         this.error = error;
       }
     } finally {
       if (epoch === this.epoch) {
         this.loading = false;
+        this.restarting = false;
         this.notify();
       }
     }
@@ -249,7 +282,7 @@ export class ActivityFeed {
 
   /** A board-stream event: prepended when it is new activity the filter admits. */
   applyEvent(event: EventEnvelope): void {
-    if (this.disposed) return;
+    if (this.disposed || this.scope.all_boards) return;
     this.learn(event);
     if (!this.loaded) {
       if (this.heldOverflow) return;
@@ -280,23 +313,55 @@ export class ActivityFeed {
     return this.lookups.get(id) === "failed";
   }
 
-  /** Looks up an unknown item (`get_item`); a missing one is marked gone. */
+  /** My Activity needs current references, even when an event includes a card. */
   resolve(id: string, retry = false): void {
     const state = this.lookups.get(id);
     if (this.disposed || this.infos.has(id) || state === "pending" || (state === "failed" && !retry)) return;
-    const generation = this.generation;
     this.lookups.set(id, "pending");
     if (state === "failed") this.notify();
-    void this.rpc("get_item", { item: id }, this.abort.signal).then(
+    if (!this.scope.all_boards) return void this.lookup(id);
+    if (this.queued.push(id) === 1) {
+      const signal = this.abort.signal;
+      queueMicrotask(() => void this.resolveQueue(signal));
+    }
+  }
+
+  private async resolveQueue(signal: AbortSignal): Promise<void> {
+    while (!signal.aborted && this.queued.length) {
+      const refs = this.queued.slice(0, this.resolveRefs ? 100 : 4);
+      if (this.resolveRefs) {
+        const result = await this.rpc("resolve_items", { refs }, signal).catch(() => undefined);
+        if (signal.aborted) return;
+        const items = new Map(result?.items.map(({ ref, item }) => [ref, item] as const));
+        for (const id of refs) {
+          const item = items.get(id);
+          if (item?.id === id && !this.infos.has(id)) {
+            this.infos.set(id, { number: item.number, title: item.title, kind: item.kind, board: item.board_id, slug: item.board_slug, seq: -1 });
+          }
+          if (this.infos.has(id)) this.lookups.delete(id);
+          else this.lookups.set(id, "failed");
+        }
+        this.notify();
+      } else {
+        await Promise.all(refs.map((id) => this.lookup(id)));
+      }
+      if (signal.aborted) return;
+      this.queued.splice(0, refs.length);
+    }
+  }
+
+  private lookup(id: string): Promise<void> {
+    const signal = this.abort.signal;
+    return this.rpc("get_item", { item: id }, signal).then(
       (result) => {
-        if (this.disposed || generation !== this.generation) return;
+        if (signal.aborted) return;
         this.lookups.delete(id);
         const item = result.item;
         this.remember(id, { number: item.number, title: item.title, kind: item.kind, board: item.board_id }, -1);
       },
       (error: unknown) => {
-        if (this.disposed || generation !== this.generation) return;
-        if (isRecord(error) && error.code === "not_found") {
+        if (signal.aborted) return;
+        if (!this.scope.all_boards && isRecord(error) && error.code === "not_found") {
           this.lookups.delete(id);
           this.rememberGone(id, -1);
         } else {

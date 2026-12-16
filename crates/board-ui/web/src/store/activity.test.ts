@@ -226,6 +226,133 @@ describe("ActivityFeed", () => {
   });
 });
 
+describe("My Activity", () => {
+  it("only the current empty page ends loading after a filter change", async () => {
+    const { rpc, calls } = fakeRpc();
+    const feed = new ActivityFeed(rpc, { mine: true });
+    const states: boolean[][] = [];
+    feed.subscribe(() => states.push([feed.loaded, feed.loading, feed.more]));
+    const first = feed.load();
+    const filtered = feed.setFilters([], ["prj_1"]);
+    calls[0]?.resolve(page([], 9));
+    await first;
+    expect(feed.loading).toBe(true);
+    calls[1]?.resolve(page([], 10, "scan-1"));
+    await filtered;
+    expect(states.at(-1)).toEqual([true, false, true]);
+    const older = feed.loadMore();
+    calls[2]?.resolve(page([], 10));
+    await older;
+    expect(states.at(-1)).toEqual([true, false, false]);
+  });
+
+  it("an empty page has a continuation and the next page overlaps the first", async () => {
+    const { rpc, calls } = fakeRpc();
+    const feed = new ActivityFeed(rpc, { mine: true });
+    const query = { all_boards: true, source: "me", limit: 50, boards: ["brd_a", "brd_b"], projects: ["prj_1"], kinds: ["status"] };
+    const first = feed.setFilters(query.boards, query.projects, ["status"]);
+    expect(calls[0]?.params).toStrictEqual(query);
+    calls[0]?.resolve(page([event(8, "item_moved")], 9, "scan-1"));
+    await first;
+    const empty = feed.loadMore();
+    expect(calls[1]?.params).toStrictEqual({ ...query, after: "scan-1" });
+    calls[1]?.resolve(page([], 10, "scan-2"));
+    await empty;
+    expect(feed.more).toBe(true);
+    expect(seqs(feed)).toEqual([8]);
+    const older = feed.loadMore();
+    expect(calls[2]?.params).toStrictEqual({ ...query, after: "scan-2" });
+    calls[2]?.resolve(page([event(8, "item_moved"), { ...event(6, "item_moved"), board: "brd_a" }], 10));
+    await older;
+    expect(seqs(feed)).toEqual([8, 6]);
+    expect(feed.more).toBe(false);
+  });
+
+  it("a filter change supersedes a page, a continuation error and a reference lookup", async () => {
+    const { rpc, calls } = fakeRpc();
+    const feed = new ActivityFeed(rpc, { mine: true, resolveRefs: true });
+    const first = feed.load();
+    expect(calls[0]?.params).toStrictEqual({ all_boards: true, source: "me", limit: 50 });
+    calls[0]?.resolve(page([withCard(8, "item_updated", "tsk_1", 1, "At event time")], 8, "next"));
+    await first;
+    expect(feed.item("tsk_1")).toBeUndefined();
+    feed.resolve("tsk_1");
+    await flush();
+    expect(calls[1]?.method).toBe("resolve_items");
+    const older = feed.loadMore();
+    const filtered = feed.setFilters([], ["prj_1"]);
+    const current = feed.setKinds(["comments"]);
+    expect(calls[4]?.params).toStrictEqual({ all_boards: true, source: "me", limit: 50, projects: ["prj_1"], kinds: ["comments"] });
+    calls[1]?.resolve({ items: [{ ref: "tsk_1", item: { id: "tsk_1", title: "Other selection" } }] });
+    calls[2]?.reject({ code: "snapshot_required" });
+    calls[3]?.resolve(page([event(7, "item_created")], 9, "unused"));
+    await Promise.all([older, filtered]);
+    expect(feed.loading).toBe(true);
+    expect(feed.error).toBeNull();
+    expect(feed.items).toEqual([]);
+    expect(feed.next).toBeUndefined();
+    expect(feed.item("tsk_1")).toBeUndefined();
+    expect(calls).toHaveLength(5);
+    calls[4]?.resolve(page([event(5, "comment_added")], 10));
+    await current;
+    feed.applyEvent({ ...event(11, "comment_added"), actor: "agt_b" });
+    expect(seqs(feed)).toEqual([5]);
+  });
+
+  it("a continuation expires and the first page also requires a snapshot", async () => {
+    const { rpc, calls } = fakeRpc();
+    const feed = new ActivityFeed(rpc, { mine: true });
+    const first = feed.setFilters(["brd_b"], [], ["comments"]);
+    calls[0]?.resolve(page([event(9, "comment_added")], 9, "expired"));
+    await first;
+    const older = feed.loadMore();
+    calls[1]?.reject({ code: "snapshot_required" });
+    await flush();
+    expect(calls[2]?.params).toStrictEqual({ all_boards: true, source: "me", limit: 50, boards: ["brd_b"], kinds: ["comments"] });
+    expect(feed.items).toEqual([]);
+    expect(feed.more).toBe(false);
+    expect(feed.loading).toBe(true);
+    expect(feed.restarting).toBe(true);
+    calls[2]?.reject({ code: "snapshot_required" });
+    await older;
+    expect(calls).toHaveLength(3);
+    expect(feed.restarting).toBe(false);
+    expect(feed.error).toEqual({ code: "snapshot_required" });
+    const retry = feed.retry();
+    expect(calls[3]?.params).toStrictEqual(calls[0]?.params);
+    calls[3]?.resolve(page([event(2, "comment_added")], 2));
+    await retry;
+    expect(seqs(feed)).toEqual([2]);
+  });
+
+  it("a lookup omits an item and a selected board becomes unreadable", async () => {
+    const { rpc, calls } = fakeRpc();
+    const feed = new ActivityFeed(rpc, { mine: true, resolveRefs: true });
+    const first = feed.setFilters(["brd_b"], []);
+    calls[0]?.resolve(page([event(8, "comment_added"), event(7, "comment_added", "tsk_2")], 8, "next"));
+    await first;
+    feed.resolve("tsk_1");
+    feed.resolve("tsk_2");
+    await flush();
+    expect(calls[1]?.params).toEqual({ refs: ["tsk_1", "tsk_2"] });
+    const item = { id: "tsk_1", number: 7, board_id: "brd_c", board_slug: "new", title: "Moved", kind: "task" };
+    calls[1]?.resolve({ items: [{ ref: item.id, item }], cursor: `${store}.9.t` });
+    await flush();
+    expect(feed.item("tsk_1")).toMatchObject({ board: "brd_c", slug: "new", number: 7, title: "Moved" });
+    expect(feed.item("tsk_2")).toBeUndefined();
+    const older = feed.loadMore();
+    calls[2]?.reject({ code: "not_found" });
+    await older;
+    expect(feed.items).toEqual([]);
+    expect(feed.item("tsk_1")).toBeUndefined();
+    expect(feed.more).toBe(false);
+    const retry = feed.retry();
+    expect(calls[3]?.params).toStrictEqual({ all_boards: true, source: "me", boards: ["brd_b"], limit: 50 });
+    calls[3]?.resolve(page([], 11));
+    await retry;
+  });
+});
+
 describe("ActivityFeed bookkeeping", () => {
   it("leaves counters out of pages too", async () => {
     const { rpc, calls } = fakeRpc();
