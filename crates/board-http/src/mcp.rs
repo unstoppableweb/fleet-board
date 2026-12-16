@@ -2343,6 +2343,25 @@ pub async fn recheck<T>(
     result
 }
 
+impl HttpBackend {
+    /// Registers the watch of a hosted stream that reads the inbox, once,
+    /// before the stream's first inbox read. A failed registration leaves
+    /// the cell empty, so the next read tries again.
+    async fn ensure_stream_watch(&self) -> Result<(), ApiError> {
+        let actor = self.auth.actor();
+        let by = release_deadline();
+        let watch = self
+            .calls
+            .stream_watch
+            .get_or_try_init(|| super::watch_hosted(&self.board, &actor, false, None));
+        match tokio::time::timeout_at(by, watch).await {
+            Ok(Ok(_)) if tokio::time::Instant::now() < by => Ok(()),
+            Ok(Err(_)) => Err(ApiError::unavailable("the stream could not start", true)),
+            _ => Err(ApiError::unavailable("the read ran out of time", true)),
+        }
+    }
+}
+
 impl Backend for HttpBackend {
     fn manifest(&self) -> &Manifest {
         &self.manifest
@@ -2372,18 +2391,9 @@ impl Backend for HttpBackend {
     ) -> Result<Vec<MessageSummary>, ApiError> {
         let actor = self.auth.actor();
         if self.hosted_stream {
-            // The stream's watch comes before its first scoping read.
-            let by = release_deadline();
-            let watch = self
-                .calls
-                .stream_watch
-                .get_or_try_init(|| super::watch_hosted(&self.board, &actor, false, None));
-            match tokio::time::timeout_at(by, watch).await {
-                Ok(Ok(_)) if tokio::time::Instant::now() < by => {}
-                Ok(Err(_)) => {
-                    return Err(ApiError::unavailable("the stream could not start", true));
-                }
-                _ => return Err(ApiError::unavailable("the read ran out of time", true)),
+            self.ensure_stream_watch().await?;
+            if let Some(hold) = &self.hold {
+                hold.at_stream_scope().await;
             }
         }
         let scope = self.board.scope_inbox_summaries(&actor, messages);
@@ -2425,6 +2435,14 @@ impl Backend for HttpBackend {
                 on_behalf_of: None,
             },
         };
+        if self.hosted_stream && matches!(request.body, RequestBody::ListInbox(_)) {
+            // The head read of a live inbox stream scopes its result: the
+            // stream's watch comes first.
+            Box::pin(self.ensure_stream_watch()).await?;
+            if let Some(hold) = &self.hold {
+                hold.at_inbox_head_read().await;
+            }
+        }
         if self.hosted && !self.hosted_stream {
             let identity = super::Identity(Some(self.auth.clone()));
             let dispatch = Box::pin(super::dispatch_checked(

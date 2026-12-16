@@ -4416,6 +4416,23 @@ impl Store for SqliteStore {
         &self,
         scope: board_store::VisibilityScope,
     ) -> Result<Arc<board_store::ReadWatch>> {
+        #[cfg(feature = "test-support")]
+        if matches!(
+            &scope,
+            board_store::VisibilityScope::Hosted {
+                boards,
+                items: board_store::ItemVisibility::AllItemMoves,
+                ..
+            } if boards.is_empty()
+        ) {
+            use std::sync::atomic::Ordering::SeqCst;
+            self.move_watch.calls.fetch_add(1, SeqCst);
+            if self.move_watch.fail.swap(false, SeqCst) {
+                return Err(StoreError::Unavailable(
+                    "the watch registration fails (test)".to_owned(),
+                ));
+            }
+        }
         let mut watches = self.read_watches.lock().await;
         watches.0.retain(|(_, watch)| watch.strong_count() > 0);
         let watch = Arc::new(board_store::ReadWatch::default());
