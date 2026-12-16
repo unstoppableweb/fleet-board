@@ -126,7 +126,6 @@
   flex-direction: column;
   gap: var(--space-group);
   padding-left: var(--space-group);
-  border-left: 1px solid var(--line-primary);
   min-width: 0;
 }
 
@@ -170,9 +169,6 @@
     max-height: none;
     overflow: visible;
     padding: var(--space-item) 0;
-    border-left: 0;
-    border-top: 1px solid var(--line-primary);
-    border-bottom: 1px solid var(--line-primary);
     margin-bottom: var(--space-group);
   }
 
