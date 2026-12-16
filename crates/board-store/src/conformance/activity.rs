@@ -326,6 +326,7 @@ pub async fn owner_activity_refresh_contract(store: Arc<dyn Store>) -> CaseResul
                 scope: ActivityScope::Item(item.id),
                 kinds: Vec::new(),
                 since: None,
+                filters: board_core::ActivityFilters::default(),
             },
             PageRequest::first(),
         )

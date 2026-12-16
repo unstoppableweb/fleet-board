@@ -54,10 +54,11 @@ pub use conflict::ConflictReason;
 pub use cursor::{Cursor, EventTag, Seq};
 pub use error::CoreError;
 pub use event::{
-    ActivityKind, ActivityQuery, ActivityScope, ActivitySince, DescriptionRevision, Event,
-    EventBody, EventKind, EventVia, HandOffReason, ItemBoardPosition, ItemChange, ItemSnapshot,
-    LabelSnapshot, MAX_CLIENT_SESSION_BYTES, MoveReason, RelationChangeReason, ReleaseDetail,
-    StatusSnapshot, Surface, WaitingSnapshot, is_valid_client_session, parse_client_session,
+    ActivityFilters, ActivityKind, ActivityQuery, ActivityScope, ActivitySince,
+    DescriptionRevision, Event, EventBody, EventKind, EventVia, HandOffReason, ItemBoardPosition,
+    ItemChange, ItemSnapshot, LabelSnapshot, MAX_CLIENT_SESSION_BYTES, MoveReason,
+    RelationChangeReason, ReleaseDetail, StatusSnapshot, Surface, WaitingSnapshot,
+    is_valid_client_session, parse_client_session,
 };
 pub use field::{
     FieldFilter, FieldKey, FieldValue, FieldValueChange, ItemFields, LinkFilter,

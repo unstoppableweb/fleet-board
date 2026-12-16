@@ -465,6 +465,7 @@ pub(in crate::store) fn activity(
     let member = scan.as_ref().map(|s| s.member);
     if let Some(member) = member {
         match query.scope {
+            ActivityScope::AllBoards => {}
             ActivityScope::Board(board) => crate::store::ops::require_member(c, board, member)
                 .map_err(|error| match error {
                     StoreError::Conflict(board_core::ConflictReason::NotAMember { .. }) => {
@@ -480,8 +481,10 @@ pub(in crate::store) fn activity(
             }
         }
     }
-    query.kinds.sort_unstable_by_key(|kind| *kind as u8);
-    query.kinds.dedup();
+    query.normalize(request).map_err(invalid)?;
+    if query.filters != board_core::ActivityFilters::default() {
+        return Err(StoreError::Invalid("unsupported activity filters".into()));
+    }
     let key = format!("activity {query:?}");
     let request = &match &scan {
         Some(scan) => scan.scans.resolve(scan.member, &key, request)?,
@@ -591,6 +594,9 @@ fn activity_query(
         Ok(())
     };
     match *scope {
+        ActivityScope::AllBoards => {
+            return Err(StoreError::Invalid("unsupported activity scope".into()));
+        }
         ActivityScope::Board(board) => {
             // Item events, and the board events that record who may do
             // what (membership, roles) and the board's own settings.

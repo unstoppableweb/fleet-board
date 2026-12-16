@@ -4231,6 +4231,7 @@ impl Board {
                     scope,
                     kinds: params.kinds.unwrap_or_default(),
                     since: params.since,
+                    filters: board_core::ActivityFilters::default(),
                 };
                 let events = if let Some(member) = member {
                     self.store.activity_for_member(query, page, member).await

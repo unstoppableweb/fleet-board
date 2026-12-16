@@ -182,6 +182,7 @@ pub async fn dependencies_contract(store: Arc<dyn Store>) -> CaseResult {
                 scope: ActivityScope::Item(dependent.id),
                 kinds: vec![ActivityKind::Deps],
                 since: None,
+                filters: board_core::ActivityFilters::default(),
             },
             PageRequest::first(),
         )
@@ -554,6 +555,7 @@ async fn cross_board_recounts(
                 scope: ActivityScope::Item(blocker.id),
                 kinds: vec![ActivityKind::Deps],
                 since: None,
+                filters: board_core::ActivityFilters::default(),
             },
             PageRequest::first(),
         )

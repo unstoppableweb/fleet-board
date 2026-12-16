@@ -138,6 +138,7 @@ fn query(
         scope,
         kinds,
         since,
+        filters: board_core::ActivityFilters::default(),
     }
 }
 

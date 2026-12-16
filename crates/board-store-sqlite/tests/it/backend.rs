@@ -7271,6 +7271,7 @@ async fn hosted_event_reads_require_a_budget_without_client_opt_in() -> TestResu
                     scope: board_core::ActivityScope::Board(board),
                     kinds: Vec::new(),
                     since: None,
+                    filters: board_core::ActivityFilters::default(),
                 },
                 PageRequest::first(),
                 member
@@ -10964,6 +10965,7 @@ async fn v7_history_migration_backfills_historical_project_activity() -> TestRes
                 scope: board_core::ActivityScope::Project(project_a),
                 kinds: Vec::new(),
                 since: None,
+                filters: board_core::ActivityFilters::default(),
             },
             board_core::PageRequest::first(),
         )
@@ -10974,6 +10976,7 @@ async fn v7_history_migration_backfills_historical_project_activity() -> TestRes
                 scope: board_core::ActivityScope::Project(project_b),
                 kinds: Vec::new(),
                 since: None,
+                filters: board_core::ActivityFilters::default(),
             },
             board_core::PageRequest::first(),
         )

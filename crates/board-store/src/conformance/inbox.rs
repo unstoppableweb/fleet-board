@@ -2060,6 +2060,7 @@ pub async fn inbox_notifications_contract(store: Arc<dyn Store>) -> CaseResult {
                 scope: ActivityScope::Item(level_task.id),
                 kinds: vec![ActivityKind::Subscribers],
                 since: None,
+                filters: board_core::ActivityFilters::default(),
             },
             PageRequest::first(),
         )

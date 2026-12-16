@@ -2060,6 +2060,7 @@ pub(crate) fn activity(
     let member = access.map(|(member, _, _)| member);
     if let Some(member) = member {
         match query.scope {
+            ActivityScope::AllBoards => {}
             ActivityScope::Board(board) => {
                 if !db::is_board_member(conn, board, member)? {
                     return Err(StoreError::NotFound { what: "board" });
@@ -2073,8 +2074,10 @@ pub(crate) fn activity(
             }
         }
     }
-    query.kinds.sort_unstable_by_key(|kind| *kind as u8);
-    query.kinds.dedup();
+    query.normalize(request).map_err(db::invalid)?;
+    if query.filters != board_core::ActivityFilters::default() {
+        return Err(StoreError::Invalid("unsupported activity filters".into()));
+    }
     let scoped =
         access.map(|(member, _, scans)| (scans, Scope::Activity(member, query.clone()), timeline));
     let private = scoped
@@ -2217,6 +2220,9 @@ fn activity_sql(
         values.push(fetch_limit.into());
     };
     match &query.scope {
+        ActivityScope::AllBoards => {
+            return Err(StoreError::Invalid("unsupported activity scope".into()));
+        }
         ActivityScope::Board(board) => {
             // Item events, plus the board events that record who may do
             // what (membership, roles) and the board's own settings.

@@ -897,6 +897,7 @@ async fn member_scoped_reads(store: &Arc<dyn Store>) -> CaseResult {
                     scope: board_core::ActivityScope::Item(item.id),
                     kinds: Vec::new(),
                     since: None,
+                    filters: board_core::ActivityFilters::default(),
                 },
                 PageRequest::first(),
                 member,
@@ -1070,6 +1071,7 @@ async fn scoped_event_pages(
                 scope: board_core::ActivityScope::Item(item),
                 kinds: Vec::new(),
                 since: None,
+                filters: board_core::ActivityFilters::default(),
             },
             PageRequest {
                 limit: 1,

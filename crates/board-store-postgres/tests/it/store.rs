@@ -1166,6 +1166,7 @@ mod comments {
             scope,
             kinds: Vec::new(),
             since: None,
+            filters: board_core::ActivityFilters::default(),
         }
     }
 
