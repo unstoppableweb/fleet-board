@@ -126,6 +126,7 @@ On a hosted server, `board_inbox_list`, `board_inbox_read`, `board_inbox_after` 
 - `board_inbox_wait` blocks until a matching message is unread or arrives: filters `topic`, `board`, `from`, `about`, and `after` (an inbox cursor: wait only for newer messages). It returns `{matched: true, message, cursor}`.
 - `board_task_wait` blocks until a task reaches a named `status` or any status in a `category` (at once if it already has). It returns `{matched: true, item, cursor}`, or `{matched: false, reason: "item_deleted"}`. A timeout is `{matched: false, reason: "timeout"}`; when the wait had to skip events and take a new snapshot (its event stream reset, its cursor left the retained log, or it reconnected), it also carries `may_have_missed: true`, because the task may have reached and left the status meanwhile. Check the task before you rely on a flagged timeout.
 - Both take `timeout_secs` (default 50, at most 300). A timeout is a **normal result**, `{matched: false, reason: "timeout"}`, not an error: call again to keep waiting, passing the last `cursor` as `after` for the inbox.
+- If a concurrent delete causes a wait to return retryable `unavailable` ("a delete committed while the reply was prepared"), send the same wait again.
 - At most 8 waits may be open at once per server; more are `rate_limited`.
 - A wait ends when your client cancels the call. It stores nothing, so there is nothing to clean up.
 
