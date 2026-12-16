@@ -1761,7 +1761,7 @@ impl Board {
             let mut note = board_store::commit_note::CommitNote::default();
             let result = async {
                 if let Some(service) = &attachments {
-                    service.check_blob_root_owner().await?;
+                    service.check_blob_root_owner(what == "attachment").await?;
                 }
                 let (written, own) =
                     board_store::commit_note::scope(board_store::write_scope::resume(scope, write))
