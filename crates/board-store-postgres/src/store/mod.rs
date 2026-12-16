@@ -4,6 +4,7 @@
 mod client;
 mod db;
 mod hosted;
+mod inbox;
 mod ops;
 mod store_impl;
 #[doc(hidden)]
@@ -62,6 +63,7 @@ const STALL_GRACE: Duration = Duration::from_millis(250);
 struct Outcome {
     value: serde_json::Value,
     events: Vec<Arc<Event>>,
+    inbox_events: Vec<Arc<board_core::InboxEvent>>,
     cursor: Cursor,
     inbox_cursor: Option<Cursor>,
     replayed: bool,
@@ -257,6 +259,7 @@ impl PgStore {
         let (inbox_feed, _) = broadcast::channel(board_store::EVENT_FEED_CAPACITY);
         let (sender, mut receiver) = mpsc::channel::<Job>(1024);
         let publisher = feed.clone();
+        let private_publisher = inbox_feed.clone();
         let reconnect = Arc::clone(&connect);
         let writer = thread::Builder::new()
             .name("board-postgres-writer".into())
@@ -298,6 +301,9 @@ impl PgStore {
                     if let Ok(outcome) = &result {
                         for event in &outcome.events {
                             let _ = publisher.send(Arc::clone(event));
+                        }
+                        for event in &outcome.inbox_events {
+                            let _ = private_publisher.send(Arc::clone(event));
                         }
                     }
                     let _ = job.reply.send(result);

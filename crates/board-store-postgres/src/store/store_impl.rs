@@ -35,7 +35,7 @@ use board_store::write_scope;
 use super::{
     PgStore, Result,
     db::{self, deferred},
-    hosted,
+    hosted, inbox,
     ops::{self, agents, items, labels, members},
 };
 
@@ -43,7 +43,6 @@ use super::{
 impl Store for PgStore {
     #[rustfmt::skip]    fn store_id(&self) -> StoreId { self.store_id }
     #[rustfmt::skip]    fn feed(&self) -> EventFeed { EventFeed::new(self.feed.subscribe()) }
-    /// Empty until the inbox is in this backend.
     #[rustfmt::skip]    fn inbox_feed(&self) -> InboxFeed { InboxFeed::new(self.inbox_feed.subscribe()) }
     #[rustfmt::skip]    async fn head(&self) -> Result<Cursor> { self.read(db::head).await }
     async fn check_cursor(&self, cursor: &Cursor) -> Result<()> {
@@ -555,14 +554,26 @@ impl Store for PgStore {
     #[rustfmt::skip]    async fn delivery_probe_failed(&self, _agent: AgentId, _channel: &str, _failure: board_core::DeliveryFailure, _now: Timestamp) -> Result<()> { Err(deferred("delivery_probe_failed")) }
     #[rustfmt::skip]    async fn inbox_hook(&self, _agent: AgentId, _session: &str, _limit: u32) -> Result<HookMessages> { Err(deferred("inbox_hook")) }
     #[rustfmt::skip]    async fn ack_inbox_hook(&self, _ctx: &WriteCtx, _session: String, _through: board_core::Seq) -> Result<Written<board_core::Seq>> { Err(deferred("ack_inbox_hook")) }
-    #[rustfmt::skip]    async fn inbox_head(&self, _agent: AgentId) -> Result<Cursor> { Err(deferred("inbox_head")) }
+    async fn inbox_head(&self, agent: AgentId) -> Result<Cursor> {
+        self.read(move |conn, store| inbox::head(conn, store, agent))
+            .await
+    }
     #[rustfmt::skip]    async fn send_message(&self, _ctx: &WriteCtx, _message: SendMessage) -> Result<Written<MessageSent>> { Err(deferred("send_message")) }
     #[rustfmt::skip]    async fn list_inbox(&self, _agent: AgentId, _filter: InboxFilter, _page: PageRequest) -> Result<InboxPage> { Err(deferred("list_inbox")) }
     #[rustfmt::skip]    async fn read_messages(&self, _ctx: &WriteCtx, _ids: Vec<board_core::MessageId>) -> Result<Written<Vec<board_core::Message>>> { Err(deferred("read_messages")) }
     #[rustfmt::skip]    async fn mark_read(&self, _ctx: &WriteCtx, _ids: Option<Vec<board_core::MessageId>>) -> Result<Written<Vec<board_core::MessageId>>> { Err(deferred("mark_read")) }
     #[rustfmt::skip]    async fn unread_count(&self, _agent: AgentId) -> Result<u64> { Err(deferred("unread_count")) }
     #[rustfmt::skip]    async fn inbox_counts(&self, _agent: AgentId) -> Result<InboxCounts> { Err(deferred("inbox_counts")) }
-    #[rustfmt::skip]    async fn inbox_after(&self, _agent: AgentId, _cursor: &Cursor, _limit: u32) -> Result<Vec<Arc<board_core::InboxEvent>>> { Err(deferred("inbox_after")) }
+    async fn inbox_after(
+        &self,
+        agent: AgentId,
+        cursor: &Cursor,
+        limit: u32,
+    ) -> Result<Vec<Arc<board_core::InboxEvent>>> {
+        let cursor = *cursor;
+        self.read(move |conn, store| inbox::after(conn, store, agent, cursor, limit))
+            .await
+    }
     #[rustfmt::skip]    async fn repoint_fleet_channel(&self, _ctx: &WriteCtx, _agent: AgentId, _channel: String, _session: String) -> Result<Written<Agent>> { Err(deferred("repoint_fleet_channel")) }
     #[rustfmt::skip]    async fn accept_fleet_repoint(&self, _agent: AgentId, _channel: String, _pending_session: String, _now: Timestamp) -> Result<bool> { Err(deferred("accept_fleet_repoint")) }
     #[rustfmt::skip]    async fn refuse_fleet_repoint(&self, _agent: AgentId, _channel: String, _pending_session: String, _reason: board_core::RepointRefusedReason, _now: Timestamp) -> Result<bool> { Err(deferred("refuse_fleet_repoint")) }
@@ -640,6 +651,7 @@ fn touch_once(
     Ok(super::Outcome {
         value: serde_json::Value::Null,
         events: Vec::new(),
+        inbox_events: Vec::new(),
         cursor,
         inbox_cursor: None,
         replayed: false,

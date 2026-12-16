@@ -358,6 +358,7 @@ pub(super) fn write_once<T: Serialize>(
             hosted::replay(&mut c, member, ctx, scope)?.map(|stored| Outcome {
                 value: stored.value,
                 events: Vec::new(),
+                inbox_events: Vec::new(),
                 cursor: stored.cursor,
                 inbox_cursor: stored.inbox_cursor,
                 replayed: true,
@@ -376,6 +377,7 @@ pub(super) fn write_once<T: Serialize>(
             ctx,
             now_at_write,
             events: Vec::new(),
+            inbox_events: Vec::new(),
             admin_grants_only,
             checked_boards: Vec::new(),
         };
@@ -386,6 +388,15 @@ pub(super) fn write_once<T: Serialize>(
         let mut value = serde_json::to_value(value?).map_err(json_error)?;
         board_core::strip_agent_presence(&mut value);
         let cursor = head(&mut m.c, store_id)?;
+        let inbox_cursor = m
+            .inbox_events
+            .iter()
+            .rfind(|event| Some(event.recipient) == ctx.actor.id())
+            .map(|event| Cursor {
+                store_id,
+                seq: event.seq,
+                tag: event.tag,
+            });
         if let Some(idem) = &ctx.idempotency {
             let agent = ctx.actor.id().ok_or(StoreError::Unauthorized)?;
             let stored = match proof {
@@ -398,10 +409,11 @@ pub(super) fn write_once<T: Serialize>(
             let params: Params<'_> = &[
                 &agent.to_string(), &idem.key.as_str(), &idem.method,
                 &idem.fingerprint.to_string(), &stored, &cursor.to_string(), &ctx.now.0,
+                &inbox_cursor.map(|private| private.to_string()),
             ];
             m.c.exec(
-                "INSERT INTO @.idempotency(agent,key,method,fingerprint,result,cursor,created_at) \
-                 VALUES($1,$2,$3,$4,$5,$6,$7)",
+                "INSERT INTO @.idempotency(agent,key,method,fingerprint,result,cursor,created_at,\
+                 inbox_cursor) VALUES($1,$2,$3,$4,$5,$6,$7,$8)",
                 params,
             )?;
         }
@@ -411,8 +423,9 @@ pub(super) fn write_once<T: Serialize>(
         Outcome {
             value,
             events: m.events,
+            inbox_events: m.inbox_events,
             cursor,
-            inbox_cursor: None,
+            inbox_cursor,
             replayed: false,
         }
     };
@@ -485,6 +498,7 @@ fn replay(c: &mut Conn<'_, '_>, ctx: &WriteCtx) -> Result<Option<Outcome>> {
     Ok(Some(Outcome {
         value,
         events: Vec::new(),
+        inbox_events: Vec::new(),
         cursor: col::<&str>(&row, 3)?.parse().map_err(invalid)?,
         inbox_cursor: col::<Option<&str>>(&row, 4)?
             .map(|cursor| cursor.parse().map_err(invalid))
@@ -502,6 +516,7 @@ pub(crate) struct Mutation<'a, 'c> {
     /// `ctx.now`.
     pub(crate) now_at_write: Timestamp,
     pub(crate) events: Vec<Arc<Event>>,
+    pub(crate) inbox_events: Vec<Arc<board_core::InboxEvent>>,
     /// Board grants checked by the operation, with `true` for admin checks.
     pub(crate) admin_grants_only: bool,
     pub(crate) checked_boards: Vec<(BoardId, bool)>,
