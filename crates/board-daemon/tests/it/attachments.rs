@@ -58,6 +58,15 @@ impl Gate {
     }
 }
 
+/// Releases a gate when dropped, also when a test returns early.
+struct ReleaseGate<'a>(&'a Gate);
+
+impl Drop for ReleaseGate<'_> {
+    fn drop(&mut self) {
+        self.0.release.notify_one();
+    }
+}
+
 #[derive(Default)]
 struct BeforePublish(Mutex<Option<Box<dyn FnOnce() + Send>>>);
 
@@ -4389,6 +4398,330 @@ async fn a_delete_dropped_after_its_commit_still_erases_the_file() -> TestResult
             );
             sleep(Duration::from_millis(20)).await;
         }
+    }
+    Ok(())
+}
+
+/// Runs one statement on the daemon's database while a delete waits.
+async fn rewrite_delete_ledger(
+    home: &TempDir,
+    sql: String,
+    parameter: Option<String>,
+) -> TestResult {
+    let path = home.path().join("board.db");
+    let changed = tokio::task::spawn_blocking(move || {
+        let connection = rusqlite::Connection::open(path)?;
+        connection.busy_timeout(Duration::from_secs(10))?;
+        match parameter {
+            None => connection.execute(&sql, []),
+            Some(value) => connection.execute(&sql, [value]),
+        }
+    })
+    .await??;
+    assert_eq!(changed, 1);
+    Ok(())
+}
+
+/// Checks a read-first answer after a finished erase.
+async fn assert_read_first_after_erase(
+    result: Result<Value, ApiError>,
+    local: &LocalBlobStore,
+    board: &Board,
+    file: &[u8],
+) -> TestResult {
+    let error = result.err().ok_or("the answer is not read-first")?;
+    assert_eq!(error.code, ErrorCode::Unavailable);
+    assert!(!error.retryable);
+    assert_eq!(
+        error.details.ok_or("read-first details missing")?["read_first"],
+        true
+    );
+    assert!(!holds_file(local, file).await?);
+    assert_eq!(
+        board.store().pending_blob_erasures().await?,
+        Vec::<String>::new()
+    );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_keyed_delete_answers_only_its_own_ledger_row() -> TestResult {
+    let fingerprint = format!(
+        "UPDATE idempotency SET fingerprint='{}' WHERE key='own-row'",
+        "0".repeat(64)
+    );
+    for (sql, other_cursor) in [
+        (
+            "UPDATE idempotency SET cursor=?1 WHERE key='own-row'".to_owned(),
+            true,
+        ),
+        (
+            "UPDATE idempotency SET created_at=created_at-1 WHERE key='own-row'".to_owned(),
+            false,
+        ),
+        (
+            "UPDATE idempotency SET created_at=created_at+60000 WHERE key='own-row'".to_owned(),
+            false,
+        ),
+        (fingerprint.clone(), false),
+        (
+            "DELETE FROM idempotency WHERE key='own-row'".to_owned(),
+            false,
+        ),
+    ] {
+        Box::pin(delete_against_a_replaced_row(sql, other_cursor, true)).await?;
+    }
+    Box::pin(delete_against_a_replaced_row(fingerprint, false, false)).await
+}
+
+/// Rewrites the ledger row of a keyed attachment delete while its erase
+/// waits. With `replay`, the delete is a keyed replay after a failed erase.
+async fn delete_against_a_replaced_row(
+    sql: String,
+    other_cursor: bool,
+    replay: bool,
+) -> TestResult {
+    const FILE: &[u8] = b"file with a replaced ledger row";
+    let temp = tempfile::tempdir()?;
+    let local = Arc::new(LocalBlobStore::open(temp.path().join("attachments")).await?);
+    let gate = Arc::new(Gate::default());
+    let armed = Arc::new(AtomicBool::new(false));
+    let controlled = ControlledBlobStore {
+        delete_gate: Some(Arc::clone(&gate)),
+        delete_once: Some(Arc::clone(&armed)),
+        ..ControlledBlobStore::plain(Arc::clone(&local))
+    };
+    let failing = Arc::clone(&controlled.failing_deletes);
+    let (home, board, actor, item) = Box::pin(setup(Arc::new(controlled))).await?;
+    let comment = erase_case_comment(&board, &actor, item).await?;
+    let file = erase_case_upload(&board, &actor, item, &comment, FILE).await?;
+    let request = json!({
+        "method":"delete_attachment", "params":{"attachment":file.attachment.id},
+        "meta":{"idempotency_key":"own-row"}
+    });
+    if replay {
+        failing.store(1, Ordering::Release);
+        let error = dispatch(&board, &actor, request.clone())
+            .await
+            .err()
+            .ok_or("the first erase did not fail")?;
+        assert_eq!(error.code, ErrorCode::Unavailable);
+        assert!(error.retryable);
+    }
+    let release = ReleaseGate(&gate);
+    armed.store(true, Ordering::Release);
+    let pending = tokio::spawn({
+        let (board, actor) = (Arc::clone(&board), actor.clone());
+        async move { dispatch(&board, &actor, request).await }
+    });
+    timeout(Duration::from_secs(10), gate.entered.notified()).await?;
+    let cursor = if other_cursor {
+        let later = dispatch(
+            &board,
+            &actor,
+            json!({"method":"add_comment","params":{"item":item,"body":"A later write"}}),
+        )
+        .await?;
+        Some(later["cursor"].as_str().ok_or("cursor missing")?.to_owned())
+    } else {
+        None
+    };
+    rewrite_delete_ledger(&home, sql, cursor).await?;
+    drop(release);
+    let result = timeout(Duration::from_secs(10), pending).await??;
+    assert_read_first_after_erase(result, &local, &board, FILE).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_concurrent_keyed_delete_answers_the_row_that_won() -> TestResult {
+    const FILE: &[u8] = b"file for two concurrent deletes";
+    let temp = tempfile::tempdir()?;
+    let local = Arc::new(LocalBlobStore::open(temp.path().join("attachments")).await?);
+    let gate = Arc::new(Gate::default());
+    let armed = Arc::new(AtomicBool::new(false));
+    let controlled = ControlledBlobStore {
+        marker_gate: Some((Arc::clone(&gate), Arc::clone(&armed))),
+        ..ControlledBlobStore::plain(Arc::clone(&local))
+    };
+    let (_home, board, actor, item) = Box::pin(setup(Arc::new(controlled))).await?;
+    let comment = erase_case_comment(&board, &actor, item).await?;
+    let file = erase_case_upload(&board, &actor, item, &comment, FILE).await?;
+    let request = json!({
+        "method":"delete_attachment", "params":{"attachment":file.attachment.id},
+        "meta":{"idempotency_key":"winning-delete"}
+    });
+    let release = ReleaseGate(&gate);
+    armed.store(true, Ordering::Release);
+    let first = tokio::spawn({
+        let (board, actor, request) = (Arc::clone(&board), actor.clone(), request.clone());
+        async move { dispatch(&board, &actor, request).await }
+    });
+    timeout(Duration::from_secs(10), gate.entered.notified()).await?;
+    // The winner writes its row at a later time than the first request's.
+    let entered_at = Timestamp::now();
+    timeout(Duration::from_secs(10), async {
+        while Timestamp::now() <= entered_at {
+            sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await?;
+    let winner = dispatch(&board, &actor, request).await?;
+    assert_eq!(winner["replayed"], false);
+    drop(release);
+    let replay = timeout(Duration::from_secs(10), first).await???;
+    assert_eq!(replay["replayed"], true);
+    assert_eq!(replay["cursor"], winner["cursor"]);
+    assert_eq!(replay["attachment"], winner["attachment"]);
+    assert!(!holds_file(&local, FILE).await?);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn keyed_parent_deletes_read_the_ledger_after_the_erase() -> TestResult {
+    for method in ["delete_comment", "delete_item", "delete_board"] {
+        for replay in [false, true] {
+            Box::pin(keyed_parent_delete_reads_the_ledger(method, replay)).await?;
+        }
+    }
+    Ok(())
+}
+
+/// Rewrites the result in the ledger row of a keyed parent delete between
+/// its commit and its erase. With `replay`, another request with the key
+/// commits first and this one is a writer replay.
+async fn keyed_parent_delete_reads_the_ledger(method: &str, replay: bool) -> TestResult {
+    const FILE: &[u8] = b"file whose parent delete reads its result again";
+    let temp = tempfile::tempdir()?;
+    let local = Arc::new(LocalBlobStore::open(temp.path().join("attachments")).await?);
+    let marker = Arc::new(Gate::default());
+    let marker_armed = Arc::new(AtomicBool::new(false));
+    let commit = Arc::new(Gate::default());
+    let commit_armed = Arc::new(AtomicBool::new(false));
+    let controlled = ControlledBlobStore {
+        marker_gate: Some((Arc::clone(&marker), Arc::clone(&marker_armed))),
+        ..ControlledBlobStore::plain(Arc::clone(&local))
+    };
+    let hook = armed_hook(&commit, &commit_armed);
+    let (home, board, actor, item) =
+        Box::pin(setup_with(Arc::new(controlled), None, Some(hook))).await?;
+    let comment = erase_case_comment(&board, &actor, item).await?;
+    let file = erase_case_upload(&board, &actor, item, &comment, FILE).await?;
+    let params = match method {
+        "delete_comment" => json!({"comment":comment}),
+        "delete_item" => json!({"item":item}),
+        _ => json!({"board":file.attachment.board_id}),
+    };
+    let request =
+        json!({"method":method,"params":params,"meta":{"idempotency_key":"parent-erase"}});
+    let release_marker = ReleaseGate(&marker);
+    let release_commit = ReleaseGate(&commit);
+    marker_armed.store(replay, Ordering::Release);
+    commit_armed.store(!replay, Ordering::Release);
+    let pending = tokio::spawn({
+        let (board, actor, request) = (Arc::clone(&board), actor.clone(), request.clone());
+        async move { dispatch(&board, &actor, request).await }
+    });
+    if replay {
+        timeout(Duration::from_secs(10), marker.entered.notified()).await?;
+        let winner = dispatch(&board, &actor, request).await?;
+        assert_eq!(winner["replayed"], false);
+        commit_armed.store(true, Ordering::Release);
+    }
+    drop(release_marker);
+    timeout(Duration::from_secs(10), commit.entered.notified()).await?;
+    let (result, field) = if method == "delete_comment" {
+        ("json_set(result,'$.comment_count',7)", "comment_count")
+    } else {
+        ("'7'", "deleted")
+    };
+    let sql = format!("UPDATE idempotency SET result={result} WHERE key='parent-erase'");
+    rewrite_delete_ledger(&home, sql, None).await?;
+    drop(release_commit);
+    let answer = timeout(Duration::from_secs(10), pending).await???;
+    assert_eq!(answer["replayed"], replay, "{method}");
+    assert_eq!(answer[field], 7, "{method}");
+    assert!(!holds_file(&local, FILE).await?);
+    Ok(())
+}
+
+/// A keyed attachment delete that misses the ledger, waits while another
+/// request with the key commits, and then replays from the writer.
+/// `gate` changes how the store reads the ledger afterwards. With
+/// `replace`, another fingerprint replaces the row before the second read.
+async fn writer_replay_case(
+    file: &'static [u8],
+    key: &str,
+    gate: impl FnOnce(super::retry::GateStore) -> super::retry::GateStore,
+    replace: bool,
+) -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let local = Arc::new(LocalBlobStore::open(temp.path().join("attachments")).await?);
+    let controlled = ControlledBlobStore::plain(Arc::clone(&local));
+    let failing = Arc::clone(&controlled.failing_deletes);
+    let blobs: Arc<dyn BlobStore> = Arc::new(controlled);
+    let (home, board, actor, item) = Box::pin(setup(Arc::clone(&blobs))).await?;
+    let comment = erase_case_comment(&board, &actor, item).await?;
+    let upload = erase_case_upload(&board, &actor, item, &comment, file).await?;
+    let gate = Arc::new(gate(super::retry::GateStore::around(Arc::clone(
+        board.store(),
+    ))));
+    let raced = Board::new(gate.clone(), meta()).with_attachments(
+        blobs,
+        BlobLock::default(),
+        AttachmentLimits::new(1024 * 1024, 4 * 1024 * 1024)?,
+    );
+    let request = json!({
+        "method":"delete_attachment", "params":{"attachment":upload.attachment.id},
+        "meta":{"idempotency_key":key}
+    });
+    let pending = tokio::spawn({
+        let (actor, request) = (actor.clone(), request.clone());
+        async move { dispatch(&raced, &actor, request).await }
+    });
+    timeout(Duration::from_secs(10), gate.missed.notified()).await?;
+    failing.store(1, Ordering::Release);
+    let first = dispatch(&board, &actor, request)
+        .await
+        .err()
+        .ok_or("the first erase did not fail")?;
+    assert_eq!(first.code, ErrorCode::Unavailable);
+    assert!(first.retryable);
+    gate.committed.notify_one();
+    if replace {
+        timeout(Duration::from_secs(10), gate.missed.notified()).await?;
+        let sql = format!("UPDATE idempotency SET fingerprint=?1 WHERE key='{key}'");
+        rewrite_delete_ledger(&home, sql, Some("0".repeat(64))).await?;
+        gate.committed.notify_one();
+    }
+    let result = timeout(Duration::from_secs(10), pending).await??;
+    assert_read_first_after_erase(result, &local, &board, file).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_writer_replay_finishes_the_erase_when_its_ledger_row_is_replaced() -> TestResult {
+    let file = b"file with a replaced writer result";
+    writer_replay_case(
+        file,
+        "writer-replacement",
+        super::retry::GateStore::pause_second_lookup,
+        true,
+    )
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_ledger_read_answers_read_first_after_the_erase() -> TestResult {
+    // Lookup 1 reads the write time of the writer replay's row; lookup 2
+    // reads the row again after the erase.
+    for lookup in [1, 2] {
+        let file = b"file with a failed ledger read";
+        writer_replay_case(
+            file,
+            "failed-ledger-read",
+            |gate| gate.fail_lookup(lookup),
+            false,
+        )
+        .await?;
     }
     Ok(())
 }
