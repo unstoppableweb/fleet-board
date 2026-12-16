@@ -4125,7 +4125,7 @@ async fn delete_target(board: &Board, actor: &ActorRef, item: ItemId) -> Result<
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_busy_delete_gate_accepts_four_and_answers_the_rest_busy() -> TestResult {
+async fn a_busy_delete_gate_holds_four_and_bounds_the_wait_of_the_rest() -> TestResult {
     let temp = tempfile::tempdir()?;
     let local = Arc::new(LocalBlobStore::open(temp.path().join("attachments")).await?);
     let entered = Arc::new(Semaphore::new(0));
@@ -4155,16 +4155,19 @@ async fn a_busy_delete_gate_accepts_four_and_answers_the_rest_busy() -> TestResu
 
     let wait = Duration::from_secs(10);
     timeout(wait, entered.acquire_many(4)).await??.forget();
-    for _ in 0..4 {
-        let (item, answer) = timeout(wait, pending.join_next())
-            .await?
-            .ok_or("expected a delete answer")??;
-        assert_storage_refusal(answer, true, DELETE_BUSY)?;
-        assert_eq!(board.store().get_item(item).await?.value.card.id, item);
-    }
+    let answered = timeout(Duration::from_millis(200), pending.join_next()).await;
+    assert!(answered.is_err(), "a delete must wait for a permit");
     assert_eq!(entered.available_permits(), 0);
 
-    release.add_permits(4);
+    let brief = Duration::from_millis(100);
+    let short = board.as_ref().clone().with_delete_wait_for_testing(brief);
+    let started = std::time::Instant::now();
+    let answer = delete_target(&short, &actor, ninth).await;
+    assert!(started.elapsed() >= brief);
+    assert_storage_refusal(answer, true, DELETE_BUSY)?;
+    assert_eq!(board.store().get_item(ninth).await?.value.card.id, ninth);
+
+    release.add_permits(8);
     while let Some(answer) = timeout(wait, pending.join_next()).await? {
         answer?.1?;
     }
@@ -4181,7 +4184,8 @@ async fn a_dropped_delete_request_keeps_its_permit_until_the_task_ends() -> Test
     let armed = Arc::new(AtomicBool::new(true));
     let (_board_home, board, actor, first) =
         Box::pin(setup_with(local, None, Some(armed_hook(&gate, &armed)))).await?;
-    let board = Arc::new(board.as_ref().clone().with_delete_workers_for_testing(1));
+    let board = board.as_ref().clone().with_delete_workers_for_testing(1);
+    let board = Arc::new(board.with_delete_wait_for_testing(Duration::from_millis(100)));
     let second = create_delete_target(&board, &actor).await?;
     let third = create_delete_target(&board, &actor).await?;
     let pending = tokio::spawn({
