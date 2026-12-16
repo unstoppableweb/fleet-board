@@ -8320,7 +8320,11 @@ async fn hosted_read_messages_keeps_a_readable_moved_task_but_hides_the_notice_t
     assert!(notice["ref"]["board"].is_string(), "{fresh}");
     assert_ne!(notice["ref"]["board"], stored, "{fresh}");
     assert!(notice.get("subject").is_none(), "{notice}");
-    assert_eq!(notice["body"], board_core::HIDDEN_NOTICE_BODY, "{notice}");
+    assert_eq!(
+        notice["body"],
+        board_core::HIDDEN_BOARD_NOTICE_BODY,
+        "{notice}"
+    );
     assert!(!notice.to_string().contains("Secret title"), "{notice}");
     assert_eq!(direct["subject"], "Hand written");
     h.finish().await?;

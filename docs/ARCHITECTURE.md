@@ -293,15 +293,21 @@ messages and enforces ownership.
   `inbox_after` batch, inbox event stream (live and replay) and inbox wait
   result set the item names of each message from the item's current board
   (`Store::scope_inbox_items`, one read snapshot). A message about an item
-  on a board where the caller holds a grant keeps its item and board
-  reference and its subject. Otherwise the message has no item and board
-  reference, a board-generated notice has no subject, and a direct message
-  keeps its subject. A deleted item counts as a board without a grant. A
-  duplicate notice or a move notice is also hidden when the task or the
-  source board that its event names is unreadable (the store reads the
-  event at `ref.seq`; a missing event hides the notice). A hidden notice has
-  no `answers`, and the daemon replaces the `body` of a full message with a
-  fixed line and drops its `instructions`. A hosted overflow digest keeps its
+  on a board where the caller holds a grant keeps its item reference, and
+  `ref.board` is the item's current board. Otherwise the message has no item
+  and board reference, a board-generated notice has no subject, and a direct
+  message keeps its subject. A deleted item counts as a board without a
+  grant. A notice that is not a direct message and stored a board that the
+  caller cannot read keeps the readable item but has no subject, no answers
+  and a fixed body line; a duplicate or move notice with such a board is
+  hidden. A duplicate or move notice is also hidden when its event (read at
+  `ref.seq`) is missing or is not of a kind that fits the topic. When that
+  event names a task or board that the caller cannot read (the other task,
+  the destination board, the event's own item board or the source board), the
+  notice keeps the readable item and has no subject, no answers and a fixed
+  body line. A hidden notice has no `answers`, and the daemon replaces the
+  `body` of a full message with a fixed line and drops its `instructions`.
+  A hosted overflow digest keeps its
   topic counts and has no per-item entries. The
   `board` and `about` filters and the page keys read the stored message, and
   a page keeps every row it matched. A local daemon gives messages as

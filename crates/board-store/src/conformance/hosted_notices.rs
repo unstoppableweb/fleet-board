@@ -234,6 +234,25 @@ pub async fn hosted_notice_scope_contract(store: Arc<dyn Store>) -> CaseResult {
         }
     }
 
+    // `solo` cannot read the canonical task's board: the notice keeps its own
+    // task and loses its text.
+    let filter = InboxFilter {
+        topic: Some(Topic::Duplicate),
+        ..InboxFilter::default()
+    };
+    let page = s.list_inbox(solo, filter, PageRequest::first()).await?;
+    let stored: Vec<_> = page
+        .items
+        .iter()
+        .map(board_core::MessageSummary::from)
+        .collect();
+    let scoped = s.scope_inbox_items(solo, stored).await?;
+    let reference = scoped[0].reference.as_ref();
+    assert_eq!(reference.and_then(|r| r.item), Some(source), "{scoped:?}");
+    assert_eq!(reference.and_then(|r| r.board), Some(src), "{scoped:?}");
+    assert!(scoped[0].subject.is_none(), "{scoped:?}");
+    assert!(scoped[0].text_hidden, "{scoped:?}");
+
     let target = || Target::Relation(ItemRef::Id(parent), ItemRef::Id(other));
     let write = s.mark_duplicate(&marker, parent, other, mark());
     let refused = run(marker_id, "mark_duplicate", target(), write).await;
@@ -987,9 +1006,9 @@ pub async fn hosted_inbox_scope_contract(store: Arc<dyn Store>) -> CaseResult {
             assert_eq!(after, before, "the names return with the grant");
         }
     }
-    hosted_inbox_quoted_task_scope(s, reader_id, quoted).await?;
     hosted_inbox_moved_board_scope(s, moving).await?;
-    hosted_inbox_recorded_board_scope(s, recorded).await
+    hosted_inbox_recorded_board_scope(s, recorded).await?;
+    hosted_inbox_quoted_task_scope(s, reader_id, quoted).await
 }
 
 /// A reader with a grant on one board gets a message about a task on a board
@@ -1063,9 +1082,9 @@ async fn hosted_inbox_quoted_task_setup(
     Ok((duplicate, gone))
 }
 
-/// The duplicate notice about the task on the granted board hides that task
-/// too when the other task of its event is on a board without a grant, and
-/// when the event row is missing.
+/// The duplicate notice about the task on the granted board keeps that task
+/// and loses its text when the other task of its event is on a board without
+/// a grant. The notice is hidden when the event row is missing.
 async fn hosted_inbox_quoted_task_scope(
     s: &dyn Store,
     reader_id: AgentId,
@@ -1101,7 +1120,15 @@ async fn hosted_inbox_quoted_task_scope(
             .is_none_or(|r| r.item.is_none() && r.board.is_none())
             && row.subject.is_none()
     };
-    assert!(hidden(&scoped[0]), "{scoped:?}");
+    // The task is readable: the notice keeps it and loses its text.
+    let reference = scoped[0].reference.as_ref();
+    assert_eq!(
+        reference.and_then(|r| r.item),
+        Some(duplicate),
+        "{scoped:?}"
+    );
+    assert!(scoped[0].subject.is_none(), "{scoped:?}");
+    assert!(scoped[0].text_hidden, "{scoped:?}");
 
     grant(s, gone, reader_id).await?;
     let mut missing = stored.clone();
@@ -1164,10 +1191,10 @@ struct RecordedBoards {
     left: [BoardId; 2],
 }
 
-/// A move notice and a duplicate notice are hidden when a board that their
-/// event records is unreadable, though every task they name is on a readable
-/// board. An ordinary notice is hidden when the board that it stored is
-/// unreadable.
+/// A move notice or a duplicate notice is hidden when its event is of another
+/// kind. A move notice is hidden when the board that it stored is unreadable.
+/// A duplicate notice whose event records an unreadable board keeps its task
+/// and loses its text, as does an ordinary notice.
 async fn hosted_inbox_recorded_board_scope(s: &dyn Store, recorded: RecordedBoards) -> CaseResult {
     let reader = recorded.reader;
     let notices = |topic: Topic, item: ItemId, board: BoardId| async move {
@@ -1205,14 +1232,35 @@ async fn hosted_inbox_recorded_board_scope(s: &dyn Store, recorded: RecordedBoar
         let scoped = s.scope_inbox_items(reader, vec![row.clone()]).await?;
         assert!(!hidden(&scoped[0]), "every board is readable: {scoped:?}");
     }
+    // A notice whose event is of a kind that does not fit its topic is hidden.
+    for (row, other) in [(&moves[0], &marks[0]), (&marks[0], &moves[0])] {
+        let mut crossed = row.clone();
+        if let (Some(reference), Some(source)) =
+            (crossed.reference.as_mut(), other.reference.as_ref())
+        {
+            reference.seq = source.seq;
+        }
+        let scoped = s.scope_inbox_items(reader, vec![crossed]).await?;
+        assert!(hidden(&scoped[0]), "{scoped:?}");
+    }
     for board in recorded.left {
         s.remove_member(&admin(), board, AgentLookup::Id(reader), false)
             .await?;
     }
-    for row in [&moves[0], &marks[0]] {
-        let scoped = s.scope_inbox_items(reader, vec![row.clone()]).await?;
-        assert!(hidden(&scoped[0]), "{scoped:?}");
-    }
+    // The move notice stored a board that the reader left: it is hidden. The
+    // duplicate notice stored a readable board: it keeps its task and loses
+    // its text.
+    let scoped = s.scope_inbox_items(reader, vec![moves[0].clone()]).await?;
+    assert!(hidden(&scoped[0]), "{scoped:?}");
+    let scoped = s.scope_inbox_items(reader, vec![marks[0].clone()]).await?;
+    let reference = scoped[0].reference.as_ref();
+    assert_eq!(
+        reference.and_then(|r| r.item),
+        Some(duplicate),
+        "{scoped:?}"
+    );
+    assert!(scoped[0].subject.is_none(), "{scoped:?}");
+    assert!(scoped[0].text_hidden, "{scoped:?}");
     // The task is readable on its current board: the ordinary notice keeps
     // that reference and loses only its generated text.
     let scoped = s.scope_inbox_items(reader, vec![ordinary]).await?;

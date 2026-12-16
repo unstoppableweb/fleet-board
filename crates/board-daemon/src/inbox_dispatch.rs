@@ -1,8 +1,8 @@
 //! Inbox request validation and backend-neutral dispatch.
 use crate::{Board, map_store_error};
 use board_core::{
-    ActorRef, AgentId, HIDDEN_NOTICE_BODY, InboxEvent, InboxEventBody, MessageKind, MessageSummary,
-    PageRequest, overflow_digest_counts,
+    ActorRef, AgentId, HIDDEN_BOARD_NOTICE_BODY, HIDDEN_NOTICE_BODY, InboxEvent, InboxEventBody,
+    MessageKind, MessageSummary, PageRequest, overflow_digest_counts,
 };
 use board_protocol::{ApiError, RequestBody, inbox};
 use board_store::{InboxFilter, WriteCtx};
@@ -94,13 +94,13 @@ fn names_item(message: &MessageSummary) -> bool {
         .is_some_and(|reference| reference.item.is_some())
 }
 
-/// Replaces the generated text of a notice about an item that the caller
-/// cannot read, and drops the answers copied into it.
-fn hide_generated_text(row: &mut serde_json::Map<String, Value>) {
+/// Replaces the generated text of a notice with `body`, and drops the
+/// answers copied into it.
+fn hide_generated_text(row: &mut serde_json::Map<String, Value>, body: &str) {
     row.remove("answers");
     row.remove("instructions");
     if row.contains_key("body") {
-        row.insert("body".into(), HIDDEN_NOTICE_BODY.into());
+        row.insert("body".into(), body.into());
     }
 }
 
@@ -157,18 +157,25 @@ fn write_scoped(rows: Vec<&mut Value>, scoped: Vec<MessageSummary>) -> Result<()
         let Some(row) = row.as_object_mut() else {
             continue;
         };
+        let has_item = names_item(&message);
         row.remove("subject");
         if let Some(subject) = message.subject {
             row.insert("subject".into(), encode(&subject)?);
         }
         row.remove("ref");
-        let hidden =
-            message.text_hidden || message.reference.as_ref().is_none_or(|r| r.item.is_none());
+        let hidden = message.text_hidden || !has_item;
         if let Some(reference) = message.reference {
             row.insert("ref".into(), encode(&reference)?);
         }
         if hidden && message.kind != MessageKind::Direct {
-            hide_generated_text(row);
+            // A notice about a readable task names a board that the caller
+            // cannot read; any other hidden notice is about an unreadable task.
+            let body = if has_item {
+                HIDDEN_BOARD_NOTICE_BODY
+            } else {
+                HIDDEN_NOTICE_BODY
+            };
+            hide_generated_text(row, body);
         }
     }
     Ok(())
@@ -773,7 +780,7 @@ mod tests {
         let scoped = vec![hidden.clone(), message];
         let odd = super::write_scoped(vec![&mut first, &mut text], scoped);
         assert!(format!("{odd:?}").contains("not an object"), "{odd:?}");
-        assert_eq!(first, row, "an error leaves the first row as it was");
+        assert_eq!(first, row, "an error leaves the first row unchanged");
         super::write_scoped(vec![&mut first], vec![hidden]).map_err(|e| format!("{e:?}"))?;
         assert_eq!(first.get("ref"), None);
         assert_eq!(first["subject"], "Hand written");

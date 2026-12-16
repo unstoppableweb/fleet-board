@@ -1786,6 +1786,11 @@ pub const OVERFLOW_ITEMS_HEADING: &str = "\nMost-notified items:\n";
 /// reader cannot read.
 pub const HIDDEN_NOTICE_BODY: &str = "This notice is about a task that you cannot read.";
 
+/// Body that replaces the generated text of a notice about a task that the
+/// reader can read, when the text named a board that the reader cannot read.
+pub const HIDDEN_BOARD_NOTICE_BODY: &str =
+    "This notice named a board that you cannot read. Read the task for its current state.";
+
 /// The topic counts of an overflow digest body: the text before the
 /// per-item entries.
 #[must_use]
@@ -1797,13 +1802,18 @@ pub fn overflow_digest_counts(body: &str) -> &str {
 /// The tasks and boards that a notice built from `body` can name besides the
 /// task in its reference: the event's own task, the tasks that it relates,
 /// and the boards that the event records for them (a moved task's source and
-/// target boards included).
+/// target boards included). A duplicate notice is built from an item move or
+/// release or a relation change, and a move notice from a board change; an
+/// event of another kind gives `None`.
 #[must_use]
-pub fn quoted_items(body: &EventBody) -> (Vec<ItemId>, Vec<BoardId>) {
+pub fn quoted_items(topic: Topic, body: &EventBody) -> Option<(Vec<ItemId>, Vec<BoardId>)> {
     let (mut items, mut boards) = (Vec::new(), Vec::new());
-    match body {
-        EventBody::ItemMoved { item, changes, .. }
-        | EventBody::ItemReleased { item, changes, .. } => {
+    match (topic, body) {
+        (
+            Topic::Duplicate,
+            EventBody::ItemMoved { item, changes, .. }
+            | EventBody::ItemReleased { item, changes, .. },
+        ) => {
             items.push(item.id);
             boards.push(item.board_id);
             items.extend(item.duplicate_of.iter().map(|duplicate| duplicate.id));
@@ -1815,12 +1825,15 @@ pub fn quoted_items(body: &EventBody) -> (Vec<ItemId>, Vec<BoardId>) {
                 }
             }
         }
-        EventBody::RelationsChanged {
-            item_id,
-            item,
-            added,
-            ..
-        } => {
+        (
+            Topic::Duplicate,
+            EventBody::RelationsChanged {
+                item_id,
+                item,
+                added,
+                ..
+            },
+        ) => {
             items.push(*item_id);
             boards.extend(item.iter().map(|card| card.board_id));
             let duplicates = item.iter().filter_map(|card| card.duplicate_of.as_ref());
@@ -1831,13 +1844,13 @@ pub fn quoted_items(body: &EventBody) -> (Vec<ItemId>, Vec<BoardId>) {
             items.extend(added.iter().map(|relation| relation.item.id));
             boards.extend(added.iter().map(|relation| relation.item.board_id));
         }
-        EventBody::ItemBoardChanged { item, from, to, .. } => {
+        (Topic::Board, EventBody::ItemBoardChanged { item, from, to, .. }) => {
             items.push(item.id);
             boards.extend([from.board_id, to.board_id]);
         }
-        _ => {}
+        _ => return None,
     }
-    (items, boards)
+    Some((items, boards))
 }
 
 /// Renders a digest from indexed topic counts and only the highest-count items.
@@ -3233,12 +3246,13 @@ mod tests {
             cleared_relation: None,
         };
         assert_eq!(
-            quoted_items(&moved),
-            (
+            quoted_items(Topic::Duplicate, &moved),
+            Some((
                 vec![duplicate.id, canonical.id],
                 vec![duplicate.board_id, canonical.board_id]
-            )
+            ))
         );
+        assert_eq!(quoted_items(Topic::Board, &moved), None);
 
         let related = crate::item::Relation {
             kind: RelationKind::DuplicatedBy,
@@ -3259,8 +3273,8 @@ mod tests {
             derived: false,
         };
         assert_eq!(
-            quoted_items(&relations),
-            (vec![canonical.id, duplicate.id], vec![duplicate.board_id])
+            quoted_items(Topic::Duplicate, &relations),
+            Some((vec![canonical.id, duplicate.id], vec![duplicate.board_id]))
         );
 
         let position = |board_id| crate::event::ItemBoardPosition {
@@ -3278,14 +3292,13 @@ mod tests {
             changes: vec![],
         };
         assert_eq!(
-            quoted_items(&board_changed),
-            (vec![canonical.id], vec![source, canonical.board_id])
+            quoted_items(Topic::Board, &board_changed),
+            Some((vec![canonical.id], vec![source, canonical.board_id]))
         );
-        assert_eq!(
-            quoted_items(&EventBody::ColumnReranked {
-                status_id: StatusId::new()
-            }),
-            (vec![], vec![])
-        );
+        assert_eq!(quoted_items(Topic::Duplicate, &board_changed), None);
+        let reranked = EventBody::ColumnReranked {
+            status_id: StatusId::new(),
+        };
+        assert_eq!(quoted_items(Topic::Duplicate, &reranked), None);
     }
 }

@@ -75,7 +75,7 @@ pub use inbox::{
     Topic, notifications, overflow_digest, overflow_digest_counts, overflow_digest_top,
     quoted_items,
 };
-pub use inbox::{HIDDEN_NOTICE_BODY, OVERFLOW_ITEMS_HEADING};
+pub use inbox::{HIDDEN_BOARD_NOTICE_BODY, HIDDEN_NOTICE_BODY, OVERFLOW_ITEMS_HEADING};
 pub use input::{
     AddSubscribers, AnswerWait, ClaimItem, ClaimNext, ClaimNextOwner, ItemPatch, ItemQuery,
     ItemSort, LabelPatch, LabelQuery, MarkDuplicate, MoveTo, NewItem, NewLabel, NewStatus,
