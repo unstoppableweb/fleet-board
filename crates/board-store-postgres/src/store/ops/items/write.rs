@@ -288,6 +288,7 @@ pub(in crate::store) fn create_item(
         }
     }
     let dependencies: Vec<ItemId> = new.dependencies.iter().map(|&d| d.into()).collect();
+    let details = deps::preflight(m, dependencies.iter().copied())?;
     let mut outcome = MentionOutcome::default();
     mentions(m, new.title.as_str(), &mut outcome)?;
     mentions(m, new.description.as_str(), &mut outcome)?;
@@ -387,8 +388,7 @@ pub(in crate::store) fn create_item(
         return Err(invalid("project items cannot have dependencies"));
     }
     let (mut added, mut open_deps) = (Vec::new(), 0_u64);
-    for dependency in &dependencies {
-        let item = deps::dependency(m, *dependency)?;
+    for (dependency, item) in dependencies.iter().zip(&details) {
         deps::capacity(m, *dependency, 1)?;
         open_deps += u64::from(item.card.status_category != Some(StatusCategory::Done));
         added.push(snapshot(&mut m.c, *dependency, new.board)?);
@@ -582,9 +582,6 @@ fn update_dependencies(
         add.iter().map(|&d| d.into()).collect(),
         remove.iter().map(|&d| d.into()).collect(),
     );
-    for dependency in add.iter().chain(&remove) {
-        deps::dependency(m, *dependency)?;
-    }
     let current = deps::edges(&mut m.c, id, true)?;
     let removals: Vec<_> = remove.into_iter().filter(|d| current.contains(d)).collect();
     let additions: Vec<_> = add.into_iter().filter(|d| !current.contains(d)).collect();
@@ -625,6 +622,11 @@ pub(in crate::store) fn update_item(
     let mut t = load(&mut m.c, id, "item")?;
     member(m, t.card.board_id, "item")?;
     precondition(&t.card, pre)?;
+    let edges = patch
+        .add_dependencies
+        .iter()
+        .chain(&patch.remove_dependencies);
+    deps::preflight(m, edges.map(|&d| d.into()))?;
     let old = t.clone();
     let card = &mut t.card;
     if let Some(v) = patch.title {

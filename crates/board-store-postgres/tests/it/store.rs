@@ -1911,6 +1911,14 @@ mod graph {
             let new = input(json!({ "board": a, "kind": "task", "title": "new", "creator_level": "none", "dependencies": [far] }))?;
             let create = run(eid, "create_item", Target::Board(BoardRef::Id(a)), store.create_item(&editor, new, None)).await.map(drop);
             assert!(missing(&add, "item") && missing(&remove, "item") && missing(&create, "item"), "{add:?} {remove:?} {create:?}");
+            assert_eq!((versions().await?, store.head().await?), (before.clone(), head));
+            // The dependency check comes before any other write: an unknown label
+            // does not change the refusal.
+            let bad = input::<ItemPatch>(json!({ "add_dependencies": [far], "add_labels": ["no-such-label"] }))?;
+            let add = run(eid, "update_item", at(near), store.update_item(&editor, near, bad, NONE)).await;
+            let new = input(json!({ "board": a, "kind": "task", "title": "new", "creator_level": "none", "dependencies": [far], "labels": ["no-such-label"] }))?;
+            let create = run(eid, "create_item", Target::Board(BoardRef::Id(a)), store.create_item(&editor, new, None)).await.map(drop);
+            assert!(missing(&add, "item") && missing(&create, "item"), "{add:?} {create:?}");
             assert_eq!((versions().await?, store.head().await?), (before, head));
             run(eid, "update_item", at(mine), store.update_item(&editor, mine, patch("add_dependencies", near)?, NONE)).await?;
             store.set_admin_grants_only(false);

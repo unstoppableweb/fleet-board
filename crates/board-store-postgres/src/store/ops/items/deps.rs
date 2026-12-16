@@ -93,7 +93,7 @@ pub(super) fn edges(c: &mut Conn<'_, '_>, task: ItemId, forward: bool) -> Result
 
 /// A dependency, refused when it is not a task. A hosted caller that does
 /// not hold its board sees a missing item.
-pub(super) fn dependency(m: &mut Mutation<'_, '_>, id: ItemId) -> Result<ItemDetail> {
+fn dependency(m: &mut Mutation<'_, '_>, id: ItemId) -> Result<ItemDetail> {
     let item = load(&mut m.c, id, "item")?;
     if let Some(agent) = m.ctx.actor.id().filter(|_| m.admin_grants_only)
         && !m.ctx.actor.is_local_admin()
@@ -105,6 +105,16 @@ pub(super) fn dependency(m: &mut Mutation<'_, '_>, id: ItemId) -> Result<ItemDet
         return Err(invalid("dependencies must be tasks"));
     }
     Ok(item)
+}
+
+/// Checks every dependency endpoint of a write before the write makes any
+/// change, and returns them in order. The unknown-item refusal of a hosted
+/// caller comes before any lock or row change.
+pub(super) fn preflight(
+    m: &mut Mutation<'_, '_>,
+    ids: impl IntoIterator<Item = ItemId>,
+) -> Result<Vec<ItemDetail>> {
+    ids.into_iter().map(|id| dependency(m, id)).collect()
 }
 
 /// Whether `task` is reachable from `dependency`.
