@@ -52,6 +52,7 @@ use board_blob::{BlobLock, BlobObject, BlobStore};
 
 // Four permits let one delete write while another erases.
 const DELETE_WORKERS: usize = 4;
+const DELETE_PERMIT_WAIT: Duration = Duration::from_secs(10);
 
 /// Metadata shared by the daemon status endpoint and discovery record.
 #[derive(Debug, Clone)]
@@ -89,6 +90,7 @@ pub struct Board {
     pub(crate) message_rate: Arc<Mutex<crate::message_rate::MessageRate>>,
     attachments: Option<Arc<AttachmentService>>,
     delete_workers: Arc<tokio::sync::Semaphore>,
+    delete_wait: Duration,
     /// Pauses a delete after its write and before its erase.
     #[cfg(feature = "test-support")]
     delete_committed_hook: Option<crate::attachments::HookSlot>,
@@ -444,6 +446,7 @@ impl Board {
             message_rate: Arc::new(Mutex::new(crate::message_rate::MessageRate::default())),
             attachments: None,
             delete_workers: Arc::new(tokio::sync::Semaphore::new(DELETE_WORKERS)),
+            delete_wait: DELETE_PERMIT_WAIT,
             #[cfg(feature = "test-support")]
             delete_committed_hook: None,
             wiki_limits: WikiLimits::default(),
@@ -620,6 +623,15 @@ impl Board {
     #[must_use]
     pub fn with_delete_workers_for_testing(mut self, workers: usize) -> Self {
         self.delete_workers = Arc::new(tokio::sync::Semaphore::new(workers));
+        self
+    }
+
+    /// Sets how long a delete waits for a permit, for tests.
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn with_delete_wait_for_testing(mut self, wait: Duration) -> Self {
+        self.delete_wait = wait;
         self
     }
 
@@ -1753,7 +1765,7 @@ impl Board {
         let Some(attachments) = self.attachments.as_ref() else {
             return Ok(());
         };
-        let permit = self.delete_permit()?;
+        let permit = self.delete_permit().await?;
         let tracked = attachments.track_erase();
         let service = Arc::clone(attachments);
         let store = Arc::clone(&self.store);
@@ -1778,10 +1790,13 @@ impl Board {
         .unwrap_or_else(|_| Err(unfinished_erase(what, true)))
     }
 
-    fn delete_permit(&self) -> Result<tokio::sync::OwnedSemaphorePermit, ApiError> {
-        Arc::clone(&self.delete_workers)
-            .try_acquire_owned()
-            .map_err(|_| ApiError::unavailable("delete capacity is busy; retry later", true))
+    async fn delete_permit(&self) -> Result<tokio::sync::OwnedSemaphorePermit, ApiError> {
+        let permit = Arc::clone(&self.delete_workers).acquire_owned();
+        tokio::time::timeout(self.delete_wait, permit)
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .ok_or_else(|| ApiError::unavailable("delete capacity is busy; retry later", true))
     }
 
     /// Runs the store write and erase in one detached task and waits for both.
@@ -1805,7 +1820,7 @@ impl Board {
         W: std::future::Future<Output = Result<Written<T>, StoreError>> + Send + 'static,
         S: FnOnce(&Written<T>) -> board_store::ErasureSource + Send + 'static,
     {
-        let permit = self.delete_permit()?;
+        let permit = self.delete_permit().await?;
         let attachments = self.attachments.clone();
         let tracked = attachments
             .as_ref()
@@ -6380,7 +6395,8 @@ async fn erase_for_delete(
     what: &str,
     keyed: bool,
 ) -> Result<(), ApiError> {
-    let pass = if tracked.is_some() {
+    let pending = !matches!(store.pending_blob_erasures().await.as_deref(), Ok([]));
+    let pass = if tracked.is_some() && pending {
         #[cfg(feature = "test-support")]
         if let Some((entered, release)) = hooks.take_erase_start_hold() {
             let _ = entered.send(());
