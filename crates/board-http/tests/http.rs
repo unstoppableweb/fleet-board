@@ -21958,18 +21958,22 @@ async fn a_hosted_delete_keeps_its_read_first_answer_through_the_release() -> Te
 /// answer is 200 with the placeholder metadata, keyed and unkeyed, also
 /// when only the comment is gone and the item stays readable. A member
 /// who loses access before the hand-off gets the read-first answer with
-/// no attachment metadata.
+/// no attachment metadata. A move of the item to a board the member
+/// cannot see is not a grant change: the answer is the placeholder.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hosted_placeholder_replies_keep_the_hosted_release() -> TestResult {
     let cases = [
-        (false, "item", false),
-        (true, "item", false),
-        (false, "comment", false),
-        (false, "item", true),
+        (false, "item", "none"),
+        (true, "item", "none"),
+        (false, "comment", "none"),
+        (false, "item", "revoke"),
+        (false, "comment", "move"),
     ];
-    for (keyed, parent, revoke) in cases {
-        let case = format!("keyed {keyed}, {parent}, revoke {revoke}");
+    for (keyed, parent, after) in cases {
+        let case = format!("keyed {keyed}, {parent}, then {after}");
+        let revoke = after == "revoke";
         let (h, gate, token) = start_hosted_guard().await?;
+        h.create_fixture_board("elsewhere").await?;
         let admin = json!({"method":"set_member_role","params":{"board":"granted","agent":"event-reader","role":"admin"}});
         h.fixture_admin(admin).await?;
         let task = json!({"kind":"task","board":"granted","title":"Placeholder"});
@@ -21995,12 +21999,17 @@ async fn hosted_placeholder_replies_keep_the_hosted_release() -> TestResult {
             tokio::time::timeout(Duration::from_secs(10), reached).await??;
             h.fixture_ok(None, parent_delete).await?;
             // Armed after the parent delete, so only the remove's reply is held.
-            let guard = revoke.then(|| gate.hold_next_guard());
+            let guard = (after != "none").then(|| gate.hold_next_guard());
             let _ = release.send(());
             if let Some((held, release_guard)) = guard {
                 tokio::time::timeout(Duration::from_secs(10), held).await??;
-                h.fixture_membership("remove_member", "granted", "event-reader")
-                    .await?;
+                if revoke {
+                    h.fixture_membership("remove_member", "granted", "event-reader")
+                        .await?;
+                } else {
+                    let to = json!({"item":item,"to_board":"elsewhere"});
+                    h.fixture_rpc("move_item_board", to).await?;
+                }
                 let _ = release_guard.send(());
             }
             TestResult::Ok(())
@@ -22018,6 +22027,8 @@ async fn hosted_placeholder_replies_keep_the_hosted_release() -> TestResult {
             let attachment = &reply["result"]["attachment"];
             assert_eq!(attachment["name"], "deleted-attachment", "{case}");
             assert_eq!(attachment["sha256"], "0".repeat(64), "{case}");
+            assert!(!reply.to_string().contains("report.txt"), "{case}");
+            assert!(!reply.to_string().contains("elsewhere"), "{case}");
         }
         h.finish().await?;
     }
