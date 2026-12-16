@@ -522,9 +522,7 @@ pub enum BlobErasure {
     InUse(String),
 }
 
-/// A delete that left blob files for erasure: a
-/// comment delete, or an item or board delete for the files of every
-/// attachment that it removed.
+/// A delete that owns blob erasure records.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ErasureSource {
     /// A comment delete.
@@ -533,6 +531,9 @@ pub enum ErasureSource {
     Item(ItemId),
     /// A board delete.
     Board(BoardId),
+    /// A standalone attachment delete. Its comment or item also owns the
+    /// record. Other attachments do not own the record.
+    Attachment(AttachmentId),
 }
 
 /// The kind of delete that [`Store::deleted_at`] reads.
@@ -2420,10 +2421,18 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         Err(hosted_read_unavailable())
     }
 
-    /// Lists the blob keys that a comment delete left for erasure:
-    /// files that no attachment used any more when the delete committed.
+    /// Lists the keys with pending erasure records without a durable sync.
     async fn pending_blob_erasures(&self) -> Result<Vec<String>, StoreError> {
         Ok(Vec::new())
+    }
+
+    /// Reads the erasure records and their reference checks in one snapshot.
+    /// Makes the records and checks durable before it returns the keys.
+    /// If it fails, the caller does not unlink any file.
+    async fn checked_blob_erasures(&self) -> Result<Vec<(String, bool)>, StoreError> {
+        Err(StoreError::Unavailable(
+            "file erasure is not supported by this store".into(),
+        ))
     }
 
     /// The pending erasure keys that a delete of `comment` recorded:
@@ -2434,14 +2443,16 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         Ok(Vec::new())
     }
 
-    /// The pending erasure keys that a delete recorded:
-    /// [`Store::comment_blob_erasures`] for a comment delete, and the same
-    /// rule for an item or board delete. The daemon answers an item or
-    /// board delete with a retryable failure only while one stays pending.
+    /// Lists the pending erasure keys that a delete owns.
+    /// An item or board delete also owns pending records for the attachments
+    /// and comments that it removes. It does not own records from other
+    /// items or boards.
     async fn delete_blob_erasures(&self, source: ErasureSource) -> Result<Vec<String>, StoreError> {
         match source {
             ErasureSource::Comment(comment) => self.comment_blob_erasures(comment).await,
-            ErasureSource::Item(_) | ErasureSource::Board(_) => Ok(Vec::new()),
+            ErasureSource::Item(_) | ErasureSource::Board(_) | ErasureSource::Attachment(_) => {
+                Ok(Vec::new())
+            }
         }
     }
 
@@ -2563,6 +2574,10 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         &self,
         keys: &[String],
     ) -> Result<BTreeSet<String>, StoreError>;
+
+    /// Returns the supplied keys with erasure records. Does not sync the WAL.
+    async fn recorded_blob_erasures(&self, keys: &[String])
+    -> Result<BTreeSet<String>, StoreError>;
 
     /// Reads everything upload admission checks before any byte is read, in
     /// one snapshot: the item's card, whether `agent` is a member of its

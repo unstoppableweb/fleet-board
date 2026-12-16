@@ -66,6 +66,9 @@ impl Store for GateStore {
     async fn pending_blob_erasures(&self) -> Result<Vec<String>, StoreError> {
         self.inner.pending_blob_erasures().await
     }
+    async fn checked_blob_erasures(&self) -> Result<Vec<(String, bool)>, StoreError> {
+        self.inner.checked_blob_erasures().await
+    }
     async fn comment_blob_erasures(&self, comment: CommentId) -> Result<Vec<String>, StoreError> {
         self.inner.comment_blob_erasures(comment).await
     }
@@ -1092,6 +1095,12 @@ impl Store for GateStore {
         keys: &[String],
     ) -> Result<std::collections::BTreeSet<String>, StoreError> {
         self.inner.attachment_keys_referenced(keys).await
+    }
+    async fn recorded_blob_erasures(
+        &self,
+        keys: &[String],
+    ) -> Result<std::collections::BTreeSet<String>, StoreError> {
+        self.inner.recorded_blob_erasures(keys).await
     }
     async fn attachment_admission(
         &self,

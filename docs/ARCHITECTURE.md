@@ -1880,8 +1880,13 @@ Upload: `PUT /api/v1/attachments`
   holds (a refused upload never publishes), waits at most 30 s for the shared
   blob lock (else retryable `unavailable`, the staged file discarded),
   calls `publish`, then `add_attachment`, which rechecks everything in its
-  transaction. A failure before publish discards the staged bytes; a published
-  blob whose row never committed is left for the collector.
+  transaction. A failure before publication discards the staged bytes.
+  If the row does not commit after publication, the daemon tries to
+  record the blob in `blob_erasures` and erases it before it replies (§5,
+  comment delete). It keeps the file while another attachment uses the same
+  bytes. If it cannot record or finish the erasure, the next sweep or
+  collector pass cleans up the file. It returns the original
+  attachment write error.
 - **Bounded staging.** At most 4 uploads stage at once per daemon, so staged
   bytes stay under 4 × the file cap, and at most 2 per agent (beyond that,
   retryable `rate_limited`), so one agent can't hold every slot. Once it has
@@ -2613,40 +2618,57 @@ of every deleted item (below, "What an item or board delete clears").
   name `deleted-attachment`, the type `application/octet-stream` and a zero
   hash, and the removal events and the delete's own result carry only that
   metadata (id, size, uploader and time stay); each blob file that no
-  attachment uses any more gets a durable `blob_erasures` record in the
-  same transaction. The store does no file I/O: the daemon's attachment
-  service, which owns the blob files and the collector, erases those files
-  before the delete answers (under the exclusive blob lock, with the
-  references checked again, so a file that an upload of the same bytes uses
-  again stays), then removes the records. The erase runs in its own task,
-  so a client that drops the request after the commit does not stop it. A
-  file that the blob store cannot delete keeps its record. Each record
-  names the deletes that made it (`blob_erasure_sources`, ids only: a
-  comment, or a deleted item or board). The `unavailable` answer of a delete is
+  attachment uses any more gets a `blob_erasures` record in the same
+  transaction. SQLite reads the records and checks their references in
+  one snapshot. It syncs the WAL before the attachment service unlinks a
+  file. The attachment service holds the exclusive blob lock. It keeps
+  files still in use and erases unused files before the delete answers.
+  It then removes the records. The store write and the erase run in one
+  detached task. A dropped request does not stop that task. A file that
+  the blob store cannot delete keeps its record. Each record names the
+  deletes that own it (`blob_erasure_sources`). It stores only ids: a
+  comment, a deleted item or board, or a removed attachment.
+  A delete request takes one of four delete permits before it starts.
+  If none frees within 10 s, the answer is a retryable `unavailable` that says
+  the delete capacity is busy, and nothing is deleted.
+  The `unavailable` answer of a delete is
   `retryable: true` when a retry acts on the same deleted object:
   a keyed retry replays the result and runs the erase again, and an
   unkeyed second comment delete (by the comment id) changes nothing and
   runs it too; the retry answers success once the file is gone. An unkeyed
   item or board delete answers `retryable: false` and says that the delete
   committed: a second delete would resolve its number, key or slug again,
-  which can now name another item or board. The daemon tries to erase the
-  file at its next start or collector pass. A keyed retry of an item or board delete that
+  which can now name another item or board. The daemon tries the pending
+  erase again at its next start and at each collector pass.
+  An unkeyed attachment delete also answers `retryable: false` after commit.
+  A repeat answers `not_found`.
+  If a delete has committed and the owner of the blob root refuses the file
+  erase, the answer is a non-retryable `unavailable`.
+  The file and its pending record stay until the operator resolves the owner
+  or follows the restore guide.
+  A keyed retry of an item or board delete that
   named its target by number, key or slug cannot resolve that reference
   any more: it reads the deleted id from the delete's own `item_deleted`
   or `board_deleted` event at or before the stored result's cursor
   (`Store::deleted_at`), so it too fails while that delete's own record
-  stays pending. The pass also tries every other pending record,
-  but a file of another comment that keeps failing is only logged (the
-  error kind), so it never blocks another delete's answer. A record goes only as the erase found it: an
-  erased file's record goes, and a record whose key an attachment still
-  used goes only while that use exists, in the same transaction, so a
-  delete that removed the last use after the check keeps its own record.
-  An upload is admitted again under the publication lock, so an upload
-  admitted before a delete cannot publish the erased file again; a file
-  that an upload published before its attachment commit failed gets a
-  record at once and is erased before the upload answers. Logs carry the
-  error kind, never a blob key. A record that a stopped daemon left behind
-  is completed at the next start and at each collector pass;
+  stays pending. The pass also tries every other pending record. A file
+  that another delete owns does not block this delete's answer. The
+  pass removes the record for an erased file. If a file stays in use,
+  the store removes the record only if an attachment still uses it in
+  the transaction.
+  The daemon rechecks upload admission under the publication lock.
+  If the attachment write fails after publication,
+  the daemon tries to record and erase the unused file before it replies.
+  It keeps the file while another attachment uses the same bytes. This
+  work runs in the same task as the write. A dropped request does not
+  stop it. If recording or sweeping fails, the next sweep or collector
+  pass can clean up the file. The upload returns the original write error.
+  A standalone attachment delete also records and erases the file whose
+  last use it removes. The record names the attachment and its comment.
+  If the attachment has no comment, the record names the attachment and
+  its item. A delete of a different attachment does not own the record.
+  Erase and backup failures log the error kind, not a blob key. The daemon
+  tries any pending record at the next start and at each collector pass;
 
 - appends `comment_deleted` and `item_counters`.
 
@@ -3072,7 +3094,7 @@ a relay already received, are delivered copies.
 | RPC method class | Methods | When `started` changed after the noted generation |
 |---|---|---|
 | Read | every method that does not mutate, except the two below | in the handler: waits for the generation to settle and runs the read again (after three runs, a retryable `unavailable`); in the request guard: a retryable `unavailable` (hosted: after a wait for a rollback within 5 s, and past it with no delete claimed) |
-| Keyed mutation, replayed | a mutation with an idempotency key (or a `create_item` key) whose result is a replay | waits for the generation to settle and reads the stored result again, which the delete rewrote, without running the request or a delete's erasure pass; when the stored result is gone or replaced, the read-first `unavailable` (`retryable: false`, `details.read_first`); in the request guard: the same read-first `unavailable`, also past the 5 s budget of a hosted reply; a hosted replay waits within that budget for a rollback and goes out when no delete commits |
+| Keyed mutation, replayed | a mutation with an idempotency key (or a `create_item` key) whose result is a replay | waits for the generation to settle and reads the stored result again, which the delete rewrote, without running the request again (a keyed delete replay runs its erasure pass once, before this read again); when the stored result is gone or replaced, the read-first `unavailable` (`retryable: false`, `details.read_first`); in the request guard: the same read-first `unavailable`, also past the 5 s budget of a hosted reply; a hosted replay waits within that budget for a rollback and goes out when no delete commits |
 | Mutation, first run | a mutation whose result comes from its own commit | never runs again; in the request guard, compared with the generation at the request's own commit: when it changed, the read-first `unavailable` that says the change committed; a hosted `read_messages` gets a retryable `unavailable`, and the same request reads its messages again; the eight methods whose replies hold no removable text are not checked (above) |
 | Upload, keyed replay | `PUT /api/v1/attachments` whose key replays | the read-first `unavailable`; a hosted replay waits within the 5 s budget for a rollback and goes out when no delete commits |
 | Upload, first run | `PUT /api/v1/attachments` that commits | as a first-run mutation |
@@ -3284,7 +3306,10 @@ wrote its own events, it clears every stored copy:
   `blob_erasures` record owned by the deleted item or board (in
   `blob_erasure_sources`), and the daemon erases it before the delete
   answers, with the rules of a comment delete (a retryable `unavailable`
-  while one of its own records stays pending).
+  while one of its own records stays pending). In the same transaction,
+  the delete takes ownership of pending records for the attachments and
+  comments it removes. A delete does not own records of another item or
+  board.
 - **Writer**: the delete runs alone in its writer batch, raises the
   redaction generation, truncates the WAL after the commit, and records the
   compaction marker, as a comment delete does.
@@ -5128,6 +5153,7 @@ async fn backup(&self, dest: &Path) -> Result<Vec<BlobDigest>, StoreError>;
 |---|---|---|
 | upload | shared | from `publish` until its row commits or fails; it waits at most 30 s for the lock |
 | backup | shared | for the whole backup |
+| erase | exclusive | while it checks and erases pending files. It waits for any backup to finish copying its snapshot files. |
 | collector | exclusive | per page: while it lists one page of `BlobStore::list`, asks `attachment_keys_referenced` about it and deletes the eligible keys (`delete_many`, one directory fsync per shard); released between pages |
 
 A published blob is never deleted before its row exists, including content that
@@ -5143,14 +5169,20 @@ under the lock.
   a previous pass at least 10 minutes earlier already found it unreferenced
   **and** the object itself is at least 10 minutes old (a deduplicating
   upload refreshes it). `list` skips and logs unexpected entries
-  (`.DS_Store`, stray links) instead of failing the pass, and a failed
-  delete is logged and the pass goes on. Staging is emptied when the local
-  backend opens, not by the collector.
+  (`.DS_Store`, stray links) instead of failing the pass. The collector
+  starts with an erase pass. If it cannot make the records durable, the
+  collector does not delete any blob in that pass. For each page, the
+  collector checks its keys for pending records. It skips files with records.
+  A pass counts stat and delete failures without logging a blob key.
+  The local backend empties staging when it opens, not during collection.
 - **Shutdown drain.** At shutdown, after HTTP serving and the background tasks
   stop, `AttachmentService::drain` closes request-triggered erase admission,
   waits for every in-flight erase task, and takes the exclusive blob lock so
-  every detached guarded unlink and erasure update ends. A delete that arrives
-  after admission closes starts no unlink. When erasure rows remain, it returns
+  every detached guarded unlink and erasure update ends. A delete registers
+  at admission. Failed uploads register cleanup under the shared blob lock.
+  If admission is closed, cleanup leaves the record for startup.
+  A delete that arrives after admission closes starts no unlink.
+  When erasure rows remain, it returns
   a pending-erasure `unavailable` error and leaves its erasure record for the
   collector pass at the next start. When no erasure row remains, it succeeds.
   The daemon holds the home lock (`RunDir`) until the drain and store close
@@ -5162,8 +5194,8 @@ under the lock.
   into every backup's `attachments/`. The collector
   refuses to delete anything, logging an error on every pass, when the
   recorded id differs from the database's (a new `board.db` gets a new
-  id), and it won't adopt a blob store that records no id yet unless it holds
-  no blob; an upload into such a root is refused too. So a daemon
+  id). The daemon refuses to adopt an unmarked root that holds files.
+  It refuses uploads to that root too. So a daemon
   started on the wrong or an empty `board.db` (for example by a CLI
   command's auto-start in the middle of a restore) leaves the restored blobs
   alone, while a live store whose last attachment was deleted still
@@ -5178,11 +5210,14 @@ under the lock.
   checks the owner before it reads its body, and publishes through the pin that
   it checked. An upload to a root that another database owns is refused with a
   non-retryable `unavailable`. A delete request gives a retryable refusal when
-  the attachments directory does not open. A root with no marker is adopted by
-  this database only when it holds no blob. A root that holds files and no
-  marker is refused with a non-retryable `unavailable`, and nothing in it is
-  deleted. Nothing in the files shows which database wrote them, so the
-  operator decides. Write the marker only when you know that every file in
+  the attachments directory does not open. The daemon adopts an unmarked
+  root only if it holds no files. An entry in the object directory
+  (`attachments/sha256/`) that is not part of the blob layout also counts.
+  If the unmarked root holds files, the daemon answers with a non-retryable
+  `unavailable`. It deletes nothing in the root. A delete never writes a
+  marker. A delete can proceed without a marker only if the root is empty.
+  The files do not show which database
+  wrote them. Write the marker only when you know that every file in
   `attachments/` belongs to this database. After a restore, copy
   `attachments/store_id` from the backup. Write the id by hand only for the
   root this daemon always used, and only when the id that `board --json daemon
@@ -5192,10 +5227,12 @@ under the lock.
   the daemon, write the id into `attachments/store_id` with no trailing newline
   and mode 0600, and start the daemon. A marker makes the daemon treat
   every file in the root as its own, and a later collection pass can delete a
-  file that no attachment of this database references. If the origin of the
-  files is unknown, or they belong to another database, do not write the
-  marker: stop the daemon, move the files out of `attachments/` to a place
-  outside the data root, and start the daemon.
+  file that no attachment of this database references.
+  If you do not know the origin of the files, do not write the marker.
+  Do not write it if the files belong to another database.
+  Stop the daemon. Move the blob files and every other entry of the object
+  directory (a file, a folder or a link that is not a blob) outside the data
+  root. Start the daemon.
 - **Backup:** `board admin backup <dir>` (CLI), which calls the daemon's
   `backup` method. It is local administrator only, over the Unix socket; TCP is
   `forbidden`. `dir` must not exist or be empty; a trailing `/` is ignored,

@@ -507,6 +507,7 @@ async fn a_group_listing_reads_every_shard_once() -> TestResult {
     loop {
         let page = pinned.list_group(after.as_ref()).await?;
         assert!(!page.skipped);
+        assert_eq!(page.unexpected, 0);
         let Some(last) = page.keys.last() else {
             break;
         };
@@ -523,6 +524,34 @@ async fn a_group_listing_reads_every_shard_once() -> TestResult {
     published.sort_unstable();
     assert_eq!(groups.into_iter().flatten().collect::<Vec<_>>(), published);
     assert_eq!(shard_reads(&root) - before, 3);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_group_listing_counts_entries_that_are_not_blobs() -> TestResult {
+    let digest = "ab".repeat(32);
+    let leaf = format!("ab/{digest}");
+    for (entry, directory) in [
+        ("zz/stray", false),
+        ("ab/notahash", false),
+        (leaf.as_str(), true),
+        ("ab", false),
+    ] {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().join("blobs");
+        let store = open_store(&root).await?;
+        let entry = root.join("sha256").join(entry);
+        if directory {
+            fs::create_dir_all(&entry)?;
+        } else {
+            fs::create_dir_all(entry.parent().ok_or("the entry needs a parent")?)?;
+            fs::write(&entry, b"not a blob")?;
+        }
+        let page = store.pin_root().await?.list_group(None).await?;
+        assert_eq!(page.keys, Vec::<BlobKey>::new());
+        assert!(!page.skipped);
+        assert!(page.unexpected > 0);
+    }
     Ok(())
 }
 

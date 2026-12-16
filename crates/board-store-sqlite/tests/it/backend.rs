@@ -19429,6 +19429,67 @@ async fn the_token_count_refuses_a_wal_copy_and_a_file_that_is_not_a_board_datab
     Ok(())
 }
 
+/// The erase syncs the WAL file that SQLite writes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_wal_sync_covers_the_wal_file_that_sqlite_writes() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let real = dir.path().join("real");
+    let links = dir.path().join("links");
+    std::fs::create_dir(&real)?;
+    std::fs::create_dir(&links)?;
+    std::fs::File::create(real.join("board.db"))?;
+    let link = links.join("board.db");
+    std::os::unix::fs::symlink(real.join("board.db"), &link)?;
+    let store: Arc<dyn Store> =
+        Arc::new(tokio::task::spawn_blocking(move || SqliteStore::open(&link)).await??);
+    board_store::conformance::attachment_usage_contract(Arc::clone(&store)).await?;
+    assert!(
+        real.join("board.db-wal").exists(),
+        "SQLite writes its WAL next to the resolved database file"
+    );
+    drop(store);
+    Ok(())
+}
+
+#[test]
+fn wal_path_keeps_non_utf8_bytes() {
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let path = board_store_sqlite::test_support::wal_path_of(b"/tmp/d\xff/board.db");
+    assert_eq!(path.as_os_str().as_bytes(), b"/tmp/d\xff/board.db-wal");
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wal_sync_uses_os_path_bytes() -> TestResult {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt as _};
+
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path().join(OsStr::from_bytes(b"d\xff"));
+    std::fs::create_dir(&dir)?;
+    let path = dir.join("board.db");
+    let store: Arc<dyn Store> =
+        Arc::new(tokio::task::spawn_blocking(move || SqliteStore::open(&path)).await??);
+    board_store::conformance::attachment_usage_contract(store).await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn listing_pending_blob_erasures_does_not_sync_the_wal() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().join("board.db");
+    let store = tokio::task::spawn_blocking(move || SqliteStore::open(&path)).await??;
+    let key = "pending-key".to_owned();
+    store.record_blob_erasure(key.clone()).await?;
+    board_store_sqlite::test_support::fail_wal_sync(&store, true);
+    assert_eq!(store.pending_blob_erasures().await?, vec![key]);
+    assert!(matches!(
+        store.checked_blob_erasures().await,
+        Err(StoreError::Unavailable(message)) if message == "the erasure records are not on disk yet"
+    ));
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn replayed_answer_wait_checks_stored_result_on_both_replay_paths() -> TestResult {
     const EXPECTED_REFUSAL: &str = "the stored wait text cannot be used again";

@@ -28,6 +28,8 @@ use board_store::{StoreError, WriteCtx, Written};
 use rusqlite::{Connection, OpenFlags};
 use serde::{Serialize, de::DeserializeOwned};
 use std::{
+    ffi::{OsStr, OsString},
+    os::unix::ffi::{OsStrExt, OsStringExt},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, Weak,
@@ -658,7 +660,11 @@ pub struct SqliteStore {
     /// with `test-support`.
     #[cfg(feature = "test-support")]
     pub(crate) next_events_after_error: Mutex<Option<StoreError>>,
+    #[cfg(feature = "test-support")]
+    next_delete_blob_erasures_error: AtomicBool,
     pub(crate) redaction: Arc<RedactionCounters>,
+    /// The WAL file that [`board_store::Store::checked_blob_erasures`] syncs.
+    pub(crate) wal: Arc<WalFile>,
     read_watches: Arc<ReadWatches>,
     /// The compaction's counters and hooks (`test_support` reads them).
     #[cfg(feature = "test-support")]
@@ -757,6 +763,8 @@ impl SqliteStore {
             vacuum == db::PendingVacuum::Truncate,
             Arc::clone(&compaction),
         );
+        // Keep the WAL path as OS bytes.
+        let wal = Arc::new(WalFile::new(wal_path(&connection).map_err(db::error)?));
         let admin_grants_only = Arc::new(AtomicBool::new(false));
         let writer_grants = Arc::clone(&admin_grants_only);
         let writer = thread::Builder::new()
@@ -800,7 +808,10 @@ impl SqliteStore {
             unread_delay_ms: AtomicU64::new(0),
             #[cfg(feature = "test-support")]
             next_events_after_error: Mutex::new(None),
+            #[cfg(feature = "test-support")]
+            next_delete_blob_erasures_error: AtomicBool::new(false),
             redaction,
+            wal,
             read_watches,
             #[cfg(feature = "test-support")]
             compaction,
@@ -1472,6 +1483,68 @@ fn writer_loop(
     }
 }
 
+fn wal_path(connection: &Connection) -> rusqlite::Result<Option<PathBuf>> {
+    let mut statement = connection.prepare("PRAGMA database_list")?;
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        if row.get_ref(1)? != rusqlite::types::ValueRef::Text(b"main") {
+            continue;
+        }
+        let file = row.get_ref(2)?.as_bytes().map_err(|error| {
+            rusqlite::Error::FromSqlConversionFailure(
+                2,
+                rusqlite::types::Type::Text,
+                Box::new(error),
+            )
+        })?;
+        return Ok((!file.is_empty()).then(|| wal_path_of(file)));
+    }
+    Ok(None)
+}
+
+fn wal_path_of(file: &[u8]) -> PathBuf {
+    let mut path = OsString::from_vec(file.to_vec());
+    path.push(OsStr::from_bytes(b"-wal"));
+    PathBuf::from(path)
+}
+
+/// The WAL file of the store's database.
+#[derive(Debug)]
+pub(crate) struct WalFile {
+    path: Option<PathBuf>,
+    /// Makes each sync fail when a test sets the flag.
+    #[cfg(feature = "test-support")]
+    fail: std::sync::atomic::AtomicBool,
+}
+
+impl WalFile {
+    fn new(path: Option<PathBuf>) -> Self {
+        Self {
+            path,
+            #[cfg(feature = "test-support")]
+            fail: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    /// Syncs the WAL to make each earlier commit durable.
+    /// It opens the WAL on each call. SQLite can truncate the file while
+    /// the store is open, but it does not remove it.
+    /// If the file is missing, return an error.
+    pub(crate) fn sync(&self) -> std::io::Result<()> {
+        #[cfg(feature = "test-support")]
+        if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(std::io::Error::other("the WAL sync fails (test)"));
+        }
+        let path = self.path.as_deref().ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "the store has no WAL file name",
+            )
+        })?;
+        std::fs::File::open(path)?.sync_all()
+    }
+}
+
 /// Waits for the next job. While a WAL truncate or a compaction is pending
 /// it waits at most one second at a time: it retries the truncate, and runs
 /// a compaction that is due when no job waits, so an idle writer still
@@ -1977,6 +2050,11 @@ pub mod test_support {
     pub use rusqlite::Connection;
     pub use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 
+    /// The WAL path of a database file name given as bytes.
+    pub fn wal_path_of(file: &[u8]) -> std::path::PathBuf {
+        crate::wal_path_of(file)
+    }
+
     use board_store::StoreError;
     use std::sync::Arc;
 
@@ -1990,6 +2068,21 @@ pub mod test_support {
     }
 
     pub use crate::CommitProbe;
+
+    /// Makes each WAL sync of `store` fail while `fail` is set.
+    pub fn fail_wal_sync(store: &crate::SqliteStore, fail: bool) {
+        store
+            .wal
+            .fail
+            .store(fail, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Sets or clears a failure for the next delete erasure lookup.
+    pub fn fail_next_delete_blob_erasures(store: &crate::SqliteStore, fail: bool) {
+        store
+            .next_delete_blob_erasures_error
+            .store(fail, std::sync::atomic::Ordering::SeqCst);
+    }
 
     tokio::task_local! {
         pub(crate) static MEMBER_READ_PROBE: Arc<dyn Fn() + Send + Sync>;
