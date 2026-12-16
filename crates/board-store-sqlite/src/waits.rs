@@ -63,20 +63,24 @@ impl WaitRow {
     }
 
     pub(crate) fn effective_clear_kind(&self) -> Option<WaitClearKind> {
-        let kind = self.data.clear_kind.or_else(|| match self.state.as_str() {
+        if self.is_active() {
+            return None;
+        }
+        let recorded = self.data.clear_kind.or(match self.state.as_str() {
             "answered" => Some(WaitClearKind::Answered),
-            "cleared" if self.ended_comment.is_some() => Some(WaitClearKind::Commented),
-            "cleared" => Some(WaitClearKind::Cleared),
+            "cleared" => None,
             "withdrawn" => Some(WaitClearKind::Withdrawn),
             "forced" => Some(WaitClearKind::Forced),
             "replaced" => Some(WaitClearKind::Replaced),
-            _ => None,
+            _ => Some(WaitClearKind::Unknown),
         });
-        if kind == Some(WaitClearKind::Cleared) {
-            board_store::wait_clear_actor(self.ended_by, self.agent_id, self.asker_id).or(kind)
-        } else {
-            kind
-        }
+        Some(board_store::effective_wait_clear_kind(
+            recorded,
+            self.ended_by,
+            self.agent_id,
+            self.asker_id,
+            self.ended_comment,
+        ))
     }
 
     pub(crate) fn to_snapshot(&self) -> WaitingSnapshot {
@@ -123,9 +127,7 @@ impl WaitRow {
             since: self.is_active().then_some(self.since),
             ended_at: self.ended_at,
             comment: self.ended_comment,
-            clear_kind: (!self.is_active())
-                .then(|| self.effective_clear_kind())
-                .flatten(),
+            clear_kind: self.effective_clear_kind(),
             reason: self.data.clear_reason.clone(),
             target_expired: self.target_expired,
         }

@@ -15383,7 +15383,13 @@ fn check_active_wait_guards(source: &std::path::Path) -> TestResult {
     Ok(())
 }
 
-fn check_wait_downgrade_guards(source: &std::path::Path) -> TestResult {
+fn check_wait_downgrade_guards(
+    source: &std::path::Path,
+    recipient: board_core::AgentId,
+    asker: board_core::AgentId,
+    member: board_core::AgentId,
+) -> TestResult {
+    use board_core::WaitClearKind::{Answered, Cleared, Commented, Duplicate, Forced, Replaced};
     let ended = "schema 45 must reproduce each ended wait";
     let single = "items must have at most one wait";
     let cases = [
@@ -15416,17 +15422,6 @@ fn check_wait_downgrade_guards(source: &std::path::Path) -> TestResult {
         ),
         (
             "UPDATE item_waits SET target_expired=1 WHERE state='cleared'",
-            ended,
-            46,
-        ),
-        (
-            "UPDATE item_waits SET ended_by=asker_id WHERE state='cleared'",
-            ended,
-            46,
-        ),
-        (
-            "UPDATE events SET actor=json_extract(data,'$.changes[0].from.asker.id') \
-             WHERE json_extract(data,'$.changes[0].clear_kind')='cleared'",
             ended,
             46,
         ),
@@ -15464,6 +15459,58 @@ fn check_wait_downgrade_guards(source: &std::path::Path) -> TestResult {
         ),
     ];
     let original = Connection::open(source)?;
+    // Schema 45 must reproduce the Rust outcome for both the row and the event.
+    for (index, (recorded, actor)) in [
+        (Cleared, Some(recipient)),
+        (Cleared, Some(asker)),
+        (Cleared, Some(member)),
+        (Cleared, None),
+        (Answered, Some(member)),
+        (Forced, Some(member)),
+        (Duplicate, Some(member)),
+        (Commented, Some(member)),
+        (Replaced, Some(member)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let kind = board_store::effective_wait_clear_kind(
+            Some(recorded),
+            actor,
+            recipient,
+            Some(asker),
+            None,
+        );
+        let state = if recorded == Answered {
+            "answered"
+        } else {
+            "cleared"
+        };
+        for event in [false, true] {
+            let path = source.with_extension(format!("kind-{index}-{event}.db"));
+            original.execute("VACUUM INTO ?", [path.to_str().ok_or("fixture path")?])?;
+            let copy = Connection::open(&path)?;
+            let actor = actor.map(|id| id.to_string());
+            let rows = copy.execute(
+                "UPDATE item_waits SET ended_by=CASE WHEN ?1 THEN ended_by ELSE ?2 END,\
+                 data=json_set(data,'$.clear_kind',?3) WHERE state=?4",
+                params![event, actor, recorded.as_str(), state],
+            )?;
+            let events = copy.execute(
+                "UPDATE events SET actor=CASE WHEN ?1 THEN ?2 ELSE actor END,\
+                 data=json_set(data,'$.changes[0].clear_kind',?3) \
+                 WHERE json_extract(data,'$.changes[0].clear_kind')=?4",
+                params![event, actor, recorded.as_str(), state],
+            )?;
+            assert_eq!((rows, events), (1, 1));
+            drop(copy);
+            if matches!(kind, Cleared | Commented | Duplicate | Answered) {
+                run_in_sqlite3_shell(&path, &runbook_46_to_45()?)?;
+            } else {
+                assert_wait_refusal(&path, ended, 46)?;
+            }
+        }
+    }
     for (newer, older) in [
         ("active", "cleared"),
         ("answered", "cleared"),
@@ -21671,14 +21718,19 @@ async fn item_waits_upgrade_preserves_waits_store_id_and_history() -> TestResult
             .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?,
         45
     );
-    for (source, actor, expected) in [
+    for (index, (source, actor, expected)) in [
         (&compatible, target.actor.id(), Commented),
         (&compatible, writer.actor.id(), Withdrawn),
         (&compatible, None, Unknown),
         (&answer_path, target.actor.id(), Cleared),
         (&answer_path, writer.actor.id(), Withdrawn),
-    ] {
-        let sample = source.with_extension(format!("{}.db", expected.as_str()));
+        (&answer_path, second.actor.id(), Unknown),
+        (&answer_path, None, Unknown),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let sample = source.with_extension(format!("history-{index}.db"));
         Connection::open(source)?
             .execute("VACUUM INTO ?", [sample.to_str().ok_or("fixture path")?])?;
         let actor = actor.map(|id| id.to_string());
@@ -21691,7 +21743,7 @@ async fn item_waits_upgrade_preserves_waits_store_id_and_history() -> TestResult
              AND json_extract(data,'$.changes[0].answers') IS NOT NULL",
             params![
                 actor,
-                matches!(expected, Commented | Unknown),
+                source == &compatible && matches!(expected, Commented | Unknown),
                 structured.to_string(),
                 struct_wait_id.to_string()
             ],
@@ -21786,7 +21838,12 @@ async fn item_waits_upgrade_preserves_waits_store_id_and_history() -> TestResult
             .target_expired
     );
     reopened.close().await?;
-    check_wait_downgrade_guards(&answer_path)?;
+    check_wait_downgrade_guards(
+        &answer_path,
+        recipient_id,
+        writer.actor.id().ok_or("asker")?,
+        second.actor.id().ok_or("member")?,
+    )?;
     let projects = SqliteStore::open(&answer_path)?;
     let mut project = task_input(board.id, "Structured project")?;
     project.kind = ItemKind::Project;

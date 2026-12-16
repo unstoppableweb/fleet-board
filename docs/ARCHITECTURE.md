@@ -572,7 +572,8 @@ that duplicate's board.
     For `cleared`, check `clear_kind`, not the state alone. For a stored
     `cleared` kind, compare the event actor or row `ended_by` with the
     recipient first. A match keeps `cleared`. Otherwise a match with a
-    known asker means `withdrawn`. Other explicit kinds take priority.
+    known asker means `withdrawn`. An absent or unmatched ender classifies
+    as `unknown`. Other explicit kinds take priority.
     For a single-wait event without a kind (including SQLite before 0046),
     use the answers, force flag or duplicate move or release, in that order. These
     identify the outcome even without an actor. Otherwise compare the actor
@@ -4434,9 +4435,10 @@ One database file `$BOARD_HOME/board.db`.
     WHERE i.waiting_on IS NULL),
   ends AS MATERIALIZED (
     SELECT *,CASE
-      WHEN json_extract(delta,'$.clear_kind')='cleared'
-        AND actor=json_extract(delta,'$.from.asker.id')
-        AND actor<>json_extract(delta,'$.from.agent.id') THEN 'withdrawn'
+      WHEN json_extract(delta,'$.clear_kind')='cleared' THEN CASE
+        WHEN actor=json_extract(delta,'$.from.agent.id') THEN 'cleared'
+        WHEN actor=json_extract(delta,'$.from.asker.id') THEN 'withdrawn'
+        ELSE 'unknown' END
       WHEN json_extract(delta,'$.clear_kind') IS NOT NULL THEN json_extract(delta,'$.clear_kind')
       WHEN json_extract(delta,'$.answers') IS NOT NULL THEN 'answered'
       WHEN json_extract(delta,'$.forced') THEN 'forced'
@@ -4467,7 +4469,8 @@ One database file `$BOARD_HOME/board.db`.
           OR json_extract(delta,'$.reason') IS NOT json_extract(w.data,'$.clear_reason')
           OR outcome IS NOT coalesce(json_extract(w.data,'$.clear_kind'),CASE
             WHEN w.state='answered' THEN 'answered' WHEN w.ended_comment IS NOT NULL THEN 'commented' ELSE 'cleared' END)
-          OR (outcome='cleared' AND w.ended_by=w.asker_id AND w.ended_by<>w.agent_id)
+          OR ((outcome='cleared' OR (outcome='commented' AND json_extract(w.data,'$.clear_kind') IS NULL))
+            AND w.ended_by IS NOT w.agent_id)
           OR (outcome='answered')<>(w.state='answered')));
   CREATE TEMP TABLE downgrade_active_guard (
     projected INTEGER NOT NULL CONSTRAINT "active wait projections must match" CHECK (projected=1),

@@ -484,6 +484,24 @@ pub fn wait_clear_actor(
     }
 }
 
+pub fn effective_wait_clear_kind(
+    recorded: Option<board_core::WaitClearKind>,
+    actor: Option<AgentId>,
+    recipient: AgentId,
+    asker: Option<AgentId>,
+    comment: Option<CommentId>,
+) -> board_core::WaitClearKind {
+    use board_core::WaitClearKind;
+    let actor_kind = wait_clear_actor(actor, recipient, asker);
+    match recorded {
+        None if comment.is_some() && actor_kind == Some(WaitClearKind::Cleared) => {
+            WaitClearKind::Commented
+        }
+        None | Some(WaitClearKind::Cleared) => actor_kind.unwrap_or(WaitClearKind::Unknown),
+        Some(kind) => kind,
+    }
+}
+
 pub fn wait_clear_kind(
     actor: &ActorRef,
     wait_id: Option<board_core::WaitId>,
@@ -552,22 +570,20 @@ impl EndedWait {
                 ..
             }
         );
-        let actor_kind = wait_clear_actor(
+        let recorded = match clear_kind {
+            Some(kind) => Some(*kind),
+            None if answers.is_some() => Some(WaitClearKind::Answered),
+            None if *forced => Some(WaitClearKind::Forced),
+            None if duplicate => Some(WaitClearKind::Duplicate),
+            None => None,
+        };
+        let kind = effective_wait_clear_kind(
+            recorded,
             event.actor,
             snapshot.agent.id,
             snapshot.asker.as_ref().map(|agent| agent.id),
+            *comment,
         );
-        let kind = match clear_kind {
-            Some(WaitClearKind::Cleared) => actor_kind.unwrap_or(WaitClearKind::Cleared),
-            Some(kind) => *kind,
-            None if answers.is_some() => WaitClearKind::Answered,
-            None if *forced => WaitClearKind::Forced,
-            None if duplicate => WaitClearKind::Duplicate,
-            None if comment.is_some() && actor_kind == Some(WaitClearKind::Cleared) => {
-                WaitClearKind::Commented
-            }
-            None => actor_kind.unwrap_or(WaitClearKind::Unknown),
-        };
         Some(Self {
             wait_id: snapshot.wait_id?,
             snapshot: snapshot.clone(),

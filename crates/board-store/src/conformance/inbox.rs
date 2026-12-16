@@ -3090,7 +3090,8 @@ fn check_wait_end_kinds(events: &[Arc<Event>], member: AgentId) -> CaseResult {
         (None, asker, false, None, Duplicate),
         (recipient, recipient, false, Some(Cleared), Cleared),
         (recipient, asker, false, Some(Cleared), Cleared),
-        (None, None, false, Some(Cleared), Cleared),
+        (None, None, false, Some(Cleared), Unknown),
+        (Some(member), asker, false, Some(Cleared), Unknown),
         (asker, asker, false, Some(Cleared), Withdrawn),
     ] {
         let mut sample = event.clone();
