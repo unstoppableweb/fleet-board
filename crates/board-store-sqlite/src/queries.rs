@@ -1718,6 +1718,8 @@ const SCAN_WINDOW: i64 = 1024;
 /// The sequence and tag of an examined event row.
 type EventPosition = (Seq, EventTag);
 
+type ScopedEventRead<'a> = (AgentId, &'a Deadline, &'a Continuations);
+
 /// Read small, ordered batches. Only rows that pass the full grant check
 /// count towards the result. Replay preserves ordinary partial-scope rows
 /// so the transport can request a snapshot.
@@ -1872,8 +1874,6 @@ fn event_scope_visible(
     }
     Ok(true)
 }
-
-type ScopedEventRead<'a> = (AgentId, &'a Deadline, &'a Continuations);
 
 fn event_page_token(
     items: &mut Vec<Event>,
@@ -2055,10 +2055,20 @@ pub(crate) fn activity(
     timeline: StoreId,
     mut query: ActivityQuery,
     request: &PageRequest,
-    access: Option<ScopedEventRead<'_>>,
+    member: Option<AgentId>,
+    deadline: &Deadline,
+    scans: &Continuations,
 ) -> Result<Page<Event>> {
-    let member = access.map(|(member, _, _)| member);
+    query.normalize(request).map_err(db::invalid)?;
     if let Some(member) = member {
+        for board in query.filters.boards.iter().flatten() {
+            if !db::is_board_member(conn, *board, member)? {
+                return Err(StoreError::NotFound { what: "board" });
+            }
+        }
+        for project in query.filters.projects.iter().flatten() {
+            hosted_item(conn, &ItemRef::Id(ItemId::Project(*project)), member)?;
+        }
         match query.scope {
             ActivityScope::AllBoards => {}
             ActivityScope::Board(board) => {
@@ -2074,22 +2084,15 @@ pub(crate) fn activity(
             }
         }
     }
-    query.normalize(request).map_err(db::invalid)?;
-    if query.filters != board_core::ActivityFilters::default() {
-        return Err(StoreError::Invalid("unsupported activity filters".into()));
-    }
-    let scoped =
-        access.map(|(member, _, scans)| (scans, Scope::Activity(member, query.clone()), timeline));
-    let private = scoped
-        .as_ref()
-        .map(|(scans, scope, _)| scans.page_after(conn, timeline, request, scope))
-        .transpose()?
-        .flatten();
-    let after: Option<u64> = if private.is_some() {
-        private
-    } else {
-        token(request)?
+    let scope = match member {
+        Some(id) => Scope::Activity(id, query.clone()),
+        None => Scope::LocalActivity(query.clone()),
     };
+    let after = scans.page_after(conn, timeline, request, &scope)?;
+    if request.after.is_some() && after.is_none() {
+        return Err(StoreError::SnapshotRequired);
+    }
+    let scoped = Some((scans, scope, timeline));
     let mut since_seq = 0;
     let mut since_at = None;
     match query.since {
@@ -2166,7 +2169,7 @@ pub(crate) fn activity(
         member,
         false,
         true,
-        access.map(|(_, deadline, _)| deadline),
+        Some(deadline),
         |position, batch| {
             activity_sql(
                 &query,
@@ -2203,6 +2206,13 @@ struct ActivityExtraFilters {
     relations: bool,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct ActivityBounds {
+    after: Option<u64>,
+    since_seq: u64,
+    since_at: Option<i64>,
+}
+
 fn activity_sql(
     query: &ActivityQuery,
     after: Option<u64>,
@@ -2221,7 +2231,23 @@ fn activity_sql(
     };
     match &query.scope {
         ActivityScope::AllBoards => {
-            return Err(StoreError::Invalid("unsupported activity scope".into()));
+            sql = format!(
+                "SELECT {PROJECTION} FROM events WHERE board_id IS NOT NULL AND (item_id IS NOT NULL OR kind IN {BOARD_ACTIVITY_KINDS})"
+            );
+            values = Vec::new();
+            append_activity_filters(
+                &mut sql,
+                &mut values,
+                ActivityBounds {
+                    after,
+                    since_seq,
+                    since_at,
+                },
+                kinds,
+                extra_filters,
+                &query.filters,
+            )?;
+            limit(&mut sql, &mut values);
         }
         ActivityScope::Board(board) => {
             // Item events, plus the board events that record who may do
@@ -2233,11 +2259,14 @@ fn activity_sql(
             append_activity_filters(
                 &mut sql,
                 &mut values,
-                after,
-                since_seq,
-                since_at,
+                ActivityBounds {
+                    after,
+                    since_seq,
+                    since_at,
+                },
                 kinds,
                 extra_filters,
+                &query.filters,
             )?;
             limit(&mut sql, &mut values);
         }
@@ -2249,11 +2278,14 @@ fn activity_sql(
             append_activity_filters(
                 &mut sql,
                 &mut values,
-                after,
-                since_seq,
-                since_at,
+                ActivityBounds {
+                    after,
+                    since_seq,
+                    since_at,
+                },
                 kinds,
                 extra_filters,
+                &query.filters,
             )?;
             limit(&mut sql, &mut values);
         }
@@ -2266,11 +2298,14 @@ fn activity_sql(
                 append_activity_filters(
                     &mut arm,
                     &mut values,
-                    after,
-                    since_seq,
-                    since_at,
+                    ActivityBounds {
+                        after,
+                        since_seq,
+                        since_at,
+                    },
                     kinds,
                     extra_filters,
+                    &query.filters,
                 )?;
                 limit(&mut arm, &mut values);
                 Ok((arm, values))
@@ -2292,22 +2327,48 @@ fn activity_sql(
 fn append_activity_filters(
     sql: &mut String,
     values: &mut Vec<Value>,
-    after: Option<u64>,
-    since_seq: u64,
-    since_at: Option<i64>,
+    bounds: ActivityBounds,
     kinds: &[&str],
     extra: ActivityExtraFilters,
+    filters: &board_core::ActivityFilters,
 ) -> Result<()> {
     sql.push_str(" AND kind<>'owner_activity'");
     sql.push_str(" AND seq>?");
-    values.push(db::integer(since_seq)?.into());
-    if let Some(after) = after {
+    values.push(db::integer(bounds.since_seq)?.into());
+    if let Some(after) = bounds.after {
         sql.push_str(" AND seq<?");
         values.push(db::integer(after)?.into());
     }
-    if let Some(at) = since_at {
+    if let Some(at) = bounds.since_at {
         sql.push_str(" AND at>=?");
         values.push(at.into());
+    }
+    if let Some(source) = filters.source {
+        sql.push_str(" AND actor=?");
+        values.push(source.to_string().into());
+    }
+    if let Some(boards) = &filters.boards {
+        sql.push_str(" AND board_id IN (");
+        sql.push_str(&vec!["?"; boards.len()].join(","));
+        sql.push(')');
+        values.extend(boards.iter().map(|board| Value::Text(board.to_string())));
+    }
+    if let Some(projects) = &filters.projects {
+        sql.push_str(" AND (project_id IN (");
+        sql.push_str(&vec!["?"; projects.len()].join(","));
+        sql.push_str(") OR from_project_id IN (");
+        sql.push_str(&vec!["?"; projects.len()].join(","));
+        sql.push_str("))");
+        values.extend(
+            projects
+                .iter()
+                .map(|project| Value::Text(project.to_string())),
+        );
+        values.extend(
+            projects
+                .iter()
+                .map(|project| Value::Text(project.to_string())),
+        );
     }
     let dependency_filter = "(EXISTS(SELECT 1 FROM json_each(events.data,'$.changes') AS change WHERE json_extract(change.value,'$.field') IN ('dependencies','dependents')) OR EXISTS(SELECT 1 FROM json_each(events.data,'$.fields') AS field WHERE field.value='open_deps'))";
     let subscriber_filter = "EXISTS(SELECT 1 FROM json_each(events.data,'$.changes') AS change WHERE json_extract(change.value,'$.field')='subscription_level')";

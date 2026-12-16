@@ -821,6 +821,66 @@ pub async fn activity_paging_filters_and_scope_contract(store: Arc<dyn Store>) -
     let unique: HashSet<_> = all.iter().map(|event| event.seq).collect();
     assert_eq!(unique.len(), all.len());
 
+    let across = query(ActivityScope::AllBoards, Vec::new(), None);
+    let mut expected = all.clone();
+    expected
+        .extend(activity_all(store.as_ref(), ActivityScope::Board(other_board.board.id)).await?);
+    expected.sort_unstable_by_key(|event| std::cmp::Reverse(event.seq));
+    let combined = collect_activity(store.as_ref(), across.clone(), 2).await;
+    assert!(
+        combined.is_ok(),
+        "all-board activity must accept a paged read: {:?}",
+        combined.as_ref().err()
+    );
+    assert_eq!(combined?, expected);
+
+    let member = role_member.actor.id().ok_or(StoreError::Unauthorized)?;
+    let visible = store
+        .activity_for_member(across.clone(), PageRequest::first(), member)
+        .await?;
+    assert_eq!(visible.items, all);
+    let mut selected = across.clone();
+    selected.filters.source = Some(member);
+    selected.filters.boards = Some(vec![board.board.id]);
+    selected.kinds = vec![ActivityKind::Subscribers];
+    let joined = collect_activity(store.as_ref(), selected.clone(), 1).await?;
+    assert_eq!(joined.len(), 1);
+    assert!(matches!(joined[0].body, EventBody::MemberJoined { .. }));
+    selected.filters.boards = Some(vec![other_board.board.id]);
+    assert_eq!(
+        collect_activity(store.as_ref(), selected, 1).await?.len(),
+        0
+    );
+
+    let page = store
+        .activity_for_member(across.clone(), page_request(1, None), member)
+        .await?;
+    assert!(page.next.is_some());
+    let resume = page_request(1, page.next);
+    let mut changed = across.clone();
+    changed.filters.viewer = Some(member);
+    assert!(matches!(
+        store
+            .activity_for_member(changed, resume.clone(), member)
+            .await,
+        Err(StoreError::SnapshotRequired)
+    ));
+    let mut restricted = across.clone();
+    restricted.filters.boards = Some(vec![board.board.id]);
+    assert!(matches!(
+        store.activity_for_member(restricted, resume, member).await,
+        Err(StoreError::SnapshotRequired)
+    ));
+    let page = store
+        .activity_for_member(across.clone(), page_request(1, None), member)
+        .await?;
+    assert!(page.next.is_some());
+    store.leave_board(&role_member, board.board.id).await?;
+    let after_leave = store
+        .activity_for_member(across, page_request(1, page.next), member)
+        .await?;
+    assert_eq!(after_leave.items.len(), 0);
+
     let comments = store
         .activity(
             query(
@@ -1012,6 +1072,22 @@ pub async fn project_activity_history_contract(store: Arc<dyn Store>) -> CaseRes
             _ => None,
         })
         .ok_or_else(|| StoreError::Internal("project move did not update the task".into()))?;
+    let mut projects = query(ActivityScope::Board(board.board.id), Vec::new(), None);
+    let source = project_id(project_a.id)?;
+    let destination = project_id(project_b.id)?;
+    for ids in [vec![source], vec![destination], vec![source, destination]] {
+        projects.filters.projects = Some(ids);
+        let events = collect_activity(store.as_ref(), projects.clone(), 1).await;
+        assert!(
+            events.is_ok(),
+            "project filters must accept a paged read: {:?}",
+            events.as_ref().err()
+        );
+        assert_eq!(
+            events?.iter().filter(|event| event.seq == move_seq).count(),
+            1
+        );
+    }
     store
         .update_item(
             &context(store.as_ref(), 30).await?,

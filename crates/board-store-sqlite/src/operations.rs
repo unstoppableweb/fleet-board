@@ -7138,8 +7138,11 @@ impl Store for SqliteStore {
         query: board_core::ActivityQuery,
         page: PageRequest,
     ) -> Result<Page<Event>> {
-        self.read(move |conn, timeline| queries::activity(conn, timeline, query, &page, None))
-            .await
+        let scans = Arc::clone(&self.scan_continuations);
+        self.read_budgeted(move |conn, timeline, deadline| {
+            queries::activity(conn, timeline, query, &page, None, deadline, &scans)
+        })
+        .await
     }
     async fn activity_for_member(
         &self,
@@ -7149,13 +7152,7 @@ impl Store for SqliteStore {
     ) -> Result<Page<Event>> {
         let scans = Arc::clone(&self.scan_continuations);
         self.read_budgeted(move |conn, timeline, deadline| {
-            queries::activity(
-                conn,
-                timeline,
-                query,
-                &page,
-                Some((member, deadline, &scans)),
-            )
+            queries::activity(conn, timeline, query, &page, Some(member), deadline, &scans)
         })
         .await
     }
