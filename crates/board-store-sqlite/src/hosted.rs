@@ -1,7 +1,7 @@
 use crate::{Result, db, queries};
 use board_core::{
-    AgentId, Attachment, BoardId, BoardRef, CommentId, ConflictReason, ItemCard, ItemId, ItemRef,
-    RelatedItem,
+    AgentId, Attachment, BoardId, BoardRef, CommentId, ConflictReason, DELETED_COMMENT_TEXT,
+    ItemCard, ItemId, ItemRef, RelatedItem,
 };
 use board_store::{
     ErasureSource, StoreError, StoredResult, WriteCtx,
@@ -556,17 +556,30 @@ fn checked<T: Serialize + DeserializeOwned>(value: Value) -> Result<Value> {
 }
 
 /// Whether a delete's stored result holds no removable text: a count, a
-/// comment tombstone, or an attachment with the placeholder metadata.
+/// comment tombstone with only placeholder attachments, or an attachment
+/// with the placeholder metadata.
 fn data_free_result(method: &str, payload: &Value) -> bool {
     match method {
-        "delete_item" | "delete_board" | "delete_comment" => true,
-        "delete_attachment" => {
-            serde_json::from_value::<Attachment>(payload.clone()).is_ok_and(|attachment| {
-                let mut placeholder = attachment.clone();
-                placeholder.redact_file_metadata();
-                placeholder == attachment
-            })
-        }
+        "delete_item" | "delete_board" => true,
+        "delete_comment" => serde_json::from_value::<board_store::CommentDeleted>(payload.clone())
+            .is_ok_and(|reply| {
+                let comment = &reply.comment;
+                comment.is_deleted()
+                    && comment.body.as_str() == DELETED_COMMENT_TEXT
+                    && comment.mentions.is_empty()
+                    && comment.structured.is_none()
+                    && comment.attachments.is_empty()
+                    && reply.removed_attachments.iter().all(is_placeholder)
+            }),
+        "delete_attachment" => serde_json::from_value::<Attachment>(payload.clone())
+            .is_ok_and(|attachment| is_placeholder(&attachment)),
         _ => false,
     }
+}
+
+/// Whether an attachment holds only the placeholder file metadata.
+fn is_placeholder(attachment: &Attachment) -> bool {
+    let mut placeholder = attachment.clone();
+    placeholder.redact_file_metadata();
+    placeholder == *attachment
 }
