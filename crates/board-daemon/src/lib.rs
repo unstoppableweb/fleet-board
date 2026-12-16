@@ -64,6 +64,7 @@ pub mod test_support {
         hold_erase_start: Mutex<Option<ChangeHold>>,
         sweep_clock_ms: std::sync::atomic::AtomicI64,
         pub(crate) scope_inbox_reads: std::sync::atomic::AtomicUsize,
+        pub(crate) fail_inbox_scoping: AtomicBool,
     }
 
     /// The pending signal and the release of [`hold_next_credential_change`].
@@ -146,6 +147,14 @@ pub mod test_support {
     /// How many store reads have scoped hosted inbox messages on `board`.
     pub fn scope_inbox_reads(board: &Board) -> usize {
         board.hooks().scope_inbox_reads.load(Ordering::SeqCst)
+    }
+
+    /// The next hosted inbox scoping read fails.
+    pub fn fail_next_inbox_scoping(board: &Board) {
+        board
+            .hooks()
+            .fail_inbox_scoping
+            .store(true, Ordering::SeqCst);
     }
 
     /// The next post-commit revocation read (`revoke_stale`) fails.

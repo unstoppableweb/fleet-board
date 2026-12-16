@@ -1506,7 +1506,20 @@ impl Board {
             method,
             "list_inbox" | "read_messages" | "inbox_hook" | "inbox_after"
         ) {
-            self.scope_inbox_result(actor, method, &mut result).await?;
+            // A first run has marked its messages read: a failed scoping
+            // asks the caller to read the same ids again.
+            let first_read = method == "read_messages"
+                && again.is_none()
+                && result.get("replayed") != Some(&Value::Bool(true));
+            self.scope_inbox_result(actor, method, &mut result)
+                .await
+                .map_err(|error| {
+                    if first_read {
+                        first_run_messages_unreleased()
+                    } else {
+                        error
+                    }
+                })?;
         }
         Ok(result)
     }
@@ -6482,6 +6495,19 @@ pub fn first_run_reply_withheld() -> ApiError {
     ApiError::read_first(
         "the change committed, but a delete committed before the reply was sent; \
          read the current state, and do not send this request again as it is",
+    )
+}
+
+/// The error of a first-run `read_messages` whose messages are marked read
+/// but whose reply is not released: `unavailable`, retryable, with
+/// `details.reread_ids`. The same ids read the messages again.
+pub fn first_run_messages_unreleased() -> ApiError {
+    ApiError::with_details(
+        board_protocol::ErrorCode::Unavailable,
+        "the messages are marked read, but the reply was not released; \
+         read the same ids again",
+        Some(serde_json::json!({ "reread_ids": true })),
+        true,
     )
 }
 

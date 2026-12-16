@@ -49,13 +49,17 @@ const READERS: usize = 5;
 
 /// The read connections that budgeted pages (`query_items`) can hold at one
 /// time. The other connections stay free for the other reads: the board
-/// view, `get_item` and the inbox always get a connection.
+/// view, `get_item` and the inbox always get a connection. The hosted inbox
+/// scoping read (`scope_inbox_items`) takes one of these permits.
 const QUERY_READERS: usize = 2;
 
 /// The read connections that `stats` reads can hold at one time. They never
 /// take a [`QUERY_READERS`] permit, so a long `stats` read leaves the
 /// `query_items` capacity as it is.
 const STATS_READERS: usize = 1;
+
+/// The time budget of a hosted inbox scoping read (`scope_inbox_items`).
+const HOSTED_SCOPE_BUDGET: Duration = Duration::from_secs(5);
 
 pub(crate) type Result<T> = std::result::Result<T, StoreError>;
 type Work = Box<dyn FnOnce(&Connection, bool) -> Result<Outcome> + Send>;
@@ -638,6 +642,9 @@ pub struct SqliteStore {
     /// The time budget of one `query_items` page, in milliseconds
     /// ([`board_core::limits::QUERY_PAGE_BUDGET_MS`]; tests can change it).
     query_budget_ms: AtomicU64,
+    /// The time budget of a hosted inbox scoping read, in milliseconds
+    /// ([`HOSTED_SCOPE_BUDGET`]; tests can change it).
+    scope_budget_ms: AtomicU64,
     /// The cap of the small-set path of a `query_items` page
     /// ([`board_core::limits::QUERY_SMALL_SET_CAP`]). Tests can change it.
     query_small_set_cap: AtomicUsize,
@@ -798,6 +805,9 @@ impl SqliteStore {
             query_permits: Arc::new(Semaphore::new(QUERY_READERS)),
             stats_permits: Arc::new(Semaphore::new(STATS_READERS)),
             query_budget_ms: AtomicU64::new(board_core::limits::QUERY_PAGE_BUDGET_MS),
+            scope_budget_ms: AtomicU64::new(
+                u64::try_from(HOSTED_SCOPE_BUDGET.as_millis()).unwrap_or(u64::MAX),
+            ),
             query_small_set_cap: AtomicUsize::new(board_core::limits::QUERY_SMALL_SET_CAP),
             writer_clock: WriterClockSlot::new(),
             #[cfg(feature = "test-support")]
@@ -852,6 +862,15 @@ impl SqliteStore {
         f: impl FnOnce(&Connection, StoreId, &budget::Deadline) -> Result<T> + Send + 'static,
     ) -> Result<T> {
         let budget = Duration::from_millis(self.query_budget_ms.load(Ordering::Relaxed));
+        self.read_within(budget, f).await
+    }
+
+    /// [`Self::read_budgeted`] with the time budget `budget`.
+    async fn read_within<T: Send + 'static>(
+        &self,
+        budget: Duration,
+        f: impl FnOnce(&Connection, StoreId, &budget::Deadline) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
         #[cfg(feature = "test-support")]
         let probe = self.query_probe.get()?;
         #[cfg(not(feature = "test-support"))]
@@ -2408,6 +2427,15 @@ pub mod test_support {
     /// short or a spent budget to stop a page on the production path.
     pub fn set_query_budget(store: &crate::SqliteStore, budget: std::time::Duration) {
         store.query_budget_ms.store(
+            u64::try_from(budget.as_millis()).unwrap_or(u64::MAX),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+
+    /// Sets the time budget of a hosted inbox scoping read (production uses
+    /// 5 seconds).
+    pub fn set_scope_budget(store: &crate::SqliteStore, budget: std::time::Duration) {
+        store.scope_budget_ms.store(
             u64::try_from(budget.as_millis()).unwrap_or(u64::MAX),
             std::sync::atomic::Ordering::Relaxed,
         );
