@@ -84,6 +84,7 @@ impl BeforePublish {
 struct ControlledBlobStore {
     inner: Arc<LocalBlobStore>,
     publish_gate: Option<Arc<Gate>>,
+    publish_before_gate: Option<(Arc<Gate>, Arc<AtomicBool>)>,
     before_publish: Arc<BeforePublish>,
     copy_gate: Option<Arc<Gate>>,
     space: Option<Arc<SpaceScript>>,
@@ -121,6 +122,7 @@ impl ControlledBlobStore {
         Self {
             inner,
             publish_gate: None,
+            publish_before_gate: None,
             before_publish: Arc::default(),
             copy_gate: None,
             space: None,
@@ -185,6 +187,7 @@ impl BlobStore for ControlledBlobStore {
         Ok(Arc::new(ControlledBlobRoot {
             inner: self.inner.pin_root().await?,
             publish_gate: self.publish_gate.clone(),
+            publish_before_gate: self.publish_before_gate.clone(),
             before_publish: Arc::clone(&self.before_publish),
             published: Arc::clone(&self.published),
             delete_gate: self.delete_gate.clone(),
@@ -285,6 +288,7 @@ impl BlobStore for ControlledBlobStore {
 struct ControlledBlobRoot {
     inner: Arc<dyn PinnedBlobRoot>,
     publish_gate: Option<Arc<Gate>>,
+    publish_before_gate: Option<(Arc<Gate>, Arc<AtomicBool>)>,
     before_publish: Arc<BeforePublish>,
     published: Arc<AtomicU64>,
     delete_gate: Option<Arc<Gate>>,
@@ -444,7 +448,22 @@ impl PinnedBlobRoot for ControlledBlobRoot {
 
     async fn publish(&self, staged: Staged) -> Result<BlobRef, BlobError> {
         self.before_publish.run()?;
-        let blob = self.inner.publish(staged).await?;
+        let blob = if let Some((gate, armed)) = &self.publish_before_gate
+            && armed.swap(false, Ordering::AcqRel)
+        {
+            let gate = Arc::clone(gate);
+            let inner = Arc::clone(&self.inner);
+            tokio::spawn(async move {
+                gate.stop().await;
+                let result = inner.publish(staged).await;
+                gate.entered.notify_one();
+                result
+            })
+            .await
+            .map_err(|error| BlobError::Internal(error.to_string()))??
+        } else {
+            self.inner.publish(staged).await?
+        };
         self.published.fetch_add(1, Ordering::AcqRel);
         if let Some(gate) = &self.publish_gate {
             gate.stop().await;
@@ -1658,6 +1677,68 @@ async fn holds_file(local: &LocalBlobStore, bytes: &[u8]) -> TestResult<bool> {
         }
     }
     Ok(false)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cancelled_publication_leaves_no_file_after_a_delete() -> TestResult {
+    const BYTES: &[u8] = b"cancelled publication";
+    let temp = tempfile::tempdir()?;
+    let local = Arc::new(LocalBlobStore::open(temp.path().join("attachments")).await?);
+    let gate = Arc::new(Gate::default());
+    let armed = Arc::new(AtomicBool::new(false));
+    let blobs = Arc::new(ControlledBlobStore {
+        publish_before_gate: Some((Arc::clone(&gate), Arc::clone(&armed))),
+        ..ControlledBlobStore::plain(Arc::clone(&local))
+    });
+    let lock = BlobLock::default();
+    let committed = Arc::new(Gate::default());
+    let hook = armed_hook(&committed, &Arc::new(AtomicBool::new(true)));
+    let (_home, board, actor, item, store) =
+        Box::pin(setup_with_lock(blobs, lock.clone(), None, Some(hook))).await?;
+    let service = Arc::clone(board.attachments().ok_or("attachments were not enabled")?);
+    let request = upload_request(item, u64::try_from(BYTES.len())?);
+    let first = service
+        .upload(request.clone(), &actor, None, &mut Cursor::new(BYTES))
+        .await?;
+    armed.store(true, Ordering::Release);
+    let upload = tokio::spawn({
+        let actor = actor.clone();
+        async move {
+            service
+                .upload(request, &actor, None, &mut Cursor::new(BYTES))
+                .await
+        }
+    });
+    let wait = Duration::from_secs(10);
+    timeout(wait, gate.entered.notified()).await?;
+    upload.abort();
+    assert!(upload.await.is_err_and(|error| error.is_cancelled()));
+    let held = {
+        let mut probe = std::pin::pin!(lock.exclusive());
+        futures::poll!(&mut probe).is_pending()
+    };
+    let request = json!({"method":"delete_attachment","params":{"attachment":first.attachment.id}});
+    let mut delete = tokio::spawn(async move { dispatch(&board, &actor, request).await });
+    timeout(wait, committed.entered.notified()).await?;
+    committed.release.notify_one();
+    if !held {
+        timeout(wait, &mut delete).await???;
+    }
+    gate.release.notify_one();
+    timeout(wait, gate.entered.notified()).await?;
+    if held {
+        timeout(wait, delete).await???;
+    }
+    assert!(
+        !holds_file(&local, BYTES).await?,
+        "the cancelled upload published the file after the delete"
+    );
+    assert_eq!(store.pending_blob_erasures().await?, Vec::<String>::new());
+    let attachments = store
+        .list_attachments(item, None, PageRequest::first())
+        .await?;
+    assert_eq!(attachments.items.len(), 0);
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

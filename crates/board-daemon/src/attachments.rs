@@ -25,7 +25,9 @@ use board_core::{
     ContentType, Cursor, IdempotencyKey, ItemId, ItemRef, Sha256Hex, StoreId, Timestamp,
 };
 use board_protocol::{ApiError, ErrorCode, rpc::BackupResult};
-use board_store::{BlobErasure, Idempotency, NewAttachment, Store, StoredResult, WriteCtx};
+use board_store::{
+    BlobErasure, Idempotency, NewAttachment, Store, StoredResult, WriteCtx, commit_note::CommitNote,
+};
 use serde_json::json;
 use tokio::{
     io::AsyncRead,
@@ -521,38 +523,60 @@ impl AttachmentService {
                 return Err(error);
             }
         };
-        let blob = pinned
-            .publish(staged)
-            .await
-            .map_err(|error| map_blob_error(&error))?;
-        let digest = Sha256Hex::parse(&blob.sha256)
-            .map_err(|_| ApiError::internal("published attachment digest was invalid"))?;
         let store = Arc::clone(&self.store);
-        let new = NewAttachment {
-            item,
-            comment: request.comment,
-            blob: BlobDigest {
-                key: blob.key.to_string(),
-                size: blob.size,
-                sha256: digest,
-            },
-            name,
-            content_type: stored_type,
-            quota_bytes: self.limits.quota_bytes,
-            total_quota_bytes: self.limits.total_quota_bytes,
-            if_owner,
-        };
-        // Hold the publication lock until the write finishes. If the write
-        // fails, run the erase in the same task.
-        let key = blob.key.to_string();
+        let limits = self.limits;
+        let comment = request.comment;
         let service = Arc::clone(self);
         // A spawned task is outside the caller's commit note scope: the
         // write records its commit in a scope of its own, which goes back
         // with the result.
         let scope = board_store::write_scope::capture();
-        let (written, note) = tokio::spawn(async move {
-            let write = board_store::write_scope::resume(scope, store.add_attachment(&ctx, new));
-            let (result, note) = board_store::commit_note::scope(write).await;
+        // The task sees the caller's cancellation when this has no owner.
+        let caller = Arc::new(());
+        let waiting = Arc::downgrade(&caller);
+        // One task publishes the file, writes the row and erases the file
+        // after a failed write. It holds the publication lock until the
+        // write finishes, also when the caller is cancelled.
+        let task = tokio::spawn(async move {
+            let blob = match pinned.publish(staged).await {
+                Ok(blob) => blob,
+                Err(error) => {
+                    return (Err(map_blob_error(&error)), CommitNote::default());
+                }
+            };
+            let key = blob.key.to_string();
+            let (result, note) = match Sha256Hex::parse(&blob.sha256) {
+                Err(_) => (
+                    Err(ApiError::internal(
+                        "published attachment digest was invalid",
+                    )),
+                    CommitNote::default(),
+                ),
+                Ok(_) if waiting.strong_count() == 0 => (
+                    Err(ApiError::unavailable("the upload was cancelled", true)),
+                    CommitNote::default(),
+                ),
+                Ok(digest) => {
+                    let new = NewAttachment {
+                        item,
+                        comment,
+                        blob: BlobDigest {
+                            key: key.clone(),
+                            size: blob.size,
+                            sha256: digest,
+                        },
+                        name,
+                        content_type: stored_type,
+                        quota_bytes: limits.quota_bytes,
+                        total_quota_bytes: limits.total_quota_bytes,
+                        if_owner,
+                    };
+                    let write =
+                        board_store::write_scope::resume(scope, store.add_attachment(&ctx, new));
+                    let (result, note) = board_store::commit_note::scope(write).await;
+                    (result.map_err(map_store_error), note)
+                }
+            };
             if result.is_err()
                 && let Err(error) = store.record_blob_erasure(key).await
             {
@@ -580,14 +604,16 @@ impl AttachmentService {
                 }
             }
             (result, note)
-        })
-        .await
-        .map_err(|_| ApiError::internal("attachment commit task failed"))?;
+        });
+        let joined = task.await;
+        drop(caller);
+        let (written, note) =
+            joined.map_err(|_| ApiError::internal("attachment commit task failed"))?;
         // An attachment add raises no redaction generation.
         if let Some(generation) = note.expected() {
             board_store::commit_note::record(generation, false);
         }
-        let written = written.map_err(map_store_error)?;
+        let written = written?;
         Ok(AttachmentUploaded {
             attachment: written.value,
             cursor: written.cursor,
