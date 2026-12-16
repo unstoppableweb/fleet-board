@@ -5799,7 +5799,7 @@ Decision record: `docs/decisions/0001-web-ui-stack.md`.
   board empty-filter summary `NoMatches.tsx` also loads lazily). The Members list is
   lazy while the presence dots and cache stay in the entry. Two budgets
   guard what a user loads: the first load (80 KB, the maintainers' cap) and a
-  typical task open (160 KB: the first load, the board view, the task panel,
+  typical task open (164,100 B: the first load, the board view, the task panel,
   its lazy sections and the comment box, measured by a Playwright case in
   CI, never listed). Two more guard growth: each lazy chunk stays ≤ 40 KB,
   and the total JS and CSS stays at or below 321,948 B (about 314.4 KB)
