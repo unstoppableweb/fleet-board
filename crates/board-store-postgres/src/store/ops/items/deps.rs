@@ -421,7 +421,7 @@ pub(super) fn plan(
     canonical: ItemId,
     dependents: &[ItemId],
 ) -> Result<Plan> {
-    let (mut plan, mut reached) = (Plan::default(), None);
+    let mut plan = Plan::default();
     for dependent in dependents {
         let board = load(&mut m.c, *dependent, "dependent task")?.card.board_id;
         let held = match &m.ctx.actor {
@@ -440,12 +440,7 @@ pub(super) fn plan(
         {
             plan.actions.push((*dependent, false));
             None
-        } else if match &reached {
-            Some(reached) => reached,
-            None => reached.insert(reachable(&mut m.c, canonical)?),
-        }
-        .contains(dependent)
-        {
+        } else if cycle(&mut m.c, *dependent, canonical)? {
             Some(RepointReason::Cycle)
         } else {
             plan.actions.push((*dependent, true));
@@ -458,29 +453,6 @@ pub(super) fn plan(
     }
     plan.skipped.sort_by_key(|n| (n.item.number, n.item.id));
     Ok(plan)
-}
-
-/// The bound on the tasks that one repoint plan reads from the canonical's
-/// dependencies.
-const REACH: i64 = 4096;
-
-/// The tasks that `root` depends on, directly or not, with `root`: one
-/// statement, refused past [`REACH`] tasks.
-fn reachable(c: &mut Conn<'_, '_>, root: ItemId) -> Result<std::collections::BTreeSet<ItemId>> {
-    let rows = c.rows(
-        "WITH RECURSIVE reachable(id) AS (SELECT $1::text COLLATE \"C\" UNION \
-         SELECT d.depends_on FROM @.task_deps d JOIN reachable r ON d.task=r.id) \
-         SELECT id FROM reachable LIMIT $2",
-        &[&root.to_string(), &(REACH + 1)],
-    )?;
-    if rows.len() > usize::try_from(REACH).map_err(invalid)? {
-        return Err(invalid(
-            "the canonical task depends on too many tasks to repoint",
-        ));
-    }
-    rows.iter()
-        .map(|row| col::<&str>(row, 0)?.parse().map_err(invalid))
-        .collect()
 }
 
 /// The edges that a repoint changed, before its events.

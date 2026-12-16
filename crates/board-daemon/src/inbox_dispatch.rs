@@ -210,9 +210,14 @@ impl Board {
             return Ok(messages);
         }
         #[cfg(feature = "test-support")]
-        self.hooks()
-            .scope_inbox_reads
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        {
+            use std::sync::atomic::Ordering::SeqCst;
+            let hooks = self.hooks();
+            hooks.scope_inbox_reads.fetch_add(1, SeqCst);
+            if hooks.fail_inbox_scoping.swap(false, SeqCst) {
+                return Err(ApiError::unavailable("inbox scoping failed", true));
+            }
+        }
         let store = self.store();
         store
             .scope_inbox_items(agent, messages)
