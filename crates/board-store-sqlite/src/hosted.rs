@@ -204,11 +204,11 @@ impl<'a> HostedGate<'a> {
             return Ok(None);
         };
         let row = self.conn.query_row(
-            "SELECT method,fingerprint,result,cursor,inbox_cursor FROM idempotency WHERE agent=? AND key=? AND created_at>=?",
+            "SELECT method,fingerprint,result,cursor,inbox_cursor,created_at FROM idempotency WHERE agent=? AND key=? AND created_at>=?",
             params![self.member.to_string(), identity.key.as_str(), ctx.now.0.saturating_sub(board_core::limits::IDEMPOTENCY_KEY_RETENTION_MS)],
-            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?, row.get::<_, String>(3)?, row.get::<_, Option<String>>(4)?)),
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?, row.get::<_, String>(3)?, row.get::<_, Option<String>>(4)?, row.get::<_, i64>(5)?)),
         ).optional().map_err(db::error)?;
-        let Some((method, fingerprint, raw, cursor, inbox_cursor)) = row else {
+        let Some((method, fingerprint, raw, cursor, inbox_cursor, created_at)) = row else {
             return Ok(None);
         };
         let matched = method == scope.method && fingerprint == identity.fingerprint.to_string();
@@ -273,6 +273,7 @@ impl<'a> HostedGate<'a> {
                 Ok(db::check_replayed_result(&method, saved.payload)?),
             )?,
             cursor: cursor.parse().map_err(db::invalid)?,
+            created_at: board_core::Timestamp(created_at),
             inbox_cursor: inbox_cursor
                 .map(|value| value.parse().map_err(db::invalid))
                 .transpose()?,

@@ -505,6 +505,7 @@ pub(crate) fn replay(
     Ok(Some(StoredResult {
         erasure: None,
         value: saved.payload,
+        created_at: board_core::Timestamp(col(&row, 5)?),
         cursor: col::<&str>(&row, 3)?.parse().map_err(invalid)?,
         inbox_cursor: col::<Option<&str>>(&row, 4)?
             .map(|cursor| cursor.parse().map_err(invalid))

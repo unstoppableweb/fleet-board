@@ -1102,6 +1102,13 @@ impl Store for GateStore {
     ) -> Result<std::collections::BTreeSet<String>, StoreError> {
         self.inner.recorded_blob_erasures(keys).await
     }
+    async fn attachment_parent_deleted(
+        &self,
+        item: board_core::ItemId,
+        comment: Option<board_core::CommentId>,
+    ) -> Result<bool, StoreError> {
+        self.inner.attachment_parent_deleted(item, comment).await
+    }
     async fn attachment_admission(
         &self,
         item: board_core::ItemId,

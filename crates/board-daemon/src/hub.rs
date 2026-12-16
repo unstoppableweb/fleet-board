@@ -1593,6 +1593,16 @@ mod tests {
             self.attachment_keys_referenced(keys).await
         }
 
+        async fn attachment_parent_deleted(
+            &self,
+            _item: ItemId,
+            _comment: Option<board_core::CommentId>,
+        ) -> StoreResult<bool> {
+            Err(StoreError::Unavailable(
+                "attachments are unused in EventHub tests".into(),
+            ))
+        }
+
         async fn attachment_admission(
             &self,
             _item: ItemId,
