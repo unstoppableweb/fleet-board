@@ -1036,7 +1036,7 @@ pub(crate) fn update_status(
         let done = |category| category == StatusCategory::Done;
         if done(s.category) != done(old.category) {
             let open = if done(s.category) { -1 } else { 1 };
-            items::status_counters(m, id, open)?;
+            items::status_counters(m, id, open, false)?;
         }
         save_status(&mut m.c, &s)?;
         m.emit(

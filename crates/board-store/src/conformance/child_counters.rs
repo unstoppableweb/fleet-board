@@ -1,8 +1,8 @@
 //! Parent counters follow the same non-done rule as project counters.
-use super::{CaseResult, context, item_input, make_board, make_item, task_id};
+use super::{CaseResult, context, item_input, make_board, make_item, status_input, task_id};
 use crate::{Store, StoreError};
 use board_core::{
-    Event, EventBody, ItemId, StatusCategory,
+    Event, EventBody, EventKind, ItemId, ItemKind, StatusCategory,
     input::{
         ClaimItem, ClaimNext, ItemPatch, MarkDuplicate, MoveTo, NewItem, Position, Precondition,
         ReleaseItem, StatusPatch,
@@ -445,5 +445,87 @@ pub async fn open_child_count_contract(store: Arc<dyn Store>) -> CaseResult {
             .map_err(|e| StoreError::Internal(e.to_string()))?["open_child_count"],
         0
     );
+    Ok(())
+}
+
+/// A status delete that opens items writes the counters of each item's
+/// project and then its parent, then the item's move, in column order.
+pub(super) async fn status_delete_counter_events(store: &Arc<dyn Store>) -> CaseResult {
+    let board = make_board(store, "delete-counters", 700).await?;
+    let ctx = context(store.as_ref(), 701).await?;
+    let closed = status_input("Closed", StatusCategory::Done)?;
+    let closed = store
+        .create_status(&ctx, board.board.id, ItemKind::Task, closed, None)
+        .await?
+        .value
+        .id;
+    let parent = make_item(store, board.board.id, None, "parent", 702)
+        .await?
+        .item
+        .id;
+    let mut project = item_input(
+        board.board.id,
+        None,
+        "project",
+        Position::Bottom,
+        None,
+        None,
+    )?;
+    project.kind = ItemKind::Project;
+    let project = store.create_item(&ctx, project, None).await?.value.item.id;
+    let ItemId::Project(project_id) = project else {
+        return Err(StoreError::Internal("project fixture expected".into()));
+    };
+    let mut children = Vec::new();
+    for title in ["first", "second"] {
+        let parent = Some(task_id(parent)?);
+        let mut input = item_input(
+            board.board.id,
+            Some(closed),
+            title,
+            Position::Bottom,
+            parent,
+            None,
+        )?;
+        input.project = Some(project_id);
+        children.push(store.create_item(&ctx, input, None).await?.value.item.id);
+    }
+    let deleted = store
+        .delete_status(&ctx, closed, Some(board.task_statuses[0].id))
+        .await?;
+    let seen: Vec<_> = deleted
+        .events
+        .iter()
+        .map(|event| {
+            let open = match &event.body {
+                EventBody::ItemCounters {
+                    open_child_count,
+                    open_task_count,
+                    ..
+                } => open_child_count.or(*open_task_count),
+                _ => None,
+            };
+            (event.body.kind(), event.item, open)
+        })
+        .collect();
+    let counters = EventKind::ItemCounters;
+    let expected = [
+        (counters, Some(project), Some(1)),
+        (counters, Some(parent), Some(1)),
+        (EventKind::ItemMoved, Some(children[0]), None),
+        (counters, Some(project), Some(2)),
+        (counters, Some(parent), Some(2)),
+        (EventKind::ItemMoved, Some(children[1]), None),
+        (EventKind::StatusDeleted, None, None),
+    ];
+    assert_eq!(seen, expected);
+    counters_after(store.as_ref(), parent, project).await
+}
+
+async fn counters_after(store: &dyn Store, parent: ItemId, project: ItemId) -> CaseResult {
+    let parent = store.get_item(parent).await?.value.card;
+    let project = store.get_item(project).await?.value.card;
+    assert_eq!(parent.open_child_count, Some(2));
+    assert_eq!(project.open_task_count, Some(2));
     Ok(())
 }
