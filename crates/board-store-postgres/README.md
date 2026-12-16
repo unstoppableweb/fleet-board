@@ -57,10 +57,10 @@ staged backend is not ready for production use until its wiring follow-up
 lands. Every session needs the read-write primary,
 passes `open_runtime` with the same `store_id`, and uses the search path
 `pg_catalog, pg_temp`. Grant only the table write privileges the store needs,
-by name: `INSERT` only (append-only) on `events` and `instruction_revisions`;
+by name: `INSERT` only on `events`, `inbox_events` and `instruction_revisions`;
 `INSERT` and `UPDATE` on `agents`, `boards` and `settings` (including row
 locking on the write-lock row); `INSERT` and `DELETE` on `board_aliases` and
-`idempotency`; and `INSERT`, `UPDATE` and `DELETE` on `board_members`,
+`idempotency` and `favorites`; and `INSERT`, `UPDATE` and `DELETE` on `board_members`,
 `board_watches`, `labels` and `statuses`.
 
 Pin `log_parameter_max_length = 0` and `debug_print_plan = off`

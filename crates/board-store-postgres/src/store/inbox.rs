@@ -1,12 +1,47 @@
 use std::sync::Arc;
 
-use board_core::{AgentId, Cursor, EventTag, InboxEvent, PageRequest, Seq, StoreId};
+use board_core::{AgentId, Cursor, EventTag, InboxEvent, InboxEventBody, PageRequest, Seq, StoreId};
 use board_store::StoreError;
 
 use super::{
-    Conn, Result,
-    db::{col, decode, invalid, unsigned},
+    Conn, Mutation, Result,
+    db::{col, decode, encode, invalid, unsigned},
 };
+
+pub(super) fn emit(
+    mutation: &mut Mutation<'_, '_>,
+    agent: AgentId,
+    body: InboxEventBody,
+) -> Result<()> {
+    let recipient = agent.to_string();
+    let tag = EventTag(rand::random());
+    let row = mutation.c.row(
+        "UPDATE @.agents SET inbox_seq=inbox_seq+1,inbox_tag=$2 WHERE id=$1 RETURNING inbox_seq",
+        &[&recipient, &i64::from(tag.0)],
+    )?;
+    let seq = col(&row, 0)?;
+    let event = InboxEvent {
+        recipient: agent,
+        seq: Seq(unsigned(seq)?),
+        tag,
+        at: mutation.ctx.now,
+        redacted: false,
+        body,
+    };
+    mutation.c.exec(
+        "INSERT INTO @.inbox_events(recipient,seq,tag,at,kind,data) VALUES($1,$2,$3,$4,$5,$6)",
+        &[
+            &recipient,
+            &seq,
+            &i64::from(tag.0),
+            &event.at.0,
+            &event.body.kind(),
+            &encode(&event)?,
+        ],
+    )?;
+    mutation.inbox_events.push(Arc::new(event));
+    Ok(())
+}
 
 pub(super) fn head(conn: &mut Conn<'_, '_>, store_id: StoreId, agent: AgentId) -> Result<Cursor> {
     let row = conn

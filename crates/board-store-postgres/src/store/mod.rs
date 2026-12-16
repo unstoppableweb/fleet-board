@@ -3,6 +3,7 @@
 
 mod client;
 mod db;
+mod favorites;
 mod hosted;
 mod inbox;
 mod ops;

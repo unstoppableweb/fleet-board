@@ -35,7 +35,7 @@ use board_store::write_scope;
 use super::{
     PgStore, Result,
     db::{self, deferred},
-    hosted, inbox,
+    favorites, hosted, inbox,
     ops::{self, agents, items, labels, members},
 };
 
@@ -122,6 +122,24 @@ impl Store for PgStore {
     }
     fn admin_grants_only(&self) -> bool {
         self.grants_only()
+    }
+    fn supports_favorites(&self) -> bool {
+        true
+    }
+    async fn favorite(&self, ctx: &WriteCtx, item: ItemRef) -> Result<Written<()>> {
+        self.write(ctx, (item, true), favorites::set).await
+    }
+    async fn unfavorite(&self, ctx: &WriteCtx, item: ItemRef) -> Result<Written<()>> {
+        self.write(ctx, (item, false), favorites::set).await
+    }
+    async fn list_favorites(
+        &self,
+        agent: AgentId,
+        members_only: bool,
+        item: Option<ItemId>,
+        page: Option<PageRequest>,
+    ) -> Result<board_store::FavoritesPage> {
+        self.favorite_page(agent, members_only, item, page).await
     }
     fn set_admin_grants_only(&self, enabled: bool) {
         self.set_grants_only(enabled);
