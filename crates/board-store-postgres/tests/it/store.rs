@@ -123,11 +123,10 @@ mod items {
         // Dependencies and claim-next order.
         claim_next_dependencies_contract, claim_next_ordering_contract, dependencies_contract,
         dependency_cycle_race_contract, cross_board_dependency_recount_contract,
-        hosted_dependent_capacity_contract,
+        hosted_dependent_capacity_contract, duplicate_repoint_large_closure_contract,
         // The slices of these contracts that need no inbox, `find_items` or item delete.
         dependency_counter_transitions_contract, duplicate_dependency_repoint_without_inbox_contract,
         owner_activity_list_contract,
-        // `duplicate_repoint_large_closure_contract` is not listed for this backend.
         // Label deletes and status changes and deletes with items.
         duplicate_status_role_contract, item_change_values_contract, labels_contract,
         status_category_completion_contract, status_delete_rank_contract,
