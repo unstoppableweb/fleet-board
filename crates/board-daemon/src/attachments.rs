@@ -1354,6 +1354,8 @@ impl AttachmentService {
     ) -> Result<OwnerProof, ApiError> {
         // The inspection reads every group: a page ends at a group with
         // keys, and a later group can hold an entry that is not a blob.
+        // It ends at the first page with such an entry: the refusal is
+        // certain.
         let (mut keys, mut unexpected, mut skipped) = (0_u64, 0_u64, false);
         let mut after = None;
         loop {
@@ -1364,7 +1366,7 @@ impl AttachmentService {
             keys = keys.saturating_add(page.keys.len() as u64);
             unexpected = unexpected.saturating_add(page.unexpected);
             skipped |= page.skipped;
-            let Some(last) = page.keys.last() else {
+            let Some(last) = page.keys.last().filter(|_| unexpected == 0) else {
                 break;
             };
             after = Some(last.clone());

@@ -163,12 +163,12 @@ pub mod test_support {
             .store(true, Ordering::SeqCst);
     }
 
-    /// The next post-commit revocation read (`revoke_stale`) fails.
+    /// The next read of a request's own ledger row after its commit fails.
     pub fn fail_next_ledger_read(board: &Board) {
         board.hooks().fail_ledger_read.store(true, Ordering::SeqCst);
     }
 
-    /// The next revocation read fails.
+    /// The next post-commit revocation read (`revoke_stale`) fails.
     pub fn fail_next_revocation_read(board: &Board) {
         board
             .hooks()
