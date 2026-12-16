@@ -24,6 +24,7 @@ import { redactText } from "../safeLinks";
 import { projectTokens, type Projection } from "../tokenProjection";
 import { uid } from "../ui/ids";
 import { InstructionsText } from "./BoardView";
+import type { TaskRefScope } from "./ItemPanel";
 import { TokenNote } from "./TokenNote";
 import type { View } from "./bridge";
 import { DeliveryMark } from "./DeliveryMark";
@@ -35,6 +36,7 @@ import "./panelStyles";
 import "./sidePanelStyles";
 
 export interface BoardSettingsProps {
+  refs: TaskRefScope;
   /** The route's section (`#/b/<slug>/settings/<section>`); "" or an unknown one shows General. */
   section: Accessor<string>;
   hidden?: boolean;
@@ -363,7 +365,7 @@ function General(props: { ctx: SettingsCtx; board: Accessor<Board>; estimates: b
   );
 }
 
-function Instructions(props: { ctx: SettingsCtx; board: Accessor<Board>; controller: BoardController; guarded: boolean; onUnauthorized: () => void }): JSX.Element {
+function Instructions(props: { ctx: SettingsCtx; board: Accessor<Board>; controller: BoardController; guarded: boolean; onUnauthorized: () => void; refs: TaskRefScope }): JSX.Element {
   const [editing, setEditing] = createSignal(false);
   onReadOnly(props.ctx, () => setEditing(false));
   const stale = createMemo(() => {
@@ -383,7 +385,7 @@ function Instructions(props: { ctx: SettingsCtx; board: Accessor<Board>; control
         when={editing()}
         fallback={
           <>
-            <InstructionsText text={props.board().instructions} />
+            <InstructionsText text={props.board().instructions} refs={props.refs} />
             <Show when={props.ctx.editable()}>
               <div class="editor-actions">
                 <span class="spacer" />
@@ -1041,7 +1043,7 @@ export default function BoardSettings(props: BoardSettingsProps): JSX.Element {
                   <Danger ctx={ctx} board={b} />
                 </Match>
                 <Match when={section() === "instructions"}>
-                  <Instructions ctx={ctx} board={b} controller={controller} guarded={features.includes("board.instructions_edit")} onUnauthorized={props.onUnauthorized} />
+                  <Instructions ctx={ctx} board={b} controller={controller} guarded={features.includes("board.instructions_edit")} onUnauthorized={props.onUnauthorized} refs={props.refs} />
                 </Match>
                 <Match when={section() === "members"}>
                   <Members

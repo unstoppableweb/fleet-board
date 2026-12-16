@@ -7867,7 +7867,17 @@ async fn hosted_mcp_body_read_ends_only_on_a_confirmed_revocation() -> TestResul
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hosted_mcp_body_read_ends_on_a_confirmed_revocation() -> TestResult {
-    let (h, gate, token) = start_hosted_guard().await?;
+    // The body deadline is far past the wait below: only the confirmed
+    // revocation can end the read in time.
+    let tuning = board_http::test_support::McpTuning {
+        body_timeout: Duration::from_secs(120),
+        ..board_http::test_support::McpTuning::default()
+    };
+    let (gate, _queued) = board_http::test_support::EgressGate::new();
+    gate.open();
+    let mcp = McpMode::EventsTuned(tuning);
+    let h = Harness::start_gated(None, None, "127.0.0.1:0", mcp, Some(gate.clone()), true).await?;
+    let token = event_test_boards(&h, &["granted"]).await?;
     let (at_body, release_body) = gate.hold_next_body_read();
     let (_body, response) = stalled_upload_as(&h, &format!("Bearer {token}")).await?;
     let wait = Duration::from_secs(10);
@@ -7973,6 +7983,1762 @@ async fn hosted_mcp_inbox_wait_unread_match_ignores_an_unrelated_item_move() -> 
         h.finish().await?;
     }
     Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_mcp_inbox_wait_match_refuses_a_move_of_its_item_before_the_item_watch() -> TestResult
+{
+    // The scan of unread messages matches without `after`; the stream
+    // matches with it.
+    for with_after in [false, true] {
+        let (h, gate, token) = start_hosted_guard().await?;
+        // The caller has no grant on this board.
+        h.create_fixture_board("hidden").await?;
+        let list = json!({"method":"list_inbox","params":{}});
+        let after = h.rpc_as(true, Some(&token), list).await?.1["result"]["cursor"].clone();
+        let about = json!({"recipients":["event-reader"],"body":"about","about":"granted#1"});
+        h.fixture_rpc("send_message", about).await?;
+        let moved =
+            json!({"method":"move_item_board","params":{"item":"granted#1","to_board":"hidden"}});
+        let params = if with_after {
+            json!({"after":after,"timeout_secs":5})
+        } else {
+            json!({"timeout_secs":5})
+        };
+        let wait = mcp_call(1, "board_inbox_wait", &params);
+        // The wait matched; the item moves off the caller's boards before
+        // the watch of that item registers.
+        let (registering, release) = gate.hold_next_item_watch();
+        let moving = async {
+            tokio::time::timeout(Duration::from_secs(10), registering).await??;
+            let status = h.rpc(moved).await?.0;
+            let _ = release.send(());
+            TestResult::Ok(status)
+        };
+        let (reply, status) = tokio::try_join!(h.mcp(true, Some(&token), &wait), moving)?;
+        assert_eq!(status, StatusCode::OK);
+        let body = &reply.body;
+        assert_eq!(
+            reply.status,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{with_after}: {body}"
+        );
+        assert_eq!(body["error"]["code"], "unavailable", "{with_after}: {body}");
+        assert_eq!(body["error"]["retryable"], true, "{with_after}: {body}");
+        let message = body["error"]["message"].to_string();
+        assert!(
+            message.contains("board access changed"),
+            "{with_after}: {body}"
+        );
+        assert!(body.get("result").is_none(), "{with_after}: {body}");
+        assert!(
+            !body.to_string().contains("matched"),
+            "{with_after}: {body}"
+        );
+        h.finish().await?;
+    }
+    Ok(())
+}
+
+/// A matched duplicate notice is scoped with the other task of its event. A
+/// move of that task off the caller's boards, after the scoping and before
+/// the reply goes out, withholds the reply.
+async fn duplicate_wait_refuses_a_move_of_the_other_task(with_after: bool) -> TestResult {
+    let (h, gate, token) = start_hosted_guard().await?;
+    h.create_fixture_board("hidden").await?;
+    let list = json!({"method":"list_inbox","params":{}});
+    let after = h.rpc_as(true, Some(&token), list).await?.1["result"]["cursor"].clone();
+    let copy = json!({"kind":"task","board":"granted","title":"Copy",
+        "subscribers":["event-reader"]});
+    let copy = h.fixture_rpc("create_item", copy).await?["result"]["item"]["id"].clone();
+    let other = json!({"kind":"task","board":"other","title":"Original"});
+    let other = h.fixture_rpc("create_item", other).await?["result"]["item"]["id"].clone();
+    h.fixture_rpc("mark_duplicate", json!({"item":copy,"of":other}))
+        .await?;
+    let moved = json!({"method":"move_item_board","params":{"item":other,"to_board":"hidden"}});
+    let mut params = json!({"topic":"duplicate","timeout_secs":5});
+    if with_after {
+        params["after"] = after;
+    }
+    let wait = mcp_call(1, "board_inbox_wait", &params);
+    let call = h.mcp(true, Some(&token), &wait);
+    let (reply, status) = at_guard(&h, &gate, call, moved).await?;
+    assert_eq!(status, StatusCode::OK);
+    let body = &reply.body;
+    assert_eq!(reply.status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(body["error"]["code"], "unavailable", "{body}");
+    assert_eq!(body["error"]["retryable"], true, "{body}");
+    let message = body["error"]["message"].to_string();
+    assert!(message.contains("board access changed"), "{body}");
+    assert!(body.get("result").is_none(), "{body}");
+    h.finish().await
+}
+
+/// The scan of unread messages matches the notice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_mcp_inbox_wait_duplicate_scan_refuses_a_move_of_the_other_task() -> TestResult {
+    duplicate_wait_refuses_a_move_of_the_other_task(false).await
+}
+
+/// The stream, replayed from `after`, matches the notice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_mcp_inbox_wait_duplicate_stream_refuses_a_move_of_the_other_task() -> TestResult {
+    duplicate_wait_refuses_a_move_of_the_other_task(true).await
+}
+
+/// A hosted inbox with a subscriber notice about a new task and a direct
+/// message about the same task with a subject. Returns the task's id and
+/// the inbox cursor from before both.
+async fn hosted_inbox_about_task(h: &Harness, token: &str) -> TestResult<(Value, Value)> {
+    h.create_fixture_board("hidden").await?;
+    let list = json!({"method":"list_inbox","params":{}});
+    let before = h.rpc_as(true, Some(token), list).await?.1["result"]["cursor"].clone();
+    let task = json!({"kind":"task","board":"granted","title":"Secret title",
+        "subscribers":["event-reader"]});
+    let item = h.fixture_rpc("create_item", task).await?["result"]["item"]["id"].clone();
+    let direct = json!({"recipients":["event-reader"],"subject":"Hand written",
+        "body":"about","about":item});
+    h.fixture_rpc("send_message", direct).await?;
+    Ok((item, before))
+}
+
+/// Ends the caller's read access to the task of
+/// [`hosted_inbox_about_task`]: the task moves to a board without a grant,
+/// or the grant on its board ends.
+async fn end_hosted_inbox_access(h: &Harness, item: &Value, moved: bool) -> TestResult {
+    if moved {
+        let to_board = json!({"item":item,"to_board":"hidden"});
+        h.fixture_rpc("move_item_board", to_board).await?;
+        // The move can join the task's subscriber to the new board.
+        let leave = json!({"method":"remove_member","params":{"board":"hidden",
+            "agent":"event-reader"}});
+        h.rpc_as(false, None, leave).await?;
+        return Ok(());
+    }
+    h.fixture_membership("remove_member", "granted", "event-reader")
+        .await
+}
+
+/// The notice and the direct message of [`hosted_inbox_about_task`].
+fn notice_and_direct(rows: &[Value]) -> TestResult<(&Value, &Value)> {
+    let find = |kind: &str, topic: Option<&str>| {
+        let row = rows
+            .iter()
+            .find(|row| row["kind"] == kind && row["topic"].as_str() == topic);
+        row.ok_or("missing inbox row")
+    };
+    Ok((
+        find("notification", Some("subscribe"))?,
+        find("direct", None)?,
+    ))
+}
+
+/// Whether `message` names the task or its board by reference or by title.
+fn shows_task(message: &Value) -> bool {
+    message["ref"]["item"].is_string()
+        || message["ref"]["board"].is_string()
+        || message.to_string().contains("Secret title")
+}
+
+/// The rows show the task with its subjects while the caller reads its
+/// board.
+fn assert_task_shown(rows: &[Value], item: &Value) -> TestResult {
+    let (notice, direct) = notice_and_direct(rows)?;
+    for row in [notice, direct] {
+        assert_eq!(row["ref"]["item"], *item, "{row}");
+        assert!(row["ref"]["board"].is_string(), "{row}");
+    }
+    let subject = notice["subject"].as_str().ok_or("no notice subject")?;
+    assert!(subject.contains("Secret title"), "{subject}");
+    assert_eq!(direct["subject"], "Hand written");
+    Ok(())
+}
+
+/// After the access ended, the rows give neither a reference nor the
+/// generated subject; the subject of the direct message stays.
+fn assert_task_hidden(rows: &[Value]) -> TestResult {
+    let (notice, direct) = notice_and_direct(rows)?;
+    for row in [notice, direct] {
+        assert!(!shows_task(row), "{row}");
+    }
+    assert!(notice.get("subject").is_none(), "{notice}");
+    assert_eq!(direct["subject"], "Hand written");
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_list_inbox_hides_a_task_after_a_move_or_a_grant_end() -> TestResult {
+    for moved in [true, false] {
+        let (h, _gate, token) = start_hosted_guard().await?;
+        let (item, _) = hosted_inbox_about_task(&h, &token).await?;
+        let list = json!({"method":"list_inbox","params":{}});
+        let rows = |reply: Value| reply["result"]["items"].as_array().cloned();
+        let shown = rows(h.rpc_as(true, Some(&token), list.clone()).await?.1);
+        let shown = shown.ok_or("no items")?;
+        assert_task_shown(&shown, &item)?;
+        end_hosted_inbox_access(&h, &item, moved).await?;
+        let hidden = rows(h.rpc_as(true, Some(&token), list).await?.1);
+        let hidden = hidden.ok_or("no items")?;
+        let listed = |id: &Value| hidden.iter().any(|row| row["id"] == *id);
+        assert!(
+            shown.iter().all(|row| listed(&row["id"])),
+            "blanking keeps every row"
+        );
+        assert_task_hidden(&hidden)?;
+        h.finish().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_inbox_stream_hides_a_task_after_a_move_or_a_grant_end() -> TestResult {
+    for moved in [true, false] {
+        let (h, _gate, token) = start_hosted_guard().await?;
+        let (item, before) = hosted_inbox_about_task(&h, &token).await?;
+        end_hosted_inbox_access(&h, &item, moved).await?;
+        let path = format!(
+            "/api/v1/inbox/events?after={}",
+            before.as_str().ok_or("cursor")?
+        );
+        let bearer = format!("Bearer {token}");
+        let response = h.tcp(&path, &[("Authorization", &bearer)]).await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut body = response.into_body();
+        let mut parser = SseParser::new();
+        // The two stored messages replay, then a live message arrives.
+        let rows = inbox_stream_messages(&mut body, &mut parser, |rows| rows.len() >= 2).await?;
+        assert_task_hidden(&rows)?;
+        let live = json!({"recipients":["event-reader"],"subject":"Live","body":"about",
+            "about":item});
+        h.fixture_rpc("send_message", live).await?;
+        let rows = inbox_stream_messages(&mut body, &mut parser, |rows| {
+            rows.iter().any(|row| row["subject"] == "Live")
+        })
+        .await?;
+        let live = rows.iter().find(|row| row["subject"] == "Live");
+        assert!(!shows_task(live.ok_or("no live message")?), "{rows:?}");
+        drop(body);
+        h.finish().await?;
+    }
+    Ok(())
+}
+
+/// Opens the hosted inbox stream of `token`, resumed with `Last-Event-ID`
+/// when `after` is given.
+async fn open_inbox_stream(
+    h: &Harness,
+    token: &str,
+    after: Option<&Value>,
+) -> TestResult<Incoming> {
+    let bearer = format!("Bearer {token}");
+    let mut headers = vec![("Authorization", bearer.as_str())];
+    if let Some(after) = after {
+        headers.push(("Last-Event-ID", after.as_str().ok_or("cursor")?));
+    }
+    let response = h.tcp("/api/v1/inbox/events", &headers).await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    Ok(response.into_body())
+}
+
+/// The next `count` frames of an inbox stream, each as its event id and
+/// its message.
+async fn inbox_frames(
+    body: &mut Incoming,
+    parser: &mut SseParser,
+    count: usize,
+) -> TestResult<Vec<(Value, Value)>> {
+    let mut frames = Vec::new();
+    let read = async {
+        while frames.len() < count {
+            let frame = body.frame().await.ok_or("the inbox stream ended")??;
+            let Ok(bytes) = frame.into_data() else {
+                continue;
+            };
+            for event in parser.feed(&bytes) {
+                let data: Value = serde_json::from_str(&event.data)?;
+                frames.push((json!(event.id), data["data"]["message"].clone()));
+            }
+        }
+        TestResult::Ok(())
+    };
+    tokio::time::timeout(Duration::from_secs(5), read).await??;
+    Ok(frames)
+}
+
+/// The notice and the direct message of [`hosted_inbox_about_task`], as the
+/// stream sends them after `before`, while the caller reads the task.
+async fn inbox_frames_with_task(
+    h: &Harness,
+    token: &str,
+    before: &Value,
+) -> TestResult<[(Value, Value); 2]> {
+    let mut body = open_inbox_stream(h, token, Some(before)).await?;
+    let [notice, direct]: [_; 2] = inbox_frames(&mut body, &mut SseParser::new(), 2)
+        .await?
+        .try_into()
+        .map_err(|_| "two frames")?;
+    assert_eq!(direct.1["subject"], "Hand written", "{direct:?}");
+    assert!(shows_task(&notice.1) && shows_task(&direct.1), "{direct:?}");
+    Ok([notice, direct])
+}
+
+/// Opens the hosted inbox stream and holds its first chunk at the final
+/// check. Without `after`, a live message about the task makes that chunk.
+/// While the chunk is held, the caller's access to the task ends as `end`
+/// says (`Some(moved)`, as [`end_hosted_inbox_access`]; `None` leaves it).
+/// Returns the stream with the chunk released.
+async fn inbox_chunk_held_while_access_ends(
+    (h, gate, token): (&Harness, &board_http::test_support::EgressGate, &str),
+    item: &Value,
+    end: Option<bool>,
+    after: Option<&Value>,
+) -> TestResult<Incoming> {
+    let (held, release) = gate.hold_next_row();
+    let body = open_inbox_stream(h, token, after).await?;
+    if after.is_none() {
+        let live = json!({"recipients":["event-reader"],"subject":"Live","body":"about",
+            "about":item});
+        h.fixture_rpc("send_message", live).await?;
+    }
+    tokio::time::timeout(Duration::from_secs(10), held).await??;
+    if let Some(moved) = end {
+        end_hosted_inbox_access(h, item, moved).await?;
+    }
+    let _ = release.send(());
+    Ok(body)
+}
+
+/// The stream ends with no frame.
+async fn assert_inbox_stream_ends(body: &mut Incoming) -> TestResult {
+    let mut parser = SseParser::new();
+    let read = async {
+        while let Some(frame) = body.frame().await {
+            let Ok(bytes) = frame?.into_data() else {
+                continue;
+            };
+            let events = parser.feed(&bytes);
+            assert!(
+                events.is_empty(),
+                "the stream sent {} frame(s)",
+                events.len()
+            );
+        }
+        TestResult::Ok(())
+    };
+    // Well under the five seconds that a held chunk waits for its check.
+    tokio::time::timeout(Duration::from_secs(2), read).await?
+}
+
+/// With no end of access, the held chunk is sent whole; with one, the stream
+/// ends with no frame.
+async fn assert_inbox_chunk_outcome(
+    body: &mut Incoming,
+    end: Option<bool>,
+    subject: &str,
+) -> TestResult {
+    if end.is_some() {
+        return assert_inbox_stream_ends(body).await;
+    }
+    let frames = inbox_frames(body, &mut SseParser::new(), 1).await?;
+    assert_eq!(frames[0].1["subject"], subject, "{frames:?}");
+    assert!(shows_task(&frames[0].1), "{frames:?}");
+    Ok(())
+}
+
+/// A frame that the producer scoped before the task moved or the grant
+/// ended, and that waits at the final check while that happens, is not sent:
+/// the stream ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_inbox_sse_live_frame_is_withheld_after_a_move_or_grant_end_past_the_scoping_read()
+-> TestResult {
+    for end in [None, Some(true), Some(false)] {
+        let (h, gate, token) = start_hosted_guard().await?;
+        let (item, _) = hosted_inbox_about_task(&h, &token).await?;
+        let at = (&h, &*gate, token.as_str());
+        let mut body = inbox_chunk_held_while_access_ends(at, &item, end, None).await?;
+        assert_inbox_chunk_outcome(&mut body, end, "Live").await?;
+        h.finish().await?;
+    }
+    Ok(())
+}
+
+/// As the live frame, for the one stored message that the stream replays
+/// after the notice: the direct message about the task.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_inbox_sse_replay_frame_is_withheld_after_a_move_or_grant_end_past_the_scoping_read()
+-> TestResult {
+    for end in [None, Some(true), Some(false)] {
+        let (h, gate, token) = start_hosted_guard().await?;
+        let (item, before) = hosted_inbox_about_task(&h, &token).await?;
+        let [(notice, _), _] = inbox_frames_with_task(&h, &token, &before).await?;
+        let at = (&h, &*gate, token.as_str());
+        let mut body = inbox_chunk_held_while_access_ends(at, &item, end, Some(&notice)).await?;
+        assert_inbox_chunk_outcome(&mut body, end, "Hand written").await?;
+        h.finish().await?;
+    }
+    Ok(())
+}
+
+/// The client resumes with `Last-Event-ID` from the last frame that it got.
+/// The withheld message comes one time, without the task, then the next
+/// message; none repeats and none is skipped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_inbox_sse_resume_after_a_withheld_frame_shows_the_hidden_form() -> TestResult {
+    for moved in [true, false] {
+        let (h, gate, token) = start_hosted_guard().await?;
+        let (item, before) = hosted_inbox_about_task(&h, &token).await?;
+        let [(notice, _), (direct_id, direct)] =
+            inbox_frames_with_task(&h, &token, &before).await?;
+        let at = (&h, &*gate, token.as_str());
+        let end = Some(moved);
+        let mut body = inbox_chunk_held_while_access_ends(at, &item, end, Some(&notice)).await?;
+        assert_inbox_stream_ends(&mut body).await?;
+        let next = json!({"recipients":["event-reader"],"subject":"Next","body":"x"});
+        h.fixture_rpc("send_message", next).await?;
+        // The inbox in order, from the direct message through "Next".
+        let list = json!({"method":"list_inbox","params":{}});
+        let page = h.rpc_as(true, Some(&token), list).await?.1;
+        let mut ids: Vec<Value> = page["result"]["items"]
+            .as_array()
+            .ok_or("inbox items")?
+            .iter()
+            .map(|row| row["id"].clone())
+            .collect();
+        ids.reverse();
+        let from = ids.iter().position(|id| *id == direct["id"]);
+        let expected = &ids[from.ok_or("direct message in the inbox")?..];
+        assert_eq!(expected.last(), Some(&page["result"]["items"][0]["id"]));
+        let mut body = open_inbox_stream(&h, &token, Some(&notice)).await?;
+        let frames = inbox_frames(&mut body, &mut SseParser::new(), expected.len()).await?;
+        let got: Vec<&Value> = frames.iter().map(|(_, row)| &row["id"]).collect();
+        assert_eq!(got, expected.iter().collect::<Vec<_>>(), "{moved}");
+        assert_eq!(frames[0].0, direct_id, "{moved}");
+        assert!(!shows_task(&frames[0].1), "{moved}: {}", frames[0].1);
+        assert_eq!(frames[0].1["subject"], "Hand written", "{moved}");
+        let (_, next) = frames.last().ok_or("frames")?;
+        assert_eq!(next["subject"], "Next", "{moved}: {next}");
+        let events: std::collections::HashSet<_> =
+            frames.iter().map(|(id, _)| id.to_string()).collect();
+        assert_eq!(events.len(), frames.len(), "{moved}: an event id repeated");
+        let more = tokio::time::timeout(Duration::from_millis(500), body.frame()).await;
+        assert!(
+            more.is_err(),
+            "{moved}: a frame came after the next message"
+        );
+        drop(body);
+        h.finish().await?;
+    }
+    Ok(())
+}
+
+/// A held live frame is withheld when only the task moves: the caller keeps
+/// every grant and the task goes to a board that it does not read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_inbox_sse_live_frame_is_withheld_after_a_move_alone() -> TestResult {
+    let (h, gate, token) = start_hosted_guard().await?;
+    h.create_fixture_board("hidden").await?;
+    let task = json!({"kind":"task","board":"granted","title":"Secret title"});
+    let item = h.fixture_rpc("create_item", task).await?["result"]["item"]["id"].clone();
+    let (held, release) = gate.hold_next_row();
+    let mut body = open_inbox_stream(&h, &token, None).await?;
+    let live = json!({"recipients":["event-reader"],"subject":"Live","body":"about",
+        "about":item});
+    h.fixture_rpc("send_message", live).await?;
+    tokio::time::timeout(Duration::from_secs(10), held).await??;
+    let to_board = json!({"item":item,"to_board":"hidden"});
+    h.fixture_rpc("move_item_board", to_board).await?;
+    let _ = release.send(());
+    assert_inbox_stream_ends(&mut body).await?;
+    h.finish().await
+}
+
+/// A stream with no message in flight ends after the move or the grant end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_inbox_sse_idle_stream_ends_after_a_grant_end() -> TestResult {
+    for moved in [true, false] {
+        let (h, _gate, token) = start_hosted_guard().await?;
+        let (item, _) = hosted_inbox_about_task(&h, &token).await?;
+        let mut body = open_inbox_stream(&h, &token, None).await?;
+        end_hosted_inbox_access(&h, &item, moved).await?;
+        assert_inbox_stream_ends(&mut body).await?;
+        h.finish().await?;
+    }
+    Ok(())
+}
+
+/// A move between two boards that the caller does not read ends nothing; a
+/// move off a board that it reads ends the stream in the same test.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_inbox_sse_stays_open_for_a_move_between_boards_the_caller_does_not_read()
+-> TestResult {
+    let (h, _gate, token) = start_hosted_guard().await?;
+    for slug in ["hidden", "elsewhere"] {
+        h.create_fixture_board(slug).await?;
+    }
+    let task = json!({"kind":"task","board":"hidden","title":"Elsewhere"});
+    let item = h.fixture_rpc("create_item", task).await?["result"]["item"]["id"].clone();
+    let mut body = open_inbox_stream(&h, &token, None).await?;
+    let to_board = json!({"item":item,"to_board":"elsewhere"});
+    h.fixture_rpc("move_item_board", to_board).await?;
+    let direct = json!({"recipients":["event-reader"],"subject":"After the move","body":"x"});
+    h.fixture_rpc("send_message", direct).await?;
+    let mut parser = SseParser::new();
+    let rows = inbox_stream_messages(&mut body, &mut parser, |rows| !rows.is_empty()).await?;
+    assert_eq!(rows[0]["subject"], "After the move", "{rows:?}");
+    let read = json!({"kind":"task","board":"granted","title":"Read"});
+    let read_item = h.fixture_rpc("create_item", read).await?["result"]["item"]["id"].clone();
+    let off = json!({"item":read_item,"to_board":"hidden"});
+    h.fixture_rpc("move_item_board", off).await?;
+    assert_inbox_stream_ends(&mut body).await?;
+    h.finish().await
+}
+
+/// How the caller's access to the task of [`hosted_mcp_inbox_task`] ends
+/// while a frame waits.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum InboxEnd {
+    /// It does not end.
+    Kept,
+    /// The task moves to a board without a grant.
+    Moved,
+    /// The grant on the task's board ends.
+    Grant,
+    /// Only the task moves; every grant stays.
+    MovedAlone,
+}
+
+/// A hosted `/mcp` harness with a closed gate, the chunks that its stream
+/// queues, and the token of a caller that reads `granted` and `other`.
+async fn start_hosted_mcp_inbox(
+    mode: McpMode,
+) -> TestResult<(
+    Harness,
+    Arc<board_http::test_support::EgressGate>,
+    tokio::sync::mpsc::UnboundedReceiver<Bytes>,
+    String,
+)> {
+    let (gate, queued) = board_http::test_support::EgressGate::new();
+    let gated = Some(Arc::clone(&gate));
+    let limit = Some(1 << 20);
+    let h = Harness::start_gated(limit, None, "127.0.0.1:0", mode, gated, true).await?;
+    let token = event_test_boards(&h, &["granted", "other"]).await?;
+    event_test_write(&h, "granted").await?;
+    Ok((h, gate, queued, token))
+}
+
+/// A task on `granted` and the `events/poll` cursor of a subscription to
+/// the messages about it, taken before any of them.
+async fn hosted_mcp_inbox_task(
+    h: &Harness,
+    token: &str,
+    subscribed: bool,
+) -> TestResult<(Value, Value)> {
+    h.create_fixture_board("hidden").await?;
+    let subscribers = if subscribed {
+        json!(["event-reader"])
+    } else {
+        json!([])
+    };
+    let task = json!({"kind":"task","board":"granted","title":"Secret title",
+        "subscribers":subscribers});
+    let item = h.fixture_rpc("create_item", task).await?["result"]["item"]["id"].clone();
+    let params = json!({"name":"fleet_board.inbox_message",
+        "arguments":{"about":item},"cursor":null});
+    let poll = mcp_events(1, "events/poll", &params);
+    let cursor = h.mcp(true, Some(token), &poll).await?.rpc_ok()["cursor"].clone();
+    Ok((item, cursor))
+}
+
+/// Opens the `/mcp` inbox stream about `item` from `after` (`null`: live,
+/// and a message about the task goes out once the stream is active), and
+/// holds its first event frame at the credential decision. Returns the
+/// stream and the release of that frame.
+async fn mcp_inbox_frame_held(
+    (h, gate, mut queued): (
+        &Harness,
+        &board_http::test_support::EgressGate,
+        tokio::sync::mpsc::UnboundedReceiver<Bytes>,
+    ),
+    token: &str,
+    (item, after): (&Value, &Value),
+) -> TestResult<(SseStream, tokio::sync::oneshot::Sender<()>)> {
+    let params = json!({"name":"fleet_board.inbox_message",
+        "arguments":{"about":item},"cursor":after});
+    let stream = h.open_stream(token, &params).await?;
+    // The gate is closed: count the frames that come before the event.
+    let mut before = 0;
+    loop {
+        let chunk = tokio::time::timeout(Duration::from_secs(10), queued.recv())
+            .await?
+            .ok_or("the egress hold closed")?;
+        let text = String::from_utf8_lossy(&chunk);
+        if text.contains("notifications/events/event") {
+            break;
+        }
+        before += 1;
+        if after.is_null() && text.contains("notifications/events/active") {
+            let live = json!({"recipients":["event-reader"],"subject":"Live","body":"about",
+                "about":item});
+            h.fixture_rpc("send_message", live).await?;
+        }
+    }
+    let mut hold = gate.pause_next_decision();
+    gate.open();
+    for _ in 0..before {
+        let (reached, go) = hold;
+        tokio::time::timeout(Duration::from_secs(10), reached).await??;
+        hold = gate.pause_next_decision();
+        let _ = go.send(());
+    }
+    let (reached, release) = hold;
+    tokio::time::timeout(Duration::from_secs(10), reached).await??;
+    Ok((stream, release))
+}
+
+/// The stream ends, and no event frame comes first.
+async fn assert_mcp_stream_ends_with_no_event(stream: &mut SseStream, case: &str) -> TestResult {
+    while let Some(message) = stream.next(Duration::from_secs(5)).await? {
+        let method = notification(&message);
+        assert_ne!(method, "notifications/events/event", "{case}: a frame came");
+    }
+    Ok(())
+}
+
+/// While the first event frame of an `/mcp` inbox stream waits at the
+/// credential decision, the caller's access to the task ends as `end` says.
+/// The frame is withheld and the stream ends; with no end, the frame goes
+/// out whole, so the end comes from the access.
+async fn assert_mcp_inbox_frame_outcome(replay: bool, end: InboxEnd) -> TestResult {
+    let (h, gate, queued, token) = start_hosted_mcp_inbox(McpMode::Events).await?;
+    let subscribed = end != InboxEnd::MovedAlone;
+    let (item, cursor) = hosted_mcp_inbox_task(&h, &token, subscribed).await?;
+    let live = Value::Null;
+    if replay {
+        let direct = json!({"recipients":["event-reader"],"subject":"Replayed","body":"about",
+            "about":item});
+        h.fixture_rpc("send_message", direct).await?;
+    }
+    let after = if replay { &cursor } else { &live };
+    let at = (&h, &*gate, queued);
+    let (mut stream, release) = mcp_inbox_frame_held(at, &token, (&item, after)).await?;
+    match end {
+        InboxEnd::Kept => {}
+        InboxEnd::Moved => end_hosted_inbox_access(&h, &item, true).await?,
+        InboxEnd::Grant => end_hosted_inbox_access(&h, &item, false).await?,
+        InboxEnd::MovedAlone => {
+            let to_board = json!({"item":item,"to_board":"hidden"});
+            h.fixture_rpc("move_item_board", to_board).await?;
+        }
+    }
+    let _ = release.send(());
+    if end == InboxEnd::Kept {
+        let event = stream
+            .next_where(|message| notification(message) == "notifications/events/event")
+            .await?;
+        let message = &event["params"]["data"];
+        let subject = if replay { "Replayed" } else { "Live" };
+        assert_eq!(message["subject"], subject, "{event}");
+        assert!(shows_task(message), "{event}");
+    } else {
+        assert_mcp_stream_ends_with_no_event(&mut stream, &format!("{end:?}")).await?;
+    }
+    drop(stream);
+    h.finish().await
+}
+
+/// A live frame that the producer scoped before the task moved or the grant
+/// ended, and that waits at the final check while that happens, is not sent:
+/// the stream ends.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_mcp_inbox_event_stream_withholds_a_frame_after_a_move_or_grant_end() -> TestResult {
+    for end in [
+        InboxEnd::Kept,
+        InboxEnd::Moved,
+        InboxEnd::Grant,
+        InboxEnd::MovedAlone,
+    ] {
+        assert_mcp_inbox_frame_outcome(false, end).await?;
+    }
+    Ok(())
+}
+
+/// As the live frame, for a stored message that the stream replays from an
+/// old cursor.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_mcp_inbox_event_stream_replay_frame_is_withheld_after_a_move_or_grant_end()
+-> TestResult {
+    for end in [
+        InboxEnd::Kept,
+        InboxEnd::Moved,
+        InboxEnd::Grant,
+        InboxEnd::MovedAlone,
+    ] {
+        assert_mcp_inbox_frame_outcome(true, end).await?;
+    }
+    Ok(())
+}
+
+/// A move between two boards that the caller does not read ends nothing; a
+/// move off a board that it reads ends the stream at its next frame, in the
+/// same test.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_mcp_inbox_event_stream_stays_open_for_a_move_between_boards_the_caller_does_not_read()
+-> TestResult {
+    let (h, _gate, token) = start_hosted_guard().await?;
+    for slug in ["hidden", "elsewhere"] {
+        h.create_fixture_board(slug).await?;
+    }
+    let task = json!({"kind":"task","board":"hidden","title":"Elsewhere"});
+    let item = h.fixture_rpc("create_item", task).await?["result"]["item"]["id"].clone();
+    let params = json!({"name":"fleet_board.inbox_message","arguments":{},"cursor":null});
+    let mut stream = h.open_stream(&token, &params).await?;
+    stream
+        .next_where(|message| notification(message) == "notifications/events/active")
+        .await?;
+    // A frame first: it comes after a scoping read, so after the watch.
+    let first = json!({"recipients":["event-reader"],"subject":"Before the moves","body":"x"});
+    h.fixture_rpc("send_message", first).await?;
+    let event = stream
+        .next_where(|message| notification(message) == "notifications/events/event")
+        .await?;
+    assert_eq!(event["params"]["data"]["subject"], "Before the moves");
+    let to_board = json!({"item":item,"to_board":"elsewhere"});
+    h.fixture_rpc("move_item_board", to_board).await?;
+    let direct = json!({"recipients":["event-reader"],"subject":"After the move","body":"x"});
+    h.fixture_rpc("send_message", direct).await?;
+    let event = stream
+        .next_where(|message| notification(message) == "notifications/events/event")
+        .await?;
+    assert_eq!(event["params"]["data"]["subject"], "After the move");
+    let read = json!({"kind":"task","board":"granted","title":"Read"});
+    let read_item = h.fixture_rpc("create_item", read).await?["result"]["item"]["id"].clone();
+    let off = json!({"item":read_item,"to_board":"hidden"});
+    h.fixture_rpc("move_item_board", off).await?;
+    let next = json!({"recipients":["event-reader"],"subject":"After the end","body":"x"});
+    h.fixture_rpc("send_message", next).await?;
+    assert_mcp_stream_ends_with_no_event(&mut stream, "after the end").await?;
+    drop(stream);
+    h.finish().await
+}
+
+/// Runs `body` for at most 12 s, so a red run fails and never hangs.
+async fn within<T>(body: impl std::future::Future<Output = TestResult<T>>) -> TestResult<T> {
+    tokio::time::timeout(Duration::from_secs(12), body)
+        .await
+        .map_err(|_| "the test ran past 12 s")?
+}
+
+/// A replayed message about a task that the caller reads, no subscriber:
+/// the harness, the item, the stream with its first frame held, and the
+/// release of that frame, and the registrations before the stream opens.
+/// With `fail`, the first registration of the stream
+/// watch fails.
+async fn mcp_inbox_replay_held(
+    mode: McpMode,
+    fail: bool,
+) -> TestResult<(
+    Harness,
+    Value,
+    SseStream,
+    tokio::sync::oneshot::Sender<()>,
+    usize,
+)> {
+    let (h, gate, queued, token) = start_hosted_mcp_inbox(mode).await?;
+    let (item, cursor) = hosted_mcp_inbox_task(&h, &token, false).await?;
+    let direct = json!({"recipients":["event-reader"],"subject":"Replayed","body":"about",
+        "about":item});
+    h.fixture_rpc("send_message", direct).await?;
+    if fail {
+        board_store_sqlite::test_support::fail_next_move_watch(&h.sqlite);
+    }
+    let before = board_store_sqlite::test_support::move_watch_calls(&h.sqlite);
+    let at = (&h, &*gate, queued);
+    let (stream, release) = mcp_inbox_frame_held(at, &token, (&item, &cursor)).await?;
+    Ok((h, item, stream, release, before))
+}
+
+/// A registration of the stream watch that fails answers the retryable
+/// "the stream could not start" and leaves no watch in the cell: the retry
+/// registers (two registrations in all), and a move of the task then ends
+/// the stream with no frame.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_mcp_inbox_event_stream_registration_failure_is_retried_and_then_watches()
+-> TestResult {
+    within(async {
+        let tuning = board_http::test_support::McpTuning {
+            stream_timing: board_mcp::StreamTiming {
+                heartbeat: Duration::from_millis(200),
+                ..board_mcp::StreamTiming::default()
+            },
+            ..board_http::test_support::McpTuning::default()
+        };
+        let (h, item, mut stream, release, before) =
+            mcp_inbox_replay_held(McpMode::EventsTuned(tuning), true).await?;
+        let calls = board_store_sqlite::test_support::move_watch_calls(&h.sqlite) - before;
+        assert_eq!(calls, 2, "one failed and one retried registration");
+        let to_board = json!({"item":item,"to_board":"hidden"});
+        h.fixture_rpc("move_item_board", to_board).await?;
+        let _ = release.send(());
+        let mut error = None;
+        while let Some(message) = stream.next(Duration::from_secs(5)).await? {
+            match notification(&message) {
+                "notifications/events/event" => return Err("a frame came after the move".into()),
+                "notifications/events/error" => error = Some(message),
+                _ => {}
+            }
+        }
+        let error = error.ok_or("no error frame for the failed registration")?;
+        assert_eq!(
+            error["params"]["error"]["message"],
+            "the stream could not start"
+        );
+        assert_eq!(
+            error["params"]["error"]["data"]["retryable"], true,
+            "{error}"
+        );
+        drop(stream);
+        h.finish().await
+    })
+    .await
+}
+
+/// The first frame waits at its last check while the move of its task is
+/// pending; the move rolls back, and the frame goes out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_mcp_inbox_event_stream_frame_goes_out_after_a_rolled_back_move() -> TestResult {
+    within(async {
+        let (h, item, mut stream, release, _) =
+            mcp_inbox_replay_held(McpMode::Events, false).await?;
+        board_store_sqlite::test_support::fail_next_revoking_commit(&h.sqlite);
+        let (at_hold, writer) =
+            board_store_sqlite::test_support::hold_next_revoking_commit(&h.sqlite);
+        let handoff = Duration::from_secs(10);
+        let steps = async {
+            tokio::task::spawn_blocking(move || at_hold.recv_timeout(handoff)).await??;
+            let _ = release.send(());
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            writer.send(())?;
+            TestResult::Ok(())
+        };
+        let to_board = json!({"item":item,"to_board":"hidden"});
+        let moved = json!({"method":"move_item_board","params":to_board});
+        let (moved, stepped) = tokio::join!(h.rpc(moved), steps);
+        stepped?;
+        assert_eq!(moved?.0, StatusCode::SERVICE_UNAVAILABLE);
+        let event = stream
+            .next_where(|message| notification(message) == "notifications/events/event")
+            .await?;
+        assert_eq!(event["params"]["data"]["subject"], "Replayed", "{event}");
+        drop(stream);
+        h.finish().await
+    })
+    .await
+}
+
+/// The stream watch is registered before the first scoping read: a move that
+/// commits between the two ends the stream with no frame.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_mcp_inbox_event_stream_watch_comes_before_the_first_scoping_read() -> TestResult {
+    within(async {
+        let (h, gate, _queued, token) = start_hosted_mcp_inbox(McpMode::Events).await?;
+        gate.open();
+        let (item, cursor) = hosted_mcp_inbox_task(&h, &token, false).await?;
+        let direct = json!({"recipients":["event-reader"],"subject":"Replayed","body":"about",
+            "about":item});
+        h.fixture_rpc("send_message", direct).await?;
+        let (reached, release) = gate.hold_next_stream_scope();
+        let params = json!({"name":"fleet_board.inbox_message",
+            "arguments":{"about":item},"cursor":cursor});
+        let mut stream = h.open_stream(&token, &params).await?;
+        tokio::time::timeout(Duration::from_secs(10), reached).await??;
+        let to_board = json!({"item":item,"to_board":"hidden"});
+        h.fixture_rpc("move_item_board", to_board).await?;
+        let _ = release.send(());
+        assert_mcp_stream_ends_with_no_event(&mut stream, "move before the scoping read").await?;
+        drop(stream);
+        h.finish().await
+    })
+    .await
+}
+
+/// The head read that starts a live inbox stream scopes its result, so the
+/// stream watch is registered before it: access that ends while that read
+/// waits ends the stream, with no `active` frame and no event frame. With no
+/// end, the stream opens.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_mcp_inbox_event_stream_ends_when_access_ends_during_the_opening_head_read()
+-> TestResult {
+    for end in [None, Some(true), Some(false)] {
+        within(async {
+            let (h, gate, _queued, token) = start_hosted_mcp_inbox(McpMode::Events).await?;
+            gate.open();
+            let (item, _) = hosted_mcp_inbox_task(&h, &token, false).await?;
+            let (reached, release) = gate.hold_next_inbox_head_read();
+            let params = json!({"name":"fleet_board.inbox_message","arguments":{},"cursor":null});
+            // The stream answers only after its opening read.
+            let (stream, ended) = tokio::join!(h.open_stream(&token, &params), async {
+                reached.await?;
+                if let Some(moved) = end {
+                    end_hosted_inbox_access(&h, &item, moved).await?;
+                }
+                let _ = release.send(());
+                TestResult::Ok(())
+            });
+            ended?;
+            let mut stream = stream?;
+            let mut frames = Vec::new();
+            while let Some(message) = stream.next(Duration::from_secs(3)).await.unwrap_or(None) {
+                let method = notification(&message).to_owned();
+                if method.starts_with("notifications/events/") && method.ends_with("event") {
+                    frames.push(method);
+                } else if method.ends_with("/active") {
+                    frames.push(method);
+                    if end.is_none() {
+                        break;
+                    }
+                }
+            }
+            if end.is_none() {
+                assert_eq!(frames.len(), 1, "no end: the stream opens");
+            } else {
+                assert!(frames.is_empty(), "end {end:?}: a frame came: {frames:?}");
+            }
+            drop(stream);
+            h.finish().await
+        })
+        .await?;
+    }
+    Ok(())
+}
+
+/// A `/mcp` stream that does not read the inbox (a board subscription, hosted
+/// or not) and a local inbox stream register no stream watch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_event_streams_without_a_hosted_inbox_register_no_stream_watch() -> TestResult {
+    within(async {
+        let calls = board_store_sqlite::test_support::move_watch_calls;
+        let (h, gate, _queued, token) = start_hosted_mcp_inbox(McpMode::Events).await?;
+        gate.open();
+        let params = json!({"name":"fleet_board.board_event",
+            "arguments":{"boards":["granted"]},"cursor":null});
+        let mut stream = h.open_stream(&token, &params).await?;
+        stream
+            .next_where(|message| notification(message) == "notifications/events/active")
+            .await?;
+        event_test_write(&h, "granted").await?;
+        stream
+            .next_where(|message| notification(message) == "notifications/events/event")
+            .await?;
+        assert_eq!(calls(&h.sqlite), 0, "a hosted board stream");
+        drop(stream);
+        h.finish().await?;
+        let h = Harness::start_with_mcp_events().await?;
+        let sender = h.register("event-sender").await?;
+        let params = json!({"name":"fleet_board.inbox_message","arguments":{},"cursor":null});
+        let mut stream = h.open_stream(&h.token, &params).await?;
+        stream
+            .next_where(|message| notification(message) == "notifications/events/active")
+            .await?;
+        let send = json!({"method":"send_message","params":{"recipients":["test-agent"],
+            "subject":"hi","body":"x"}});
+        h.rpc_as(true, Some(&sender), send).await?;
+        stream
+            .next_where(|message| notification(message) == "notifications/events/event")
+            .await?;
+        assert_eq!(calls(&h.sqlite), 0, "a local inbox stream");
+        drop(stream);
+        h.finish().await
+    })
+    .await
+}
+
+/// `read_messages` (a first run and a keyed replay) and `inbox_after` give
+/// no item names of a task after a move or a grant end, and keep the
+/// subject of the direct message.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_read_messages_and_inbox_after_hide_a_task_after_a_move_or_a_grant_end() -> TestResult
+{
+    // The checks cover the item names, not the body text.
+    let names_task = |row: &Value| {
+        row["ref"]["item"].is_string()
+            || row["ref"]["board"].is_string()
+            || row["subject"]
+                .as_str()
+                .is_some_and(|s| s.contains("Secret title"))
+    };
+    for moved in [true, false] {
+        let (h, _gate, token) = start_hosted_guard().await?;
+        let (item, before) = hosted_inbox_about_task(&h, &token).await?;
+        let list = json!({"method":"list_inbox","params":{}});
+        let listed = h.rpc_as(true, Some(&token), list).await?.1;
+        let ids: Vec<Value> = listed["result"]["items"]
+            .as_array()
+            .ok_or("items")?
+            .iter()
+            .map(|row| row["id"].clone())
+            .collect();
+        let read = json!({"method":"read_messages","params":{"ids":ids}});
+        let mut keyed = read.clone();
+        keyed["meta"] = json!({"idempotency_key":"hidden-read"});
+        let first = h.rpc_as(true, Some(&token), keyed.clone()).await?.1;
+        let shown = first["result"]["messages"].as_array().ok_or("messages")?;
+        assert!(
+            shown.iter().any(|row| row["ref"]["item"] == item),
+            "{first}"
+        );
+        end_hosted_inbox_access(&h, &item, moved).await?;
+        let replay = h.rpc_as(true, Some(&token), keyed).await?.1;
+        assert_eq!(replay["result"]["replayed"], true, "{moved}: {replay}");
+        let fresh = h.rpc_as(true, Some(&token), read).await?.1;
+        for reply in [&replay, &fresh] {
+            let rows = reply["result"]["messages"].as_array().ok_or("messages")?;
+            assert_eq!(rows.len(), ids.len(), "{moved}: {reply}");
+            let (notice, direct) = notice_and_direct(rows)?;
+            assert!(
+                !names_task(notice) && !names_task(direct),
+                "{moved}: {reply}"
+            );
+            assert_eq!(direct["subject"], "Hand written", "{moved}");
+            assert_eq!(notice["body"], board_core::HIDDEN_NOTICE_BODY, "{moved}");
+            assert_eq!(direct["body"], "about", "{moved}");
+        }
+        let after = json!({"method":"inbox_after","params":{"after":before}});
+        let batch = h.rpc_as(true, Some(&token), after).await?.1;
+        let events = batch["result"]["events"].as_array().ok_or("events")?;
+        let messages: Vec<Value> = events
+            .iter()
+            .filter(|event| event["kind"] == "message_received")
+            .map(|event| event["data"]["message"].clone())
+            .collect();
+        let (notice, direct) = notice_and_direct(&messages)?;
+        assert!(
+            !names_task(notice) && !names_task(direct),
+            "{moved}: {batch}"
+        );
+        assert_eq!(direct["subject"], "Hand written", "{moved}");
+        h.finish().await?;
+    }
+    Ok(())
+}
+
+/// A subscriber notice written on one board, then the task moves to a second
+/// board and the caller keeps only that one: the reply keeps the task and
+/// its current board, and gives neither the generated subject nor the body.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_read_messages_keeps_a_readable_moved_task_but_hides_the_notice_text() -> TestResult
+{
+    let (h, _gate, token) = start_hosted_guard().await?;
+    let (item, _) = hosted_inbox_about_task(&h, &token).await?;
+    let list = json!({"method":"list_inbox","params":{}});
+    let listed = h.rpc_as(true, Some(&token), list).await?.1;
+    let rows = listed["result"]["items"].as_array().ok_or("items")?;
+    let ids: Vec<Value> = rows.iter().map(|row| row["id"].clone()).collect();
+    let (notice, _) = notice_and_direct(rows)?;
+    let stored = notice["ref"]["board"].clone();
+    let to_board = json!({"item":item,"to_board":"hidden"});
+    h.fixture_rpc("move_item_board", to_board).await?;
+    let join = json!({"method":"add_member","params":{"board":"hidden","agent":"event-reader"}});
+    h.rpc_as(false, None, join).await?;
+    h.fixture_membership("remove_member", "granted", "event-reader")
+        .await?;
+    let read = json!({"method":"read_messages","params":{"ids":ids}});
+    let fresh = h.rpc_as(true, Some(&token), read).await?.1;
+    let rows = fresh["result"]["messages"].as_array().ok_or("messages")?;
+    let (notice, direct) = notice_and_direct(rows)?;
+    assert_eq!(notice["ref"]["item"], item, "{fresh}");
+    assert!(notice["ref"]["board"].is_string(), "{fresh}");
+    assert_ne!(notice["ref"]["board"], stored, "{fresh}");
+    assert!(notice.get("subject").is_none(), "{notice}");
+    assert_eq!(
+        notice["body"],
+        board_core::HIDDEN_BOARD_NOTICE_BODY,
+        "{notice}"
+    );
+    assert!(!notice.to_string().contains("Secret title"), "{notice}");
+    assert_eq!(direct["subject"], "Hand written");
+    h.finish().await?;
+    Ok(())
+}
+
+/// `inbox_hook` gives no item names of a task after a move or a grant end,
+/// and keeps the subject of the direct message.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_inbox_hook_hides_a_task_after_a_move_or_a_grant_end() -> TestResult {
+    // The checks cover the item names, not the body text.
+    let names_task =
+        |row: &Value| row["ref"]["item"].is_string() || row["ref"]["board"].is_string();
+    for moved in [true, false] {
+        let (h, _gate, token) = start_hosted_guard().await?;
+        let (item, _) = hosted_inbox_about_task(&h, &token).await?;
+        let hook = json!({"method":"inbox_hook","params":{"session":"s","limit":20}});
+        let rows = |reply: &Value| reply["result"]["messages"].as_array().cloned();
+        let shown = h.rpc_as(true, Some(&token), hook.clone()).await?.1;
+        assert_task_shown(&rows(&shown).ok_or("messages")?, &item)?;
+        end_hosted_inbox_access(&h, &item, moved).await?;
+        let hidden = h.rpc_as(true, Some(&token), hook).await?.1;
+        let hidden = rows(&hidden).ok_or("messages")?;
+        let (notice, direct) = notice_and_direct(&hidden)?;
+        assert!(
+            !names_task(notice) && !names_task(direct),
+            "{moved}: {hidden:?}"
+        );
+        assert!(notice.get("subject").is_none(), "{moved}: {notice}");
+        assert_eq!(direct["subject"], "Hand written", "{moved}");
+        h.finish().await?;
+    }
+    Ok(())
+}
+
+/// A wait-answer notice keeps its copied answers while the caller reads the
+/// task and loses them, in a list and in a keyed replay, after a move or a
+/// grant end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_wait_answers_drop_after_a_move_or_a_grant_end() -> TestResult {
+    for moved in [true, false] {
+        let (h, _gate, token) = start_hosted_guard().await?;
+        let (item, _) = hosted_inbox_about_task(&h, &token).await?;
+        let (questions, rendered) =
+            board_core::render_wait_questions(vec![board_core::WaitQuestion {
+                id: "q".to_owned(),
+                header: "Q".to_owned(),
+                question: "Choose one".to_owned(),
+                options: vec![board_core::WaitOption {
+                    label: "A".to_owned(),
+                    description: None,
+                }],
+                multi_select: false,
+                recommended: None,
+                context: None,
+            }])?;
+        let ask = json!({"method":"set_waiting","params":{"item":item,"agent":"test-agent",
+            "question":rendered,"questions":questions}});
+        let (status, asked) = h.rpc_as(true, Some(&token), ask).await?;
+        assert_eq!(status, StatusCode::OK, "{asked}");
+        let answer = json!({"item":item,"wait":asked["result"]["item"]["wait_id"],"answers":[
+            {"question_id":"q","selected":[0],"freeform":"copied answer"}]});
+        h.fixture_rpc("answer_wait", answer).await?;
+        let answered = |reply: &Value, key: &str| {
+            let rows = reply["result"][key].as_array();
+            rows.map(|rows| {
+                rows.iter()
+                    .filter(|row| row.get("answers").is_some())
+                    .count()
+            })
+        };
+        let list = json!({"method":"list_inbox","params":{}});
+        let listed = h.rpc_as(true, Some(&token), list.clone()).await?.1;
+        assert_eq!(answered(&listed, "items"), Some(1), "{listed}");
+        let ids: Vec<Value> = listed["result"]["items"]
+            .as_array()
+            .ok_or("items")?
+            .iter()
+            .map(|row| row["id"].clone())
+            .collect();
+        let mut keyed = json!({"method":"read_messages","params":{"ids":ids}});
+        keyed["meta"] = json!({"idempotency_key":"answers-read"});
+        let first = h.rpc_as(true, Some(&token), keyed.clone()).await?.1;
+        assert_eq!(answered(&first, "messages"), Some(1), "{first}");
+        end_hosted_inbox_access(&h, &item, moved).await?;
+        let listed = h.rpc_as(true, Some(&token), list).await?.1;
+        assert_eq!(answered(&listed, "items"), Some(0), "{moved}: {listed}");
+        let replay = h.rpc_as(true, Some(&token), keyed).await?.1;
+        assert_eq!(replay["result"]["replayed"], true, "{moved}: {replay}");
+        assert_eq!(answered(&replay, "messages"), Some(0), "{moved}: {replay}");
+        assert!(!replay.to_string().contains("copied answer"), "{replay}");
+        h.finish().await?;
+    }
+    Ok(())
+}
+
+/// The messages of the next `message_received` events of an inbox stream,
+/// until `done` accepts them.
+async fn inbox_stream_messages(
+    body: &mut Incoming,
+    parser: &mut SseParser,
+    done: impl Fn(&[Value]) -> bool,
+) -> TestResult<Vec<Value>> {
+    let mut messages = Vec::new();
+    let read = async {
+        while !done(&messages) {
+            let frame = body.frame().await.ok_or("the inbox stream ended")??;
+            let Ok(bytes) = frame.into_data() else {
+                continue;
+            };
+            for event in parser.feed(&bytes) {
+                let data: Value = serde_json::from_str(&event.data)?;
+                messages.push(data["data"]["message"].clone());
+            }
+        }
+        TestResult::Ok(())
+    };
+    tokio::time::timeout(Duration::from_secs(5), read).await??;
+    Ok(messages)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_mcp_inbox_wait_hides_a_task_after_a_move_or_a_grant_end() -> TestResult {
+    // The stream matches with `after`; the scan of unread messages without.
+    for (moved, with_after) in [(true, true), (false, true), (true, false), (false, false)] {
+        let (h, _gate, token) = start_hosted_guard().await?;
+        let (item, before) = hosted_inbox_about_task(&h, &token).await?;
+        let mut params = json!({"topic":"subscribe","timeout_secs":5});
+        if with_after {
+            params["after"] = before;
+        }
+        let wait = mcp_call(1, "board_inbox_wait", &params);
+        let shown = h.mcp(true, Some(&token), &wait).await?;
+        assert_eq!(shown.tool_ok()["message"]["ref"]["item"], item);
+        end_hosted_inbox_access(&h, &item, moved).await?;
+        let reply = h.mcp(true, Some(&token), &wait).await?;
+        let found = reply.tool_ok();
+        assert_eq!(found["matched"], true, "{moved} {with_after}: {found}");
+        let message = &found["message"];
+        assert!(
+            message.get("subject").is_none(),
+            "{moved} {with_after}: {message}"
+        );
+        assert!(!shows_task(message), "{moved} {with_after}: {message}");
+        if with_after {
+            // The next message, after the first, is the direct message.
+            let after = json!({"after":found["cursor"],"timeout_secs":5});
+            let wait = mcp_call(1, "board_inbox_wait", &after);
+            let next = h.mcp(true, Some(&token), &wait).await?;
+            let message = &next.tool_ok()["message"];
+            assert_eq!(message["subject"], "Hand written", "{moved}: {message}");
+            assert!(!shows_task(message), "{moved}: {message}");
+        }
+        h.finish().await?;
+    }
+    Ok(())
+}
+
+/// The filters match the stored message: a task that moved to a board
+/// without a grant matches the board filter of its stored board, and the
+/// message that the wait returns names neither.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_mcp_inbox_wait_scan_matches_the_stored_board_of_a_moved_task() -> TestResult {
+    let (h, _gate, token) = start_hosted_guard().await?;
+    let (item, _) = hosted_inbox_about_task(&h, &token).await?;
+    end_hosted_inbox_access(&h, &item, true).await?;
+    let params = json!({"topic":"subscribe","board":"granted","timeout_secs":2});
+    let wait = mcp_call(1, "board_inbox_wait", &params);
+    let reply = h.mcp(true, Some(&token), &wait).await?;
+    let found = reply.tool_ok();
+    assert_eq!(found["matched"], true, "{found}");
+    let message = &found["message"];
+    assert!(message.get("subject").is_none(), "{message}");
+    assert!(!shows_task(message), "{message}");
+    h.finish().await
+}
+
+/// An `about` subscription matches the stored item: after the task became
+/// unreadable, its message comes without the item names.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_mcp_inbox_event_about_matches_the_stored_item_of_a_hidden_task() -> TestResult {
+    for moved in [true, false] {
+        let (h, _gate, token) = start_hosted_guard().await?;
+        let (item, _) = hosted_inbox_about_task(&h, &token).await?;
+        let poll = |cursor: Value| {
+            let params = json!({"name":"fleet_board.inbox_message",
+                "arguments":{"about":item},"cursor":cursor});
+            mcp_events(1, "events/poll", &params)
+        };
+        let start = h.mcp(true, Some(&token), &poll(Value::Null)).await?;
+        let cursor = start.rpc_ok()["cursor"].clone();
+        let live = json!({"recipients":["event-reader"],"subject":"Live","body":"about",
+            "about":item});
+        h.fixture_rpc("send_message", live).await?;
+        end_hosted_inbox_access(&h, &item, moved).await?;
+        let got = h.mcp(true, Some(&token), &poll(cursor)).await?;
+        let events = got.rpc_ok()["events"].as_array().ok_or("events")?.clone();
+        // The message, and for a move the notice of the move.
+        let live = events
+            .iter()
+            .find(|event| event["data"]["subject"] == "Live");
+        assert!(live.is_some(), "{moved}: {} events", events.len());
+        for event in &events {
+            assert!(!shows_task(&event["data"]), "{moved}: {}", event["data"]);
+        }
+        h.finish().await?;
+    }
+    Ok(())
+}
+
+/// A page of matching messages about one task is scoped in one store read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_mcp_inbox_event_page_scopes_its_messages_in_one_read() -> TestResult {
+    let (h, _gate, token) = start_hosted_guard().await?;
+    let (item, _) = hosted_inbox_about_task(&h, &token).await?;
+    let poll = |cursor: Value| {
+        let params = json!({"name":"fleet_board.inbox_message",
+            "arguments":{"about":item},"cursor":cursor});
+        mcp_events(1, "events/poll", &params)
+    };
+    let start = h.mcp(true, Some(&token), &poll(Value::Null)).await?;
+    let cursor = start.rpc_ok()["cursor"].clone();
+    for n in 0..4 {
+        let body = format!("about {n}");
+        let direct = json!({"recipients":["event-reader"],"body":body,"about":item});
+        h.fixture_rpc("send_message", direct).await?;
+    }
+    let before = board_daemon::test_support::scope_inbox_reads(&h.board);
+    let got = h.mcp(true, Some(&token), &poll(cursor)).await?;
+    let reads = board_daemon::test_support::scope_inbox_reads(&h.board) - before;
+    let events = got.rpc_ok()["events"].as_array().ok_or("events")?.clone();
+    assert_eq!(events.len(), 4, "{}", got.body);
+    assert_eq!(
+        reads,
+        1,
+        "scoping reads for one page of {} events",
+        events.len()
+    );
+    h.finish().await
+}
+
+/// A scoping read that fails after the first run of `read_messages` marked
+/// its messages read gives the retryable reread answer, keyed or not. A
+/// keyed replay holds no marking: its failure is a plain retryable error.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_read_messages_scoping_failure_after_commit_keeps_reread_ids() -> TestResult {
+    let (h, _gate, token) = start_hosted_guard().await?;
+    hosted_inbox_about_task(&h, &token).await?;
+    let list = json!({"method":"list_inbox","params":{}});
+    let listed = h.rpc_as(true, Some(&token), list).await?.1;
+    let rows = listed["result"]["items"].as_array().ok_or("items")?;
+    let ids: Vec<Value> = rows.iter().map(|row| row["id"].clone()).collect();
+    let count = Some(ids.len());
+    let plain = json!({"method":"read_messages","params":{"ids":ids}});
+    let mut keyed = plain.clone();
+    keyed["meta"] = json!({"idempotency_key":"scoping"});
+    let send = |request: &Value| h.rpc_as(true, Some(&token), request.clone());
+    for (request, keyed) in [(&plain, false), (&keyed, true)] {
+        board_daemon::test_support::fail_next_inbox_scoping(&h.board);
+        let (status, reply) = send(request).await?;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{keyed}: {reply}");
+        assert_eq!(reply["error"]["retryable"], true, "{keyed}: {reply}");
+        assert_eq!(
+            reply["error"]["details"]["reread_ids"], true,
+            "{keyed}: {reply}"
+        );
+        // The same ids read the messages again.
+        let (status, again) = send(request).await?;
+        assert_eq!(status, StatusCode::OK, "{keyed}: {again}");
+        let messages = again["result"]["messages"].as_array().map(Vec::len);
+        assert_eq!(messages, count, "{keyed}: {again}");
+    }
+    // The second keyed call was a replay of the stored result.
+    board_daemon::test_support::fail_next_inbox_scoping(&h.board);
+    let (status, reply) = send(&keyed).await?;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{reply}");
+    assert_eq!(reply["error"]["retryable"], true, "{reply}");
+    assert!(reply["error"]["details"]["reread_ids"].is_null(), "{reply}");
+    h.finish().await
+}
+
+/// The requests of the scoping-failure tests: a hosted caller with two
+/// unread messages, read as a plain call, as a keyed call and over `/mcp`.
+struct ScopingRead {
+    h: Harness,
+    gate: Arc<board_http::test_support::EgressGate>,
+    token: String,
+    plain: Value,
+    keyed: Value,
+    mcp: Value,
+    count: Option<usize>,
+}
+
+impl ScopingRead {
+    async fn start() -> TestResult<Self> {
+        let (h, gate, token) = start_hosted_guard().await?;
+        hosted_inbox_about_task(&h, &token).await?;
+        let list = json!({"method":"list_inbox","params":{}});
+        let listed = h.rpc_as(true, Some(&token), list).await?.1;
+        let rows = listed["result"]["items"].as_array().ok_or("items")?;
+        let ids: Vec<Value> = rows.iter().map(|row| row["id"].clone()).collect();
+        let plain = json!({"method":"read_messages","params":{"ids":ids}});
+        let mut keyed = plain.clone();
+        keyed["meta"] = json!({"idempotency_key":"ends"});
+        Ok(Self {
+            mcp: mcp_call(1, "board_inbox_read", &json!({"ids":ids})),
+            count: Some(ids.len()),
+            h,
+            gate,
+            token,
+            plain,
+            keyed,
+        })
+    }
+
+    async fn send(&self, request: &Value) -> TestResult<(StatusCode, Value)> {
+        self.h
+            .rpc_as(true, Some(&self.token), request.clone())
+            .await
+    }
+
+    /// Runs `reply` with a failing scoping read, and moves a task off the
+    /// caller's board while the dispatch is held.
+    async fn read_while_the_watch_ends<T>(
+        &self,
+        what: &str,
+        reply: impl std::future::Future<Output = TestResult<T>>,
+    ) -> TestResult<T> {
+        // The change is built before the hold: its own calls pass the gate.
+        let moved = json!({"kind":"task","board":"granted","title":"Moved"});
+        let created = self.h.fixture_rpc("create_item", moved);
+        let item = within_12s("build the move", created).await?["result"]["item"]["id"].clone();
+        let change = json!({"method":"move_item_board","params":{"item":item,"to_board":"other"}});
+        board_daemon::test_support::fail_next_inbox_scoping(&self.h.board);
+        let held = self.gate.hold_next_dispatched();
+        let (reply, moved) = within_12s(what, at_hold(&self.h, held, reply, change, None)).await?;
+        assert_eq!(moved, StatusCode::OK, "{what}");
+        Ok(reply)
+    }
+}
+
+/// A scoping read that failed after the first run of `read_messages` marked
+/// its messages read keeps `reread_ids` when the watch of the read ends
+/// before the reply is released, plain or keyed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_read_messages_scoping_failure_keeps_reread_ids_when_the_watch_ends() -> TestResult {
+    let s = ScopingRead::start().await?;
+    for (request, what) in [(&s.plain, "plain read"), (&s.keyed, "keyed read")] {
+        let (status, reply) = s.read_while_the_watch_ends(what, s.send(request)).await?;
+        assert_eq!(
+            reply["error"]["details"]["reread_ids"], true,
+            "the answer did not carry reread_ids: {what}: {reply}"
+        );
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{what}: {reply}");
+        assert_eq!(reply["error"]["retryable"], true, "{what}: {reply}");
+        let (status, again) = within_12s("reread", s.send(request)).await?;
+        assert_eq!(status, StatusCode::OK, "{what}: {again}");
+        let messages = again["result"]["messages"].as_array().map(Vec::len);
+        assert_eq!(messages, s.count, "{what}: {again}");
+    }
+    s.h.finish().await
+}
+
+/// The same over `/mcp` `board_inbox_read`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_mcp_inbox_read_scoping_failure_keeps_reread_ids_when_the_watch_ends() -> TestResult
+{
+    let s = ScopingRead::start().await?;
+    let call = s.h.mcp(true, Some(&s.token), &s.mcp);
+    let reply = s.read_while_the_watch_ends("mcp read", call).await?;
+    assert_eq!(
+        reply.body["error"]["details"]["reread_ids"], true,
+        "the answer did not carry reread_ids: {}",
+        reply.body
+    );
+    assert_eq!(
+        reply.status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{}",
+        reply.body
+    );
+    assert_eq!(reply.body["error"]["retryable"], true, "{}", reply.body);
+    s.h.finish().await
+}
+
+/// A keyed replay holds no marking to reread, and a credential that a
+/// rotation ended is refused: neither answer carries `reread_ids`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_read_messages_scoping_failure_keeps_replay_and_refusal_answers() -> TestResult {
+    let s = ScopingRead::start().await?;
+    let (status, first) = within_12s("keyed first run", s.send(&s.keyed)).await?;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    let replay = s.send(&s.keyed);
+    let (_, reply) = s.read_while_the_watch_ends("keyed replay", replay).await?;
+    assert!(reply["error"]["details"]["reread_ids"].is_null(), "{reply}");
+    assert!(reply["error"].is_object(), "{reply}");
+
+    board_daemon::test_support::fail_next_inbox_scoping(&s.h.board);
+    let held = s.gate.hold_next_guard();
+    let rotated = at_rotation(&s.h, held, s.send(&s.plain), 300, false);
+    let (status, reply) = within_12s("refused credential", rotated).await?;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{reply}");
+    assert!(reply["error"]["details"]["reread_ids"].is_null(), "{reply}");
+    s.h.finish().await
+}
+
+/// Runs `step` within 12 s: a step with no answer fails the test and names
+/// itself, and the test does not hang.
+async fn within_12s<T>(
+    what: &str,
+    step: impl std::future::Future<Output = TestResult<T>>,
+) -> TestResult<T> {
+    tokio::time::timeout(Duration::from_secs(12), step)
+        .await
+        .map_err(|_| format!("{what}: no answer within 12 s"))?
+}
+
+/// A matched message whose scoping read is held past the reply deadline
+/// ends the wait with a retryable `unavailable`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_mcp_inbox_wait_scoping_read_past_the_deadline_is_unavailable() -> TestResult {
+    let (h, gate, token) = start_hosted_guard().await?;
+    let list = json!({"method":"list_inbox","params":{}});
+    let after = h.rpc_as(true, Some(&token), list).await?.1["result"]["cursor"].clone();
+    let sent = json!({"recipients":["event-reader"],"body":"about","about":"granted#1"});
+    h.fixture_rpc("send_message", sent).await?;
+    // The wait matches in its first read. Its scoping read stays held: only the
+    // reply deadline of five seconds ends the wait before its own timeout.
+    let wait = mcp_call(
+        1,
+        "board_inbox_wait",
+        &json!({"after":after,"timeout_secs":20}),
+    );
+    let (reading, _stalled) = gate.hold_next_scope_read();
+    let call = async {
+        let call = h.mcp(true, Some(&token), &wait);
+        tokio::time::timeout(Duration::from_secs(12), call).await?
+    };
+    let held = async {
+        tokio::time::timeout(Duration::from_secs(10), reading).await??;
+        TestResult::Ok(())
+    };
+    let (reply, ()) = tokio::try_join!(call, held)?;
+    assert_eq!(
+        reply.status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{}",
+        reply.body
+    );
+    assert_eq!(reply.body["error"]["code"], "unavailable", "{}", reply.body);
+    assert_eq!(reply.body["error"]["retryable"], true, "{}", reply.body);
+    assert!(reply.body.get("result").is_none(), "{}", reply.body);
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_mcp_inbox_wait_stream_match_ignores_an_unrelated_move_that_commits_first()
+-> TestResult {
+    let (h, gate, token) = start_hosted_guard().await?;
+    let list = json!({"method":"list_inbox","params":{}});
+    let after = h.rpc_as(true, Some(&token), list).await?.1["result"]["cursor"].clone();
+    let item = h
+        .fixture_rpc("get_item", json!({"item":"granted#1"}))
+        .await?["result"]["item"]["id"]
+        .clone();
+    let wait = mcp_call(
+        1,
+        "board_inbox_wait",
+        &json!({"after":after,"about":"granted#1","timeout_secs":5}),
+    );
+    // Two messages are in the stream before it reads: the first does not
+    // match, and the second is buffered when the wait reads for it.
+    let (reading, release) = gate.hold_next_stream_read();
+    let changing = async {
+        tokio::time::timeout(Duration::from_secs(10), reading).await??;
+        let (buffered, release_buffered) = gate.hold_next_stream_read();
+        let plain = json!({"recipients":["event-reader"],"body":"plain"});
+        h.fixture_rpc("send_message", plain).await?;
+        let about = json!({"recipients":["event-reader"],"body":"about","about":"granted#1"});
+        h.fixture_rpc("send_message", about).await?;
+        let _ = release.send(());
+        // An unrelated move commits after the wait read the first message
+        // and before it reads the second one, which is buffered.
+        tokio::time::timeout(Duration::from_secs(10), buffered).await??;
+        let task = json!({"kind":"task","board":"granted","title":"Unrelated"});
+        let other = h.fixture_rpc("create_item", task).await?["result"]["item"]["id"].clone();
+        let moved = json!({"item":other,"to_board":"other"});
+        h.fixture_rpc("move_item_board", moved).await?;
+        // The ended watch opens a new stream, which the wait reads before
+        // it takes the second message: it does not take that message from
+        // the stream that the move ended the watch of.
+        let (reopened, release_reopened) = gate.hold_next_stream_read();
+        let _ = release_buffered.send(());
+        tokio::time::timeout(Duration::from_secs(10), reopened)
+            .await
+            .map_err(|_| "the wait took the buffered message and did not reopen its stream")??;
+        let _ = release_reopened.send(());
+        TestResult::Ok(())
+    };
+    let (reply, ()) = tokio::try_join!(h.mcp(true, Some(&token), &wait), changing)?;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    assert_eq!(reply.tool_ok()["matched"], true, "{}", reply.body);
+    assert_eq!(
+        reply.tool_ok()["message"]["ref"]["item"],
+        item,
+        "{}",
+        reply.body
+    );
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_mcp_inbox_wait_stream_reopens_from_the_last_cursor_when_a_move_is_pending()
+-> TestResult {
+    let (h, gate, token) = start_hosted_guard().await?;
+    let list = json!({"method":"list_inbox","params":{}});
+    let after = h.rpc_as(true, Some(&token), list).await?.1["result"]["cursor"].clone();
+    let item = h
+        .fixture_rpc("get_item", json!({"item":"granted#1"}))
+        .await?["result"]["item"]["id"]
+        .clone();
+    let task = json!({"kind":"task","board":"granted","title":"Unrelated"});
+    let other = h.fixture_rpc("create_item", task).await?["result"]["item"]["id"].clone();
+    let wait = mcp_call(
+        1,
+        "board_inbox_wait",
+        &json!({"after":after,"about":"granted#1","timeout_secs":5}),
+    );
+    let (first, release_first) = gate.hold_next_stream_read();
+    let changing = async {
+        tokio::time::timeout(Duration::from_secs(10), first).await??;
+        let plain = json!({"recipients":["event-reader"],"body":"plain"});
+        h.fixture_rpc("send_message", plain).await?;
+        let about = json!({"recipients":["event-reader"],"body":"about","about":"granted#1"});
+        h.fixture_rpc("send_message", about).await?;
+        // The wait takes the first message (no match), checks its watch and
+        // stops before it reads the second one, which is ready.
+        let (second, release_second) = gate.hold_next_stream_read();
+        let _ = release_first.send(());
+        tokio::time::timeout(Duration::from_secs(10), second).await??;
+        // An unrelated move commits but is still pending: the watch is not
+        // open, and its end has not reached the wait.
+        let (at_commit, commit) =
+            board_store_sqlite::test_support::hold_next_revoking_commit(&h.sqlite);
+        let (reopened, release_reopened) = gate.hold_next_stream_read();
+        let (matched, release_match) = gate.hold_next_item_watch();
+        let moving = h.fixture_rpc("move_item_board", json!({"item":other,"to_board":"other"}));
+        let settling = async {
+            let wait = Duration::from_secs(10);
+            tokio::task::spawn_blocking(move || at_commit.recv_timeout(wait)).await??;
+            let _ = release_second.send(());
+            // While the move is pending, a wait that takes the message
+            // reaches the watch of its item; a wait that reopens its stream
+            // stops at the registration of the new watch. The pause only
+            // gives the first kind time to get there.
+            let took = tokio::time::timeout(Duration::from_secs(1), matched)
+                .await
+                .is_ok();
+            drop(release_match);
+            commit.send(())?;
+            TestResult::Ok(took)
+        };
+        let (moved, took) = tokio::join!(moving, settling);
+        moved?;
+        assert!(!took?, "the wait holds the message while a move is pending");
+        // The wait drops the second message, which the ended watch did not
+        // cover, and reads it again on a new stream that starts after the
+        // first message. A start at the original cursor reads the first
+        // message again and stops at this hold.
+        tokio::time::timeout(Duration::from_secs(10), reopened)
+            .await
+            .map_err(|_| "the wait reopens its stream")??;
+        let (again, _release_again) = gate.hold_next_stream_read();
+        let _ = release_reopened.send(());
+        TestResult::Ok(again)
+    };
+    let (reply, mut again) = tokio::try_join!(h.mcp(true, Some(&token), &wait), changing)?;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    assert_eq!(reply.tool_ok()["matched"], true, "{}", reply.body);
+    assert_eq!(
+        reply.tool_ok()["message"]["ref"]["item"],
+        item,
+        "{}",
+        reply.body
+    );
+    assert!(again.try_recv().is_err(), "the first message is read once");
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_mcp_inbox_wait_snapshot_required_reply_ignores_an_unrelated_move() -> TestResult {
+    let (h, gate, token) = start_hosted_guard().await?;
+    let list = json!({"method":"list_inbox","params":{}});
+    let after = h.rpc_as(true, Some(&token), list).await?.1["result"]["cursor"].clone();
+    // A cursor of this store at a position that the inbox never had.
+    let store = after.as_str().and_then(|text| text.split('.').next());
+    let stale = format!("{}.999999.00000000", store.ok_or("cursor")?);
+    let task = json!({"kind":"task","board":"granted","title":"Unrelated"});
+    let other = h.fixture_rpc("create_item", task).await?["result"]["item"]["id"].clone();
+    let moved = json!({"method":"move_item_board","params":{"item":other,"to_board":"other"}});
+    let wait = mcp_call(
+        1,
+        "board_inbox_wait",
+        &json!({"after":stale,"timeout_secs":5}),
+    );
+    let call = h.mcp(true, Some(&token), &wait);
+    let (reply, status) = at_guard(&h, &gate, call, moved).await?;
+    assert_eq!(status, StatusCode::OK);
+    let body = reply.body.to_string();
+    assert!(!body.contains("board access changed"), "{body}");
+    assert!(body.contains("no longer available"), "{body}");
+    assert_eq!(reply.tool_error_code(), "snapshot_required");
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_mcp_inbox_wait_stream_match_after_an_idle_wait_past_the_reply_budget() -> TestResult
+{
+    let (h, gate, token) = start_hosted_guard().await?;
+    let list = json!({"method":"list_inbox","params":{}});
+    let after = h.rpc_as(true, Some(&token), list).await?.1["result"]["cursor"].clone();
+    let wait = mcp_call(
+        1,
+        "board_inbox_wait",
+        &json!({"after":after,"timeout_secs":30}),
+    );
+    // The wait registered its watches and reads the stream. The message
+    // arrives after the five second reply budget of a decision has passed.
+    let (reading, release) = gate.hold_next_stream_read();
+    let delivering = async {
+        tokio::time::timeout(Duration::from_secs(10), reading).await??;
+        let _ = release.send(());
+        tokio::time::sleep(Duration::from_millis(5500)).await;
+        let sent = json!({"recipients":["event-reader"],"body":"late","about":"granted#1"});
+        h.fixture_rpc("send_message", sent).await?;
+        TestResult::Ok(())
+    };
+    let (reply, ()) = tokio::try_join!(h.mcp(true, Some(&token), &wait), delivering)?;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    assert_eq!(reply.tool_ok()["matched"], true, "{}", reply.body);
+    h.finish().await
+}
+
+#[test]
+fn hosted_mcp_wait_restart_clears_the_item_delete_flag() {
+    assert!(board_http::test_support::mcp_restart_clears_item_deletes());
+}
+
+#[test]
+fn hosted_mcp_inbox_hand_off_clears_the_item_delete_flag() {
+    assert!(board_http::test_support::mcp_hand_off_clears_item_deletes());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_mcp_inbox_wait_ends_on_a_cancel_during_its_first_watch_registration() -> TestResult
+{
+    let (h, gate, token) = start_hosted_guard().await?;
+    let agent = h.board.authenticate(&token).await?.agent.id;
+    let wait = mcp_call(1, "board_inbox_wait", &json!({"timeout_secs":30}));
+    let cancel = json!({"jsonrpc":"2.0","method":"notifications/cancelled",
+        "params":{"requestId":1}});
+    // The registration stays held: the cancel ends the wait without it.
+    let (registering, _stalled) = gate.hold_next_wait_watch();
+    let cancelling = async {
+        tokio::time::timeout(Duration::from_secs(10), registering).await??;
+        let accepted = h.mcp(true, Some(&token), &cancel).await?;
+        assert_eq!(accepted.status, StatusCode::ACCEPTED);
+        TestResult::Ok(())
+    };
+    let call = async {
+        let call = h.mcp(true, Some(&token), &wait);
+        tokio::time::timeout(Duration::from_secs(10), call).await?
+    };
+    let (reply, ()) = tokio::try_join!(call, cancelling)?;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    assert!(
+        reply.body.to_string().contains("cancelled"),
+        "{}",
+        reply.body
+    );
+    until("the wait released its permit", || async {
+        Ok(board_http::test_support::mcp_open_waits(agent) == 0)
+    })
+    .await?;
+    h.finish().await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -8370,6 +10136,35 @@ async fn hosted_keyed_delete_replay_by_id_ignores_an_unrelated_move() -> TestRes
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_keyed_reaction_replay_by_number_keeps_the_wide_check() -> TestResult {
+    let (h, gate, token) = start_hosted_guard().await?;
+    let id = h
+        .fixture_rpc("get_item", json!({"item":"granted#1"}))
+        .await?["result"]["item"]["id"]
+        .clone();
+    // The reply of a reaction holds no item id: a replay by number cannot
+    // name its item, and a replay by id can.
+    for (item, wide) in [(json!("granted#1"), true), (id, false)] {
+        let react = json!({"method":"react","params":{"item":item,"name":"eyes"},
+            "meta":{"idempotency_key":format!("eyes-{wide}")}});
+        let send = || h.rpc_as(true, Some(&token), react.clone());
+        assert_eq!(send().await?.0, StatusCode::OK);
+        let task = json!({"kind":"task","board":"granted","title":"Unrelated"});
+        let other = h.fixture_rpc("create_item", task).await?["result"]["item"]["id"].clone();
+        let moved = json!({"method":"move_item_board","params":{"item":other,"to_board":"other"}});
+        let ((status, reply), changed) = at_guard(&h, &gate, send(), moved).await?;
+        assert_eq!(changed, StatusCode::OK);
+        let expected = if wide {
+            StatusCode::GONE
+        } else {
+            StatusCode::OK
+        };
+        assert_eq!(status, expected, "wide={wide}: {reply}");
+    }
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hosted_write_with_a_cross_board_dependency_ends_with_that_grant() -> TestResult {
     let (h, gate, token) = start_hosted_guard().await?;
     let dependency = json!({"kind":"task","board":"other","title":"Dependency"});
@@ -8385,6 +10180,286 @@ async fn hosted_write_with_a_cross_board_dependency_ends_with_that_grant() -> Te
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{reply}");
     assert_eq!(reply["error"]["details"]["read_first"], true);
     h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_upload_by_key_reserves_the_item_that_it_commits_to() -> TestResult {
+    let (h, gate, token) = start_hosted_guard().await?;
+    let keyed = |title: &str| json!({"kind":"task","board":"granted","title":title,"key":"k"});
+    let old = h.fixture_rpc("create_item", keyed("Old")).await?["result"]["item"]["id"].clone();
+    let (before, proceed) = gate.hold_next_before_dispatch();
+    let (admitted, commit) = h.hold_next_upload_admitted();
+    let wait = Duration::from_secs(10);
+    let drive = async {
+        // The key names another item after the request is admitted and
+        // before it commits; later changes fill the watch's 64 keys.
+        tokio::time::timeout(wait, before).await??;
+        h.fixture_rpc("delete_item", json!({"item":old})).await?;
+        let new = h.fixture_rpc("create_item", keyed("New")).await?["result"]["item"]["id"].clone();
+        let _ = proceed.send(());
+        tokio::time::timeout(wait, admitted).await??;
+        for _ in 0..64 {
+            let task = json!({"kind":"task","board":"granted","title":"Other"});
+            let item = h.fixture_rpc("create_item", task).await?["result"]["item"]["id"].clone();
+            h.fixture_rpc("delete_item", json!({"item":item})).await?;
+        }
+        commit
+            .send(())
+            .map_err(|()| "upload stopped before commit")?;
+        TestResult::Ok(new)
+    };
+    let (response, driven) = tokio::join!(h.fixture_upload(&token, "granted/k", "x.txt"), drive);
+    let new = driven?;
+    let response = response?;
+    assert_eq!(response.status(), StatusCode::OK);
+    // Both lookups of the store count: the request resolves its reference
+    // one time, from the request to its reply.
+    let reference = "granted/k".parse::<board_core::ItemRef>()?;
+    let resolved = board_store_sqlite::test_support::item_resolutions(&h.sqlite, &reference);
+    assert_eq!(resolved, 1);
+    let body: Value = serde_json::from_slice(&response.into_body().collect().await?.to_bytes())?;
+    let uploaded = &body["result"]["attachment"];
+    assert_eq!(uploaded["item_id"], new, "{body}");
+    let listed = h
+        .fixture_rpc("list_attachments", json!({"item":new}))
+        .await?;
+    assert_eq!(listed["result"]["items"].as_array().map(Vec::len), Some(1));
+    assert_eq!(
+        listed["result"]["items"][0]["id"], uploaded["id"],
+        "{listed}"
+    );
+    h.finish().await
+}
+
+/// A board write with its two values, the read of the stored value and the
+/// extraction of that value from the read.
+type BoardWriteArm = (
+    fn(&str) -> Value,
+    [&'static str; 2],
+    (&'static str, Value),
+    fn(&Value) -> Option<String>,
+);
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_board_write_replies_end_with_the_grant() -> TestResult {
+    let (h, gate, token) = start_hosted_guard().await?;
+    h.fixture_agent("peer").await?;
+    h.fixture_membership("add_member", "granted", "peer")
+        .await?;
+    h.fixture_rpc("create_label", json!({"board":"granted","name":"bug"}))
+        .await?;
+    let admin = json!({"board":"granted","agent":"event-reader","role":"admin"});
+    h.fixture_rpc("set_member_role", admin.clone()).await?;
+    // Each arm writes two different values, so each write emits its own
+    // change event. The read shows the value that the write stored.
+    let arms: [BoardWriteArm; 3] = [
+        (
+            |role| json!({"method":"set_member_role","params":{"board":"granted","agent":"peer","role":role}}),
+            ["admin", "member"],
+            ("list_members", json!({"board":"granted"})),
+            |reply| {
+                let members = reply["result"]["items"].as_array()?;
+                let peer = members.iter().find(|m| m["agent"]["name"] == "peer")?;
+                peer["role"].as_str().map(str::to_owned)
+            },
+        ),
+        (
+            |text| json!({"method":"update_label","params":{"board":"granted","label":"bug","description":text}}),
+            ["first label", "second label"],
+            ("list_labels", json!({"board":"granted"})),
+            |reply| {
+                let labels = reply["result"]["items"].as_array()?;
+                let bug = labels.iter().find(|l| l["name"] == "bug")?;
+                bug["description"].as_str().map(str::to_owned)
+            },
+        ),
+        (
+            |text| json!({"method":"update_board","params":{"board":"granted","description":text}}),
+            ["first board", "second board"],
+            ("get_board", json!({"board":"granted"})),
+            |reply| {
+                reply["result"]["board"]["description"]
+                    .as_str()
+                    .map(str::to_owned)
+            },
+        ),
+    ];
+    for (write, values, (read, read_params), stored) in arms {
+        // The end of the grant on another board leaves the reply as it is.
+        let other = json!({"board":"other","agent":"event-reader"});
+        let call = h.rpc_as(true, Some(&token), write(values[0]));
+        let leave = json!({"method":"remove_member","params":other});
+        let ((status, reply), changed) = at_guard(&h, &gate, call, leave).await?;
+        let case = format!("{}: {reply}", values[0]);
+        assert_eq!(changed, StatusCode::OK, "{case}");
+        assert_eq!(status, StatusCode::OK, "{case}");
+        assert_eq!(reply["ok"], true, "{case}");
+        h.fixture_rpc("add_member", other).await?;
+        // The end of the grant on the board of the write withholds it.
+        let call = h.rpc_as(true, Some(&token), write(values[1]));
+        let remove = reader_grant("remove_member");
+        let ((status, reply), changed) = at_guard(&h, &gate, call, remove).await?;
+        let case = format!("{}: {reply}", values[1]);
+        assert_eq!(changed, StatusCode::OK, "{case}");
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{case}");
+        assert_eq!(reply["error"]["details"]["read_first"], true, "{case}");
+        let message = reply["error"]["message"].to_string();
+        assert!(message.contains("board access changed"), "{case}");
+        let read = h.fixture_rpc(read, read_params).await?;
+        assert_eq!(stored(&read).as_deref(), Some(values[1]), "{read}");
+        h.fixture_rpc("add_member", admin.clone()).await?;
+    }
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_write_replies_end_with_the_items_that_they_name() -> TestResult {
+    let (h, gate, token) = start_hosted_guard().await?;
+    // A board move needs an admin of the source board.
+    let admin = json!({"board":"granted","agent":"event-reader","role":"admin"});
+    h.fixture_rpc("set_member_role", admin).await?;
+    let send = |request| h.rpc_as(true, Some(&token), request);
+    let make = async |kind: &str, link: Option<(&str, &Value)>| -> TestResult<Value> {
+        let mut params = json!({"board":"granted","kind":kind,"title":kind});
+        if let Some((field, id)) = link {
+            params[field] = id.clone();
+        }
+        Ok(h.fixture_rpc("create_item", params).await?["result"]["item"]["id"].clone())
+    };
+    let update = |item: &Value| json!({"method":"update_item","params":{"item":item,"title":"T"}});
+    let move_off = |item: &Value| json!({"method":"move_item_board","params":{"item":item,"to_board":"other"}});
+    let delete = |item: &Value, detach| json!({"method":"delete_item","params":{"item":item,"detach":detach}});
+    // Each case runs with a change of an unrelated item, which leaves the
+    // reply as it is, and with a change of the item that the reply names.
+    for related in [false, true] {
+        let spare = async |deleted: bool| -> TestResult<Value> {
+            let item = make("task", None).await?;
+            Ok(if deleted {
+                delete(&item, false)
+            } else {
+                move_off(&item)
+            })
+        };
+        let mut cases = Vec::new();
+        // The related items of a card: the project and the canonical task.
+        // A delete of a project ends its watch alone: the reply's redaction
+        // check leaves item deletes to the item watches. A parent with a
+        // child cannot move or be deleted without that child.
+        let project = make("project", None).await?;
+        let task = make("task", Some(("project", &project))).await?;
+        let change = if related {
+            delete(&project, true)
+        } else {
+            spare(true).await?
+        };
+        cases.push(("project", update(&task), change));
+        let canonical = make("task", None).await?;
+        let copy = make("task", None).await?;
+        let marked = json!({"item":copy,"of":canonical});
+        h.fixture_rpc("mark_duplicate", marked).await?;
+        let change = if related {
+            move_off(&canonical)
+        } else {
+            spare(false).await?
+        };
+        cases.push(("duplicate_of", update(&copy), change));
+        // The relations that a board move clears.
+        let project = make("project", None).await?;
+        let task = make("task", Some(("project", &project))).await?;
+        let change = if related {
+            delete(&project, false)
+        } else {
+            spare(true).await?
+        };
+        cases.push(("cleared project", move_off(&task), change));
+        let parent = make("task", None).await?;
+        let child = make("task", Some(("parent", &parent))).await?;
+        let change = if related {
+            delete(&parent, false)
+        } else {
+            spare(true).await?
+        };
+        cases.push(("cleared parent", move_off(&child), change));
+        // The item of a comment, of the root of a thread and of an
+        // attachment.
+        let noted = make("task", None).await?;
+        let comment = json!({"method":"add_comment","params":{"item":noted,"body":"Mine"}});
+        let id = send(comment).await?.1["result"]["comment"]["id"].clone();
+        let edit = json!({"method":"edit_comment","params":{"comment":id,"body":"Edited"}});
+        let change = if related {
+            move_off(&noted)
+        } else {
+            spare(false).await?
+        };
+        cases.push(("comment item", edit, change));
+        let noted = make("task", None).await?;
+        let comment = json!({"method":"add_comment","params":{"item":noted,"body":"Root"}});
+        let root = send(comment).await?.1["result"]["comment"]["id"].clone();
+        let resolve = json!({"method":"resolve_thread","params":{"root":root}});
+        let change = if related {
+            move_off(&noted)
+        } else {
+            spare(false).await?
+        };
+        cases.push(("root item", resolve, change));
+        let filed = make("task", None).await?;
+        let uploaded = h
+            .fixture_upload(&token, filed.as_str().ok_or("id")?, "a.txt")
+            .await?;
+        let uploaded: Value =
+            serde_json::from_slice(&uploaded.into_body().collect().await?.to_bytes())?;
+        let attachment = uploaded["result"]["attachment"]["id"].clone();
+        let remove = json!({"method":"delete_attachment","params":{"attachment":attachment}});
+        let change = if related {
+            move_off(&filed)
+        } else {
+            spare(false).await?
+        };
+        cases.push(("attachment item", remove, change));
+        for (name, request, change) in cases {
+            let ((status, reply), changed) = at_guard(&h, &gate, send(request), change).await?;
+            let case = format!("related={related} {name}: {reply}");
+            assert_eq!(changed, StatusCode::OK, "{case}");
+            if !related {
+                assert_eq!(status, StatusCode::OK, "{case}");
+                assert_eq!(reply["ok"], true, "{case}");
+                continue;
+            }
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{case}");
+            assert_eq!(reply["error"]["details"]["read_first"], true, "{case}");
+            let message = reply["error"]["message"].to_string();
+            assert!(message.contains("board access changed"), "{case}");
+        }
+    }
+    h.finish().await
+}
+
+#[test]
+fn hosted_write_watch_is_broad_when_a_related_id_does_not_parse() {
+    let request = json!({"method":"update_item","params":{"item":"granted#1","title":"T"}});
+    let id = board_core::TaskId::new().to_string();
+    let scoped = |card: Value, cleared: Value| {
+        let reply = json!({"item": card, "cleared": cleared});
+        board_http::test_support::write_watch_is_scoped(&request, &reply)
+    };
+    let valid = json!({"id": id, "parent_id": id, "project_id": null, "duplicate_of": {"id": id}});
+    assert!(scoped(valid, json!({"project":{"id": id}})));
+    for field in ["parent_id", "project_id"] {
+        assert!(
+            !scoped(json!({"id": id, field: "bad"}), Value::Null),
+            "{field}"
+        );
+    }
+    assert!(!scoped(
+        json!({"id": id, "duplicate_of": {"id": 7}}),
+        Value::Null
+    ));
+    for field in ["project", "parent"] {
+        assert!(
+            !scoped(json!({"id": id}), json!({field: {"id": "bad"}})),
+            "{field}"
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -19251,6 +21326,71 @@ async fn keyed_replay_of_a_removed_result_is_read_first_during_a_credential_chan
     finish_shared(h).await
 }
 
+/// A keyed `create_item` replay in the default mode (not hosted): a delete
+/// of the item commits while the reply waits after the dispatch, the read
+/// again of its ledger row fails, and a credential change of the caller
+/// starts while the reply waits at the request guard, so it is pending at
+/// the reply's last check. The answer is the read-first
+/// `unavailable` (`retryable: false`, `details.read_first`), which comes
+/// before the retryable pending-change answer, and the mutation does not
+/// run again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_read_first_error_comes_before_a_pending_credential_change() -> TestResult {
+    let (h, gate) = start_mcp_held(Duration::from_secs(10)).await?;
+    let (status, _) = h
+        .rpc(json!({"method":"create_board","params":{"slug":"read-first-pending"}}))
+        .await?;
+    assert_eq!(status, StatusCode::OK, "create_board failed");
+    let keyed = json!({
+        "method":"create_item",
+        "params":{"board":"read-first-pending","kind":"task","title":"keyed","key":"read-first"}
+    });
+    let (status, first) = h.rpc(keyed.clone()).await?;
+    assert_eq!(status, StatusCode::OK, "create_item failed");
+    let item = first["result"]["item"]["id"]
+        .as_str()
+        .ok_or("missing item id")?
+        .to_owned();
+    // The replay waits after its dispatch while the delete commits; its
+    // read again of the ledger row fails. At the request guard, a
+    // credential change of the caller starts and stays pending.
+    board_daemon::test_support::fail_next_ledger_read(&h.board);
+    let (held, release) = gate.hold_next_dispatched();
+    let replay = {
+        let h = Arc::clone(&h);
+        tokio::spawn(async move { h.rpc(keyed).await })
+    };
+    tokio::time::timeout(Duration::from_secs(10), held).await??;
+    let (status, _) = h
+        .rpc(json!({"method":"delete_item","params":{"item":item,"cascade":false}}))
+        .await?;
+    assert_eq!(status, StatusCode::OK, "delete_item failed");
+    let (at_guard, release_guard) = gate.hold_next_guard();
+    release
+        .send(())
+        .map_err(|()| "the replay stopped waiting")?;
+    tokio::time::timeout(Duration::from_secs(10), at_guard).await??;
+    let (rotate, release_change) = pending_change(&h, true).await?;
+    release_guard
+        .send(())
+        .map_err(|()| "the replay stopped waiting at the guard")?;
+    let (status, reply) = tokio::time::timeout(Duration::from_secs(30), replay).await???;
+    assert!(
+        is_read_first(status, &reply),
+        "the replay during the change: status {status}, error {}, retryable {}, read_first {}",
+        reply["error"]["code"],
+        reply["error"]["retryable"],
+        reply["error"]["details"]["read_first"]
+    );
+    refused_change(rotate, release_change).await?;
+    assert_eq!(
+        task_count(&h, "read-first-pending").await?,
+        0,
+        "the mutation ran again"
+    );
+    finish_shared(h).await
+}
+
 /// A keyed `/mcp` `board_item_create` replay whose stored result a delete
 /// removed while the request guard holds it, with a credential change of
 /// the caller pending at the reply's last check: the answer is the
@@ -20139,4 +22279,220 @@ fn the_unread_summary_limit_compares_full_precision() {
         unread_log_due(1_000_900_000, 2_000_900_000),
         "a line a full second after the last one"
     );
+}
+
+/// Uploads a file to a comment on a new item. Returns the item and the
+/// attachment id.
+async fn placeholder_case(h: &Harness, slug: &str) -> TestResult<(String, String)> {
+    let item = create_item(h, slug).await?;
+    let comment = add_comment(h, &item, "with a file").await?;
+    let bytes = Bytes::from_static(b"report bytes");
+    let id = upload_to_comment(h, &item, &comment, "report.txt", bytes).await?;
+    Ok((item, id))
+}
+
+/// A first-run attachment delete whose item is deleted between its commit
+/// and its answer answers the placeholder metadata, which holds no
+/// removable text: the reply goes out. A reply with the original
+/// metadata, held in the request guard while the item is deleted, is
+/// withheld.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_parent_delete_releases_the_placeholder_reply_of_an_attachment_delete() -> TestResult {
+    for keyed in [false, true] {
+        let (h, _gate) = start_reply_gated(1024).await?;
+        let (item, id) = placeholder_case(&h, "placeholder").await?;
+        let mut remove = json!({"method":"delete_attachment","params":{"attachment":id}});
+        if keyed {
+            remove["meta"] = json!({"idempotency_key":"placeholder-reply"});
+        }
+        let (reached, release) = board_daemon::test_support::hold_next_erase_start(&h.board);
+        let parent = json!({"method":"delete_item","params":{"item":item}});
+        let step = async {
+            tokio::time::timeout(Duration::from_secs(10), reached).await??;
+            let (status, _) = h.rpc(parent).await?;
+            assert_eq!(status, StatusCode::OK, "delete_item failed");
+            let _ = release.send(());
+            TestResult::Ok(())
+        };
+        let (reply, step) = tokio::join!(h.rpc(remove), step);
+        step?;
+        let (status, reply) = reply?;
+        assert_eq!(status, StatusCode::OK, "keyed {keyed}: {reply}");
+        assert_eq!(reply["result"]["replayed"], false);
+        let attachment = &reply["result"]["attachment"];
+        assert_eq!(attachment["id"], id.as_str());
+        assert_eq!(attachment["name"], "deleted-attachment");
+        assert_eq!(attachment["content_type"], "application/octet-stream");
+        assert_eq!(attachment["sha256"], "0".repeat(64));
+        h.finish().await?;
+    }
+
+    let (h, gate) = start_reply_gated(1024).await?;
+    let (item, id) = placeholder_case(&h, "original").await?;
+    let (held, release) = gate.hold_next_guard();
+    let remove = json!({"method":"delete_attachment","params":{"attachment":id}});
+    let parent = json!({"method":"delete_item","params":{"item":item}});
+    let step = async {
+        tokio::time::timeout(Duration::from_secs(10), held).await??;
+        let (status, _) = h.rpc(parent).await?;
+        assert_eq!(status, StatusCode::OK, "delete_item failed");
+        let _ = release.send(());
+        TestResult::Ok(())
+    };
+    let (reply, step) = tokio::join!(h.rpc(remove), step);
+    step?;
+    let (status, reply) = reply?;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{reply}");
+    assert_eq!(reply["error"]["details"]["read_first"], true);
+    h.finish().await
+}
+
+/// Builds a keyed hosted delete of `case` on board `granted`, sent by
+/// event-reader as a board admin: a comment, an item, or the board by id
+/// or by slug.
+async fn hosted_delete_case(h: &Harness, case: &str) -> TestResult<Value> {
+    let admin = json!({"method":"set_member_role","params":{"board":"granted","agent":"event-reader","role":"admin"}});
+    h.fixture_admin(admin).await?;
+    let task = json!({"kind":"task","board":"granted","title":"Hosted delete"});
+    let item = h.fixture_rpc("create_item", task).await?["result"]["item"]["id"].clone();
+    let (method, params) = match case {
+        "comment" => {
+            let body = json!({"item":item,"body":"hosted"});
+            let added = h.fixture_rpc("add_comment", body).await?;
+            (
+                "delete_comment",
+                json!({"comment":added["result"]["comment"]["id"]}),
+            )
+        }
+        "item" => ("delete_item", json!({"item":item})),
+        "board-id" => {
+            let board = h
+                .fixture_rpc("get_board", json!({"board":"granted"}))
+                .await?;
+            (
+                "delete_board",
+                json!({"board":board["result"]["board"]["id"]}),
+            )
+        }
+        _ => ("delete_board", json!({"board":"granted"})),
+    };
+    let key = format!("hosted-{case}");
+    Ok(json!({"method":method,"params":params,"meta":{"idempotency_key":key}}))
+}
+
+/// A hosted keyed delete of a comment, an item or a board answers its own
+/// result after the erase. A board delete works by id and by slug.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hosted_keyed_delete_answers_its_own_result() -> TestResult {
+    for case in ["comment", "item", "board-id", "board-slug"] {
+        let (h, _gate, token) = start_hosted_guard().await?;
+        let request = hosted_delete_case(&h, case).await?;
+        let (status, reply) = h.rpc_as(true, Some(&token), request).await?;
+        assert_eq!(status, StatusCode::OK, "{case}: {reply}");
+        assert_eq!(reply["result"]["replayed"], false, "{case}");
+        h.finish().await?;
+    }
+    Ok(())
+}
+
+/// When the read of its ledger row fails after the commit, a hosted keyed
+/// delete answers the read-first `unavailable`: the release keeps it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hosted_delete_keeps_its_read_first_answer_through_the_release() -> TestResult {
+    for case in ["comment", "item", "board-slug"] {
+        let (h, _gate, token) = start_hosted_guard().await?;
+        let request = hosted_delete_case(&h, case).await?;
+        board_daemon::test_support::fail_next_ledger_read(&h.board);
+        let (status, reply) = h.rpc_as(true, Some(&token), request).await?;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{case}: {reply}");
+        assert_eq!(reply["error"]["retryable"], false, "{case}: {reply}");
+        assert_eq!(
+            reply["error"]["details"]["read_first"], true,
+            "{case}: {reply}"
+        );
+        h.finish().await?;
+    }
+    Ok(())
+}
+
+/// Hosted placeholder replies. A hosted member deletes an attachment, and
+/// its item or comment is deleted between the commit and the answer: the
+/// answer is 200 with the placeholder metadata, keyed and unkeyed, also
+/// when only the comment is gone and the item stays readable. A member
+/// who loses access before the hand-off gets the read-first answer with
+/// no attachment metadata. A move of the item to a board the member
+/// cannot see is not a grant change: the answer is the placeholder.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_placeholder_replies_keep_the_hosted_release() -> TestResult {
+    let cases = [
+        (false, "item", "none"),
+        (true, "item", "none"),
+        (false, "comment", "none"),
+        (false, "item", "revoke"),
+        (false, "comment", "move"),
+    ];
+    for (keyed, parent, after) in cases {
+        let case = format!("keyed {keyed}, {parent}, then {after}");
+        let revoke = after == "revoke";
+        let (h, gate, token) = start_hosted_guard().await?;
+        h.create_fixture_board("elsewhere").await?;
+        let admin = json!({"method":"set_member_role","params":{"board":"granted","agent":"event-reader","role":"admin"}});
+        h.fixture_admin(admin).await?;
+        let task = json!({"kind":"task","board":"granted","title":"Placeholder"});
+        let created = h.fixture_rpc("create_item", task).await?;
+        let item = created["result"]["item"]["id"]
+            .as_str()
+            .ok_or("item id")?
+            .to_owned();
+        let comment = add_comment(&h, &item, "with a file").await?;
+        let bytes = Bytes::from_static(b"report bytes");
+        let id = upload_to_comment(&h, &item, &comment, "report.txt", bytes).await?;
+        let mut remove = json!({"method":"delete_attachment","params":{"attachment":id}});
+        if keyed {
+            remove["meta"] = json!({"idempotency_key":"hosted-placeholder"});
+        }
+        let parent_delete = if parent == "item" {
+            json!({"method":"delete_item","params":{"item":item}})
+        } else {
+            json!({"method":"delete_comment","params":{"comment":comment}})
+        };
+        let (reached, release) = board_daemon::test_support::hold_next_erase_start(&h.board);
+        let step = async {
+            tokio::time::timeout(Duration::from_secs(10), reached).await??;
+            h.fixture_ok(None, parent_delete).await?;
+            // Armed after the parent delete, so only the remove's reply is held.
+            let guard = (after != "none").then(|| gate.hold_next_guard());
+            let _ = release.send(());
+            if let Some((held, release_guard)) = guard {
+                tokio::time::timeout(Duration::from_secs(10), held).await??;
+                if revoke {
+                    h.fixture_membership("remove_member", "granted", "event-reader")
+                        .await?;
+                } else {
+                    let to = json!({"item":item,"to_board":"elsewhere"});
+                    h.fixture_rpc("move_item_board", to).await?;
+                }
+                let _ = release_guard.send(());
+            }
+            TestResult::Ok(())
+        };
+        let (reply, step) = tokio::join!(h.rpc_as(true, Some(&token), remove), step);
+        step?;
+        let (status, reply) = reply?;
+        if revoke {
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{case}: {reply}");
+            assert_eq!(reply["error"]["details"]["read_first"], true, "{case}");
+            assert!(reply.get("result").is_none(), "{case}: {reply}");
+            assert!(!reply.to_string().contains("report.txt"), "{case}");
+        } else {
+            assert_eq!(status, StatusCode::OK, "{case}: {reply}");
+            let attachment = &reply["result"]["attachment"];
+            assert_eq!(attachment["name"], "deleted-attachment", "{case}");
+            assert_eq!(attachment["sha256"], "0".repeat(64), "{case}");
+            assert!(!reply.to_string().contains("report.txt"), "{case}");
+            assert!(!reply.to_string().contains("elsewhere"), "{case}");
+        }
+        h.finish().await?;
+    }
+    Ok(())
 }

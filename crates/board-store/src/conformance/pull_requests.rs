@@ -558,6 +558,8 @@ pub async fn waiting_on_search_contract(store: Arc<dyn Store>) -> CaseResult {
     )
     .await?;
     let mut no_wait_input = item_input(board_a, None, "No wait", Position::Bottom, None, None)?;
+    let reference = PullRequestRef::parse("waiting/search#1")?;
+    no_wait_input.pull_requests.push(reference.clone());
     no_wait_input.fields.insert(
         board_core::FieldKey::parse("scope")?,
         board_core::FieldValue::parse("selected")?,
@@ -643,6 +645,66 @@ pub async fn waiting_on_search_contract(store: Arc<dyn Store>) -> CaseResult {
     let mut expected_combined_after_clear = vec![selected_a, selected_b];
     expected_combined_after_clear.sort_by_key(|item| (item.board_id, item.number));
     assert_eq!(combined_after_clear.items, expected_combined_after_clear);
+
+    let first = owner(store.as_ref(), "waiting-search-first").await?;
+    let second = owner(store.as_ref(), "waiting-search-second").await?;
+    let item = no_wait.id;
+    let check = async |agent, present: bool| -> CaseResult {
+        for with_selector in [true, false] {
+            let mut query = FindItemsQuery::from_search(ItemSearch {
+                waiting_on: Some(agent),
+                ..ItemSearch::default()
+            });
+            if with_selector {
+                query.selector = Some(FindItemsSelector::PullRequest(reference.clone()));
+            }
+            let page = store.find_items(query, PageRequest::first()).await?;
+            assert_eq!(
+                page.items.len(),
+                usize::from(present),
+                "recipient lookup with selector={with_selector}"
+            );
+            assert!(page.items.iter().all(|card| card.id == item));
+            assert!(page.next.is_none());
+        }
+        Ok(())
+    };
+    let mut ctx = ctx;
+    for (remove, keep) in [(first, second), (second, first)] {
+        for agent in [first, second] {
+            ctx.now.0 += 1;
+            store
+                .set_waiting_with_replace(
+                    &ctx,
+                    item,
+                    board_core::SetWaiting {
+                        agent,
+                        question: WaitingQuestion::parse("Ready?")?,
+                        questions: None,
+                    },
+                    None,
+                    Precondition::default(),
+                )
+                .await?;
+        }
+        let card = store.get_item(item).await?.value.card;
+        assert_eq!(card.waiting_on.map(|agent| agent.id), Some(first));
+        check(second, true).await?;
+        check(first, true).await?;
+        for agent in [remove, keep] {
+            let wait = card
+                .waits
+                .iter()
+                .find(|entry| entry.agent.id == agent)
+                .ok_or_else(|| StoreError::Internal("missing recipient wait".into()))?;
+            ctx.now.0 += 1;
+            store
+                .clear_waiting(&ctx, item, Some(wait.wait_id), Precondition::default())
+                .await?;
+            check(remove, false).await?;
+            check(keep, agent == remove).await?;
+        }
+    }
     Ok(())
 }
 

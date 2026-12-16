@@ -407,10 +407,21 @@ fn condition_sql(condition: &ResolvedCondition, compile: Compile, sql: &mut Sql)
         (FilterField::Creator, ResolvedValues::Agents(ids)) => {
             single("items.created_by", op, strings(ids), condition, sql)
         }
-        (FilterField::WaitingOn, ResolvedValues::Agents(ids)) => {
-            waiting_set(op, strings(ids), condition, sql)
+        (FilterField::WaitingOn, ResolvedValues::Agents(_) | ResolvedValues::None) => {
+            let ids = match &condition.values {
+                ResolvedValues::Agents(ids) => ids.as_slice(),
+                _ => &[],
+            };
+            set(
+                "(SELECT item_id,agent_id FROM item_waits WHERE state='active')",
+                "item_id",
+                "agent_id",
+                op,
+                strings(ids),
+                condition,
+                sql,
+            )
         }
-        (FilterField::WaitingOn, ResolvedValues::None) => waiting_set(op, none, condition, sql),
         (FilterField::Owner | FilterField::Creator, ResolvedValues::None) => {
             let column = match condition.field {
                 FilterField::Owner => "items.owner",
@@ -723,36 +734,6 @@ fn condition_sql(condition: &ResolvedCondition, compile: Compile, sql: &mut Sql)
     }
 }
 
-fn waiting_set(
-    op: FilterOp,
-    values: impl IntoIterator<Item = String>,
-    condition: &ResolvedCondition,
-    sql: &mut Sql,
-) -> Result<()> {
-    match op {
-        FilterOp::Is | FilterOp::AnyOf => match sql.list(values) {
-            Some(list) => sql.push(&format!(
-                "EXISTS(SELECT 1 FROM item_waits w WHERE w.item_id=items.id AND w.state='active' AND w.agent_id IN {list})"
-            )),
-            None => sql.push("0"),
-        },
-        FilterOp::IsNot | FilterOp::NoneOf => match sql.list(values) {
-            Some(list) => sql.push(&format!(
-                "NOT EXISTS(SELECT 1 FROM item_waits w WHERE w.item_id=items.id AND w.state='active' AND w.agent_id IN {list})"
-            )),
-            None => sql.push("1"),
-        },
-        FilterOp::Empty => {
-            sql.push("NOT EXISTS(SELECT 1 FROM item_waits w WHERE w.item_id=items.id AND w.state='active')");
-        }
-        FilterOp::NotEmpty => {
-            sql.push("EXISTS(SELECT 1 FROM item_waits w WHERE w.item_id=items.id AND w.state='active')");
-        }
-        _ => return Err(unsupported(condition)),
-    }
-    Ok(())
-}
-
 /// Pull-request membership: `matches` are the bound alternatives.
 fn pull_requests(
     matches: &[&str],
@@ -966,12 +947,8 @@ pub(crate) fn cards(
     Ok((items, next))
 }
 
-/// The driver of a page: the small set ([`small_set`]), else, for the
-/// waiting order, a seek in `items_waiting_since` for each agent that its
-/// filter names ([`above_cap_driver`]). So a waiting-order page above the
-/// small-set cap reads at most `limit + 1` waits of each of those agents
-/// and never walks every item: with several agents, an OR group or another
-/// condition (a priority) SQLite could otherwise choose a scan.
+/// Waiting order uses a small set or seeks in `item_waits_active_agent_since`
+/// for each recipient of the first qualifying term.
 fn page_driver(
     conn: &Connection,
     query: &FilterQuery,
@@ -984,19 +961,6 @@ fn page_driver(
     Ok(above_cap_driver(query))
 }
 
-/// The driver of a page that has no small set: for the waiting order, a
-/// seek in `items_waiting_since` (migration `0041`), for every waiting
-/// filter that `FilterQuery::validate` accepts; else none (the walk or the
-/// keyed range).
-///
-/// - A top-level `waiting:` condition with one agent: [`Driver::Seek`]. The
-///   page reads that agent's waits in key order from its token and sorts
-///   nothing. The condition compiles to `waiting_on IN (?)`, the equality
-///   that the index needs.
-/// - Else the agents of the waiting term ([`waiting_term`]), several agents
-///   or an OR group: [`Driver::Merge`]. The page reads at most `limit + 1`
-///   waits of each agent in key order from its token and merges them. It
-///   needs no bound-value check (see [`Driver::merge`]).
 fn above_cap_driver(query: &FilterQuery) -> Option<Driver> {
     if !query.order.needs_waiting_on() {
         return None;
@@ -1221,17 +1185,20 @@ impl Range<'_> {
         if let Some(agent) = agent {
             sql.push(" AND w.state='active' AND w.agent_id=?");
             sql.bind(agent.to_owned());
-            sql.push(" AND NOT EXISTS(SELECT 1 FROM item_waits w2 INDEXED BY item_waits_active_item WHERE w2.item_id=w.item_id AND w2.state='active'");
             if let Some(Driver::Merge { agents }) = self.driver
-                && agents.len() > 1
+                && let Some(others) = sql.list(
+                    agents
+                        .iter()
+                        .filter(|other| other.as_str() != agent)
+                        .cloned(),
+                )
             {
-                if let Some(list) = sql.list(agents.iter().cloned()) {
-                    sql.push(&format!(" AND w2.agent_id IN {list}"));
-                }
-            } else {
-                sql.push(" AND w2.agent_id=w.agent_id");
+                sql.push(&format!(
+                    " AND NOT EXISTS(SELECT 1 FROM item_waits earlier INDEXED BY item_waits_active_item \
+                     WHERE earlier.item_id=w.item_id AND earlier.state='active' AND earlier.agent_id IN {others} \
+                     AND (earlier.since,earlier.wait_id)<(w.since,w.wait_id))"
+                ));
             }
-            sql.push(" AND (w2.since<w.since OR (w2.since=w.since AND w2.wait_id<w.wait_id)))");
         }
         sql.push(predicate);
         if let Some(after) = after {
@@ -1299,7 +1266,7 @@ pub(crate) fn keyed_page_plan(
 
 /// The first `want` rows of two runs of a [`Driver::Merge`] page, both in
 /// the order of `order`: the page so far and one agent's read. The reads
-/// are disjoint (an item waits on one agent), so merging each read into the
+/// are disjoint (only the first selected wait contributes), so merging each read into the
 /// page in turn gives the page. Each step keeps at most `want` rows and does
 /// no sort. The keys of the waiting order are an integer and the id (text),
 /// which SQLite compares as Rust does.
@@ -1869,12 +1836,7 @@ fn waiting_term(query: &FilterQuery) -> Option<(usize, Vec<String>)> {
         })
 }
 
-/// The top-level term that a driver already holds: an `items_waiting_on`
-/// driver, or a [`Driver::Merge`], whose agents are exactly those of the
-/// waiting term ([`waiting_term`]). The statement leaves that term out, so
-/// the driver's values replace its binds instead of adding to them: a
-/// waiting-order page binds no more values than the walk (a read of a merge
-/// binds its one agent).
+/// The driver enforces the first waiting term when its recipient set matches.
 fn implied_term(query: &FilterQuery, driver: Option<&Driver>) -> Option<usize> {
     let values = match driver {
         Some(Driver::Waits(values)) => values,
@@ -1927,7 +1889,7 @@ impl Driver {
     /// names ([`waiting_term`]). Every card that the filter matches waits on
     /// one of these agents, so the reads hold the page. `None` when no term
     /// qualifies (validation refuses that). Each read leaves out the waiting
-    /// term ([`implied_term`]) and binds one agent, so it binds no more
+    /// term ([`implied_term`]) and binds each selected recipient once, with no more
     /// values than the walk: the driver needs no bound-value check.
     fn merge(query: &FilterQuery) -> Option<Self> {
         waiting_term(query).map(|(_, agents)| Self::Merge { agents })
@@ -1939,7 +1901,7 @@ impl Driver {
     ///
     /// - `owner`, `creator`, `waiting`, `parent` and `project` with `is`,
     ///   `any_of` or a prefix (a list of ids): `items_owner`,
-    ///   `items_created_by`, `items_waiting_on`, `items_parent` and
+    ///   `items_created_by`, `item_waits_active_agent_since`, `items_parent` and
     ///   `items_project`.
     /// - `label` with `includes_any` (the union of its labels) or
     ///   `includes_all` (each group of the condition): `item_labels_label`.

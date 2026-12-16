@@ -68,15 +68,9 @@ fn project_activity_uses_bounded_indexed_sequence_ranges()
 /// 5,400 ids, and one board as the scope. Each shape goes through the real
 /// small-set decision, below the cap (each agent has one wait) and above it
 /// (a cap of 0), for a first page and for a page after a token. Above the
-/// cap, every page seeks in `items_waiting_since` (migration `0041`): one
-/// agent in one read, several agents in one read per agent (the plan is
-/// that of one read). A small set searches `items_waiting_on` on
-/// `waiting_on`; a shape that has no small set (an OR group, or a label
-/// condition too wide to drive one) seeks below the cap too. Each shape
-/// must read exactly its expected driver. A read of `items_waiting_since`
-/// sorts nothing, and on a later page its index range starts at the token. No page scans `items` or reads
-/// another index of it. The check asserts the access path, not the exact
-/// plan text.
+/// cap, each recipient read seeks in `item_waits_active_agent_since`
+/// from the page token without a sort. A small set uses the same index
+/// and groups its rows by item. Neither path scans `items`.
 #[tokio::test(flavor = "multi_thread")]
 async fn waiting_order_pages_read_the_waiting_index()
 -> std::result::Result<(), Box<dyn std::error::Error>> {
@@ -239,7 +233,7 @@ async fn waiting_order_pages_read_the_waiting_index()
     let version: String = conn.query_row("SELECT sqlite_version()", [], |row| row.get(0))?;
     assert!(
         failures.is_empty(),
-        "SQLite {version}: shapes off their access path (above the cap, each read searches items_waiting_since on waiting_on; a read of items_waiting_since sorts nothing; a small set searches items_waiting_on on waiting_on):\n{}",
+        "SQLite {version}: expected the active recipient index and a token range for each resumed seek:\n{}",
         failures.join("\n")
     );
     Ok(())
@@ -272,6 +266,7 @@ async fn waiting_order_merge_lists_what_the_sorted_read_lists()
         store: &SqliteStore,
         first: (&FilterQuery, usize),
         rest: (&FilterQuery, usize),
+        selected: &[board_core::AgentId],
     ) -> std::result::Result<Listed, Box<dyn std::error::Error>> {
         let mut listed = Vec::new();
         let mut after = None;
@@ -283,7 +278,10 @@ async fn waiting_order_merge_lists_what_the_sorted_read_lists()
                 .await?;
             listed.extend(page.items.iter().map(|card| {
                 (
-                    card.waits.last().map(|wait| wait.since.0),
+                    card.waits
+                        .iter()
+                        .find(|wait| selected.contains(&wait.agent.id))
+                        .map(|wait| wait.since.0),
                     card.id.to_string(),
                 )
             }));
@@ -342,7 +340,6 @@ async fn waiting_order_merge_lists_what_the_sorted_read_lists()
         catalog.agents.insert(format!("@{name}"), agent.id);
         agents.push(agent.id);
     }
-    // 33 waits, 11 per agent; four waits share each time, across agents.
     // Five more tasks wait on no one.
     for n in 0..38_i64 {
         let mut task = crate::backend::task_input(board.id, &format!("merge {n}"))?;
@@ -388,6 +385,7 @@ async fn waiting_order_merge_lists_what_the_sorted_read_lists()
     // (filter, the filter whose small set gives the sorted reference)
     for (text, reference) in [
         ("waiting:@a,@b", "waiting:@a,@b"),
+        ("waiting:@c,@d", "waiting:@c,@d"),
         ("waiting:@b,@c", "waiting:@b,@c"),
         ("owner:@writer waiting:@b,@c", "waiting:@b,@c owner:@writer"),
         ("waiting:@a,@b,@c", "waiting:@a,@b,@c"),
@@ -407,9 +405,14 @@ async fn waiting_order_merge_lists_what_the_sorted_read_lists()
                         now: Timestamp(1_000),
                     })
                 };
+            let selected: Vec<_> = catalog
+                .agents
+                .iter()
+                .filter_map(|(name, id)| text.contains(name.as_str()).then_some(*id))
+                .collect();
             let query = filter(text)?;
             let reference = filter(reference)?;
-            let sorted = list(&store, (&reference, 1_000), (&reference, 1_000)).await?;
+            let sorted = list(&store, (&reference, 1_000), (&reference, 1_000), &selected).await?;
             let mut keyed = sorted.clone();
             keyed.sort_by(|a, b| match direction {
                 Direction::Desc => b.cmp(a),
@@ -433,7 +436,7 @@ async fn waiting_order_merge_lists_what_the_sorted_read_lists()
                 ((&reference, 1_000), (&query, 0), "sorted then merged"),
                 ((&query, 0), (&reference, 1_000), "merged then sorted"),
             ] {
-                if list(&store, first, rest).await? != sorted {
+                if list(&store, first, rest, &selected).await? != sorted {
                     failures.push(format!("{text} {direction:?}: {path} differs"));
                 }
             }

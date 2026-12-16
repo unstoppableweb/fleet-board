@@ -171,6 +171,28 @@ pub fn attachment_add_fingerprint(
     Fingerprint::from_bytes(digest.finalize().into())
 }
 
+/// The identity of one ledger row: its cursor and the time the request
+/// wrote it. A later row under the same key can reuse the cursor, never
+/// the write time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LedgerRow {
+    /// Cursor of the mutation that wrote the row.
+    pub cursor: Cursor,
+    /// Time the request wrote the row.
+    pub created_at: Timestamp,
+}
+
+impl StoredResult {
+    /// The identity of the row that holds this result.
+    #[must_use]
+    pub const fn row(&self) -> LedgerRow {
+        LedgerRow {
+            cursor: self.cursor,
+            created_at: self.created_at,
+        }
+    }
+}
+
 /// A persisted mutation value and the exact cursor stored with it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredResult {
@@ -182,6 +204,8 @@ pub struct StoredResult {
     pub cursor: Cursor,
     /// Caller's private cursor when this operation changed its inbox.
     pub inbox_cursor: Option<Cursor>,
+    /// Time the request wrote this ledger row, also when it reused a cursor.
+    pub created_at: Timestamp,
 }
 
 /// A mutation result, its committed events, and the cursor after the write.
@@ -470,6 +494,154 @@ pub struct ClearWaiting {
     pub reason: Option<String>,
 }
 
+pub fn wait_clear_actor(
+    actor: Option<AgentId>,
+    recipient: AgentId,
+    asker: Option<AgentId>,
+) -> Option<board_core::WaitClearKind> {
+    if actor == Some(recipient) {
+        Some(board_core::WaitClearKind::Cleared)
+    } else if actor.is_some() && actor == asker {
+        Some(board_core::WaitClearKind::Withdrawn)
+    } else {
+        None
+    }
+}
+
+pub fn effective_wait_clear_kind(
+    recorded: Option<board_core::WaitClearKind>,
+    actor: Option<AgentId>,
+    recipient: AgentId,
+    asker: Option<AgentId>,
+    comment: Option<CommentId>,
+) -> board_core::WaitClearKind {
+    use board_core::WaitClearKind;
+    let actor_kind = wait_clear_actor(actor, recipient, asker);
+    match recorded {
+        None if comment.is_some() && actor_kind == Some(WaitClearKind::Cleared) => {
+            WaitClearKind::Commented
+        }
+        None | Some(WaitClearKind::Cleared) => actor_kind.unwrap_or(WaitClearKind::Unknown),
+        Some(kind) => kind,
+    }
+}
+
+pub fn wait_clear_kind(
+    actor: &ActorRef,
+    wait_id: Option<board_core::WaitId>,
+    recipient: &AgentRef,
+    asker: Option<&AgentRef>,
+    force: bool,
+) -> Result<board_core::WaitClearKind, StoreError> {
+    use board_core::WaitClearKind;
+    if let Some(kind) = wait_clear_actor(actor.id(), recipient.id, asker.map(|agent| agent.id)) {
+        Ok(kind)
+    } else if force {
+        Ok(WaitClearKind::Forced)
+    } else {
+        Err(StoreError::Forbidden(
+            ForbiddenReason::WaitClearRequiresForce {
+                wait_id: wait_id.ok_or(StoreError::Conflict(ConflictReason::WaitCleared))?,
+                agent: Box::new(recipient.clone()),
+                asker: asker.cloned().map(Box::new),
+            },
+        ))
+    }
+}
+
+#[derive(Debug)]
+pub struct EndedWait {
+    pub snapshot: board_core::WaitingSnapshot,
+    pub wait_id: board_core::WaitId,
+    pub kind: board_core::WaitClearKind,
+    pub reason: Option<String>,
+    pub at: Timestamp,
+    pub comment: Option<CommentId>,
+    pub origin: Option<BoardId>,
+}
+
+impl EndedWait {
+    pub fn from_event(event: &Event) -> Option<Self> {
+        use board_core::{EventBody, ItemChange, WaitClearKind};
+        let changes = match &event.body {
+            EventBody::ItemUpdated { changes, .. }
+            | EventBody::ItemMoved { changes, .. }
+            | EventBody::ItemReleased { changes, .. } => changes.as_deref()?,
+            _ => return None,
+        };
+        let ItemChange::WaitingOn {
+            from: Some(snapshot),
+            to: None,
+            comment,
+            answers,
+            clear_kind,
+            forced,
+            reason,
+            ..
+        } = changes
+            .iter()
+            .find(|change| matches!(change, ItemChange::WaitingOn { .. }))?
+        else {
+            return None;
+        };
+        let duplicate = matches!(
+            &event.body,
+            EventBody::ItemMoved {
+                reason: board_core::MoveReason::MarkedDuplicate,
+                ..
+            } | EventBody::ItemReleased {
+                reason: Some(board_core::HandOffReason::MarkedDuplicate),
+                ..
+            }
+        );
+        let recorded = match clear_kind {
+            Some(kind) => Some(*kind),
+            None if answers.is_some() => Some(WaitClearKind::Answered),
+            None if *forced => Some(WaitClearKind::Forced),
+            None if duplicate => Some(WaitClearKind::Duplicate),
+            None => None,
+        };
+        let kind = effective_wait_clear_kind(
+            recorded,
+            event.actor,
+            snapshot.agent.id,
+            snapshot.asker.as_ref().map(|agent| agent.id),
+            *comment,
+        );
+        Some(Self {
+            wait_id: snapshot.wait_id?,
+            snapshot: snapshot.clone(),
+            kind,
+            reason: reason.clone(),
+            at: event.at,
+            comment: *comment,
+            origin: event.board,
+        })
+    }
+
+    pub fn into_view(self) -> board_core::WaitView {
+        use board_core::{WaitClearKind, WaitState, WaitView};
+        WaitView {
+            state: if self.kind == WaitClearKind::Answered {
+                WaitState::Answered
+            } else {
+                WaitState::Cleared
+            },
+            wait_id: self.wait_id,
+            agent: self.snapshot.agent,
+            asker: self.snapshot.asker.map(|asker| *asker),
+            question: self.snapshot.question,
+            questions: self.snapshot.questions.map(Vec::from),
+            since: None,
+            ended_at: Some(self.at),
+            comment: self.comment,
+            clear_kind: Some(self.kind),
+            reason: self.reason,
+            target_expired: false,
+        }
+    }
+}
+
 /// Optional filter for [`Store::get_wait_filtered`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct WaitFilter {
@@ -525,9 +697,7 @@ pub enum BlobErasure {
     InUse(String),
 }
 
-/// A delete that left blob files for erasure: a
-/// comment delete, or an item or board delete for the files of every
-/// attachment that it removed.
+/// A delete that owns blob erasure records.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ErasureSource {
     /// A comment delete.
@@ -536,6 +706,9 @@ pub enum ErasureSource {
     Item(ItemId),
     /// A board delete.
     Board(BoardId),
+    /// A standalone attachment delete. Its comment or item also owns the
+    /// record. Other attachments do not own the record.
+    Attachment(AttachmentId),
 }
 
 /// The kind of delete that [`Store::deleted_at`] reads.
@@ -1139,6 +1312,23 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         Err(hosted_read_unavailable())
     }
 
+    /// Returns `messages` with the item names of each message set from the
+    /// current state for `agent`, read in one snapshot. A message that
+    /// references an item keeps its item and board reference when `agent`
+    /// holds a grant on the item's current board. Otherwise the item and
+    /// board reference are cleared, and so is the subject of a
+    /// board-generated notice, which is built from the item. The subject of
+    /// a direct message stays. The result has the same length and the same
+    /// order as `messages`.
+    async fn scope_inbox_items(
+        &self,
+        agent: AgentId,
+        messages: Vec<board_core::MessageSummary>,
+    ) -> Result<Vec<board_core::MessageSummary>, StoreError> {
+        let _ = (agent, messages);
+        Err(hosted_read_unavailable())
+    }
+
     /// Reads a claimed delivery batch again by its channel and key, with the
     /// payload as stored now (a delete rewrites a frozen excerpt); none when
     /// no row holds the batch any more.
@@ -1500,7 +1690,11 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         level: board_core::SubscriptionLevel,
         pre: Precondition,
     ) -> Result<Written<ItemCard>, StoreError>;
-    /// Sets or replaces the agent and question an item is waiting on.
+    /// Sets a single wait. SQLite lets the asker replace their sole active
+    /// wait, including a change to a different recipient. An active wait by
+    /// another asker gives `WaitExists`; several active waits by the caller
+    /// alone give `AmbiguousWait`. PostgreSQL replaces the active wait
+    /// regardless of the asker.
     async fn set_waiting(
         &self,
         ctx: &WriteCtx,
@@ -1508,9 +1702,9 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         waiting: board_core::SetWaiting,
         pre: Precondition,
     ) -> Result<Written<ItemCard>, StoreError>;
-    /// Adds a wait or replaces the actor's own active wait for `(item, agent, actor)`.
-    /// When `replace_wait` is `Some(wid)`, refuses with `Conflict(WaitCleared)`
-    /// unless the actor's current active wait on `(item, agent)` has id `wid`.
+    /// Adds a wait or replaces the actor's own active wait for `(item, agent)`.
+    /// Another asker's wait returns `WaitExists`. Otherwise `replace_wait`
+    /// must match the active ID when supplied, or the result is `WaitCleared`.
     async fn set_waiting_with_replace(
         &self,
         ctx: &WriteCtx,
@@ -1519,14 +1713,13 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         replace_wait: Option<board_core::WaitId>,
         pre: Precondition,
     ) -> Result<Written<ItemCard>, StoreError> {
-        if replace_wait.is_some() {
-            return Err(StoreError::Unavailable(
-                "wait replacement guard is not supported by this store".into(),
-            ));
-        }
-        self.set_waiting(ctx, item, waiting, pre).await
+        let _ = (ctx, item, waiting, replace_wait, pre);
+        Err(StoreError::Unavailable(
+            "multi-wait set is not supported by this store".into(),
+        ))
     }
-    /// Clears an item's waiting state; clearing an unset wait is a no-op.
+    /// A recipient clears a wait; an asker withdraws it. Other actors need
+    /// `force` through `clear_waiting_with_options`. Clearing an unset wait is a no-op.
     /// With `expected`, it clears only that wait (its `wait_id`): another
     /// wait, or no wait, is `Conflict(WaitCleared)` and writes nothing.
     async fn clear_waiting(
@@ -1545,20 +1738,24 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         clear: ClearWaiting,
         pre: Precondition,
     ) -> Result<Written<ItemCard>, StoreError> {
-        if clear.agent.is_some() || clear.asker.is_some() || clear.force || clear.reason.is_some() {
-            return Err(StoreError::Unavailable(
-                "targeted multi-wait clear is not supported by this store".into(),
-            ));
-        }
-        self.clear_waiting(ctx, item, clear.wait, pre).await
+        let _ = (ctx, item, clear, pre);
+        Err(StoreError::Unavailable(
+            "multi-wait clear is not supported by this store".into(),
+        ))
     }
-    /// Brings the latest cleared wait of an item back as its active wait
-    /// (feature `wait.reactivate`): the same `wait_id`, questions and asker,
-    /// and `waiting_since` is now. One `item_updated` event records it.
-    /// An item that already has that wait active is a no-op that returns the
-    /// card and writes nothing. With `expected`, only that wait is
-    /// re-activated. Any other case (another wait, an answered wait, no
-    /// wait, a duplicate item) is `Conflict(WaitCleared)` and writes nothing.
+    /// Reactivates an eligible wait (`wait.reactivate`) with the same
+    /// `wait_id`, questions and asker. Sets `waiting_since` to the write
+    /// time and emits one `item_updated` event. Selecting an active ID is
+    /// a no-op. Without `expected`, a sole active wait is a no-op and several
+    /// give `AmbiguousWait`. If none is active, select the latest visible end.
+    /// Only the asker or a local administrator can reactivate a withdrawal.
+    /// A missing or ineligible wait or a duplicate item gives `WaitCleared`.
+    ///
+    /// For an eligible end, SQLite returns `WaitExists` if the same recipient
+    /// has an active wait.
+    /// Waits for other recipients can coexist up to 32 active waits per item;
+    /// another gives `TooManyWaits`. PostgreSQL returns `WaitCleared` if
+    /// `expected` differs from the active ID.
     async fn reactivate_wait(
         &self,
         ctx: &WriteCtx,
@@ -1566,6 +1763,10 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         expected: Option<board_core::WaitId>,
         pre: Precondition,
     ) -> Result<Written<ItemCard>, StoreError>;
+    /// Single-wait form of [`Self::reactivate_wait`]. SQLite returns
+    /// `WaitExists` if any active wait would coexist with the selected
+    /// eligible end, even for a different recipient. PostgreSQL uses the
+    /// default delegation and returns `WaitCleared` for a different active ID.
     async fn reactivate_wait_single(
         &self,
         ctx: &WriteCtx,
@@ -1616,8 +1817,8 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         ))
     }
     /// Stores one structured answer comment and clears its wait atomically.
-    /// A cleared wait that [`Store::get_wait`] reads as cleared can still be
-    /// answered: the comment and the answers are recorded the same way.
+    /// The recipient may answer after a comment, a recipient clear or
+    /// reopening a duplicate. Other ends do not accept a late answer.
     async fn answer_wait(
         &self,
         ctx: &WriteCtx,
@@ -2406,10 +2607,18 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         Err(hosted_read_unavailable())
     }
 
-    /// Lists the blob keys that a comment delete left for erasure:
-    /// files that no attachment used any more when the delete committed.
+    /// Lists the keys with pending erasure records without a durable sync.
     async fn pending_blob_erasures(&self) -> Result<Vec<String>, StoreError> {
         Ok(Vec::new())
+    }
+
+    /// Reads the erasure records and their reference checks in one snapshot.
+    /// Makes the records and checks durable before it returns the keys.
+    /// If it fails, the caller does not unlink any file.
+    async fn checked_blob_erasures(&self) -> Result<Vec<(String, bool)>, StoreError> {
+        Err(StoreError::Unavailable(
+            "file erasure is not supported by this store".into(),
+        ))
     }
 
     /// The pending erasure keys that a delete of `comment` recorded:
@@ -2420,14 +2629,16 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         Ok(Vec::new())
     }
 
-    /// The pending erasure keys that a delete recorded:
-    /// [`Store::comment_blob_erasures`] for a comment delete, and the same
-    /// rule for an item or board delete. The daemon answers an item or
-    /// board delete with a retryable failure only while one stays pending.
+    /// Lists the pending erasure keys that a delete owns.
+    /// An item or board delete also owns pending records for the attachments
+    /// and comments that it removes. It does not own records from other
+    /// items or boards.
     async fn delete_blob_erasures(&self, source: ErasureSource) -> Result<Vec<String>, StoreError> {
         match source {
             ErasureSource::Comment(comment) => self.comment_blob_erasures(comment).await,
-            ErasureSource::Item(_) | ErasureSource::Board(_) => Ok(Vec::new()),
+            ErasureSource::Item(_) | ErasureSource::Board(_) | ErasureSource::Attachment(_) => {
+                Ok(Vec::new())
+            }
         }
     }
 
@@ -2489,6 +2700,13 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         if_owner: Option<Option<AgentId>>,
     ) -> Result<Written<Attachment>, StoreError>;
 
+    /// Checks if the item is gone, or the given comment is gone or deleted.
+    async fn attachment_parent_deleted(
+        &self,
+        item: ItemId,
+        comment: Option<CommentId>,
+    ) -> Result<bool, StoreError>;
+
     /// Lists item and comment attachments, or one comment's attachments, by id.
     async fn list_attachments(
         &self,
@@ -2549,6 +2767,10 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         &self,
         keys: &[String],
     ) -> Result<BTreeSet<String>, StoreError>;
+
+    /// Returns the supplied keys with erasure records. Does not sync the WAL.
+    async fn recorded_blob_erasures(&self, keys: &[String])
+    -> Result<BTreeSet<String>, StoreError>;
 
     /// Reads everything upload admission checks before any byte is read, in
     /// one snapshot: the item's card, whether `agent` is a member of its

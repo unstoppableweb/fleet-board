@@ -92,7 +92,7 @@ pub struct StructuredWaitAnswers {
     pub answers: Vec<ResolvedWaitAnswer>,
 }
 
-/// How a wait ended (feature `wait.multi`).
+/// How a wait ended. This determines eligibility independently of `state`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WaitClearKind {
@@ -116,6 +116,20 @@ pub enum WaitClearKind {
 }
 
 impl WaitClearKind {
+    pub const fn allows_late_answer(self) -> bool {
+        matches!(self, Self::Cleared | Self::Commented | Self::Duplicate)
+    }
+
+    pub fn allows_reactivation(
+        self,
+        actor: &crate::ActorRef,
+        asker: Option<crate::AgentId>,
+    ) -> bool {
+        self.allows_late_answer()
+            || (self == Self::Withdrawn
+                && (actor.is_local_admin() || asker.is_some_and(|id| actor.id() == Some(id))))
+    }
+
     /// Stable wire spelling.
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -206,8 +220,8 @@ pub fn normalize_wait_clear_reason(raw: Option<&str>) -> Result<Option<String>, 
 pub enum WaitState {
     /// The item waits now.
     Active,
-    /// A comment or a clear ended the wait. Its questions can still be
-    /// answered, and the wait can be re-activated.
+    /// The wait ended without an answer. Check [`WaitView::clear_kind`]
+    /// for late answers and reactivation.
     Cleared,
     /// The questions were answered. The wait is done.
     Answered,
@@ -240,10 +254,12 @@ pub struct WaitView {
     /// The comment that ended the wait (a clearing comment or the answer).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub comment: Option<CommentId>,
-    /// How a non-active wait ended, when known (feature `wait.multi`).
+    /// A recipient clear, comment or duplicate end after reopening allows
+    /// a late answer and reactivation. Only the asker or local administrator
+    /// can reactivate a withdrawal. Other kinds allow neither action.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clear_kind: Option<WaitClearKind>,
-    /// Optional reason recorded on a deliberate clear (feature `wait.multi`).
+    /// Optional reason recorded on a deliberate clear.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
     /// True when the recipient's credential expired while this wait stayed active.

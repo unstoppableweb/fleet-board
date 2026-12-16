@@ -331,10 +331,10 @@ async fn filter_fixture(store: Arc<dyn Store>) -> CaseResult<FilterFixture> {
     o1.owner = Some(alice);
     let o1 = create(&store, &context(store.as_ref(), tick()).await?, o1).await?;
 
-    // Waiting, an attachment, and two completions.
+    let first_wait = tick();
     store
         .set_waiting(
-            &context(store.as_ref(), tick()).await?,
+            &context(store.as_ref(), first_wait).await?,
             w2.id,
             board_core::SetWaiting {
                 agent: bob,
@@ -344,6 +344,22 @@ async fn filter_fixture(store: Arc<dyn Store>) -> CaseResult<FilterFixture> {
             Precondition::default(),
         )
         .await?;
+    for (item, since) in [(w2.id, first_wait + 1), (w1.id, first_wait + 2)] {
+        alice_now.now = Timestamp(since);
+        store
+            .set_waiting_with_replace(
+                &alice_now,
+                item,
+                board_core::SetWaiting {
+                    agent: me,
+                    question: WaitingQuestion::parse("Check this?").map_err(internal)?,
+                    questions: None,
+                },
+                None,
+                Precondition::default(),
+            )
+            .await?;
+    }
     store
         .add_attachment(
             &context(store.as_ref(), tick()).await?,
@@ -535,6 +551,8 @@ pub async fn query_items_filter_contract(store: Arc<dyn Store>) -> CaseResult {
         "-subscriber:@me,@qf-bob",
         "subscriber:none",
         "-subscriber:none",
+        "waiting:@me",
+        "-waiting:@me",
         "waiting:@qf-bob",
         "waiting:@qf-bob,@me",
         "-waiting:@qf-bob",
@@ -656,6 +674,20 @@ pub async fn query_items_filter_contract(store: Arc<dyn Store>) -> CaseResult {
         let expected = fx.expect(|card| board_core::filter::eval(&filter, card) == Some(true));
         assert_eq!(fx.run(text, 200).await?, expected, "{text}");
         assert_eq!(fx.run(text, 2).await?, expected, "{text}, pages of 2");
+    }
+
+    for text in [
+        "waiting:@me",
+        "waiting:@qf-bob,@me",
+        "(waiting:@me OR waiting:@qf-bob)",
+    ] {
+        let mut query = fx.query(resolve(&fx.catalog, text)?);
+        query.order = QueryOrder::Waiting(Direction::Desc);
+        assert_eq!(
+            titles(&read_all(&fx.store, &query, 1).await?),
+            ["Fix login crash", "Signup flow"],
+            "{text}"
+        );
     }
 
     // Server-only: explicit expectations.

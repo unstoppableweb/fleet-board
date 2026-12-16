@@ -11,7 +11,7 @@ use crate::{
 use board_core::{
     ActorRef, AgentId, AgentLookup, AgentPatch, AttachmentId, BoardId, BoardRef, BoardSlug,
     DeliveryChannelRegistration, DeliveryContent, ItemId, ItemRef, MessageBody, MessageRef,
-    MessageSubject, PageRequest, Position, Precondition, Timestamp, Topic,
+    MessageSubject, PageRequest, Position, Precondition, TaskId, Timestamp, Topic,
 };
 use std::sync::Arc;
 
@@ -233,6 +233,25 @@ pub async fn hosted_notice_scope_contract(store: Arc<dyn Store>) -> CaseResult {
             assert_eq!(text.contains(hidden), counterpart, "{text}");
         }
     }
+
+    // `solo` cannot read the canonical task's board: the notice keeps its own
+    // task and loses its text.
+    let filter = InboxFilter {
+        topic: Some(Topic::Duplicate),
+        ..InboxFilter::default()
+    };
+    let page = s.list_inbox(solo, filter, PageRequest::first()).await?;
+    let stored: Vec<_> = page
+        .items
+        .iter()
+        .map(board_core::MessageSummary::from)
+        .collect();
+    let scoped = s.scope_inbox_items(solo, stored).await?;
+    let reference = scoped[0].reference.as_ref();
+    assert_eq!(reference.and_then(|r| r.item), Some(source), "{scoped:?}");
+    assert_eq!(reference.and_then(|r| r.board), Some(src), "{scoped:?}");
+    assert!(scoped[0].subject.is_none(), "{scoped:?}");
+    assert!(scoped[0].text_hidden, "{scoped:?}");
 
     let target = || Target::Relation(ItemRef::Id(parent), ItemRef::Id(other));
     let write = s.mark_duplicate(&marker, parent, other, mark());
@@ -507,7 +526,82 @@ pub async fn hosted_delivery_watch_contract(store: Arc<dyn Store>) -> CaseResult
     let watch = s.watch_visibility(items(vec![])).await?;
     s.disable_agent(&admin(), reader).await?;
     assert!(watch.revoked().await);
+    Box::pin(write_reply_limits(s, &owner)).await?;
     Box::pin(item_move_watches(s, &owner)).await
+}
+
+/// A write-reply watch holds 64 distinct keys. A key past that bound uses
+/// the watch of all items or of all grants: a change that ends it ends a
+/// key asked for before the change and after it, and leaves the 64 keys
+/// open. The fallback settles open after a rolled-back end and ended after
+/// a committed one. A delete of an item on a board that the agent does not
+/// read adds no key.
+async fn write_reply_limits(s: &dyn Store, owner: &WriteCtx) -> CaseResult {
+    use crate::WriteDependency::{AllGrants, AllItems, Grant, Item};
+    let reader = id_of(&context_as(s, "limit-reader", 1).await?)?;
+    let read = board(s, owner, "wl-read").await?;
+    let other = board(s, owner, "wl-other").await?;
+    let unread = board(s, owner, "wl-unread").await?;
+    for board in [read, other] {
+        grant(s, board, reader).await?;
+    }
+    let scope = VisibilityScope::hosted(reader, vec![], crate::ItemVisibility::WriteReply);
+    let fresh = || Item(ItemId::Task(TaskId::new()));
+    let full = async || -> CaseResult<_> {
+        let watch = s.watch_visibility(scope.clone()).await?;
+        let keys: Vec<_> = (0..64).map(|_| fresh()).collect();
+        let held: Vec<_> = keys.iter().map(|key| watch.dependency(*key)).collect();
+        assert!(
+            Arc::ptr_eq(&held[0], &watch.dependency(keys[0])),
+            "a repeat"
+        );
+        Ok((watch, held))
+    };
+
+    let (watch, held) = full().await?;
+    let early = task(s, owner, read, "Early", vec![]).await?;
+    let late = task(s, owner, read, "Late", vec![]).await?;
+    let before = watch.dependency(Item(early));
+    assert!(Arc::ptr_eq(&before, &watch.dependency(AllItems)));
+    let grants = watch.dependency(Grant(read));
+    assert!(Arc::ptr_eq(&grants, &watch.dependency(AllGrants)));
+    move_to(s, early, other).await?;
+    assert!(!before.is_open(), "a key asked for before the change");
+    assert!(!watch.dependency(Item(late)).is_open(), "and after it");
+    assert!(held.iter().all(|key| key.is_open()), "the 64 keys");
+    assert!(grants.is_open(), "an item change leaves the grants open");
+    s.remove_member(&admin(), read, AgentLookup::Id(reader), false)
+        .await?;
+    assert!(!grants.is_open(), "a grant key past the bound");
+    assert!(!watch.dependency(Grant(other)).is_open(), "any grant key");
+
+    let (watch, _held) = full().await?;
+    let fallback = watch.dependency(fresh());
+    let marked = fallback.begin_end();
+    assert!(!fallback.is_open(), "an end in progress");
+    fallback.finish_end(marked, false, &[]);
+    assert!(fallback.is_open(), "a rolled-back end");
+    let marked = fallback.begin_end();
+    fallback.finish_end(marked, true, &[None]);
+    assert!(fallback.revoked().await, "a committed end");
+    assert!(
+        !watch.dependency(fresh()).is_open(),
+        "a key asked for later"
+    );
+
+    let watch = s.watch_visibility(scope.clone()).await?;
+    for _ in 0..64 {
+        let item = task(s, owner, unread, "Unread", vec![]).await?;
+        let precondition = Precondition::default();
+        s.delete_item(owner, item, false, false, precondition)
+            .await?;
+    }
+    assert!(
+        watch.dependency(fresh()).is_open(),
+        "deletes on an unread board"
+    );
+    assert!(watch.dependency(AllItems).is_open());
+    Ok(())
 }
 
 /// An `AllItemMoves` watch with no boards ends with a move off, or a
@@ -770,5 +864,414 @@ pub async fn hosted_duplicate_summary_contract(store: Arc<dyn Store>) -> CaseRes
             assert!(!text.contains(hidden), "{hidden}: {text}");
         }
     }
+    Ok(())
+}
+
+/// `scope_inbox_items` sets the item names of inbox messages from the
+/// current state on each call. A message about an item on a board with a
+/// grant keeps its item and board reference and its subject. After the
+/// grant ended, or after the item moved to a board without a grant, the
+/// message has no item and board reference, a board-generated notice has no
+/// subject, and a direct message keeps its subject. A message with no item
+/// stays as it is. The names return with the grant. The result has the
+/// length and the order of the input.
+#[doc(hidden)]
+pub async fn hosted_inbox_scope_contract(store: Arc<dyn Store>) -> CaseResult {
+    let s = store.as_ref();
+    let owner = context_as(s, "inbox-scope-owner", 1).await?;
+    let reader = context_as(s, "inbox-scope-reader", 1).await?;
+    let reader_id = id_of(&reader)?;
+    let mut boards = Vec::new();
+    for slug in ["hi-kept", "hi-closed", "hi-away"] {
+        boards.push(board(s, &owner, slug).await?);
+    }
+    let [kept, closed, away] = boards[..] else {
+        return Err(StoreError::Internal("three boards expected".into()));
+    };
+    for board in [kept, closed] {
+        grant(s, board, reader_id).await?;
+    }
+    let mut tasks = Vec::new();
+    for (board, title) in [(kept, "Kept"), (closed, "Closed"), (kept, "Away")] {
+        let item = task(s, &owner, board, title, vec![reader_id]).await?;
+        let direct = SendMessage {
+            recipients: vec![reader_id],
+            subject: Some(MessageSubject::parse(&format!("Direct about {title}"))?),
+            body: MessageBody::parse("about")?,
+            reference: Some(MessageRef {
+                board: Some(board),
+                item: Some(item),
+                ..MessageRef::default()
+            }),
+            urgent: false,
+        };
+        s.send_message(&reader, direct).await?;
+        tasks.push(item);
+    }
+    let [kept_item, closed_item, away_item] = tasks[..] else {
+        return Err(StoreError::Internal("three tasks expected".into()));
+    };
+    let plain = SendMessage {
+        recipients: vec![reader_id],
+        subject: Some(MessageSubject::parse("Plain subject")?),
+        body: MessageBody::parse("no item")?,
+        reference: None,
+        urgent: false,
+    };
+    s.send_message(&reader, plain).await?;
+    let quoted = hosted_inbox_quoted_task_setup(s, &owner, reader_id).await?;
+    let moving = hosted_inbox_moved_board_setup(s, &owner).await?;
+    let recorded = hosted_inbox_recorded_board_setup(s, &owner).await?;
+    store.set_admin_grants_only(true);
+
+    let listed = || async {
+        let page = s
+            .list_inbox(reader_id, InboxFilter::default(), PageRequest::first())
+            .await?;
+        let rows: Vec<_> = page
+            .items
+            .iter()
+            .map(board_core::MessageSummary::from)
+            .collect();
+        CaseResult::Ok(rows)
+    };
+    let stored = listed().await?;
+    let scoped = s.scope_inbox_items(reader_id, stored.clone()).await?;
+    assert_eq!(scoped, stored, "every grant holds");
+
+    s.remove_member(&admin(), closed, AgentLookup::Id(reader_id), false)
+        .await?;
+    move_to(s, away_item, away).await?;
+    // The move joins a subscriber to the new board; the grant ends again.
+    let _ = s
+        .remove_member(&admin(), away, AgentLookup::Id(reader_id), false)
+        .await;
+    let stored = listed().await?;
+    let scoped = s.scope_inbox_items(reader_id, stored.clone()).await?;
+    assert_eq!(scoped.len(), stored.len(), "no row is dropped");
+    let (mut notices, mut directs, mut kept_rows) = (0, 0, 0);
+    for (before, after) in stored.iter().zip(&scoped) {
+        let item = before.reference.as_ref().and_then(|r| r.item);
+        if item != Some(closed_item) && item != Some(away_item) {
+            assert_eq!(after, before);
+            kept_rows += usize::from(item == Some(kept_item));
+            continue;
+        }
+        let reference = after.reference.as_ref();
+        let named = reference.is_some_and(|r| r.item.is_some() || r.board.is_some());
+        assert!(!named, "{after:?}");
+        assert_eq!(after.id, before.id);
+        if before.kind == board_core::MessageKind::Direct {
+            assert_eq!(after.subject, before.subject);
+            directs += 1;
+        } else {
+            assert!(after.subject.is_none(), "{after:?}");
+            notices += 1;
+        }
+    }
+    assert!(
+        notices >= 2 && directs == 2 && kept_rows >= 2,
+        "{notices} {directs} {kept_rows}"
+    );
+    let plain = stored.iter().find(|row| row.reference.is_none());
+    assert!(plain.is_some_and(|row| row.subject.is_some()));
+
+    // Copied answers stay only on a notice about a readable item.
+    let answer = board_core::ResolvedWaitAnswer {
+        question_id: "q".to_owned(),
+        selected: vec![],
+        freeform: Some("copied answer".to_owned()),
+    };
+    let mut answered = listed().await?;
+    for row in &mut answered {
+        row.answers = Some(vec![answer.clone()]);
+    }
+    let scoped = s.scope_inbox_items(reader_id, answered.clone()).await?;
+    let mut dropped = 0;
+    for (before, after) in answered.iter().zip(&scoped) {
+        let item = |row: &board_core::MessageSummary| row.reference.as_ref().and_then(|r| r.item);
+        let cleared = item(before).is_some() && item(after).is_none();
+        let notice = before.kind != board_core::MessageKind::Direct;
+        assert_eq!(after.answers.is_none(), cleared && notice, "{after:?}");
+        dropped += usize::from(after.answers.is_none());
+    }
+    assert!(dropped >= 2, "{dropped}");
+
+    grant(s, closed, reader_id).await?;
+    let stored = listed().await?;
+    let scoped = s.scope_inbox_items(reader_id, stored.clone()).await?;
+    for (before, after) in stored.iter().zip(&scoped) {
+        let item = before.reference.as_ref().and_then(|r| r.item);
+        if item != Some(away_item) {
+            assert_eq!(after, before, "the names return with the grant");
+        }
+    }
+    hosted_inbox_moved_board_scope(s, moving).await?;
+    hosted_inbox_recorded_board_scope(s, recorded).await?;
+    hosted_inbox_quoted_task_scope(s, reader_id, quoted).await
+}
+
+/// A reader with a grant on one board gets a message about a task on a board
+/// without a grant; the task then moves to the board with the grant. Returns
+/// the reader, the task and the board it moved to.
+async fn hosted_inbox_moved_board_setup(
+    s: &dyn Store,
+    owner: &WriteCtx,
+) -> CaseResult<(AgentId, ItemId, BoardId)> {
+    let reader = id_of(&context_as(s, "inbox-moved-reader", 1).await?)?;
+    let old = board(s, owner, "hm-old").await?;
+    let new = board(s, owner, "hm-new").await?;
+    grant(s, new, reader).await?;
+    let item = task(s, owner, old, "Moving task", vec![]).await?;
+    let direct = SendMessage {
+        recipients: vec![reader],
+        subject: Some(MessageSubject::parse("About the moving task")?),
+        body: MessageBody::parse("about")?,
+        reference: Some(MessageRef {
+            board: Some(old),
+            item: Some(item),
+            ..MessageRef::default()
+        }),
+        urgent: false,
+    };
+    s.send_message(owner, direct).await?;
+    move_to(s, item, new).await?;
+    Ok((reader, item, new))
+}
+
+/// After the move, the message shows the task and the task's current board,
+/// never the board that the message stored.
+async fn hosted_inbox_moved_board_scope(
+    s: &dyn Store,
+    (reader, item, new): (AgentId, ItemId, BoardId),
+) -> CaseResult {
+    let page = s
+        .list_inbox(reader, InboxFilter::default(), PageRequest::first())
+        .await?;
+    let stored: Vec<_> = page
+        .items
+        .iter()
+        .map(board_core::MessageSummary::from)
+        .filter(|row| row.reference.as_ref().and_then(|r| r.item) == Some(item))
+        .collect();
+    assert_eq!(stored.len(), 1, "{stored:?}");
+    let scoped = s.scope_inbox_items(reader, stored).await?;
+    let reference = scoped[0].reference.as_ref();
+    assert_eq!(reference.and_then(|r| r.item), Some(item), "{scoped:?}");
+    assert_eq!(reference.and_then(|r| r.board), Some(new), "{scoped:?}");
+    Ok(())
+}
+
+/// Marks a task on a granted board as a duplicate of a task on another
+/// granted board, which the reader follows. Returns the follower's task and
+/// the other board.
+async fn hosted_inbox_quoted_task_setup(
+    s: &dyn Store,
+    owner: &WriteCtx,
+    reader: AgentId,
+) -> CaseResult<(ItemId, BoardId)> {
+    let own = board(s, owner, "hq-own").await?;
+    let gone = board(s, owner, "hq-gone").await?;
+    for board in [own, gone] {
+        grant(s, board, reader).await?;
+    }
+    let duplicate = task(s, owner, own, "Own duplicate", vec![reader]).await?;
+    let canonical = task(s, owner, gone, "Other canonical", vec![]).await?;
+    s.mark_duplicate(owner, duplicate, canonical, mark())
+        .await?;
+    Ok((duplicate, gone))
+}
+
+/// The duplicate notice about the task on the granted board keeps that task
+/// and loses its text when the other task of its event is on a board without
+/// a grant. The notice is hidden when the event row is missing.
+async fn hosted_inbox_quoted_task_scope(
+    s: &dyn Store,
+    reader_id: AgentId,
+    (duplicate, gone): (ItemId, BoardId),
+) -> CaseResult {
+    let notices = || async {
+        let filter = InboxFilter {
+            topic: Some(Topic::Duplicate),
+            ..InboxFilter::default()
+        };
+        let page = s
+            .list_inbox(reader_id, filter, PageRequest::first())
+            .await?;
+        let rows: Vec<_> = page
+            .items
+            .iter()
+            .map(board_core::MessageSummary::from)
+            .filter(|row| row.reference.as_ref().and_then(|r| r.item) == Some(duplicate))
+            .collect();
+        CaseResult::Ok(rows)
+    };
+    let stored = notices().await?;
+    assert_eq!(stored.len(), 1, "{stored:?}");
+    let scoped = s.scope_inbox_items(reader_id, stored.clone()).await?;
+    assert_eq!(scoped, stored, "both grants hold");
+
+    s.remove_member(&admin(), gone, AgentLookup::Id(reader_id), false)
+        .await?;
+    let scoped = s.scope_inbox_items(reader_id, stored.clone()).await?;
+    let hidden = |row: &board_core::MessageSummary| {
+        row.reference
+            .as_ref()
+            .is_none_or(|r| r.item.is_none() && r.board.is_none())
+            && row.subject.is_none()
+    };
+    // The task is readable: the notice keeps it and loses its text.
+    let reference = scoped[0].reference.as_ref();
+    assert_eq!(
+        reference.and_then(|r| r.item),
+        Some(duplicate),
+        "{scoped:?}"
+    );
+    assert!(scoped[0].subject.is_none(), "{scoped:?}");
+    assert!(scoped[0].text_hidden, "{scoped:?}");
+
+    grant(s, gone, reader_id).await?;
+    let mut missing = stored.clone();
+    if let Some(reference) = missing[0].reference.as_mut() {
+        reference.seq = Some(board_core::Seq(9_000_000_000));
+    }
+    let scoped = s.scope_inbox_items(reader_id, missing.clone()).await?;
+    assert!(hidden(&scoped[0]), "{scoped:?}");
+
+    if let Some(reference) = missing[0].reference.as_mut() {
+        reference.seq = None;
+    }
+    let scoped = s.scope_inbox_items(reader_id, missing).await?;
+    assert!(hidden(&scoped[0]), "{scoped:?}");
+    Ok(())
+}
+
+/// Two cases of a notice whose event records a board that the task later
+/// left. A task moves from a board to a second board and on to a third; and
+/// a duplicate's canonical task moves to another board after the mark.
+/// Returns each task with the board that its notice stored, and the two
+/// boards that the reader loses.
+async fn hosted_inbox_recorded_board_setup(
+    s: &dyn Store,
+    owner: &WriteCtx,
+) -> CaseResult<RecordedBoards> {
+    let reader = id_of(&context_as(s, "inbox-recorded-reader", 1).await?)?;
+    let mut boards = Vec::new();
+    for slug in ["hr-a", "hr-b", "hr-c", "hr-own", "hr-old", "hr-new"] {
+        let id = board(s, owner, slug).await?;
+        boards.push(id);
+    }
+    let [a, b, c, own, old, new] = boards[..] else {
+        return Err(StoreError::Internal("six boards expected".into()));
+    };
+    for board in [a, c, own, new] {
+        grant(s, board, reader).await?;
+    }
+    grant(s, old, reader).await?;
+    let moving = task(s, owner, a, "Travelling task", vec![reader]).await?;
+    move_to(s, moving, b).await?;
+    move_to(s, moving, c).await?;
+    let duplicate = task(s, owner, own, "Recorded duplicate", vec![reader]).await?;
+    let canonical = task(s, owner, old, "Recorded canonical", vec![]).await?;
+    s.mark_duplicate(owner, duplicate, canonical, mark())
+        .await?;
+    move_to(s, canonical, new).await?;
+    Ok(RecordedBoards {
+        reader,
+        moving: (moving, b),
+        duplicate: (duplicate, own),
+        left: [b, old],
+    })
+}
+
+struct RecordedBoards {
+    reader: AgentId,
+    moving: (ItemId, BoardId),
+    duplicate: (ItemId, BoardId),
+    left: [BoardId; 2],
+}
+
+/// A move notice or a duplicate notice is hidden when its event is of another
+/// kind. A move notice is hidden when the board that it stored is unreadable.
+/// A duplicate notice whose event records an unreadable board keeps its task
+/// and loses its text, as does an ordinary notice.
+async fn hosted_inbox_recorded_board_scope(s: &dyn Store, recorded: RecordedBoards) -> CaseResult {
+    let reader = recorded.reader;
+    let notices = |topic: Topic, item: ItemId, board: BoardId| async move {
+        let filter = InboxFilter {
+            topic: Some(topic),
+            ..InboxFilter::default()
+        };
+        let page = s.list_inbox(reader, filter, PageRequest::first()).await?;
+        let rows: Vec<_> = page
+            .items
+            .iter()
+            .map(board_core::MessageSummary::from)
+            .filter(|row| row.reference.as_ref().is_some_and(|r| r.item == Some(item)))
+            .filter(|row| row.reference.as_ref().and_then(|r| r.board) == Some(board))
+            .collect();
+        CaseResult::Ok(rows)
+    };
+    let hidden = |row: &board_core::MessageSummary| {
+        row.reference
+            .as_ref()
+            .is_none_or(|r| r.item.is_none() && r.board.is_none())
+            && row.subject.is_none()
+    };
+    let (moving, middle) = recorded.moving;
+    let (duplicate, own) = recorded.duplicate;
+    let moves = notices(Topic::Board, moving, middle).await?;
+    let marks = notices(Topic::Duplicate, duplicate, own).await?;
+    assert_eq!((moves.len(), marks.len()), (1, 1), "{moves:?} {marks:?}");
+    let ordinary = {
+        let mut row = moves[0].clone();
+        row.topic = Some(Topic::Comment);
+        row
+    };
+    for row in [&moves[0], &marks[0], &ordinary] {
+        let scoped = s.scope_inbox_items(reader, vec![row.clone()]).await?;
+        assert!(!hidden(&scoped[0]), "every board is readable: {scoped:?}");
+    }
+    // A notice whose event is of a kind that does not fit its topic is hidden.
+    for (row, other) in [(&moves[0], &marks[0]), (&marks[0], &moves[0])] {
+        let mut crossed = row.clone();
+        if let (Some(reference), Some(source)) =
+            (crossed.reference.as_mut(), other.reference.as_ref())
+        {
+            reference.seq = source.seq;
+        }
+        let scoped = s.scope_inbox_items(reader, vec![crossed]).await?;
+        assert!(hidden(&scoped[0]), "{scoped:?}");
+    }
+    for board in recorded.left {
+        s.remove_member(&admin(), board, AgentLookup::Id(reader), false)
+            .await?;
+    }
+    // The move notice stored a board that the reader left: it is hidden. The
+    // duplicate notice stored a readable board: it keeps its task and loses
+    // its text.
+    let scoped = s.scope_inbox_items(reader, vec![moves[0].clone()]).await?;
+    assert!(hidden(&scoped[0]), "{scoped:?}");
+    let scoped = s.scope_inbox_items(reader, vec![marks[0].clone()]).await?;
+    let reference = scoped[0].reference.as_ref();
+    assert_eq!(
+        reference.and_then(|r| r.item),
+        Some(duplicate),
+        "{scoped:?}"
+    );
+    assert!(scoped[0].subject.is_none(), "{scoped:?}");
+    assert!(scoped[0].text_hidden, "{scoped:?}");
+    // The task is readable on its current board: the ordinary notice keeps
+    // that reference and loses only its generated text.
+    let scoped = s.scope_inbox_items(reader, vec![ordinary]).await?;
+    let reference = scoped[0].reference.as_ref();
+    assert_eq!(reference.and_then(|r| r.item), Some(moving), "{scoped:?}");
+    let board = reference.and_then(|r| r.board);
+    assert!(
+        board.is_some_and(|b| !recorded.left.contains(&b)),
+        "{scoped:?}"
+    );
+    assert!(scoped[0].subject.is_none(), "{scoped:?}");
+    assert!(scoped[0].text_hidden, "{scoped:?}");
     Ok(())
 }

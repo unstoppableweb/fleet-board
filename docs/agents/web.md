@@ -37,7 +37,7 @@ PNGs written by `scripts/ui-screenshots.sh`.
 | `crates/board-ui/web/src/settings.ts` | per-viewer preferences in `localStorage` (`board.settings`), every access wrapped, defaults when unavailable |
 | `crates/board-ui/web/src/views/` | Solid components (`Topbar` (the shared top bar's brand and its ⋯ "More actions" menu, the lazy `TopbarMoreMenu`; the bar's widths: docs/design/layout.md, "The top bar"), `BoardPicker`, `BoardView` with the Tasks/Projects toggle, filters, settings menu, join prompt, instructions panel and editor, drop-message prompt, `Column`, `Card`, `ItemPanel` (the item detail panel), `PullRequests` (PR chips, the panel's PR section, the header's Find PR), `Dependencies` (the panel's dependency section, a lazy chunk; its light heading and Add, `DependenciesShell`, are part of the item panel's chunk), `ItemFields` (the panel's free-form fields, a lazy chunk; its light heading and "Add field", `ItemFieldsShell`, are part of the item panel's chunk), `lazySection` (a light section shell and its lazy full section: the full section takes over only once its chunk has settled, so no "Loading …" line replaces the heading, and a focused shell button hands the focus to the full section's), `Waiting` (the header's "Waiting on you"), `WaitingShell` (the panel's light "Waiting on" section: the heading and "Ask…" of a task that waits on no one, part of the item panel's chunk) and `WaitingSection` (the full section: the wait, its quick reply, the question forms and the Ask form, a lazy chunk loaded when the task waits, when a form or reply draft of it was left open (`waitingState.ts`), or on "Ask…"; pointing at or focusing "Ask…" starts the load), `threadRoot` (a thread's feed entry: a root without replies as a light row with Reply and Resolve thread, the threads' view state, kept for the page's life with each reply draft, and `R`'s composer opening, part of the item panel's chunk) and `Threads` (the feed's comment thread cards and their composer, a lazy chunk loaded when a thread needs its card, with `threadExcerpt.ts`, the resolved line's redacted excerpt), `Activity` (history entry rows shared by the item panel and the board activity panel, and the lazy entry point of the revision diff), `Attachments` (the comment chips and the comment form's attach control, downloads and previews; the panel's section is the lazy `AttachmentsSection`), `Markdown`, `Inbox` with the header button and the inbox panel, `BoardSettings` with `SettingsCatalog` and `settingsKit` (the board settings page; see "Board settings")); `bridge.ts` turns store change notices into per-column, per-card, label-catalog and project-list signals; the lazily loaded panels are `ItemPanel` (with `TitleEditor`, `DescriptionEditor`, `AttachmentsSection`, the rich comment input `RichInput` and the `@` list `MentionMenu` inside it), `BoardActivity`, `RevisionDiff`, `WaitingList`, `Members`, `BoardSettings` and the Markdown renderer for board instructions (through `lazy.tsx`, see "Bundle budget"); `clock.ts` is the page's one minute clock (`minuteNow`, started on first read) and the owner-activity texts (`activeAgo`, `absoluteTime`) |
 | `crates/board-ui/web/src/dnd/` | pointer, touch and keyboard drag-and-drop |
-| `crates/board-ui/web/src/views/ListView.tsx` | lazy board and unified list layout (`GroupedList` and single-board `ListView`); `GroupedRows` renders rows shared with the project page |
+| `crates/board-ui/web/src/views/ListView.tsx` | Lazy board and Unified lists share `GroupedList`. In a single-board List, `Shift+J` and `Shift+K` focus the first row of the next or previous nonempty, expanded group. `GroupedRows` also serves the project page. |
 | `crates/board-ui/web/public/` | the icons, copied as is into `dist/`: `favicon.ico` (16, 32 and 48 px PNG frames), `favicon-32x32.png`, `apple-touch-icon.png` (180 px); see "Icons" under "Bundle budget" |
 | `crates/board-ui/build.rs` | embeds `web/dist` (or a fallback page) into the binary |
 | `e2e/` | Playwright tests against a real `boardd` on a temporary `BOARD_HOME`; `rpc.ts` calls it as the local administrator (Unix socket) or as an agent (TCP) |
@@ -156,7 +156,7 @@ user-facing guards. Two growth guards follow:
 
 - **Each lazy chunk ≤ 40 KB** (`UI_CHUNK_BUDGET_KB`): every JS or CSS file
   `index.html` doesn't reference, so no one surface grows too big.
-- **Total at most 316,393 B** (about 309.0 KB) covers all JS and CSS in
+- **Total at most 321,948 B** (about 314.4 KB) covers all JS and CSS in
   `dist/`, lazy chunks included. `UI_TOTAL_BUDGET_KB` overrides it in whole
   KB. Lazy chunks are also listed on their own.
   It is only a growth alarm, not a measure of what a user loads: it counts
@@ -1160,6 +1160,36 @@ Every UI response carries
   status-change messages, board instructions) goes through the renderer
   below. Label and status colors are accepted only as CSS hex and set as
   custom properties through the CSSOM.
+
+## Task references in saved Markdown
+
+Signed-in views enable references with `item.resolve_refs`.
+Saved descriptions, comments and thread replies use the item scope.
+The instructions panel, join prompt and settings read view use the board scope.
+Editors, drafts, previews, wait questions, structured answers and feed excerpts
+keep the original text. No write uses the rendered DOM.
+
+`views/Markdown.tsx` checks the raw text before loading `views/TaskRefChips.tsx`
+and its CSS. A normal open loads neither file. The initial render uses ordinary
+Markdown. `taskRefPass.ts` scans the sanitized tree. It accepts `slug#number`
+in one prose leaf. It skips code, mentions, escapes, links and URL-like runs.
+Each document supplies at most 50 distinct strings. For a hit, the renderer
+sweeps the whole run again with the current reference, space and title in
+reading order. It redacts the link name and tooltip too. It charges each chip
+against the Markdown node limit. Source links still require `safeHref`.
+
+`store/taskRefs.ts` keeps up to 2,000 active strings per panel in memory.
+It sends 1 to 100 distinct strings per `resolve_items` call. It uses only
+the exact reply row. An alias never inherits access from another spelling.
+An omission or read error leaves plain text. The link uses the current slug
+on the same board and the stable board ID across boards or in an ID route.
+
+Events invalidate entries by sequence and item ID. A move or deletion hides
+the link. The panel rejects a read that a newer event overtook.
+A reload, blocked panel, identity change or store change discards the stored reads.
+Focus, visibility and a 30-second visible timer refresh foreign references,
+aliases and misses. Hosted panels recheck all entries on these triggers.
+The last document releases the listeners, timer and outstanding request.
 
 ## Unsaved drafts
 

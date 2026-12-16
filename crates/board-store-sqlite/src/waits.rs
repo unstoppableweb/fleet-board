@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{Result, db};
 
-const SELECT_COLS: &str = "wait_id,item_id,board_id,agent_id,asker_id,state,question,since,ended_at,ended_comment,target_expired,data";
+const SELECT_COLS: &str = "wait_id,item_id,board_id,agent_id,asker_id,state,question,since,ended_at,ended_comment,target_expired,data,ended_by";
 
 /// JSON payload stored in `item_waits.data`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -38,6 +38,7 @@ pub(crate) struct WaitRow {
     pub(crate) question: String,
     pub(crate) since: Timestamp,
     pub(crate) ended_at: Option<Timestamp>,
+    pub(crate) ended_by: Option<AgentId>,
     pub(crate) ended_comment: Option<CommentId>,
     pub(crate) target_expired: bool,
     pub(crate) data: StoredWaitData,
@@ -48,12 +49,9 @@ impl WaitRow {
         self.state == "active"
     }
 
-    pub(crate) fn is_reactivable(&self) -> bool {
-        matches!(self.state.as_str(), "cleared" | "withdrawn")
-    }
-
     pub(crate) fn is_late_answerable(&self) -> bool {
-        self.state == "cleared"
+        self.effective_clear_kind()
+            .is_some_and(WaitClearKind::allows_late_answer)
     }
 
     pub(crate) fn wire_state(&self) -> WaitState {
@@ -65,15 +63,24 @@ impl WaitRow {
     }
 
     pub(crate) fn effective_clear_kind(&self) -> Option<WaitClearKind> {
-        self.data.clear_kind.or_else(|| match self.state.as_str() {
+        if self.is_active() {
+            return None;
+        }
+        let recorded = self.data.clear_kind.or(match self.state.as_str() {
             "answered" => Some(WaitClearKind::Answered),
-            "cleared" if self.ended_comment.is_some() => Some(WaitClearKind::Commented),
-            "cleared" => Some(WaitClearKind::Cleared),
+            "cleared" => None,
             "withdrawn" => Some(WaitClearKind::Withdrawn),
             "forced" => Some(WaitClearKind::Forced),
             "replaced" => Some(WaitClearKind::Replaced),
-            _ => None,
-        })
+            _ => Some(WaitClearKind::Unknown),
+        });
+        Some(board_store::effective_wait_clear_kind(
+            recorded,
+            self.ended_by,
+            self.agent_id,
+            self.asker_id,
+            self.ended_comment,
+        ))
     }
 
     pub(crate) fn to_snapshot(&self) -> WaitingSnapshot {
@@ -120,9 +127,7 @@ impl WaitRow {
             since: self.is_active().then_some(self.since),
             ended_at: self.ended_at,
             comment: self.ended_comment,
-            clear_kind: (!self.is_active())
-                .then(|| self.effective_clear_kind())
-                .flatten(),
+            clear_kind: self.effective_clear_kind(),
             reason: self.data.clear_reason.clone(),
             target_expired: self.target_expired,
         }
@@ -142,6 +147,7 @@ fn read_row(row: &Row<'_>) -> rusqlite::Result<Result<WaitRow>> {
     let ended_comment: Option<String> = row.get(9)?;
     let target_expired: i64 = row.get(10)?;
     let data: String = row.get(11)?;
+    let ended_by: Option<String> = row.get(12)?;
     Ok((|| {
         Ok(WaitRow {
             wait_id: wait_id.parse().map_err(db::invalid)?,
@@ -156,6 +162,10 @@ fn read_row(row: &Row<'_>) -> rusqlite::Result<Result<WaitRow>> {
             question,
             since: Timestamp(since),
             ended_at: ended_at.map(Timestamp),
+            ended_by: ended_by
+                .map(|value| value.parse())
+                .transpose()
+                .map_err(db::invalid)?,
             ended_comment: ended_comment
                 .map(|v| v.parse())
                 .transpose()
@@ -204,24 +214,18 @@ pub(crate) fn get_by_id(
         .transpose()
 }
 
-/// Looks up the active wait for `(item_id, agent_id, COALESCE(asker_id, ''))`.
 pub(crate) fn active_for_key(
     conn: &Connection,
     item_id: ItemId,
     agent_id: AgentId,
-    asker_id: Option<AgentId>,
 ) -> Result<Option<WaitRow>> {
-    let asker = asker_id.map_or_default(|id| id.to_string());
     let sql = format!(
         "SELECT {SELECT_COLS} FROM item_waits \
-         WHERE item_id=?1 AND agent_id=?2 AND COALESCE(asker_id,'')=?3 AND state='active'"
+         WHERE item_id=?1 AND agent_id=?2 AND state='active'"
     );
     conn.prepare_cached(&sql)
         .map_err(db::error)?
-        .query_row(
-            params![item_id.to_string(), agent_id.to_string(), asker],
-            read_row,
-        )
+        .query_row(params![item_id.to_string(), agent_id.to_string()], read_row)
         .optional()
         .map_err(db::error)?
         .transpose()
@@ -346,26 +350,28 @@ pub(crate) fn reactivate_row(
 /// Syncs `item.card` (single-wait fields + `waits`) and `item.active_waits` from `item_waits`.
 pub(crate) fn sync_projection(conn: &Connection, item: &mut ItemDetail) -> Result<()> {
     let active = active_for_item(conn, item.card.id)?;
-    item.card.waits = active.iter().map(WaitRow::to_card_entry).collect();
-    if let Some(oldest) = active.first() {
-        item.card.waiting_on = Some(oldest.data.agent.clone());
-        item.card.waiting_by.clone_from(&oldest.data.asker);
-        item.card.waiting_question = Some(oldest.question.clone());
-        item.card
-            .waiting_questions
-            .clone_from(&oldest.data.questions);
-        item.card.wait_id = Some(oldest.wait_id);
-        item.card.waiting_since = Some(oldest.since);
-    } else {
-        item.card.waiting_on = None;
-        item.card.waiting_by = None;
-        item.card.waiting_question = None;
-        item.card.waiting_questions = None;
-        item.card.wait_id = None;
-        item.card.waiting_since = None;
-    }
+    project_card(&mut item.card, &active);
     item.active_waits = active.iter().map(WaitRow::to_view).collect();
     Ok(())
+}
+
+fn project_card(card: &mut ItemCard, active: &[WaitRow]) {
+    card.waits = active.iter().map(WaitRow::to_card_entry).collect();
+    if let Some(oldest) = active.first() {
+        card.waiting_on = Some(oldest.data.agent.clone());
+        card.waiting_by.clone_from(&oldest.data.asker);
+        card.waiting_question = Some(oldest.question.clone());
+        card.waiting_questions.clone_from(&oldest.data.questions);
+        card.wait_id = Some(oldest.wait_id);
+        card.waiting_since = Some(oldest.since);
+    } else {
+        card.waiting_on = None;
+        card.waiting_by = None;
+        card.waiting_question = None;
+        card.waiting_questions = None;
+        card.wait_id = None;
+        card.waiting_since = None;
+    }
 }
 
 fn agent_ref_by_id(conn: &Connection, id: &str) -> Result<Option<AgentRef>> {
@@ -375,6 +381,20 @@ fn agent_ref_by_id(conn: &Connection, id: &str) -> Result<Option<AgentRef>> {
         .map_err(db::error)?;
     raw.map(|json| Ok(AgentRef::from(&db::decode::<board_core::Agent>(&json)?)))
         .transpose()
+}
+
+fn decode_wait_item<T: serde::de::DeserializeOwned>(
+    value: rusqlite::Result<String>,
+    item_id: ItemId,
+    column: &str,
+) -> Result<T> {
+    let invalid = || {
+        board_store::StoreError::Internal(format!(
+            "cannot decode items.{column} for item {item_id} during wait migration"
+        ))
+    };
+    let text = value.map_err(|_| invalid())?;
+    db::decode(&text).map_err(|_| invalid())
 }
 
 /// Backfills `item_waits` and `card.waits` from active single-wait columns on
@@ -409,15 +429,16 @@ pub(crate) fn backfill_item_waits(conn: &Connection) -> Result<()> {
                 row.get::<_, Option<String>>(3)?,
                 row.get::<_, Option<String>>(4)?,
                 row.get::<_, Option<i64>>(5)?,
-                row.get::<_, String>(6)?,
-                row.get::<_, String>(7)?,
+                row.get::<_, String>(6),
+                row.get::<_, String>(7),
             ))
         })
         .optional()
         .map_err(db::error)?
     {
-        let mut card: ItemCard = db::decode(&card_json)?;
-        let mut detail: ItemDetail = db::decode(&data_json)?;
+        let item_id: ItemId = id_s.parse().map_err(db::invalid)?;
+        let mut card: ItemCard = decode_wait_item(card_json, item_id, "card")?;
+        let mut detail: ItemDetail = decode_wait_item(data_json, item_id, "data")?;
         let agent = match card.waiting_on.clone() {
             Some(a) => a,
             None => match agent_ref_by_id(conn, &on_s)? {
@@ -453,7 +474,7 @@ pub(crate) fn backfill_item_waits(conn: &Connection) -> Result<()> {
             .unwrap_or(false);
         let row = WaitRow {
             wait_id: card.wait_id.unwrap_or_default(),
-            item_id: id_s.parse().map_err(db::invalid)?,
+            item_id,
             board_id: board_s.parse().map_err(db::invalid)?,
             agent_id: agent.id,
             asker_id: asker.as_ref().map(|a| a.id),
@@ -464,6 +485,7 @@ pub(crate) fn backfill_item_waits(conn: &Connection) -> Result<()> {
                 .or_else(|| since_col.map(Timestamp))
                 .unwrap_or(card.updated_at),
             ended_at: None,
+            ended_by: None,
             ended_comment: None,
             target_expired,
             data: StoredWaitData {
@@ -475,11 +497,9 @@ pub(crate) fn backfill_item_waits(conn: &Connection) -> Result<()> {
             },
         };
         insert_active(conn, &row, card.number)?;
-        let entry = row.to_card_entry();
-        card.wait_id = Some(row.wait_id);
-        detail.card.wait_id = card.wait_id;
-        card.waits = vec![entry.clone()];
-        detail.card.waits = vec![entry];
+        let active = std::slice::from_ref(&row);
+        project_card(&mut card, active);
+        project_card(&mut detail.card, active);
         detail.active_waits.clear();
         conn.execute(
             "UPDATE items SET card=?1,data=?2 WHERE id=?3",

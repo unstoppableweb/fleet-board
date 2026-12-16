@@ -32,8 +32,9 @@ export const MAX_RENDER_NODES = 20_000;
 const APPEND_BATCH = 1024;
 
 /** The nodes one document may still build. */
-interface Budget {
+interface Budget<N = unknown> {
   left: number;
+  replace?: (inline: Extract<Inline, { t: "text" }>, budget: Budget) => N | undefined;
 }
 
 /** The mentions of the text being built, and how a mentioned agent is named now. */
@@ -124,7 +125,7 @@ function element<N>(doc: MdDocument<N>, tag: string, budget?: Budget): MdElement
   return doc.createElement(tag);
 }
 
-function blocksDom<N>(blocks: readonly Block[], doc: MdDocument<N>, m: MarkdownMentions | undefined, budget: Budget): N[] {
+export function blocksDom<N>(blocks: readonly Block[], doc: MdDocument<N>, m: MarkdownMentions | undefined, budget: Budget<N>): N[] {
   const out: N[] = [];
   for (let i = 0; i < blocks.length; i += 1) {
     if (budget.left <= 0) {
@@ -137,7 +138,7 @@ function blocksDom<N>(blocks: readonly Block[], doc: MdDocument<N>, m: MarkdownM
   return out;
 }
 
-function blockDom<N>(block: Block, doc: MdDocument<N>, m: MarkdownMentions | undefined, budget: Budget): N {
+function blockDom<N>(block: Block, doc: MdDocument<N>, m: MarkdownMentions | undefined, budget: Budget<N>): N {
   switch (block.t) {
     case "p": {
       const p = element(doc, "p", budget);
@@ -224,8 +225,9 @@ function blockDom<N>(block: Block, doc: MdDocument<N>, m: MarkdownMentions | und
   }
 }
 
-function inlinesDom<N>(inlines: readonly Inline[], doc: MdDocument<N>, m: MarkdownMentions | undefined, budget: Budget, inLink = false): N[] {
+function inlinesDom<N>(inlines: readonly Inline[], doc: MdDocument<N>, m: MarkdownMentions | undefined, budget: Budget<N>, inLink = false): N[] {
   const out: N[] = [];
+  let plain = "";
   for (let i = 0; i < inlines.length; i += 1) {
     if (budget.left <= 0) {
       // The rest of this run as one text node.
@@ -234,9 +236,16 @@ function inlinesDom<N>(inlines: readonly Inline[], doc: MdDocument<N>, m: Markdo
     }
     const inline = inlines[i] as Inline;
     switch (inline.t) {
-      case "text":
-        out.push(prose(doc, inline.v, budget));
+      case "text": {
+        const link = inLink || inline.literal ? undefined : budget.replace?.(inline, budget);
+        if (link === undefined) plain += inline.v;
+        if (plain && (link !== undefined || inlines[i + 1]?.t !== "text")) {
+          out.push(prose(doc, plain, budget));
+          plain = "";
+        }
+        if (link !== undefined) out.push(link);
         break;
+      }
       case "mention":
         // Inside a link (the parser never puts one there) or without a namer: its source text.
         if (inLink || m === undefined) out.push(text(doc, inline.v, budget));
@@ -265,7 +274,7 @@ function inlinesDom<N>(inlines: readonly Inline[], doc: MdDocument<N>, m: Markdo
         const span = element(doc, "span", budget);
         span.setAttribute("class", "unlinked");
         span.setAttribute("title", UNLINKED_TITLE);
-        appendAll(span, inlinesDom(inline.c, doc, m, budget, inLink));
+        appendAll(span, inlinesDom(inline.c, doc, m, budget, true));
         out.push(span);
         break;
       }
@@ -274,7 +283,7 @@ function inlinesDom<N>(inlines: readonly Inline[], doc: MdDocument<N>, m: Markdo
         // here so this module is safe on its own.
         const href = safeHref(inline.href);
         if (href === null) {
-          for (const node of inlinesDom(inline.c, doc, m, budget, inLink)) out.push(node);
+          for (const node of inlinesDom(inline.c, doc, m, budget, true)) out.push(node);
           break;
         }
         const a = element(doc, "a", budget);

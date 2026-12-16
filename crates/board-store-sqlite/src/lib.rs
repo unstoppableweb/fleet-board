@@ -28,6 +28,8 @@ use board_store::{StoreError, WriteCtx, Written};
 use rusqlite::{Connection, OpenFlags};
 use serde::{Serialize, de::DeserializeOwned};
 use std::{
+    ffi::{OsStr, OsString},
+    os::unix::ffi::{OsStrExt, OsStringExt},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, Weak,
@@ -47,13 +49,17 @@ const READERS: usize = 5;
 
 /// The read connections that budgeted pages (`query_items`) can hold at one
 /// time. The other connections stay free for the other reads: the board
-/// view, `get_item` and the inbox always get a connection.
+/// view, `get_item` and the inbox always get a connection. The hosted inbox
+/// scoping read (`scope_inbox_items`) takes one of these permits.
 const QUERY_READERS: usize = 2;
 
 /// The read connections that `stats` reads can hold at one time. They never
 /// take a [`QUERY_READERS`] permit, so a long `stats` read leaves the
 /// `query_items` capacity as it is.
 const STATS_READERS: usize = 1;
+
+/// The time budget of a hosted inbox scoping read (`scope_inbox_items`).
+const HOSTED_SCOPE_BUDGET: Duration = Duration::from_secs(5);
 
 pub(crate) type Result<T> = std::result::Result<T, StoreError>;
 type Work = Box<dyn FnOnce(&Connection, bool) -> Result<Outcome> + Send>;
@@ -86,7 +92,12 @@ struct CommitProbeSlot(
     Arc<AtomicBool>,
     Arc<AtomicBool>,
     Arc<Mutex<Option<RevokingCommitHold>>>,
-    Arc<(AtomicU64, AtomicBool, AtomicU64)>,
+    Arc<(
+        AtomicU64,
+        AtomicBool,
+        AtomicU64,
+        Mutex<Vec<board_core::ItemRef>>,
+    )>,
     Arc<Mutex<Option<RevokingCommitHold>>>,
 );
 
@@ -154,6 +165,14 @@ impl CommitProbeSlot {
     /// Counts one board member check of a watch over every read board.
     fn roster_check(&self) {
         self.4.2.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Records one item reference that `resolve_item` or
+    /// `resolve_item_for_member` resolves.
+    fn item_resolution(&self, reference: &board_core::ItemRef) {
+        if let Ok(mut resolved) = self.4.3.lock() {
+            resolved.push(reference.clone());
+        }
     }
 }
 
@@ -326,12 +345,22 @@ impl ReadWatchLists {
         })
     }
 
-    /// Whether a live watch follows item changes on every board its agent
-    /// reads: only such a watch needs the readers of an item change.
+    /// Whether a live watch needs the readers of an item change: one that
+    /// follows item changes on every board its agent reads, and a write
+    /// reply watch, which skips the item changes of boards that its agent
+    /// does not read.
     fn reads_item_moves(&self) -> bool {
-        self.0
-            .iter()
-            .any(|(scope, watch)| watch.strong_count() > 0 && follows_item_moves(scope))
+        self.0.iter().any(|(scope, watch)| {
+            watch.strong_count() > 0
+                && (follows_item_moves(scope)
+                    || matches!(
+                        scope,
+                        board_store::VisibilityScope::Hosted {
+                            items: board_store::ItemVisibility::WriteReply,
+                            ..
+                        }
+                    ))
+        })
     }
 }
 
@@ -613,6 +642,9 @@ pub struct SqliteStore {
     /// The time budget of one `query_items` page, in milliseconds
     /// ([`board_core::limits::QUERY_PAGE_BUDGET_MS`]; tests can change it).
     query_budget_ms: AtomicU64,
+    /// The time budget of a hosted inbox scoping read, in milliseconds
+    /// ([`HOSTED_SCOPE_BUDGET`]; tests can change it).
+    scope_budget_ms: AtomicU64,
     /// The cap of the small-set path of a `query_items` page
     /// ([`board_core::limits::QUERY_SMALL_SET_CAP`]). Tests can change it.
     query_small_set_cap: AtomicUsize,
@@ -635,11 +667,29 @@ pub struct SqliteStore {
     /// with `test-support`.
     #[cfg(feature = "test-support")]
     pub(crate) next_events_after_error: Mutex<Option<StoreError>>,
+    #[cfg(feature = "test-support")]
+    next_delete_blob_erasures_error: AtomicBool,
+    /// The registrations of the watch over every grant and item move, and a
+    /// failure for the next one (`test_support::move_watch_calls`).
+    #[cfg(feature = "test-support")]
+    move_watch: MoveWatchProbe,
     pub(crate) redaction: Arc<RedactionCounters>,
+    /// The WAL file that [`board_store::Store::checked_blob_erasures`] syncs.
+    pub(crate) wal: Arc<WalFile>,
     read_watches: Arc<ReadWatches>,
     /// The compaction's counters and hooks (`test_support` reads them).
     #[cfg(feature = "test-support")]
     compaction: Arc<CompactionHooks>,
+}
+
+/// Counts the registrations of the watch over every grant and item move
+/// ([`board_store::ItemVisibility::AllItemMoves`] with no board), and fails
+/// the next one when `fail` is set.
+#[cfg(feature = "test-support")]
+#[derive(Debug, Default)]
+struct MoveWatchProbe {
+    calls: AtomicUsize,
+    fail: AtomicBool,
 }
 
 struct ReadConnection {
@@ -734,6 +784,8 @@ impl SqliteStore {
             vacuum == db::PendingVacuum::Truncate,
             Arc::clone(&compaction),
         );
+        // Keep the WAL path as OS bytes.
+        let wal = Arc::new(WalFile::new(wal_path(&connection).map_err(db::error)?));
         let admin_grants_only = Arc::new(AtomicBool::new(false));
         let writer_grants = Arc::clone(&admin_grants_only);
         let writer = thread::Builder::new()
@@ -767,6 +819,9 @@ impl SqliteStore {
             query_permits: Arc::new(Semaphore::new(QUERY_READERS)),
             stats_permits: Arc::new(Semaphore::new(STATS_READERS)),
             query_budget_ms: AtomicU64::new(board_core::limits::QUERY_PAGE_BUDGET_MS),
+            scope_budget_ms: AtomicU64::new(
+                u64::try_from(HOSTED_SCOPE_BUDGET.as_millis()).unwrap_or(u64::MAX),
+            ),
             query_small_set_cap: AtomicUsize::new(board_core::limits::QUERY_SMALL_SET_CAP),
             writer_clock: WriterClockSlot::new(),
             #[cfg(feature = "test-support")]
@@ -777,7 +832,12 @@ impl SqliteStore {
             unread_delay_ms: AtomicU64::new(0),
             #[cfg(feature = "test-support")]
             next_events_after_error: Mutex::new(None),
+            #[cfg(feature = "test-support")]
+            next_delete_blob_erasures_error: AtomicBool::new(false),
+            #[cfg(feature = "test-support")]
+            move_watch: MoveWatchProbe::default(),
             redaction,
+            wal,
             read_watches,
             #[cfg(feature = "test-support")]
             compaction,
@@ -818,6 +878,15 @@ impl SqliteStore {
         f: impl FnOnce(&Connection, StoreId, &budget::Deadline) -> Result<T> + Send + 'static,
     ) -> Result<T> {
         let budget = Duration::from_millis(self.query_budget_ms.load(Ordering::Relaxed));
+        self.read_within(budget, f).await
+    }
+
+    /// [`Self::read_budgeted`] with the time budget `budget`.
+    async fn read_within<T: Send + 'static>(
+        &self,
+        budget: Duration,
+        f: impl FnOnce(&Connection, StoreId, &budget::Deadline) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
         #[cfg(feature = "test-support")]
         let probe = self.query_probe.get()?;
         #[cfg(not(feature = "test-support"))]
@@ -1274,6 +1343,21 @@ fn writer_loop(
         // that end it: one that ended already is marked as ending again.
         let mut pending = Vec::new();
         if let Some(watches) = &fence {
+            // The members of a board, or `None` when any member read of
+            // that board in this batch failed.
+            let mut item_readers = std::collections::HashMap::new();
+            for (_, change) in &revocations {
+                if let ReadRevocation::ItemBoard { board, readers } = change {
+                    item_readers
+                        .entry(*board)
+                        .and_modify(|known| {
+                            if readers.is_none() {
+                                *known = None;
+                            }
+                        })
+                        .or_insert(readers.as_ref());
+                }
+            }
             for (scope, watch) in &watches.0 {
                 if let board_store::VisibilityScope::Hosted {
                     agent,
@@ -1284,6 +1368,17 @@ fn writer_loop(
                 {
                     let mut children = std::collections::HashMap::new();
                     for (seq, change) in &revocations {
+                        // A change on a board that the agent does not read
+                        // adds no key to the watch.
+                        if let ReadRevocation::Item { board, .. } = change
+                            && item_readers
+                                .get(board)
+                                .copied()
+                                .flatten()
+                                .is_some_and(|readers| !readers.contains(agent))
+                        {
+                            continue;
+                        }
                         change.write_dependencies(*agent, |key| {
                             let child = parent.dependency(key);
                             let (_, seqs) = children
@@ -1420,6 +1515,68 @@ fn writer_loop(
             "elapsed_ms",
             start.elapsed().as_millis().try_into().unwrap_or(u64::MAX),
         );
+    }
+}
+
+fn wal_path(connection: &Connection) -> rusqlite::Result<Option<PathBuf>> {
+    let mut statement = connection.prepare("PRAGMA database_list")?;
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        if row.get_ref(1)? != rusqlite::types::ValueRef::Text(b"main") {
+            continue;
+        }
+        let file = row.get_ref(2)?.as_bytes().map_err(|error| {
+            rusqlite::Error::FromSqlConversionFailure(
+                2,
+                rusqlite::types::Type::Text,
+                Box::new(error),
+            )
+        })?;
+        return Ok((!file.is_empty()).then(|| wal_path_of(file)));
+    }
+    Ok(None)
+}
+
+fn wal_path_of(file: &[u8]) -> PathBuf {
+    let mut path = OsString::from_vec(file.to_vec());
+    path.push(OsStr::from_bytes(b"-wal"));
+    PathBuf::from(path)
+}
+
+/// The WAL file of the store's database.
+#[derive(Debug)]
+pub(crate) struct WalFile {
+    path: Option<PathBuf>,
+    /// Makes each sync fail when a test sets the flag.
+    #[cfg(feature = "test-support")]
+    fail: std::sync::atomic::AtomicBool,
+}
+
+impl WalFile {
+    fn new(path: Option<PathBuf>) -> Self {
+        Self {
+            path,
+            #[cfg(feature = "test-support")]
+            fail: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    /// Syncs the WAL to make each earlier commit durable.
+    /// It opens the WAL on each call. SQLite can truncate the file while
+    /// the store is open, but it does not remove it.
+    /// If the file is missing, return an error.
+    pub(crate) fn sync(&self) -> std::io::Result<()> {
+        #[cfg(feature = "test-support")]
+        if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(std::io::Error::other("the WAL sync fails (test)"));
+        }
+        let path = self.path.as_deref().ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "the store has no WAL file name",
+            )
+        })?;
+        std::fs::File::open(path)?.sync_all()
     }
 }
 
@@ -1942,6 +2099,11 @@ pub mod test_support {
     pub use rusqlite::Connection;
     pub use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 
+    /// The WAL path of a database file name given as bytes.
+    pub fn wal_path_of(file: &[u8]) -> std::path::PathBuf {
+        crate::wal_path_of(file)
+    }
+
     use board_store::StoreError;
     use std::sync::Arc;
 
@@ -1955,6 +2117,39 @@ pub mod test_support {
     }
 
     pub use crate::CommitProbe;
+
+    /// Makes each WAL sync of `store` fail while `fail` is set.
+    pub fn fail_wal_sync(store: &crate::SqliteStore, fail: bool) {
+        store
+            .wal
+            .fail
+            .store(fail, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Makes the next registration of the watch over every grant and item
+    /// move return a store error, once.
+    pub fn fail_next_move_watch(store: &crate::SqliteStore) {
+        store
+            .move_watch
+            .fail
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// How many registrations of the watch over every grant and item move
+    /// the store has seen, those that failed too.
+    pub fn move_watch_calls(store: &crate::SqliteStore) -> usize {
+        store
+            .move_watch
+            .calls
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Sets or clears a failure for the next delete erasure lookup.
+    pub fn fail_next_delete_blob_erasures(store: &crate::SqliteStore, fail: bool) {
+        store
+            .next_delete_blob_erasures_error
+            .store(fail, std::sync::atomic::Ordering::SeqCst);
+    }
 
     tokio::task_local! {
         pub(crate) static MEMBER_READ_PROBE: Arc<dyn Fn() + Send + Sync>;
@@ -2007,6 +2202,14 @@ pub mod test_support {
             .4
             .2
             .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// How many times `resolve_item` and `resolve_item_for_member`
+    /// resolved `reference`.
+    pub fn item_resolutions(store: &crate::SqliteStore, reference: &board_core::ItemRef) -> usize {
+        store.commit_probe.4.3.lock().map_or(0, |resolved| {
+            resolved.iter().filter(|r| *r == reference).count()
+        })
     }
 
     /// Fails the next board member read of the writer for item watches.
@@ -2272,6 +2475,15 @@ pub mod test_support {
     /// short or a spent budget to stop a page on the production path.
     pub fn set_query_budget(store: &crate::SqliteStore, budget: std::time::Duration) {
         store.query_budget_ms.store(
+            u64::try_from(budget.as_millis()).unwrap_or(u64::MAX),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+
+    /// Sets the time budget of a hosted inbox scoping read (production uses
+    /// 5 seconds).
+    pub fn set_scope_budget(store: &crate::SqliteStore, budget: std::time::Duration) {
+        store.scope_budget_ms.store(
             u64::try_from(budget.as_millis()).unwrap_or(u64::MAX),
             std::sync::atomic::Ordering::Relaxed,
         );

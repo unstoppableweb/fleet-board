@@ -262,14 +262,25 @@ pub(crate) fn blob(
 }
 
 pub(crate) fn keys_referenced(conn: &Connection, keys: &[String]) -> Result<BTreeSet<String>> {
-    let mut referenced = BTreeSet::new();
+    select_keys(
+        conn,
+        keys,
+        "SELECT DISTINCT blob_key FROM attachments WHERE blob_key IN",
+    )
+}
+
+pub(crate) fn recorded_blob_erasures(
+    conn: &Connection,
+    keys: &[String],
+) -> Result<BTreeSet<String>> {
+    select_keys(conn, keys, "SELECT key FROM blob_erasures WHERE key IN")
+}
+
+fn select_keys(conn: &Connection, keys: &[String], query: &str) -> Result<BTreeSet<String>> {
+    let mut selected = BTreeSet::new();
     for batch in keys.chunks(500) {
-        if batch.is_empty() {
-            continue;
-        }
         let placeholders = vec!["?"; batch.len()].join(",");
-        let sql =
-            format!("SELECT DISTINCT blob_key FROM attachments WHERE blob_key IN ({placeholders})");
+        let sql = format!("{query} ({placeholders})");
         let mut statement = conn.prepare(&sql).map_err(db::error)?;
         let rows = statement
             .query_map(rusqlite::params_from_iter(batch), |row| {
@@ -277,10 +288,40 @@ pub(crate) fn keys_referenced(conn: &Connection, keys: &[String]) -> Result<BTre
             })
             .map_err(db::error)?;
         for row in rows {
-            referenced.insert(row.map_err(db::error)?);
+            selected.insert(row.map_err(db::error)?);
         }
     }
-    Ok(referenced)
+    Ok(selected)
+}
+
+/// Records unused keys for the daemon to erase.
+/// The deletes in `sources` own the records.
+/// `blob_erasure_sources.comment_id` holds a comment, item, board or attachment id.
+pub(crate) fn record_unused_erasures(
+    mutation: &db::Mutation<'_>,
+    keys: &[String],
+    sources: &[&str],
+) -> Result<()> {
+    let used = keys_referenced(mutation.conn, keys)?;
+    for key in keys.iter().filter(|key| !used.contains(key.as_str())) {
+        mutation
+            .conn
+            .prepare_cached("INSERT OR IGNORE INTO blob_erasures(key,at) VALUES(?,?)")
+            .map_err(db::error)?
+            .execute(params![key, mutation.ctx.now.0])
+            .map_err(db::error)?;
+        for source in sources {
+            mutation
+                .conn
+                .prepare_cached(
+                    "INSERT OR IGNORE INTO blob_erasure_sources(key,comment_id) VALUES(?,?)",
+                )
+                .map_err(db::error)?
+                .execute(params![key, source])
+                .map_err(db::error)?;
+        }
+    }
+    Ok(())
 }
 
 pub(crate) fn admission(
@@ -496,7 +537,7 @@ pub(crate) fn delete(
     id: AttachmentId,
     if_owner: Option<Option<AgentId>>,
 ) -> Result<Attachment> {
-    let (attachment, _) = row_by_id(mutation.conn, id)?;
+    let (attachment, key) = row_by_id(mutation.conn, id)?;
     let mut item: ItemDetail = db::one(mutation.conn, "items", attachment.item_id, "item")?;
     let actor = mutation.ctx.actor.id().ok_or(StoreError::Unauthorized)?;
     let uploader = attachment.uploader.id == actor;
@@ -521,6 +562,17 @@ pub(crate) fn delete(
         .conn
         .execute("DELETE FROM attachments WHERE id=?", [id.to_string()])
         .map_err(db::error)?;
+    // Record the file if this delete removes its last use.
+    // The attachment and its comment or item own the record.
+    let parent = attachment.comment_id.map_or_else(
+        || attachment.item_id.to_string(),
+        |comment| comment.to_string(),
+    );
+    record_unused_erasures(
+        mutation,
+        &[key],
+        &[id.to_string().as_str(), parent.as_str()],
+    )?;
     let changed = mutation
         .conn
         .execute(
@@ -619,52 +671,28 @@ pub(crate) fn remove_comment_attachments(
             Some(attachment.item_id),
             EventBody::AttachmentRemoved {
                 item: item.card.clone(),
-                attachment: redacted_attachment(attachment)?,
+                attachment: redacted_attachment(attachment),
             },
         )?;
     }
     // A blob file that no attachment uses any more goes with the delete: the
     // daemon erases it after the commit, from this durable record.
-    let still_used = keys_referenced(mutation.conn, &keys)?;
-    for key in keys.iter().filter(|key| !still_used.contains(key.as_str())) {
-        mutation
-            .conn
-            .prepare_cached("INSERT OR IGNORE INTO blob_erasures(key,at) VALUES(?,?)")
-            .map_err(db::error)?
-            .execute(params![key, mutation.ctx.now.0])
-            .map_err(db::error)?;
-        mutation
-            .conn
-            .prepare_cached(
-                "INSERT OR IGNORE INTO blob_erasure_sources(key,comment_id) VALUES(?,?)",
-            )
-            .map_err(db::error)?
-            .execute(params![key, comment.to_string()])
-            .map_err(db::error)?;
-    }
+    record_unused_erasures(mutation, &keys, &[comment.to_string().as_str()])?;
     // The removal events and the delete's own stored result keep only the
     // safe metadata: never the name, the declared type or the hash.
-    removed.iter().map(redacted_attachment).collect()
+    Ok(removed.iter().map(redacted_attachment).collect())
 }
 
-/// The name a removed comment attachment shows in events and stored
-/// results after a comment delete.
-pub(crate) const DELETED_ATTACHMENT_NAME: &str = "deleted-attachment";
-/// The declared type and the hash that replace a removed attachment's.
-pub(crate) const DELETED_ATTACHMENT_TYPE: &str = "application/octet-stream";
-pub(crate) const DELETED_ATTACHMENT_SHA256: &str =
-    "0000000000000000000000000000000000000000000000000000000000000000";
+pub(crate) use board_core::attachment::{
+    DELETED_ATTACHMENT_NAME, DELETED_ATTACHMENT_SHA256, DELETED_ATTACHMENT_TYPE,
+};
 
-/// A removed comment attachment with the metadata that the user chose or
-/// that comes from the file (name, declared type, hash) replaced; id,
-/// board, item, comment, size, uploader and time stay.
-fn redacted_attachment(attachment: &Attachment) -> Result<Attachment> {
-    Ok(Attachment {
-        name: AttachmentName::sanitize(DELETED_ATTACHMENT_NAME),
-        content_type: ContentType::parse(DELETED_ATTACHMENT_TYPE).map_err(db::invalid)?,
-        sha256: Sha256Hex::parse(DELETED_ATTACHMENT_SHA256).map_err(db::invalid)?,
-        ..attachment.clone()
-    })
+/// A removed comment attachment with the placeholder metadata
+/// ([`Attachment::redact_file_metadata`]).
+fn redacted_attachment(attachment: &Attachment) -> Attachment {
+    let mut attachment = attachment.clone();
+    attachment.redact_file_metadata();
+    attachment
 }
 
 pub(crate) fn subtract_item_quota(
