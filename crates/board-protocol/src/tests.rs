@@ -922,6 +922,15 @@ fn requests() -> Vec<Request> {
             creator_level: Some(board_core::CreatorLevel::Status),
         })),
         request(RequestBody::GetItem(GetItemParams { item: item_ref() })),
+        request(RequestBody::Favorite(FavoriteParams { item: item_ref() })),
+        request(RequestBody::Unfavorite(FavoriteParams {
+            item: ItemRef::Id(ItemId::Task(task_id())),
+        })),
+        request(RequestBody::ListFavorites(ListFavoritesParams {
+            item: None,
+            limit: Some(1),
+            after: Some(PageToken(project_id().to_string())),
+        })),
         request(RequestBody::ResolveItems(ResolveItemsParams {
             refs: vec![
                 "web#42".to_owned(),
@@ -2431,6 +2440,30 @@ fn results() -> Vec<(String, Value)> {
             .unwrap(),
         ),
         (
+            "favorite",
+            round_trip(&MutationAck {
+                cursor: cursor(),
+                replayed: false,
+                inbox_cursor: Some(private_cursor),
+            }),
+        ),
+        (
+            "unfavorite",
+            round_trip(&MutationAck {
+                cursor: cursor(),
+                replayed: true,
+                inbox_cursor: None,
+            }),
+        ),
+        (
+            "list_favorites",
+            round_trip(&ListFavoritesResult {
+                items: vec![ItemId::Project(project_id())],
+                next: Some(PageToken(project_id().to_string())),
+                inbox_cursor: private_cursor,
+            }),
+        ),
+        (
             "resolve_items",
             serde_json::to_value(ResolveItemsResult {
                 items: vec![
@@ -3500,7 +3533,12 @@ fn wire_contract_golden_snapshots_and_round_trips() {
         attempt: 2,
         message_ids: vec![message_id()],
     };
+    let changed = board_core::InboxEvent {
+        body: board_core::InboxEventBody::FavoritesChanged {},
+        ..inbox_event()
+    };
     let private_events = json!({
+        "favorites_changed":round_trip(&InboxEventEnvelope::from_event(store_id(), &changed)),
         "delivery_failed":round_trip(&failed),
         "delivery_maybe_started":round_trip(&maybe_started),
         "hook_acknowledged":round_trip(&acknowledged),
@@ -4181,6 +4219,23 @@ fn wire_contract_golden_snapshots_and_round_trips() {
 #[test]
 fn manifest_lists_exact_methods_events_and_features() {
     let manifest = Manifest::current();
+    assert!(manifest.has_feature("favorites.v1"));
+    assert!(
+        manifest
+            .events
+            .iter()
+            .any(|kind| kind == "favorites_changed")
+    );
+    for method in ["favorite", "unfavorite", "list_favorites"] {
+        assert!(manifest.has_method(method));
+        let mut params = json!({"agent": agent_id()});
+        if method != "list_favorites" {
+            params["item"] = json!(item_ref());
+        }
+        assert!(
+            serde_json::from_value::<Request>(json!({"method":method,"params":params})).is_err()
+        );
+    }
     assert_eq!(manifest.methods, METHOD_NAMES.map(str::to_owned));
     let mut expected_events: Vec<_> = EventKind::ALL
         .iter()
@@ -4337,6 +4392,8 @@ fn request_mutation_classification_is_consistent() {
         "update_label",
         "delete_label",
         "create_item",
+        "favorite",
+        "unfavorite",
         "update_item",
         "move_item",
         "move_item_board",

@@ -7,13 +7,14 @@ use board_core::{Agent, Cursor, EventKind, StoreId};
 use crate::rpc::METHOD_NAMES;
 
 /// Private inbox-stream event kinds announced in the manifest.
-pub const INBOX_EVENT_KINDS: [&str; 6] = [
+pub const INBOX_EVENT_KINDS: [&str; 7] = [
     "message_received",
     "messages_read",
     "messages_removed",
     "delivery_failed",
     "delivery_maybe_started",
     "hook_acknowledged",
+    "favorites_changed",
 ];
 
 /// Ephemeral SSE event names announced by the `presence` feature.
@@ -223,6 +224,8 @@ pub mod feature {
     /// snapshot. A reference that does not resolve is left out, with no
     /// reason.
     pub const ITEM_RESOLVE_REFS: &str = "item.resolve_refs";
+    /// Private task and project favorites, invalidations and `favorite:me`.
+    pub const FAVORITES: &str = "favorites.v1";
     /// Structured questions and one-submit answers for item waits.
     pub const WAIT_QUESTIONS: &str = "wait.questions";
     /// Every wait has a `wait_id`, plain waits too, and a replacement wait
@@ -485,6 +488,7 @@ impl Manifest {
                 feature::LIST_NEWEST_FIRST,
                 feature::WAIT_TARGET_EXPIRED,
                 feature::ITEM_RESOLVE_REFS,
+                feature::FAVORITES,
             ]
             .into_iter()
             .map(str::to_owned)

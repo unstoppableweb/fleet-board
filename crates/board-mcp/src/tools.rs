@@ -794,13 +794,16 @@ pub const NEVER_EXPOSED: [&str; 11] = [
 /// change that names their toolset; `query_items` and `parse_filter` are the
 /// tools `board_item_query` and `board_filter_parse`. `resolve_items` serves
 /// the web UI's task-reference chips; a later change can expose it as a read
-/// tool.
-pub const NOT_YET_EXPOSED: [&str; 5] = [
+/// tool. Favorites use the query filter, not dedicated tools.
+pub const NOT_YET_EXPOSED: [&str; 8] = [
     "release_board_alias",
     "facet_counts",
     "stats",
     "get_comment",
     "resolve_items",
+    "favorite",
+    "unfavorite",
+    "list_favorites",
 ];
 
 /// The tool names a server lists for `toolsets` against `manifest`.
