@@ -767,6 +767,19 @@ impl Board {
         }
     }
 
+    /// Checks activity feature fields before any hosted read scope is opened.
+    pub fn check_activity_filters(&self, params: &rpc::ActivityParams) -> Result<(), ApiError> {
+        if (params.all_boards.is_some()
+            || params.source.is_some()
+            || params.boards.is_some()
+            || params.projects.is_some())
+            && (self.store.admin_grants_only() || !self.store.supports_activity_filters())
+        {
+            return Err(ApiError::unsupported("activity filters are unavailable"));
+        }
+        Ok(())
+    }
+
     async fn activity_filters(
         &self,
         params: &rpc::ActivityParams,
@@ -4478,14 +4491,7 @@ impl Board {
                 self.event_page(events, member.is_some())
             }
             RequestBody::Activity(mut params) => {
-                if (self.store.admin_grants_only() || !self.store.supports_activity_filters())
-                    && (params.all_boards.is_some()
-                        || params.source.is_some()
-                        || params.boards.is_some()
-                        || params.projects.is_some())
-                {
-                    return Err(ApiError::unsupported("activity filters are unavailable"));
-                }
+                self.check_activity_filters(&params)?;
                 let member = self.hosted_read_member(&ctx.actor);
                 let local_page = if member.is_none() {
                     Some(page_request(params.limit, params.after.take())?)

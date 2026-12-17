@@ -1784,6 +1784,12 @@ async fn dispatch_checked(
     mut request: Request,
 ) -> (Result<serde_json::Value, ApiError>, Option<LastCheck>) {
     let member = board.hosted_read_member(&identity.actor());
+    if member.is_some()
+        && let RequestBody::Activity(params) = &request.body
+        && let Err(error) = board.check_activity_filters(params)
+    {
+        return (Err(error), None);
+    }
     let shutdown = matches!(request.body, RequestBody::Shutdown(_));
     // A probe waits on worker I/O and has no credential-bearing store write.
     // Recheck its caller as for reads before returning the outcome.

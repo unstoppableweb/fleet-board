@@ -2326,8 +2326,21 @@ async fn hosted_board_events_partial_move_resets_live_and_replay() -> TestResult
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hosted_activity_new_fields_are_unsupported_before_resolution() -> TestResult {
-    let harness = Harness::start_gated(None, None, "127.0.0.1:0", McpMode::Off, None, true).await?;
+    use board_store_sqlite::test_support::{move_watch_calls, set_query_probe};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let harness =
+        Harness::start_gated(None, None, "127.0.0.1:0", McpMode::On(None), None, true).await?;
     let reader = event_test_boards(&harness, &["granted", "hidden"]).await?;
+    let watches = move_watch_calls(&harness.sqlite);
+    let queries = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&queries);
+    set_query_probe(
+        &harness.sqlite,
+        Some(Arc::new(move |_, _| {
+            counted.fetch_add(1, Ordering::SeqCst);
+        })),
+    );
     for scope in [
         json!({"board":"missing-board"}),
         json!({"project":"missing-project#1"}),
@@ -2354,8 +2367,37 @@ async fn hosted_activity_new_fields_are_unsupported_before_resolution() -> TestR
             assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
             assert_eq!(reply["error"]["code"], "unsupported");
             assert_eq!(
+                move_watch_calls(&harness.sqlite),
+                watches,
+                "HTTP activity refusal registered a watch"
+            );
+            assert_eq!(
+                queries.load(Ordering::SeqCst),
+                0,
+                "HTTP activity refusal ran a query"
+            );
+            assert_eq!(
                 reply["error"]["message"],
                 "activity filters are unavailable"
+            );
+            let tool = harness
+                .mcp_send(McpRequest {
+                    path: "/mcp?toolsets=all",
+                    token: Some(&reader),
+                    message: Some(&mcp_call(1, "board_activity", &params)),
+                    ..McpRequest::default()
+                })
+                .await?;
+            assert_eq!(tool.tool_error_code(), "unsupported");
+            assert_eq!(
+                move_watch_calls(&harness.sqlite),
+                watches,
+                "MCP activity refusal registered a watch"
+            );
+            assert_eq!(
+                queries.load(Ordering::SeqCst),
+                0,
+                "MCP activity refusal ran a query"
             );
         }
     }
@@ -2377,6 +2419,7 @@ async fn hosted_activity_new_fields_are_unsupported_before_resolution() -> TestR
             "activity filters are unavailable"
         );
     }
+    set_query_probe(&harness.sqlite, None);
     for params in [
         json!({"board":"granted","kind":"project","title":"Project"}),
         json!({"board":"granted","kind":"task","title":"Task","project":"granted#1"}),
