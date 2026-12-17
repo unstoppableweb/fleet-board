@@ -186,8 +186,9 @@ fn item_missing() -> StoreError {
 /// Checks a dependency endpoint of a saved proof in one statement that
 /// always reads all three facts: the member holds the recorded board, the
 /// item exists and the member holds the item's current board. Every failure
-/// is the same missing item, so the number of database calls does not show
-/// whether the item exists.
+/// is the same missing item, and a replay runs the same statements for each
+/// failure. A fresh dependency write runs different statements for a missing
+/// item and for a board that the member does not hold.
 fn endpoint_held(
     c: &mut Conn<'_, '_>,
     member: AgentId,
