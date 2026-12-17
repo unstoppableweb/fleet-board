@@ -148,17 +148,12 @@ export function BoardActivityPanel(props: ActivityPanelProps): JSX.Element {
   const [boardsError, setBoardsError] = createSignal(false);
   const [selectedBoards, setSelectedBoards] = createSignal<readonly string[]>([]);
   const [selectedProjects, setSelectedProjects] = createSignal<readonly string[]>([]);
-  const [projectLabels, setProjectLabels] = createSignal(new Map<string, ProjectLabel>());
+  const projectLabels = new Map<string, ProjectLabel>();
   const [projectMount, setProjectMount] = createSignal(1);
-  const rememberProject = (id: string, value?: ProjectLabel): void => setProjectLabels((current) => {
-    const next = new Map(current);
-    if (value === undefined) next.delete(id);
-    else next.set(id, value);
-    return next;
-  });
   let retryBoards = (): void => undefined;
   const resetProjects = (): void => { setProjectMount((mount) => mount + 1); };
   const changeScope = (boards: readonly string[], projects: readonly string[], kinds?: readonly ActivityKind[]): void => {
+    for (const id of projectLabels.keys()) if (!projects.includes(id)) projectLabels.delete(id);
     setSelectedBoards(boards);
     setSelectedProjects(projects);
     void feed.setFilters(boards, projects, kinds);
@@ -176,8 +171,7 @@ export function BoardActivityPanel(props: ActivityPanelProps): JSX.Element {
         setBoards(next);
         setBoardsError(false);
         if (lost.size > 0) {
-          const projects = selectedProjects().filter((id) => !lost.has(projectLabels().get(id)?.board ?? ""));
-          setProjectLabels((current) => new Map([...current].filter(([, value]) => !lost.has(value.board))));
+          const projects = selectedProjects().filter((id) => !lost.has(projectLabels.get(id)?.board ?? ""));
           changeScope(selectedBoards(), projects);
           resetProjects();
         }
@@ -321,7 +315,7 @@ export function BoardActivityPanel(props: ActivityPanelProps): JSX.Element {
           <BoardActivityFilter boards={boards()} selected={selectedBoards()} change={(ids) => changeScope(ids, selectedProjects())} />
           <Show when={projectMount()} keyed>
             {(_mount) => <ProjectActivityFilter rpc={props.rpc} features={props.features} boards={boards()}
-              labels={projectLabels()} onLabel={rememberProject} selected={selectedProjects()}
+              labels={projectLabels} selected={selectedProjects()}
               change={(ids) => changeScope(selectedBoards(), ids)} />}
           </Show>
           <button type="button" class="filter-chip" disabled={!filtered()} onClick={() => changeScope([], [], [])}>

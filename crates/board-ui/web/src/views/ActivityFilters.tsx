@@ -50,8 +50,7 @@ export function ProjectActivityFilter(props: {
   features?: readonly string[];
   boards: ReadonlyMap<string, BoardSummary>;
   selected: readonly string[];
-  labels: ReadonlyMap<string, ProjectLabel>;
-  onLabel: (id: string, value?: ProjectLabel) => void;
+  labels: Map<string, ProjectLabel>;
   change: (ids: readonly string[]) => void;
 }): JSX.Element {
   const titleSearch = props.features?.includes(TITLE_SEARCH_FEATURE);
@@ -67,10 +66,7 @@ export function ProjectActivityFilter(props: {
     const abort = pending = new AbortController();
     const signal = abort.signal;
     const title = text.trim();
-    if (!title) return props.selected.map((id) => {
-      const remembered = props.labels.get(id);
-      return option(id, remembered?.label ?? "Selected project", remembered?.board);
-    });
+    if (!title) return props.selected.map((id) => option(id, props.labels.get(id)?.label ?? "Selected project"));
     const rows: MenuItem[] = [];
     const add = (card: { id: string; board_id: string; number: number; title: string }): void => {
       const slug = props.boards.get(card.board_id)?.slug;
@@ -114,8 +110,7 @@ export function ProjectActivityFilter(props: {
       emptyText={query().trim() ? "No matching projects." : titleSearch ? "Type a project title." : "Enter a project reference."}
       onSelect={(item) => {
         const ids = toggleChoice(props.selected, item.id, 50);
-        if (ids.includes(item.id) && item.data?.board !== undefined) props.onLabel(item.id, { label: item.label, board: item.data.board });
-        else props.onLabel(item.id);
+        if (ids.includes(item.id) && item.data?.board) props.labels.set(item.id, { label: item.label, board: item.data.board });
         props.change(ids);
         setQuery("");
         return "keep";
