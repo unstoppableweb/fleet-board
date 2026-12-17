@@ -2322,8 +2322,10 @@ One structure and one text grammar serve every list, filter bar, saved view, CLI
 ## 5. Events
 
 The store writes `favorites_changed` with data `{}` to the recipient's
-private log in the transaction that changes favorites. A delete sends one
-event to each affected agent, even for many items. The writer publishes
+private log in the transaction that changes favorites. A delete removes all
+favorites for the deleted items. It sends one event per agent only if the
+agent can read at least one of those favorites at delete time. Hosted
+stores check current board membership. Local stores do not. The writer publishes
 only after commit. No-op writes and keyed retries send nothing. A retry
 returns the stored private cursor. No message, unread count, shared event
 or item version changes when an agent adds or removes a favorite.
@@ -3794,14 +3796,17 @@ read by a Rust and a TypeScript test) keep the two in step.
 
 ### The `Store` trait
 
-`favorite` and `unfavorite` use the writer's authenticated agent.
-`list_favorites` reads visible item IDs and the private head in one snapshot.
+`favorite`, `unfavorite` and `list_favorites` require an authenticated agent.
+Local administrators cannot act for a favorite owner, even on a retry.
+`list_favorites` checks the credential and reads visible item IDs and the
+private head in one snapshot.
 It takes an exact ID or a page in ID order. Pages default to 50 items.
 The limit is 1 through 200. A page token names the last returned ID.
 These are store operations only. The manifest does not advertise them.
-PostgreSQL item and board deletes are off. The writer must record
-favorites_changed in the delete transaction for each affected agent. A
-foreign key cascade alone cannot notify other sessions.
+PostgreSQL item and board deletes are off. Before enabling them, the writer
+must record one `favorites_changed` per owner with current read access in
+the delete transaction. The cascade must remove hidden favorites without
+notifying their owners.
 
 `board-store` defines `#[async_trait] pub trait Store: Send + Sync +
 'static`, used as `Arc<dyn Store>`. It is **command-shaped**: one method per

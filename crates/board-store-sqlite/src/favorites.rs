@@ -80,9 +80,14 @@ pub(crate) fn notify_delete(
 ) -> Result<()> {
     let agents = db::rows::<AgentId>(
         mutation.conn,
-        "SELECT DISTINCT json_quote(agent) FROM favorites \
-         WHERE item IN (SELECT value FROM json_each(?)) ORDER BY agent",
-        vec![db::encode(items)?.into()],
+        "SELECT DISTINCT json_quote(f.agent) FROM favorites f JOIN items i ON i.id=f.item \
+         WHERE f.item IN (SELECT value FROM json_each(?1)) AND (NOT ?2 OR EXISTS(\
+         SELECT 1 FROM board_members WHERE board_id=i.board_id AND agent_id=f.agent)) \
+         ORDER BY f.agent",
+        vec![
+            db::encode(items)?.into(),
+            i64::from(mutation.admin_grants_only).into(),
+        ],
     )?;
     for agent in agents {
         inbox::emit(mutation, agent, InboxEventBody::FavoritesChanged {})?;

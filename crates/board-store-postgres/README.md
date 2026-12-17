@@ -21,10 +21,11 @@ ID and existing rows.
 Grant `SELECT`, `INSERT`, and `DELETE` on `favorites` to the runtime role.
 The store also needs `INSERT` on `inbox_events`. The writer stages each
 private event in its transaction and publishes it in commit order.
-PostgreSQL item and board deletes are off. The writer must record
-favorites_changed in the delete transaction for each affected agent. A
-foreign key cascade does not write this event. General inbox operations
-and scoped item queries remain unavailable.
+PostgreSQL item and board deletes are off. Before enabling them, the writer
+must record one `favorites_changed` per owner with current read access in
+the delete transaction. Hosted stores check current board membership.
+The cascade must remove hidden favorites without notifying their owners.
+General inbox operations and scoped item queries remain unavailable.
 
 The schema owner (the migrating role) is trusted. The verifier detects
 accidental schema changes that would break the store at runtime. It does not
