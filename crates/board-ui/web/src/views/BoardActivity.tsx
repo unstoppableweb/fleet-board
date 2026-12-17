@@ -5,8 +5,9 @@ import { errorCode } from "../api/client";
 import type { ActivityKind, BoardSummary, EventEnvelope, ItemKind, Rpc, StatusCategory } from "../api/types";
 import { describeEvent, withoutSubscriberPairs, type Described, type Part } from "../history";
 import { ACTIVITY_FILTERS, ActivityFeed, actorLabel, eventItemId, itemLink } from "../store/activity";
+import type { MenuItem } from "../ui/Menu";
 import { MoreRows, Row, type PartContext } from "./Activity";
-import { BoardActivityFilter, ProjectActivityFilter, type ProjectLabel } from "./ActivityFilters";
+import { BoardActivityFilter, ProjectActivityFilter, toggleChoice } from "./ActivityFilters";
 import { ago } from "./Inbox";
 import { Markdown } from "./Markdown";
 import { markdownText } from "../markdownText";
@@ -148,9 +149,8 @@ export function BoardActivityPanel(props: ActivityPanelProps): JSX.Element {
   const [boardsError, setBoardsError] = createSignal(false);
   const [selectedBoards, setSelectedBoards] = createSignal<readonly string[]>([]);
   const [selectedProjects, setSelectedProjects] = createSignal<readonly string[]>([]);
-  const projectLabels = new Map<string, ProjectLabel>();
+  const projectLabels = new Map<string, MenuItem>();
   const [projectMount, setProjectMount] = createSignal(1);
-  let retryBoards = (): void => undefined;
   const resetProjects = (): void => { setProjectMount((mount) => mount + 1); };
   const changeScope = (boards: readonly string[], projects: readonly string[], kinds?: readonly ActivityKind[]): void => {
     for (const id of projectLabels.keys()) if (!projects.includes(id)) projectLabels.delete(id);
@@ -158,30 +158,30 @@ export function BoardActivityPanel(props: ActivityPanelProps): JSX.Element {
     setSelectedProjects(projects);
     void feed.setFilters(boards, projects, kinds);
   };
-  if (mine) {
-    let pending: AbortController | undefined;
-    const readBoards = async (): Promise<void> => {
-      if (pending) return;
-      const abort = pending = new AbortController();
-      try {
-        const list = await allBoards({ rpc: props.rpc }, abort.signal);
-        if (abort.signal.aborted) return;
-        const next = new Map(list.map((board) => [board.id, board]));
-        const lost = new Set([...boards().keys()].filter((id) => !next.has(id)));
-        setBoards(next);
-        setBoardsError(false);
-        if (lost.size > 0) {
-          const projects = selectedProjects().filter((id) => !lost.has(projectLabels.get(id)?.board ?? ""));
-          changeScope(selectedBoards(), projects);
-          resetProjects();
-        }
-      } catch {
-        if (!abort.signal.aborted) setBoardsError(true);
-      } finally {
-        pending = undefined;
+  let pending: AbortController | undefined;
+  const readBoards = async (): Promise<void> => {
+    if (pending) return;
+    pending = new AbortController();
+    const { signal } = pending;
+    try {
+      const list = await allBoards(props, signal);
+      if (signal.aborted) return;
+      const next = new Map(list.map((board) => [board.id, board]));
+      const lost = new Set([...boards().keys()].filter((id) => !next.has(id)));
+      setBoards(next);
+      setBoardsError(false);
+      if (lost.size) {
+        const projects = selectedProjects().filter((id) => !lost.has(projectLabels.get(id)?.data?.board ?? ""));
+        changeScope(selectedBoards(), projects);
+        resetProjects();
       }
-    };
-    retryBoards = () => void readBoards();
+    } catch {
+      if (!signal.aborted) setBoardsError(true);
+    } finally {
+      pending = undefined;
+    }
+  };
+  if (mine) {
     const refresh = (): void => {
       void feed.reload();
       void readBoards();
@@ -227,10 +227,6 @@ export function BoardActivityPanel(props: ActivityPanelProps): JSX.Element {
     if (!feed.loaded) return "Loading…";
     if (mine && feed.more) return "No matches on this page.";
     return mine && filtered() ? "No matching activity." : "No activity yet.";
-  };
-  const toggle = (kind: ActivityKind): void => {
-    const current = feed.kinds;
-    void feed.setKinds(current.includes(kind) ? current.filter((k) => k !== kind) : [...current, kind]);
   };
   const slugOf = (id: string): string | undefined => boards().get(id)?.slug;
   const entry = (event: EventEnvelope): JSX.Element => {
@@ -304,7 +300,7 @@ export function BoardActivityPanel(props: ActivityPanelProps): JSX.Element {
         </button>
         <For each={filters.filter((filter) => filter.feature === undefined || (props.features ?? []).includes(filter.feature))}>
           {(filter) => (
-            <button type="button" class="filter-chip" data-testid="activity-filter" data-kind={filter.kind} aria-pressed={kinds().includes(filter.kind)} onClick={() => toggle(filter.kind)}>
+            <button type="button" class="filter-chip" data-testid="activity-filter" data-kind={filter.kind} aria-pressed={kinds().includes(filter.kind)} onClick={() => void feed.setKinds(toggleChoice(feed.kinds, filter.kind))}>
               {filter.label}
             </button>
           )}
@@ -324,7 +320,7 @@ export function BoardActivityPanel(props: ActivityPanelProps): JSX.Element {
           <Show when={boardsError()}>
             <p class="notice error page-error" role="alert" data-testid="activity-boards-error">
               <span>Could not load boards.</span>
-              <button type="button" class="tool" data-testid="activity-boards-retry" onClick={retryBoards}>Retry</button>
+              <button type="button" class="tool" data-testid="activity-boards-retry" onClick={readBoards}>Retry</button>
             </p>
           </Show>
         </div>

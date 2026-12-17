@@ -5,12 +5,14 @@ import { redactText } from "../safeLinks";
 import { Combobox } from "../ui/Combobox";
 import type { MenuItem } from "../ui/Menu";
 
-export function toggleChoice(ids: readonly string[], id: string, max: number): readonly string[] {
+export function toggleChoice<Value extends string>(ids: readonly Value[], id: Value, max = Infinity): readonly Value[] {
   if (ids.includes(id)) return ids.filter((value) => value !== id);
   return ids.length < max ? [...ids, id] : ids;
 }
 
-export type ProjectLabel = { label: string; board: string };
+function filterLabel(name: string, count: number): string {
+  return count ? `${name} (${count})` : name;
+}
 
 export function BoardActivityFilter(props: {
   boards: ReadonlyMap<string, BoardSummary>;
@@ -25,7 +27,7 @@ export function BoardActivityFilter(props: {
   });
   return (
     <Combobox
-      label={props.selected.length ? `Boards (${props.selected.length})` : "Boards"}
+      label={filterLabel("Boards", props.selected.length)}
       ariaLabel="Boards"
       testid="activity-boards"
       multiple
@@ -50,14 +52,15 @@ export function ProjectActivityFilter(props: {
   features?: readonly string[];
   boards: ReadonlyMap<string, BoardSummary>;
   selected: readonly string[];
-  labels: Map<string, ProjectLabel>;
+  labels: Map<string, MenuItem>;
   change: (ids: readonly string[]) => void;
 }): JSX.Element {
   const titleSearch = props.features?.includes(TITLE_SEARCH_FEATURE);
+  const hint = titleSearch ? "Enter a project title" : "Enter board#number";
   const [query, setQuery] = createSignal("");
   let pending: AbortController | undefined;
-  const option = (id: string, label: string, board?: string): MenuItem => ({
-    id, label, data: board === undefined ? undefined : { board }, kind: "checkbox",
+  const option = (id: string, label: string, board: string): MenuItem => ({
+    id, label, data: { board }, kind: "checkbox",
     get checked() { return props.selected.includes(id); },
     get disabled() { return !props.selected.includes(id) && props.selected.length >= 50; },
   });
@@ -66,7 +69,10 @@ export function ProjectActivityFilter(props: {
     const abort = pending = new AbortController();
     const signal = abort.signal;
     const title = text.trim();
-    if (!title) return props.selected.map((id) => option(id, props.labels.get(id)?.label ?? "Selected project"));
+    if (!title) return props.selected.map((id) => {
+      const item = props.labels.get(id);
+      return option(id, item?.label ?? "Selected project", item?.data?.board ?? "");
+    });
     const rows: MenuItem[] = [];
     const add = (card: { id: string; board_id: string; number: number; title: string }): void => {
       const slug = props.boards.get(card.board_id)?.slug;
@@ -95,7 +101,7 @@ export function ProjectActivityFilter(props: {
   onCleanup(() => pending?.abort());
   return (
     <Combobox
-      label={props.selected.length ? `Projects (${props.selected.length})` : "Projects"}
+      label={filterLabel("Projects", props.selected.length)}
       ariaLabel="Projects"
       testid="activity-projects"
       multiple
@@ -106,11 +112,11 @@ export function ProjectActivityFilter(props: {
         setQuery(text);
       }}
       items={search}
-      placeholder={titleSearch ? "Search projects" : "Enter board#number"}
-      emptyText={query().trim() ? "No matching projects." : titleSearch ? "Type a project title." : "Enter a project reference."}
+      placeholder={hint}
+      emptyText={query().trim() ? undefined : hint}
       onSelect={(item) => {
         const ids = toggleChoice(props.selected, item.id, 50);
-        if (ids.includes(item.id) && item.data?.board) props.labels.set(item.id, { label: item.label, board: item.data.board });
+        if (ids.includes(item.id)) props.labels.set(item.id, item);
         props.change(ids);
         setQuery("");
         return "keep";
