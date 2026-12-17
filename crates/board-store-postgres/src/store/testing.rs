@@ -56,6 +56,18 @@ impl std::fmt::Debug for Fixture {
 /// Makes a new [`Fixture`].
 pub type NewFixture<'a> = &'a dyn Fn() -> Result<Fixture, Box<dyn Error>>;
 
+/// Starts to record the statements that stores on `schema` run.
+pub fn record_statements(schema: &str) {
+    super::db::record_statements(schema);
+}
+
+/// The statements recorded on `schema`, with each table's schema name.
+/// Recording stops.
+#[must_use]
+pub fn take_statements(schema: &str) -> Vec<String> {
+    super::db::take_statements(schema)
+}
+
 /// A migrated workspace and a store on it, opened as the runtime role.
 fn workspace(new: NewFixture<'_>) -> Result<(Fixture, PgStore), Box<dyn Error>> {
     let workspace = new()?;

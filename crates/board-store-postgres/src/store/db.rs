@@ -1,9 +1,12 @@
 //! Statement helpers, the write transaction, idempotent replay and the event
 //! log. The SQLite store's `db` module is the behavior this one follows.
 
-use std::sync::{
-    Arc,
-    atomic::{AtomicI64, Ordering},
+use std::{
+    collections::BTreeMap,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicI64, Ordering},
+    },
 };
 
 use board_core::{
@@ -159,6 +162,24 @@ impl ToSql for Hidden<'_> {
 
 type ToSqlResult = std::result::Result<IsNull, Box<dyn std::error::Error + Sync + Send>>;
 
+/// The statement text that tests record, by schema. Bind values are not kept.
+static RECORDED: Mutex<BTreeMap<String, Vec<String>>> = Mutex::new(BTreeMap::new());
+
+/// Starts to record the statements that run on `schema`.
+pub(crate) fn record_statements(schema: &str) {
+    if let Ok(mut recorded) = RECORDED.lock() {
+        recorded.insert(schema.to_owned(), Vec::new());
+    }
+}
+
+/// The statements recorded on `schema`. Recording stops.
+pub(crate) fn take_statements(schema: &str) -> Vec<String> {
+    let mut recorded = RECORDED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    recorded.remove(schema).unwrap_or_default()
+}
+
 /// A transaction bound to one workspace schema. Statements write each table
 /// as `@.name`, which becomes `"schema".name`.
 pub(crate) struct Conn<'a, 'c> {
@@ -194,6 +215,11 @@ impl<'a, 'c> Conn<'a, 'c> {
         run: impl FnOnce(&mut Tx<'c>, &str, Params<'_>) -> std::result::Result<R, postgres::Error>,
     ) -> std::result::Result<R, postgres::Error> {
         let sql = self.sql(sql);
+        if let Ok(mut recorded) = RECORDED.lock()
+            && let Some(log) = recorded.get_mut(self.schema)
+        {
+            log.push(sql.clone());
+        }
         let hidden: Vec<Hidden<'_>> = params.iter().map(|param| Hidden(*param)).collect();
         let params: Vec<&(dyn ToSql + Sync)> = hidden.iter().map(|param| param as _).collect();
         run(&mut *self.tx, &sql, &params)

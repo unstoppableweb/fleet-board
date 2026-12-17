@@ -1754,14 +1754,14 @@ mod graph {
     };
     use crate::harness::TestResult;
 
-    type Res<T> = Result<T, Box<dyn Error>>;
+    pub(super) type Res<T> = Result<T, Box<dyn Error>>;
 
-    async fn board(store: &Arc<dyn Store>, ctx: &WriteCtx, slug: &str) -> Res<BoardId> {
+    pub(super) async fn board(store: &Arc<dyn Store>, ctx: &WriteCtx, slug: &str) -> Res<BoardId> {
         let new = input(json!({ "slug": slug, "name": slug }))?;
         Ok(store.create_board(ctx, new).await?.value.board.id)
     }
 
-    async fn task(
+    pub(super) async fn task(
         store: &Arc<dyn Store>,
         ctx: &WriteCtx,
         board: BoardId,
@@ -1783,7 +1783,7 @@ mod graph {
         if_owner: None,
     };
 
-    fn mark() -> MarkDuplicate {
+    pub(super) fn mark() -> MarkDuplicate {
         MarkDuplicate {
             repoint_deps: false,
             message: None,
@@ -2860,5 +2860,194 @@ mod graph {
             assert!(![blocker.to_string(), s.to_string(), t.to_string()].iter().any(|id| text.contains(id)), "{text}");
             Ok::<_, Box<dyn Error>>(())
         })
+    }
+}
+
+/// The statements that the store runs, as the test hooks record them.
+mod statements {
+    use std::{future::Future, time::Duration};
+
+    use board_core::{
+        ItemId, PageRequest, RepointReason,
+        input::{MarkDuplicate, Precondition},
+    };
+    use board_store::{Store, WriteCtx};
+    use board_store_postgres::{conformance_store, store_tests};
+    use serde_json::json;
+
+    use super::{
+        fixtures::{agent, input},
+        graph::{Res, board, mark, task},
+        items::{runtime, workspace},
+    };
+    use crate::harness::TestResult;
+
+    /// Runs `case` under a limit, so that a failing case never hangs.
+    async fn within<T>(case: impl Future<Output = Res<T>>) -> Res<T> {
+        let limit = Duration::from_secs(12);
+        tokio::time::timeout(limit, case)
+            .await
+            .map_err(|_| Box::<dyn std::error::Error>::from("the case took over 12 s"))?
+    }
+
+    /// Both activity statements, the first page and the continuation inside
+    /// the unowned group, order by the expressions and the null order of
+    /// the `items_board_kind_activity` index. The planner can then read the
+    /// index in order, with no sort.
+    #[test]
+    fn activity_statements_use_the_index_order() -> TestResult {
+        let workspace = workspace()?;
+        let schema = workspace.schema.clone();
+        let store = conformance_store(&workspace.runtime_config(), &schema, None)?;
+        let statements = runtime()?.block_on(within(async {
+            let ctx = agent(&store, "activity-order", 81).await?;
+            let board = board(&store, &ctx, "activity-order").await?;
+            for n in 0..4 {
+                task(&store, &ctx, board, &format!("unowned {n}")).await?;
+            }
+            store_tests::record_statements(&schema);
+            let query: board_core::ItemQuery =
+                input(json!({ "board": board, "kind": "task", "sort": "activity" }))?;
+            let first = PageRequest {
+                limit: 2,
+                after: None,
+            };
+            let after = store.list_items(query.clone(), first).await?.next;
+            assert!(after.is_some(), "the first page has no continuation");
+            store
+                .list_items(query, PageRequest { limit: 2, after })
+                .await?;
+            Ok(store_tests::take_statements(&schema))
+        }))?;
+        let order = "ORDER BY (items.owner_active_at IS NULL) NULLS FIRST,\
+            COALESCE(items.owner_active_at,9223372036854775807) NULLS FIRST,items.id";
+        let lists: Vec<_> = statements
+            .iter()
+            .filter(|s| s.contains(".items items"))
+            .collect();
+        assert_eq!(lists.len(), 2, "{statements:?}");
+        assert!(lists.iter().all(|s| s.contains(order)), "{lists:?}");
+        assert!(lists[1].contains(")>($"), "{lists:?}");
+        Ok(())
+    }
+
+    async fn depending_on(
+        (store, ctx, board): (&std::sync::Arc<dyn Store>, &WriteCtx, board_core::BoardId),
+        title: &str,
+        dependencies: &[ItemId],
+    ) -> Res<ItemId> {
+        let new = input(json!({
+            "board": board, "kind": "task", "title": title, "creator_level": "none",
+            "dependencies": dependencies,
+        }))?;
+        Ok(store.create_item(ctx, new, None).await?.value.item.id)
+    }
+
+    /// A repoint of 64 dependents asks for the canonical's closure with one
+    /// statement, not one for each dependent. The dependent that is in the
+    /// closure stays on the duplicate.
+    #[test]
+    fn duplicate_repoint_reads_the_closure_in_one_statement() -> TestResult {
+        let workspace = workspace()?;
+        let schema = workspace.schema.clone();
+        let store = conformance_store(&workspace.runtime_config(), &schema, None)?;
+        let (marked, leaf, statements) = runtime()?.block_on(within(async {
+            let ctx = agent(&store, "repoint-count", 82).await?;
+            let at = (&store, &ctx, board(&store, &ctx, "repoint-count").await?);
+            let mut leaves = Vec::new();
+            for n in 0..64 {
+                leaves.push(depending_on(at, &format!("leaf {n}"), &[]).await?);
+            }
+            let mut middles = Vec::new();
+            for group in leaves.chunks(8) {
+                middles.push(depending_on(at, "middle", group).await?);
+            }
+            let canonical = depending_on(at, "canonical", &middles).await?;
+            let duplicate = depending_on(at, "duplicate", &[]).await?;
+            for n in 0..63 {
+                depending_on(at, &format!("dependent {n}"), &[duplicate]).await?;
+            }
+            // This leaf of the closure depends on the duplicate too.
+            let patch = input(json!({ "add_dependencies": [duplicate] }))?;
+            store
+                .update_item(&ctx, leaves[63], patch, Precondition::default())
+                .await?;
+            store_tests::record_statements(&schema);
+            let options = MarkDuplicate {
+                repoint_deps: true,
+                ..mark()
+            };
+            let marked = store
+                .mark_duplicate(&ctx, duplicate, canonical, options)
+                .await?;
+            Ok((
+                marked.value,
+                leaves[63],
+                store_tests::take_statements(&schema),
+            ))
+        }))?;
+        assert_eq!(marked.repointed.len(), 63, "{:?}", marked.repointed);
+        let skipped: Vec<_> = marked
+            .not_repointed
+            .iter()
+            .map(|n| (n.item.id, n.reason))
+            .collect();
+        assert_eq!(skipped, [(leaf, RepointReason::Cycle)]);
+        let closure = statements
+            .iter()
+            .filter(|s| s.contains("WITH RECURSIVE reachable"))
+            .count();
+        assert_eq!(closure, 1, "closure statements");
+        Ok(())
+    }
+
+    /// A dependent that already depends on the canonical only loses its edge
+    /// to the duplicate: the repoint does not walk the canonical's graph.
+    #[test]
+    fn redundant_repoint_does_not_walk_the_closure() -> TestResult {
+        let workspace = workspace()?;
+        let schema = workspace.schema.clone();
+        let store = conformance_store(&workspace.runtime_config(), &schema, None)?;
+        let (marked, dependencies, statements) = runtime()?.block_on(within(async {
+            let ctx = agent(&store, "repoint-redundant", 83).await?;
+            let at = (
+                &store,
+                &ctx,
+                board(&store, &ctx, "repoint-redundant").await?,
+            );
+            let mut middles = Vec::new();
+            for n in 0..3 {
+                let left = depending_on(at, &format!("left {n}"), &[]).await?;
+                let right = depending_on(at, &format!("right {n}"), &[]).await?;
+                middles.push(depending_on(at, "middle", &[left, right]).await?);
+            }
+            let canonical = depending_on(at, "canonical", &middles).await?;
+            let duplicate = depending_on(at, "duplicate", &[]).await?;
+            let dependent = depending_on(at, "dependent", &[duplicate, canonical]).await?;
+            store_tests::record_statements(&schema);
+            let options = MarkDuplicate {
+                repoint_deps: true,
+                ..mark()
+            };
+            let marked = store
+                .mark_duplicate(&ctx, duplicate, canonical, options)
+                .await?;
+            let statements = store_tests::take_statements(&schema);
+            let detail = store.get_item(dependent).await?.value;
+            let dependencies: Vec<_> = detail
+                .dependencies
+                .iter()
+                .map(|d| ItemId::from(d.id))
+                .collect();
+            Ok((marked.value, (dependencies, canonical), statements))
+        }))?;
+        assert!(marked.repointed.is_empty() && marked.not_repointed.is_empty());
+        assert_eq!(dependencies.0, [dependencies.1]);
+        let closure = statements
+            .iter()
+            .filter(|s| s.contains("WITH RECURSIVE reachable"))
+            .count();
+        assert_eq!(closure, 0, "closure statements");
+        Ok(())
     }
 }
