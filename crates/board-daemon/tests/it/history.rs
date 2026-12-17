@@ -79,6 +79,10 @@ async fn activity_filters_require_identity_and_bounded_lists() -> TestResult {
         json!({"all_boards":true,"boards":vec!["history"; 201]}),
         json!({"all_boards":true,"projects":[]}),
         json!({"all_boards":true,"projects":vec!["history#1"; 51]}),
+        json!({"board":"missing","limit":501}),
+        json!({"board":"missing","boards":vec!["history"; 201]}),
+        json!({"board":"missing","projects":vec!["history#1"; 51]}),
+        json!({"all_boards":true,"source":"missing","limit":0}),
         json!({"all_boards":true,"board":"history"}),
         json!({"all_boards":false}),
     ] {

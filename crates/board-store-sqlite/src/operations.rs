@@ -7175,8 +7175,33 @@ impl Store for SqliteStore {
         page: PageRequest,
     ) -> Result<Page<Event>> {
         let scans = Arc::clone(&self.scan_continuations);
-        self.read_budgeted(move |conn, timeline, deadline| {
-            queries::activity(conn, timeline, query, &page, None, deadline, &scans)
+        self.read(move |conn, timeline| {
+            queries::activity(conn, timeline, query, &page, None, &scans)
+        })
+        .await
+    }
+    async fn activity_source_for_member(
+        &self,
+        lookup: board_core::AgentLookup,
+        viewer: AgentId,
+    ) -> Result<AgentId> {
+        self.read_budgeted(move |conn, _, _| {
+            let (column, value) = match lookup {
+                board_core::AgentLookup::Id(id) => ("id", id.to_string()),
+                board_core::AgentLookup::Name(name) => ("name", name.as_str().to_owned()),
+            };
+            let shared = shares_a_board_sql("agents.id");
+            let viewer = viewer.to_string();
+            let id: String = conn
+                .query_row(
+                    &format!("SELECT id FROM agents WHERE {column}=? AND (id=? OR {shared})"),
+                    [value, viewer.clone(), viewer],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(db::error)?
+                .ok_or(StoreError::NotFound { what: "agent" })?;
+            id.parse().map_err(db::invalid)
         })
         .await
     }
@@ -7188,7 +7213,14 @@ impl Store for SqliteStore {
     ) -> Result<Page<Event>> {
         let scans = Arc::clone(&self.scan_continuations);
         self.read_budgeted(move |conn, timeline, deadline| {
-            queries::activity(conn, timeline, query, &page, Some(member), deadline, &scans)
+            queries::activity(
+                conn,
+                timeline,
+                query,
+                &page,
+                Some((member, deadline)),
+                &scans,
+            )
         })
         .await
     }

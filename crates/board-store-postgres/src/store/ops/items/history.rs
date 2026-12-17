@@ -422,6 +422,7 @@ pub(in crate::store) fn history(
 }
 
 /// The event kinds and change filters of an activity query.
+#[derive(Default)]
 struct Filters {
     after: Option<u64>,
     since_seq: u64,
@@ -570,9 +571,13 @@ pub(in crate::store) fn activity(
             extra.push(filter);
         }
     }
+    let hosted_all = member.filter(|_| query.scope == ActivityScope::AllBoards);
+    let cursor = match hosted_all {
+        Some(viewer) => activity_head(c, store, viewer)?,
+        None => head(c, store)?,
+    };
     // Groups that match no event kind and no change filter read nothing.
     if !query.kinds.is_empty() && kinds.is_empty() && extra.is_empty() {
-        let cursor = head(c, store)?;
         return Ok(Page {
             items: Vec::new(),
             next: None,
@@ -580,7 +585,6 @@ pub(in crate::store) fn activity(
         });
     }
     let kinds: Vec<String> = kinds.into_iter().map(str::to_owned).collect();
-    let cursor = head(c, store)?;
     let read = |c: &mut Conn<'_, '_>, bound: Option<u64>| {
         let filters = Filters {
             after: bound.or(after),
@@ -597,6 +601,14 @@ pub(in crate::store) fn activity(
     };
     let owned = request.clone();
     let finish: Finish = Arc::new(move |found: Vec<Event>, stopped: Option<u64>| {
+        let stopped = if hosted_all.is_some() && stopped.is_some() {
+            let last = found.last().ok_or_else(|| {
+                StoreError::QueryBudget("activity read reached its deadline".into())
+            })?;
+            Some(last.seq.0)
+        } else {
+            stopped
+        };
         let mut found = page(found, &owned, cursor, |e: &Event| e.seq.0)?;
         let position = stopped.map(|at| encode(&at)).transpose()?.map(PageToken);
         if let Some(position) = found.next.take().or(position) {
@@ -605,6 +617,31 @@ pub(in crate::store) fn activity(
         Ok(found)
     });
     scanned(c, (scan.as_ref(), request.limit), read, &finish)
+}
+
+fn activity_head(c: &mut Conn<'_, '_>, store_id: StoreId, viewer: AgentId) -> Result<Cursor> {
+    let mut grants = super::relations::Grants::new(viewer);
+    let mut filters = Filters::default();
+    loop {
+        let query = activity_query(&ActivityScope::AllBoards, &filters, Some(viewer), 31)?;
+        let batch = events(c, &query)?;
+        let boards: Vec<_> = batch.iter().flat_map(Event::board_scope).collect();
+        grants.load(c, &boards)?;
+        let count = batch.len();
+        for candidate in batch {
+            if grants.all(c, &candidate.board_scope())? {
+                return Ok(Cursor {
+                    store_id,
+                    seq: candidate.seq,
+                    tag: candidate.tag,
+                });
+            }
+            filters.after = Some(candidate.seq.0);
+        }
+        if count < 32 {
+            return Ok(Cursor::start(store_id));
+        }
+    }
 }
 
 /// The statement of one activity batch.

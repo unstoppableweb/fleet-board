@@ -839,6 +839,26 @@ pub async fn activity_paging_filters_and_scope_contract(store: Arc<dyn Store>) -
         .activity_for_member(across.clone(), PageRequest::first(), member)
         .await?;
     assert_eq!(visible.items, all);
+    assert_eq!(visible.cursor.seq, all[0].seq);
+    assert_eq!(visible.cursor.tag, all[0].tag);
+    let source = board_core::AgentLookup::Id(member);
+    assert_eq!(
+        store.activity_source_for_member(source, member).await?,
+        member
+    );
+    let reader = context(store.as_ref(), 61)
+        .await?
+        .actor
+        .id()
+        .ok_or(StoreError::Unauthorized)?;
+    let named =
+        board_core::AgentLookup::Name(board_core::AgentName::parse("activity-role-member")?);
+    assert_eq!(
+        store
+            .activity_source_for_member(named.clone(), reader)
+            .await?,
+        member
+    );
     let mut selected = across.clone();
     selected.filters.source = Some(member);
     selected.filters.boards = Some(vec![board.board.id]);
@@ -890,10 +910,29 @@ pub async fn activity_paging_filters_and_scope_contract(store: Arc<dyn Store>) -
         .await?;
     assert!(page.next.is_some());
     store.leave_board(&role_member, board.board.id).await?;
+    assert!(matches!(
+        store.activity_source_for_member(named, reader).await,
+        Err(StoreError::NotFound { what: "agent" })
+    ));
     let after_leave = store
         .activity_for_member(across, page_request(1, page.next), member)
         .await?;
     assert_eq!(after_leave.items.len(), 0);
+    assert_eq!(after_leave.next, None);
+    let empty = store
+        .activity_for_member(
+            query(ActivityScope::AllBoards, Vec::new(), None),
+            page_request(1, None),
+            member,
+        )
+        .await?;
+    assert_eq!(empty.items.len(), 0);
+    assert_eq!(empty.next, None);
+    assert_eq!(
+        empty.cursor,
+        Cursor::start(store.store_id()),
+        "excluded events do not advance the empty activity feed"
+    );
 
     let comments = store
         .activity(

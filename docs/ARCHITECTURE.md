@@ -3689,11 +3689,15 @@ one match is sufficient.
   The daemon checks list sizes before it removes duplicates. An empty
   or oversized list returns `invalid_request`.
 
-Each page checks current grants. Missing and unavailable references
-return `not_found`. An activity continuation belongs to the viewer,
+Each page checks current grants. For hosted `all_boards` reads, the
+cursor marks the newest readable event in the combined board feed,
+or the start of the log if the feed is empty. The daemon checks page
+and list bounds before it resolves references. Missing and unavailable
+references return `not_found`. An activity continuation belongs to the viewer,
 read mode, timeline, scope and filters. A mismatch returns
 `snapshot_required`. A sparse filter can return a short page within the
-read deadline. Continue with `next` as `after` until `next` is absent.
+hosted read deadline. Local activity reads have no page deadline.
+Continue with `next` as `after` until `next` is absent.
 SQLite migration `0047` and PostgreSQL migration `0007` add the
 `events_actor` index on `events(actor, seq)` for reads by source.
 

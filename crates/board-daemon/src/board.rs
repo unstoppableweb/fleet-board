@@ -772,11 +772,6 @@ impl Board {
         params: &rpc::ActivityParams,
         actor: &ActorRef,
     ) -> Result<board_core::ActivityFilters, ApiError> {
-        board_core::ActivityFilters::validate_counts(
-            params.boards.as_ref().map(Vec::len),
-            params.projects.as_ref().map(Vec::len),
-        )
-        .map_err(|error| ApiError::invalid_request(error.to_string()))?;
         let member = self.hosted_read_member(actor);
         let mut filters = board_core::ActivityFilters {
             viewer: actor.id(),
@@ -784,24 +779,11 @@ impl Board {
         };
         if let Some(source) = &params.source {
             let lookup = activity_source(source, filters.viewer)?;
-            let id = self
-                .store
-                .get_agent(&lookup)
-                .await
-                .map_err(|error| map_read_error(member, error, "agent"))?
-                .id;
-            if let Some(viewer) = member
-                && id != viewer
-                && !self
-                    .store
-                    .agents_sharing_a_board(viewer, &[id])
-                    .await
-                    .map_err(map_store_error)?
-                    .contains(&id)
-            {
-                return Err(ApiError::not_found("agent not found"));
-            }
-            filters.source = Some(id);
+            let id = match member {
+                Some(viewer) => self.store.activity_source_for_member(lookup, viewer).await,
+                None => self.store.get_agent(&lookup).await.map(|agent| agent.id),
+            };
+            filters.source = Some(id.map_err(|error| map_read_error(member, error, "agent"))?);
         }
         if let Some(boards) = &params.boards {
             let mut ids = Vec::with_capacity(boards.len());
@@ -4498,7 +4480,7 @@ impl Board {
                 };
                 self.event_page(events, member.is_some())
             }
-            RequestBody::Activity(params) => {
+            RequestBody::Activity(mut params) => {
                 if !self.store.supports_activity_filters()
                     && (params.all_boards.is_some()
                         || params.source.is_some()
@@ -4507,6 +4489,12 @@ impl Board {
                 {
                     return Err(ApiError::unsupported("activity filters are unavailable"));
                 }
+                let page = page_request(params.limit, params.after.take())?;
+                board_core::ActivityFilters::validate_counts(
+                    params.boards.as_ref().map(Vec::len),
+                    params.projects.as_ref().map(Vec::len),
+                )
+                .map_err(|error| ApiError::invalid_request(error.to_string()))?;
                 let member = self.hosted_read_member(&ctx.actor);
                 let scope = match (
                     params.all_boards.unwrap_or(false),
@@ -4531,7 +4519,6 @@ impl Board {
                     }
                 };
                 let filters = self.activity_filters(&params, &ctx.actor).await?;
-                let page = page_request(params.limit, params.after)?;
                 let query = ActivityQuery {
                     scope,
                     kinds: params.kinds.unwrap_or_default(),

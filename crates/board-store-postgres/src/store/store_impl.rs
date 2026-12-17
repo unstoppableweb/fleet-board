@@ -534,9 +534,17 @@ impl Store for PgStore {
     #[rustfmt::skip]    async fn item_history_for_member(&self, item: ItemId, since: Option<ActivitySince>, page: PageRequest, newest_first: bool, member: AgentId) -> Result<Page<Event>> { self.scanned(member, move |c, store, scan| items::history(c, store, (item, since, newest_first, Some(scan)), &page)).await }
     async fn activity(&self, query: ActivityQuery, page: PageRequest) -> Result<Page<Event>> {
         let scans = Arc::clone(&self.scans);
+        self.read(move |conn, store| items::activity(conn, store, (query, None, scans), &page))
+            .await
+    }
+    async fn activity_source_for_member(
+        &self,
+        lookup: AgentLookup,
+        viewer: AgentId,
+    ) -> Result<AgentId> {
         let budget = Duration::from_millis(board_core::limits::QUERY_PAGE_BUDGET_MS);
-        self.lease(Some(budget), move |conn, store| {
-            items::activity(conn, store, (query, None, scans), &page)
+        self.lease(Some(budget), move |conn, _| {
+            members::activity_source(conn, &lookup, viewer)
         })
         .await
     }

@@ -2353,6 +2353,25 @@ async fn hosted_activity_filters_follow_membership() -> TestResult {
             assert!(items.iter().all(|event| event["item"] != own_id));
         }
     }
+    let (status, before) = read(json!({"all_boards":true})).await?;
+    assert_eq!(status, StatusCode::OK);
+    let cursor = before["result"]["cursor"]
+        .as_str()
+        .ok_or("activity cursor")?;
+    harness
+        .fixture_ok(
+            None,
+            json!({"method":"create_item","params":{
+                "board":"hidden","kind":"task","title":"Task"
+            }}),
+        )
+        .await?;
+    let (status, after) = read(json!({"all_boards":true})).await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        after["result"]["cursor"], cursor,
+        "activity cursor follows readable events only"
+    );
     for (field, first, second) in [
         ("boards", json!(["hidden"]), json!(["missing"])),
         ("projects", json!(["hidden#1"]), json!(["missing#1"])),
@@ -2373,8 +2392,10 @@ async fn hosted_activity_filters_follow_membership() -> TestResult {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hosted_activity_cursor_requires_same_viewer_scope_and_filters() -> TestResult {
+    use board_store_sqlite::test_support::{set_query_budget, set_query_probe};
+
     let harness = Harness::start_gated(None, None, "127.0.0.1:0", McpMode::Off, None, true).await?;
-    let reader = event_test_boards(&harness, &["granted"]).await?;
+    let reader = event_test_boards(&harness, &["granted", "hidden"]).await?;
     event_test_write(&harness, "granted").await?;
     event_test_write(&harness, "granted").await?;
     let (status, first) = harness
@@ -2406,6 +2427,56 @@ async fn hosted_activity_cursor_requires_same_viewer_scope_and_filters() -> Test
             .await?;
         assert_eq!(reply["error"]["code"], "snapshot_required");
     }
+    let since = event_test_write(&harness, "granted").await?;
+    event_test_write(&harness, "hidden").await?;
+    let hidden = i64::try_from(harness.board.store().head().await?.seq.0)?;
+    copy_event(&harness, hidden, 2048)?;
+    set_query_budget(&harness.sqlite, Duration::from_millis(100));
+    set_query_probe(&harness.sqlite, Some(deadline_stop_probe()));
+    let (status, page) = harness
+        .rpc_as(
+            true,
+            Some(&reader),
+            json!({"method":"activity","params":{"all_boards":true,"since":since,"limit":1}}),
+        )
+        .await?;
+    set_query_probe(&harness.sqlite, None);
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(page["result"]["items"], json!([]));
+    assert!(
+        page["result"]["next"].is_null(),
+        "excluded rows do not create an activity continuation"
+    );
+    harness.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_activity_source_uses_one_budget() -> TestResult {
+    use board_store_sqlite::test_support::{hold_query_permits, set_query_budget};
+
+    let harness = Harness::start_gated(None, None, "127.0.0.1:0", McpMode::Off, None, true).await?;
+    let reader = event_test_boards(&harness, &["granted", "hidden"]).await?;
+    let (peer, _) = harness.fixture_agent("activity-peer").await?;
+    harness
+        .fixture_membership("add_member", "hidden", &peer)
+        .await?;
+    set_query_budget(&harness.sqlite, Duration::from_millis(50));
+    let held = hold_query_permits(&harness.sqlite).await?;
+    for source in ["activity-peer", "missing-peer"] {
+        let (_, reply) = harness
+            .rpc_as(
+                true,
+                Some(&reader),
+                json!({"method":"activity","params":{"all_boards":true,"source":source}}),
+            )
+            .await?;
+        assert_eq!(
+            reply["error"]["code"], "unavailable",
+            "source resolution uses the same budget for both references"
+        );
+        assert_eq!(reply["error"]["details"]["reason"], "query_busy");
+    }
+    drop(held);
     harness.finish().await
 }
 

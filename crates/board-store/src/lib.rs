@@ -2317,6 +2317,16 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         page: PageRequest,
     ) -> Result<Page<Event>, StoreError>;
 
+    /// Resolves the viewer or a source on a shared board in one budgeted read.
+    async fn activity_source_for_member(
+        &self,
+        lookup: AgentLookup,
+        viewer: AgentId,
+    ) -> Result<AgentId, StoreError> {
+        let _ = (lookup, viewer);
+        Err(hosted_read_unavailable())
+    }
+
     /// Reads activity for a member, filtering before pagination.
     async fn activity_for_member(
         &self,
