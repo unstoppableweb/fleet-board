@@ -15599,6 +15599,58 @@ async fn favorite_changes_roll_back_and_deletes_notify_each_recipient_once() -> 
     Ok(())
 }
 
+#[tokio::test]
+async fn hidden_favorite_delete_notifies_only_current_members() -> TestResult {
+    use board_core::{AgentLookup, InboxEventBody, ItemRef};
+
+    let ScopedReadFixture { dir, store, admin } = ScopedReadFixture::new().await?;
+    let board = scoped_fixture_board(&store, &admin, "hidden-favorite-delete").await?;
+    let reader = WriteCtx {
+        actor: fixture_actor(&store, "former-reader", 25, 11).await?,
+        ..admin.clone()
+    };
+    let reader_id = reader.actor.id().ok_or("reader")?;
+    store
+        .add_member(&admin, board, AgentLookup::Id(reader_id), None)
+        .await?;
+    let item = store
+        .create_item(&admin, task_input(board, "Hidden")?, None)
+        .await?
+        .value
+        .item
+        .id;
+    store.set_admin_grants_only(true);
+    run(
+        reader_id,
+        "favorite",
+        board_store::write_scope::Target::Item(ItemRef::Id(item), None),
+        store.favorite(&reader, ItemRef::Id(item)),
+    )
+    .await?;
+    let before = store.inbox_head(reader_id).await?;
+    store
+        .remove_member(&admin, board, AgentLookup::Id(reader_id), false)
+        .await?;
+    store
+        .delete_item(&admin, item, false, false, Precondition::default())
+        .await?;
+    let events = store.inbox_after(reader_id, &before, 10).await?;
+    assert!(!events
+        .iter()
+        .any(|event| event.body == InboxEventBody::FavoritesChanged {}));
+    let page = store
+        .list_favorites(reader_id, true, Some(item), None)
+        .await?;
+    assert_eq!(page.items.len(), 0);
+    let rows: i64 = Connection::open(dir.path().join("board.db"))?.query_row(
+        "SELECT count(*) FROM favorites WHERE item=?",
+        [item.to_string()],
+        |row| row.get(0),
+    )?;
+    assert_eq!(rows, 0);
+    Ok(())
+}
+
 fn runbook_46_to_45() -> Result<String, Box<dyn std::error::Error>> {
     runbook_step("  -- 46 → 45: remove item_waits and card.waits when single-wait compatible.")
 }
