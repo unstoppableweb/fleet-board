@@ -30,6 +30,7 @@ export function previewTabs(props: PreviewProps, focus: () => void) {
   const [tabs, setTabs] = createSignal<PreviewTab[]>([]);
   const [selected, setSelected] = createSignal<PreviewTab | undefined>(undefined, { equals: false });
   const [link, setLink] = createSignal<string>();
+  const [retry, setRetry] = createSignal<() => void>();
   const live = createMemo(() => {
     track();
     return props.blocked() || controller.reloading ? undefined : files.all;
@@ -110,6 +111,7 @@ export function previewTabs(props: PreviewProps, focus: () => void) {
         if (!current || files.has(id)) return;
         const tab = tabs().find(entry => entry.id === id);
         if (tab && result === "missing") remove(tab, false);
+        else if (selected()?.id === id) setRetry(() => () => check(id));
         if (link() !== id) return;
         setLink(undefined);
         const previous = selected();
@@ -118,6 +120,7 @@ export function previewTabs(props: PreviewProps, focus: () => void) {
       });
     }
     createEffect(() => {
+      onCleanup(() => setRetry(undefined));
       const id = link() ?? selected()?.id;
       if (id) check(id);
       for (const tab of tabs()) check(tab.id);
@@ -128,5 +131,5 @@ export function previewTabs(props: PreviewProps, focus: () => void) {
     const file = id && live()?.find(entry => entry.id === id);
     if (file) select(add(file), !!document.activeElement?.closest(".preview"));
   });
-  return { tabs, selected, active, select, remove, link };
+  return { tabs, selected, active, retry, select, remove, link };
 }

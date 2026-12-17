@@ -219,7 +219,7 @@ export default function AttachmentPreview(props: PreviewProps): JSX.Element {
     strip.querySelector<HTMLElement>('[aria-selected="true"]')?.focus({ preventScroll: true });
     reveal();
   };
-  const { tabs, selected, active, select, remove, link } = previewTabs(props, focus);
+  const { tabs, selected, active, retry, select, remove, link } = previewTabs(props, focus);
 
   function edges(): void {
     strip.classList.toggle("before", strip.scrollLeft > 0);
@@ -348,7 +348,14 @@ export default function AttachmentPreview(props: PreviewProps): JSX.Element {
             <IconButton size="sm" label="Close all tabs" icon={CloseIcon} shortcut="Escape" testid="preview-close" onClick={() => props.close(true)} />
           </div>
         </header>
-        <Show when={active()} keyed fallback={<div id={body} role="status">Loading preview…</div>}>
+        <Show when={active()} keyed fallback={
+          <div id={body} class="preview-body preview-empty" role="status">
+            <Show when={retry()} fallback="Loading preview…">
+              <p>Could not load the preview.</p>
+              <Button variant="primary" onClick={() => { retry()?.(); focus(); }}>Retry</Button>
+            </Show>
+          </div>
+        }>
           {attachment => <Body env={props.env} attachment={attachment} tab={selected()!} id={body} />}
         </Show>
       </section>
