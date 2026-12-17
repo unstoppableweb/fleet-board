@@ -36,6 +36,7 @@ export function previewTabs(props: PreviewProps, focus: () => void) {
     return props.blocked() || controller.reloading ? undefined : files.all;
   });
   const active = createMemo(() => {
+    if (link() && retry()) return;
     const tab = selected();
     return tab && live()?.find(entry => entry.id === tab.id);
   });
@@ -109,9 +110,10 @@ export function previewTabs(props: PreviewProps, focus: () => void) {
       void controller.fetchAttachment(id).then(result => {
         pending.delete(id);
         if (!current || files.has(id)) return;
+        if (result === false && (link() ?? selected()?.id) === id) setRetry(() => () => check(id));
+        if (result !== "missing") return;
         const tab = tabs().find(entry => entry.id === id);
-        if (tab && result === "missing") remove(tab, false);
-        else if (selected()?.id === id) setRetry(() => () => check(id));
+        if (tab) remove(tab, false);
         if (link() !== id) return;
         setLink(undefined);
         const previous = selected();

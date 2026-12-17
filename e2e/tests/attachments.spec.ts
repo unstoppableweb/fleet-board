@@ -197,8 +197,25 @@ test("the preview renders files in tabs, caps large files and reopens from a cop
   await expect(page).toHaveURL(waiting);
 
   const saved = `${boardUrl(state, board)}/i/1/a/`;
+  let failLookup = true;
+  await page.route("**/api/v1/rpc", (route) => {
+    const request = route.request().postDataJSON();
+    if (request.method === "list_attachments") {
+      request.params.limit = 1;
+      return route.continue({ postData: JSON.stringify(request) });
+    }
+    if (failLookup && request.method === "get_attachment" && request.params.attachment === notes.attachment.id) {
+      failLookup = false;
+      return route.abort();
+    }
+    return route.fallback();
+  });
   await page.goto(saved + notes.attachment.id);
+  await expect(dialog).toContainText("Could not load the preview.");
+  await expect(page).toHaveURL(saved + notes.attachment.id);
+  await dialog.getByRole("button", { name: "Retry" }).click();
   await expect(title).toHaveText("notes.txt");
+  await expect(page).toHaveURL(saved + notes.attachment.id);
   const slug = `${board}-renamed`;
   await rpc(state, "update_board", { board, slug });
   await expect(page).toHaveURL(`${boardUrl(state, slug)}/i/1/a/${notes.attachment.id}`);
