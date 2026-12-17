@@ -2237,12 +2237,6 @@ async fn item_searches_use_their_lookup_indexes() -> TestResult {
             "items_owner_board_number",
         ),
         (
-            "waiting_on",
-            "SELECT i.card FROM items AS i INDEXED BY items_waiting_on
-             WHERE i.waiting_on=?1 ORDER BY i.board_id,i.number LIMIT ?2",
-            "items_waiting_on",
-        ),
-        (
             "category",
             "SELECT i.card FROM statuses AS s INDEXED BY statuses_category
              CROSS JOIN items AS i INDEXED BY items_column ON i.status_id=s.id
@@ -2352,6 +2346,28 @@ async fn item_searches_use_their_lookup_indexes() -> TestResult {
     };
     let board = scoped_fixture_board(&store, &admin, "title-visible").await?;
     scoped_fixture_board(&store, &admin, "title-private").await?;
+    let waiting = board_store::FindItemsQuery::from_search(board_store::ItemSearch {
+        waiting_on: Some(member),
+        ..Default::default()
+    });
+    for after in [None, Some((board, 1))] {
+        let plan = test_support::find_rank_plan(&connection, &waiting, None, after)?;
+        let range = if after.is_some() {
+            "(agent_id=? AND (board_id,item_number)>(?,?))"
+        } else {
+            "(agent_id=?)"
+        };
+        assert!(
+            plan.iter().any(|step| step.starts_with("SEARCH w ")
+                && step.contains("item_waits_active_agent_rank")
+                && step.contains(range)),
+            "{plan:?}"
+        );
+        assert!(
+            !plan.iter().any(|step| step.contains("TEMP B-TREE")),
+            "{plan:?}"
+        );
+    }
     for granted in [false, true] {
         if granted {
             store
@@ -2370,6 +2386,96 @@ async fn item_searches_use_their_lookup_indexes() -> TestResult {
             "{plan:?}"
         );
     }
+    let mut task = task_input(board, "Fresh wait")?;
+    task.owner = admin.actor.id();
+    task.pull_requests
+        .push(board_core::PullRequestRef::parse("wait/repo#1")?);
+    let item = store.create_item(&admin, task, None).await?.value.item;
+    store
+        .set_waiting(
+            &admin,
+            item.id,
+            board_core::SetWaiting {
+                agent: member,
+                question: board_core::WaitingQuestion::parse("Ready?")?,
+                questions: None,
+            },
+            Precondition::default(),
+        )
+        .await?;
+    let mut stale = waiting.clone();
+    stale.active_before = Some(Timestamp(admin.now.0 + 1));
+    let page = store
+        .find_items(stale.clone(), PageRequest::first())
+        .await?;
+    assert_eq!(page.items.len(), 1);
+    assert_eq!(page.items[0].id, item.id);
+    stale.active_before = Some(admin.now);
+    assert_eq!(
+        store
+            .find_items(stale.clone(), PageRequest::first())
+            .await?
+            .items,
+        []
+    );
+    let plan = test_support::find_rank_plan(&connection, &stale, None, None)?;
+    assert!(
+        plan.iter().any(|step| step.starts_with("SEARCH i ")
+            && step.contains("items_activity")
+            && step.contains("<?")),
+        "stale rank search must seek the activity cutoff: {plan:?}"
+    );
+    assert!(
+        plan.iter()
+            .any(|step| step.contains("item_waits_active_item")),
+        "stale rank search must check the recipient by item: {plan:?}"
+    );
+    let mut exact = waiting.clone();
+    exact.selector = Some(board_store::FindItemsSelector::PullRequest(
+        board_core::PullRequestRef::parse("wait/repo#99")?,
+    ));
+    let mut repo = waiting.clone();
+    repo.selector = Some(board_store::FindItemsSelector::Repo(
+        board_core::RepoRef::parse("wait/missing")?,
+    ));
+    stale.selector = Some(board_store::FindItemsSelector::Repo(
+        board_core::RepoRef::parse("wait/repo")?,
+    ));
+    let mut state = waiting.clone();
+    state.owner_state = Some(board_core::AgentState::Active);
+    let mut category = state.clone();
+    category.owner_state = Some(board_core::AgentState::Disabled);
+    category.search.category = Some(StatusCategory::Backlog);
+    let mut field = waiting.clone();
+    field.search.fields.push("scope=missing".parse()?);
+    let mut title = waiting;
+    title.search.title = Some(board_core::TitleQuery::parse("Absent title")?);
+    let since = "item_waits_active_agent_since";
+    let rank = "item_waits_active_agent_rank";
+    let mut failures = Vec::new();
+    for (name, query, index) in [
+        ("exact", exact, "item_pull_requests_ref"),
+        ("repo", repo, "item_pull_requests_repo"),
+        ("repo-cutoff", stale, "items_activity"),
+        ("state", state, since),
+        ("state-category", category, since),
+        ("field", field, since),
+        ("title", title, rank),
+    ] {
+        let plan = test_support::find_rank_plan(&connection, &query, None, None)?;
+        let page = store.find_items(query, PageRequest::first()).await?;
+        let expected_len = usize::from(name == "state");
+        assert_eq!(page.items.len(), expected_len, "{name}");
+        let uses_index = plan.iter().any(|step| {
+            step.starts_with("SEARCH ")
+                && step.contains(index)
+                && (name != "repo-cutoff" || step.contains("<?"))
+        });
+        if !uses_index || plan.iter().any(|step| step.contains(rank)) != (index == rank) {
+            failures.push(format!("{name} expected {index}: {plan:?}"));
+        }
+    }
+    assert_eq!(failures, Vec::<String>::new(), "{}", failures.join("\n"));
     drop(store);
     Ok(())
 }
@@ -22404,6 +22510,33 @@ async fn item_waits_upgrade_preserves_waits_store_id_and_history() -> TestResult
     );
     assert_eq!(upgraded.head().await?, head);
     let writer = ctx(asker, 41);
+    let pages = async |agent, prefer_board, expected: &[board_core::ItemId]| -> TestResult {
+        let mut query = board_store::FindItemsQuery::from_search(board_store::ItemSearch {
+            waiting_on: Some(agent),
+            ..Default::default()
+        });
+        query.prefer_board = prefer_board;
+        let all = upgraded
+            .find_items(query.clone(), PageRequest::first())
+            .await?;
+        assert_eq!(
+            all.items.iter().map(|item| item.id).collect::<Vec<_>>(),
+            expected
+        );
+        let mut after = None;
+        for id in expected {
+            let page = upgraded
+                .find_items(query.clone(), PageRequest { limit: 1, after })
+                .await?;
+            assert_eq!(page.items.len(), 1);
+            assert_eq!(page.items[0].id, *id);
+            after = page.next;
+        }
+        assert!(after.is_none());
+        Ok(())
+    };
+    pages(recipient_id, None, &found_ids).await?;
+    pages(recipient_id, Some(board.id), &found_ids).await?;
     let reader = named_actor(&upgraded, "destination-reader", 79).await?;
     let viewer = reader.id().ok_or("reader")?;
     let dest = upgraded
@@ -22710,6 +22843,7 @@ async fn item_waits_upgrade_preserves_waits_store_id_and_history() -> TestResult
         .reactivate_wait(&admin, task_plain.id, plain, Precondition::default())
         .await?;
     assert_eq!(ranked()?, 2);
+    pages(recipient_id, Some(dest), &[task_plain.id, proj.id]).await?;
     upgraded
         .move_item_board(
             &admin,
@@ -22725,6 +22859,21 @@ async fn item_waits_upgrade_preserves_waits_store_id_and_history() -> TestResult
     assert_eq!(ranked()?, 2);
     let copy = dir.path().join("waits-upgrade-clean.db");
     upgraded.backup(&copy).await?;
+    let other = second.actor.id().ok_or("second recipient")?;
+    upgraded
+        .set_waiting_with_replace(
+            &admin,
+            proj.id,
+            board_core::SetWaiting {
+                agent: other,
+                ..wait_in("Project status", None)?
+            },
+            None,
+            Precondition::default(),
+        )
+        .await?;
+    pages(recipient_id, None, &[proj.id, task_plain.id]).await?;
+    pages(other, None, &[proj.id]).await?;
     upgraded.close().await?;
     run_in_sqlite3_shell(&copy, &favorites_downgrade()?)?;
     assert_wait_refusal(&copy, "ended waits must match the current board", 46)?;

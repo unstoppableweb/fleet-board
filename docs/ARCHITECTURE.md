@@ -806,9 +806,12 @@ again by it (maintainer decision 6).
   `owner`, `subscriber`, `waiting_on` and `category`, together with the
   pull-request selectors (§3 "Pull-request references") and the owner-liveness
   filters (`stale_for_secs`, `owner_state`); every criterion given must hold.
-  `waiting_on` uses `item_waits_active_agent_since` and returns each item
-  once. On SQLite, `find_items` with `sort: "waiting"` requires `waiting_on`
-  and pages by the recipient's active wait start time and item ID.
+  `waiting_on` returns each item once. In rank order SQLite seeks in
+  `item_waits_active_agent_rank` only for `waiting_on` alone or with
+  any combination of title, item kind and preferred board.
+  On SQLite, `find_items` with `sort: "waiting"` requires `waiting_on`
+  and uses `item_waits_active_agent_since` to page by the recipient's
+  active wait start time and item ID.
   The CLI's `task find --mine` is `find_items { owner: <caller> }` without a
   board (N2). Fields are
   indexed by `(key, value)` and links by `(kind, target)`, so each lookup
