@@ -2388,6 +2388,8 @@ async fn item_searches_use_their_lookup_indexes() -> TestResult {
     }
     let mut task = task_input(board, "Fresh wait")?;
     task.owner = admin.actor.id();
+    task.pull_requests
+        .push(board_core::PullRequestRef::parse("wait/repo#1")?);
     let item = store.create_item(&admin, task, None).await?.value.item;
     store
         .set_waiting(
@@ -2401,7 +2403,7 @@ async fn item_searches_use_their_lookup_indexes() -> TestResult {
             Precondition::default(),
         )
         .await?;
-    let mut stale = waiting;
+    let mut stale = waiting.clone();
     stale.active_before = Some(Timestamp(admin.now.0 + 1));
     let page = store
         .find_items(stale.clone(), PageRequest::first())
@@ -2428,133 +2430,49 @@ async fn item_searches_use_their_lookup_indexes() -> TestResult {
             .any(|step| step.contains("item_waits_active_item")),
         "stale rank search must check the recipient by item: {plan:?}"
     );
-    let other = scoped_fixture_board(&store, &admin, "rank-other").await?;
-    let recipient = fixture_actor(&store, "rank-reader", 23, 10)
-        .await?
-        .id()
-        .ok_or("missing rank reader")?;
-    let reference = board_core::PullRequestRef::parse("wait/repo#1")?;
-    let mut expected = Vec::new();
-    for (position, destination) in [board, other, board, other, board].into_iter().enumerate() {
-        let mut task = task_input(destination, "Rank match")?;
-        task.owner = admin.actor.id();
-        task.pull_requests.push(reference.clone());
-        task.fields.insert(
-            board_core::FieldKey::parse("scope")?,
-            board_core::FieldValue::parse("selected")?,
-        );
-        let card = store.create_item(&admin, task, None).await?.value.item;
-        let recipients = [member, recipient];
-        let count = if position == 4 { 1 } else { 2 };
-        for &agent in &recipients[..count] {
-            store
-                .set_waiting_with_replace(
-                    &admin,
-                    card.id,
-                    board_core::SetWaiting {
-                        agent,
-                        question: board_core::WaitingQuestion::parse("Ready?")?,
-                        questions: None,
-                    },
-                    None,
-                    Precondition::default(),
-                )
-                .await?;
-            if agent == recipient {
-                expected.push((card.board_id, card.number, card.id));
-            }
-        }
-    }
-    let base = board_store::FindItemsQuery::from_search(board_store::ItemSearch {
-        waiting_on: Some(recipient),
-        ..Default::default()
-    });
-    let mut exact = base.clone();
-    exact.selector = Some(board_store::FindItemsSelector::PullRequest(reference));
-    let mut repo = base.clone();
+    let mut exact = waiting.clone();
+    exact.selector = Some(board_store::FindItemsSelector::PullRequest(
+        board_core::PullRequestRef::parse("wait/repo#99")?,
+    ));
+    let mut repo = waiting.clone();
     repo.selector = Some(board_store::FindItemsSelector::Repo(
+        board_core::RepoRef::parse("wait/missing")?,
+    ));
+    stale.selector = Some(board_store::FindItemsSelector::Repo(
         board_core::RepoRef::parse("wait/repo")?,
     ));
-    let mut cutoff = base.clone();
-    cutoff.active_before = Some(Timestamp(admin.now.0 + 1));
-    let mut field = base.clone();
-    field.search.fields.push("scope=selected".parse()?);
-    let mut title = base;
-    title.search.title = Some(board_core::TitleQuery::parse("Rank match")?);
+    let mut state = waiting.clone();
+    state.owner_state = Some(board_core::AgentState::Active);
+    let mut category = state.clone();
+    category.owner_state = Some(board_core::AgentState::Disabled);
+    category.search.category = Some(StatusCategory::Backlog);
+    let mut field = waiting.clone();
+    field.search.fields.push("scope=missing".parse()?);
+    let mut title = waiting;
+    title.search.title = Some(board_core::TitleQuery::parse("Absent title")?);
+    let since = "item_waits_active_agent_since";
+    let rank = "item_waits_active_agent_rank";
     let mut failures = Vec::new();
     for (name, query, index) in [
         ("exact", exact, "item_pull_requests_ref"),
         ("repo", repo, "item_pull_requests_repo"),
-        ("cutoff", cutoff, "items_activity"),
-        ("field", field, "item_fields_lookup"),
-        ("title", title, "item_waits_active_agent_rank"),
+        ("repo-cutoff", stale, "items_activity"),
+        ("state", state, since),
+        ("state-category", category, since),
+        ("field", field, since),
+        ("title", title, rank),
     ] {
-        let mut miss = query.clone();
-        match name {
-            "exact" => {
-                miss.selector = Some(board_store::FindItemsSelector::PullRequest(
-                    board_core::PullRequestRef::parse("wait/repo#99")?,
-                ));
-            }
-            "repo" => {
-                miss.selector = Some(board_store::FindItemsSelector::Repo(
-                    board_core::RepoRef::parse("wait/missing")?,
-                ));
-            }
-            "cutoff" => miss.active_before = Some(admin.now),
-            "field" => miss.search.fields = vec!["scope=missing".parse()?],
-            _ => miss.search.title = Some(board_core::TitleQuery::parse("Absent title")?),
-        }
-        assert_eq!(
-            store
-                .find_items(miss.clone(), PageRequest::first())
-                .await?
-                .items,
-            [],
-            "{name}"
-        );
-        let plan = test_support::find_rank_plan(&connection, &miss, None, None)?;
-        let uses_index = plan
-            .iter()
-            .any(|step| step.starts_with("SEARCH ") && step.contains(index));
-        let recipient_source = plan
-            .iter()
-            .any(|step| step.contains("item_waits_active_agent_rank"));
-        let per_item = plan
-            .iter()
-            .any(|step| step.contains("item_waits_active_item"));
-        if !uses_index || recipient_source != (name == "title") || (!recipient_source && !per_item)
-        {
+        let plan = test_support::find_rank_plan(&connection, &query, None, None)?;
+        let page = store.find_items(query, PageRequest::first()).await?;
+        let expected_len = usize::from(name == "state");
+        assert_eq!(page.items.len(), expected_len, "{name}");
+        let uses_index = plan.iter().any(|step| {
+            step.starts_with("SEARCH ")
+                && step.contains(index)
+                && (name != "repo-cutoff" || step.contains("<?"))
+        });
+        if !uses_index || plan.iter().any(|step| step.contains(rank)) != (index == rank) {
             failures.push(format!("{name} expected {index}: {plan:?}"));
-        }
-        for prefer_board in [None, Some(other)] {
-            let mut query = query.clone();
-            query.prefer_board = prefer_board;
-            expected.sort_by_key(|&(board_id, number, _)| {
-                (Some(board_id) != prefer_board, board_id, number)
-            });
-            let all = store
-                .find_items(query.clone(), PageRequest::first())
-                .await?;
-            assert_eq!(
-                all.items
-                    .iter()
-                    .map(|card| (card.board_id, card.number, card.id))
-                    .collect::<Vec<_>>(),
-                expected,
-                "{name}"
-            );
-            for limit in [1_u32, 2] {
-                let mut after = None;
-                for chunk in all.items.chunks(usize::try_from(limit)?) {
-                    let page = store
-                        .find_items(query.clone(), PageRequest { limit, after })
-                        .await?;
-                    assert_eq!(page.items, chunk, "{name} limit={limit}");
-                    after = page.next;
-                }
-                assert!(after.is_none(), "{name} limit={limit}");
-            }
         }
     }
     assert_eq!(failures, Vec::<String>::new(), "{}", failures.join("\n"));

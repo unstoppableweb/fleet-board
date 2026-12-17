@@ -802,12 +802,9 @@ again by it (maintainer decision 6).
   `owner`, `subscriber`, `waiting_on` and `category`, together with the
   pull-request selectors (§3 "Pull-request references") and the owner-liveness
   filters (`stale_for_secs`, `owner_state`); every criterion given must hold.
-  `waiting_on` returns each item once. In rank order SQLite uses the first
-  applicable source: pull request or repository, activity cutoff, indexed
-  search criterion, owner state, then recipient. The recipient source seeks
-  in `item_waits_active_agent_rank` by recipient, board and item number.
-  Other sources check the recipient in `item_waits_active_item` per item.
-  Title matching has no index and does not change the source.
+  `waiting_on` returns each item once. In rank order SQLite seeks in
+  `item_waits_active_agent_rank` only for `waiting_on` alone or with
+  any combination of title, item kind and preferred board.
   On SQLite, `find_items` with `sort: "waiting"` requires `waiting_on`
   and uses `item_waits_active_agent_since` to page by the recipient's
   active wait start time and item ID.

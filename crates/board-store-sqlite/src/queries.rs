@@ -2716,9 +2716,9 @@ pub(crate) fn find_items(
 /// The `find_items` driving source and every SQL criterion, without the
 /// keyset, order or limit. A title with no indexed criterion reads every
 /// item in `(board, number)` order. Waiting order uses the wait start index.
-/// Rank searches use the recipient index only in the absence of a selector,
-/// cutoff or other indexed criterion. The ninth column says whether a row
-/// passes the criteria not already in `WHERE`.
+/// Rank order uses the recipient index only when `waiting_on` is the sole
+/// indexed criterion. The ninth column says whether a row passes the
+/// criteria not already in `WHERE`.
 pub(crate) fn find_source(
     query: &FindItemsQuery,
     member: Option<AgentId>,
@@ -2774,7 +2774,6 @@ pub(crate) fn find_source(
     }
     let card = format!("{card},1");
     let card = card.as_str();
-    let recipient = indexed_search.waiting_on.take();
     let mut sql = if query.sort == ItemSort::Waiting {
         let waiting_on = search
             .waiting_on
@@ -2785,30 +2784,21 @@ pub(crate) fn find_source(
          CROSS JOIN items i ON i.id=w.item_id \
          WHERE w.agent_id=? AND w.state='active'"
             .to_owned()
-    } else if let Some(selector) = &query.selector {
-        let selected = selector_items(selector, &mut values);
-        format!("{card} FROM ({selected}) p CROSS JOIN items i ON i.id=p.item WHERE 1=1")
     } else if let Some(stale) = stale {
         values.push(stale.0.into());
         format!(
             "{card} FROM items i INDEXED BY items_activity WHERE i.kind='task' AND i.owner IS NOT NULL AND (i.owner_active_at IS NULL)=0 AND COALESCE(i.owner_active_at,9223372036854775807)<?"
         )
-    } else if !indexed_search.is_empty() {
-        search_source(&indexed_search, card, &mut values)?
-    } else if activity_sort && recipient.is_none() {
-        format!(
-            "{card} FROM items i INDEXED BY items_activity WHERE i.kind='task' AND i.owner IS NOT NULL"
-        )
-    } else if query.owner_state.is_some() {
-        owner_state_index = true;
-        let mut source = format!(
-            "{card} FROM items i INDEXED BY items_owner_activity WHERE i.owner IS NOT NULL"
-        );
-        if recipient.is_none() {
-            source.push_str(" AND i.kind='task'");
-        }
-        source
-    } else if let Some(agent) = recipient {
+    } else if query.sort == ItemSort::Rank
+        && query.selector.is_none()
+        && query.owner_state.is_none()
+        && indexed_search
+            == (ItemSearch {
+                waiting_on: search.waiting_on,
+                ..ItemSearch::default()
+            })
+        && let Some(agent) = indexed_search.waiting_on.take()
+    {
         rank = FindRank::Recipient;
         values.push(agent.to_string().into());
         format!(
@@ -2816,22 +2806,29 @@ pub(crate) fn find_source(
              CROSS JOIN items i ON i.id=w.item_id \
              WHERE w.agent_id=? AND w.state='active'"
         )
+    } else if query.selector.is_none() && !indexed_search.is_empty() {
+        // A search matches unowned tasks and projects too, whatever the
+        // order; its own index keeps the matched set small to sort.
+        search_source(&indexed_search, card, &mut values)?
+    } else if query.selector.is_none() && activity_sort {
+        format!(
+            "{card} FROM items i INDEXED BY items_activity WHERE i.kind='task' AND i.owner IS NOT NULL"
+        )
+    } else if query.selector.is_none() && query.owner_state.is_some() {
+        owner_state_index = true;
+        format!(
+            "{card} FROM items i INDEXED BY items_owner_activity WHERE i.kind='task' AND i.owner IS NOT NULL"
+        )
     } else {
         format!("{card} FROM items i WHERE 1=1")
     };
-    if (query.sort == ItemSort::Waiting || query.selector.is_some())
+    if query.sort == ItemSort::Waiting
         && let Some(cutoff) = stale
     {
         sql.push_str(" AND i.kind='task' AND i.owner IS NOT NULL AND i.owner_active_at<?");
         values.push(cutoff.0.into());
     }
-    if query.sort == ItemSort::Waiting
-        && let Some(selector) = &query.selector
-    {
-        sql.push_str(" AND i.id IN (");
-        sql.push_str(selector_items(selector, &mut values));
-        sql.push(')');
-    }
+    append_find_selector(query, &mut sql, &mut values);
     if let Some(owner_state) = query.owner_state {
         if owner_state_index {
             sql.push_str(" AND i.owner IN (SELECT id FROM agents WHERE state=?)");
@@ -2840,9 +2837,7 @@ pub(crate) fn find_source(
         }
         values.push(db::enum_text(&owner_state)?.into());
     }
-    if !matches!(rank, FindRank::Recipient) {
-        append_search_filters(search, &mut sql, &mut values)?;
-    }
+    append_search_filters(&indexed_search, &mut sql, &mut values)?;
     if let Some(kind) = query.kind {
         sql.push_str(" AND i.kind=?");
         values.push(db::enum_text(&kind)?.into());
@@ -2974,9 +2969,15 @@ pub(crate) fn mentions_of(
     })
 }
 
-/// The indexed source for a field, link, owner, subscriber, mentioned agent
-/// or category search; `search` is not empty.
+/// The indexed source for a waited-on agent, field, link, owner, subscriber,
+/// mentioned agent or category search; `search` is not empty.
 fn search_source(search: &ItemSearch, card: &str, values: &mut Vec<Value>) -> Result<String> {
+    if let Some(waiting_on) = search.waiting_on {
+        values.push(waiting_on.to_string().into());
+        return Ok(format!(
+            "{card} FROM (SELECT DISTINCT item_id FROM item_waits INDEXED BY item_waits_active_agent_since WHERE agent_id=? AND state='active') w CROSS JOIN items i ON i.id=w.item_id WHERE 1=1"
+        ));
+    }
     if let Some(field) = search.fields.first() {
         values.extend([
             field.key.as_str().to_owned().into(),
@@ -3074,24 +3075,28 @@ fn append_search_filters(
     Ok(())
 }
 
-fn selector_items(selector: &FindItemsSelector, values: &mut Vec<Value>) -> &'static str {
+fn append_find_selector(query: &FindItemsQuery, sql: &mut String, values: &mut Vec<Value>) {
+    let Some(selector) = query.selector.as_ref() else {
+        return;
+    };
+    sql.push_str(" AND i.id IN (SELECT item FROM item_pull_requests WHERE owner=? AND repo=?");
     match selector {
         FindItemsSelector::PullRequest(reference) => {
+            sql.push_str(" AND number=?");
             values.extend([
                 reference.owner().to_owned().into(),
                 reference.repo().to_owned().into(),
                 i64::from(reference.number()).into(),
             ]);
-            "SELECT item FROM item_pull_requests INDEXED BY item_pull_requests_ref WHERE owner=? AND repo=? AND number=?"
         }
         FindItemsSelector::Repo(repo) => {
             values.extend([
                 repo.owner().to_owned().into(),
                 repo.repo().to_owned().into(),
             ]);
-            "SELECT DISTINCT item FROM item_pull_requests INDEXED BY item_pull_requests_repo WHERE owner=? AND repo=?"
         }
     }
+    sql.push(')');
 }
 
 /// The activity feed's SQL and bind values for `query` with no extra
