@@ -145,9 +145,11 @@ export function BoardActivityPanel(props: ActivityPanelProps): JSX.Element {
   const offTap = props.mine ? undefined : props.tap((event) => feed.applyEvent(event));
   const offReload = props.mine ? undefined : props.onReload(() => void feed.reload());
   const [boards, setBoards] = createSignal(new Map<string, BoardSummary>());
+  const [boardsError, setBoardsError] = createSignal(false);
   const [selectedBoards, setSelectedBoards] = createSignal<readonly string[]>([]);
   const [selectedProjects, setSelectedProjects] = createSignal<readonly string[]>([]);
   const [projectMount, setProjectMount] = createSignal(1);
+  let retryBoards = (): void => undefined;
   const resetProjects = (): void => { setProjectMount((mount) => mount + 1); };
   const changeScope = (boards: readonly string[], projects: readonly string[], kinds?: readonly ActivityKind[]): void => {
     setSelectedBoards(boards);
@@ -165,16 +167,18 @@ export function BoardActivityPanel(props: ActivityPanelProps): JSX.Element {
         const next = new Map(list.map((board) => [board.id, board]));
         const lost = [...boards().keys()].some((id) => !next.has(id));
         setBoards(next);
+        setBoardsError(false);
         if (lost) {
           resetProjects();
           void feed.reload();
         }
       } catch {
-        return;
+        if (!abort.signal.aborted) setBoardsError(true);
       } finally {
         pending = undefined;
       }
     };
+    retryBoards = () => void readBoards();
     const refresh = (): void => {
       void feed.reload();
       void readBoards();
@@ -313,6 +317,12 @@ export function BoardActivityPanel(props: ActivityPanelProps): JSX.Element {
           <button type="button" class="filter-chip" disabled={!filtered()} onClick={() => changeScope([], [], [])}>
             Clear filters
           </button>
+          <Show when={boardsError()}>
+            <p class="notice error page-error" role="alert" data-testid="activity-boards-error">
+              <span>Could not load boards.</span>
+              <button type="button" class="tool" data-testid="activity-boards-retry" onClick={retryBoards}>Retry</button>
+            </p>
+          </Show>
         </div>
       </Show>
       <div ref={body} class="panel-body" data-testid="activity-body" data-loaded={(track(), feed.loaded) ? "true" : "false"}>
