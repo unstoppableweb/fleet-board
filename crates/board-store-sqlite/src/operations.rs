@@ -1676,6 +1676,7 @@ fn apply_dependency_repoints(
                 dependent.into(),
                 duplicate_board.id,
             )?);
+        m.remember_blocker_boards(dependent)?;
         m.conn
             .execute(
                 "DELETE FROM task_deps WHERE task=? AND depends_on=?",
@@ -3046,6 +3047,9 @@ fn move_item_board(
         joined.push(reference);
     }
 
+    if let ItemId::Task(task) = id {
+        m.remember_dependent_boards(task)?;
+    }
     let new_number: u64 = m
         .conn
         .query_row(
@@ -4996,6 +5000,7 @@ impl Store for SqliteStore {
                             "task dependency references a project".into(),
                         ));
                     };
+                    m.remember_blocker_boards(task)?;
                     removed_by_dependent
                         .entry(task)
                         .or_default()
@@ -6589,6 +6594,9 @@ impl Store for SqliteStore {
                 let final_count = current_dependencies.len() - removals.len() + additions.len();
                 if final_count > board_core::limits::MAX_DEPENDENCIES {
                     return Err(StoreError::Invalid("at most 64 dependencies".into()));
+                }
+                if !removals.is_empty() {
+                    m.remember_blocker_boards(task)?;
                 }
                 for dependency in removals {
                     removed_dependencies.push(dependency_snapshot(
@@ -8487,6 +8495,7 @@ fn delete_tree(
                     "task dependency references a project".into(),
                 ));
             };
+            m.remember_blocker_boards(task)?;
             let snapshot =
                 item_snapshot_on_board(m.conn, deleted.card.id, dependent.card.board_id)?;
             removed_by_dependent.entry(task).or_default().push(snapshot);

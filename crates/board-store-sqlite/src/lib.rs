@@ -1067,6 +1067,7 @@ impl SqliteStore {
                 checkpoint: false,
                 revoked_agents: Vec::new(),
                 deleted_board_grants: Vec::new(),
+                blocker_boards: std::collections::BTreeMap::new(),
             };
             let value = f(&mut mutation)
                 .and_then(|value| serde_json::to_value(value).map_err(db::json_error));

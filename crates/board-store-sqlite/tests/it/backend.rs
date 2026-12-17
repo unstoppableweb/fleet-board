@@ -3773,6 +3773,135 @@ async fn hosted_activation_preserves_only_memberships_left_after_audit() -> Test
     Ok(())
 }
 
+/// A blocker row with a malformed board id fails the write that clears the
+/// last open blocker; the write changes nothing, and the same write succeeds
+/// after the row is repaired.
+#[tokio::test]
+async fn deps_cleared_admission_fails_the_write_on_a_malformed_blocker_board() -> TestResult {
+    use board_core::{AgentLookup, ItemId};
+    use board_store::write_scope::{Target, run};
+    let ScopedReadFixture { dir, store, admin } = ScopedReadFixture::new().await?;
+    let admin_id = admin.actor.id().ok_or("admin id")?;
+    let reader = fixture_actor(&store, "deps-reader", 14, 10).await?;
+    let reader_id = reader.id().ok_or("reader id")?;
+    let granted = scoped_fixture_board(&store, &admin, "deps-granted").await?;
+    let remote = scoped_fixture_board(&store, &admin, "deps-remote").await?;
+    store
+        .add_member(&admin, granted, AgentLookup::Id(reader_id), None)
+        .await?;
+    let done = |board| {
+        let store = &store;
+        async move {
+            Ok::<_, board_store::StoreError>(
+                store.get_board(board).await?.value.task_statuses[5].id,
+            )
+        }
+    };
+    let task = |item: board_core::ItemId| match item {
+        ItemId::Task(task) => Ok(task),
+        ItemId::Project(_) => Err("task expected"),
+    };
+    let open = store
+        .create_item(&admin, task_input(granted, "Open blocker")?, None)
+        .await?
+        .value
+        .item
+        .id;
+    // Two closed blockers on the board without a grant: the first has a
+    // valid board; the second gets a malformed board id below.
+    let mut remote_blockers = Vec::new();
+    for title in ["Closed blocker", "Corrupted blocker"] {
+        let item = store
+            .create_item(&admin, task_input(remote, title)?, None)
+            .await?
+            .value
+            .item
+            .id;
+        store
+            .move_item(
+                &admin,
+                item,
+                MoveTo {
+                    status: done(remote).await?,
+                    position: Position::Bottom,
+                },
+                None,
+                Precondition::default(),
+            )
+            .await?;
+        remote_blockers.push(item);
+    }
+    let closed = remote_blockers[1];
+    let mut dependent = task_input(granted, "Blocked task")?;
+    dependent.subscribers = vec![reader_id];
+    dependent.dependencies = vec![task(open)?, task(remote_blockers[0])?, task(closed)?];
+    let dependent = store
+        .create_item(&admin, dependent, None)
+        .await?
+        .value
+        .item
+        .id;
+    let raw = Connection::open(dir.path().join("board.db"))?;
+    raw.pragma_update(None, "foreign_keys", false)?;
+    let set_board = |board: &str| {
+        raw.execute(
+            "UPDATE items SET board_id=? WHERE id=?",
+            params![board, closed.to_string()],
+        )
+    };
+    set_board("not-a-board")?;
+    store.set_admin_grants_only(true);
+    let close_open = || async {
+        let to = MoveTo {
+            status: done(granted).await?,
+            position: Position::Bottom,
+        };
+        let target = Target::Item(board_core::ItemRef::Id(open), None);
+        let moved = store.move_item(&admin, open, to, None, Precondition::default());
+        tokio::time::timeout(
+            std::time::Duration::from_secs(12),
+            run(admin_id, "move_item", target, moved),
+        )
+        .await
+        .map_err(|_| board_store::StoreError::Internal("timed out".into()))?
+    };
+    let head = store.head().await?;
+    let failed = close_open().await;
+    assert!(
+        matches!(failed, Err(StoreError::Invalid(_))),
+        "{:?}",
+        failed.map(|_| ())
+    );
+    assert_eq!(store.head().await?, head, "a failed write adds no event");
+    let unchanged = store.get_item(open).await?.value;
+    assert_ne!(unchanged.card.status_id, done(granted).await?);
+    assert_eq!(
+        store.get_item(dependent).await?.value.card.open_deps,
+        Some(1)
+    );
+    set_board(&remote.to_string())?;
+    close_open().await?;
+    assert_eq!(
+        store.get_item(dependent).await?.value.card.open_deps,
+        Some(0)
+    );
+    let notices = store
+        .list_inbox(
+            reader_id,
+            board_store::InboxFilter {
+                topic: Some(board_core::Topic::DepsCleared),
+                ..board_store::InboxFilter::default()
+            },
+            PageRequest::first(),
+        )
+        .await?;
+    assert!(
+        notices.items.is_empty(),
+        "the reader has no grant on the remote board"
+    );
+    Ok(())
+}
+
 /// A read watch that a revoking write ends is pending from before the
 /// commit until the writer settles it: a check right after the commit never
 /// sees the access open, and a waiting check answers once the watch settles.
