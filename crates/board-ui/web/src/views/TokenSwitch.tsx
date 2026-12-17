@@ -38,9 +38,10 @@ export function TokenSwitch(props: {
 }): JSX.Element {
   let box: HTMLDivElement | undefined;
   const opener = document.activeElement;
+  const trigger = opener?.querySelector(".preview-info") && document.querySelector<HTMLElement>('.preview [aria-expanded="true"]');
   onCleanup(() => {
-    if (opener instanceof HTMLElement && opener.isConnected && opener.closest("[data-split]") &&
-        (document.activeElement === document.body || box?.contains(document.activeElement))) opener.focus({ preventScroll: true });
+    const target = opener instanceof HTMLElement && opener.isConnected ? opener : trigger;
+    if (target?.isConnected && (document.activeElement === document.body || box?.contains(document.activeElement))) target.focus({ preventScroll: true });
   });
   const [armed, setArmed] = createSignal(false);
   const arming = setTimeout(() => setArmed(true), ARM_MS);
