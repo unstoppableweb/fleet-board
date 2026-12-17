@@ -41,6 +41,9 @@ use super::{
 
 #[async_trait]
 impl Store for PgStore {
+    fn gaps(&self) -> board_store::StoreGaps {
+        super::gaps::GAPS
+    }
     #[rustfmt::skip]    fn store_id(&self) -> StoreId { self.store_id }
     #[rustfmt::skip]    fn feed(&self) -> EventFeed { EventFeed::new(self.feed.subscribe()) }
     #[rustfmt::skip]    fn inbox_feed(&self) -> InboxFeed { InboxFeed::new(self.inbox_feed.subscribe()) }

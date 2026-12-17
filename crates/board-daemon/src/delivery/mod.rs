@@ -2136,6 +2136,15 @@ impl crate::Board {
         &self,
         config: DeliveryConfig,
     ) -> Result<tokio::task::JoinHandle<()>, ApiError> {
+        if self
+            .gaps
+            .features
+            .contains(&board_protocol::feature::INBOX_DELIVERY)
+        {
+            tracing::info!("delivery worker not started: the store does not serve delivery");
+            self.start_expiry_sweeper();
+            return Ok(tokio::spawn(async {}));
+        }
         let (sender, receiver) = mpsc::channel(PROBE_QUEUE);
         let (nudge_sender, nudges) = mpsc::channel(64);
         self.delivery

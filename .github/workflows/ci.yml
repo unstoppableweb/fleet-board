@@ -147,6 +147,7 @@ jobs:
         with:
           cache-on-failure: true
       - run: cargo clippy --locked -p board-store-postgres --all-targets --features pg-tests
+      - run: cargo test --locked -p board-store-postgres --features pg-tests --lib
       - run: cargo test --locked -p board-store-postgres --features pg-tests --test it
       # The server log of the service: a runtime-role session logged a
       # marker (so runtime statements are logged) and the store sent

@@ -513,6 +513,8 @@ mod tests {
         replay_gates: Mutex<VecDeque<Arc<ReplayGate>>>,
         head_gates: Mutex<VecDeque<Arc<HeadGate>>>,
         replay_errors: Mutex<VecDeque<StoreError>>,
+        gaps: board_store::StoreGaps,
+        grants_only: bool,
     }
 
     impl fmt::Debug for TestStore {
@@ -534,7 +536,15 @@ mod tests {
                 replay_gates: Mutex::new(VecDeque::new()),
                 head_gates: Mutex::new(VecDeque::new()),
                 replay_errors: Mutex::new(VecDeque::new()),
+                gaps: board_store::StoreGaps::default(),
+                grants_only: false,
             }
+        }
+
+        fn with_gaps(mut self, gaps: board_store::StoreGaps, grants_only: bool) -> Self {
+            self.gaps = gaps;
+            self.grants_only = grants_only;
+            self
         }
 
         fn fail_replay(&self, error: StoreError) {
@@ -598,6 +608,12 @@ mod tests {
 
     #[async_trait]
     impl Store for TestStore {
+        fn gaps(&self) -> board_store::StoreGaps {
+            self.gaps
+        }
+        fn admin_grants_only(&self) -> bool {
+            self.grants_only
+        }
         async fn claim_delivery(
             &self,
             _now: board_core::Timestamp,
@@ -1913,5 +1929,140 @@ mod tests {
         let full = crate::Board::new(Arc::new(db), meta());
         assert!(full.manifest().has_feature(feature::ITEM_RESOLVE_REFS));
         assert!(full.manifest().has_method("resolve_items"));
+    }
+
+    fn gap_meta() -> crate::DaemonMeta {
+        crate::DaemonMeta {
+            version: "0.1.0".into(),
+            build: "test".into(),
+            pid: 1,
+            started_at: Timestamp(1),
+            http_url: None,
+            fleet_bin: None,
+        }
+    }
+
+    fn gap_caller() -> board_core::ActorRef {
+        board_core::ActorRef::Agent {
+            agent: board_core::AgentRef {
+                id: AgentId::new(),
+                name: board_core::AgentName::parse("caller").expect("name"),
+                presence: None,
+            },
+            token_digest: board_core::TokenDigest::new([1; 32]),
+        }
+    }
+
+    fn delete_board_request(
+        meta: board_protocol::rpc::RequestMeta,
+    ) -> board_protocol::rpc::Request {
+        board_protocol::rpc::Request {
+            body: board_protocol::rpc::RequestBody::DeleteBoard(
+                board_protocol::rpc::DeleteBoardParams {
+                    board: BoardRef::Id(BoardId::new()),
+                },
+            ),
+            meta,
+        }
+    }
+
+    #[tokio::test]
+    async fn store_gaps_leave_the_manifest_and_gate_the_methods() {
+        use board_protocol::{ErrorCode, feature, rpc::RequestMeta};
+        let gaps = board_store::StoreGaps {
+            methods: &["delete_board", "stats"],
+            features: &["attachments", "stats"],
+        };
+        let dir = tempfile::tempdir().expect("tempdir");
+        let blobs = board_blob::LocalBlobStore::open(dir.path().join("blobs"))
+            .await
+            .expect("blob store");
+        let limits = crate::attachments::AttachmentLimits::new(1024, 4096).expect("limits");
+        let gapped = crate::Board::new(
+            Arc::new(TestStore::new().with_gaps(gaps, false)),
+            gap_meta(),
+        )
+        .with_attachments(Arc::new(blobs), board_blob::BlobLock::default(), limits);
+        let manifest = gapped.manifest();
+        assert!(!manifest.has_method("delete_board") && !manifest.has_method("stats"));
+        assert!(
+            !manifest.has_feature(feature::ATTACHMENTS) && !manifest.has_feature(feature::STATS)
+        );
+        assert!(manifest.has_method("create_board") && manifest.has_feature(feature::QUERY));
+        let limits = manifest.limits.expect("limits stay");
+        assert!(limits.attachment_max_bytes.is_none());
+        assert!(limits.attachment_board_quota_bytes.is_none());
+        assert!(limits.attachment_total_bytes.is_none());
+        assert!(limits.wait_questions_max.is_some() && limits.filter_max_conditions.is_some());
+
+        let err = gapped
+            .dispatch(delete_board_request(RequestMeta::default()), &gap_caller())
+            .await
+            .expect_err("gated");
+        assert_eq!(err.code, ErrorCode::Unsupported);
+        assert_eq!(err.message, "board deletion is not supported by this store");
+        assert!(!err.retryable);
+        assert_eq!(
+            err.details,
+            Some(serde_json::json!({"reason": "store_unsupported"}))
+        );
+
+        let open = crate::Board::new(Arc::new(TestStore::new()), gap_meta()).manifest();
+        assert!(open.has_method("delete_board") && open.has_method("stats"));
+        assert!(open.has_feature(feature::STATS));
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = board_store_sqlite::SqliteStore::open(&dir.path().join("board.db")).expect("db");
+        assert_eq!(db.gaps(), board_store::StoreGaps::default());
+    }
+
+    #[tokio::test]
+    async fn a_gated_write_answers_before_any_check_or_write() {
+        use board_protocol::{ErrorCode, rpc::RequestMeta};
+        let gaps = board_store::StoreGaps {
+            methods: &["delete_board"],
+            features: &[],
+        };
+        let store = Arc::new(TestStore::new().with_gaps(gaps, true));
+        store.append(None, None);
+        let head = store.current_head();
+        let board = crate::Board::new(store.clone(), gap_meta());
+        // A caller that is not the local administrator and names another
+        // agent fails the checked dispatch with `forbidden`. The gate runs
+        // ahead of that dispatch and of any hosted write scope.
+        let meta = RequestMeta {
+            on_behalf_of: Some(AgentId::new()),
+            ..RequestMeta::default()
+        };
+        let err = board
+            .dispatch(delete_board_request(meta), &gap_caller())
+            .await
+            .expect_err("gated");
+        assert_eq!(err.code, ErrorCode::Unsupported);
+        assert_eq!(store.current_head(), head);
+    }
+
+    #[tokio::test]
+    async fn the_delivery_worker_stays_off_for_a_store_without_delivery() {
+        let gaps = board_store::StoreGaps {
+            methods: &[],
+            features: &["inbox.delivery"],
+        };
+        let board = crate::Board::new(
+            Arc::new(TestStore::new().with_gaps(gaps, false)),
+            gap_meta(),
+        );
+        let dir = tempfile::tempdir().expect("tempdir");
+        let config = crate::delivery::DeliveryConfig {
+            home: dir.path().to_path_buf(),
+            allow_remote_https: false,
+            fleet_bin: None,
+        };
+        let worker = board.start_delivery(config).expect("start");
+        let ended = tokio::time::timeout(std::time::Duration::from_secs(5), worker).await;
+        assert!(
+            matches!(ended, Ok(Ok(()))),
+            "the worker task ends immediately"
+        );
+        assert!(board.delivery.get().is_none());
     }
 }
