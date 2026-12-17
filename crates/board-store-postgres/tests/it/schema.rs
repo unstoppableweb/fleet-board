@@ -1072,8 +1072,8 @@ fn favorites_upgrade_keeps_workspace_and_private_head() -> TestResult {
     expected.insert("postgres_schema".into(), CURRENT_VERSION.to_string());
     expected.insert("sqlite_schema".into(), SCHEMA_VERSION.to_string());
     migrate(&workspace.migrator_config(), NoTls, schema)?;
-    assert!(meta(&mut migrator, schema)? == expected);
-    assert!(tables(&mut migrator, schema)? == PORTED);
+    assert_eq!(meta(&mut migrator, schema)?, expected);
+    assert_eq!(tables(&mut migrator, schema)?, PORTED);
     let preserved: bool = migrator
         .query_one(
             &format!(
