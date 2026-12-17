@@ -2512,6 +2512,60 @@ async fn hosted_recount_reaches_a_single_board_subscription_with_both_grants() -
     h.finish().await
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_replay_and_live_recount_frames_carry_no_dependency_counts() -> TestResult {
+    let h = Harness::start_gated(None, None, "127.0.0.1:0", McpMode::Off, None, true).await?;
+    let token = event_test_boards(&h, &["granted", "other", "outside"]).await?;
+    for board in ["other", "outside", "granted"] {
+        event_test_write(&h, board).await?;
+    }
+    assert_eq!(
+        h.rpc(json!({"method":"update_item","params":{
+            "item":"granted#1","add_dependencies":["other#1","outside#1"]
+        }}))
+        .await?
+        .0,
+        StatusCode::OK
+    );
+    let after = h.board.store().head().await?;
+    let bearer = format!("Bearer {token}");
+    let auth = [("Authorization", bearer.as_str())];
+    let path = "/api/v1/events?board=granted";
+    let mut live = h.tcp(path, &auth).await?.into_body();
+    assert_eq!(
+        h.rpc(json!({"method":"move_item","params":{
+            "item":"other#1","to":{"status":"Done"}
+        }}))
+        .await?
+        .0,
+        StatusCode::OK
+    );
+    let mut replay = h
+        .tcp(&format!("{path}&after={after}"), &auth)
+        .await?
+        .into_body();
+    let mut counted = Vec::new();
+    for (name, body) in [("live", &mut live), ("replay", &mut replay)] {
+        let message = next_message(body, &mut SseParser::new()).await?;
+        let data: Value = serde_json::from_str(&message.data)?;
+        assert_eq!(data["kind"], "item_updated", "{data}");
+        let card = data["data"]["item"].as_object().ok_or("missing card")?;
+        if card.contains_key("dep_count") || card.contains_key("open_deps") {
+            counted.push(name);
+        }
+    }
+    assert!(counted.is_empty(), "frames with counts: {counted:?}");
+    let store = h.board.store();
+    let raw = store
+        .events_after(&after, &EventFilter::default(), 20)
+        .await?;
+    assert!(raw.iter().any(|event| {
+        let card = &EventEnvelope::from_event(store.store_id(), event).data["item"];
+        event.body.is_dependency_recount() && card["dep_count"] == 2
+    }));
+    h.finish().await
+}
+
 async fn assert_hosted_board_event_reset(mutation: Value, raw_field: &str) -> TestResult {
     let h = Harness::start_gated(None, None, "127.0.0.1:0", McpMode::Off, None, true).await?;
     let token = event_test_boards(&h, &["granted", "hidden"]).await?;
