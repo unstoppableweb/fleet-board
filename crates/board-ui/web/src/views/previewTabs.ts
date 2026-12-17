@@ -1,11 +1,12 @@
 import { batch, createEffect, createMemo, createSignal, on, onCleanup, type Accessor, type Signal } from "solid-js";
 import { uid } from "../ui/ids";
+import type { Attachment } from "../api/types";
 import type { AttachmentsEnv } from "./Attachments";
 
 export interface PreviewProps {
   env: AttachmentsEnv;
   request: Accessor<string>;
-  clicks: Set<string>;
+  clicks: Map<string, Attachment>;
   blocked: Accessor<boolean>;
   opener: () => HTMLElement | undefined;
   address: (id: string | null) => void;
@@ -15,6 +16,8 @@ export interface PreviewProps {
 export interface PreviewTab {
   id: string;
   label: string;
+  name: string;
+  content_type: string;
   mode: Signal<boolean>;
   whole: boolean;
   top: number;
@@ -25,22 +28,21 @@ export function previewTabs(props: PreviewProps, focus: () => void) {
   const { controller, track } = props.env;
   const files = controller.store.attachments;
   const [tabs, setTabs] = createSignal<PreviewTab[]>([]);
-  const [selected, setSelected] = createSignal<PreviewTab>();
+  const [selected, setSelected] = createSignal<PreviewTab | undefined>(undefined, { equals: false });
   const [link, setLink] = createSignal<string>();
   const live = createMemo(() => {
     track();
     return props.blocked() || controller.reloading ? undefined : files.all;
   });
-  const file = (tab: PreviewTab) => live()?.find(entry => entry.id === tab.id);
   const active = createMemo(() => {
     const tab = selected();
-    return tab && file(tab);
+    return tab && live()?.find(entry => entry.id === tab.id);
   });
 
-  function add(id: string): PreviewTab {
+  function add({ id, name, content_type }: Attachment): PreviewTab {
     const known = tabs().find(tab => tab.id === id);
     if (known) return known;
-    const tab = { id, label: uid("file"), mode: createSignal(false), whole: false, top: 0, left: 0 };
+    const tab = { id, name, content_type, label: uid("file"), mode: createSignal(false), whole: false, top: 0, left: 0 };
     setTabs([...tabs(), tab]);
     return tab;
   }
@@ -73,16 +75,17 @@ export function previewTabs(props: PreviewProps, focus: () => void) {
 
   createEffect(on(props.request, id => {
     if (!id) return;
-    const clicked = props.clicks.has(id);
-    for (const queued of props.clicks) if (!files.wasRemoved(queued)) add(queued);
+    const clicked = props.clicks.get(id);
+    for (const queued of props.clicks.values()) if (!files.wasRemoved(queued.id)) add(queued);
     props.clicks.clear();
     const move = clicked ? document.activeElement === props.opener() : !!document.activeElement?.closest(".preview");
-    if (files.has(id)) select(add(id), move);
-    else if (clicked && files.wasRemoved(id)) {
+    const file = clicked ?? files.all.find(entry => entry.id === id);
+    if (clicked && files.wasRemoved(id)) {
       const previous = tabs().at(-1);
       if (previous) select(previous, move);
       else props.close(move);
-    } else setLink(id);
+    } else if (file) select(add(file), move);
+    else setLink(id);
   }));
 
   createEffect(() => {
@@ -90,30 +93,40 @@ export function previewTabs(props: PreviewProps, focus: () => void) {
     for (const tab of tabs()) if (files.wasRemoved(tab.id)) remove(tab, false);
   });
 
-  const missing = createMemo(() => {
+  const ready = createMemo(() => {
     track();
-    if (!live() || !controller.store.id) return;
-    const id = link() ?? selected()?.id;
-    return id && !files.has(id) ? id : undefined;
+    return live() && controller.store.id ? controller.timeline : undefined;
   });
-  createEffect(on(missing, id => {
-    if (!id) return;
+  createEffect(on(ready, timeline => {
+    if (timeline === undefined) return;
     let current = true;
     onCleanup(() => { current = false; });
-    void controller.fetchAttachment(id).then(() => {
-      if (!current || files.has(id)) return;
-      batch(() => {
-        const tab = selected();
+    const pending = new Set<string>();
+    function check(id: string): void {
+      if (files.has(id) || pending.has(id)) return;
+      pending.add(id);
+      void controller.fetchAttachment(id).then(result => {
+        pending.delete(id);
+        if (!current || files.has(id)) return;
+        const tab = tabs().find(entry => entry.id === id);
+        if (tab && result === "missing") remove(tab, false);
+        if (link() !== id) return;
         setLink(undefined);
-        if (!tab) props.close(false);
-        else if (tab.id === id) remove(tab, false);
-        else props.address(tab.id);
+        const previous = selected();
+        if (previous) props.address(previous.id);
+        else props.close(false);
       });
+    }
+    createEffect(() => {
+      const id = link() ?? selected()?.id;
+      if (id) check(id);
+      for (const tab of tabs()) check(tab.id);
     });
   }));
   createEffect(() => {
     const id = link();
-    if (id && live() && files.has(id)) select(add(id), !!document.activeElement?.closest(".preview"));
+    const file = id && live()?.find(entry => entry.id === id);
+    if (file) select(add(file), !!document.activeElement?.closest(".preview"));
   });
-  return { tabs, selected, file, active, select, remove, link };
+  return { tabs, selected, active, select, remove, link };
 }

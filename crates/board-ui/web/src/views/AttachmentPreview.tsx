@@ -219,7 +219,7 @@ export default function AttachmentPreview(props: PreviewProps): JSX.Element {
     strip.querySelector<HTMLElement>('[aria-selected="true"]')?.focus({ preventScroll: true });
     reveal();
   };
-  const { tabs, selected, file, active, select, remove, link } = previewTabs(props, focus);
+  const { tabs, selected, active, select, remove, link } = previewTabs(props, focus);
 
   function edges(): void {
     strip.classList.toggle("before", strip.scrollLeft > 0);
@@ -329,7 +329,7 @@ export default function AttachmentPreview(props: PreviewProps): JSX.Element {
           <div class="preview-tabs" ref={strip} role="tablist" aria-label="Open attachments" onScroll={edges} on:wheel={wheel}>
             <For each={tabs()}>{tab => {
               const current = () => selected() === tab;
-              const name = createMemo(() => redactText(file(tab)?.name ?? "Attachment"));
+              const name = createMemo(() => props.blocked() ? "Attachment" : redactText(tab.name));
               const close = () => `Close ${name()}`;
               return (
                 <div class="preview-tab" role="presentation">

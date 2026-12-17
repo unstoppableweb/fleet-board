@@ -1932,7 +1932,10 @@ the manifest has the `attachments` feature (types in `api/types.ts`:
   add (a later page may remove it). The count (`attachment_count`, the
   item's own plus its comments') applies by seq, on the card (the board's
   counter map) and in the panel. A reload empties the set and its
-  tombstones and lists again; a reset reloads the board as before.
+  tombstones and requests the first page. Open tabs keep the file name
+  and type. The preview checks each missing ID with `get_attachment`.
+  A removal event or a `not_found` response closes that tab. A failed
+  connection does not. Only current metadata enables the viewer and actions.
 - **Activity**: `attachment_added`/`_removed` read "attached report.pdf
   (to a comment)" / "removed the attachment report.pdf" with a `file-chip`
   part, in the panel feed and the board activity panel, whose Files filter

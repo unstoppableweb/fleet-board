@@ -18,7 +18,7 @@ import { historyProgress, mergeFeed, type FeedCache, type FeedEntry } from "../s
 import { groupFeed, stableRows, type FeedGroup as Group, type FeedRow } from "../store/feedGroups";
 import { FeedGroup } from "./FeedGroup";
 import { ActorTag } from "./ActorTag";
-import type { WaitQuestion } from "../api/types";
+import type { Attachment, WaitQuestion } from "../api/types";
 import { MoreRows, RevisionDiff, Row, type PartContext } from "./Activity";
 import { accessLink, redactText, safeHref, shownTarget, tokenTableSettled, UNLINKED_TITLE } from "../safeLinks";
 import { agentLabel, listAgents } from "../store/agents";
@@ -582,7 +582,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
       });
   };
 
-  const clicks = new Set<string>();
+  const clicks = new Map<string, Attachment>();
   let opener: HTMLElement | undefined;
   const addressedFile = (): string | null | undefined => {
     const waiting = props.layout === "pane";
@@ -645,7 +645,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
     },
     preview: (attachment, button) => {
       opener = button ?? (document.activeElement instanceof HTMLElement ? document.activeElement : panel);
-      clicks.add(attachment.id);
+      clicks.set(attachment.id, attachment);
       setRequest(attachment.id);
     },
   };
