@@ -263,6 +263,81 @@ test("the signed-in chip stays passive without activity filters", async ({ page 
   expect(personalRequests).toBe(0);
 });
 
+test("a board directory retry loads readable boards", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "activity-directory");
+  let directoryCalls = 0;
+  await page.route("**/api/v1/hello", async (route) => {
+    const response = await route.fetch();
+    const welcome = await response.json();
+    if (!welcome.manifest.features.includes("activity.filters")) welcome.manifest.features.push("activity.filters");
+    await route.fulfill({ response, json: welcome });
+  });
+  await page.route("**/api/v1/rpc", async (route) => {
+    const { method, params } = route.request().postDataJSON();
+    if (method === "list_boards") {
+      directoryCalls += 1;
+      if (directoryCalls === 1) {
+        return route.fulfill({ status: 503, contentType: "application/json", body: JSON.stringify({ ok: false, error: { code: "unavailable", message: "try again", retryable: true } }) });
+      }
+    }
+    if (method === "activity" && params.all_boards) {
+      const result = { items: [], cursor: "dbs_activity.1.t" };
+      return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ ok: true, result }) });
+    }
+    return route.fallback();
+  });
+  await openBoard(page, state, board);
+  await page.getByRole("button", { name: "My Activity" }).press("Enter");
+  await expect(page.getByTestId("activity-boards-error")).toBeVisible();
+  await page.getByTestId("activity-boards-retry").click();
+  const picker = page.getByRole("combobox", { name: "Boards" });
+  await picker.fill("activity-directory");
+  await expect(page.getByRole("option", { name: /activity-directory/ })).toBeVisible();
+  expect(directoryCalls).toBe(2);
+});
+
+test("a project label survives board access removal", async ({ page }) => {
+  const state = readState();
+  const viewer = await newAgent(state, "activity-label-viewer", "human");
+  const keptBoard = await createBoard(state, "activity-label-kept");
+  const lostBoard = await createBoard(state, "activity-label-lost");
+  await joinBoard(state, keptBoard, viewer);
+  await joinBoard(state, lostBoard, viewer);
+  const kept = (await createProjectItem(state, keptBoard, "Keep project")).item;
+  const lost = (await createProjectItem(state, lostBoard, "Drop project")).item;
+  await page.route("**/api/v1/hello", async (route) => {
+    const response = await route.fetch();
+    const welcome = await response.json();
+    if (!welcome.manifest.features.includes("activity.filters")) welcome.manifest.features.push("activity.filters");
+    await route.fulfill({ response, json: welcome });
+  });
+  await page.route("**/api/v1/rpc", async (route) => {
+    const { method, params } = route.request().postDataJSON();
+    if (method === "activity" && params.all_boards) {
+      const result = { items: [], cursor: "dbs_activity.2.t" };
+      return route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ ok: true, result }) });
+    }
+    return route.fallback();
+  });
+  await openBoard(page, state, keptBoard, viewer);
+  await page.getByRole("button", { name: "My Activity" }).press("Enter");
+  const panel = activityPanel(page);
+  const projects = panel.getByRole("combobox", { name: "Projects" });
+  await projects.fill("Keep project");
+  await page.getByRole("option", { name: /Keep project/ }).click();
+  await projects.fill("Drop project");
+  await page.getByRole("option", { name: /Drop project/ }).click();
+  await rpc(state, "remove_member", { board: lostBoard, agent: viewer.agent.id });
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await expect(projects).toHaveValue("");
+  await projects.focus();
+  await expect(panel.getByRole("option", { name: /Keep project/ })).toBeVisible();
+  await expect(panel.getByRole("option", { name: /Selected project/ })).toHaveCount(0);
+  expect(kept.id).toBeTruthy();
+  expect(lost.id).toBeTruthy();
+});
+
 test("My Activity shows the viewer's actions across readable boards", async ({ page }) => {
   const state = readState();
   const viewer = await newAgent(state, "activity-viewer", "human");
