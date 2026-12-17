@@ -2180,6 +2180,71 @@ pub async fn hosted_dependent_capacity_contract(store: Arc<dyn Store>) -> CaseRe
     Ok(())
 }
 
+/// Whether the item card of an event body carries a dependency count.
+fn has_counts(body: &EventBody) -> bool {
+    serde_json::to_value(body).is_ok_and(|wire| {
+        wire["data"]["item"].get("dep_count").is_some()
+            || wire["data"]["item"].get("open_deps").is_some()
+    })
+}
+
+/// Every event of a member's item history, read one event per page.
+async fn history_pages(
+    store: &Arc<dyn Store>,
+    item: board_core::ItemId,
+    member: board_core::AgentId,
+    newest_first: bool,
+) -> Result<Vec<board_core::Event>, StoreError> {
+    let mut events = Vec::new();
+    let mut after = None;
+    for _ in 0..100 {
+        let request = PageRequest::new(Some(1), after)?;
+        let page = tokio::time::timeout(
+            std::time::Duration::from_secs(12),
+            store.item_history_for_member(item, None, request, newest_first, member),
+        )
+        .await
+        .map_err(|_| StoreError::Internal("member history page timed out".into()))??;
+        assert!(page.items.len() <= 1, "{page:?}");
+        events.extend(page.items);
+        after = page.next;
+        if after.is_none() {
+            return Ok(events);
+        }
+    }
+    Err(StoreError::Internal("member history never ended".into()))
+}
+
+/// Checks each member read event against the stored event with the same
+/// position: equal to the stored event with its counts cleared by hand, and
+/// equal to itself after a JSON round trip. Returns the positions of the
+/// events whose stored card carried counts.
+fn cleared_reads(
+    stored: &[board_core::Event],
+    read: &[board_core::Event],
+) -> Result<Vec<board_core::Seq>, StoreError> {
+    let mut counted = Vec::new();
+    for event in read {
+        let raw = stored
+            .iter()
+            .find(|raw| raw.seq == event.seq)
+            .ok_or_else(|| StoreError::Internal(format!("no stored event {:?}", event.seq)))?;
+        let mut cleared = raw.body.clone();
+        cleared.clear_dependency_counts();
+        assert_eq!(event.body, cleared);
+        assert!(!has_counts(&event.body), "{event:?}");
+        let wire = serde_json::to_value(&event.body)
+            .map_err(|error| StoreError::Internal(error.to_string()))?;
+        let again: EventBody = serde_json::from_value(wire)
+            .map_err(|error| StoreError::Internal(error.to_string()))?;
+        assert_eq!(again, cleared);
+        if has_counts(&raw.body) {
+            counted.push(event.seq);
+        }
+    }
+    Ok(counted)
+}
+
 /// A member's item history and activity hold no dependency count on an event
 /// card.
 pub async fn member_history_dependency_counts_contract(store: Arc<dyn Store>) -> CaseResult {
@@ -2248,6 +2313,73 @@ pub async fn member_history_dependency_counts_contract(store: Arc<dyn Store>) ->
     .await;
     store.set_admin_grants_only(false);
     moved?;
+    let retitle = ItemPatch {
+        title: Some(board_core::ItemTitle::parse("dependent renamed")?),
+        ..ItemPatch::default()
+    };
+    store
+        .update_item(&owner, dependent.id, retitle, Precondition::default())
+        .await?;
+    let twin = make_item(&store, dependent_board.board.id, None, "twin", 1)
+        .await?
+        .item;
+    let canonical = make_item(&store, dependent_board.board.id, None, "canonical", 1)
+        .await?
+        .item;
+    let mut input = item_input(
+        dependent_board.board.id,
+        None,
+        "twin child",
+        Position::Bottom,
+        None,
+        None,
+    )?;
+    input.dependencies = vec![task_id(blocker.id)?];
+    let child = store.create_item(&owner, input, None).await?.value.item;
+    for (item, of) in [(child.id, twin.id), (twin.id, canonical.id)] {
+        let mark = MarkDuplicate {
+            repoint_deps: false,
+            message: None,
+            precondition: Precondition::default(),
+        };
+        store.mark_duplicate(&owner, item, of, mark).await?;
+    }
+    let stored = store
+        .item_history(dependent.id, PageRequest::first())
+        .await?
+        .items;
+    let stored_child = store
+        .item_history(child.id, PageRequest::first())
+        .await?
+        .items;
+    let relation = stored_child
+        .iter()
+        .find(|event| {
+            matches!(
+                &event.body,
+                EventBody::RelationsChanged { item: Some(_), .. }
+            ) && has_counts(&event.body)
+        })
+        .ok_or_else(|| StoreError::Internal("no relations event with counts".into()))?
+        .seq;
+    let recount = stored
+        .iter()
+        .find(|event| event.body.is_dependency_recount() && has_counts(&event.body))
+        .ok_or_else(|| StoreError::Internal("no recount event with counts".into()))?
+        .seq;
+    for newest_first in [false, true] {
+        let paged = history_pages(&store, dependent.id, member, newest_first).await?;
+        assert!(paged.len() > 1, "{paged:?}");
+        assert!(cleared_reads(&stored, &paged)?.contains(&recount));
+        let paged = history_pages(&store, child.id, member, newest_first).await?;
+        assert!(paged.len() > 1, "{paged:?}");
+        assert!(cleared_reads(&stored_child, &paged)?.contains(&relation));
+        assert!(paged.iter().any(|event| event.seq == relation
+            && matches!(
+                &event.body,
+                EventBody::RelationsChanged { item: Some(_), .. }
+            )));
+    }
     for newest_first in [false, true] {
         let page = tokio::time::timeout(
             std::time::Duration::from_secs(12),
@@ -2318,27 +2450,33 @@ pub async fn member_history_dependency_counts_contract(store: Arc<dyn Store>) ->
         )
         .await
         .map_err(|_| StoreError::Internal("activity timed out".into()))??;
-        let counted = local.items.iter().any(|event| {
-            serde_json::to_value(&event.body)
-                .is_ok_and(|wire| wire["data"]["item"].get("dep_count").is_some())
-        });
-        assert!(counted, "{local:?}");
+        let recounts = local
+            .items
+            .iter()
+            .filter(|event| event.body.is_dependency_recount())
+            .collect::<Vec<_>>();
+        assert!(
+            !recounts.is_empty() && recounts.iter().all(|event| has_counts(&event.body)),
+            "{local:?}"
+        );
     }
     let mut scan = crate::EventFilter {
         boards: vec![dependent_board.board.id],
         ..crate::EventFilter::default()
     };
-    let counted_cards = |events: &[Arc<board_core::Event>]| -> Result<(bool, bool), StoreError> {
-        let mut recount = false;
-        let mut counted = false;
-        for event in events {
-            recount |= event.body.is_dependency_recount();
-            let wire = serde_json::to_value(&event.body)
-                .map_err(|error| StoreError::Internal(error.to_string()))?;
-            counted |= wire["data"]["item"].get("dep_count").is_some()
-                || wire["data"]["item"].get("open_deps").is_some();
-        }
-        Ok((recount, counted))
+    let counted_cards = |events: &[Arc<board_core::Event>]| -> (bool, bool, bool) {
+        let recount = events
+            .iter()
+            .any(|event| event.body.is_dependency_recount());
+        let recounted = events
+            .iter()
+            .filter(|event| event.body.is_dependency_recount())
+            .all(|event| has_counts(&event.body));
+        (
+            recount,
+            recounted,
+            events.iter().any(|event| has_counts(&event.body)),
+        )
     };
     // A backend without member event scans reports the read as unavailable.
     scan.member = Some(member);
@@ -2351,7 +2489,7 @@ pub async fn member_history_dependency_counts_contract(store: Arc<dyn Store>) ->
     match scanned {
         Err(StoreError::Unavailable(_)) => return Ok(()),
         scanned => {
-            let (recount, counted) = counted_cards(&scanned?.events)?;
+            let (recount, _, counted) = counted_cards(&scanned?.events);
             assert!(
                 recount && !counted,
                 "member scan recount {recount} counts {counted}"
@@ -2365,10 +2503,10 @@ pub async fn member_history_dependency_counts_contract(store: Arc<dyn Store>) ->
     )
     .await
     .map_err(|_| StoreError::Internal("event scan timed out".into()))??;
-    let (recount, counted) = counted_cards(&local)?;
+    let (recount, recounted, _) = counted_cards(&local);
     assert!(
-        recount && counted,
-        "scan recount {recount} counts {counted}"
+        recount && recounted,
+        "scan recount {recount} recount counts {recounted}"
     );
     Ok(())
 }
