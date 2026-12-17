@@ -1632,7 +1632,9 @@ unauthenticated local-administrator Unix socket.
   (missing, unknown, rotated or disabled token), `forbidden` 403
   (authenticated, but the access matrix does not allow it), `not_found` 404,
   `conflict` 409, `snapshot_required` 410, `rate_limited` 429 (retryable;
-  `send_message` beyond its per-sender limits), `unsupported` 501,
+  `send_message` beyond its per-sender limits), `unsupported` 501 (also an
+  operation the store never serves: `details.reason` is `store_unsupported`
+  and `retryable` is false),
   `unavailable` 503, `timeout` 504 (the client gave up waiting; the request
   outcome is unknown), `internal` 500. The one exception to the mapping is
   413 for an upload over the file cap, which keeps the code
@@ -2324,7 +2326,8 @@ One structure and one text grammar serve every list, filter bar, saved view, CLI
   data)` for the kinds the client knows. An unknown kind is skipped and its
   cursor still advances.
 - Snapshot (golden) tests pin the JSON of every request, response and event;
-  a change to a golden file is a protocol change and is reviewed as one.
+  a change to a golden file is a protocol change and is reviewed as one. The
+  error entries include `unsupported_store_unsupported`.
 
 ## 5. Events
 
@@ -3815,6 +3818,15 @@ PostgreSQL item and board deletes are off. Before enabling them, the writer
 must record one `favorites_changed` per owner with current read access in
 the delete transaction. The cascade must remove hidden favorites without
 notifying their owners.
+
+`StoreError::Unsupported(&'static str)` is the answer of a store that never
+serves an operation: the daemon maps it to `unsupported` with
+`details.reason` `store_unsupported`. A permanent gap is `Unsupported`; a
+transient failure (writer closed, database locked, blob I/O, a dropped
+connection) is `Unavailable`. The trait defaults of the operations a backend
+may leave out return `Unsupported`. An `Unsupported` answer means the store
+changed nothing: a trait default runs nothing, and a PostgreSQL `deferred()`
+runs inside the write transaction before the commit and rolls back.
 
 `board-store` defines `#[async_trait] pub trait Store: Send + Sync +
 'static`, used as `Arc<dyn Store>`. It is **command-shaped**: one method per

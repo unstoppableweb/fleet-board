@@ -1899,6 +1899,15 @@ mod tests {
         };
         let err = stub.dispatch(req, &caller).await.expect_err("unsupported");
         assert_eq!(err.code, ErrorCode::Unsupported);
+        assert_eq!(
+            err.message,
+            "item reference resolution is not supported by this store"
+        );
+        assert!(!err.retryable);
+        assert_eq!(
+            err.details,
+            Some(serde_json::json!({"reason": "store_unsupported"}))
+        );
         let dir = tempfile::tempdir().expect("tempdir");
         let db = board_store_sqlite::SqliteStore::open(&dir.path().join("board.db")).expect("db");
         let full = crate::Board::new(Arc::new(db), meta());
