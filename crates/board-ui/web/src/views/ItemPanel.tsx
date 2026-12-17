@@ -1243,8 +1243,11 @@ function Fields(p: { lead?: () => boolean; card: ItemCard; props: ItemPanelProps
     open?.resolve(yes);
   };
   let disposed = false;
+  let releaseWait!: () => void;
+  const gone = new Promise<void>((resolve) => (releaseWait = resolve));
   onCleanup(() => {
     disposed = true;
+    releaseWait();
     answerSteal(false);
   });
   let picker: HTMLSelectElement | undefined;
@@ -1258,7 +1261,7 @@ function Fields(p: { lead?: () => boolean; card: ItemCard; props: ItemPanelProps
       if (disposed || p.blocked()) return false;
       if (picker) picker.value = card().owner?.id ?? "";
       try {
-        await withStyles(loadConfirmDialog);
+        await Promise.race([withStyles(loadConfirmDialog), gone]);
       } catch (error) {
         if (!disposed) p.report(PANEL_WHAT.owner, error);
         return false;
