@@ -4989,6 +4989,7 @@ impl Board {
             params.filter.as_deref(),
             filter_expr,
         )?;
+        self.check_filter_features(&expr)?;
         let limit = params.limit.unwrap_or(limits::DEFAULT_BOARD_PER_STATUS);
         if !(1..=limits::MAX_BOARD_PER_STATUS).contains(&limit) {
             return Err(ApiError::invalid_request(format!(
@@ -5200,6 +5201,7 @@ impl Board {
             params.filter.as_deref(),
             params.filter_expr,
         )?;
+        self.check_filter_features(&expr)?;
         let shape = QueryShape {
             method: "facet_counts",
             order: None,
@@ -5336,6 +5338,16 @@ impl Board {
         self.filter_names(expr, default_board.as_ref(), true).await
     }
 
+    fn check_filter_features(&self, expr: &board_core::filter::FilterExpr) -> Result<(), ApiError> {
+        if expr
+            .conditions()
+            .any(|condition| condition.field == board_core::filter::FilterField::Favorite)
+        {
+            self.require_favorites()?;
+        }
+        Ok(())
+    }
+
     /// `parse_filter`: the filter language's one parser.
     async fn parse_filter(
         &self,
@@ -5345,6 +5357,7 @@ impl Board {
         // Syntax first, then (with a scope) names resolved against the
         // scope's catalog.
         let expr = board_core::filter::parse(&params.text).map_err(filter_parse_error)?;
+        self.check_filter_features(&expr)?;
         let resolved = if params.all_boards || !params.boards.is_empty() {
             let catalog = self
                 .filter_catalog(ctx, &params.boards, params.all_boards, &expr)

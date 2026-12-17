@@ -1933,5 +1933,22 @@ mod tests {
                 .expect_err("unsupported");
             assert_eq!(error.code, ErrorCode::Unsupported);
         }
+        for request in [
+            serde_json::json!({"method":"parse_filter","params":{"text":"favorite:me"}}),
+            serde_json::json!({"method":"query_items","params":{
+                "all_boards":true,"kind":"task","filter":"(favorite:me OR priority:high)"
+            }}),
+            serde_json::json!({"method":"facet_counts","params":{
+                "all_boards":true,"kind":"project","property":"priority",
+                "filter_expr":{"all":[{"field":"favorite","op":"is","values":["me"]}]}
+            }}),
+        ] {
+            let request = serde_json::from_value(request).expect("filter request");
+            let error = stub
+                .dispatch(request, &caller)
+                .await
+                .expect_err("unsupported filter");
+            assert_eq!(error.code, ErrorCode::Unsupported);
+        }
     }
 }

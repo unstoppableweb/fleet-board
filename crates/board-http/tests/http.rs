@@ -6631,6 +6631,85 @@ async fn favorites_recheck_hosted_grants_on_replay() -> TestResult {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn favorite_filters_use_the_session_on_every_page() -> TestResult {
+    let harness = Harness::start().await?;
+    let first = create_item(&harness, "saved").await?;
+    let (reader, token) = harness.fixture_agent("saved-reader").await?;
+    let call = |request| harness.fixture_ok(Some(&token), request);
+    let create = |title| {
+        harness.fixture_rpc(
+            "create_item",
+            json!({"board":"saved","kind":"task","title":title}),
+        )
+    };
+    let middle = create("Between").await?;
+    let middle_id = middle["result"]["item"]["id"].as_str().ok_or("item")?;
+    harness
+        .fixture_rpc("favorite", json!({"item":middle_id}))
+        .await?;
+    let last = create("Last").await?;
+    let last = last["result"]["item"]["id"].as_str().ok_or("item")?;
+    let add = |item: &str| json!({"method":"favorite","params":{"item":item}});
+    call(add(last)).await?;
+    call(add(&first)).await?;
+    let mut expected = [first.as_str(), last];
+    expected.sort_unstable();
+    let page = call(json!({"method":"list_favorites","params":{"limit":1}})).await?;
+    let head = &page["result"]["inbox_cursor"];
+    assert_eq!(page["result"]["items"], json!([expected[0]]));
+    let next = &page["result"]["next"];
+    assert_eq!(next.as_str(), Some(expected[0]));
+    let end = call(json!({"method":"list_favorites","params":{"after":next}})).await?;
+    assert_eq!(
+        end["result"],
+        json!({"items":[expected[1]],"inbox_cursor":head})
+    );
+
+    let parsed = call(json!({"method":"parse_filter","params":{
+        "all_boards":true,"text":"favorite:me"
+    }}))
+    .await?;
+    assert_eq!(parsed["result"]["classes"], json!(["server"]));
+    assert_eq!(
+        parsed["result"]["resolved"]["all"][0]["values"]["values"],
+        json!([reader])
+    );
+    let structure = &parsed["result"]["filter"];
+    let query = json!({"method":"query_items","params":{
+        "all_boards":true,"kind":"task","filter_expr":structure,
+        "order":"title","group_by":"board","limit":1
+    }});
+    let grouped = call(query.clone()).await?;
+    let group = &grouped["result"]["groups"][0];
+    assert_eq!(group["total"], 2);
+    assert_eq!(group["items"][0]["id"], first);
+    let mut continuation = query.clone();
+    continuation["params"]["group"].clone_from(&group["key"]);
+    continuation["params"]["after"].clone_from(&group["next"]);
+    let end = call(continuation).await?;
+    assert_eq!(end["result"]["items"][0]["id"], last);
+    assert!(end["result"].get("next").is_none());
+    let facet = json!({"method":"facet_counts","params":{
+        "all_boards":true,"kind":"task","property":"board","filter":"favorite:me"
+    }});
+    assert_eq!(call(facet.clone()).await?["result"]["total"], 2);
+    let owner = harness.fixture_ok(Some(&harness.token), facet).await?;
+    assert_eq!(owner["result"]["total"], 1);
+    for name in [reader.as_str(), "@saved-reader", "@me"] {
+        let mut invalid = query.clone();
+        invalid["params"]["filter_expr"]["all"][0]["values"] = json!([name]);
+        let text = json!({"method":"query_items","params":{
+            "all_boards":true,"kind":"task","filter":format!("favorite:{name}")
+        }});
+        for request in [invalid, text] {
+            let (status, _) = harness.rpc_as(true, Some(&token), request).await?;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+        }
+    }
+    harness.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hosted_resolve_items_omits_ungranted_boards_and_aliases() -> TestResult {
     let h = Harness::start_gated(None, None, "127.0.0.1:0", McpMode::Off, None, true).await?;
     let (setup_agent, setup_token) = h.fixture_agent("resolve-setup").await?;
