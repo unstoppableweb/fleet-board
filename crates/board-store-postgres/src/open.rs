@@ -139,7 +139,7 @@ fn connection_lost(error: &postgres::Error) -> bool {
 
 impl SetupError {
     /// Preserves connection loss through session initialization.
-    #[cfg(feature = "pg-tests")]
+    #[cfg(feature = "store")]
     pub(crate) fn initialize(error: postgres::Error) -> Self {
         match Self::from(error) {
             Self::Connection => Self::Connection,

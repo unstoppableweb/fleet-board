@@ -58,7 +58,7 @@ mod items {
     use std::{error::Error, future::Future, sync::Arc};
 
     use board_store::{Store, StoreError, conformance};
-    use board_store_postgres::{conformance_store, migrate};
+    use board_store_postgres::{PgStore, migrate};
     use postgres::NoTls;
 
     use crate::{fixture::Workspace, harness::TestResult};
@@ -81,8 +81,13 @@ mod items {
         run: impl FnOnce(Arc<dyn Store>) -> Fut,
     ) -> TestResult {
         let workspace = workspace()?;
-        let store = conformance_store(&workspace.runtime_config(), &workspace.schema, None)?;
-        runtime()?.block_on(run(store))?;
+        let store = PgStore::open(&workspace.runtime_config(), NoTls, &workspace.schema, None)?;
+        let store = Arc::new(store);
+        let runtime = runtime()?;
+        runtime.block_on(run(store.clone()))?;
+        // Closing needs the only handle: the case holds none after it ends.
+        let store = Arc::try_unwrap(store).map_err(|_| "the case kept a store handle")?;
+        runtime.block_on(store.close())?;
         Ok(())
     }
 
