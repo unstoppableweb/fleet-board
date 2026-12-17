@@ -195,4 +195,14 @@ test("the preview renders files in tabs, caps large files and reopens from a cop
   await expect(page).toHaveURL(`${waiting}/a/${markdown.attachment.id}`);
   await title.press("Escape");
   await expect(page).toHaveURL(waiting);
+
+  const saved = `${boardUrl(state, board)}/i/1/a/`;
+  await page.goto(saved + notes.attachment.id);
+  await expect(title).toHaveText("notes.txt");
+  const slug = `${board}-renamed`;
+  await rpc(state, "update_board", { board, slug });
+  await expect(page).toHaveURL(`${boardUrl(state, slug)}/i/1/a/${notes.attachment.id}`);
+  await page.goto(saved + markdown.attachment.id);
+  await expect(title).toHaveText("plan.md");
+  await expect(dialog.getByRole("tab")).toHaveCount(2);
 });

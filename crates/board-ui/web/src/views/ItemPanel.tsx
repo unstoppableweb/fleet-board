@@ -83,6 +83,7 @@ export interface ItemPanelProps {
   membershipFailed?: boolean;
   retryMembership?: () => void;
   addressBoard?: string;
+  routeSlug?: string;
   waitingSlug?: string;
   slug: () => string;
   /** The board view's kind (links to related items stay in it). */
@@ -588,7 +589,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
     const waiting = props.layout === "pane";
     const route = !waiting && parseRoute(location.hash);
     if (route) {
-      if (route.item === props.number && route.slug === addressBoard() && route.kind === props.kind) return route.attachment ?? null;
+      if (route.item === props.number && (route.slug === addressBoard() || route.slug === props.routeSlug) && route.kind === props.kind) return route.attachment ?? null;
       return;
     }
     const item = parseUnifiedRoute(location.hash, waiting ? "waiting" : "unified")?.item;
