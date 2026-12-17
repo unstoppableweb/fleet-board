@@ -8,9 +8,12 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use board_core::{AgentId, InboxEventBody, ItemId, MessageId, StoreId, WikiPath};
+use board_core::{
+    AgentId, EventTag, InboxEvent, InboxEventBody, ItemId, MessageId, Seq, StoreId, Timestamp,
+};
+use board_store::Store;
 use board_store_postgres::{
-    CURRENT_VERSION, MigrateError, RuntimeOpenError, migrate, open_runtime,
+    CURRENT_VERSION, MigrateError, RuntimeOpenError, conformance_store, migrate, open_runtime,
 };
 use board_store_sqlite::SCHEMA_VERSION;
 use postgres::{Client, Config, GenericClient, IsolationLevel, NoTls, error::SqlState};
@@ -1062,31 +1065,63 @@ fn favorites_upgrade_keeps_workspace_and_private_head() -> TestResult {
             .map_err(safe("apply the predecessor migration"))?;
     }
     seed_slug_owner(&mut migrator, schema)?;
+    let recipient = AgentId::new();
+    let recipient_text = recipient.to_string();
     migrator
-        .batch_execute(&format!(
-            "UPDATE {schema}.agents SET inbox_seq=1,inbox_tag=9 WHERE id='agent_a';
-             INSERT INTO {schema}.inbox_events VALUES ('agent_a',1,9,10,'messages_read','{{}}');"
-        ))
-        .map_err(safe("seed private head"))?;
+        .batch_execute(&insert_agent(schema, &recipient_text, "Inbox", 2))
+        .map_err(safe("seed the inbox agent"))?;
+    let event = InboxEvent {
+        recipient,
+        seq: Seq(1),
+        tag: EventTag(9),
+        at: Timestamp(10),
+        redacted: false,
+        body: InboxEventBody::FavoritesChanged {},
+    };
+    let data = serde_json::to_string(&event)?;
+    migrator
+        .execute(
+            &format!(
+                "UPDATE {schema}.agents SET inbox_seq=1,inbox_tag=9 WHERE id=$1;
+                 INSERT INTO {schema}.inbox_events (recipient,seq,tag,at,kind,data)
+                 VALUES ($1,$2,$3,$4,$5,$6)"
+            ),
+            &[
+                &recipient_text,
+                &1_i64,
+                &9_i64,
+                &10_i64,
+                &event.body.kind(),
+                &data,
+            ],
+        )
+        .map_err(safe("seed private event"))?;
     let mut expected = meta(&mut migrator, schema)?;
     expected.insert("postgres_schema".into(), CURRENT_VERSION.to_string());
     expected.insert("sqlite_schema".into(), SCHEMA_VERSION.to_string());
     migrate(&workspace.migrator_config(), NoTls, schema)?;
     assert_eq!(meta(&mut migrator, schema)?, expected);
     assert_eq!(tables(&mut migrator, schema)?, PORTED);
+    workspace.grant_runtime_access()?;
+    let store = conformance_store(&workspace.runtime_config(), schema, None)?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let start = Cursor::start(store.store_id());
+    assert_eq!(runtime.block_on(store.inbox_after(recipient, &start, 10))?, [std::sync::Arc::new(event.clone())]);
+    assert_eq!(runtime.block_on(store.inbox_head(recipient))?, Cursor {
+        store_id: store.store_id(),
+        seq: Seq(1),
+        tag: EventTag(9),
+    });
     let preserved: bool = migrator
         .query_one(
-            &format!(
-                "SELECT EXISTS (SELECT 1 FROM {schema}.agents a JOIN {schema}.inbox_events e
-                 ON e.recipient=a.id AND e.seq=a.inbox_seq AND e.tag=a.inbox_tag
-                 WHERE a.id='agent_a' AND e.seq=1 AND e.tag=9)
-                 AND NOT EXISTS (SELECT 1 FROM {schema}.favorites)"
-            ),
+            &format!("SELECT NOT EXISTS (SELECT 1 FROM {schema}.favorites)"),
             &[],
         )
-        .map_err(safe("check private head"))?
+        .map_err(safe("check favorites table"))?
         .try_get(0)
-        .map_err(safe("read private head check"))?;
+        .map_err(safe("read favorites table check"))?;
     assert!(preserved);
     Ok(())
 }
