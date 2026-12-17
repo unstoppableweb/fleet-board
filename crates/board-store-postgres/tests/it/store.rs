@@ -3113,6 +3113,155 @@ mod statements {
             .map_err(|_| Box::<dyn std::error::Error>::from("the case took over 12 s"))?
     }
 
+    #[test]
+    fn recipient_rank_plan_and_pages() -> TestResult {
+        use board_store::{FindItemsQuery, ItemSearch};
+        let workspace = workspace()?;
+        let (store, capture) = capturing_store(&workspace.runtime_config(), &workspace.schema)?;
+        let (recipient, statements) = runtime()?.block_on(within(async {
+            let asker = agent(&store, "rank-asker", 91).await?;
+            let recipient = agent(&store, "rank-agent", 92)
+                .await?
+                .actor
+                .id()
+                .ok_or("agent")?;
+            let other = agent(&store, "rank-other", 93)
+                .await?
+                .actor
+                .id()
+                .ok_or("other")?;
+            let mut boards = [
+                board(&store, &asker, "rank-a").await?,
+                board(&store, &asker, "rank-b").await?,
+            ];
+            boards.sort_by_key(ToString::to_string);
+            let mut expected = Vec::new();
+            let pre = Precondition::default();
+            for board_id in boards {
+                for index in 0..3 {
+                    let item = task(&store, &asker, board_id, &format!("item {index}")).await?;
+                    for target in [other, recipient] {
+                        if index == 1 && target == recipient {
+                            continue;
+                        }
+                        let ask = input(json!({"agent":target, "question":"Ready?"}))?;
+                        store
+                            .set_waiting_with_replace(&asker, item, ask, None, pre)
+                            .await?;
+                    }
+                    if index != 1 {
+                        expected.push(item);
+                    }
+                }
+            }
+            let mut query = FindItemsQuery::from_search(ItemSearch {
+                waiting_on: Some(recipient),
+                ..ItemSearch::default()
+            });
+            let recording = capture.start(".item_waits");
+            for pass in 0..3 {
+                if pass == 1 {
+                    query.prefer_board = Some(boards[1]);
+                    query.search.title = Some(board_core::TitleQuery::parse("ITEM")?);
+                    expected.rotate_left(2);
+                } else if pass == 2 {
+                    query.search.category = store
+                        .get_item(expected[0])
+                        .await?
+                        .value
+                        .card
+                        .status_category;
+                    assert!(query.search.category.is_some());
+                }
+                for limit in [1, 2] {
+                    let mut after = None;
+                    let mut found = Vec::new();
+                    for _ in 0..=expected.len() {
+                        let page = store
+                            .find_items(
+                                query.clone(),
+                                PageRequest {
+                                    limit,
+                                    after: after.take(),
+                                },
+                            )
+                            .await?;
+                        found.extend(page.items.iter().map(|card| card.id));
+                        after = page.next;
+                        if after.is_none() {
+                            break;
+                        }
+                    }
+                    assert!(after.is_none());
+                    assert_eq!(found, expected);
+                }
+            }
+            query.sort = board_core::ItemSort::Waiting;
+            query.prefer_board = None;
+            query.search = ItemSearch {
+                waiting_on: Some(recipient),
+                ..ItemSearch::default()
+            };
+            let first = store
+                .find_items(
+                    query.clone(),
+                    PageRequest {
+                        limit: 2,
+                        after: None,
+                    },
+                )
+                .await?;
+            let last = store
+                .find_items(
+                    query,
+                    PageRequest {
+                        limit: 2,
+                        after: first.next,
+                    },
+                )
+                .await?;
+            let mut ids: Vec<_> = first
+                .items
+                .iter()
+                .chain(&last.items)
+                .map(|card| card.id)
+                .collect();
+            ids.sort_by_key(ToString::to_string);
+            expected.sort_by_key(ToString::to_string);
+            assert_eq!(ids, expected);
+            Ok((recipient, recording.take()?))
+        }))?;
+        let seek = statements
+            .iter()
+            .find(|sql| sql.contains("(w.board_id,w.item_number)>($2,$3)"))
+            .ok_or("missing rank cursor")?;
+        assert!(
+            statements
+                .iter()
+                .any(|sql| sql.contains("w.item_id=i.id AND w.agent_id="))
+        );
+        let mut client = workspace.runtime()?;
+        client.batch_execute(
+            "SET enable_seqscan=off; SET enable_bitmapscan=off; SET enable_sort=off",
+        )?;
+        let plan = client
+            .query(
+                &format!("EXPLAIN (COSTS OFF) {seek}"),
+                &[&recipient.to_string(), &"", &0_i64, &2_i64],
+            )?
+            .into_iter()
+            .map(|row| row.get::<_, String>(0))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            plan.contains("item_waits_active_agent_rank")
+                && plan.contains("Index Cond:")
+                && !plan.contains("Sort "),
+            "{plan}"
+        );
+        Ok(())
+    }
+
     /// The first page and the continuation of the activity list order by the
     /// expressions and the null order of the `items_board_kind_activity`
     /// index, and the pages hold the owned task first, then the unowned tasks
