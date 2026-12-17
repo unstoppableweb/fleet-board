@@ -6501,6 +6501,136 @@ async fn hosted_duplicate_replies_omit_ungranted_dependents() -> TestResult {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn favorites_follow_the_session_and_private_stream() -> TestResult {
+    let harness = Harness::start().await?;
+    let task = create_item(&harness, "stars").await?;
+    let (reader, token) = harness.fixture_agent("star-reader").await?;
+    let (_, other_token) = harness.fixture_agent("other-reader").await?;
+    let call = |request| harness.fixture_ok(Some(&token), request);
+    let list = json!({"method":"list_favorites","params":{}});
+    let add = json!({"method":"favorite","params":{"item":"stars#1"}});
+    let remove = json!({"method":"unfavorite","params":{"item":task}});
+    let (status, initial) = harness.rpc_as(true, Some(&token), list.clone()).await?;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "list_favorites requires a registered reader, not membership"
+    );
+    assert_eq!(initial["result"]["items"], json!([]));
+    let before = &initial["result"]["inbox_cursor"];
+    let other = harness.fixture_ok(Some(&other_token), list.clone()).await?;
+    for request in [&add, &remove, &list] {
+        for tcp in [true, false] {
+            let (status, _) = harness.rpc_as(tcp, None, request.clone()).await?;
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+        }
+        let mut attributed = request.clone();
+        attributed["meta"] = json!({"on_behalf_of":reader});
+        let (status, _) = harness.rpc_as(false, None, attributed).await?;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    let added = call(add.clone()).await?;
+    let cursor = &added["result"]["inbox_cursor"];
+    assert!(cursor.is_string());
+    assert_ne!(cursor, before);
+    assert_eq!(added["result"]["replayed"], false);
+    assert_eq!(
+        harness.fixture_ok(Some(&other_token), list.clone()).await?,
+        other
+    );
+    let noop = call(add).await?;
+    assert!(noop["result"].get("inbox_cursor").is_none());
+    assert_eq!(noop["result"]["cursor"], added["result"]["cursor"]);
+    let exact = call(json!({"method":"list_favorites","params":{"item":task}})).await?;
+    assert_eq!(
+        exact["result"],
+        json!({"items":[task],"inbox_cursor":cursor})
+    );
+    for params in [
+        json!({"item":task,"limit":1}),
+        json!({"item":task,"after":task}),
+        json!({"limit":201}),
+        json!({"limit":0}),
+    ] {
+        let request = json!({"method":"list_favorites","params":params});
+        let (status, _) = harness.rpc_as(true, Some(&token), request).await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    let mut stream = open_inbox_stream(&harness, &token, Some(before)).await?;
+    let mut parser = SseParser::new();
+    let replay = next_message(&mut stream, &mut parser).await?;
+    assert_eq!(replay.id.as_deref(), cursor.as_str());
+    let event: Value = serde_json::from_str(&replay.data)?;
+    assert_eq!(event["kind"], "favorites_changed");
+    assert_eq!(event["data"], json!({}));
+    assert_eq!(&event["cursor"], cursor);
+    let removed = call(remove).await?;
+    assert_eq!(removed["result"]["cursor"], added["result"]["cursor"]);
+    let live = next_message(&mut stream, &mut parser).await?;
+    assert_eq!(
+        live.id.as_deref(),
+        removed["result"]["inbox_cursor"].as_str()
+    );
+    let event: Value = serde_json::from_str(&live.data)?;
+    assert_eq!(event["kind"], "favorites_changed");
+    assert_eq!(event["data"], json!({}));
+    assert_eq!(event["cursor"], removed["result"]["inbox_cursor"]);
+    drop(stream);
+    assert_eq!(call(list.clone()).await?["result"]["items"], json!([]));
+    assert_eq!(harness.fixture_ok(Some(&other_token), list).await?, other);
+    let poll = json!({"method":"inbox_after","params":{"after":other["result"]["inbox_cursor"]}});
+    let batch = harness.fixture_ok(Some(&other_token), poll).await?;
+    assert_eq!(batch["result"]["events"], json!([]));
+    harness.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn favorites_recheck_hosted_grants_on_replay() -> TestResult {
+    let harness = Harness::start_gated(None, None, "127.0.0.1:0", McpMode::Off, None, true).await?;
+    let (reader, token) = harness.fixture_agent("project-reader").await?;
+    harness.create_fixture_board("projects").await?;
+    harness
+        .fixture_membership("add_member", "projects", &reader)
+        .await?;
+    let created = harness
+        .fixture_rpc(
+            "create_item",
+            json!({"board":"projects","kind":"project","title":"Release"}),
+        )
+        .await?;
+    let project = &created["result"]["item"]["id"];
+    let add = json!({"method":"favorite","params":{"item":project},"meta":{"idempotency_key":"project-star"}});
+    let call = |request| harness.fixture_ok(Some(&token), request);
+    let page = json!({"method":"list_favorites","params":{"limit":1}});
+    let saved = call(add.clone()).await?;
+    assert_eq!(
+        call(page.clone()).await?["result"]["items"],
+        json!([project])
+    );
+    harness
+        .fixture_membership("remove_member", "projects", &reader)
+        .await?;
+    let (status, _) = harness.rpc_as(true, Some(&token), add.clone()).await?;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let hidden = call(page).await?;
+    assert_eq!(hidden["result"]["items"], json!([]));
+    assert!(hidden["result"].get("next").is_none());
+    let exact = call(json!({"method":"list_favorites","params":{"item":project}})).await?;
+    assert_eq!(exact, hidden);
+    harness
+        .fixture_membership("add_member", "projects", &reader)
+        .await?;
+    let replay = call(add).await?;
+    assert_eq!(replay["result"]["replayed"], true);
+    for field in ["cursor", "inbox_cursor"] {
+        assert_eq!(replay["result"][field], saved["result"][field]);
+    }
+    harness.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hosted_resolve_items_omits_ungranted_boards_and_aliases() -> TestResult {
     let h = Harness::start_gated(None, None, "127.0.0.1:0", McpMode::Off, None, true).await?;
     let (setup_agent, setup_token) = h.fixture_agent("resolve-setup").await?;

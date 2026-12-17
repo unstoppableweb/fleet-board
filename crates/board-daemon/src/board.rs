@@ -983,6 +983,13 @@ impl Board {
                 .retain(|name| *name != feature::ITEM_RESOLVE_REFS);
             manifest.methods.retain(|name| name != "resolve_items");
         }
+        if !self.store.supports_favorites() {
+            manifest.features.retain(|name| name != feature::FAVORITES);
+            manifest.methods.retain(|name| {
+                !matches!(name.as_str(), "favorite" | "unfavorite" | "list_favorites")
+            });
+            manifest.events.retain(|kind| kind != "favorites_changed");
+        }
         manifest
     }
 
@@ -2248,6 +2255,13 @@ impl Board {
     }
 
     async fn authorize(&self, body: &RequestBody, actor: &ActorRef) -> Result<(), ApiError> {
+        if matches!(
+            body,
+            RequestBody::Favorite(_) | RequestBody::Unfavorite(_) | RequestBody::ListFavorites(_)
+        ) {
+            board_store::favorite_owner(actor).map_err(map_store_error)?;
+            return self.require_favorites();
+        }
         if actor.is_local_admin() {
             if matches!(body.name(), "get_settings" | "set_settings") {
                 return Ok(());
@@ -2403,6 +2417,16 @@ impl Board {
             cursor: written.cursor,
             replayed: written.replayed,
         })
+    }
+
+    fn require_favorites(&self) -> Result<(), ApiError> {
+        if self.store.supports_favorites() {
+            Ok(())
+        } else {
+            Err(ApiError::unsupported(
+                "favorites are not supported by this store",
+            ))
+        }
     }
 
     async fn dispatch_body(
@@ -3719,6 +3743,39 @@ impl Board {
                 value(&rpc::ResolveItemsResult {
                     items: snapshot.value,
                     cursor: snapshot.cursor,
+                })
+            }
+            RequestBody::Favorite(params) => favorite_ack(
+                self.store
+                    .favorite(ctx, params.item)
+                    .await
+                    .map_err(map_store_error)?,
+            ),
+            RequestBody::Unfavorite(params) => favorite_ack(
+                self.store
+                    .unfavorite(ctx, params.item)
+                    .await
+                    .map_err(map_store_error)?,
+            ),
+            RequestBody::ListFavorites(params) => {
+                let page = if params.limit.is_some() || params.after.is_some() {
+                    Some(PageRequest {
+                        limit: params.limit.unwrap_or(50),
+                        after: params.after,
+                    })
+                } else {
+                    None
+                };
+                let members_only = self.hosted_read_member(&ctx.actor).is_some();
+                let favorites = self
+                    .store
+                    .list_favorites(&ctx.actor, members_only, params.item, page)
+                    .await
+                    .map_err(map_store_error)?;
+                value(&rpc::ListFavoritesResult {
+                    items: favorites.items,
+                    next: favorites.next,
+                    inbox_cursor: favorites.inbox_cursor,
                 })
             }
             RequestBody::ListItems(params) => {
@@ -5957,6 +6014,7 @@ pub fn hosted_write_target(body: &RequestBody) -> board_store::write_scope::Targ
         RequestBody::ResolveThread(params) => return Target::Comment(params.root, params.answer),
         RequestBody::ReopenThread(params) => return Target::Comment(params.root, None),
         RequestBody::DeleteAttachment(params) => return Target::Attachment(params.attachment),
+        RequestBody::Favorite(params) | RequestBody::Unfavorite(params) => &params.item,
         RequestBody::UpdateItem(params) => &params.item,
         RequestBody::MoveItem(params) => &params.item,
         RequestBody::MoveItemBoard(params) => {
@@ -6005,6 +6063,7 @@ pub fn hosted_write_target(body: &RequestBody) -> board_store::write_scope::Targ
         | RequestBody::GetBoard(_)
         | RequestBody::GetItem(_)
         | RequestBody::ResolveItems(_)
+        | RequestBody::ListFavorites(_)
         | RequestBody::ListComments(_)
         | RequestBody::GetComment(_)
         | RequestBody::ListBoardWatches(_)
@@ -6713,6 +6772,14 @@ fn claimed_written(
     })
 }
 
+fn favorite_ack(written: Written<()>) -> Result<Value, ApiError> {
+    value(&rpc::MutationAck {
+        cursor: written.cursor,
+        replayed: written.replayed,
+        inbox_cursor: written.inbox_cursor,
+    })
+}
+
 fn replay_result(method: &str, stored: StoredResult) -> Result<Value, ApiError> {
     if matches!(
         method,
@@ -6775,6 +6842,7 @@ fn replay_result(method: &str, stored: StoredResult) -> Result<Value, ApiError> 
             })
         }
         "create_label" | "update_label" => label_written(restored(stored)?),
+        "favorite" | "unfavorite" => favorite_ack(restored(stored)?),
         "delete_label" | "leave_board" => {
             let written = restored::<()>(stored)?;
             value(&serde_json::json!({"cursor":written.cursor,"replayed":true}))

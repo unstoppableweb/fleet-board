@@ -1904,5 +1904,34 @@ mod tests {
         let full = crate::Board::new(Arc::new(db), meta());
         assert!(full.manifest().has_feature(feature::ITEM_RESOLVE_REFS));
         assert!(full.manifest().has_method("resolve_items"));
+        let supported = full.manifest();
+        let unsupported = stub.manifest();
+        for (manifest, enabled) in [(&supported, true), (&unsupported, false)] {
+            assert_eq!(manifest.has_feature(feature::FAVORITES), enabled);
+            assert_eq!(
+                manifest
+                    .events
+                    .iter()
+                    .any(|kind| kind == "favorites_changed"),
+                enabled
+            );
+        }
+        for method in ["favorite", "unfavorite", "list_favorites"] {
+            assert!(supported.has_method(method));
+            assert!(!unsupported.has_method(method));
+            let params = if method == "list_favorites" {
+                serde_json::json!({})
+            } else {
+                serde_json::json!({"item":"ops#1"})
+            };
+            let request =
+                serde_json::from_value(serde_json::json!({"method":method,"params":params}))
+                    .expect("request");
+            let error = stub
+                .dispatch(request, &caller)
+                .await
+                .expect_err("unsupported");
+            assert_eq!(error.code, ErrorCode::Unsupported);
+        }
     }
 }
