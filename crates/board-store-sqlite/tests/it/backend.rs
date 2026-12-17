@@ -15629,7 +15629,7 @@ async fn hidden_favorite_delete_notifies_only_current_members() -> TestResult {
     )
     .await?;
     run(
-        owner,
+        admin.actor.id().ok_or("admin")?,
         "remove_member",
         Target::AdminBoard(BoardRef::Id(board)),
         store.remove_member(&admin, board, AgentLookup::Id(reader_id), false),
