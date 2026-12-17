@@ -1,4 +1,4 @@
-import { batch, createEffect, createMemo, createSignal, on, onCleanup, type Accessor } from "solid-js";
+import { batch, createEffect, createMemo, createSignal, on, onCleanup, type Accessor, type Signal } from "solid-js";
 import { uid } from "../ui/ids";
 import type { AttachmentsEnv } from "./Attachments";
 
@@ -15,7 +15,7 @@ export interface PreviewProps {
 export interface PreviewTab {
   id: string;
   label: string;
-  mode: boolean;
+  mode: Signal<boolean>;
   whole: boolean;
   top: number;
   left: number;
@@ -40,14 +40,16 @@ export function previewTabs(props: PreviewProps, focus: () => void) {
   function add(id: string): PreviewTab {
     const known = tabs().find(tab => tab.id === id);
     if (known) return known;
-    const tab = { id, label: uid("file"), mode: false, whole: false, top: 0, left: 0 };
+    const tab = { id, label: uid("file"), mode: createSignal(false), whole: false, top: 0, left: 0 };
     setTabs([...tabs(), tab]);
     return tab;
   }
 
   function select(tab: PreviewTab, move = true): void {
-    setLink(undefined);
-    setSelected(tab);
+    batch(() => {
+      setLink(undefined);
+      setSelected(tab);
+    });
     props.address(tab.id);
     if (move) queueMicrotask(focus);
   }
@@ -57,8 +59,10 @@ export function previewTabs(props: PreviewProps, focus: () => void) {
     if (index < 0) return;
     const remaining = tabs().filter(other => other !== tab);
     const next = selected() === tab ? remaining[index] ?? remaining.at(-1) : selected();
-    const lost = document.activeElement?.closest(".preview-tab")?.contains(document.getElementById(tab.label)) ||
-      (selected() === tab && document.activeElement?.closest(".preview-body, .preview-actions"));
+    const focused = document.activeElement;
+    const lost = focused?.closest(".preview-tab")?.contains(document.getElementById(tab.label)) ||
+      (selected() === tab && focused?.closest(".preview-body, .preview-actions")) ||
+      (!next && focused?.closest(".preview-divider, .preview"));
     setTabs(remaining);
     setSelected(next);
     if (!link() || user) {
@@ -74,7 +78,11 @@ export function previewTabs(props: PreviewProps, focus: () => void) {
     props.clicks.clear();
     const move = clicked ? document.activeElement === props.opener() : !!document.activeElement?.closest(".preview");
     if (files.has(id)) select(add(id), move);
-    else setLink(id);
+    else if (clicked && files.wasRemoved(id)) {
+      const previous = tabs().at(-1);
+      if (previous) select(previous, move);
+      else props.close(move);
+    } else setLink(id);
   }));
 
   createEffect(() => {

@@ -11,7 +11,7 @@
 // the tab's (display name, @name, and its kind); a link for anyone but a
 // human agent (`board web` issues human links only) gets the "isn't valid"
 // notice instead. The token itself is never shown. It is portalled onto the
-// modal layer after any dialog already open (an attachment preview), so it is
+// modal layer after any dialog already open, so it is
 // drawn on top, and it takes the keys first (a window capture listener runs
 // before a dialog's document one).
 import { createSignal, onCleanup, onMount, Show, type JSX } from "solid-js";
@@ -37,6 +37,11 @@ export function TokenSwitch(props: {
   confirm: () => void;
 }): JSX.Element {
   let box: HTMLDivElement | undefined;
+  const opener = document.activeElement;
+  onCleanup(() => {
+    if (opener instanceof HTMLElement && opener.isConnected && opener.closest("[data-split]") &&
+        (document.activeElement === document.body || box?.contains(document.activeElement))) opener.focus({ preventScroll: true });
+  });
   const [armed, setArmed] = createSignal(false);
   const arming = setTimeout(() => setArmed(true), ARM_MS);
   onCleanup(() => clearTimeout(arming));
