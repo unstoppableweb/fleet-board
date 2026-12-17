@@ -9,7 +9,8 @@ use std::{
 };
 
 use board_core::{
-    AgentId, EventTag, InboxEvent, InboxEventBody, ItemId, MessageId, Seq, StoreId, Timestamp,
+    AgentId, Cursor, EventTag, InboxEvent, InboxEventBody, ItemId, MessageId, Seq, StoreId,
+    Timestamp,
 };
 use board_store::Store;
 use board_store_postgres::{
@@ -1108,12 +1109,16 @@ fn favorites_upgrade_keeps_workspace_and_private_head() -> TestResult {
         .enable_all()
         .build()?;
     let start = Cursor::start(store.store_id());
-    assert_eq!(runtime.block_on(store.inbox_after(recipient, &start, 10))?, [std::sync::Arc::new(event.clone())]);
-    assert_eq!(runtime.block_on(store.inbox_head(recipient))?, Cursor {
-        store_id: store.store_id(),
-        seq: Seq(1),
-        tag: EventTag(9),
-    });
+    let events = runtime.block_on(store.inbox_after(recipient, &start, 10))?;
+    assert_eq!(events, vec![std::sync::Arc::new(event.clone())]);
+    assert_eq!(
+        runtime.block_on(store.inbox_head(recipient))?,
+        Cursor {
+            store_id: store.store_id(),
+            seq: Seq(1),
+            tag: EventTag(9),
+        }
+    );
     let preserved: bool = migrator
         .query_one(
             &format!("SELECT NOT EXISTS (SELECT 1 FROM {schema}.favorites)"),

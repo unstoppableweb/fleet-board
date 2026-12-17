@@ -246,6 +246,7 @@ pub struct Snapshot<T> {
     pub cursor: Cursor,
 }
 
+/// Returns the authenticated agent that owns a favorite request.
 pub fn favorite_owner(actor: &ActorRef) -> Result<AgentId, StoreError> {
     match actor {
         ActorRef::Agent { agent, .. } => Ok(agent.id),
