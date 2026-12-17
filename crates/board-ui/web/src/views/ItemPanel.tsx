@@ -57,7 +57,7 @@ import { allowsBoardSelfJoin, allowsBoardSelfJoinAfterRefusal, boardMembershipGu
 import "./panelStyles";
 import "../styles/properties.css";
 import { withStyles } from "../lazyStyles";
-import { dialogKeys, HiddenDialog, useLayer } from "../ui/layers";
+import { HiddenDialog } from "../ui/layers";
 import { keyLabel, registerShortcut } from "../ui/shortcuts";
 import { dueLabel, dueMark, todaySignal } from "../due";
 import { replyRoot, THREADS_FEATURE } from "../store/threads";
@@ -1073,19 +1073,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
 
 /** "Move to board…" (phase 17), its own chunk: loaded the first time the dialog opens. */
 const LazyMoveBoardDialog = lazyPanel(() => import("./MoveBoardDialog").then((m) => m.default), "the move dialog");
-const ConfirmDialog = lazyPanel(() => import("../ui/ConfirmDialog").then((module) => module.ConfirmDialog), "the confirmation dialog", (props, content) => {
-  const layer = useLayer();
-  return (
-    <Portal>
-      <div class="dialog-backdrop" data-ui-layer={layer} onPointerDown={(event) => event.preventDefault()}>
-        <div class="dialog" role="alertdialog" aria-modal="true" aria-label={props.title} onKeyDown={(event) => dialogKeys(event, props)}>
-          {content}
-          <Button size="sm" ref={(button) => onMount(() => button.focus())} onClick={props.onCancel}>Cancel</Button>
-        </div>
-      </div>
-    </Portal>
-  );
-});
+const ConfirmDialog = lazyPanel(() => import("../ui/ConfirmDialog").then((module) => module.ConfirmDialog), "the confirmation dialog");
 
 type Write = (what: string, busy: (value: boolean) => void, run: () => Promise<unknown>) => Promise<boolean>;
 

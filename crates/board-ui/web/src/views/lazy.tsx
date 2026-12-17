@@ -10,7 +10,7 @@
 //
 // A chunk's stylesheets load with it; a retry links a failed one again
 // first (`withStyles`, `lazyStyles.ts`).
-import { createSignal, Match, onCleanup, Show, Switch, type Component, type JSX } from "solid-js";
+import { createSignal, Match, onCleanup, Switch, untrack, type Component, type JSX } from "solid-js";
 import { withStyles } from "../lazyStyles";
 
 /**
@@ -19,7 +19,7 @@ import { withStyles } from "../lazyStyles";
  * and the error ("Loading the board activity…"). `preload()` starts the load
  * early, so the first render has the component at once.
  */
-export function lazyPanel<P extends object>(load: () => Promise<Component<P>>, label: string, pendingView?: (props: P, content: JSX.Element) => JSX.Element): ((props: P) => JSX.Element) & { preload: () => void } {
+export function lazyPanel<P extends object>(load: () => Promise<Component<P>>, label: string): ((props: P) => JSX.Element) & { preload: () => void } {
   let loaded: Component<P> | undefined;
   let pending: Promise<Component<P>> | undefined;
   const get = (): Promise<Component<P>> => {
@@ -66,8 +66,12 @@ export function lazyPanel<P extends object>(load: () => Promise<Component<P>>, l
       onCleanup(() => clearTimeout(timer));
       attempt();
     }
-    const placeholder = (): JSX.Element => (
+    return (
       <Switch>
+        {/* Called as Solid's createComponent does (untracked, the same props
+            object): `Dynamic` and a props spread would pull more of the
+            runtime into the first-load bundle than these panels weigh. */}
+        <Match when={component()}>{(c) => untrack(() => c()(props))}</Match>
         <Match when={failed()}>
           <p class="notice error lazy-error" role="alert" data-testid="lazy-error">
             Could not load {label}.{" "}
@@ -90,11 +94,6 @@ export function lazyPanel<P extends object>(load: () => Promise<Component<P>>, l
           </p>
         </Match>
       </Switch>
-    );
-    return (
-      <Show when={component()} keyed fallback={pendingView ? pendingView(props, placeholder()) : placeholder()}>
-        {(Loaded) => Loaded(props)}
-      </Show>
     );
   };
   // From a pointer over or focus on the control that opens it: no "Loading …" frame then.

@@ -12,7 +12,7 @@ import { createEffect, onCleanup, Show, type JSX } from "solid-js";
 import { Portal } from "solid-js/web";
 import { Button } from "./Button";
 import { uid } from "./ids";
-import { dialogKeys, LayerProvider, useLayer } from "./layers";
+import { LayerProvider, useLayer } from "./layers";
 import "./dialog.css";
 
 export interface ConfirmDialogProps {
@@ -66,6 +66,27 @@ function Dialog(props: ConfirmDialogProps): JSX.Element {
   document.addEventListener("focusin", onFocusIn);
   onCleanup(() => document.removeEventListener("focusin", onFocusIn));
   createEffect(() => queueMicrotask(() => home()));
+  const onKeyDown = (e: KeyboardEvent): void => {
+    if (e.key === "Escape") {
+      // This dialog only: never the panel under it.
+      e.preventDefault();
+      e.stopPropagation();
+      if (props.busy !== true) props.onCancel();
+      return;
+    }
+    if (e.key !== "Tab" || box === undefined) return;
+    const focusable = [...box.querySelectorAll<HTMLElement>("button:not([disabled])")];
+    const first = focusable[0];
+    const last = focusable[focusable.length - 1];
+    if (first === undefined || last === undefined) return;
+    if (e.shiftKey && document.activeElement === first) {
+      e.preventDefault();
+      last.focus();
+    } else if (!e.shiftKey && document.activeElement === last) {
+      e.preventDefault();
+      first.focus();
+    }
+  };
   return (
     <Portal>
       <div class="ui-scrim" data-ui-layer={layer} onPointerDown={(e) => e.preventDefault()} />
@@ -82,7 +103,7 @@ function Dialog(props: ConfirmDialogProps): JSX.Element {
         aria-labelledby={titleId}
         aria-describedby={bodyId}
         data-testid={props.testid}
-        onKeyDown={(event) => dialogKeys(event, props)}
+        onKeyDown={onKeyDown}
       >
         <h2 class="ui-dialog-title" id={titleId}>
           {props.title}
