@@ -1132,9 +1132,22 @@ pub(in crate::store) fn evacuate(
         }
         bump(m, &mut t);
         let changes = relations::transition_changes(changes.clone(), cleared.as_ref());
+        // The row keeps the final counters; the card shows the counters so far.
+        let mut item = t.card.clone();
+        if let Some((
+            _,
+            EventBody::ItemCounters {
+                open_child_count,
+                open_task_count,
+                ..
+            },
+        )) = running.get(&item.id)
+        {
+            (item.open_child_count, item.open_task_count) = (*open_child_count, *open_task_count);
+        }
         #[rustfmt::skip]
         batch.events.push((from.board_id, t.card.id, EventBody::ItemMoved {
-            item: t.card.clone(), from_status: from.id, changes, reason: board_core::MoveReason::StatusDeleted,
+            item, from_status: from.id, changes, reason: board_core::MoveReason::StatusDeleted,
             message: None, cleared_relation: cleared,
         }));
         batch.rows.push(t);
