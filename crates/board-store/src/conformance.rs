@@ -170,9 +170,9 @@ pub use races::{
 mod move_board;
 pub use move_board::{
     move_board_dependencies_and_quota_contract, move_board_duplicate_cards_contract,
-    move_board_identity_aliases_history_contract, move_board_member_limit_contract,
-    move_board_people_notifications_contract, move_board_permissions_contract,
-    move_board_status_associations_contract,
+    move_board_hosted_enrollment_contract, move_board_identity_aliases_history_contract,
+    move_board_member_limit_contract, move_board_people_notifications_contract,
+    move_board_permissions_contract, move_board_status_associations_contract,
 };
 mod pull_requests;
 pub use pull_requests::{
@@ -3224,6 +3224,7 @@ where
     move_board_people_notifications_contract(factory().await).await?;
     move_board_permissions_contract(factory().await).await?;
     move_board_member_limit_contract(factory().await).await?;
+    move_board_hosted_enrollment_contract(factory().await).await?;
     atomic_key_replay_contract(factory().await).await?;
     status_category_completion_contract(factory().await).await?;
     label_membership_counter_races_contract(factory().await).await?;
@@ -4897,6 +4898,13 @@ macro_rules! __conformance_tests {
                 let factory = $factory;
                 let $pattern = factory().await;
                 $crate::conformance::move_board_member_limit_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn move_board_hosted_enrollment_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::move_board_hosted_enrollment_contract($store).await
             }
 
             #[tokio::test(flavor = "multi_thread")]

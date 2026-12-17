@@ -117,7 +117,7 @@ mod items {
         // Waits, relations, duplicates and cross-board moves.
         due_move_board_contract, duplicate_permission_and_races_contract,
         estimate_move_board_contract, move_board_duplicate_cards_contract,
-        move_board_member_limit_contract, move_board_permissions_contract,
+        move_board_hosted_enrollment_contract, move_board_member_limit_contract, move_board_permissions_contract,
         move_board_status_associations_contract, multi_wait_contract, related_items_contract, wait_identity_contract,
         wait_lookup_ignores_custom_field_contract, wait_reactivate_concurrency_contract,
         wait_reactivate_duplicate_active_contract, wait_reactivate_stored_text_contract,
