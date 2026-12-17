@@ -2325,6 +2325,15 @@ One structure and one text grammar serve every list, filter bar, saved view, CLI
 
 ## 5. Events
 
+The store writes `favorites_changed` with data `{}` to the recipient's
+private log in the transaction that changes favorites. A delete removes all
+favorites for the deleted items. It sends one event per agent only if the
+agent can read at least one of those favorites at delete time. Hosted
+stores check current board membership. Local stores do not. The writer publishes
+only after commit. No-op writes and keyed retries send nothing. A retry
+returns the stored private cursor. No message, unread count, shared event
+or item version changes when an agent adds or removes a favorite.
+
 **Rule: every state change emits an event, whoever caused it** (CLI, web UI,
 MCP, the daemon itself). Clients **pull on open** (`get_board_view`,
 `get_item`, `list_*`) and **re-sync from events** after that. A change that
@@ -3792,6 +3801,18 @@ read by a Rust and a TypeScript test) keep the two in step.
 
 ### The `Store` trait
 
+`favorite`, `unfavorite` and `list_favorites` require an authenticated agent.
+Local administrators cannot act for a favorite owner, even on a retry.
+`list_favorites` checks the credential and reads visible item IDs and the
+private head in one snapshot.
+It takes an exact ID or a page in ID order. Pages default to 50 items.
+The limit is 1 through 200. A page token names the last returned ID.
+These are store operations only. The manifest does not advertise them.
+PostgreSQL item and board deletes are off. Before enabling them, the writer
+must record one `favorites_changed` per owner with current read access in
+the delete transaction. The cascade must remove hidden favorites without
+notifying their owners.
+
 `board-store` defines `#[async_trait] pub trait Store: Send + Sync +
 'static`, used as `Arc<dyn Store>`. It is **command-shaped**: one method per
 domain operation, each atomic, each returning `Written<T> { value, events,
@@ -4382,7 +4403,12 @@ One database file `$BOARD_HOME/board.db`.
     (`item_waits_upgrade_preserves_waits_store_id_and_history`). All ten text
     columns of `item_waits` are registered in `token_pass.rs`. The downgrade
     checks that schema 45 can read the current wait from the item or its events.
-    `CURRENT_SCHEMA_VERSION = 46` (exported as
+  - `0047` adds `favorites(agent,item)` with a composite primary key.
+    `favorites_item(item,agent)` finds the recipients before a delete.
+    Tasks and projects share the `items` foreign key. The migration keeps
+    all data, the store ID and both cursor sequences.
+    PostgreSQL migration `0007` adds the same table and index.
+    `CURRENT_SCHEMA_VERSION = 47` (exported as
     `board_store_sqlite::SCHEMA_VERSION`). A committed guard requires the
     migration files to be exactly `0001` through that version, so two
     branches that each add the next number cannot both land unrenumbered.
@@ -4470,6 +4496,32 @@ One database file `$BOARD_HOME/board.db`.
   ALTER TABLE comments DROP COLUMN reply_to;
   PRAGMA user_version=31;
   DROP TABLE downgrade_guard;
+  COMMIT;
+  ```
+
+  **47 → 46 downgrade (favorites).** Stop the daemon and all agents that can start it.
+  Back up the database. Use the file procedure above on a copy first.
+  This step requires version 47.
+  Refuse the downgrade if any favorites, private events for favorites, or
+  retry results for favorites remain. Do not remove user data to force it.
+
+  ```sql
+  -- Remove the empty favorites table.
+  .bail on
+  PRAGMA foreign_keys=ON;
+  PRAGMA ignore_check_constraints=OFF;
+  BEGIN IMMEDIATE;
+  CREATE TEMP TABLE favorites_guard (
+    version INTEGER NOT NULL CONSTRAINT "wrong favorites schema" CHECK (version=47),
+    empty INTEGER NOT NULL CONSTRAINT "favorites data remains" CHECK (empty=1));
+  INSERT INTO favorites_guard SELECT user_version,
+    NOT EXISTS (SELECT 1 FROM favorites)
+    AND NOT EXISTS (SELECT 1 FROM inbox_events WHERE kind='favorites_changed')
+    AND NOT EXISTS (SELECT 1 FROM idempotency WHERE method IN ('favorite','unfavorite'))
+    FROM pragma_user_version;
+  DROP TABLE favorites;
+  PRAGMA user_version=46;
+  DROP TABLE favorites_guard;
   COMMIT;
   ```
 
@@ -7003,6 +7055,13 @@ default is a later step.
   message.
 
 ## 9. Security
+
+- A favorite grants no access. Only the authenticated agent owns the row.
+  A local reader need not join the board. Hosted writes check membership
+  in the writer transaction, including on replay. Hosted reads check the
+  current board before paging. A row is hidden while the reader has no
+  access to its board, and shown again when access returns. The private
+  event contains no item ID or title.
 
 - Single-user, local-first. The UDS is protected by file permissions
   (`$BOARD_HOME` and `run/` are 0700). The TCP listener is loopback-only.

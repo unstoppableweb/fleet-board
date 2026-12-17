@@ -246,6 +246,64 @@ pub struct Snapshot<T> {
     pub cursor: Cursor,
 }
 
+/// Returns the authenticated agent that owns a favorite request.
+pub fn favorite_owner(actor: &ActorRef) -> Result<AgentId, StoreError> {
+    match actor {
+        ActorRef::Agent { agent, .. } => Ok(agent.id),
+        _ => Err(StoreError::Unauthorized),
+    }
+}
+
+/// The caller's visible favorites in item ID order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FavoritesPage {
+    /// Stable IDs of tasks and projects.
+    pub items: Vec<ItemId>,
+    /// Continue after the last returned ID.
+    pub next: Option<PageToken>,
+    /// Private stream head in the same read snapshot.
+    pub inbox_cursor: Cursor,
+}
+
+impl FavoritesPage {
+    /// Validate the page before reading. An exact lookup takes no page controls.
+    pub fn bounds(
+        item: Option<ItemId>,
+        page: Option<&PageRequest>,
+    ) -> Result<(u32, Option<ItemId>), StoreError> {
+        if item.is_some() && page.is_some() {
+            return Err(StoreError::Invalid("exact lookup takes no page".into()));
+        }
+        let Some(page) = page else {
+            return Ok((50, None));
+        };
+        if !(1..=200).contains(&page.limit) {
+            return Err(StoreError::Invalid("limit must be 1 to 200".into()));
+        }
+        let after = page
+            .after
+            .as_ref()
+            .map(|token| token.0.parse())
+            .transpose()?;
+        Ok((page.limit, after))
+    }
+
+    /// Convert a read with one lookahead row into a page.
+    pub fn from_rows(mut items: Vec<ItemId>, limit: u32, inbox_cursor: Cursor) -> Self {
+        let next = if items.len() > limit as usize {
+            items.truncate(limit as usize);
+            items.last().map(|id| PageToken(id.to_string()))
+        } else {
+            None
+        };
+        Self {
+            items,
+            next,
+            inbox_cursor,
+        }
+    }
+}
+
 /// A filtered agent page. Presence predicates use the daemon's recent and
 /// connected sets; the backend applies them before paging.
 #[derive(Debug, Clone)]
@@ -974,6 +1032,38 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
     /// Reports whether this store implements [`Store::resolve_items`].
     fn supports_resolve_items(&self) -> bool {
         false
+    }
+
+    /// Whether the store supports private favorites.
+    fn supports_favorites(&self) -> bool {
+        false
+    }
+
+    /// Add a readable task or project to the caller's favorites.
+    async fn favorite(&self, _ctx: &WriteCtx, _item: ItemRef) -> Result<Written<()>, StoreError> {
+        Err(StoreError::Unavailable(
+            "favorites are not supported".into(),
+        ))
+    }
+
+    /// Remove a readable task or project from the caller's favorites.
+    async fn unfavorite(&self, _ctx: &WriteCtx, _item: ItemRef) -> Result<Written<()>, StoreError> {
+        Err(StoreError::Unavailable(
+            "favorites are not supported".into(),
+        ))
+    }
+
+    /// Read the authenticated agent's favorites. Hosted reads require membership.
+    async fn list_favorites(
+        &self,
+        _actor: &ActorRef,
+        _members_only: bool,
+        _item: Option<ItemId>,
+        _page: Option<PageRequest>,
+    ) -> Result<FavoritesPage, StoreError> {
+        Err(StoreError::Unavailable(
+            "favorites are not supported".into(),
+        ))
     }
 
     /// Configures the policy for this store before serving requests.

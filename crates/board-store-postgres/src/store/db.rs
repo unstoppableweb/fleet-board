@@ -438,6 +438,7 @@ pub(super) fn write_once<T: Serialize>(
             hosted::replay(&mut c, member, ctx, scope)?.map(|stored| Outcome {
                 value: stored.value,
                 events: Vec::new(),
+                inbox_events: Vec::new(),
                 cursor: stored.cursor,
                 inbox_cursor: stored.inbox_cursor,
                 replayed: true,
@@ -456,6 +457,7 @@ pub(super) fn write_once<T: Serialize>(
             ctx,
             now_at_write,
             events: Vec::new(),
+            inbox_events: Vec::new(),
             admin_grants_only,
             checked_boards: Vec::new(),
             checked_ends: Vec::new(),
@@ -467,6 +469,15 @@ pub(super) fn write_once<T: Serialize>(
         let mut value = serde_json::to_value(value?).map_err(json_error)?;
         board_core::strip_agent_presence(&mut value);
         let cursor = head(&mut m.c, store_id)?;
+        let inbox_cursor = m
+            .inbox_events
+            .iter()
+            .rfind(|event| Some(event.recipient) == ctx.actor.id())
+            .map(|event| Cursor {
+                store_id,
+                seq: event.seq,
+                tag: event.tag,
+            });
         // Retention uses the caller's time. The replay lookups ignore an
         // expired row. This delete frees its key for the insert below.
         m.c.exec(
@@ -489,10 +500,11 @@ pub(super) fn write_once<T: Serialize>(
             let params: Params<'_> = &[
                 &agent.to_string(), &idem.key.as_str(), &idem.method,
                 &idem.fingerprint.to_string(), &stored, &cursor.to_string(), &ctx.now.0,
+                &inbox_cursor.map(|private| private.to_string()),
             ];
             m.c.exec(
-                "INSERT INTO @.idempotency(agent,key,method,fingerprint,result,cursor,created_at) \
-                 VALUES($1,$2,$3,$4,$5,$6,$7)",
+                "INSERT INTO @.idempotency(agent,key,method,fingerprint,result,cursor,created_at,\
+                 inbox_cursor) VALUES($1,$2,$3,$4,$5,$6,$7,$8)",
                 params,
             )?;
         }
@@ -502,8 +514,9 @@ pub(super) fn write_once<T: Serialize>(
         Outcome {
             value,
             events: m.events,
+            inbox_events: m.inbox_events,
             cursor,
-            inbox_cursor: None,
+            inbox_cursor,
             replayed: false,
         }
     };
@@ -518,21 +531,34 @@ pub(super) fn clock_override(clock: &AtomicI64) -> Option<Timestamp> {
 
 /// Checks scoped replay credentials against the request and daemon clocks.
 pub(crate) fn authorize_write(c: &mut Conn<'_, '_>, ctx: &WriteCtx) -> Result<Timestamp> {
-    let clock = c
-        .test_clock
-        .and_then(clock_override)
-        .unwrap_or_else(Timestamp::now);
+    let clock = read_clock(c);
     authorize_at(c, ctx, clock)
 }
 
+fn read_clock(c: &Conn<'_, '_>) -> Timestamp {
+    c.test_clock
+        .and_then(clock_override)
+        .unwrap_or_else(Timestamp::now)
+}
+
+pub(super) fn authorize_reader(c: &mut Conn<'_, '_>, actor: &ActorRef) -> Result<()> {
+    let now = read_clock(c);
+    authorize_actor(c, actor, now)
+}
+
 fn authorize_at(c: &mut Conn<'_, '_>, ctx: &WriteCtx, clock: Timestamp) -> Result<Timestamp> {
-    let authorize_at = ctx.now.max(clock);
-    let board_core::ActorRef::Agent {
+    let now = ctx.now.max(clock);
+    authorize_actor(c, &ctx.actor, now)?;
+    Ok(now)
+}
+
+fn authorize_actor(c: &mut Conn<'_, '_>, actor: &ActorRef, now: Timestamp) -> Result<()> {
+    let ActorRef::Agent {
         agent,
         token_digest,
-    } = &ctx.actor
+    } = actor
     else {
-        return Ok(authorize_at);
+        return Ok(());
     };
     let valid = c.flag(
         "SELECT EXISTS(SELECT 1 FROM @.agents WHERE id=$1 AND state='active' AND token_sha256=$2 \
@@ -540,11 +566,11 @@ fn authorize_at(c: &mut Conn<'_, '_>, ctx: &WriteCtx, clock: Timestamp) -> Resul
         &[
             &agent.id.to_string(),
             &token_digest.as_bytes().as_slice(),
-            &authorize_at.0,
+            &now.0,
         ],
     )?;
     if valid {
-        Ok(authorize_at)
+        Ok(())
     } else {
         Err(StoreError::Unauthorized)
     }
@@ -571,6 +597,7 @@ fn replay(c: &mut Conn<'_, '_>, ctx: &WriteCtx) -> Result<Option<Outcome>> {
     Ok(Some(Outcome {
         value,
         events: Vec::new(),
+        inbox_events: Vec::new(),
         cursor: col::<&str>(&row, 3)?.parse().map_err(invalid)?,
         inbox_cursor: col::<Option<&str>>(&row, 4)?
             .map(|cursor| cursor.parse().map_err(invalid))
@@ -588,6 +615,7 @@ pub(crate) struct Mutation<'a, 'c> {
     /// `ctx.now`.
     pub(crate) now_at_write: Timestamp,
     pub(crate) events: Vec<Arc<Event>>,
+    pub(crate) inbox_events: Vec<Arc<board_core::InboxEvent>>,
     /// Board grants checked by the operation, with `true` for admin checks.
     pub(crate) admin_grants_only: bool,
     pub(crate) checked_boards: Vec<(BoardId, bool)>,

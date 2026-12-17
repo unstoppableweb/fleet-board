@@ -423,9 +423,12 @@ impl<'a> HostedGate<'a> {
             "delete_item" | "delete_board" | "delete_status" | "purge_comment_revisions" => {
                 checked::<u64>(value)
             }
-            "remove_member" | "unwatch_board" | "delete_label" | "purge_description_revisions" => {
-                checked::<()>(value)
-            }
+            "remove_member"
+            | "unwatch_board"
+            | "delete_label"
+            | "purge_description_revisions"
+            | "favorite"
+            | "unfavorite" => checked::<()>(value),
             "update_agent" | "repoint_fleet_channel" | "rotate_agent_token" | "disable_agent" => {
                 checked::<board_core::Agent>(value)
             }

@@ -99,7 +99,7 @@ mod items {
     contracts! {
         board_move_policy_contract, claim_next_concurrency_contract, claim_next_filters_contract,
         default_categories_contract, due_write_contract, estimate_write_contract,
-        expired_item_owner_release_contract, heartbeat_idempotency_contract,
+        expired_item_owner_release_contract, favorites_contract, heartbeat_idempotency_contract,
         heartbeat_steal_race_contract, hosted_keyed_create_retry_contract, idempotency_contract,
         label_membership_counter_races_contract, member_item_statuses_contract,
         open_child_count_races_contract, pagination_board_contract, snapshot_read_race_contract,
@@ -1776,6 +1776,49 @@ mod graph {
 
     fn id(ctx: &WriteCtx) -> Res<board_core::AgentId> {
         Ok(ctx.actor.id().ok_or("agent id")?)
+    }
+
+    #[test]
+    fn favorite_event_failure_rolls_back_the_row_and_private_head() -> TestResult {
+        let workspace = workspace()?;
+        let schema = &workspace.schema;
+        let store = conformance_store(&workspace.runtime_config(), schema, None)?;
+        let runtime = runtime()?;
+        let owner = runtime.block_on(agent(&store, "reader", 31))?;
+        let recipient = id(&owner)?;
+        let source = runtime.block_on(board(&store, &owner, "favorites"))?;
+        let item = runtime.block_on(task(&store, &owner, source, "Task"))?;
+        let before = runtime.block_on(store.inbox_head(recipient))?;
+        let mut migrator = workspace.migrator()?;
+        migrator
+            .batch_execute(&format!(
+                "ALTER TABLE {schema}.inbox_events ADD CONSTRAINT reject_favorite \
+                 CHECK (kind <> 'favorites_changed')"
+            ))
+            .map_err(crate::harness::safe("set the event constraint"))?;
+        let mut feed = store.inbox_feed();
+        let result = runtime.block_on(store.favorite(&owner, ItemRef::Id(item)));
+        assert!(matches!(result, Err(StoreError::Internal(text)) if text.contains("23514")));
+        let page = runtime.block_on(store.list_favorites(&owner.actor, false, None, None))?;
+        assert_eq!(page.items.len(), 0);
+        assert_eq!(page.inbox_cursor, before);
+        let events = runtime.block_on(store.inbox_after(recipient, &before, 1))?;
+        assert_eq!(events.len(), 0);
+        migrator
+            .batch_execute(&format!(
+                "ALTER TABLE {schema}.inbox_events DROP CONSTRAINT reject_favorite"
+            ))
+            .map_err(crate::harness::safe("release the event constraint"))?;
+        let added = runtime.block_on(store.favorite(&owner, ItemRef::Id(item)))?;
+        let committed = runtime.block_on(store.inbox_after(recipient, &before, 1))?;
+        assert_eq!(committed.len(), 1);
+        let head = runtime.block_on(store.inbox_head(recipient))?;
+        assert_eq!(added.inbox_cursor, Some(head));
+        let received = runtime.block_on(async {
+            tokio::time::timeout(std::time::Duration::from_secs(5), feed.recv()).await
+        })??;
+        assert_eq!(received, committed[0]);
+        Ok(())
     }
 
     const NONE: Precondition = Precondition {

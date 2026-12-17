@@ -9,6 +9,7 @@ mod comment_edits;
 mod continuations;
 mod db;
 mod delivery;
+mod favorites;
 mod group;
 mod hosted;
 mod inbox;
