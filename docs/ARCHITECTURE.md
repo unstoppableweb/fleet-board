@@ -5489,9 +5489,11 @@ writer task), and the feed is fed by `LISTEN/NOTIFY` carrying the seq, with
 the durable log as the source of truth; `store_id` lives in a `meta` table;
 the read snapshot for `get_board_view` is a `REPEATABLE READ` transaction.
 
-`PgStore` (crate private, built only with `pg-tests`) stages the first part of
-the trait (`store/store_impl.rs` lists it). It is not wired into `boardd` and
-is not ready for production use until the store wiring follow-up lands. The
+`PgStore` (public with the `store` feature) stages the first part of
+the trait (`store/store_impl.rs` lists it). `PgStore::open` opens it, and
+`PgStore::close` ends its writer thread and readers. `boardd` does not depend
+on the crate and does not use them. It is not ready for production use: the
+store wiring follow-up is open. The
 crate README lists the per-table privileges and server
 settings it needs. Each write takes a row lock on the workspace's `settings`
 row `postgres_write_lock` before it reads the next `seq` (no table lock, so

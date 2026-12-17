@@ -52,7 +52,7 @@ workspace with another `store_id` is refused. Each refusal has its own
 `PermissionDenied` or `StoreIdMismatch`), and no variant holds server text. It
 does not run migrations or require access to the private lock tables.
 
-`PgStore` (crate private; built only with `pg-tests`) opens one writer and
+`PgStore` (public with the `store` feature) opens one writer and
 five readers as the runtime role. `boardd` does not construct it, and this
 staged backend is not ready for production use until its wiring follow-up
 lands. Every session needs the read-write primary,

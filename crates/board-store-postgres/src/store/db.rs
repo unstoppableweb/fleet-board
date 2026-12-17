@@ -176,6 +176,10 @@ struct Kept {
 /// The statements that one test store runs while a [`Recording`] is open.
 /// Bind values are not kept. A store with no capture takes no lock.
 #[derive(Debug, Default)]
+#[cfg_attr(
+    not(feature = "pg-tests"),
+    allow(unreachable_pub, reason = "the test store exports it")
+)]
 pub struct Capture(Mutex<Option<Kept>>);
 
 impl Capture {
@@ -197,7 +201,10 @@ impl Capture {
             kept.sql.push(sql.to_owned());
         }
     }
+}
 
+#[cfg(feature = "pg-tests")]
+impl Capture {
     /// Whether a capture is open.
     #[must_use]
     pub fn is_open(&self) -> bool {
@@ -218,9 +225,11 @@ impl Capture {
 }
 
 /// An open capture of one store.
+#[cfg(feature = "pg-tests")]
 #[derive(Debug)]
 pub struct Recording(Arc<Capture>);
 
+#[cfg(feature = "pg-tests")]
 impl Recording {
     /// The statements that ran, each with its schema name. The capture stops.
     ///
@@ -238,6 +247,7 @@ impl Recording {
     }
 }
 
+#[cfg(feature = "pg-tests")]
 impl Drop for Recording {
     fn drop(&mut self) {
         self.0.kept().take();
