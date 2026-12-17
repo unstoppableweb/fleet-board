@@ -1780,11 +1780,10 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         level: board_core::SubscriptionLevel,
         pre: Precondition,
     ) -> Result<Written<ItemCard>, StoreError>;
-    /// Sets a single wait. SQLite lets the asker replace their sole active
+    /// Sets a single wait. The asker can replace their sole active
     /// wait, including a change to a different recipient. An active wait by
     /// another asker gives `WaitExists`; several active waits by the caller
-    /// alone give `AmbiguousWait`. PostgreSQL replaces the active wait
-    /// regardless of the asker.
+    /// alone give `AmbiguousWait`.
     async fn set_waiting(
         &self,
         ctx: &WriteCtx,
@@ -1841,11 +1840,10 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
     /// Only the asker or a local administrator can reactivate a withdrawal.
     /// A missing or ineligible wait or a duplicate item gives `WaitCleared`.
     ///
-    /// For an eligible end, SQLite returns `WaitExists` if the same recipient
+    /// For an eligible end, the store returns `WaitExists` if the same recipient
     /// has an active wait.
     /// Waits for other recipients can coexist up to 32 active waits per item;
-    /// another gives `TooManyWaits`. PostgreSQL returns `WaitCleared` if
-    /// `expected` differs from the active ID.
+    /// another gives `TooManyWaits`.
     async fn reactivate_wait(
         &self,
         ctx: &WriteCtx,
@@ -1853,10 +1851,9 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         expected: Option<board_core::WaitId>,
         pre: Precondition,
     ) -> Result<Written<ItemCard>, StoreError>;
-    /// Single-wait form of [`Self::reactivate_wait`]. SQLite returns
+    /// Single-wait form of [`Self::reactivate_wait`]. The store returns
     /// `WaitExists` if any active wait would coexist with the selected
-    /// eligible end, even for a different recipient. PostgreSQL uses the
-    /// default delegation and returns `WaitCleared` for a different active ID.
+    /// eligible end, even for a different recipient.
     async fn reactivate_wait_single(
         &self,
         ctx: &WriteCtx,

@@ -547,11 +547,10 @@ that duplicate's board.
     - No migration: the setting lives in the settings row, and a row
       without it reads as `all`.
   - `set_waiting { item, agent, question, questions? }` sets a wait or
-    replaces the asker's sole wait. On SQLite, another asker's active wait
-    gives `conflict/wait_exists`. PostgreSQL replaces the active wait
-    regardless of the asker. A non-member target joins with the board's
-    instructions. Both stores accept structured groups on tasks. Only
-    SQLite accepts structured groups on projects. The store
+    replaces the asker's sole wait. Another asker's active wait gives
+    `conflict/wait_exists`. A non-member target joins with the board's
+    instructions. Both stores accept structured groups on tasks and
+    projects. The store
     validates them and renders them into `question` for clients that read
     plain text. Question ids contain 1–64 printable
     ASCII characters without spaces or control characters. Context URLs
@@ -597,7 +596,7 @@ that duplicate's board.
     All others, including board and local administrators, need `force: true`
     (`forbidden/wait_clear_requires_force` otherwise). A deliberate clear
     records `forced: true`, `clear_kind: "forced"` and any supplied reason.
-    Only the SQLite options method accepts force until `wait.multi` ships.
+    Both stores accept force through `clear_waiting_with_options`.
   - **Wait re-activation** (feature `wait.reactivate`): a member can reactivate
     a recipient clear or comment, or a duplicate end after the item reopens.
     The recipient can also answer those structured waits late. Only the asker
@@ -629,10 +628,9 @@ that duplicate's board.
     `reactivated: true`. The notice rules read that change, so the waited-on
     agent gets a "Waiting on you" notice, unless that agent re-activated the
     wait itself, and the "Waiting on you" view reads the card as before.
-    Reactivating the active wait writes nothing. If another wait is active,
-    SQLite returns `conflict/wait_exists` for an eligible cleared wait.
-    PostgreSQL returns `conflict/wait_cleared` if the request names an ID
-    other than the active ID. An answered wait, a duplicate item or no wait is
+    Reactivating the active wait writes nothing. In single-wait mode,
+    another active wait gives `conflict/wait_exists` for an eligible end.
+    An answered wait, a duplicate item or no wait is
     `conflict/wait_cleared` and writes nothing. `answer_wait` also accepts a
     late answer with the same `wait_id`: it records the answer comment and
     the `waiting_on` change (`from` is the ended wait) as for an active wait,
@@ -640,7 +638,7 @@ that duplicate's board.
     answer comment is deleted. Writes to one item run on the single
     writer, so a re-activation and an answer in any order give a valid result;
     keyed retries use the existing idempotency. Protocol 4 keeps `reactivated` optional.
-  - **Multiple waits** (SQLite `0046`, `wait.multi` not announced): a task or project
+  - **Multiple waits** (SQLite `0046`, PostgreSQL `0009`, `wait.multi` not announced): a task or project
     holds up to 32 active waits, one per recipient. Single-wait fields
     mirror the oldest by `(since, wait_id)`. `set_waiting_with_replace` replaces
     only the caller's wait on that recipient. A different asker or a competing
@@ -806,12 +804,13 @@ again by it (maintainer decision 6).
   `owner`, `subscriber`, `waiting_on` and `category`, together with the
   pull-request selectors (§3 "Pull-request references") and the owner-liveness
   filters (`stale_for_secs`, `owner_state`); every criterion given must hold.
-  `waiting_on` returns each item once. In rank order SQLite seeks in
+  `waiting_on` returns each item once. In rank order both stores use
   `item_waits_active_agent_rank` only for `waiting_on` alone or with
   any combination of title, item kind and preferred board.
-  On SQLite, `find_items` with `sort: "waiting"` requires `waiting_on`
+  `find_items` with `sort: "waiting"` requires `waiting_on`
   and uses `item_waits_active_agent_since` to page by the recipient's
-  active wait start time and item ID.
+  active wait start time and item ID. PostgreSQL implements `find_items`
+  only for searches that include `waiting_on`.
   The CLI's `task find --mine` is `find_items { owner: <caller> }` without a
   board (N2). Fields are
   indexed by `(key, value)` and links by `(kind, target)`, so each lookup
