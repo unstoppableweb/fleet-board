@@ -1754,14 +1754,14 @@ mod graph {
     };
     use crate::harness::TestResult;
 
-    type Res<T> = Result<T, Box<dyn Error>>;
+    pub(super) type Res<T> = Result<T, Box<dyn Error>>;
 
-    async fn board(store: &Arc<dyn Store>, ctx: &WriteCtx, slug: &str) -> Res<BoardId> {
+    pub(super) async fn board(store: &Arc<dyn Store>, ctx: &WriteCtx, slug: &str) -> Res<BoardId> {
         let new = input(json!({ "slug": slug, "name": slug }))?;
         Ok(store.create_board(ctx, new).await?.value.board.id)
     }
 
-    async fn task(
+    pub(super) async fn task(
         store: &Arc<dyn Store>,
         ctx: &WriteCtx,
         board: BoardId,
@@ -1783,7 +1783,7 @@ mod graph {
         if_owner: None,
     };
 
-    fn mark() -> MarkDuplicate {
+    pub(super) fn mark() -> MarkDuplicate {
         MarkDuplicate {
             repoint_deps: false,
             message: None,
@@ -2860,5 +2860,262 @@ mod graph {
             assert!(![blocker.to_string(), s.to_string(), t.to_string()].iter().any(|id| text.contains(id)), "{text}");
             Ok::<_, Box<dyn Error>>(())
         })
+    }
+}
+
+/// The statements that the store runs, as the test hooks record them.
+mod statements {
+    use std::{future::Future, sync::Arc, time::Duration};
+
+    use board_core::{
+        ItemId, PageRequest, RepointReason, Timestamp,
+        input::{MarkDuplicate, Precondition, SetOwner},
+    };
+    use board_store::{Store, WriteCtx};
+    use board_store_postgres::store_tests::{Capture, capturing_store};
+    use serde_json::json;
+
+    use super::{
+        fixtures::{agent, input},
+        graph::{Res, board, mark, task},
+        items::{runtime, workspace},
+    };
+    use crate::harness::TestResult;
+
+    /// Runs `case` under a limit, so that a failing case never hangs.
+    async fn within<T>(case: impl Future<Output = Res<T>>) -> Res<T> {
+        let limit = Duration::from_secs(12);
+        tokio::time::timeout(limit, case)
+            .await
+            .map_err(|_| Box::<dyn std::error::Error>::from("the case took over 12 s"))?
+    }
+
+    /// The first page and the continuation of the activity list order by the
+    /// expressions and the null order of the `items_board_kind_activity`
+    /// index, and the pages hold the owned task first, then the unowned tasks
+    /// in id order, with a page boundary between two unowned tasks.
+    #[test]
+    fn activity_statements_use_the_index_order() -> TestResult {
+        let workspace = workspace()?;
+        let (store, capture) = capturing_store(&workspace.runtime_config(), &workspace.schema)?;
+        let (pages, statements) = runtime()?.block_on(within(async {
+            let ctx = agent(&store, "activity-order", 81).await?;
+            let board = board(&store, &ctx, "activity-order").await?;
+            let mut unowned = Vec::new();
+            for n in 0..5 {
+                unowned.push(task(&store, &ctx, board, &format!("unowned {n}")).await?);
+            }
+            let owned = task(&store, &ctx, board, "owned").await?;
+            let at = WriteCtx {
+                now: Timestamp(5),
+                ..ctx.clone()
+            };
+            let owner = SetOwner {
+                owner: ctx.actor.id(),
+                ..SetOwner::default()
+            };
+            store
+                .set_owner(&at, owned, owner, Precondition::default())
+                .await?;
+            let query: board_core::ItemQuery =
+                input(json!({ "board": board, "kind": "task", "sort": "activity" }))?;
+            let recording = capture.start(".items items");
+            let (mut pages, mut after) = (Vec::new(), None);
+            loop {
+                let request = PageRequest { limit: 2, after };
+                let page = store.list_items(query.clone(), request).await?;
+                pages.push(page.items.iter().map(|card| card.id).collect::<Vec<_>>());
+                after = page.next;
+                if after.is_none() || pages.len() > 6 {
+                    break;
+                }
+            }
+            unowned.sort_by_key(ToString::to_string);
+            let expected = [
+                vec![owned, unowned[0]],
+                unowned[1..3].to_vec(),
+                unowned[3..].to_vec(),
+            ];
+            Ok(((pages, expected, after), recording.take()?))
+        }))?;
+        assert_eq!(pages.0, pages.1, "pages of two, and no token on the last");
+        assert!(pages.2.is_none());
+        let order = "ORDER BY (items.owner_active_at IS NULL) NULLS FIRST,\
+            COALESCE(items.owner_active_at,9223372036854775807) NULLS FIRST,items.id";
+        let lists: Vec<_> = statements
+            .iter()
+            .filter(|s| s.contains(".items items"))
+            .collect();
+        assert_eq!(lists.len(), 3, "{statements:?}");
+        assert!(lists.iter().all(|s| s.contains(order)), "{lists:?}");
+        assert!(lists[1..].iter().all(|s| s.contains(")>($")), "{lists:?}");
+        Ok(())
+    }
+
+    async fn depending_on(
+        (store, ctx, board): (&std::sync::Arc<dyn Store>, &WriteCtx, board_core::BoardId),
+        title: &str,
+        dependencies: &[ItemId],
+    ) -> Res<ItemId> {
+        let new = input(json!({
+            "board": board, "kind": "task", "title": title, "creator_level": "none",
+            "dependencies": dependencies,
+        }))?;
+        Ok(store.create_item(ctx, new, None).await?.value.item.id)
+    }
+
+    /// A repoint of 64 dependents asks for the canonical's closure with one
+    /// statement, not one for each dependent. The dependent that is in the
+    /// closure stays on the duplicate.
+    #[test]
+    fn duplicate_repoint_reads_the_closure_in_one_statement() -> TestResult {
+        let workspace = workspace()?;
+        let (store, capture) = capturing_store(&workspace.runtime_config(), &workspace.schema)?;
+        let (marked, leaf, statements) = runtime()?.block_on(within(async {
+            let ctx = agent(&store, "repoint-count", 82).await?;
+            let at = (&store, &ctx, board(&store, &ctx, "repoint-count").await?);
+            let mut leaves = Vec::new();
+            for n in 0..64 {
+                leaves.push(depending_on(at, &format!("leaf {n}"), &[]).await?);
+            }
+            let mut middles = Vec::new();
+            for group in leaves.chunks(8) {
+                middles.push(depending_on(at, "middle", group).await?);
+            }
+            let canonical = depending_on(at, "canonical", &middles).await?;
+            let duplicate = depending_on(at, "duplicate", &[]).await?;
+            for n in 0..63 {
+                depending_on(at, &format!("dependent {n}"), &[duplicate]).await?;
+            }
+            // This leaf of the closure depends on the duplicate too.
+            let patch = input(json!({ "add_dependencies": [duplicate] }))?;
+            store
+                .update_item(&ctx, leaves[63], patch, Precondition::default())
+                .await?;
+            let recording = capture.start("WITH RECURSIVE reachable");
+            let options = MarkDuplicate {
+                repoint_deps: true,
+                ..mark()
+            };
+            let marked = store
+                .mark_duplicate(&ctx, duplicate, canonical, options)
+                .await?;
+            Ok((marked.value, leaves[63], recording.take()?))
+        }))?;
+        assert_eq!(marked.repointed.len(), 63, "{:?}", marked.repointed);
+        let skipped: Vec<_> = marked
+            .not_repointed
+            .iter()
+            .map(|n| (n.item.id, n.reason))
+            .collect();
+        assert_eq!(skipped, [(leaf, RepointReason::Cycle)]);
+        let closure = statements
+            .iter()
+            .filter(|s| s.contains("WITH RECURSIVE reachable"))
+            .count();
+        assert_eq!(closure, 1, "closure statements");
+        Ok(())
+    }
+
+    /// A dependent that already depends on the canonical only loses its edge
+    /// to the duplicate: the repoint does not walk the canonical's graph.
+    #[test]
+    fn redundant_repoint_does_not_walk_the_closure() -> TestResult {
+        let workspace = workspace()?;
+        let (store, capture) = capturing_store(&workspace.runtime_config(), &workspace.schema)?;
+        let (marked, dependencies, statements) = runtime()?.block_on(within(async {
+            let ctx = agent(&store, "repoint-redundant", 83).await?;
+            let at = (
+                &store,
+                &ctx,
+                board(&store, &ctx, "repoint-redundant").await?,
+            );
+            let mut middles = Vec::new();
+            for n in 0..3 {
+                let left = depending_on(at, &format!("left {n}"), &[]).await?;
+                let right = depending_on(at, &format!("right {n}"), &[]).await?;
+                middles.push(depending_on(at, "middle", &[left, right]).await?);
+            }
+            let canonical = depending_on(at, "canonical", &middles).await?;
+            let duplicate = depending_on(at, "duplicate", &[]).await?;
+            let dependent = depending_on(at, "dependent", &[duplicate, canonical]).await?;
+            let recording = capture.start("WITH RECURSIVE reachable");
+            let options = MarkDuplicate {
+                repoint_deps: true,
+                ..mark()
+            };
+            let marked = store
+                .mark_duplicate(&ctx, duplicate, canonical, options)
+                .await?;
+            let statements = recording.take()?;
+            let detail = store.get_item(dependent).await?.value;
+            let dependencies: Vec<_> = detail
+                .dependencies
+                .iter()
+                .map(|d| ItemId::from(d.id))
+                .collect();
+            Ok((marked.value, (dependencies, canonical), statements))
+        }))?;
+        assert!(marked.repointed.is_empty() && marked.not_repointed.is_empty());
+        assert_eq!(dependencies.0, [dependencies.1]);
+        let closure = statements
+            .iter()
+            .filter(|s| s.contains("WITH RECURSIVE reachable"))
+            .count();
+        assert_eq!(closure, 0, "closure statements");
+        Ok(())
+    }
+
+    /// One `head` call runs the same statements each time.
+    async fn head_statements(
+        (store, capture): (&Arc<dyn Store>, &Arc<Capture>),
+    ) -> Res<Vec<String>> {
+        let recording = capture.start("");
+        store.head().await?;
+        Ok(recording.take()?)
+    }
+
+    /// A capture sees the statements of its own store only, also when
+    /// another store uses the same schema, and a guard that drops without
+    /// `take` leaves nothing to the next capture.
+    #[test]
+    fn captures_are_per_store_and_clear_on_drop() -> TestResult {
+        let workspace = workspace()?;
+        let runtime_config = workspace.runtime_config();
+        let (first, one) = capturing_store(&runtime_config, &workspace.schema)?;
+        let (second, _) = capturing_store(&runtime_config, &workspace.schema)?;
+        runtime()?.block_on(within(async {
+            let single = head_statements((&first, &one)).await?;
+            assert_eq!(single.len(), 2, "{single:?}");
+            let recording = one.start("");
+            for _ in 0..3 {
+                second.head().await?;
+            }
+            first.head().await?;
+            assert_eq!(recording.take()?, single);
+            assert!(!one.is_open());
+            let abandoned = one.start("");
+            first.head().await?;
+            drop(abandoned);
+            assert!(!one.is_open());
+            assert_eq!(head_statements((&first, &one)).await?, single);
+            Ok(())
+        }))
+    }
+
+    /// A capture stops at 256 statements and says that it overflowed.
+    #[test]
+    fn captures_report_an_overflow() -> TestResult {
+        let workspace = workspace()?;
+        let (store, capture) = capturing_store(&workspace.runtime_config(), &workspace.schema)?;
+        runtime()?.block_on(within(async {
+            let recording = capture.start("");
+            for _ in 0..150 {
+                store.head().await?;
+            }
+            let error = recording.take().err().ok_or("no overflow reported")?;
+            assert!(error.to_string().contains("overflowed"), "{error}");
+            Ok(())
+        }))
     }
 }

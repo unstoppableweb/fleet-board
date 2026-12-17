@@ -56,6 +56,24 @@ impl std::fmt::Debug for Fixture {
 /// Makes a new [`Fixture`].
 pub type NewFixture<'a> = &'a dyn Fn() -> Result<Fixture, Box<dyn Error>>;
 
+pub use super::db::{Capture, Recording};
+
+/// A store on `schema` with its own statement capture. The capture sees the
+/// statements of this store only, also when another store uses the same schema.
+///
+/// # Errors
+///
+/// A redacted [`RuntimeOpenError`], as the store's own open.
+pub fn capturing_store(
+    runtime: &Config,
+    schema: &str,
+) -> Result<(Arc<dyn Store>, Arc<Capture>), RuntimeOpenError> {
+    let mut store = PgStore::open(runtime, NoTls, schema, None)?;
+    let capture = Arc::new(Capture::default());
+    store.capture = Some(Arc::clone(&capture));
+    Ok((Arc::new(store), capture))
+}
+
 /// A migrated workspace and a store on it, opened as the runtime role.
 fn workspace(new: NewFixture<'_>) -> Result<(Fixture, PgStore), Box<dyn Error>> {
     let workspace = new()?;
