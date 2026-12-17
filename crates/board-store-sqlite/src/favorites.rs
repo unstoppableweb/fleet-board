@@ -1,5 +1,5 @@
-use board_core::{AgentId, InboxEventBody, ItemId, ItemRef, PageRequest};
-use board_store::{FavoritesPage, Store, StoreError, WriteCtx, Written};
+use board_core::{ActorRef, AgentId, InboxEventBody, ItemId, ItemRef, PageRequest};
+use board_store::{FavoritesPage, Store, WriteCtx, Written, favorite_owner};
 use rusqlite::params;
 use std::collections::HashSet;
 
@@ -12,8 +12,8 @@ impl SqliteStore {
         reference: ItemRef,
         add: bool,
     ) -> Result<Written<()>> {
+        let agent = favorite_owner(&ctx.actor)?;
         self.write(ctx, move |mutation| {
-            let agent = mutation.ctx.actor.id().ok_or(StoreError::Unauthorized)?;
             let item = if mutation.admin_grants_only {
                 queries::hosted_item(mutation.conn, &reference, agent)?
             } else {
@@ -38,14 +38,18 @@ impl SqliteStore {
 
     pub(crate) async fn favorite_page(
         &self,
-        agent: AgentId,
+        actor: &ActorRef,
         members_only: bool,
         item: Option<ItemId>,
         page: Option<PageRequest>,
     ) -> Result<FavoritesPage> {
+        let agent = favorite_owner(actor)?;
+        let actor = actor.clone();
+        let clock = self.writer_clock.clone();
         let (limit, after) = FavoritesPage::bounds(item, page.as_ref())?;
         let scoped = members_only || self.admin_grants_only();
         self.read(move |conn, store| {
+            db::authorize_actor(conn, &actor, clock.now())?;
             let cursor = inbox::head(conn, store, agent)?;
             let predicate = if item.is_some() { "=" } else { ">" };
             let key = item.or(after).map(|id| id.to_string()).unwrap_or_default();

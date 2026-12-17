@@ -127,19 +127,21 @@ impl Store for PgStore {
         true
     }
     async fn favorite(&self, ctx: &WriteCtx, item: ItemRef) -> Result<Written<()>> {
-        self.write(ctx, (item, true), favorites::set).await
+        let agent = board_store::favorite_owner(&ctx.actor)?;
+        self.write(ctx, (agent, item, true), favorites::set).await
     }
     async fn unfavorite(&self, ctx: &WriteCtx, item: ItemRef) -> Result<Written<()>> {
-        self.write(ctx, (item, false), favorites::set).await
+        let agent = board_store::favorite_owner(&ctx.actor)?;
+        self.write(ctx, (agent, item, false), favorites::set).await
     }
     async fn list_favorites(
         &self,
-        agent: AgentId,
+        actor: &board_core::ActorRef,
         members_only: bool,
         item: Option<ItemId>,
         page: Option<PageRequest>,
     ) -> Result<board_store::FavoritesPage> {
-        self.favorite_page(agent, members_only, item, page).await
+        self.favorite_page(actor, members_only, item, page).await
     }
     fn set_admin_grants_only(&self, enabled: bool) {
         self.set_grants_only(enabled);
@@ -149,8 +151,7 @@ impl Store for PgStore {
         let scope = write_scope::capture().ok_or_else(write_scope::missing_scope)?;
         self.read(move |c, _| {
             db::authorize_write(c, &ctx)?;
-            let member = ctx.actor.id().ok_or(StoreError::Unauthorized)?;
-            scope.check_agent(member)?;
+            let member = scope.replay_agent(&ctx.actor)?;
             hosted::replay(c, member, &ctx, &scope)
         })
         .await

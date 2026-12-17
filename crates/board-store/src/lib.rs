@@ -246,6 +246,13 @@ pub struct Snapshot<T> {
     pub cursor: Cursor,
 }
 
+pub fn favorite_owner(actor: &ActorRef) -> Result<AgentId, StoreError> {
+    match actor {
+        ActorRef::Agent { agent, .. } => Ok(agent.id),
+        _ => Err(StoreError::Unauthorized),
+    }
+}
+
 /// The caller's visible favorites in item ID order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FavoritesPage {
@@ -1048,7 +1055,7 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
     /// Read the authenticated agent's favorites. Hosted reads require membership.
     async fn list_favorites(
         &self,
-        _agent: AgentId,
+        _actor: &ActorRef,
         _members_only: bool,
         _item: Option<ItemId>,
         _page: Option<PageRequest>,

@@ -1798,7 +1798,7 @@ mod graph {
         let mut feed = store.inbox_feed();
         let result = runtime.block_on(store.favorite(&owner, ItemRef::Id(item)));
         assert!(matches!(result, Err(StoreError::Internal(text)) if text.contains("23514")));
-        let page = runtime.block_on(store.list_favorites(recipient, false, None, None))?;
+        let page = runtime.block_on(store.list_favorites(&owner.actor, false, None, None))?;
         assert_eq!(page.items.len(), 0);
         assert_eq!(page.inbox_cursor, before);
         let events = runtime.block_on(store.inbox_after(recipient, &before, 1))?;

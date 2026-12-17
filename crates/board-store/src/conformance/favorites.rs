@@ -1,8 +1,8 @@
 use std::{sync::Arc, time::Duration};
 
 use board_core::{
-    ActorRef, AgentId, AgentLookup, BoardRef, Cursor, EventTag, Fingerprint, IdempotencyKey,
-    InboxEventBody, ItemId, ItemKind, ItemRef, PageRequest, PageToken, StoreId,
+    ActorRef, AgentLookup, BoardRef, Cursor, EventTag, Fingerprint, IdempotencyKey, InboxEventBody,
+    ItemId, ItemKind, ItemRef, PageRequest, PageToken, StoreId,
     input::{Position, Precondition},
 };
 use tokio::time::timeout;
@@ -23,12 +23,12 @@ pub async fn favorites_contract(store: Arc<dyn Store>) -> CaseResult {
     let task = make_item(&store, board, None, "Task", 4).await?.item.id;
     let mut input = item_input(board, None, "Project", Position::Bottom, None, None)?;
     input.kind = ItemKind::Project;
-    let second = store.create_item(&owner, input.clone(), None).await?.value;
-    let hidden_project = second.item.id;
+    let extra = store.create_item(&owner, input.clone(), None).await?.value;
+    let hidden_project = extra.item.id;
     let project = store.create_item(&owner, input, None).await?.value.item.id;
     let start = store.inbox_head(agent).await?;
     let shared = store.head().await?;
-    let empty = store.list_favorites(agent, false, None, None).await?;
+    let empty = store.list_favorites(&reader.actor, false, None, None).await?;
     assert!(store.supports_favorites());
     assert_eq!(empty.items.len(), 0);
     assert!(empty.next.is_none());
@@ -49,7 +49,7 @@ pub async fn favorites_contract(store: Arc<dyn Store>) -> CaseResult {
         assert_eq!(write.cursor, shared);
         assert_eq!(write.events.len(), 0);
     }
-    let one = store.list_favorites(agent, false, None, None).await?;
+    let one = store.list_favorites(&reader.actor, false, None, None).await?;
     assert_eq!(one.items, [task]);
     assert_eq!(one.inbox_cursor, head);
     assert_eq!(store.inbox_after(agent, &start, 10).await?.len(), 1);
@@ -81,14 +81,24 @@ pub async fn favorites_contract(store: Arc<dyn Store>) -> CaseResult {
         );
         let remove = store.unfavorite(&admin, ItemRef::Id(task)).await;
         assert!(matches!(remove, Err(StoreError::Unauthorized)));
+        let list = store.list_favorites(&admin.actor, false, None, None).await;
+        assert_eq!(list, Err(StoreError::Unauthorized));
         admin.idempotency.clone_from(&keyed.idempotency);
         let retry = store.favorite(&admin, ItemRef::Id(project)).await;
         assert!(matches!(retry, Err(StoreError::Unauthorized)));
     }
+    let invalid = ActorRef::Agent {
+        agent: attributed.clone(),
+        token_digest: board_core::TokenDigest::new([91; 32]),
+    };
+    assert_eq!(
+        store.list_favorites(&invalid, false, None, None).await,
+        Err(StoreError::Unauthorized)
+    );
     let both = store.inbox_head(agent).await?;
     assert_eq!(added.inbox_cursor, Some(both));
-    check_pages(store.as_ref(), agent, task, project, both).await?;
-    let isolated = store.list_favorites(other, false, None, None).await?;
+    check_pages(store.as_ref(), &reader.actor, task, project, both).await?;
+    let isolated = store.list_favorites(&owner.actor, false, None, None).await?;
     assert_eq!(isolated.items.len(), 0);
     assert_eq!(store.inbox_after(other, &start, 10).await?.len(), 0);
     assert_eq!(
@@ -141,7 +151,7 @@ pub async fn favorites_contract(store: Arc<dyn Store>) -> CaseResult {
     }
     let destination = make_board(&store, "destination", 5).await?.board.id;
     store.set_admin_grants_only(true);
-    let hidden = store.list_favorites(agent, false, None, None).await?;
+    let hidden = store.list_favorites(&reader.actor, false, None, None).await?;
     assert_eq!(hidden.items.len(), 0);
     assert_eq!(hidden.inbox_cursor, end);
     let denied = hosted_add(store.as_ref(), &reader, task).await;
@@ -163,7 +173,7 @@ pub async fn favorites_contract(store: Arc<dyn Store>) -> CaseResult {
         )
     };
     grant(board).await?;
-    let visible = store.list_favorites(agent, true, None, None).await?;
+    let visible = store.list_favorites(&reader.actor, true, None, None).await?;
     assert_eq!(visible.items, [project]);
     hosted_add(store.as_ref(), &reader, hidden_project).await?;
     let hosted = WriteCtx {
@@ -172,13 +182,13 @@ pub async fn favorites_contract(store: Arc<dyn Store>) -> CaseResult {
             method: "favorite".into(),
             fingerprint: Fingerprint::from_bytes([12; 32]),
         }),
-        ..reader
+        ..reader.clone()
     };
     let saved = hosted_add(store.as_ref(), &hosted, task).await?;
     assert!(saved.inbox_cursor.is_some());
     let admin = WriteCtx {
         actor: ActorRef::LocalAdminOnBehalfOf {
-            agent: hosted.actor.as_agent().ok_or(StoreError::Unauthorized)?.clone(),
+            agent: attributed.clone(),
         },
         ..hosted.clone()
     };
@@ -206,14 +216,15 @@ pub async fn favorites_contract(store: Arc<dyn Store>) -> CaseResult {
         ),
     )
     .await?;
-    let hidden = store.list_favorites(agent, true, Some(task), None).await?;
+    let actor = &reader.actor;
+    let hidden = store.list_favorites(actor, true, Some(task), None).await?;
     assert_eq!(hidden.items.len(), 0);
     assert!(matches!(
         hosted_add(store.as_ref(), &hosted, task).await,
         Err(StoreError::NotFound { .. })
     ));
     grant(destination).await?;
-    let visible = store.list_favorites(agent, true, Some(task), None).await?;
+    let visible = store.list_favorites(actor, true, Some(task), None).await?;
     assert_eq!(visible.items, [task]);
     let replay = hosted_add(store.as_ref(), &hosted, task).await?;
     assert!(replay.replayed);
@@ -226,7 +237,7 @@ pub async fn favorites_contract(store: Arc<dyn Store>) -> CaseResult {
     )
     .await?;
     let first = Some(PageRequest::new(Some(1), None)?);
-    let page = store.list_favorites(agent, true, None, first).await?;
+    let page = store.list_favorites(actor, true, None, first).await?;
     assert_eq!(page.items, [task], "filter hidden favorites before paging");
     assert!(page.next.is_none());
     assert!(matches!(
@@ -234,7 +245,7 @@ pub async fn favorites_contract(store: Arc<dyn Store>) -> CaseResult {
         Err(StoreError::NotFound { .. })
     ));
     grant(board).await?;
-    let visible = store.list_favorites(agent, true, None, None).await?;
+    let visible = store.list_favorites(actor, true, None, None).await?;
     let mut expected = [project, hidden_project, task];
     expected.sort_by_key(ToString::to_string);
     assert_eq!(visible.items, expected);
@@ -254,14 +265,14 @@ async fn hosted_add(store: &dyn Store, ctx: &WriteCtx, task: ItemId) -> CaseResu
 
 async fn check_pages(
     store: &dyn Store,
-    agent: AgentId,
+    actor: &ActorRef,
     task: ItemId,
     project: ItemId,
     head: Cursor,
 ) -> CaseResult {
     assert_eq!(FavoritesPage::bounds(None, None)?, (50, None));
     let page = |limit, after| PageRequest { limit, after };
-    let list = |request| store.list_favorites(agent, false, None, Some(request));
+    let list = |request| store.list_favorites(actor, false, None, Some(request));
     let first = list(page(1, None)).await?;
     assert_eq!(first.items, [project]);
     assert_eq!(first.inbox_cursor, head);
@@ -281,12 +292,12 @@ async fn check_pages(
     ] {
         assert!(matches!(list(invalid).await, Err(StoreError::Invalid(_))));
     }
-    let exact = store.list_favorites(agent, false, Some(task), None).await?;
+    let exact = store.list_favorites(actor, false, Some(task), None).await?;
     assert_eq!(exact.items, [task]);
     assert!(exact.next.is_none());
-    let invalid = store.list_favorites(agent, false, Some(task), Some(page(1, None)));
+    let invalid = store.list_favorites(actor, false, Some(task), Some(page(1, None)));
     assert!(matches!(invalid.await, Err(StoreError::Invalid(_))));
-    let hidden = store.list_favorites(agent, true, None, None).await?;
+    let hidden = store.list_favorites(actor, true, None, None).await?;
     assert_eq!(hidden.items.len(), 0);
     Ok(())
 }

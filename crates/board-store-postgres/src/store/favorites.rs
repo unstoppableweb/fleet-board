@@ -1,13 +1,12 @@
-use board_core::{AgentId, InboxEventBody, ItemId, ItemRef, PageRequest};
-use board_store::{FavoritesPage, StoreError};
+use board_core::{ActorRef, AgentId, InboxEventBody, ItemId, ItemRef, PageRequest};
+use board_store::{FavoritesPage, favorite_owner};
 
 use super::{Mutation, PgStore, Result, db, inbox, ops::items};
 
 pub(super) fn set(
     mutation: &mut Mutation<'_, '_>,
-    (reference, add): (ItemRef, bool),
+    (agent, reference, add): (AgentId, ItemRef, bool),
 ) -> Result<()> {
-    let agent = mutation.ctx.actor.id().ok_or(StoreError::Unauthorized)?;
     let item = if mutation.admin_grants_only {
         items::member_item(&mut mutation.c, &reference, agent)?
     } else {
@@ -30,14 +29,17 @@ pub(super) fn set(
 impl PgStore {
     pub(super) async fn favorite_page(
         &self,
-        agent: AgentId,
+        actor: &ActorRef,
         members_only: bool,
         item: Option<ItemId>,
         page: Option<PageRequest>,
     ) -> Result<FavoritesPage> {
+        let agent = favorite_owner(actor)?;
+        let actor = actor.clone();
         let (limit, after) = FavoritesPage::bounds(item, page.as_ref())?;
         let scoped = members_only || self.grants_only();
         self.read(move |conn, store| {
+            db::authorize_reader(conn, &actor)?;
             let cursor = inbox::head(conn, store, agent)?;
             let predicate = if item.is_some() { "=" } else { ">" };
             let key = item.or(after).map(|id| id.to_string()).unwrap_or_default();

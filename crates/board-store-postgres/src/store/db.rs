@@ -440,21 +440,34 @@ pub(super) fn clock_override(clock: &AtomicI64) -> Option<Timestamp> {
 
 /// Checks scoped replay credentials against the request and daemon clocks.
 pub(crate) fn authorize_write(c: &mut Conn<'_, '_>, ctx: &WriteCtx) -> Result<Timestamp> {
-    let clock = c
-        .test_clock
-        .and_then(clock_override)
-        .unwrap_or_else(Timestamp::now);
+    let clock = read_clock(c);
     authorize_at(c, ctx, clock)
 }
 
+fn read_clock(c: &Conn<'_, '_>) -> Timestamp {
+    c.test_clock
+        .and_then(clock_override)
+        .unwrap_or_else(Timestamp::now)
+}
+
+pub(super) fn authorize_reader(c: &mut Conn<'_, '_>, actor: &ActorRef) -> Result<()> {
+    let now = read_clock(c);
+    authorize_actor(c, actor, now)
+}
+
 fn authorize_at(c: &mut Conn<'_, '_>, ctx: &WriteCtx, clock: Timestamp) -> Result<Timestamp> {
-    let authorize_at = ctx.now.max(clock);
-    let board_core::ActorRef::Agent {
+    let now = ctx.now.max(clock);
+    authorize_actor(c, &ctx.actor, now)?;
+    Ok(now)
+}
+
+fn authorize_actor(c: &mut Conn<'_, '_>, actor: &ActorRef, now: Timestamp) -> Result<()> {
+    let ActorRef::Agent {
         agent,
         token_digest,
-    } = &ctx.actor
+    } = actor
     else {
-        return Ok(authorize_at);
+        return Ok(());
     };
     let valid = c.flag(
         "SELECT EXISTS(SELECT 1 FROM @.agents WHERE id=$1 AND state='active' AND token_sha256=$2 \
@@ -462,11 +475,11 @@ fn authorize_at(c: &mut Conn<'_, '_>, ctx: &WriteCtx, clock: Timestamp) -> Resul
         &[
             &agent.id.to_string(),
             &token_digest.as_bytes().as_slice(),
-            &authorize_at.0,
+            &now.0,
         ],
     )?;
     if valid {
-        Ok(authorize_at)
+        Ok(())
     } else {
         Err(StoreError::Unauthorized)
     }

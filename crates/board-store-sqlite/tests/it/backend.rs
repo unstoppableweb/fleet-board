@@ -15529,7 +15529,7 @@ async fn favorite_changes_roll_back_and_deletes_notify_each_recipient_once() -> 
     )?;
     assert!(store.favorite(&first, ItemRef::Id(child.id)).await.is_err());
     Connection::open(&path)?.execute_batch("DROP TRIGGER reject_favorite;")?;
-    let empty = store.list_favorites(reader, false, None, None).await?;
+    let empty = store.list_favorites(&first.actor, false, None, None).await?;
     assert_eq!(empty.items.len(), 0);
     assert_eq!(empty.inbox_cursor, before);
     assert_eq!(store.inbox_after(reader, &before, 10).await?.len(), 0);
@@ -15555,7 +15555,7 @@ async fn favorite_changes_roll_back_and_deletes_notify_each_recipient_once() -> 
             let events = store.inbox_after(reader, &cursor, 10).await?;
             assert_eq!(events.len(), 1);
             assert_eq!(events[0].body, InboxEventBody::FavoritesChanged {});
-            let page = store.list_favorites(reader, false, None, None).await?;
+            let page = store.list_favorites(&first.actor, false, None, None).await?;
             assert_eq!(page.items.len(), 0);
             for title in ["One", "Two"] {
                 let item = store
@@ -15569,9 +15569,9 @@ async fn favorite_changes_roll_back_and_deletes_notify_each_recipient_once() -> 
             }
         }
         let heads = [
-            (reader, store.inbox_head(reader).await?),
-            (other, store.inbox_head(other).await?),
-            (observer, store.inbox_head(observer).await?),
+            (&first.actor, reader, store.inbox_head(reader).await?),
+            (&second.actor, other, store.inbox_head(other).await?),
+            (&admin.actor, observer, store.inbox_head(observer).await?),
         ];
         if bulk {
             store.delete_board(&admin, board).await?;
@@ -15580,14 +15580,14 @@ async fn favorite_changes_roll_back_and_deletes_notify_each_recipient_once() -> 
                 .delete_item(&admin, parent.id, true, false, Precondition::default())
                 .await?;
         }
-        for (agent, cursor) in heads {
+        for (actor, agent, cursor) in heads {
             let events = store.inbox_after(agent, &cursor, 10).await?;
             assert_eq!(events.len(), usize::from(agent != observer));
             for event in events {
                 assert_eq!(event.recipient, agent);
                 assert_eq!(event.body, InboxEventBody::FavoritesChanged {});
             }
-            let page = store.list_favorites(agent, false, None, None).await?;
+            let page = store.list_favorites(actor, false, None, None).await?;
             assert_eq!(page.items.len(), 0);
         }
         let rows: i64 =
@@ -15639,7 +15639,7 @@ async fn hidden_favorite_delete_notifies_only_current_members() -> TestResult {
     )
     .await?;
     let page = store
-        .list_favorites(reader_id, true, Some(item), None)
+        .list_favorites(&reader.actor, true, Some(item), None)
         .await?;
     assert_eq!(page.items.len(), 0);
     let before = store.inbox_head(owner).await?;

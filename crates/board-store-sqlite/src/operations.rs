@@ -3631,12 +3631,12 @@ impl Store for SqliteStore {
 
     async fn list_favorites(
         &self,
-        agent: AgentId,
+        actor: &board_core::ActorRef,
         members_only: bool,
         item: Option<ItemId>,
         page: Option<PageRequest>,
     ) -> Result<board_store::FavoritesPage> {
-        self.favorite_page(agent, members_only, item, page).await
+        self.favorite_page(actor, members_only, item, page).await
     }
 
     fn set_admin_grants_only(&self, enabled: bool) {
@@ -4562,8 +4562,7 @@ impl Store for SqliteStore {
         let clock = self.writer_clock.clone();
         self.read(move |conn, _| {
             db::authorize_write(conn, &ctx, ctx.now.max(clock.now()))?;
-            let member = ctx.actor.id().ok_or(StoreError::Unauthorized)?;
-            scope.check_agent(member)?;
+            let member = scope.replay_agent(&ctx.actor)?;
             crate::hosted::HostedGate::new(conn, member).replay(&ctx, &scope)
         })
         .await
