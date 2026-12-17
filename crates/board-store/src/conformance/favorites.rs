@@ -176,6 +176,20 @@ pub async fn favorites_contract(store: Arc<dyn Store>) -> CaseResult {
     };
     let saved = hosted_add(store.as_ref(), &hosted, task).await?;
     assert!(saved.inbox_cursor.is_some());
+    let admin = WriteCtx {
+        actor: ActorRef::LocalAdminOnBehalfOf {
+            agent: hosted.actor.as_agent().ok_or(StoreError::Unauthorized)?.clone(),
+        },
+        ..hosted.clone()
+    };
+    let retry = run(
+        agent,
+        "favorite",
+        Target::Item(ItemRef::Id(task), None),
+        store.lookup_scoped_idempotency(&admin),
+    )
+    .await;
+    assert_eq!(retry, Err(StoreError::Unauthorized));
     run(
         other,
         "move_item_board",
