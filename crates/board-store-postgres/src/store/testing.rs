@@ -197,7 +197,7 @@ pub fn slug_conflicts_digests_and_statuses(new: NewFixture<'_>) -> TestResult {
         let other_kind = resolve(ItemKind::Project, &by_id).await;
         expect!(other_kind, Err(StoreError::NotFound { .. }));
         let missing = store.delete_board(&ctx, first.board.id).await;
-        expect!(missing, Err(StoreError::Internal(text)) if text.contains("not yet implemented"));
+        expect!(missing, Err(StoreError::Unsupported(_)));
         Ok(())
     })
 }

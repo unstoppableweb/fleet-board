@@ -95,9 +95,9 @@ pub(crate) fn json_error(error: serde_json::Error) -> StoreError {
 pub(crate) fn invalid(error: impl std::fmt::Display) -> StoreError {
     StoreError::Invalid(error.to_string())
 }
-/// A method or a case that a later change of this backend adds.
-pub(crate) fn deferred(what: &str) -> StoreError {
-    StoreError::Internal(format!("{what} not yet implemented in PostgreSQL backend"))
+/// A method or a case that this backend does not serve.
+pub(crate) fn deferred(what: &'static str) -> StoreError {
+    StoreError::Unsupported(what)
 }
 pub(crate) fn integer(value: u64) -> Result<i64> {
     i64::try_from(value).map_err(invalid)

@@ -70,6 +70,9 @@ impl ErrorCode {
 /// The `details.reason` of [`ApiError::token_in_text`].
 pub const TOKEN_IN_TEXT: &str = "token_in_text";
 
+/// The `details.reason` of [`ApiError::store_unsupported`].
+pub const STORE_UNSUPPORTED: &str = "store_unsupported";
+
 /// The `details.reason` of [`ApiError::malformed_request`].
 pub const MALFORMED_REQUEST: &str = "malformed_request";
 
@@ -154,6 +157,19 @@ impl ApiError {
     /// Builds an unsupported error.
     pub fn unsupported(message: impl Into<String>) -> Self {
         Self::new(ErrorCode::Unsupported, message)
+    }
+
+    /// Builds the error of an operation the store never serves:
+    /// `unsupported`, with `details.reason` set to `store_unsupported`. The
+    /// error is not retryable. `what` is a label chosen in code, never
+    /// caller text.
+    pub fn store_unsupported(what: &str) -> Self {
+        Self::with_details(
+            ErrorCode::Unsupported,
+            format!("{what} is not supported by this store"),
+            Some(serde_json::json!({ "reason": STORE_UNSUPPORTED })),
+            false,
+        )
     }
 
     /// Builds an unavailable error.

@@ -310,5 +310,27 @@ expression: cases
       "code": -32602,
       "message": "Unknown tool: example message"
     }
+  },
+  "unsupported_store_gap": {
+    "tool_result": {
+      "content": [
+        {
+          "text": "unsupported: wiki pages is not supported by this store",
+          "type": "text"
+        }
+      ],
+      "isError": true,
+      "resultType": "complete",
+      "structuredContent": {
+        "error": {
+          "code": "unsupported",
+          "details": {
+            "reason": "store_unsupported"
+          },
+          "message": "wiki pages is not supported by this store",
+          "retryable": false
+        }
+      }
+    }
   }
 }

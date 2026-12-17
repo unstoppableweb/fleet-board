@@ -188,6 +188,10 @@ fn error_mapping_golden() {
         );
     }
     cases.insert(
+        "unsupported_store_gap".to_owned(),
+        json!({ "tool_result": result::from_error(ApiError::store_unsupported("wiki pages"), None).unwrap() }),
+    );
+    cases.insert(
         "not_found_with_unread".to_owned(),
         json!({ "tool_result": result::from_error(ApiError::new(ErrorCode::NotFound, "no such item"), Some(2)).unwrap() }),
     );
