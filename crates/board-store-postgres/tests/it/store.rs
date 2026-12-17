@@ -123,7 +123,9 @@ mod items {
         due_move_board_contract, duplicate_permission_and_races_contract,
         estimate_move_board_contract, move_board_duplicate_cards_contract,
         move_board_hosted_enrollment_contract, move_board_member_limit_contract, move_board_permissions_contract,
-        move_board_status_associations_contract, multi_wait_contract, related_items_contract, wait_identity_contract,
+        move_board_status_associations_contract, multi_wait_contract,
+        multi_wait_concurrency_contract, multi_wait_duplicate_contract,
+        related_items_contract, wait_identity_contract,
         wait_lookup_ignores_custom_field_contract, wait_reactivate_concurrency_contract,
         wait_reactivate_duplicate_active_contract, wait_reactivate_stored_text_contract,
         // Dependencies and claim-next order.
@@ -1886,11 +1888,11 @@ mod graph {
             let set = run(eid, "set_waiting", at(a1), store.set_waiting(&ask, a1, wait()?, NONE)).await?;
             let wait_id = set.value.wait_id.ok_or("wait id")?;
             let head = store.head().await?;
-            let requests = [
-                run(eid, "set_waiting", at(a1), store.set_waiting_with_replace(&editor, a1, wait()?, None, NONE)).await,
-                run(tid, "clear_waiting", at(a1), store.clear_waiting_with_options(&target, a1, board_store::ClearWaiting::default(), NONE)).await,
-            ];
-            assert_eq!(requests.map(|result| matches!(result, Err(StoreError::Unavailable(_)))), [true, true], "multi-wait method support");
+            let conflict = run(id(&owner)?, "set_waiting", at(a1), store.set_waiting_with_replace(&owner, a1, wait()?, Some(wait_id), NONE)).await;
+            assert!(matches!(conflict, Err(StoreError::Conflict(ConflictReason::WaitExists { wait_id: active, .. })) if active == wait_id), "another asker must get the active wait ID");
+            let clear = board_store::ClearWaiting { wait: Some(wait_id), ..board_store::ClearWaiting::default() };
+            let refused = run(oid, "clear_waiting", at(a1), store.clear_waiting_with_options(&outsider, a1, clear, NONE)).await;
+            assert!(missing(&refused, "item"));
             assert_eq!(store.head().await?, head);
             assert!(run(eid, "set_waiting", at(a1), store.set_waiting(&ask, a1, wait()?, NONE)).await?.replayed);
             let read = store.get_wait_for_member(&ItemRef::Id(a1), None, eid).await?.wait.ok_or("wait")?;
@@ -2532,8 +2534,10 @@ mod graph {
             let pre = Precondition { if_version: Some(left.get_item(t1).await?.value.card.version), ..NONE };
             let wait = || input::<SetWaiting>(json!({ "agent": id(&carol).ok(), "question": "ready?" }));
             let (one, two) = tokio::join!(left.set_waiting(&alice, t1, wait()?, pre), right.set_waiting(&bob, t1, wait()?, pre));
-            let lost = |r: &Result<_, StoreError>| matches!(r, Err(StoreError::Conflict(ConflictReason::VersionMismatch { .. })));
-            assert!((one.is_ok() && lost(&two)) || (lost(&one) && two.is_ok()), "{one:?} {two:?}");
+            let ((Ok(winner), Err(StoreError::Conflict(ConflictReason::WaitExists { wait_id, .. })))
+                | (Err(StoreError::Conflict(ConflictReason::WaitExists { wait_id, .. })), Ok(winner))) = (one, two)
+                else { return Err("competing askers must produce one WaitExists".into()) };
+            assert_eq!(winner.value.wait_id, Some(wait_id));
             let (one, two) = tokio::join!(left.relate_items(&alice, t1, t2), right.relate_items(&bob, t2, t1));
             let mut counts = [one?.events.len(), two?.events.len()];
             counts.sort_unstable();
