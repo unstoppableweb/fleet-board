@@ -21,24 +21,10 @@ pub async fn favorites_contract(store: Arc<dyn Store>) -> CaseResult {
     let reader = context_as(store.as_ref(), "reader", 3).await?;
     let agent = reader.actor.id().ok_or(StoreError::Unauthorized)?;
     let task = make_item(&store, board, None, "Task", 4).await?.item.id;
-    let mut hidden_input = item_input(board, None, "Hidden one", Position::Bottom, None, None)?;
-    hidden_input.kind = ItemKind::Project;
-    let hidden_one = store
-        .create_item(&owner, hidden_input, None)
-        .await?
-        .value
-        .item
-        .id;
-    let mut hidden_input = item_input(board, None, "Hidden two", Position::Bottom, None, None)?;
-    hidden_input.kind = ItemKind::Project;
-    let hidden_two = store
-        .create_item(&owner, hidden_input, None)
-        .await?
-        .value
-        .item
-        .id;
     let mut input = item_input(board, None, "Project", Position::Bottom, None, None)?;
     input.kind = ItemKind::Project;
+    let second = store.create_item(&owner, input.clone(), None).await?.value;
+    let hidden_project = second.item.id;
     let project = store.create_item(&owner, input, None).await?.value.item.id;
     let start = store.inbox_head(agent).await?;
     let shared = store.head().await?;
@@ -47,27 +33,6 @@ pub async fn favorites_contract(store: Arc<dyn Store>) -> CaseResult {
     assert_eq!(empty.items.len(), 0);
     assert!(empty.next.is_none());
     assert_eq!(empty.inbox_cursor, start);
-
-    let agent_ref = reader
-        .actor
-        .as_agent()
-        .ok_or(StoreError::Unauthorized)?
-        .clone();
-    for actor in [
-        ActorRef::LocalAdmin,
-        ActorRef::LocalAdminOnBehalfOf {
-            agent: agent_ref.clone(),
-        },
-    ] {
-        let context = WriteCtx {
-            actor,
-            ..reader.clone()
-        };
-        assert!(matches!(
-            store.favorite(&context, ItemRef::Id(task)).await,
-            Err(StoreError::Unauthorized)
-        ));
-    }
 
     let mut feed = store.inbox_feed();
     let add = || store.favorite(&reader, ItemRef::Id(task));
@@ -86,21 +51,6 @@ pub async fn favorites_contract(store: Arc<dyn Store>) -> CaseResult {
     }
     let one = store.list_favorites(agent, false, None, None).await?;
     assert_eq!(one.items, [task]);
-    for actor in [
-        ActorRef::LocalAdmin,
-        ActorRef::LocalAdminOnBehalfOf {
-            agent: agent_ref.clone(),
-        },
-    ] {
-        let context = WriteCtx {
-            actor,
-            ..reader.clone()
-        };
-        assert!(matches!(
-            store.unfavorite(&context, ItemRef::Id(task)).await,
-            Err(StoreError::Unauthorized)
-        ));
-    }
     assert_eq!(one.inbox_cursor, head);
     assert_eq!(store.inbox_after(agent, &start, 10).await?.len(), 1);
     let keyed = WriteCtx {
@@ -113,6 +63,28 @@ pub async fn favorites_contract(store: Arc<dyn Store>) -> CaseResult {
     };
     let added = store.favorite(&keyed, ItemRef::Id(project)).await?;
     assert!(!added.replayed);
+    let attributed = reader.actor.as_agent().ok_or(StoreError::Unauthorized)?;
+    for actor in [
+        ActorRef::LocalAdminOnBehalfOf {
+            agent: attributed.clone(),
+        },
+        ActorRef::LocalAdmin,
+    ] {
+        let mut admin = WriteCtx {
+            actor,
+            ..reader.clone()
+        };
+        let add = store.favorite(&admin, ItemRef::Id(hidden_project)).await;
+        assert!(
+            matches!(add, Err(StoreError::Unauthorized)),
+            "only an authenticated agent can add a favorite"
+        );
+        let remove = store.unfavorite(&admin, ItemRef::Id(task)).await;
+        assert!(matches!(remove, Err(StoreError::Unauthorized)));
+        admin.idempotency.clone_from(&keyed.idempotency);
+        let retry = store.favorite(&admin, ItemRef::Id(project)).await;
+        assert!(matches!(retry, Err(StoreError::Unauthorized)));
+    }
     let both = store.inbox_head(agent).await?;
     assert_eq!(added.inbox_cursor, Some(both));
     check_pages(store.as_ref(), agent, task, project, both).await?;
@@ -191,10 +163,9 @@ pub async fn favorites_contract(store: Arc<dyn Store>) -> CaseResult {
         )
     };
     grant(board).await?;
-    hosted_add(store.as_ref(), &reader, hidden_one).await?;
-    hosted_add(store.as_ref(), &reader, hidden_two).await?;
     let visible = store.list_favorites(agent, true, None, None).await?;
-    assert_eq!(visible.items, [hidden_one, hidden_two, project]);
+    assert_eq!(visible.items, [project]);
+    hosted_add(store.as_ref(), &reader, hidden_project).await?;
     let hosted = WriteCtx {
         idempotency: Some(Idempotency {
             key: IdempotencyKey::parse("task-add")?,
@@ -242,7 +213,7 @@ pub async fn favorites_contract(store: Arc<dyn Store>) -> CaseResult {
     .await?;
     let first = Some(PageRequest::new(Some(1), None)?);
     let page = store.list_favorites(agent, true, None, first).await?;
-    assert_eq!(page.items, [task]);
+    assert_eq!(page.items, [task], "filter hidden favorites before paging");
     assert!(page.next.is_none());
     assert!(matches!(
         hosted_add(store.as_ref(), &hosted, task).await,
@@ -250,7 +221,9 @@ pub async fn favorites_contract(store: Arc<dyn Store>) -> CaseResult {
     ));
     grant(board).await?;
     let visible = store.list_favorites(agent, true, None, None).await?;
-    assert_eq!(visible.items, [project, task]);
+    let mut expected = [project, hidden_project, task];
+    expected.sort_by_key(ToString::to_string);
+    assert_eq!(visible.items, expected);
     assert!(hosted_add(store.as_ref(), &hosted, task).await?.replayed);
     Ok(())
 }

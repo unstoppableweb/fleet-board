@@ -15601,7 +15601,8 @@ async fn favorite_changes_roll_back_and_deletes_notify_each_recipient_once() -> 
 
 #[tokio::test]
 async fn hidden_favorite_delete_notifies_only_current_members() -> TestResult {
-    use board_core::{AgentLookup, InboxEventBody, ItemRef};
+    use board_core::{AgentLookup, BoardRef, InboxEventBody, ItemRef};
+    use board_store::write_scope::{Target, run};
 
     let ScopedReadFixture { dir, store, admin } = ScopedReadFixture::new().await?;
     let board = scoped_fixture_board(&store, &admin, "hidden-favorite-delete").await?;
@@ -15610,6 +15611,7 @@ async fn hidden_favorite_delete_notifies_only_current_members() -> TestResult {
         ..admin.clone()
     };
     let reader_id = reader.actor.id().ok_or("reader")?;
+    let owner = admin.actor.id().ok_or("owner")?;
     store
         .add_member(&admin, board, AgentLookup::Id(reader_id), None)
         .await?;
@@ -15620,34 +15622,49 @@ async fn hidden_favorite_delete_notifies_only_current_members() -> TestResult {
         .item
         .id;
     store.set_admin_grants_only(true);
+    for (agent, ctx) in [(reader_id, &reader), (owner, &admin)] {
+        run(
+            agent,
+            "favorite",
+            Target::Item(ItemRef::Id(item), None),
+            store.favorite(ctx, ItemRef::Id(item)),
+        )
+        .await?;
+    }
     run(
-        reader_id,
-        "favorite",
-        board_store::write_scope::Target::Item(ItemRef::Id(item), None),
-        store.favorite(&reader, ItemRef::Id(item)),
+        owner,
+        "remove_member",
+        Target::AdminBoard(BoardRef::Id(board)),
+        store.remove_member(&admin, board, AgentLookup::Id(reader_id), false),
     )
     .await?;
-    let before = store.inbox_head(reader_id).await?;
-    store
-        .remove_member(&admin, board, AgentLookup::Id(reader_id), false)
-        .await?;
-    store
-        .delete_item(&admin, item, false, false, Precondition::default())
-        .await?;
-    let events = store.inbox_after(reader_id, &before, 10).await?;
-    assert!(!events
-        .iter()
-        .any(|event| event.body == InboxEventBody::FavoritesChanged {}));
     let page = store
         .list_favorites(reader_id, true, Some(item), None)
         .await?;
     assert_eq!(page.items.len(), 0);
+    let before = store.inbox_head(owner).await?;
+    run(
+        owner,
+        "delete_item",
+        Target::Item(ItemRef::Id(item), None),
+        store.delete_item(&admin, item, false, false, Precondition::default()),
+    )
+    .await?;
+    assert_eq!(
+        store.inbox_head(reader_id).await?,
+        page.inbox_cursor,
+        "a hidden favorite delete must not advance the former member's inbox"
+    );
+    let events = store.inbox_after(owner, &before, 10).await?;
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].body, InboxEventBody::FavoritesChanged {});
     let rows: i64 = Connection::open(dir.path().join("board.db"))?.query_row(
         "SELECT count(*) FROM favorites WHERE item=?",
         [item.to_string()],
         |row| row.get(0),
     )?;
     assert_eq!(rows, 0);
+    store.close().await?;
     Ok(())
 }
 
