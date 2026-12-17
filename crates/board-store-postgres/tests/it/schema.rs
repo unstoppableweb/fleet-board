@@ -3149,6 +3149,12 @@ const EQUIVALENT: &[(&str, &str)] = &[
         "kind='task'or(project_idisnullandparent_idisnull)",
         "kind='task'orproject_idisnullandparent_idisnull",
     ),
+    (
+        "statein('active','cleared','answered','withdrawn','forced','replaced')",
+        "state=any(array['active','cleared','answered','withdrawn','forced','replaced'])",
+    ),
+    ("target_expiredin(0,1)", "target_expired=any(array[0,1])"),
+    ("state!='active'", "state<>'active'"),
 ];
 
 /// One table as sorted fact lines, by kind (columns keep their order).

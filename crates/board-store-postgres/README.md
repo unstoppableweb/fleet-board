@@ -4,8 +4,8 @@ This crate migrates and validates the PostgreSQL workspace schema for the
 store, and stages the first part of the PostgreSQL `Store`. It is not wired
 into `boardd` and is not ready for production use until the store wiring
 follow-up lands. It requires
-PostgreSQL 17 and a UTF8 database. Version 7 matches the ported tables of
-SQLite schema 47 and adds the hosted blob state. Upgrades preserve the store
+PostgreSQL 17 and a UTF8 database. The schema matches the ported tables of
+SQLite and adds the hosted blob state. Upgrades preserve the store
 ID and existing rows.
 
 | Migration | Schema changes |
@@ -17,6 +17,7 @@ ID and existing rows.
 | `0005_items_comments_attachments_wiki.sql` | Item graph, comments, mentions, attachments, blob state and erasure, wiki, and the metadata write lock |
 | `0006_client_session.sql` | Caller session column (`events.client_session`) matching SQLite schema 45 |
 | `0007_favorites.sql` | Private favorites and the reverse item index |
+| `0009_item_waits.sql` | Active waits by recipient and item wait history |
 
 Grant `SELECT`, `INSERT`, and `DELETE` on `favorites` to the runtime role.
 The store also needs `INSERT` on `inbox_events`. The writer stages each
@@ -86,6 +87,6 @@ columns accept validated UTF-8 bytes as `bytea`.
 | Privileges | Tables |
 | --- | --- |
 | `SELECT, INSERT, UPDATE, DELETE` | `attachments`, `blob_erasures`, `comments`, `item_relations`, `item_subscribers`, `items` |
-| `SELECT, INSERT, UPDATE` | `blob_states`, `mention_events`, `mention_sources`, `wiki_pages`, `wiki_vault_usage` |
+| `SELECT, INSERT, UPDATE` | `blob_states`, `item_waits`, `mention_events`, `mention_sources`, `wiki_pages`, `wiki_vault_usage` |
 | `SELECT, INSERT, DELETE` | `comment_reaction_notices`, `comment_reactions`, `comment_revisions`, `comment_thread_participants`, `item_description_revisions`, `item_fields`, `item_labels`, `item_links`, `item_pull_requests`, `mentions`, `task_deps`, `wiki_revisions` |
 | `SELECT, INSERT` | `blob_erasure_sources`, `item_aliases`, `item_key_aliases` |
