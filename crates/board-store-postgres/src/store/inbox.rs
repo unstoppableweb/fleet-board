@@ -1,6 +1,8 @@
 use std::sync::Arc;
 
-use board_core::{AgentId, Cursor, EventTag, InboxEvent, InboxEventBody, PageRequest, Seq, StoreId};
+use board_core::{
+    AgentId, Cursor, EventTag, InboxEvent, InboxEventBody, PageRequest, Seq, StoreId,
+};
 use board_store::StoreError;
 
 use super::{

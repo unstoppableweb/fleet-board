@@ -15590,11 +15590,9 @@ async fn favorite_changes_roll_back_and_deletes_notify_each_recipient_once() -> 
             let page = store.list_favorites(agent, false, None, None).await?;
             assert_eq!(page.items.len(), 0);
         }
-        let rows: i64 = Connection::open(&path)?.query_row(
-            "SELECT count(*) FROM favorites",
-            [],
-            |row| row.get(0),
-        )?;
+        let rows: i64 =
+            Connection::open(&path)?
+                .query_row("SELECT count(*) FROM favorites", [], |row| row.get(0))?;
         assert_eq!(rows, 0);
     }
     store.close().await?;

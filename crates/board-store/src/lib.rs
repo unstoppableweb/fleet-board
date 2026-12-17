@@ -1033,12 +1033,16 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
 
     /// Add a readable task or project to the caller's favorites.
     async fn favorite(&self, _ctx: &WriteCtx, _item: ItemRef) -> Result<Written<()>, StoreError> {
-        Err(StoreError::Unavailable("favorites are not supported".into()))
+        Err(StoreError::Unavailable(
+            "favorites are not supported".into(),
+        ))
     }
 
     /// Remove a readable task or project from the caller's favorites.
     async fn unfavorite(&self, _ctx: &WriteCtx, _item: ItemRef) -> Result<Written<()>, StoreError> {
-        Err(StoreError::Unavailable("favorites are not supported".into()))
+        Err(StoreError::Unavailable(
+            "favorites are not supported".into(),
+        ))
     }
 
     /// Read the authenticated agent's favorites. Hosted reads require membership.
@@ -1049,7 +1053,9 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         _item: Option<ItemId>,
         _page: Option<PageRequest>,
     ) -> Result<FavoritesPage, StoreError> {
-        Err(StoreError::Unavailable("favorites are not supported".into()))
+        Err(StoreError::Unavailable(
+            "favorites are not supported".into(),
+        ))
     }
 
     /// Configures the policy for this store before serving requests.

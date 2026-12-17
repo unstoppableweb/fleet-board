@@ -38,7 +38,10 @@ pub async fn favorites_contract(store: Arc<dyn Store>) -> CaseResult {
     let writes = [first?, second?];
     let head = store.inbox_head(agent).await?;
     assert_eq!(head.seq.0, start.seq.0 + 1);
-    let changes: Vec<_> = writes.iter().filter_map(|write| write.inbox_cursor).collect();
+    let changes: Vec<_> = writes
+        .iter()
+        .filter_map(|write| write.inbox_cursor)
+        .collect();
     assert_eq!(changes, [head]);
     for write in writes {
         assert_eq!(write.cursor, shared);

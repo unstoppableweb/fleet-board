@@ -1045,7 +1045,10 @@ fn favorites_upgrade_keeps_workspace_and_private_head() -> TestResult {
     let mut steps = BTreeMap::new();
     for entry in std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/migrations"))? {
         let path = entry?.path();
-        let name = path.file_stem().and_then(|name| name.to_str()).ok_or("name")?;
+        let name = path
+            .file_stem()
+            .and_then(|name| name.to_str())
+            .ok_or("name")?;
         let (number, _) = name.split_once('_').ok_or("step")?;
         let number = number.parse::<i64>()?;
         if (6..CURRENT_VERSION).contains(&number) {
@@ -1054,8 +1057,8 @@ fn favorites_upgrade_keeps_workspace_and_private_head() -> TestResult {
     }
     assert!(!steps.is_empty());
     for (number, path) in steps {
-        let sql = std::fs::read_to_string(path)?
-            .replace("\"__workspace__\"", &format!("\"{schema}\""));
+        let sql =
+            std::fs::read_to_string(path)?.replace("\"__workspace__\"", &format!("\"{schema}\""));
         migrator
             .batch_execute(&format!(
                 "{sql}\nUPDATE {schema}.meta SET value='{number}' WHERE key='postgres_schema';"
