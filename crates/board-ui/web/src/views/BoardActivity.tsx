@@ -180,7 +180,6 @@ export function BoardActivityPanel(props: ActivityPanelProps): JSX.Element {
           setProjectLabels((current) => new Map([...current].filter(([, value]) => !lost.has(value.board))));
           changeScope(selectedBoards(), projects);
           resetProjects();
-          void feed.reload();
         }
       } catch {
         if (!abort.signal.aborted) setBoardsError(true);

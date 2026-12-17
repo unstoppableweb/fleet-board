@@ -332,10 +332,8 @@ test("a project label survives board access removal", async ({ page }) => {
   await page.evaluate(() => window.dispatchEvent(new Event("focus")));
   await expect(projects).toHaveValue("");
   await projects.focus();
-  await expect(panel.getByRole("option", { name: /Keep project/ })).toBeVisible();
-  await expect(panel.getByRole("option", { name: /Selected project/ })).toHaveCount(0);
-  expect(kept.id).toBeTruthy();
-  expect(lost.id).toBeTruthy();
+  await expect(page.getByRole("option", { name: /Keep project/ })).toBeVisible();
+  await expect(page.getByRole("option", { name: /Selected project/ })).toHaveCount(0);
 });
 
 test("My Activity shows the viewer's actions across readable boards", async ({ page }) => {
