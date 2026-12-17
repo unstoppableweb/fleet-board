@@ -1073,7 +1073,15 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
 
 /** "Move to board…" (phase 17), its own chunk: loaded the first time the dialog opens. */
 const LazyMoveBoardDialog = lazyPanel(() => import("./MoveBoardDialog").then((m) => m.default), "the move dialog");
-const loadConfirmDialog = () => import("../ui/ConfirmDialog").then((module) => module.ConfirmDialog);
+type ConfirmDialogComponent = typeof import("../ui/ConfirmDialog")["ConfirmDialog"];
+let confirmDialogLoad: Promise<ConfirmDialogComponent> | undefined;
+const loadConfirmDialog = (): Promise<ConfirmDialogComponent> => {
+  confirmDialogLoad ??= import("../ui/ConfirmDialog").then((module) => module.ConfirmDialog).catch((error: unknown) => {
+    confirmDialogLoad = undefined;
+    throw error;
+  });
+  return confirmDialogLoad;
+};
 const ConfirmDialog = lazyPanel(loadConfirmDialog, "the confirmation dialog");
 
 type Write = (what: string, busy: (value: boolean) => void, run: () => Promise<unknown>) => Promise<boolean>;
@@ -1252,7 +1260,7 @@ function Fields(p: { lead?: () => boolean; card: ItemCard; props: ItemPanelProps
       try {
         await withStyles(loadConfirmDialog);
       } catch (error) {
-        if (!disposed) p.report("load the confirmation dialog", error);
+        if (!disposed) p.report(PANEL_WHAT.owner, error);
         return false;
       }
       if (disposed || p.blocked()) return false;
