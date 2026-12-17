@@ -5,7 +5,7 @@
 // title match outranks a label or owner match. A ref typed exactly wins over
 // everything. Pure; the views build `CardText` from their stores.
 import type { ItemCard } from "../api/types";
-import { foldText, matchPrepared, SCORE, type FuzzyQuery, type Span } from "./fuzzy";
+import { foldText, matchPrepared, SCORE, type Folded, type FuzzyQuery, type Span } from "./fuzzy";
 
 /** The text of a card the omni-search matches. */
 export interface CardText {
@@ -34,7 +34,7 @@ const SIDE_WEIGHT = 0.6;
 const single = (word: string): FuzzyQuery => ({ text: word, words: [word] });
 
 /** Matches a prepared query against a card; null when it does not match. */
-export function matchCard(query: FuzzyQuery, card: CardText): CardMatch | null {
+export function matchCard(query: FuzzyQuery, card: CardText, cache?: Map<string, Folded>): CardMatch | null {
   const text = query.text;
   // A ref: `#12` or `12` is this board's item 12; `web#12` names the board too.
   const ref = /^(?:([^\s#]+)#|#)?(\d{1,16})$/.exec(text);
@@ -44,7 +44,7 @@ export function matchCard(query: FuzzyQuery, card: CardText): CardMatch | null {
   const key = card.key === undefined ? undefined : foldText(card.key);
   if (key !== undefined && key === text) return { score: KEY_SCORE, titleSpans: [] };
   // The title against the whole query (a multi-word phrase keeps its tier).
-  const whole = matchPrepared(query, card.title);
+  const whole = matchPrepared(query, card.title, cache);
   if (whole !== null && whole.score >= SCORE.substring - 50) return { score: whole.score, titleSpans: whole.spans };
   // Otherwise every word must match some field: the title fully, the rest weighted.
   let total = 0;
@@ -52,7 +52,7 @@ export function matchCard(query: FuzzyQuery, card: CardText): CardMatch | null {
   for (const word of query.words) {
     const q = single(word);
     let best = 0;
-    const inTitle = matchPrepared(q, card.title);
+    const inTitle = query.words.length === 1 ? whole : matchPrepared(q, card.title, cache);
     if (inTitle !== null) {
       best = inTitle.score;
       titleSpans.push(...inTitle.spans);
@@ -60,7 +60,7 @@ export function matchCard(query: FuzzyQuery, card: CardText): CardMatch | null {
     const side = [...(card.labels ?? []), card.owner ?? "", ...(card.pullRequests ?? []), card.key ?? "", `${card.slug}#${card.number}`];
     for (const value of side) {
       if (value === "") continue;
-      const found = matchPrepared(q, value);
+      const found = matchPrepared(q, value, cache);
       if (found !== null) best = Math.max(best, found.score * SIDE_WEIGHT);
     }
     if (best === 0) return null;

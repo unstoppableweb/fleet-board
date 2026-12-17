@@ -315,7 +315,11 @@ messages and enforces ownership.
   is the retryable `unavailable` (`details.reason` `query_budget`). It takes
   a `query_items` permit, so behind slow pages it can wait and then fail with
   `details.reason` `query_busy`. A matched
-  inbox wait scopes its message within the reply deadline. A local daemon
+  inbox wait scopes its message within the reply deadline. The inbox event
+  stream scopes a page of ready events (at most 100, one generation) in one
+  read. That read ends with the stream (client close, revoked credential,
+  shutdown, end of the stream watch) and with the 5 s release deadline;
+  the client resumes from its last `Last-Event-ID`. A local daemon
   gives messages as stored. The PostgreSQL store refuses a hosted inbox
   read. A hosted delivery names an item, and a fleet mention
   summary quotes a comment, only while the recipient holds a grant on its
@@ -2782,8 +2786,9 @@ generation right before they send:
   replay page (it reads every event from the store; its feed is only a
   wake). Each handoff carries the generation that the hub checked, and the
   HTTP SSE handler puts the formatted chunk with that tag in its egress
-  queue (up to 256 chunks, and one more that the producer holds, for a slow
-  client). When a chunk leaves the queue, the handler compares the tag with
+  queue (up to 256 chunks for a slow client, and the producer holds up to
+  100 more: the chunks of one page of a hosted inbox stream, one chunk on
+  any other stream). When a chunk leaves the queue, the handler compares the tag with
   `started` again: when they differ, the stream ends there and drops the
   queue, and the client resumes with `Last-Event-ID` and gets the redacted
   replay.
@@ -6045,7 +6050,7 @@ Decision record: `docs/decisions/0001-web-ui-stack.md`.
   typical task open (160 KB: the first load, the board view, the task panel,
   its lazy sections and the comment box, measured by a Playwright case in
   CI, never listed). Two more guard growth: each lazy chunk stays ≤ 40 KB,
-  and the total JS and CSS stays at or below 321,948 B (about 314.4 KB)
+  and the total JS and CSS stays at or below 322,085 B (about 314.5 KB)
   (`scripts/check-ui-budget.sh`). The total is only a growth alarm: it
   counts code no session loads at once and the overhead of splitting (the
   same code as one bundle measured 205,674 B against 230,954 B split), so it

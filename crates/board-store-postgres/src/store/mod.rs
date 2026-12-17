@@ -98,6 +98,8 @@ pub(crate) struct PgStore {
     /// Hosted mode (`Store::set_admin_grants_only`), read by each write job.
     admin_grants_only: Arc<AtomicBool>,
     test_clock: Arc<AtomicI64>,
+    /// The statements of a test store; `None` for every other store.
+    capture: Option<Arc<db::Capture>>,
     /// The private positions of hosted event scans.
     scans: Arc<ops::items::Scans>,
 }
@@ -332,6 +334,7 @@ impl PgStore {
             query_permits: Arc::new(Semaphore::new(QUERY_READERS)),
             admin_grants_only: Arc::new(AtomicBool::new(false)),
             test_clock: Arc::new(AtomicI64::new(i64::MIN)),
+            capture: None,
             scans: Arc::default(),
         })
     }
@@ -361,6 +364,7 @@ impl PgStore {
         let permit = acquire(&self.permits, deadline).await?;
         let (readers, connect) = (Arc::clone(&self.readers), Arc::clone(&self.reconnect));
         let clock = Arc::clone(&self.test_clock);
+        let capture = self.capture.clone();
         let schema = Arc::clone(&self.schema);
         let store_id = self.store_id;
         // The worker owns the permits until it returns its connection, also
@@ -392,7 +396,13 @@ impl PgStore {
             if let Some((_, at)) = deadline {
                 client.arm(at + STALL_GRACE);
             }
-            let result = read_once(&mut client, &schema, store_id, timeout_ms, &clock, f);
+            let result = read_once(
+                &mut client,
+                (&schema, store_id, capture.as_deref()),
+                timeout_ms,
+                &clock,
+                f,
+            );
             let lost = client.is_closed() || lost_session(&result, &mut client);
             client.ready();
             let slot = if lost || client.is_closed() {
@@ -456,13 +466,14 @@ impl PgStore {
         let scope = board_store::write_scope::capture();
         let admin_grants_only = Arc::clone(&self.admin_grants_only);
         let clock = Arc::clone(&self.test_clock);
+        let capture = self.capture.clone();
         let work: Work = Box::new(move |client| {
             retried(|| {
                 let grants = admin_grants_only.load(Ordering::SeqCst);
                 let context = (&ctx, grants, scope.as_ref());
                 db::write_once(
                     client,
-                    (&schema, store_id),
+                    (&schema, store_id, capture.as_deref()),
                     context,
                     || db::clock_override(&clock),
                     |m| f(m, input.clone()),
@@ -696,8 +707,7 @@ async fn acquire(
 
 fn read_once<T>(
     client: &mut PgClient,
-    schema: &str,
-    store_id: StoreId,
+    (schema, store_id, capture): (&str, StoreId, Option<&db::Capture>),
     timeout_ms: Option<u128>,
     clock: &AtomicI64,
     f: impl FnOnce(&mut Conn<'_, '_>, StoreId) -> Result<T>,
@@ -710,7 +720,9 @@ fn read_once<T>(
             .map_err(db::error)?;
     }
     // Under the bound: a locked `meta` must not hold a budgeted reader.
-    let mut conn = Conn::new(&mut tx, schema).with_test_clock(clock);
+    let mut conn = Conn::new(&mut tx, schema)
+        .with_test_clock(clock)
+        .with_capture(capture);
     db::same_workspace(&mut conn, store_id)?;
     let value = f(&mut conn, store_id)?;
     tx.commit().map_err(db::error)?;
