@@ -597,8 +597,8 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
   };
   let linked = controller.attachmentsEnabled ? addressedFile() ?? null : null;
   const [request, setRequest] = createSignal(linked ?? "", { equals: false });
-  const address = (id: string | null): void => {
-    if (linked === id || linked !== addressedFile()) return;
+  const address = (id: string | null, explicit = false): void => {
+    if (!explicit && (linked === id || linked !== addressedFile())) return;
     linked = id;
     replaceAddress(history.state, location.search + withAttachment(location.hash, id));
   };

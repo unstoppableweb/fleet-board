@@ -9,7 +9,7 @@ export interface PreviewProps {
   clicks: Map<string, Attachment>;
   blocked: Accessor<boolean>;
   opener: () => HTMLElement | undefined;
-  address: (id: string | null) => void;
+  address: (id: string | null, explicit?: boolean) => void;
   close: (focus: boolean) => void;
 }
 
@@ -49,12 +49,12 @@ export function previewTabs(props: PreviewProps, focus: () => void) {
     return tab;
   }
 
-  function select(tab: PreviewTab, move = true): void {
+  function select(tab: PreviewTab, move = true, explicit = true): void {
     batch(() => {
       setLink(undefined);
       setSelected(tab);
     });
-    props.address(tab.id);
+    props.address(tab.id, explicit);
     if (move) queueMicrotask(focus);
   }
 
@@ -84,9 +84,9 @@ export function previewTabs(props: PreviewProps, focus: () => void) {
     const file = clicked ?? files.all.find(entry => entry.id === id);
     if (clicked && files.wasRemoved(id)) {
       const previous = tabs().at(-1);
-      if (previous) select(previous, move);
+      if (previous) select(previous, move, !!clicked);
       else props.close(move);
-    } else if (file) select(add(file), move);
+    } else if (file) select(add(file), move, !!clicked);
     else setLink(id);
   }));
 
@@ -131,7 +131,7 @@ export function previewTabs(props: PreviewProps, focus: () => void) {
   createEffect(() => {
     const id = link();
     const file = id && live()?.find(entry => entry.id === id);
-    if (file) select(add(file), !!document.activeElement?.closest(".preview"));
+    if (file) select(add(file), !!document.activeElement?.closest(".preview"), false);
   });
   return { tabs, selected, active, retry, select, remove, link };
 }
