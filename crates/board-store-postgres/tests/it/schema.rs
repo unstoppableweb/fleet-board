@@ -1082,9 +1082,14 @@ fn favorites_upgrade_keeps_workspace_and_private_head() -> TestResult {
     let data = serde_json::to_string(&event)?;
     migrator
         .execute(
+            &format!("UPDATE {schema}.agents SET inbox_seq=1,inbox_tag=9 WHERE id=$1"),
+            &[&recipient_text],
+        )
+        .map_err(safe("seed private head"))?;
+    migrator
+        .execute(
             &format!(
-                "UPDATE {schema}.agents SET inbox_seq=1,inbox_tag=9 WHERE id=$1;
-                 INSERT INTO {schema}.inbox_events (recipient,seq,tag,at,kind,data)
+                "INSERT INTO {schema}.inbox_events (recipient,seq,tag,at,kind,data)
                  VALUES ($1,$2,$3,$4,$5,$6)"
             ),
             &[
