@@ -1964,6 +1964,11 @@ pub(crate) fn history_page(
     )?;
     if member.is_none() {
         attachments::hydrate_comment_events(conn, &mut items, None)?;
+    } else {
+        // A member sees no dependency count on an event card.
+        for event in &mut items {
+            event.body.clear_dependency_counts();
+        }
     }
     let next = event_page_token(
         &mut items,

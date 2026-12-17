@@ -123,6 +123,7 @@ mod items {
         // Dependencies and claim-next order.
         claim_next_dependencies_contract, claim_next_ordering_contract, dependencies_contract,
         dependency_cycle_race_contract, cross_board_dependency_recount_contract,
+        member_history_dependency_counts_contract,
         hosted_dependent_capacity_contract, duplicate_repoint_large_closure_contract,
         // The slices of these contracts that need no inbox, `find_items` or item delete.
         dependency_counter_transitions_contract, duplicate_dependency_repoint_without_inbox_contract,

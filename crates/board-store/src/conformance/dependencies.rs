@@ -3,9 +3,9 @@ use super::{
 };
 use crate::{BoardWithStatuses, InboxFilter, Store, StoreError, WriteCtx};
 use board_core::{
-    ActivityKind, ActivityQuery, ActivityScope, ConflictReason, EventBody, Fingerprint, ItemCard,
-    ItemChange, ItemKey, ItemKind, ItemRef, MarkDuplicate, PageRequest, StatusCategory, TaskId,
-    Timestamp, Topic,
+    ActivityKind, ActivityQuery, ActivityScope, ActorRef, AgentLookup, ConflictReason, EventBody,
+    Fingerprint, ItemCard, ItemChange, ItemKey, ItemKind, ItemRef, MarkDuplicate, PageRequest,
+    StatusCategory, StatusRef, TaskId, Timestamp, Topic,
     input::{
         ClaimItem, ClaimNext, ItemPatch, ItemQuery, MoveTo, Position, Precondition, ReleaseItem,
     },
@@ -2177,5 +2177,106 @@ pub async fn hosted_dependent_capacity_contract(store: Arc<dyn Store>) -> CaseRe
             if text.contains("already blocks 256 tasks")),
         "{local:?}"
     );
+    Ok(())
+}
+
+/// A member's item history holds no dependency count on an event card.
+pub async fn member_history_dependency_counts_contract(store: Arc<dyn Store>) -> CaseResult {
+    let owner = context(store.as_ref(), 1).await?;
+    let reader = context_as(store.as_ref(), "history-counts-reader", 1).await?;
+    let member = reader
+        .actor
+        .id()
+        .ok_or_else(|| StoreError::Internal("reader id".into()))?;
+    let source = make_board(&store, "history-counts-source", 1).await?;
+    let dependent_board = make_board(&store, "history-counts-dependent", 1).await?;
+    let spare = make_board(&store, "history-counts-spare", 1).await?;
+    let other_board = make_board(&store, "history-counts-other", 1).await?;
+    for held in [&source, &dependent_board, &spare] {
+        store
+            .add_member(&owner, held.board.id, AgentLookup::Id(member), None)
+            .await?;
+    }
+    let blocker = make_item(&store, source.board.id, None, "visible blocker", 1)
+        .await?
+        .item;
+    let other = make_item(&store, other_board.board.id, None, "other blocker", 1)
+        .await?
+        .item;
+    let mut input = item_input(
+        dependent_board.board.id,
+        None,
+        "dependent",
+        Position::Bottom,
+        None,
+        None,
+    )?;
+    input.dependencies = vec![task_id(blocker.id)?, task_id(other.id)?];
+    let dependent = store.create_item(&owner, input, None).await?.value.item;
+    let done = source
+        .task_statuses
+        .iter()
+        .find(|status| status.category == StatusCategory::Done)
+        .ok_or_else(|| StoreError::Internal("done status".into()))?
+        .id;
+    let local = WriteCtx {
+        actor: ActorRef::LocalAdmin,
+        ..owner.clone()
+    };
+    store.set_admin_grants_only(true);
+    let moved = async {
+        let none = Precondition::default();
+        for (board, status) in [(spare.board.id, None), (source.board.id, Some(done))] {
+            let status = status.map(StatusRef::Id);
+            store
+                .move_item_board(
+                    &local,
+                    blocker.id,
+                    board,
+                    status,
+                    None,
+                    None,
+                    none,
+                    u64::MAX,
+                )
+                .await?;
+        }
+        Ok::<_, StoreError>(())
+    }
+    .await;
+    store.set_admin_grants_only(false);
+    moved?;
+    for newest_first in [false, true] {
+        let page = tokio::time::timeout(
+            std::time::Duration::from_secs(12),
+            store.item_history_for_member(
+                dependent.id,
+                None,
+                PageRequest::first(),
+                newest_first,
+                member,
+            ),
+        )
+        .await
+        .map_err(|_| StoreError::Internal("member history timed out".into()))??;
+        assert!(
+            page.items
+                .iter()
+                .any(|event| event.body.is_dependency_recount()),
+            "{page:?}"
+        );
+        let wire = page
+            .items
+            .iter()
+            .map(|event| serde_json::to_value(&event.body))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| StoreError::Internal(error.to_string()))?;
+        for card in wire.iter().filter_map(|data| data["data"].get("item")) {
+            assert!(
+                card.get("dep_count").is_none() && card.get("open_deps").is_none(),
+                "{card}"
+            );
+        }
+    }
     Ok(())
 }
