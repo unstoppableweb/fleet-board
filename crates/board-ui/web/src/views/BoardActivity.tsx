@@ -6,7 +6,7 @@ import type { ActivityKind, BoardSummary, EventEnvelope, ItemKind, Rpc, StatusCa
 import { describeEvent, withoutSubscriberPairs, type Described, type Part } from "../history";
 import { ACTIVITY_FILTERS, ActivityFeed, actorLabel, eventItemId, itemLink } from "../store/activity";
 import { MoreRows, Row, type PartContext } from "./Activity";
-import { BoardActivityFilter, ProjectActivityFilter } from "./ActivityFilters";
+import { BoardActivityFilter, ProjectActivityFilter, type ProjectLabel } from "./ActivityFilters";
 import { ago } from "./Inbox";
 import { Markdown } from "./Markdown";
 import { markdownText } from "../markdownText";
@@ -148,7 +148,14 @@ export function BoardActivityPanel(props: ActivityPanelProps): JSX.Element {
   const [boardsError, setBoardsError] = createSignal(false);
   const [selectedBoards, setSelectedBoards] = createSignal<readonly string[]>([]);
   const [selectedProjects, setSelectedProjects] = createSignal<readonly string[]>([]);
+  const [projectLabels, setProjectLabels] = createSignal(new Map<string, ProjectLabel>());
   const [projectMount, setProjectMount] = createSignal(1);
+  const rememberProject = (id: string, value?: ProjectLabel): void => setProjectLabels((current) => {
+    const next = new Map(current);
+    if (value === undefined) next.delete(id);
+    else next.set(id, value);
+    return next;
+  });
   let retryBoards = (): void => undefined;
   const resetProjects = (): void => { setProjectMount((mount) => mount + 1); };
   const changeScope = (boards: readonly string[], projects: readonly string[], kinds?: readonly ActivityKind[]): void => {
@@ -165,10 +172,13 @@ export function BoardActivityPanel(props: ActivityPanelProps): JSX.Element {
         const list = await allBoards({ rpc: props.rpc }, abort.signal);
         if (abort.signal.aborted) return;
         const next = new Map(list.map((board) => [board.id, board]));
-        const lost = [...boards().keys()].some((id) => !next.has(id));
+        const lost = new Set([...boards().keys()].filter((id) => !next.has(id)));
         setBoards(next);
         setBoardsError(false);
-        if (lost) {
+        if (lost.size > 0) {
+          const projects = selectedProjects().filter((id) => !lost.has(projectLabels().get(id)?.board ?? ""));
+          setProjectLabels((current) => new Map([...current].filter(([, value]) => !lost.has(value.board))));
+          changeScope(selectedBoards(), projects);
           resetProjects();
           void feed.reload();
         }
@@ -312,7 +322,8 @@ export function BoardActivityPanel(props: ActivityPanelProps): JSX.Element {
           <BoardActivityFilter boards={boards()} selected={selectedBoards()} change={(ids) => changeScope(ids, selectedProjects())} />
           <Show when={projectMount()} keyed>
             {(_mount) => <ProjectActivityFilter rpc={props.rpc} features={props.features} boards={boards()}
-              selected={selectedProjects()} change={(ids) => changeScope(selectedBoards(), ids)} />}
+              labels={projectLabels()} onLabel={rememberProject} selected={selectedProjects()}
+              change={(ids) => changeScope(selectedBoards(), ids)} />}
           </Show>
           <button type="button" class="filter-chip" disabled={!filtered()} onClick={() => changeScope([], [], [])}>
             Clear filters

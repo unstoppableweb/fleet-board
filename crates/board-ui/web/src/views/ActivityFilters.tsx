@@ -10,6 +10,8 @@ export function toggleChoice(ids: readonly string[], id: string, max: number): r
   return ids.length < max ? [...ids, id] : ids;
 }
 
+export type ProjectLabel = { label: string; board: string };
+
 export function BoardActivityFilter(props: {
   boards: ReadonlyMap<string, BoardSummary>;
   selected: readonly string[];
@@ -48,14 +50,15 @@ export function ProjectActivityFilter(props: {
   features?: readonly string[];
   boards: ReadonlyMap<string, BoardSummary>;
   selected: readonly string[];
+  labels: ReadonlyMap<string, ProjectLabel>;
+  onLabel: (id: string, value?: ProjectLabel) => void;
   change: (ids: readonly string[]) => void;
 }): JSX.Element {
   const titleSearch = props.features?.includes(TITLE_SEARCH_FEATURE);
   const [query, setQuery] = createSignal("");
-  const labels = new Map<string, string>();
   let pending: AbortController | undefined;
-  const option = (id: string, label: string): MenuItem => ({
-    id, label, kind: "checkbox",
+  const option = (id: string, label: string, board?: string): MenuItem => ({
+    id, label, data: board === undefined ? undefined : { board }, kind: "checkbox",
     get checked() { return props.selected.includes(id); },
     get disabled() { return !props.selected.includes(id) && props.selected.length >= 50; },
   });
@@ -64,11 +67,14 @@ export function ProjectActivityFilter(props: {
     const abort = pending = new AbortController();
     const signal = abort.signal;
     const title = text.trim();
-    if (!title) return props.selected.map((id) => option(id, labels.get(id) ?? "Selected project"));
+    if (!title) return props.selected.map((id) => {
+      const remembered = props.labels.get(id);
+      return option(id, remembered?.label ?? "Selected project", remembered?.board);
+    });
     const rows: MenuItem[] = [];
     const add = (card: { id: string; board_id: string; number: number; title: string }): void => {
       const slug = props.boards.get(card.board_id)?.slug;
-      rows.push(option(card.id, redactText(`${slug ?? "Board"}#${card.number} ${card.title}`)));
+      rows.push(option(card.id, redactText(`${slug ?? "Board"}#${card.number} ${card.title}`), card.board_id));
     };
     if (/^[\w-]+(?:#\d+|\/[\w.:/-]{1,128})$/.test(title)) {
       const result = await props.rpc("get_item", { item: title }, signal).catch((error) => {
@@ -108,8 +114,8 @@ export function ProjectActivityFilter(props: {
       emptyText={query().trim() ? "No matching projects." : titleSearch ? "Type a project title." : "Enter a project reference."}
       onSelect={(item) => {
         const ids = toggleChoice(props.selected, item.id, 50);
-        if (ids.includes(item.id)) labels.set(item.id, item.label);
-        else labels.delete(item.id);
+        if (ids.includes(item.id) && item.data?.board !== undefined) props.onLabel(item.id, { label: item.label, board: item.data.board });
+        else props.onLabel(item.id);
         props.change(ids);
         setQuery("");
         return "keep";
