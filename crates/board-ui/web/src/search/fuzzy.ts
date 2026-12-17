@@ -53,7 +53,7 @@ export function prepare(query: string): FuzzyQuery | null {
 }
 
 /** A text lowercased per code point, with where each lowered unit came from. */
-interface Folded {
+export interface Folded {
   text: string;
   /** The original UTF-16 offset of each code unit of `text` (plus the end). */
   origin: number[];
@@ -92,10 +92,11 @@ function fold(text: string): Folded {
   }
   origin.push(offset);
   const starts: number[] = [];
+  let before = false;
   for (let i = 0; i < lowered.length; i += 1) {
     const here = WORD_CHAR.test(lowered[i] ?? "");
-    const before = i === 0 ? false : WORD_CHAR.test(lowered[i - 1] ?? "");
     if (here && !before) starts.push(i);
+    before = here;
   }
   return { text: lowered, origin, starts };
 }
@@ -193,7 +194,9 @@ function matchWord(word: string, folded: Folded): WordMatch | null {
     for (const start of folded.starts) {
       const end = wordEnd(folded, start);
       const whole = text.slice(start, end);
-      const candidates = [whole, whole.slice(0, word.length), whole.slice(0, word.length + 1)];
+      const candidates = [whole];
+      if (whole.length > word.length) candidates.push(whole.slice(0, word.length));
+      if (whole.length > word.length + 1) candidates.push(whole.slice(0, word.length + 1));
       for (const candidate of candidates) {
         if (candidate.length < word.length - cap) continue;
         const distance = editDistance(word, candidate, cap);
@@ -220,8 +223,12 @@ function mergeSpans(spans: Array<[number, number]>): Array<[number, number]> {
 }
 
 /** Matches a prepared query against a text; null when some word does not match. */
-export function matchPrepared(query: FuzzyQuery, text: string): FuzzyMatch | null {
-  const folded = fold(text);
+export function matchPrepared(query: FuzzyQuery, text: string, cache?: Map<string, Folded>): FuzzyMatch | null {
+  let folded = cache?.get(text);
+  if (folded === undefined) {
+    folded = fold(text);
+    cache?.set(text, folded);
+  }
   if (folded.text === query.text) return { score: SCORE.exact, spans: [[0, text.length]] };
   // The whole query as one substring lifts it to that tier.
   if (query.words.length > 1) {
