@@ -183,14 +183,32 @@ fn item_missing() -> StoreError {
     StoreError::NotFound { what: "item" }
 }
 
-/// A removed membership of a dependency endpoint's board reads as a missing
-/// item.
-fn endpoint_missing(error: StoreError) -> StoreError {
-    match error {
-        StoreError::NotFound { .. } | StoreError::Conflict(ConflictReason::NotAMember { .. }) => {
-            item_missing()
-        }
-        error => error,
+/// Checks a dependency endpoint of a saved proof in one statement that
+/// always reads all three facts: the member holds the recorded board, the
+/// item exists and the member holds the item's current board. Every failure
+/// is the same missing item, so the number of database calls does not show
+/// whether the item exists.
+fn endpoint_held(
+    c: &mut Conn<'_, '_>,
+    member: AgentId,
+    (board, item): (BoardId, ItemId),
+) -> Result<()> {
+    let row = c.row(
+        "SELECT EXISTS(SELECT 1 FROM @.board_members WHERE board_id=$1 AND agent_id=$3), \
+         EXISTS(SELECT 1 FROM @.items WHERE id=$2), \
+         EXISTS(SELECT 1 FROM @.items i JOIN @.board_members b ON b.board_id=i.board_id \
+         WHERE i.id=$2 AND b.agent_id=$3)",
+        &[&board.to_string(), &item.to_string(), &member.to_string()],
+    )?;
+    let facts = [
+        col::<bool>(&row, 0)?,
+        col::<bool>(&row, 1)?,
+        col::<bool>(&row, 2)?,
+    ];
+    if facts.iter().all(|fact| *fact) {
+        Ok(())
+    } else {
+        Err(item_missing())
     }
 }
 
@@ -516,9 +534,8 @@ pub(crate) fn replay(
     }
     // A dependency endpoint reads as a missing item when the caller does not
     // hold its recorded board or its current board.
-    for (board, item) in &saved.hosted_scope.ends {
-        ops::require_member(c, *board, member).map_err(endpoint_missing)?;
-        ops::items::member_item(c, &ItemRef::Id(*item), member)?;
+    for end in &saved.hosted_scope.ends {
+        endpoint_held(c, member, *end)?;
     }
     if method != "delete_item" {
         for item in &saved.hosted_scope.items {

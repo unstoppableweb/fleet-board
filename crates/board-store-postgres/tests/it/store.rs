@@ -1977,36 +1977,38 @@ mod graph {
         Ok(bounded(run).await?.map(|done| done.replayed))
     }
 
-    /// A refused hosted dependency request attempts no write: a trigger that
-    /// refuses the delete of an expired idempotency row never fires, and a
-    /// missing write lock row is not added.
+    /// A refused keyed hosted dependency request attempts no write: a trigger
+    /// that refuses an insert or a delete on the idempotency table never
+    /// fires, no row of the keys exists, and a missing write lock row is not
+    /// added.
     #[test]
     #[rustfmt::skip]
     fn refused_dependency_request_attempts_no_write() -> TestResult {
         let workspace = workspace()?;
         let store = conformance_store(&workspace.runtime_config(), &workspace.schema, None)?;
         let runtime = runtime()?;
-        let (editor, mine, far) = runtime.block_on(async {
+        let (editor, a, mine, far) = runtime.block_on(async {
             let (owner, editor) = (agent(&store, "nw-owner", 151).await?, agent(&store, "nw-editor", 152).await?);
             let (a, c) = (board(&store, &owner, "nw-a").await?, board(&store, &owner, "nw-c").await?);
             store.add_member(&owner, a, AgentLookup::Id(id(&editor)?), None).await?;
             let (mine, far) = (task(&store, &owner, a, "mine").await?, task(&store, &owner, c, "far").await?);
-            Ok::<_, Box<dyn Error>>((editor, mine, far))
+            Ok::<_, Box<dyn Error>>((editor, a, mine, far))
         })?;
         let (who, schema, mut admin) = (id(&editor)?, workspace.schema.clone(), workspace.admin()?);
         admin.batch_execute(&format!(
             "INSERT INTO {schema}.idempotency(agent,key,method,fingerprint,result,cursor,created_at) VALUES('{who}','expired','m','f','{{}}','c',0); \
              CREATE FUNCTION {schema}.refuse_write() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'write attempted'; END $$; \
-             CREATE TRIGGER refuse BEFORE DELETE ON {schema}.idempotency FOR EACH ROW EXECUTE FUNCTION {schema}.refuse_write()"
+             CREATE TRIGGER refuse BEFORE INSERT OR DELETE ON {schema}.idempotency FOR EACH ROW EXECUTE FUNCTION {schema}.refuse_write()"
         ))?;
         let refused = runtime.block_on(async {
             store.set_admin_grants_only(true);
-            let patch = input::<ItemPatch>(json!({ "add_dependencies": [far] }))?;
-            let refused = bounded(run(who, "update_item", at(mine), store.update_item(&editor, mine, patch, NONE))).await?;
+            let refused = [add_dependency(&store, &editor, "nw-up", (mine, far)).await?, create_dependent(&store, &editor, "nw-new", (a, far)).await?];
             store.set_admin_grants_only(false);
             Ok::<_, Box<dyn Error>>(refused)
         })?;
-        assert!(missing(&refused, "item"), "{refused:?}");
+        assert!(refused.iter().all(|r| missing(r, "item")), "{refused:?}");
+        let keyed: i64 = admin.query_one(&format!("SELECT count(*) FROM {schema}.idempotency WHERE key IN ('nw-up','nw-new')"), &[])?.get(0);
+        assert_eq!(keyed, 0);
         admin.batch_execute(&format!("DROP TRIGGER refuse ON {schema}.idempotency; DELETE FROM {schema}.settings WHERE key='postgres_write_lock'"))?;
         let rename = || input::<ItemPatch>(json!({ "title": "renamed" }));
         let write = runtime.block_on(bounded(store.update_item(&editor, mine, rename()?, NONE)))?;
@@ -2053,39 +2055,187 @@ mod graph {
         })
     }
 
-    /// A change that only adds a hidden dependent to a blocker advances the
-    /// blocker's version, as in the SQLite store: a blocker-only reader's old
-    /// `if_version` conflicts with the new version, and a retry at that
-    /// version writes.
+    /// An owner, and an editor that holds every board, with one task of the
+    /// owner on each of `count` boards.
+    async fn world(
+        store: &Arc<dyn Store>,
+        (tag, byte): (&str, u8),
+        count: usize,
+    ) -> Res<(WriteCtx, WriteCtx, Vec<BoardId>, Vec<ItemId>)> {
+        let owner = agent(store, &format!("{tag}-owner"), byte).await?;
+        let editor = agent(store, &format!("{tag}-editor"), byte + 1).await?;
+        let (mut boards, mut tasks) = (Vec::new(), Vec::new());
+        for n in 0..count {
+            let board = board(store, &owner, &format!("{tag}-{n}")).await?;
+            store
+                .add_member(&owner, board, AgentLookup::Id(id(&editor)?), None)
+                .await?;
+            tasks.push(task(store, &owner, board, &format!("t{n}")).await?);
+            boards.push(board);
+        }
+        Ok((owner, editor, boards, tasks))
+    }
+
+    fn rows(admin: &mut postgres::Client, schema: &str, filter: &str) -> Res<i64> {
+        Ok(admin
+            .query_one(
+                &format!("SELECT count(*) FROM {schema}.idempotency WHERE {filter}"),
+                &[],
+            )?
+            .get(0))
+    }
+
+    /// A keyed result that was stored with a proof that has no `ends` field
+    /// loads and replays.
     #[test]
     #[rustfmt::skip]
-    fn dependent_only_change_advances_the_blocker_version() -> TestResult {
+    fn keyed_replay_loads_a_proof_without_ends() -> TestResult {
+        let workspace = workspace()?;
+        let store = conformance_store(&workspace.runtime_config(), &workspace.schema, None)?;
+        let (runtime, schema, mut admin) = (runtime()?, workspace.schema.clone(), workspace.admin()?);
+        let (editor, mine, end) = runtime.block_on(async {
+            let (_, editor, _, tasks) = world(&store, ("op", 181), 2).await?;
+            store.set_admin_grants_only(true);
+            let first = add_dependency(&store, &editor, "op-up", (tasks[0], tasks[1])).await?;
+            assert!(matches!(first, Ok(false)), "{first:?}");
+            store.set_admin_grants_only(false);
+            Ok::<_, Box<dyn Error>>((editor, tasks[0], tasks[1]))
+        })?;
+        let has_ends = |admin: &mut postgres::Client| -> Res<bool> {
+            Ok(admin.query_one(&format!("SELECT (substr(result,8)::jsonb->'hosted_scope') ? 'ends' FROM {schema}.idempotency WHERE key='op-up'"), &[])?.get(0))
+        };
+        assert!(has_ends(&mut admin)?);
+        admin.batch_execute(&format!("UPDATE {schema}.idempotency SET result='hosted:' || ((substr(result,8)::jsonb) #- '{{hosted_scope,ends}}')::text WHERE key='op-up'"))?;
+        assert!(!has_ends(&mut admin)?);
+        runtime.block_on(async {
+            store.set_admin_grants_only(true);
+            let again = add_dependency(&store, &editor, "op-up", (mine, end)).await?;
+            store.set_admin_grants_only(false);
+            assert!(matches!(again, Ok(true)), "{again:?}");
+            Ok::<_, Box<dyn Error>>(())
+        })
+    }
+
+    /// Two keyed hosted writes with the same key and request, from two pools
+    /// at the same time: one runs and the other replays, and the edge is
+    /// added one time.
+    #[test]
+    #[rustfmt::skip]
+    fn same_key_writers_run_once() -> TestResult {
+        let workspace = workspace()?;
+        let config = workspace.runtime_config();
+        let left = conformance_store(&config, &workspace.schema, None)?;
+        let right = conformance_store(&config, &workspace.schema, Some(left.store_id()))?;
+        runtime()?.block_on(async {
+            let (_, editor, _, tasks) = world(&left, ("sk", 191), 4).await?;
+            left.set_admin_grants_only(true);
+            right.set_admin_grants_only(true);
+            for (round, end) in tasks[1..].iter().enumerate() {
+                let key = format!("sk-up-{round}");
+                let (one, two) = bounded(async { tokio::join!(add_dependency(&left, &editor, &key, (tasks[0], *end)), add_dependency(&right, &editor, &key, (tasks[0], *end))) }).await?;
+                let mut flags = [one?, two?].into_iter().collect::<Result<Vec<_>, _>>()?;
+                flags.sort_unstable();
+                assert_eq!(flags, [false, true], "round {round}");
+                assert_eq!(left.get_item(tasks[0]).await?.value.dependencies.len(), round + 1);
+            }
+            Ok::<_, Box<dyn Error>>(())
+        })
+    }
+
+    /// A keyed hosted write that removes an edge and then fails on a cycle
+    /// leaves no change: no version, no event, no idempotency row.
+    #[test]
+    #[rustfmt::skip]
+    fn refused_keyed_write_after_a_change_leaves_no_trace() -> TestResult {
+        let workspace = workspace()?;
+        let store = conformance_store(&workspace.runtime_config(), &workspace.schema, None)?;
+        let (runtime, schema, mut admin) = (runtime()?, workspace.schema.clone(), workspace.admin()?);
+        let (editor, tasks, before) = runtime.block_on(async {
+            let (owner, editor, _, tasks) = world(&store, ("rb", 201), 3).await?;
+            let (mine, held, closer) = (tasks[0], tasks[1], tasks[2]);
+            let add = |item: ItemId| input::<ItemPatch>(json!({ "add_dependencies": [item] }));
+            store.update_item(&owner, mine, add(held)?, NONE).await?;
+            store.update_item(&owner, closer, add(mine)?, NONE).await?;
+            let mut versions = Vec::new();
+            for item in &tasks { versions.push(store.get_item(*item).await?.value.card.version); }
+            Ok::<_, Box<dyn Error>>((editor, tasks.clone(), (versions, store.head().await?)))
+        })?;
+        let total = rows(&mut admin, &schema, "true")?;
+        let refused = runtime.block_on(async {
+            store.set_admin_grants_only(true);
+            let ctx = keyed(&editor, "rb-up", "update_item", 7)?;
+            let patch = input::<ItemPatch>(json!({ "remove_dependencies": [tasks[1]], "add_dependencies": [tasks[2]] }))?;
+            let refused = bounded(run(id(&editor)?, "update_item", at(tasks[0]), store.update_item(&ctx, tasks[0], patch, NONE))).await?;
+            store.set_admin_grants_only(false);
+            let mut versions = Vec::new();
+            for item in &tasks { versions.push(store.get_item(*item).await?.value.card.version); }
+            assert_eq!(store.get_item(tasks[0]).await?.value.dependencies.len(), 1);
+            Ok::<_, Box<dyn Error>>((refused.map(drop), (versions, store.head().await?)))
+        })?;
+        assert!(matches!(&refused.0, Err(StoreError::Conflict(ConflictReason::DependencyCycle { .. }))), "{:?}", refused.0);
+        assert_eq!(refused.1, before);
+        assert_eq!((rows(&mut admin, &schema, "true")?, rows(&mut admin, &schema, "key='rb-up'")?), (total, 0));
+        Ok(())
+    }
+
+    /// A keyed dependency replay checks the board that the proof recorded for
+    /// the endpoint, also when the endpoint moved to a board that the caller
+    /// holds.
+    #[test]
+    #[rustfmt::skip]
+    fn replay_checks_the_recorded_board_of_an_endpoint() -> TestResult {
         let workspace = workspace()?;
         let store = conformance_store(&workspace.runtime_config(), &workspace.schema, None)?;
         runtime()?.block_on(async {
-            let (owner, editor, reader) = (agent(&store, "dv-owner", 171).await?, agent(&store, "dv-editor", 172).await?, agent(&store, "dv-reader", 173).await?);
-            let (eid, rid) = (id(&editor)?, id(&reader)?);
-            let (x, y) = (board(&store, &owner, "dv-x").await?, board(&store, &owner, "dv-y").await?);
-            for (board, agent) in [(x, eid), (y, eid), (y, rid)] {
-                store.add_member(&owner, board, AgentLookup::Id(agent), None).await?;
-            }
-            let (dependent, blocker) = (task(&store, &owner, x, "dependent").await?, task(&store, &owner, y, "blocker").await?);
-            let seen = store.get_item_for_member(&ItemRef::Id(blocker), rid).await?.value.card.version;
-            let events = || async { Ok::<_, StoreError>(store.item_history_for_member(blocker, None, PageRequest { limit: 100, after: None }, false, rid).await?.items.len()) };
-            let before = events().await?;
+            let (owner, editor, boards, tasks) = world(&store, ("rd", 211), 3).await?;
+            let (mine, end) = (tasks[0], tasks[1]);
+            let local = WriteCtx { actor: board_core::ActorRef::LocalAdmin, ..owner.clone() };
             store.set_admin_grants_only(true);
-            let patch = input::<ItemPatch>(json!({ "add_dependencies": [blocker] }))?;
-            run(eid, "update_item", at(dependent), store.update_item(&editor, dependent, patch, NONE)).await?;
-            let rename = || input::<ItemPatch>(json!({ "title": "renamed" }));
-            let old = Precondition { if_version: Some(seen), ..NONE };
-            let refused = run(rid, "update_item", at(blocker), store.update_item(&reader, blocker, rename()?, old)).await;
-            assert!(matches!(&refused, Err(StoreError::Conflict(ConflictReason::VersionMismatch { current_version })) if *current_version == seen + 1), "{refused:?}");
-            assert_eq!(events().await?, before);
-            let current = Precondition { if_version: Some(seen + 1), ..NONE };
-            run(rid, "update_item", at(blocker), store.update_item(&reader, blocker, rename()?, current)).await?;
+            let both = || async { Ok::<_, Box<dyn Error>>([add_dependency(&store, &editor, "rd-up", (mine, end)).await?, create_dependent(&store, &editor, "rd-new", (boards[0], end)).await?]) };
+            let first = both().await?;
+            assert!(matches!(first, [Ok(false), Ok(false)]), "{first:?}");
+            store.move_item_board(&local, end, boards[2], None, None, None, NONE, u64::MAX).await?;
+            let moved = both().await?;
+            assert!(matches!(moved, [Ok(true), Ok(true)]), "{moved:?}");
+            store.remove_member(&local, boards[1], AgentLookup::Id(id(&editor)?), false).await?;
+            let refused = both().await?;
+            assert!(refused.iter().all(|r| missing(r, "item")), "{refused:?}");
             store.set_admin_grants_only(false);
             Ok::<_, Box<dyn Error>>(())
         })
+    }
+
+    /// An expired idempotency row with the same agent, key and method does
+    /// not replay: a plain and a hosted keyed write run fresh and replace it.
+    #[test]
+    #[rustfmt::skip]
+    fn expired_key_runs_fresh_and_is_replaced() -> TestResult {
+        let workspace = workspace()?;
+        let store = conformance_store(&workspace.runtime_config(), &workspace.schema, None)?;
+        let (runtime, schema, mut admin) = (runtime()?, workspace.schema.clone(), workspace.admin()?);
+        let (editor, tasks) = runtime.block_on(async {
+            let (_, editor, _, tasks) = world(&store, ("ex", 221), 2).await?;
+            Ok::<_, Box<dyn Error>>((editor, tasks))
+        })?;
+        let who = id(&editor)?;
+        admin.batch_execute(&format!(
+            "INSERT INTO {schema}.idempotency(agent,key,method,fingerprint,result,cursor,created_at) \
+             VALUES('{who}','ex-plain','update_item','f','{{}}','c',0), ('{who}','ex-host','update_item','f','{{}}','c',0)"
+        ))?;
+        runtime.block_on(async {
+            let ctx = keyed(&editor, "ex-plain", "update_item", 7)?;
+            let rename = input::<ItemPatch>(json!({ "title": "renamed" }))?;
+            let plain = bounded(store.update_item(&ctx, tasks[0], rename, NONE)).await?;
+            assert!(matches!(&plain, Ok(done) if !done.replayed), "{:?}", plain.map(drop));
+            store.set_admin_grants_only(true);
+            let hosted = add_dependency(&store, &editor, "ex-host", (tasks[0], tasks[1])).await?;
+            store.set_admin_grants_only(false);
+            assert!(matches!(hosted, Ok(false)), "{hosted:?}");
+            Ok::<_, Box<dyn Error>>(())
+        })?;
+        let row = admin.query_one(&format!("SELECT count(*), min(created_at) FROM {schema}.idempotency WHERE key IN ('ex-plain','ex-host')"), &[])?;
+        assert_eq!((row.get::<_, i64>(0), row.get::<_, Option<i64>>(1).is_some_and(|at| at > 0)), (2, true));
+        Ok(())
     }
 
     /// Cross-board moves keep both board grants in their proof, and hosted
