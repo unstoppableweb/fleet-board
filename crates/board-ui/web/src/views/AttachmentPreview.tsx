@@ -8,7 +8,7 @@
 // cancelled there) with "Show all" up to SHOW_ALL_MAX. Every byte comes
 // through the authenticated fetch; the kind is judged by the stored type
 // and the response's, never the name.
-import { createEffect, createMemo, createSignal, For, on, onCleanup, onMount, Show, type JSX } from "solid-js";
+import { createEffect, createMemo, createSignal, For, on, onCleanup, onMount, Show, type JSX, type Signal } from "solid-js";
 import type { Attachment } from "../api/types";
 import { imageBudgetProblem, imageInfo } from "../store/imageInfo";
 import { modalOpen } from "../search/viewSearch";
@@ -188,9 +188,10 @@ function Body(p: { env: AttachmentsEnv; attachment: Attachment; tab: PreviewTab;
   );
 }
 
-function Information(props: { text: string }): JSX.Element {
-  const [open, setOpen] = createSignal(false);
+function Information(props: { text: string; state: Signal<boolean> }): JSX.Element {
+  const [open, setOpen] = props.state;
   let button!: HTMLButtonElement;
+  onCleanup(() => setOpen(false));
   return (
     <>
       <Tooltip label={props.text}>
@@ -210,6 +211,8 @@ function Information(props: { text: string }): JSX.Element {
 export default function AttachmentPreview(props: PreviewProps): JSX.Element {
   const panel = uid("preview");
   const body = uid("contents");
+  const information = createSignal(false);
+  const [infoOpen, setInfoOpen] = information;
   let strip!: HTMLDivElement;
   const focus = (): void => {
     if (!strip.isConnected || props.blocked() || modalOpen()) return;
@@ -232,6 +235,15 @@ export default function AttachmentPreview(props: PreviewProps): JSX.Element {
   }
 
   onMount(() => {
+    const onBodyKeyDown = (event: KeyboardEvent): void => {
+      if (event.target !== document.body || event.key !== "Escape" || event.defaultPrevented || event.isComposing || event.repeat) return;
+      if (modalOpen() || (!infoOpen() && document.querySelector("[data-ui-layer]"))) return;
+      event.preventDefault();
+      if (infoOpen()) setInfoOpen(false);
+      else props.close(true);
+    };
+    document.body.addEventListener("keydown", onBodyKeyDown);
+    onCleanup(() => document.body.removeEventListener("keydown", onBodyKeyDown));
     const observer = new ResizeObserver(reveal);
     observer.observe(strip);
     onCleanup(() => observer.disconnect());
@@ -293,7 +305,7 @@ export default function AttachmentPreview(props: PreviewProps): JSX.Element {
     };
     return (
       <>
-        <Information text={description()} />
+        <Information text={description()} state={information} />
         <Show when={kind === "image"}>
           <IconButton size="sm" label={mode() ? "Fit" : "Full size"} icon={mode() ? FitIcon : FullIcon} onClick={toggle} testid="preview-zoom" />
         </Show>
