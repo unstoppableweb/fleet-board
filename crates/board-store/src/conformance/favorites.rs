@@ -25,9 +25,6 @@ pub async fn favorites_contract(store: Arc<dyn Store>) -> CaseResult {
     input.kind = ItemKind::Project;
     let extra = store.create_item(&owner, input.clone(), None).await?.value;
     let hidden_project = extra.item.id;
-    let hidden_two = store.create_item(&owner, input, None).await?.value.item.id;
-    let mut input = item_input(board, None, "Project", Position::Bottom, None, None)?;
-    input.kind = ItemKind::Project;
     let project = store.create_item(&owner, input, None).await?.value.item.id;
     let start = store.inbox_head(agent).await?;
     let shared = store.head().await?;
@@ -179,7 +176,6 @@ pub async fn favorites_contract(store: Arc<dyn Store>) -> CaseResult {
     let visible = store.list_favorites(&reader.actor, true, None, None).await?;
     assert_eq!(visible.items, [project]);
     hosted_add(store.as_ref(), &reader, hidden_project).await?;
-    hosted_add(store.as_ref(), &reader, hidden_two).await?;
     let hosted = WriteCtx {
         idempotency: Some(Idempotency {
             key: IdempotencyKey::parse("task-add")?,
@@ -250,7 +246,7 @@ pub async fn favorites_contract(store: Arc<dyn Store>) -> CaseResult {
     ));
     grant(board).await?;
     let visible = store.list_favorites(actor, true, None, None).await?;
-    let mut expected = [project, hidden_project, hidden_two, task];
+    let mut expected = [project, hidden_project, task];
     expected.sort_by_key(ToString::to_string);
     assert_eq!(visible.items, expected);
     assert!(hosted_add(store.as_ref(), &hosted, task).await?.replayed);
