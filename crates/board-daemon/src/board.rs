@@ -775,7 +775,7 @@ impl Board {
         let member = self.hosted_read_member(actor);
         let mut filters = board_core::ActivityFilters {
             viewer: actor.id(),
-            ..Default::default()
+            ..board_core::ActivityFilters::default()
         };
         if let Some(source) = &params.source {
             let lookup = activity_source(source, filters.viewer)?;
@@ -4525,7 +4525,7 @@ impl Board {
                     Some(page) => (page, self.activity_filters(&params, &ctx.actor).await?),
                     None => (
                         page_request(params.limit, params.after)?,
-                        Default::default(),
+                        board_core::ActivityFilters::default(),
                     ),
                 };
                 let query = ActivityQuery {

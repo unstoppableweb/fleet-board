@@ -1022,21 +1022,21 @@ pub async fn activity_filters_refused_for_members(store: Arc<dyn Store>) -> Case
         ActivityQuery {
             filters: board_core::ActivityFilters {
                 source: Some(member_id),
-                ..Default::default()
+                ..board_core::ActivityFilters::default()
             },
             ..query(ActivityScope::Board(board.board.id), Vec::new(), None)
         },
         ActivityQuery {
             filters: board_core::ActivityFilters {
                 boards: Some(vec![board.board.id]),
-                ..Default::default()
+                ..board_core::ActivityFilters::default()
             },
             ..query(ActivityScope::Board(board.board.id), Vec::new(), None)
         },
         ActivityQuery {
             filters: board_core::ActivityFilters {
                 projects: Some(vec![project_id(project.id)?]),
-                ..Default::default()
+                ..board_core::ActivityFilters::default()
             },
             ..query(ActivityScope::Board(board.board.id), Vec::new(), None)
         },
