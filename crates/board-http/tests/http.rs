@@ -2388,7 +2388,13 @@ async fn hosted_activity_new_fields_are_unsupported_before_resolution() -> TestR
                     ..McpRequest::default()
                 })
                 .await?;
-            assert_eq!(tool.tool_error_code(), "unsupported");
+            assert_eq!(tool.status, StatusCode::OK, "MCP activity call failed");
+            assert_eq!(tool.body["error"]["code"], -32602);
+            assert!(
+                tool.body["error"]["message"]
+                    .as_str()
+                    .is_some_and(|message| message.contains("activity.filters"))
+            );
             assert_eq!(
                 move_watch_calls(&harness.sqlite),
                 watches,
