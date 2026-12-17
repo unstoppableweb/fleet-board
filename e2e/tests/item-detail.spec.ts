@@ -873,10 +873,12 @@ test("owner and subscriber pickers, and Subscribe / Unsubscribe for the signed-i
 
   // The owner write carries the item's version (`if_version`), as every property write does.
   const ownerWrites: Array<Record<string, unknown>> = [];
+  let prioritySent = false;
   page.on("request", (request) => {
     if (request.method() !== "POST" || !request.url().endsWith("/api/v1/rpc")) return;
     const body = request.postDataJSON() as { method?: string; params?: Record<string, unknown> } | null;
     if (body?.method === "set_owner" && body.params) ownerWrites.push(body.params);
+    if (body?.method === "update_item" && body.params?.priority === "high") prioritySent = true;
   });
   const ownerBefore = ((await rpc(state, "get_item", { item: ref })).item as { version: number }).version;
   await expect(panel.locator(`[data-testid="owner-picker"] option[value="${owner.agent.id}"]`)).toHaveCount(1);
@@ -925,6 +927,13 @@ test("owner and subscriber pickers, and Subscribe / Unsubscribe for the signed-i
       if (closePanel) {
         await panel.getByTestId("item-close").click();
         await expect(panel).toHaveCount(0);
+        await page.locator(`article.card[data-ref="${ref}"]`).click();
+        const priority = panel.getByTestId("item-priority");
+        await priority.selectOption("high");
+        await expect.poll(() => prioritySent, { message: "The priority request must not wait for the owner dialog", timeout: 5000 }).toBe(true);
+        await expect(priority).toBeEnabled();
+        await expect(priority).toHaveValue("high");
+        await expect(picker).toBeEnabled();
       }
     } finally {
       release();
@@ -937,7 +946,6 @@ test("owner and subscriber pickers, and Subscribe / Unsubscribe for the signed-i
     if (closePanel) {
       await expect(page.getByRole("alertdialog")).toHaveCount(0);
       await page.reload();
-      await page.locator(`article.card[data-ref="${ref}"]`).click();
     }
   }
   await expect(confirm).toHaveAttribute("role", "alertdialog");
