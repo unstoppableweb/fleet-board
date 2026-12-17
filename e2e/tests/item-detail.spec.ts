@@ -924,6 +924,10 @@ test("owner and subscriber pickers, and Subscribe / Unsubscribe for the signed-i
     await page.keyboard.press("ControlOrMeta+k");
     await frames(page);
     await expect(palette, "Quick open must stay closed during owner confirmation").toHaveCount(0);
+    await page.keyboard.press("c");
+    await expect(page.getByTestId("create-item"), "New task must stay closed during owner confirmation").toHaveCount(0);
+    await page.keyboard.press("i");
+    expect(ownerWrites).toHaveLength(before);
     await page.keyboard.press("Escape");
     await expect(picker).toBeEnabled();
     await expect(panel).toBeVisible();
