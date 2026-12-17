@@ -2049,7 +2049,21 @@ pub mod test_support {
             title: Some(board_core::TitleQuery::parse("match").map_err(crate::db::invalid)?),
             ..Default::default()
         });
-        let (sql, mut values, order) = crate::queries::find_source(&query, Some(member))?;
+        find_rank_plan(conn, &query, Some(member), None)
+    }
+
+    pub fn find_rank_plan(
+        conn: &rusqlite::Connection,
+        query: &board_store::FindItemsQuery,
+        member: Option<board_core::AgentId>,
+        after: Option<(board_core::BoardId, u64)>,
+    ) -> Result<Vec<String>, board_store::StoreError> {
+        let (mut sql, mut values, rank) = crate::queries::find_source(query, member)?;
+        if let Some((board, number)) = after {
+            sql.push_str(rank.after());
+            values.extend([board.to_string().into(), crate::db::integer(number)?.into()]);
+        }
+        let order = rank.order();
         values.push(10_i64.into());
         let mut stmt = conn
             .prepare(&format!("EXPLAIN QUERY PLAN {sql}{order}"))

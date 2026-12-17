@@ -26,6 +26,7 @@ import { Markdown } from "./Markdown";
 import { PREVIEW_OVERREAD, redactShown, withheldTail } from "./previewCut";
 import { redactText } from "../safeLinks";
 import "./panelStyles";
+import "../styles/attachment-preview.css";
 import { writeClipboard } from "../egress";
 
 type Loaded =

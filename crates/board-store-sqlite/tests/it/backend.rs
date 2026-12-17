@@ -2237,12 +2237,6 @@ async fn item_searches_use_their_lookup_indexes() -> TestResult {
             "items_owner_board_number",
         ),
         (
-            "waiting_on",
-            "SELECT i.card FROM items AS i INDEXED BY items_waiting_on
-             WHERE i.waiting_on=?1 ORDER BY i.board_id,i.number LIMIT ?2",
-            "items_waiting_on",
-        ),
-        (
             "category",
             "SELECT i.card FROM statuses AS s INDEXED BY statuses_category
              CROSS JOIN items AS i INDEXED BY items_column ON i.status_id=s.id
@@ -2352,6 +2346,28 @@ async fn item_searches_use_their_lookup_indexes() -> TestResult {
     };
     let board = scoped_fixture_board(&store, &admin, "title-visible").await?;
     scoped_fixture_board(&store, &admin, "title-private").await?;
+    let waiting = board_store::FindItemsQuery::from_search(board_store::ItemSearch {
+        waiting_on: Some(member),
+        ..Default::default()
+    });
+    for after in [None, Some((board, 1))] {
+        let plan = test_support::find_rank_plan(&connection, &waiting, None, after)?;
+        let range = if after.is_some() {
+            "(agent_id=? AND (board_id,item_number)>(?,?))"
+        } else {
+            "(agent_id=?)"
+        };
+        assert!(
+            plan.iter().any(|step| step.starts_with("SEARCH w ")
+                && step.contains("item_waits_active_agent_rank")
+                && step.contains(range)),
+            "{plan:?}"
+        );
+        assert!(
+            !plan.iter().any(|step| step.contains("TEMP B-TREE")),
+            "{plan:?}"
+        );
+    }
     for granted in [false, true] {
         if granted {
             store
@@ -2370,6 +2386,96 @@ async fn item_searches_use_their_lookup_indexes() -> TestResult {
             "{plan:?}"
         );
     }
+    let mut task = task_input(board, "Fresh wait")?;
+    task.owner = admin.actor.id();
+    task.pull_requests
+        .push(board_core::PullRequestRef::parse("wait/repo#1")?);
+    let item = store.create_item(&admin, task, None).await?.value.item;
+    store
+        .set_waiting(
+            &admin,
+            item.id,
+            board_core::SetWaiting {
+                agent: member,
+                question: board_core::WaitingQuestion::parse("Ready?")?,
+                questions: None,
+            },
+            Precondition::default(),
+        )
+        .await?;
+    let mut stale = waiting.clone();
+    stale.active_before = Some(Timestamp(admin.now.0 + 1));
+    let page = store
+        .find_items(stale.clone(), PageRequest::first())
+        .await?;
+    assert_eq!(page.items.len(), 1);
+    assert_eq!(page.items[0].id, item.id);
+    stale.active_before = Some(admin.now);
+    assert_eq!(
+        store
+            .find_items(stale.clone(), PageRequest::first())
+            .await?
+            .items,
+        []
+    );
+    let plan = test_support::find_rank_plan(&connection, &stale, None, None)?;
+    assert!(
+        plan.iter().any(|step| step.starts_with("SEARCH i ")
+            && step.contains("items_activity")
+            && step.contains("<?")),
+        "stale rank search must seek the activity cutoff: {plan:?}"
+    );
+    assert!(
+        plan.iter()
+            .any(|step| step.contains("item_waits_active_item")),
+        "stale rank search must check the recipient by item: {plan:?}"
+    );
+    let mut exact = waiting.clone();
+    exact.selector = Some(board_store::FindItemsSelector::PullRequest(
+        board_core::PullRequestRef::parse("wait/repo#99")?,
+    ));
+    let mut repo = waiting.clone();
+    repo.selector = Some(board_store::FindItemsSelector::Repo(
+        board_core::RepoRef::parse("wait/missing")?,
+    ));
+    stale.selector = Some(board_store::FindItemsSelector::Repo(
+        board_core::RepoRef::parse("wait/repo")?,
+    ));
+    let mut state = waiting.clone();
+    state.owner_state = Some(board_core::AgentState::Active);
+    let mut category = state.clone();
+    category.owner_state = Some(board_core::AgentState::Disabled);
+    category.search.category = Some(StatusCategory::Backlog);
+    let mut field = waiting.clone();
+    field.search.fields.push("scope=missing".parse()?);
+    let mut title = waiting;
+    title.search.title = Some(board_core::TitleQuery::parse("Absent title")?);
+    let since = "item_waits_active_agent_since";
+    let rank = "item_waits_active_agent_rank";
+    let mut failures = Vec::new();
+    for (name, query, index) in [
+        ("exact", exact, "item_pull_requests_ref"),
+        ("repo", repo, "item_pull_requests_repo"),
+        ("repo-cutoff", stale, "items_activity"),
+        ("state", state, since),
+        ("state-category", category, since),
+        ("field", field, since),
+        ("title", title, rank),
+    ] {
+        let plan = test_support::find_rank_plan(&connection, &query, None, None)?;
+        let page = store.find_items(query, PageRequest::first()).await?;
+        let expected_len = usize::from(name == "state");
+        assert_eq!(page.items.len(), expected_len, "{name}");
+        let uses_index = plan.iter().any(|step| {
+            step.starts_with("SEARCH ")
+                && step.contains(index)
+                && (name != "repo-cutoff" || step.contains("<?"))
+        });
+        if !uses_index || plan.iter().any(|step| step.contains(rank)) != (index == rank) {
+            failures.push(format!("{name} expected {index}: {plan:?}"));
+        }
+    }
+    assert_eq!(failures, Vec::<String>::new(), "{}", failures.join("\n"));
     drop(store);
     Ok(())
 }
@@ -3778,6 +3884,15 @@ async fn hosted_activation_preserves_only_memberships_left_after_audit() -> Test
 /// after the row is repaired.
 #[tokio::test]
 async fn deps_cleared_admission_fails_the_write_on_a_malformed_blocker_board() -> TestResult {
+    for corrupt_first in [false, true] {
+        malformed_blocker_board_case(corrupt_first).await?;
+    }
+    Ok(())
+}
+
+/// One run of the malformed blocker board case. The blocker with the
+/// malformed board id is created first or second.
+async fn malformed_blocker_board_case(corrupt_first: bool) -> TestResult {
     use board_core::{AgentLookup, ItemId};
     use board_store::write_scope::{Target, run};
     let ScopedReadFixture { dir, store, admin } = ScopedReadFixture::new().await?;
@@ -3807,8 +3922,8 @@ async fn deps_cleared_admission_fails_the_write_on_a_malformed_blocker_board() -
         .value
         .item
         .id;
-    // Two closed blockers on the board without a grant: the first has a
-    // valid board; the second gets a malformed board id below.
+    // Two closed blockers on the board without a grant: one keeps its board;
+    // the other gets a malformed board id below.
     let mut remote_blockers = Vec::new();
     for title in ["Closed blocker", "Corrupted blocker"] {
         let item = store
@@ -3831,10 +3946,14 @@ async fn deps_cleared_admission_fails_the_write_on_a_malformed_blocker_board() -
             .await?;
         remote_blockers.push(item);
     }
-    let closed = remote_blockers[1];
+    let closed = remote_blockers[usize::from(!corrupt_first)];
     let mut dependent = task_input(granted, "Blocked task")?;
     dependent.subscribers = vec![reader_id];
-    dependent.dependencies = vec![task(open)?, task(remote_blockers[0])?, task(closed)?];
+    dependent.dependencies = vec![
+        task(open)?,
+        task(remote_blockers[0])?,
+        task(remote_blockers[1])?,
+    ];
     let dependent = store
         .create_item(&admin, dependent, None)
         .await?
@@ -3899,6 +4018,125 @@ async fn deps_cleared_admission_fails_the_write_on_a_malformed_blocker_board() -
         notices.items.is_empty(),
         "the reader has no grant on the remote board"
     );
+    Ok(())
+}
+
+/// A `deps_cleared` notice for a recipient at the unread limit is counted in the
+/// overflow digest only when the recipient has a grant on every blocker board.
+#[tokio::test]
+async fn deps_cleared_overflow_digest_counts_only_recipients_with_every_blocker_board() -> TestResult
+{
+    use board_core::{AgentLookup, ItemId};
+    use board_store::write_scope::{Target, run};
+    // The topic counts, the digest item count and the message count.
+    type Digest = (Vec<(String, i64)>, i64, i64);
+    let ScopedReadFixture { dir, store, admin } = ScopedReadFixture::new().await?;
+    let admin_id = admin.actor.id().ok_or("admin id")?;
+    let inside = fixture_actor(&store, "digest-inside", 14, 10).await?;
+    let outside = fixture_actor(&store, "digest-outside", 15, 10).await?;
+    let ids = [inside.id().ok_or("inside id")?, outside.id().ok_or("id")?];
+    let granted = scoped_fixture_board(&store, &admin, "digest-granted").await?;
+    let remote = scoped_fixture_board(&store, &admin, "digest-remote").await?;
+    for (agent, boards) in [(ids[0], vec![granted, remote]), (ids[1], vec![granted])] {
+        for board in boards {
+            store
+                .add_member(&admin, board, AgentLookup::Id(agent), None)
+                .await?;
+        }
+    }
+    let done = store.get_board(granted).await?.value.task_statuses[5].id;
+    let remote_done = store.get_board(remote).await?.value.task_statuses[5].id;
+    let mut ends = Vec::new();
+    for (board, status) in [(granted, done), (remote, remote_done)] {
+        let item = store
+            .create_item(&admin, task_input(board, "Blocker")?, None)
+            .await?
+            .value
+            .item
+            .id;
+        ends.push((item, status));
+    }
+    // The blocker on the remote board is closed; the one on the granted board
+    // is open.
+    let (remote_item, remote_status) = ends[1];
+    let move_to = |status| MoveTo {
+        status,
+        position: Position::Bottom,
+    };
+    store
+        .move_item(
+            &admin,
+            remote_item,
+            move_to(remote_status),
+            None,
+            Precondition::default(),
+        )
+        .await?;
+    let ItemId::Task(open) = ends[0].0 else {
+        return Err("task expected".into());
+    };
+    let ItemId::Task(closed) = remote_item else {
+        return Err("task expected".into());
+    };
+    let mut dependent = task_input(granted, "Blocked task")?;
+    dependent.subscribers = ids.to_vec();
+    dependent.dependencies = vec![open, closed];
+    store.create_item(&admin, dependent, None).await?;
+
+    let raw = Connection::open(dir.path().join("board.db"))?;
+    for agent in ids {
+        raw.execute(
+            "UPDATE agents SET unread_count=10000 WHERE id=?",
+            [agent.to_string()],
+        )?;
+    }
+    let digest = |agent: board_core::AgentId| -> TestResult<Digest> {
+        let who = agent.to_string();
+        let mut topics = raw.prepare(
+            "SELECT topic,count FROM inbox_overflow_topics WHERE recipient=? ORDER BY topic",
+        )?;
+        let topics = topics
+            .query_map([&who], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        let items = raw.query_row(
+            "SELECT overflow_item_count FROM agents WHERE id=?",
+            [&who],
+            |row| row.get(0),
+        )?;
+        let messages = raw.query_row(
+            "SELECT COUNT(*) FROM messages WHERE recipient=?",
+            [&who],
+            |row| row.get(0),
+        )?;
+        Ok((topics, items, messages))
+    };
+    let before = (digest(ids[0])?, digest(ids[1])?);
+    store.set_admin_grants_only(true);
+    let target = Target::Item(board_core::ItemRef::Id(ends[0].0), None);
+    let moved = store.move_item(
+        &admin,
+        ends[0].0,
+        move_to(ends[0].1),
+        None,
+        Precondition::default(),
+    );
+    tokio::time::timeout(
+        std::time::Duration::from_secs(12),
+        run(admin_id, "move_item", target, moved),
+    )
+    .await
+    .map_err(|_| board_store::StoreError::Internal("timed out".into()))??;
+
+    let (topics, items, messages) = digest(ids[0])?;
+    assert_eq!(topics, vec![("deps_cleared".to_owned(), 1)]);
+    assert_eq!(items, before.0.1 + 1, "the item is counted in the digest");
+    assert_eq!(messages, before.0.2 + 1, "one digest message");
+    assert_eq!(
+        digest(ids[1])?,
+        before.1,
+        "no digest change without a grant"
+    );
+    store.close().await?;
     Ok(())
 }
 
@@ -22272,6 +22510,33 @@ async fn item_waits_upgrade_preserves_waits_store_id_and_history() -> TestResult
     );
     assert_eq!(upgraded.head().await?, head);
     let writer = ctx(asker, 41);
+    let pages = async |agent, prefer_board, expected: &[board_core::ItemId]| -> TestResult {
+        let mut query = board_store::FindItemsQuery::from_search(board_store::ItemSearch {
+            waiting_on: Some(agent),
+            ..Default::default()
+        });
+        query.prefer_board = prefer_board;
+        let all = upgraded
+            .find_items(query.clone(), PageRequest::first())
+            .await?;
+        assert_eq!(
+            all.items.iter().map(|item| item.id).collect::<Vec<_>>(),
+            expected
+        );
+        let mut after = None;
+        for id in expected {
+            let page = upgraded
+                .find_items(query.clone(), PageRequest { limit: 1, after })
+                .await?;
+            assert_eq!(page.items.len(), 1);
+            assert_eq!(page.items[0].id, *id);
+            after = page.next;
+        }
+        assert!(after.is_none());
+        Ok(())
+    };
+    pages(recipient_id, None, &found_ids).await?;
+    pages(recipient_id, Some(board.id), &found_ids).await?;
     let reader = named_actor(&upgraded, "destination-reader", 79).await?;
     let viewer = reader.id().ok_or("reader")?;
     let dest = upgraded
@@ -22578,6 +22843,7 @@ async fn item_waits_upgrade_preserves_waits_store_id_and_history() -> TestResult
         .reactivate_wait(&admin, task_plain.id, plain, Precondition::default())
         .await?;
     assert_eq!(ranked()?, 2);
+    pages(recipient_id, Some(dest), &[task_plain.id, proj.id]).await?;
     upgraded
         .move_item_board(
             &admin,
@@ -22593,6 +22859,21 @@ async fn item_waits_upgrade_preserves_waits_store_id_and_history() -> TestResult
     assert_eq!(ranked()?, 2);
     let copy = dir.path().join("waits-upgrade-clean.db");
     upgraded.backup(&copy).await?;
+    let other = second.actor.id().ok_or("second recipient")?;
+    upgraded
+        .set_waiting_with_replace(
+            &admin,
+            proj.id,
+            board_core::SetWaiting {
+                agent: other,
+                ..wait_in("Project status", None)?
+            },
+            None,
+            Precondition::default(),
+        )
+        .await?;
+    pages(recipient_id, None, &[proj.id, task_plain.id]).await?;
+    pages(other, None, &[proj.id]).await?;
     upgraded.close().await?;
     run_in_sqlite3_shell(&copy, &favorites_downgrade()?)?;
     assert_wait_refusal(&copy, "ended waits must match the current board", 46)?;

@@ -156,7 +156,7 @@ user-facing guards. Two growth guards follow:
 
 - **Each lazy chunk ≤ 40 KB** (`UI_CHUNK_BUDGET_KB`): every JS or CSS file
   `index.html` doesn't reference, so no one surface grows too big.
-- **Total at most 322,817 B** (about 315.2 KB) covers all JS and CSS in
+- **Total at most 323,131 B** (about 315.6 KB) covers all JS and CSS in
   `dist/`, lazy chunks included. `UI_TOTAL_BUDGET_KB` overrides it in whole
   KB. Lazy chunks are also listed on their own.
   It is only a growth alarm, not a measure of what a user loads: it counts
@@ -372,6 +372,10 @@ chunk would render unstyled. Only lint-clean rules move between stylesheets
 (the ratchet counts per file). `dist/index.html` references only the entry
 script and the entry stylesheet: nothing is preloaded, and the lazy chunks
 are never preloaded.
+
+The task panel loads `attachments.css` for the file list, chips and Attach button.
+Only `AttachmentPreview.tsx` imports `attachment-preview.css`. The scrim,
+dialog and viewer styles load when the first preview opens.
 
 Figures (`scripts/build-ui.sh`, Node's zlib at level 9, main after the
 board settings gate fixes, plus the primitives kit): first

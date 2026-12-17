@@ -806,9 +806,12 @@ again by it (maintainer decision 6).
   `owner`, `subscriber`, `waiting_on` and `category`, together with the
   pull-request selectors (§3 "Pull-request references") and the owner-liveness
   filters (`stale_for_secs`, `owner_state`); every criterion given must hold.
-  `waiting_on` uses `item_waits_active_agent_since` and returns each item
-  once. On SQLite, `find_items` with `sort: "waiting"` requires `waiting_on`
-  and pages by the recipient's active wait start time and item ID.
+  `waiting_on` returns each item once. In rank order SQLite seeks in
+  `item_waits_active_agent_rank` only for `waiting_on` alone or with
+  any combination of title, item kind and preferred board.
+  On SQLite, `find_items` with `sort: "waiting"` requires `waiting_on`
+  and uses `item_waits_active_agent_since` to page by the recipient's
+  active wait start time and item ID.
   The CLI's `task find --mine` is `find_items { owner: <caller> }` without a
   board (N2). Fields are
   indexed by `(key, value)` and links by `(kind, target)`, so each lookup
@@ -6085,7 +6088,7 @@ Decision record: `docs/decisions/0001-web-ui-stack.md`.
   typical task open (160 KB: the first load, the board view, the task panel,
   its lazy sections and the comment box, measured by a Playwright case in
   CI, never listed). Two more guard growth: each lazy chunk stays ≤ 40 KB,
-  and the total JS and CSS stays at or below 322,817 B (about 315.2 KB)
+  and the total JS and CSS stays at or below 323,131 B (about 315.6 KB)
   (`scripts/check-ui-budget.sh`). The total is only a growth alarm: it
   counts code no session loads at once and the overhead of splitting (the
   same code as one bundle measured 205,674 B against 230,954 B split), so it
