@@ -2715,12 +2715,13 @@ pub(crate) fn find_items(
 
 /// The `find_items` driving source and every SQL criterion, without the
 /// keyset, order or limit. A title with no indexed criterion reads every
-/// item in `(board, number)` order. Recipient searches in rank or waiting
-/// order use the matching wait index. Otherwise the cutoff uses the
-/// activity index (it only matches owned tasks), then an indexed search
-/// criterion, then the activity order or the owner-state index, then the
-/// pull-request selector. The ninth column says whether a row passes the
-/// criteria not already in `WHERE`.
+/// item in `(board, number)` order. Waiting order uses the wait start index.
+/// In other orders an activity cutoff drives the search by owned task
+/// activity. Without a cutoff, rank order uses the recipient index when
+/// given a recipient. Other sources are an indexed search criterion, the
+/// activity order or the owner-state index, then the pull-request selector.
+/// The ninth column says whether a row passes the criteria not already in
+/// `WHERE`.
 pub(crate) fn find_source(
     query: &FindItemsQuery,
     member: Option<AgentId>,
@@ -2786,6 +2787,11 @@ pub(crate) fn find_source(
          CROSS JOIN items i ON i.id=w.item_id \
          WHERE w.agent_id=? AND w.state='active'"
             .to_owned()
+    } else if let Some(stale) = stale {
+        values.push(stale.0.into());
+        format!(
+            "{card} FROM items i INDEXED BY items_activity WHERE i.kind='task' AND i.owner IS NOT NULL AND (i.owner_active_at IS NULL)=0 AND COALESCE(i.owner_active_at,9223372036854775807)<?"
+        )
     } else if query.sort == ItemSort::Rank
         && let Some(agent) = indexed_search.waiting_on.take()
     {
@@ -2795,11 +2801,6 @@ pub(crate) fn find_source(
             "{card} FROM item_waits w INDEXED BY item_waits_active_agent_rank \
              CROSS JOIN items i ON i.id=w.item_id \
              WHERE w.agent_id=? AND w.state='active'"
-        )
-    } else if let Some(stale) = stale {
-        values.push(stale.0.into());
-        format!(
-            "{card} FROM items i INDEXED BY items_activity WHERE i.kind='task' AND i.owner IS NOT NULL AND (i.owner_active_at IS NULL)=0 AND COALESCE(i.owner_active_at,9223372036854775807)<?"
         )
     } else if query.selector.is_none() && !indexed_search.is_empty() {
         // A search matches unowned tasks and projects too, whatever the
@@ -2817,7 +2818,7 @@ pub(crate) fn find_source(
     } else {
         format!("{card} FROM items i WHERE 1=1")
     };
-    if (query.sort == ItemSort::Waiting || matches!(rank, FindRank::Recipient))
+    if query.sort == ItemSort::Waiting
         && let Some(cutoff) = stale
     {
         sql.push_str(" AND i.kind='task' AND i.owner IS NOT NULL AND i.owner_active_at<?");

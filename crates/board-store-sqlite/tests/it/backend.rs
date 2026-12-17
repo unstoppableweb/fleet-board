@@ -2386,6 +2386,48 @@ async fn item_searches_use_their_lookup_indexes() -> TestResult {
             "{plan:?}"
         );
     }
+    let mut task = task_input(board, "Fresh wait")?;
+    task.owner = admin.actor.id();
+    let item = store.create_item(&admin, task, None).await?.value.item;
+    store
+        .set_waiting(
+            &admin,
+            item.id,
+            board_core::SetWaiting {
+                agent: member,
+                question: board_core::WaitingQuestion::parse("Ready?")?,
+                questions: None,
+            },
+            Precondition::default(),
+        )
+        .await?;
+    let mut stale = waiting;
+    stale.active_before = Some(Timestamp(admin.now.0 + 1));
+    let page = store
+        .find_items(stale.clone(), PageRequest::first())
+        .await?;
+    assert_eq!(page.items.len(), 1);
+    assert_eq!(page.items[0].id, item.id);
+    stale.active_before = Some(admin.now);
+    assert_eq!(
+        store
+            .find_items(stale.clone(), PageRequest::first())
+            .await?
+            .items,
+        []
+    );
+    let plan = test_support::find_rank_plan(&connection, &stale, None, None)?;
+    assert!(
+        plan.iter().any(|step| step.starts_with("SEARCH i ")
+            && step.contains("items_activity")
+            && step.contains("<?")),
+        "stale rank search must seek the activity cutoff: {plan:?}"
+    );
+    assert!(
+        plan.iter()
+            .any(|step| step.contains("item_waits_active_item")),
+        "stale rank search must check the recipient by item: {plan:?}"
+    );
     drop(store);
     Ok(())
 }
