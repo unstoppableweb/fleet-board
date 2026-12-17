@@ -569,7 +569,13 @@ pub(in crate::store) fn activity(
         )
     };
     let (owned, issuer) = (request.clone(), issuer(scan.as_ref()));
-    let finish: Finish = Arc::new(move |found: Vec<Event>, stopped: Option<u64>| {
+    let finish: Finish = Arc::new(move |mut found: Vec<Event>, stopped: Option<u64>| {
+        if member.is_some() {
+            // A member sees no dependency count on an event card.
+            for event in &mut found {
+                event.body.clear_dependency_counts();
+            }
+        }
         let mut found = page(found, &owned, cursor, |e: &Event| e.seq.0)?;
         let position = stopped.map(|at| encode(&at)).transpose()?.map(PageToken);
         resume(&mut found, &issuer, (&key, position))?;
