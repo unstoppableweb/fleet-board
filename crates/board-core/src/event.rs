@@ -228,7 +228,37 @@ impl EventBody {
             | EventBody::AttachmentAdded { item, .. }
             | EventBody::AttachmentRemoved { item, .. } => Some(item),
             EventBody::RelationsChanged { item, .. } => item.as_mut(),
-            _ => None,
+            EventBody::WikiPageCreated { .. }
+            | EventBody::WikiPageUpdated { .. }
+            | EventBody::BoardCreated { .. }
+            | EventBody::BoardUpdated { .. }
+            | EventBody::BoardDeleted { .. }
+            | EventBody::MemberJoined { .. }
+            | EventBody::MemberLeft { .. }
+            | EventBody::MemberRoleChanged { .. }
+            | EventBody::BoardWatchChanged { .. }
+            | EventBody::StatusCreated { .. }
+            | EventBody::StatusUpdated { .. }
+            | EventBody::StatusesReordered { .. }
+            | EventBody::StatusDeleted { .. }
+            | EventBody::ColumnReranked { .. }
+            | EventBody::OwnerActivity { .. }
+            | EventBody::ItemDeleted { .. }
+            | EventBody::ItemCounters { .. }
+            | EventBody::CommentAdded { .. }
+            | EventBody::CommentEdited { .. }
+            | EventBody::CommentDeleted { .. }
+            | EventBody::CommentRevisionsPurged { .. }
+            | EventBody::ReactionAdded { .. }
+            | EventBody::ReactionRemoved { .. }
+            | EventBody::ThreadResolved { .. }
+            | EventBody::ThreadReopened { .. }
+            | EventBody::LabelCreated { .. }
+            | EventBody::LabelUpdated { .. }
+            | EventBody::LabelDeleted { .. }
+            | EventBody::SettingsChanged { .. }
+            | EventBody::AgentRegistered { .. }
+            | EventBody::AgentUpdated { .. } => None,
         };
         if let Some(card) = card {
             card.dep_count = None;
@@ -250,7 +280,37 @@ impl EventBody {
             | EventBody::AttachmentAdded { item, .. }
             | EventBody::AttachmentRemoved { item, .. } => Some(item),
             EventBody::RelationsChanged { item, .. } => item.as_ref(),
-            _ => None,
+            EventBody::WikiPageCreated { .. }
+            | EventBody::WikiPageUpdated { .. }
+            | EventBody::BoardCreated { .. }
+            | EventBody::BoardUpdated { .. }
+            | EventBody::BoardDeleted { .. }
+            | EventBody::MemberJoined { .. }
+            | EventBody::MemberLeft { .. }
+            | EventBody::MemberRoleChanged { .. }
+            | EventBody::BoardWatchChanged { .. }
+            | EventBody::StatusCreated { .. }
+            | EventBody::StatusUpdated { .. }
+            | EventBody::StatusesReordered { .. }
+            | EventBody::StatusDeleted { .. }
+            | EventBody::ColumnReranked { .. }
+            | EventBody::OwnerActivity { .. }
+            | EventBody::ItemDeleted { .. }
+            | EventBody::ItemCounters { .. }
+            | EventBody::CommentAdded { .. }
+            | EventBody::CommentEdited { .. }
+            | EventBody::CommentDeleted { .. }
+            | EventBody::CommentRevisionsPurged { .. }
+            | EventBody::ReactionAdded { .. }
+            | EventBody::ReactionRemoved { .. }
+            | EventBody::ThreadResolved { .. }
+            | EventBody::ThreadReopened { .. }
+            | EventBody::LabelCreated { .. }
+            | EventBody::LabelUpdated { .. }
+            | EventBody::LabelDeleted { .. }
+            | EventBody::SettingsChanged { .. }
+            | EventBody::AgentRegistered { .. }
+            | EventBody::AgentUpdated { .. } => None,
         }
     }
 }

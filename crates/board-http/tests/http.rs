@@ -592,6 +592,50 @@ async fn next_message(
     .await?
 }
 
+/// An SSE body read frame by frame, keeping the messages of one chunk.
+struct Frames {
+    body: Incoming,
+    parser: SseParser,
+    queued: std::collections::VecDeque<Value>,
+}
+
+impl Frames {
+    fn new(body: Incoming) -> Self {
+        Self {
+            body,
+            parser: SseParser::new(),
+            queued: std::collections::VecDeque::new(),
+        }
+    }
+
+    /// Every frame up to and including the first one of `kind`.
+    async fn read_through(&mut self, kind: &str) -> TestResult<Vec<Value>> {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut read = Vec::new();
+            loop {
+                while let Some(data) = self.queued.pop_front() {
+                    let done = data["kind"] == kind;
+                    read.push(data);
+                    if done {
+                        return Ok(read);
+                    }
+                }
+                let Some(frame) = self.body.frame().await else {
+                    return Err("SSE ended before the frame".into());
+                };
+                if let Ok(bytes) = frame?.into_data() {
+                    for message in self.parser.feed(&bytes) {
+                        if !message.data.is_empty() {
+                            self.queued.push_back(serde_json::from_str(&message.data)?);
+                        }
+                    }
+                }
+            }
+        })
+        .await?
+    }
+}
+
 /// The raw `presence_resync` blocks (each message's text up to its blank
 /// line) in the order the server sent them, to assert on what one message
 /// carried on the wire rather than on the parser's last event id.
@@ -2508,6 +2552,77 @@ async fn hosted_recount_reaches_a_single_board_subscription_with_both_grants() -
     for body in [&mut live, &mut replay] {
         let message = next_message(body, &mut SseParser::new()).await?;
         assert_eq!(serde_json::from_str::<Value>(&message.data)?, *event);
+    }
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_replay_and_live_recount_frames_carry_no_dependency_counts() -> TestResult {
+    let h = Harness::start_gated(None, None, "127.0.0.1:0", McpMode::Off, None, true).await?;
+    let token = event_test_boards(&h, &["granted", "other", "outside"]).await?;
+    for board in ["other", "outside", "granted"] {
+        event_test_write(&h, board).await?;
+    }
+    assert_eq!(
+        h.rpc(json!({"method":"update_item","params":{
+            "item":"granted#1","add_dependencies":["other#1","outside#1"]
+        }}))
+        .await?
+        .0,
+        StatusCode::OK
+    );
+    let after = h.board.store().head().await?;
+    let bearer = format!("Bearer {token}");
+    let auth = [("Authorization", bearer.as_str())];
+    let path = "/api/v1/events?board=granted";
+    let mut live = Frames::new(h.tcp(path, &auth).await?.into_body());
+    // An event written after the subscription arrives on the open stream.
+    event_test_write(&h, "granted").await?;
+    let opened = live.read_through("item_created").await?;
+    assert_eq!(opened.len(), 1, "{opened:?}");
+    assert_eq!(
+        h.rpc(json!({"method":"move_item","params":{
+            "item":"other#1","to":{"status":"Done"}
+        }}))
+        .await?
+        .0,
+        StatusCode::OK
+    );
+    let mut replay = Frames::new(
+        h.tcp(&format!("{path}&after={after}"), &auth)
+            .await?
+            .into_body(),
+    );
+    let store = h.board.store();
+    let raw = store
+        .events_after(&after, &EventFilter::default(), 20)
+        .await?;
+    let stored = raw
+        .iter()
+        .find(|event| event.body.is_dependency_recount())
+        .ok_or("no recount event")?;
+    assert_eq!(
+        EventEnvelope::from_event(store.store_id(), stored).data["item"]["dep_count"],
+        2
+    );
+    // The encoder output of the event as the store holds it, with no member read.
+    let encoded = serde_json::to_value(EventEnvelope::from_hosted_event(store.store_id(), stored))?;
+    assert!(encoded["data"]["item"].get("dep_count").is_none());
+    assert!(encoded["data"]["item"].get("open_deps").is_none());
+    assert_eq!(encoded["data"]["dependency_counts_omitted"], true);
+    for (name, frames, expected) in [
+        ("live", live.read_through("item_updated").await?, 1),
+        ("replay", replay.read_through("item_updated").await?, 2),
+    ] {
+        assert_eq!(frames.len(), expected, "{name}: {frames:?}");
+        for data in &frames {
+            let card = data["data"]["item"].as_object().ok_or("missing card")?;
+            assert!(
+                !card.contains_key("dep_count") && !card.contains_key("open_deps"),
+                "{name} frame with counts: {data}"
+            );
+        }
+        assert_eq!(frames.last(), Some(&encoded), "{name}");
     }
     h.finish().await
 }

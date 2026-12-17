@@ -48,6 +48,7 @@ cases! {
     sessions_close_after_the_store, host_lists_follow_the_driver_rules,
     queued_delegate_write_checks_expiry, queued_demotion_checks_backup_admin_expiry, queued_removal_keeps_expired_sole_admin, queued_add_and_registration_check_expiry, refused_writes_release_the_write_lock, failed_writer_checks_close_the_session,
     hosted_results_refuse_plain_readers, hosted_scans_resume_past_hidden_events,
+    hosted_scan_issues_one_token,
     agents_contract, shared_board_members_contract, write_time_expiry_contract, member_board_reads_contract, released_alias_keyed_retry_contract, board_roles_last_admin_contract,
     board_watch_membership_cleanup_contract, label_catalog_contract, board_alias_release_contract, settings_patch_contract, membership_and_watches_across_pools,
 }
@@ -99,7 +100,7 @@ mod items {
     contracts! {
         board_move_policy_contract, claim_next_concurrency_contract, claim_next_filters_contract,
         default_categories_contract, due_write_contract, estimate_write_contract,
-        expired_item_owner_release_contract, heartbeat_idempotency_contract,
+        expired_item_owner_release_contract, favorites_contract, heartbeat_idempotency_contract,
         heartbeat_steal_race_contract, hosted_keyed_create_retry_contract, idempotency_contract,
         label_membership_counter_races_contract, member_item_statuses_contract,
         open_child_count_races_contract, pagination_board_contract, snapshot_read_race_contract,
@@ -116,7 +117,7 @@ mod items {
         // Waits, relations, duplicates and cross-board moves.
         due_move_board_contract, duplicate_permission_and_races_contract,
         estimate_move_board_contract, move_board_duplicate_cards_contract,
-        move_board_member_limit_contract, move_board_permissions_contract,
+        move_board_hosted_enrollment_contract, move_board_member_limit_contract, move_board_permissions_contract,
         move_board_status_associations_contract, multi_wait_contract, related_items_contract, wait_identity_contract,
         wait_lookup_ignores_custom_field_contract, wait_reactivate_concurrency_contract,
         wait_reactivate_duplicate_active_contract, wait_reactivate_stored_text_contract,
@@ -1745,8 +1746,9 @@ mod graph {
         Store, StoreError, WriteCtx,
         write_scope::{Target, run},
     };
-    use board_store_postgres::conformance_store;
+    use board_store_postgres::{conformance_store, store_tests::capturing_store};
     use serde_json::json;
+    use tokio::sync::Barrier;
 
     use super::{
         comments::{body, keyed, missing, scope},
@@ -1776,6 +1778,49 @@ mod graph {
 
     fn id(ctx: &WriteCtx) -> Res<board_core::AgentId> {
         Ok(ctx.actor.id().ok_or("agent id")?)
+    }
+
+    #[test]
+    fn favorite_event_failure_rolls_back_the_row_and_private_head() -> TestResult {
+        let workspace = workspace()?;
+        let schema = &workspace.schema;
+        let store = conformance_store(&workspace.runtime_config(), schema, None)?;
+        let runtime = runtime()?;
+        let owner = runtime.block_on(agent(&store, "reader", 31))?;
+        let recipient = id(&owner)?;
+        let source = runtime.block_on(board(&store, &owner, "favorites"))?;
+        let item = runtime.block_on(task(&store, &owner, source, "Task"))?;
+        let before = runtime.block_on(store.inbox_head(recipient))?;
+        let mut migrator = workspace.migrator()?;
+        migrator
+            .batch_execute(&format!(
+                "ALTER TABLE {schema}.inbox_events ADD CONSTRAINT reject_favorite \
+                 CHECK (kind <> 'favorites_changed')"
+            ))
+            .map_err(crate::harness::safe("set the event constraint"))?;
+        let mut feed = store.inbox_feed();
+        let result = runtime.block_on(store.favorite(&owner, ItemRef::Id(item)));
+        assert!(matches!(result, Err(StoreError::Internal(text)) if text.contains("23514")));
+        let page = runtime.block_on(store.list_favorites(&owner.actor, false, None, None))?;
+        assert_eq!(page.items.len(), 0);
+        assert_eq!(page.inbox_cursor, before);
+        let events = runtime.block_on(store.inbox_after(recipient, &before, 1))?;
+        assert_eq!(events.len(), 0);
+        migrator
+            .batch_execute(&format!(
+                "ALTER TABLE {schema}.inbox_events DROP CONSTRAINT reject_favorite"
+            ))
+            .map_err(crate::harness::safe("release the event constraint"))?;
+        let added = runtime.block_on(store.favorite(&owner, ItemRef::Id(item)))?;
+        let committed = runtime.block_on(store.inbox_after(recipient, &before, 1))?;
+        assert_eq!(committed.len(), 1);
+        let head = runtime.block_on(store.inbox_head(recipient))?;
+        assert_eq!(added.inbox_cursor, Some(head));
+        let received = runtime.block_on(async {
+            tokio::time::timeout(std::time::Duration::from_secs(5), feed.recv()).await
+        })??;
+        assert_eq!(received, committed[0]);
+        Ok(())
     }
 
     const NONE: Precondition = Precondition {
@@ -2139,6 +2184,173 @@ mod graph {
                 assert_eq!(flags, [false, true], "round {round}");
                 assert_eq!(left.get_item(tasks[0]).await?.value.dependencies.len(), round + 1);
             }
+            Ok::<_, Box<dyn Error>>(())
+        })
+    }
+
+    /// A keyed hosted write and a write of another agent that deletes the
+    /// expired rows of the same key, from two pools at the same time: the
+    /// keyed write runs one time, its row stays, and a retry replays.
+    #[test]
+    #[rustfmt::skip]
+    fn keyed_write_and_expired_row_cleanup_end_defined() -> TestResult {
+        let workspace = workspace()?;
+        let config = workspace.runtime_config();
+        let left = conformance_store(&config, &workspace.schema, None)?;
+        let right = conformance_store(&config, &workspace.schema, Some(left.store_id()))?;
+        let (runtime, schema, mut admin) = (runtime()?, workspace.schema.clone(), workspace.admin()?);
+        let (owner, editor, tasks) = runtime.block_on(async {
+            let (owner, editor, _, tasks) = world(&left, ("cl", 231), 5).await?;
+            left.set_admin_grants_only(true);
+            right.set_admin_grants_only(true);
+            Ok::<_, Box<dyn Error>>((owner, editor, tasks))
+        })?;
+        let (who, oid) = (id(&editor)?, id(&owner)?);
+        let cleaner = WriteCtx { now: board_core::Timestamp(editor.now.0 + 1), ..owner.clone() };
+        for round in 0..4 {
+            let key = format!("cl-up-{round}");
+            admin.batch_execute(&format!("INSERT INTO {schema}.idempotency(agent,key,method,fingerprint,result,cursor,created_at) VALUES('{who}','{key}','update_item','f','{{}}','c',0)"))?;
+            let (first, cleaned) = runtime.block_on(async {
+                let barrier = Barrier::new(2);
+                let keyed_write = async { barrier.wait().await; add_dependency(&left, &editor, &key, (tasks[0], tasks[round + 1])).await };
+                let title = input::<ItemPatch>(json!({ "title": format!("cleaner {round}") }))?;
+                let cleanup = async { barrier.wait().await; bounded(run(oid, "update_item", at(tasks[4]), right.update_item(&cleaner, tasks[4], title, NONE))).await };
+                bounded(async { if round % 2 == 0 { tokio::join!(keyed_write, cleanup) } else { let (c, k) = tokio::join!(cleanup, keyed_write); (k, c) } }).await
+            })?;
+            assert!(matches!(first?, Ok(false)), "round {round}");
+            assert!(cleaned?.is_ok(), "round {round}");
+            assert_eq!((rows(&mut admin, &schema, &format!("key='{key}'"))?, rows(&mut admin, &schema, &format!("key='{key}' AND created_at=0"))?), (1, 0), "round {round}");
+            runtime.block_on(async {
+                let again = add_dependency(&left, &editor, &key, (tasks[0], tasks[round + 1])).await?;
+                assert!(matches!(again, Ok(true)), "round {round}: {again:?}");
+                assert_eq!(left.get_item(tasks[0]).await?.value.dependencies.len(), round + 1);
+                Ok::<_, Box<dyn Error>>(())
+            })?;
+        }
+        Ok(())
+    }
+
+    /// A keyed hosted duplicate mark that repoints dependents saves the
+    /// duplicate and the canonical as its proof, not the repointed
+    /// dependents. A retry returns the saved list and does not repoint
+    /// again: a dependent that changed in between shows its saved card and
+    /// keeps its changed edges, and a dependent on a board that the caller
+    /// has left is left out of the list.
+    #[test]
+    #[rustfmt::skip]
+    fn keyed_duplicate_replay_does_not_read_the_repointed_dependents() -> TestResult {
+        let workspace = workspace()?;
+        let store = conformance_store(&workspace.runtime_config(), &workspace.schema, None)?;
+        runtime()?.block_on(async {
+            let (owner, editor, boards, tasks) = world(&store, ("md", 241), 3).await?;
+            let (eid, local) = (id(&editor)?, WriteCtx { actor: board_core::ActorRef::LocalAdmin, ..owner.clone() });
+            let (duplicate, canonical) = (tasks[0], tasks[1]);
+            let (near, far) = (task(&store, &owner, boards[0], "near").await?, task(&store, &owner, boards[2], "far").await?);
+            for dependent in [near, far] {
+                store.update_item(&owner, dependent, input::<ItemPatch>(json!({ "add_dependencies": [duplicate] }))?, NONE).await?;
+            }
+            store.set_admin_grants_only(true);
+            let ctx = keyed(&editor, "md-mark", "mark_duplicate", 9)?;
+            let call = || async { Ok::<_, Box<dyn Error>>(run(eid, "mark_duplicate", pair(duplicate, canonical), store.mark_duplicate(&ctx, duplicate, canonical, MarkDuplicate { repoint_deps: true, ..mark() })).await?) };
+            let shown = |done: &board_store::Written<board_store::MarkDuplicateResult>| done.value.repointed.iter().map(|r| (r.id, r.title.to_string())).collect::<Vec<_>>();
+            let first = call().await?;
+            let saved = shown(&first);
+            assert!(!first.replayed && saved.len() == 2, "{saved:?}");
+            let head = store.head().await?;
+            let again = call().await?;
+            assert!(again.replayed && again.events.is_empty() && shown(&again) == saved);
+            store.set_admin_grants_only(false);
+            let change = input::<ItemPatch>(json!({ "title": "renamed", "remove_dependencies": [canonical] }))?;
+            store.update_item(&owner, near, change, NONE).await?;
+            let head_changed = store.head().await?;
+            store.set_admin_grants_only(true);
+            let changed = call().await?;
+            assert!(changed.replayed && shown(&changed) == saved, "{:?}", shown(&changed));
+            assert_eq!(store.get_item(near).await?.value.dependencies.len(), 0);
+            assert_eq!(store.head().await?, head_changed);
+            assert!(head_changed.seq > head.seq);
+            store.remove_member(&local, boards[2], AgentLookup::Id(eid), false).await?;
+            let outside = call().await?;
+            assert!(outside.replayed && shown(&outside) == saved[..1], "{:?}", shown(&outside));
+            store.set_admin_grants_only(false);
+            Ok::<_, Box<dyn Error>>(())
+        })
+    }
+
+    /// The three failures of a replayed dependency endpoint run the same
+    /// statements: a deleted item, a recorded board that the caller has left
+    /// and a current board that the caller does not hold each read the
+    /// endpoint with one statement.
+    #[test]
+    #[rustfmt::skip]
+    fn replay_endpoint_failures_run_the_same_statements() -> TestResult {
+        let workspace = workspace()?;
+        let (store, capture) = capturing_store(&workspace.runtime_config(), &workspace.schema)?;
+        let (runtime, schema, mut admin) = (runtime()?, workspace.schema.clone(), workspace.admin()?);
+        let (editor, mine, ends) = runtime.block_on(async {
+            let (owner, editor, boards, tasks) = world(&store, ("rc", 251), 4).await?;
+            let (eid, outside) = (id(&editor)?, board(&store, &owner, "rc-out").await?);
+            let local = WriteCtx { actor: board_core::ActorRef::LocalAdmin, ..owner.clone() };
+            let (mine, ends) = (tasks[0], [tasks[1], tasks[2], tasks[3]]);
+            store.set_admin_grants_only(true);
+            for (n, end) in ends.into_iter().enumerate() {
+                let first = add_dependency(&store, &editor, &format!("rc-{n}"), (mine, end)).await?;
+                assert!(matches!(first, Ok(false)), "{first:?}");
+            }
+            store.move_item_board(&local, ends[1], boards[0], None, None, None, NONE, u64::MAX).await?;
+            store.remove_member(&local, boards[2], AgentLookup::Id(eid), false).await?;
+            store.move_item_board(&local, ends[2], outside, None, None, None, NONE, u64::MAX).await?;
+            Ok::<_, Box<dyn Error>>((editor, mine, ends))
+        })?;
+        admin.batch_execute(&format!("DELETE FROM {schema}.task_deps WHERE depends_on='{0}'; DELETE FROM {schema}.items WHERE id='{0}'", ends[0]))?;
+        let counts = runtime.block_on(async {
+            let mut counts = Vec::new();
+            for (n, end) in ends.into_iter().enumerate() {
+                let recording = capture.start("");
+                let refused = add_dependency(&store, &editor, &format!("rc-{n}"), (mine, end)).await?;
+                let statements = recording.take()?;
+                assert!(missing(&refused, "item"), "case {n}: {refused:?}");
+                let reads = statements.iter().filter(|s| s.contains(".items i JOIN")).count();
+                counts.push((statements.len(), reads));
+            }
+            store.set_admin_grants_only(false);
+            Ok::<_, Box<dyn Error>>(counts)
+        })?;
+        assert!(counts[0].1 == 1 && counts.iter().all(|c| *c == counts[0]), "{counts:?}");
+        Ok(())
+    }
+
+    /// A change that only adds a dependent on a board that the reader does
+    /// not hold advances the blocker's version, as in the SQLite store: a
+    /// blocker-only reader's old `if_version` conflicts with the new version,
+    /// and a retry at that version writes.
+    #[test]
+    #[rustfmt::skip]
+    fn dependent_only_change_advances_the_blocker_version() -> TestResult {
+        let workspace = workspace()?;
+        let store = conformance_store(&workspace.runtime_config(), &workspace.schema, None)?;
+        runtime()?.block_on(async {
+            let (owner, editor, reader) = (agent(&store, "dv-owner", 171).await?, agent(&store, "dv-editor", 172).await?, agent(&store, "dv-reader", 173).await?);
+            let (eid, rid) = (id(&editor)?, id(&reader)?);
+            let (x, y) = (board(&store, &owner, "dv-x").await?, board(&store, &owner, "dv-y").await?);
+            for (board, agent) in [(x, eid), (y, eid), (y, rid)] {
+                store.add_member(&owner, board, AgentLookup::Id(agent), None).await?;
+            }
+            let (dependent, blocker) = (task(&store, &owner, x, "dependent").await?, task(&store, &owner, y, "blocker").await?);
+            let seen = store.get_item_for_member(&ItemRef::Id(blocker), rid).await?.value.card.version;
+            let events = || async { Ok::<_, StoreError>(store.item_history_for_member(blocker, None, PageRequest { limit: 100, after: None }, false, rid).await?.items.len()) };
+            let seen_events = events().await?;
+            store.set_admin_grants_only(true);
+            let patch = input::<ItemPatch>(json!({ "add_dependencies": [blocker] }))?;
+            run(eid, "update_item", at(dependent), store.update_item(&editor, dependent, patch, NONE)).await?;
+            let rename = || input::<ItemPatch>(json!({ "title": "renamed" }));
+            let old = Precondition { if_version: Some(seen), ..NONE };
+            let refused = run(rid, "update_item", at(blocker), store.update_item(&reader, blocker, rename()?, old)).await;
+            assert!(matches!(&refused, Err(StoreError::Conflict(ConflictReason::VersionMismatch { current_version })) if *current_version == seen + 1), "{refused:?}");
+            assert_eq!(events().await?, seen_events);
+            let current = Precondition { if_version: Some(seen + 1), ..NONE };
+            run(rid, "update_item", at(blocker), store.update_item(&reader, blocker, rename()?, current)).await?;
+            store.set_admin_grants_only(false);
             Ok::<_, Box<dyn Error>>(())
         })
     }
