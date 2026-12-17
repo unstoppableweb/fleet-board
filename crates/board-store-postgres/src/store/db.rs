@@ -1,12 +1,9 @@
 //! Statement helpers, the write transaction, idempotent replay and the event
 //! log. The SQLite store's `db` module is the behavior this one follows.
 
-use std::{
-    collections::BTreeMap,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicI64, Ordering},
-    },
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicI64, Ordering},
 };
 
 use board_core::{
@@ -162,22 +159,89 @@ impl ToSql for Hidden<'_> {
 
 type ToSqlResult = std::result::Result<IsNull, Box<dyn std::error::Error + Sync + Send>>;
 
-/// The statement text that tests record, by schema. Bind values are not kept.
-static RECORDED: Mutex<BTreeMap<String, Vec<String>>> = Mutex::new(BTreeMap::new());
+/// The most statements, and the most bytes of statement text, that a
+/// capture keeps.
+const CAPTURE_STATEMENTS: usize = 256;
+const CAPTURE_BYTES: usize = 256 * 1024;
 
-/// Starts to record the statements that run on `schema`.
-pub(crate) fn record_statements(schema: &str) {
-    if let Ok(mut recorded) = RECORDED.lock() {
-        recorded.insert(schema.to_owned(), Vec::new());
+#[derive(Debug, Default)]
+struct Kept {
+    /// Only statements with this text are kept and counted.
+    filter: String,
+    sql: Vec<String>,
+    bytes: usize,
+    overflowed: bool,
+}
+
+/// The statements that one test store runs while a [`Recording`] is open.
+/// Bind values are not kept. A store with no capture takes no lock.
+#[derive(Debug, Default)]
+pub struct Capture(Mutex<Option<Kept>>);
+
+impl Capture {
+    fn kept(&self) -> std::sync::MutexGuard<'_, Option<Kept>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn push(&self, sql: &str) {
+        let mut kept = self.kept();
+        let Some(kept) = kept.as_mut().filter(|kept| sql.contains(&kept.filter)) else {
+            return;
+        };
+        if kept.sql.len() >= CAPTURE_STATEMENTS || kept.bytes + sql.len() > CAPTURE_BYTES {
+            kept.overflowed = true;
+        } else {
+            kept.bytes += sql.len();
+            kept.sql.push(sql.to_owned());
+        }
+    }
+
+    /// Whether a capture is open.
+    #[must_use]
+    pub fn is_open(&self) -> bool {
+        self.kept().is_some()
+    }
+
+    /// Starts to keep the statements that hold `filter` (all of them, for
+    /// the empty text), from none. The guard stops and clears the capture
+    /// when it drops.
+    #[must_use]
+    pub fn start(self: &Arc<Self>, filter: &str) -> Recording {
+        *self.kept() = Some(Kept {
+            filter: filter.to_owned(),
+            ..Kept::default()
+        });
+        Recording(Arc::clone(self))
     }
 }
 
-/// The statements recorded on `schema`. Recording stops.
-pub(crate) fn take_statements(schema: &str) -> Vec<String> {
-    let mut recorded = RECORDED
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    recorded.remove(schema).unwrap_or_default()
+/// An open capture of one store.
+#[derive(Debug)]
+pub struct Recording(Arc<Capture>);
+
+impl Recording {
+    /// The statements that ran, each with its schema name. The capture stops.
+    ///
+    /// # Errors
+    ///
+    /// The capture overflowed: more than 256 statements or 256 KiB of text.
+    pub fn take(self) -> Result<Vec<String>> {
+        let kept = self.0.kept().take().unwrap_or_default();
+        if kept.overflowed {
+            return Err(StoreError::Internal(format!(
+                "the statement capture overflowed ({CAPTURE_STATEMENTS} statements or {CAPTURE_BYTES} bytes)"
+            )));
+        }
+        Ok(kept.sql)
+    }
+}
+
+impl Drop for Recording {
+    fn drop(&mut self) {
+        self.0.kept().take();
+    }
 }
 
 /// A transaction bound to one workspace schema. Statements write each table
@@ -186,6 +250,7 @@ pub(crate) struct Conn<'a, 'c> {
     tx: &'a mut Tx<'c>,
     schema: &'a str,
     test_clock: Option<&'a AtomicI64>,
+    capture: Option<&'a Capture>,
 }
 
 impl<'a, 'c> Conn<'a, 'c> {
@@ -194,11 +259,17 @@ impl<'a, 'c> Conn<'a, 'c> {
             tx,
             schema,
             test_clock: None,
+            capture: None,
         }
     }
 
     pub(super) fn with_test_clock(mut self, clock: &'a AtomicI64) -> Self {
         self.test_clock = Some(clock);
+        self
+    }
+
+    pub(super) fn with_capture(mut self, capture: Option<&'a Capture>) -> Self {
+        self.capture = capture;
         self
     }
 
@@ -215,10 +286,8 @@ impl<'a, 'c> Conn<'a, 'c> {
         run: impl FnOnce(&mut Tx<'c>, &str, Params<'_>) -> std::result::Result<R, postgres::Error>,
     ) -> std::result::Result<R, postgres::Error> {
         let sql = self.sql(sql);
-        if let Ok(mut recorded) = RECORDED.lock()
-            && let Some(log) = recorded.get_mut(self.schema)
-        {
-            log.push(sql.clone());
+        if let Some(capture) = self.capture {
+            capture.push(&sql);
         }
         let hidden: Vec<Hidden<'_>> = params.iter().map(|param| Hidden(*param)).collect();
         let params: Vec<&(dyn ToSql + Sync)> = hidden.iter().map(|param| param as _).collect();
@@ -249,6 +318,7 @@ impl<'a, 'c> Conn<'a, 'c> {
     ) -> Result<std::result::Result<u64, postgres::Error>> {
         let mut savepoint = self.tx.savepoint("guarded").map_err(error)?;
         let result = Conn::new(&mut savepoint, self.schema)
+            .with_capture(self.capture)
             .call(sql, params, |tx, sql, p| tx.execute(sql, p));
         match result {
             Ok(count) => savepoint.commit().map(|()| Ok(count)).map_err(error),
@@ -333,7 +403,7 @@ pub(crate) fn settings(c: &mut Conn<'_, '_>) -> Result<Settings> {
 /// One write transaction (see `PgStore::write`).
 pub(super) fn write_once<T: Serialize>(
     client: &mut PgClient,
-    (schema, store_id): (&str, StoreId),
+    (schema, store_id, capture): (&str, StoreId, Option<&Capture>),
     (ctx, admin_grants_only, scope): (&WriteCtx, bool, Option<&Scope>),
     test_clock: impl FnOnce() -> Option<Timestamp>,
     f: impl FnOnce(&mut Mutation<'_, '_>) -> Result<T>,
@@ -341,7 +411,7 @@ pub(super) fn write_once<T: Serialize>(
     let mut tx = client
         .transaction(IsolationLevel::ReadCommitted, false)
         .map_err(error)?;
-    let mut c = Conn::new(&mut tx, schema);
+    let mut c = Conn::new(&mut tx, schema).with_capture(capture);
     c.tx.batch_execute("SET LOCAL lock_timeout = '5s'")
         .map_err(error)?;
     // One writer per workspace at a time, across processes: `events.seq` is
