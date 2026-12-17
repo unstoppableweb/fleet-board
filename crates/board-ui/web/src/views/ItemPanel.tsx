@@ -2313,7 +2313,7 @@ function Activity(p: { controller: ItemController; track: () => void; blocked: (
         withStyles(() => import("../mentionNotes")).then(
           // The check after posting only where the daemon parses mentions (the `@` list is on).
           (m) => setNotes([...m.outcomeNotes(outcome), ...(p.directory !== undefined ? m.missedMentions(text, outcome) : [])]),
-          () => setNotes(["Some mentions did not go through."]),
+          () => setNotes(["The board may have been updated. Reload the page to check the mentions."]),
         );
       });
   };
