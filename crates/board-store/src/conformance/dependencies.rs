@@ -2180,7 +2180,8 @@ pub async fn hosted_dependent_capacity_contract(store: Arc<dyn Store>) -> CaseRe
     Ok(())
 }
 
-/// A member's item history holds no dependency count on an event card.
+/// A member's item history and activity hold no dependency count on an event
+/// card.
 pub async fn member_history_dependency_counts_contract(store: Arc<dyn Store>) -> CaseResult {
     let owner = context(store.as_ref(), 1).await?;
     let reader = context_as(store.as_ref(), "history-counts-reader", 1).await?;
@@ -2277,6 +2278,50 @@ pub async fn member_history_dependency_counts_contract(store: Arc<dyn Store>) ->
                 "{card}"
             );
         }
+    }
+    let scopes = [
+        ActivityScope::Board(dependent_board.board.id),
+        ActivityScope::Item(dependent.id),
+    ];
+    for scope in scopes {
+        let query = ActivityQuery {
+            scope,
+            kinds: vec![ActivityKind::Deps, ActivityKind::Edits],
+            since: None,
+        };
+        let page = tokio::time::timeout(
+            std::time::Duration::from_secs(12),
+            store.activity_for_member(query.clone(), PageRequest::first(), member),
+        )
+        .await
+        .map_err(|_| StoreError::Internal("member activity timed out".into()))??;
+        assert!(
+            page.items
+                .iter()
+                .any(|event| event.body.is_dependency_recount()),
+            "{page:?}"
+        );
+        for event in &page.items {
+            let wire = serde_json::to_value(&event.body)
+                .map_err(|error| StoreError::Internal(error.to_string()))?;
+            if let Some(card) = wire["data"].get("item") {
+                assert!(
+                    card.get("dep_count").is_none() && card.get("open_deps").is_none(),
+                    "{card}"
+                );
+            }
+        }
+        let local = tokio::time::timeout(
+            std::time::Duration::from_secs(12),
+            store.activity(query, PageRequest::first()),
+        )
+        .await
+        .map_err(|_| StoreError::Internal("activity timed out".into()))??;
+        let counted = local.items.iter().any(|event| {
+            serde_json::to_value(&event.body)
+                .is_ok_and(|wire| wire["data"]["item"].get("dep_count").is_some())
+        });
+        assert!(counted, "{local:?}");
     }
     Ok(())
 }
