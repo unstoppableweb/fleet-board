@@ -2599,6 +2599,9 @@ mod graph {
             let child = store.create_item(&editor, input(json!({ "board": a, "kind": "task", "title": "child", "parent": parent, "creator_level": "none" }))?, None).await?.value.item.id;
             store.set_waiting(&owner, waited, input(json!({ "agent": eid, "question": "q" }))?, NONE).await?;
             store.clear_waiting(&editor, waited, None, NONE).await?;
+            let waited_ref = ItemRef::Id(waited);
+            let read = |member| store.get_wait_for_member(&waited_ref, None, member);
+            let wait_id = read(eid).await?.wait.ok_or("source wait")?.wait_id;
             store.move_item_board(&owner, waited, b, None, None, None, NONE, u64::MAX).await?;
             let local = WriteCtx { actor: board_core::ActorRef::LocalAdmin, ..owner.clone() };
             let backlog = status(&store.list_statuses(a, board_core::ItemKind::Task).await?.value, "Backlog")?;
@@ -2641,14 +2644,12 @@ mod graph {
             assert_eq!(card.parent_id, None);
             // A wait that ended on board A is not read or brought back by a
             // member of board B only.
-            let waited_ref = ItemRef::Id(waited);
-            let read = |member| store.get_wait_for_member(&waited_ref, None, member);
-            assert!(read(eid).await?.wait.is_some() && read(rid).await?.wait.is_none());
+            assert!(read(eid).await?.wait.is_none() && read(rid).await?.wait.is_none());
+            assert_eq!(store.get_wait(waited).await?.wait.ok_or("local wait")?.wait_id, wait_id);
             let refused = run(rid, "reactivate_wait", at(waited), store.reactivate_wait(&reader, waited, None, NONE)).await;
             assert!(matches!(refused, Err(StoreError::Conflict(ConflictReason::WaitCleared))), "{refused:?}");
             // A wait that ended on board A is not answered or brought back on
             // board B, also by a member of both boards.
-            let wait_id = read(eid).await?.wait.ok_or("wait")?.wait_id;
             let answer = input::<AnswerWait>(json!({ "wait": wait_id, "answers": [] }))?;
             let late = run(eid, "answer_wait", at(waited), store.answer_wait(&editor, waited, answer, NONE)).await.map(drop);
             let back = run(eid, "reactivate_wait", at(waited), store.reactivate_wait(&editor, waited, None, NONE)).await.map(drop);
