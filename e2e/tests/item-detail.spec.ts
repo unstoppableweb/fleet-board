@@ -2508,7 +2508,6 @@ test("a typical task open loads at most 160 KB of script and CSS (gzip level 9)"
   } while (pending !== 0);
   const files = new Map(await Promise.all(sizes));
   const total = [...files.values()].reduce((sum, size) => sum + size, 0);
-  // 164,100 B: the My Activity entry in the first load
-  console.log(`UI typical task open: ${total} B gzipped, ${files.size} files (cap 164,100 B)`);
-  expect(total, "a typical task open, gzipped (164,100 B cap)").toBeLessThanOrEqual(164100);
+  console.log(`UI typical task open: ${total} B gzipped, ${files.size} files (cap ${160 * 1024} B = 160 KB)`);
+  expect(total, "a typical task open, gzipped (160 KB cap)").toBeLessThanOrEqual(160 * 1024);
 });
