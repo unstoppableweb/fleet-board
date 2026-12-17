@@ -191,18 +191,18 @@ test("access links to this daemon in descriptions, comments, item links, history
 
   // A Markdown attachment's preview: the same rules.
   await page.locator('[data-testid="attachment-open"]', { hasText: "plan.md" }).click();
-  const preview = page.locator('[data-testid="attachment-preview-dialog"] [data-testid="preview-markdown"]');
+  const preview = page.locator('[data-testid="attachment-preview"] [data-testid="preview-markdown"]');
   await expect(preview.locator("h3")).toHaveText("Plan");
   await showsText(preview.locator(".unlinked").first(), "sign in", "equals", "Markdown preview: a labelled link shows its label");
   await showsText(preview, `see ${state.httpUrl}/?token=… now`, "contains", "Markdown preview: a bare URL is redacted");
   expect(await tokenOnPage(page)).toEqual({ text: false, html: false, values: false, copied: false });
   // Its raw view, and a plain-text attachment, are text too (PR #90 review run 3).
   await page.locator('[data-testid="preview-raw"]').click();
-  await showsText(page.locator('[data-testid="attachment-preview-dialog"] [data-testid="preview-text"]'), "# Plan", "contains", "raw Markdown preview shows its text");
+  await showsText(page.locator('[data-testid="attachment-preview"] [data-testid="preview-text"]'), "# Plan", "contains", "raw Markdown preview shows its text");
   expect(await tokenOnPage(page), "raw Markdown").toEqual({ text: false, html: false, values: false, copied: false });
   await page.keyboard.press("Escape");
   await page.locator('[data-testid="attachment-open"]', { hasText: "notes.txt" }).click();
-  await showsText(page.locator('[data-testid="attachment-preview-dialog"] [data-testid="preview-text"]'), "sign in:", "contains", "plain-text preview shows its text");
+  await showsText(page.locator('[data-testid="attachment-preview"] [data-testid="preview-text"]'), "sign in:", "contains", "plain-text preview shows its text");
   expect(await tokenOnPage(page), "plain text").toEqual({ text: false, html: false, values: false, copied: false });
 });
 
@@ -462,7 +462,7 @@ test("an attachment preview renders hostile markdown inert", async ({ page }) =>
   await authorize(page, state);
   await page.goto(`${boardUrl(state, board)}/i/1`);
   await page.locator('[data-testid="attachment-open"]').click();
-  const md = page.locator('[data-testid="attachment-preview-dialog"] [data-testid="preview-markdown"]');
+  const md = page.locator('[data-testid="attachment-preview"] [data-testid="preview-markdown"]');
   await expect(md.locator("th")).toHaveText(["a", "b"]);
   // The HTML is text; nothing executable or embeddable was built.
   await expect(md).toContainText("<script>window.__pwned = 1</script>");
@@ -520,7 +520,7 @@ test("SVG, HTML and oversized images never preview inline: no preview, a downloa
   });
   await authorize(page, state);
   await page.goto(`${boardUrl(state, board)}/i/1`);
-  const dialog = page.locator('[data-testid="attachment-preview-dialog"]');
+  const dialog = page.locator('[data-testid="attachment-preview"]');
   const objectUrls = (): Promise<string[]> => page.evaluate(() => [...(window as unknown as { __objectUrls: string[] }).__objectUrls]);
   const blobAttributes = (): Promise<string[]> =>
     page.evaluate(() =>
@@ -531,7 +531,7 @@ test("SVG, HTML and oversized images never preview inline: no preview, a downloa
   expect(await objectUrls()).toEqual([]);
   for (const [index, [name, why]] of [["logo.svg", "no preview"], ["page.html", "no preview"], ["huge.png", "20000 × 20000"]].entries()) {
     await page.locator('[data-testid="attachment-open"]').nth(index).click();
-    await expect(dialog.locator('[data-testid="preview-title"]')).toHaveText(name);
+    await expect(dialog.getByRole("tab", { selected: true })).toHaveText(name);
     await expect(dialog.getByText("Loading preview…")).toHaveCount(0);
     // While the preview is open: no object URL was made (for an SVG, HTML, an image past
     // the decode budget or any other type) and nothing on the page points at one.
@@ -605,11 +605,17 @@ test("sign-in tokens in titles, subjects, file names, fields and display names s
   await showsText(panel.locator('[data-testid="comment-body"] .mention'), `Robo bat_… (@${named.agent.name})`, "equals", "mention label redacted");
   expect(await tokenOnPage(page, PLAIN_ALL), "item panel").toEqual({ text: false, html: false, values: false, copied: false });
 
-  // The attachment preview's heading.
   await panel.locator('[data-testid="attachment-open"]').click();
-  await expect(page.locator('[data-testid="attachment-preview-dialog"] [data-testid="preview-text"]')).toContainText("plain text");
+  await expect(page.locator('[data-testid="attachment-preview"] [data-testid="preview-text"]')).toContainText("plain text");
+  await showsText(panel.getByRole("tab", { selected: true }), "bat_…", "contains", "file tab redacted");
+  await panel.getByRole("button", { name: "File information" }).click();
+  const details = page.getByRole("dialog", { name: "File information" });
+  await showsText(details, "bat_…", "contains", "file information redacted");
   expect(await tokenOnPage(page, PLAIN_ALL), "attachment preview").toEqual({ text: false, html: false, values: false, copied: false });
   await page.keyboard.press("Escape");
+  await expect(details).toHaveCount(0);
+  await panel.getByRole("tab", { selected: true }).press("Escape");
+  await expect(page.getByTestId("attachment-preview")).toHaveCount(0);
 
   // The inbox: the list's subject and sender, then the message.
   await page.locator('[data-testid="inbox-toggle"]').click();
@@ -1552,7 +1558,7 @@ test("every gate surface shows no token, whole or in part", async ({ page }) => 
   await expect(page.getByTestId("preview-cut")).toBeVisible();
   await check("cut preview");
   await page.keyboard.press("Escape");
-  await expect(page.getByTestId("attachment-preview-dialog")).toHaveCount(0);
+  await expect(page.getByTestId("attachment-preview")).toHaveCount(0);
   await panel.getByTestId("item-move-board").click();
   const move = page.getByTestId("move-board");
   await move.getByTestId("move-board-target").click();
