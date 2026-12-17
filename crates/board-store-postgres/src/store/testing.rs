@@ -2524,3 +2524,85 @@ pub fn hosted_scans_resume_past_hidden_events(new: NewFixture<'_>) -> TestResult
         Ok(())
     })
 }
+
+/// A hosted scan that its caller finishes from the progress it published,
+/// while its worker stops at another position, issues one token: the
+/// caller's token is in the member's 32 slots after 31 more, and the worker
+/// returns `QueryBudget`. When the worker finishes first, the caller gets no
+/// page and the member holds the token of the worker.
+#[rustfmt::skip]
+pub fn hosted_scan_issues_one_token(new: NewFixture<'_>) -> TestResult {
+    use super::ops::items::{Finish, Scan, scanned};
+    let (_workspace, store) = workspace(new)?;
+    let limit = Duration::from_secs(10);
+    run(async {
+        tokio::time::timeout(Duration::from_secs(12), async {
+            let owner = agent(&store, "one-token-owner").await?;
+            for reverse in [false, true] {
+                let reader = agent(&store, &format!("one-token-reader-{reverse}")).await?;
+                let rid = reader.actor.id().ok_or("id")?;
+                let board = store.create_board(&owner, board(&format!("one-token-{reverse}"))?).await?.value.board.id;
+                // Four events on a board that the reader does not hold.
+                let mut outside = Vec::new();
+                for n in 0..4 {
+                    let new = serde_json::json!({ "board": board, "kind": "task", "title": format!("t{n}"), "creator_level": "none" });
+                    outside.push((*store.create_item(&owner, serde_json::from_value(new)?, None).await?.events[0]).clone());
+                }
+                let (scans, cursor) = (Arc::clone(&store.scans), store.head().await?);
+                let finish: Finish = Arc::new(move |items, at: Option<u64>| {
+                    let next = at.map(|at| scans.issue(rid, "read".into(), board_core::PageToken(at.to_string()))).transpose()?;
+                    Ok(board_core::Page { items, next, cursor })
+                });
+                let scan = Scan { member: rid, scans: Arc::clone(&store.scans), stop: Instant::now() + Duration::from_secs(60), done: Arc::default() };
+                let done = Arc::clone(&scan.done);
+                let ((started, caller_turn), (go, worker_turn)) = (mpsc::channel::<()>(), mpsc::channel::<()>());
+                let mut batches = 0;
+                // The worker reads two events of the other board and
+                // publishes its progress. In its second read it waits for the caller, then
+                // reads two more; its third read ends at the time limit.
+                let worker = store.read(move |c, _| scanned(c, (Some(&scan), 1), |_, _| {
+                    batches += 1;
+                    match batches {
+                        1 => Ok(outside[..2].to_vec()),
+                        2 => {
+                            if !reverse {
+                                started.send(()).map_err(|e| StoreError::Internal(e.to_string()))?;
+                                worker_turn.recv_timeout(limit).map_err(|e| StoreError::Internal(e.to_string()))?;
+                            }
+                            Ok(outside[2..].to_vec())
+                        }
+                        _ => Err(StoreError::QueryBudget(String::new())),
+                    }
+                }, &finish));
+                let caller = async {
+                    if !reverse {
+                        caller_turn.recv_timeout(limit)?;
+                    }
+                    let page = done.lock().map_err(|e| StoreError::Internal(e.to_string()))?.page();
+                    if !reverse {
+                        go.send(())?;
+                    }
+                    Ok::<_, Box<dyn Error>>(page.transpose()?)
+                };
+                let (worker, caller) = if reverse {
+                    (worker.await, caller.await)
+                } else {
+                    tokio::join!(worker, caller)
+                };
+                let caller = caller?;
+                let token = if reverse {
+                    assert!(caller.is_none(), "{caller:?}");
+                    worker?.next.ok_or("the worker has no token")?
+                } else {
+                    expect!(worker, Err(StoreError::QueryBudget(_)));
+                    caller.ok_or("no progress")?.next.ok_or("the caller has no token")?
+                };
+                for n in 0..31 {
+                    store.scans.issue(rid, "other".into(), board_core::PageToken(n.to_string()))?;
+                }
+                store.scans.resolve(rid, "read", &PageRequest { limit: 1, after: Some(token) })?;
+            }
+            Ok(())
+        }).await?
+    })
+}
