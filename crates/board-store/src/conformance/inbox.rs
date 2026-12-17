@@ -8,8 +8,8 @@ use crate::{ActivityQuery, InboxFilter, SendMessage};
 use board_core::{
     ActivityKind, ActivityScope, ActorRef, AgentKind, AgentLookup, AgentName, AgentRef, BoardId,
     BoardRef, BoardWatchLevel, Event, InboxEventBody, Instructions, ItemChange, ItemId, ItemPatch,
-    ItemRef, Message, MessageBody, MessageRef, MessageSubject, NewAgent, SubscriptionLevel,
-    TokenDigest, Topic, WaitAnswer, WaitOption, WaitQuestion, WaitingQuestion,
+    ItemRef, Message, MessageBody, MessageRef, MessageSubject, NewAgent, StatusRef,
+    SubscriptionLevel, TokenDigest, Topic, WaitAnswer, WaitOption, WaitQuestion, WaitingQuestion,
     input::MarkDuplicate,
 };
 
@@ -213,11 +213,32 @@ async fn deps_cleared_notices(
                 .count() as u64;
             let counts = store.inbox_counts(agent).await?;
             let counted = counts.by_topic.get("deps_cleared").copied().unwrap_or(0);
-            Ok((listed, counted))
+            Ok((listed, counted, counts.unread))
         })
         .await
     };
-    let before = (seen(both).await?, seen(one).await?);
+    // Each row adds this many deps_cleared notices for the recipient with
+    // both boards and for the recipient with one board.
+    let partial = u64::from(!store.admin_grants_only());
+    let marks = std::cell::Cell::new((seen(both).await?, seen(one).await?));
+    let mark = async || -> CaseResult {
+        marks.set((seen(both).await?, seen(one).await?));
+        Ok(())
+    };
+    let expect = async |row: &str, for_both: u64, for_one: u64| -> CaseResult {
+        let latest = (seen(both).await?, seen(one).await?);
+        let then = marks.get();
+        for (name, old, new, added) in [
+            ("both boards", then.0, latest.0, for_both),
+            ("one board", then.1, latest.1, for_one),
+        ] {
+            assert_eq!(new.0 - old.0, added, "{row}: {name}: listed notices");
+            assert_eq!(new.1 - old.1, added, "{row}: {name}: counted notices");
+            assert_eq!(new.2 - old.2, added, "{row}: {name}: unread total");
+        }
+        marks.set(latest);
+        Ok(())
+    };
     let create = async |board, title: &str, blockers: &[ItemId]| {
         let mut input = super::item_input(board, None, title, Position::Bottom, None, None)?;
         if !blockers.is_empty() {
@@ -235,14 +256,17 @@ async fn deps_cleared_notices(
         );
         bounded(async { Ok(created.await?.value.item.id) }).await
     };
-    let close = async |board, item| {
+    let done_status = async |board| {
         let statuses = store.get_board(board).await?.value.task_statuses;
-        let done = statuses
+        statuses
             .into_iter()
             .find(|status| status.category == StatusCategory::Done && status.role.is_none())
-            .ok_or_else(|| StoreError::Internal("fixture needs an ordinary done status".into()))?;
+            .map(|status| status.id)
+            .ok_or_else(|| StoreError::Internal("fixture needs an ordinary done status".into()))
+    };
+    let close = async |board, item| {
         let to = MoveTo {
-            status: done.id,
+            status: done_status(board).await?,
             position: Position::Bottom,
         };
         let target = Target::Item(ItemRef::Id(item), None);
@@ -252,22 +276,106 @@ async fn deps_cleared_notices(
     let far = create(other, "Remote blocker", &[]).await?;
     let near = create(board, "Local blocker", &[]).await?;
     create(board, "Blocked task", &[far, near]).await?;
+    mark().await?;
     close(other, far).await?;
+    expect("a second blocker open", 0, 0).await?;
     close(board, near).await?;
-    let partial = u64::from(!store.admin_grants_only());
-    let after = (seen(both).await?, seen(one).await?);
-    assert_eq!(after.0.0 - before.0.0, 1, "full access: listed notices");
-    assert_eq!(after.0.1 - before.0.1, 1, "full access: counted notices");
-    assert_eq!(
-        after.1.0 - before.1.0,
-        partial,
-        "partial access: listed notices"
+    expect("closed blockers", 1, partial).await?;
+
+    // The removed blocker was on the board without a grant.
+    let far = create(other, "Removed blocker", &[]).await?;
+    let near = create(board, "Closed blocker", &[]).await?;
+    close(board, near).await?;
+    let task = create(board, "Unlinked task", &[far, near]).await?;
+    let patch = ItemPatch {
+        remove_dependencies: vec![super::task_id(far)?],
+        ..ItemPatch::default()
+    };
+    mark().await?;
+    let target = Target::Item(ItemRef::Id(task), None);
+    let unlink = store.update_item(admin, task, patch, Precondition::default());
+    bounded(async { run(admin_id, "update_item", target, unlink).await.map(drop) }).await?;
+    expect("unlinked blocker", 1, partial).await?;
+
+    // The last open blocker moves from the board without a grant.
+    let far = create(other, "Moving blocker", &[]).await?;
+    create(board, "Moved task", &[far]).await?;
+    mark().await?;
+    let status = Some(StatusRef::Id(done_status(board).await?));
+    let target = Target::Move(ItemRef::Id(far), BoardRef::Id(board));
+    let moved = store.move_item_board(
+        admin,
+        far,
+        board,
+        status,
+        None,
+        None,
+        Precondition::default(),
+        u64::MAX,
     );
-    assert_eq!(
-        after.1.1 - before.1.1,
-        partial,
-        "partial access: counted notices"
-    );
+    bounded(async {
+        run(admin_id, "move_item_board", target, moved)
+            .await
+            .map(drop)
+    })
+    .await?;
+    expect("moved blocker", 1, partial).await?;
+
+    // The last open blocker on the board without a grant is deleted.
+    let far = create(other, "Deleted blocker", &[]).await?;
+    let near = create(board, "Kept blocker", &[]).await?;
+    close(board, near).await?;
+    create(board, "Orphaned task", &[far, near]).await?;
+    mark().await?;
+    let target = Target::Item(ItemRef::Id(far), None);
+    let delete = store.delete_item(admin, far, false, false, Precondition::default());
+    bounded(async { run(admin_id, "delete_item", target, delete).await.map(drop) }).await?;
+    expect("deleted blocker", 1, partial).await?;
+
+    // The blocker is the duplicate of a task, and its dependents repoint.
+    let far = create(other, "Duplicate blocker", &[]).await?;
+    let canonical = create(board, "Canonical task", &[]).await?;
+    close(board, canonical).await?;
+    create(board, "Repointed task", &[far]).await?;
+    mark().await?;
+    let target = Target::Relation(ItemRef::Id(far), ItemRef::Id(canonical));
+    let command = MarkDuplicate {
+        repoint_deps: true,
+        message: None,
+        precondition: Precondition::default(),
+    };
+    let marked = store.mark_duplicate(admin, far, canonical, command);
+    bounded(async {
+        run(admin_id, "mark_duplicate", target, marked)
+            .await
+            .map(drop)
+    })
+    .await?;
+    expect("repointed blocker", 1, partial).await?;
+
+    // The board that holds the last open blocker is deleted.
+    let local = WriteCtx {
+        actor: ActorRef::LocalAdminOnBehalfOf {
+            agent: admin
+                .actor
+                .as_agent()
+                .cloned()
+                .ok_or(StoreError::Unauthorized)?,
+        },
+        ..admin.clone()
+    };
+    let created = store.create_board(&local, super::board_input("deps-dropped", None)?);
+    let dropped = bounded(async { Ok(created.await?.value.board.id) }).await?;
+    for member in [admin_id, both] {
+        let join = store.add_member(&local, dropped, AgentLookup::Id(member), None);
+        bounded(async { join.await.map(drop) }).await?;
+    }
+    let far = create(dropped, "Dropped blocker", &[]).await?;
+    create(board, "Orphan of a board", &[far]).await?;
+    mark().await?;
+    let delete = store.delete_board(&local, dropped);
+    bounded(async { delete.await.map(drop) }).await?;
+    expect("deleted board", 1, partial).await?;
     Ok(())
 }
 

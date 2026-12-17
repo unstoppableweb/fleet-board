@@ -3,7 +3,7 @@ use std::{collections::BTreeMap, sync::Arc};
 
 use board_core::{
     AgentId, BoardId, Cursor, EventTag, InboxEvent, InboxEventBody, ItemId, Message, MessageId,
-    MessageKind, Seq, Settings, Timestamp, Topic,
+    MessageKind, Seq, Settings, TaskId, Timestamp, Topic,
 };
 use board_store::{InboxCounts, InboxFilter, InboxPage, MessageSent, SendMessage, StoreError};
 use rusqlite::{Connection, OptionalExtension, params, types::Value};
@@ -536,27 +536,21 @@ fn has_notice_board_access(m: &Mutation<'_>, board: BoardId, recipient: AgentId)
     Ok(!m.admin_grants_only || db::is_board_member(m.conn, board, recipient)?)
 }
 
-/// Checks the recipient for a grant on every board that holds a blocker of the task.
-fn has_blocker_board_access(m: &Mutation<'_>, task: ItemId, recipient: AgentId) -> Result<bool> {
+/// Checks the recipient for a grant on every board that holds, or held in this
+/// write, a blocker of the task.
+fn has_blocker_board_access(m: &Mutation<'_>, task: TaskId, recipient: AgentId) -> Result<bool> {
     if !m.admin_grants_only {
         return Ok(true);
     }
-    let mut statement = m
-        .conn
-        .prepare(
-            "SELECT DISTINCT i.board_id FROM task_deps d JOIN items i ON i.id=d.depends_on WHERE d.task=?",
-        )
-        .map_err(db::error)?;
-    let boards = statement
-        .query_map([task.to_string()], |row| row.get::<_, String>(0))
-        .map_err(db::error)?;
-    for board in boards {
-        let board: BoardId = board.map_err(db::error)?.parse().map_err(db::invalid)?;
-        if !has_notice_board_access(m, board, recipient)? {
-            return Ok(false);
-        }
+    let mut boards = db::blocker_boards(m.conn, task)?;
+    if let Some(earlier) = m.blocker_boards.get(&task) {
+        boards.extend(earlier);
     }
-    Ok(true)
+    let mut granted = true;
+    for board in boards {
+        granted &= has_notice_board_access(m, board, recipient)?;
+    }
+    Ok(granted)
 }
 
 pub(crate) fn admit_notification(
@@ -582,8 +576,8 @@ pub(crate) fn admit_notification(
         return Ok(());
     }
     if message.topic == Some(Topic::DepsCleared)
-        && let Some(item) = message.reference.as_ref().and_then(|r| r.item)
-        && !has_blocker_board_access(m, item, agent)?
+        && let Some(ItemId::Task(task)) = message.reference.as_ref().and_then(|r| r.item)
+        && !has_blocker_board_access(m, task, agent)?
     {
         return Ok(());
     }
@@ -743,6 +737,7 @@ pub(crate) fn prune(
         checkpoint: false,
         revoked_agents: Vec::new(),
         deleted_board_grants: Vec::new(),
+        blocker_boards: BTreeMap::new(),
     };
     loop {
         let mut statement = conn
