@@ -2224,6 +2224,7 @@ pub async fn member_history_dependency_counts_contract(store: Arc<dyn Store>) ->
         actor: ActorRef::LocalAdmin,
         ..owner.clone()
     };
+    let scan_start = store.head().await?;
     store.set_admin_grants_only(true);
     let moved = async {
         let none = Precondition::default();
@@ -2323,5 +2324,51 @@ pub async fn member_history_dependency_counts_contract(store: Arc<dyn Store>) ->
         });
         assert!(counted, "{local:?}");
     }
+    let mut scan = crate::EventFilter {
+        boards: vec![dependent_board.board.id],
+        ..crate::EventFilter::default()
+    };
+    let counted_cards = |events: &[Arc<board_core::Event>]| -> Result<(bool, bool), StoreError> {
+        let mut recount = false;
+        let mut counted = false;
+        for event in events {
+            recount |= event.body.is_dependency_recount();
+            let wire = serde_json::to_value(&event.body)
+                .map_err(|error| StoreError::Internal(error.to_string()))?;
+            counted |= wire["data"]["item"].get("dep_count").is_some()
+                || wire["data"]["item"].get("open_deps").is_some();
+        }
+        Ok((recount, counted))
+    };
+    // A backend without member event scans reports the read as unavailable.
+    scan.member = Some(member);
+    let scanned = tokio::time::timeout(
+        std::time::Duration::from_secs(12),
+        store.events_after_page(&scan_start, &scan, 100),
+    )
+    .await
+    .map_err(|_| StoreError::Internal("member event scan timed out".into()))?;
+    match scanned {
+        Err(StoreError::Unavailable(_)) => return Ok(()),
+        scanned => {
+            let (recount, counted) = counted_cards(&scanned?.events)?;
+            assert!(
+                recount && !counted,
+                "member scan recount {recount} counts {counted}"
+            );
+        }
+    }
+    scan.member = None;
+    let local = tokio::time::timeout(
+        std::time::Duration::from_secs(12),
+        store.events_after(&scan_start, &scan, 100),
+    )
+    .await
+    .map_err(|_| StoreError::Internal("event scan timed out".into()))??;
+    let (recount, counted) = counted_cards(&local)?;
+    assert!(
+        recount && counted,
+        "scan recount {recount} counts {counted}"
+    );
     Ok(())
 }

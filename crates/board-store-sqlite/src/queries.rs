@@ -1397,6 +1397,11 @@ pub(crate) fn events(
     .map(|(seq, tag)| Cursor { seq, tag, ..cursor });
     if filter.member.is_none() {
         attachments::hydrate_comment_events(conn, &mut events, None)?;
+    } else {
+        // A member sees no dependency count on an event card.
+        for event in &mut events {
+            event.body.clear_dependency_counts();
+        }
     }
     Ok(EventScan {
         events: events.into_iter().map(Arc::new).collect(),
