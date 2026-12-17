@@ -373,6 +373,10 @@ chunk would render unstyled. Only lint-clean rules move between stylesheets
 script and the entry stylesheet: nothing is preloaded, and the lazy chunks
 are never preloaded.
 
+The task panel loads `attachments.css` for the file list, chips and Attach button.
+Only `AttachmentPreview.tsx` imports `attachment-preview.css`. The scrim,
+dialog and viewer styles load when the first preview opens.
+
 Figures (`scripts/build-ui.sh`, Node's zlib at level 9, main after the
 board settings gate fixes, plus the primitives kit): first
 load **66,543 B** (entry 56,270 B + CSS 10,273 B), 15,377 B under the
