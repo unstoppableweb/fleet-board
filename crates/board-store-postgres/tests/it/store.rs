@@ -117,13 +117,17 @@ mod items {
         due_move_board_contract, duplicate_permission_and_races_contract,
         estimate_move_board_contract, move_board_duplicate_cards_contract,
         move_board_member_limit_contract, move_board_permissions_contract,
-        move_board_status_associations_contract, related_items_contract, wait_identity_contract,
+        move_board_status_associations_contract, multi_wait_contract, related_items_contract, wait_identity_contract,
         wait_lookup_ignores_custom_field_contract, wait_reactivate_concurrency_contract,
         wait_reactivate_duplicate_active_contract, wait_reactivate_stored_text_contract,
         // Dependencies and claim-next order.
         claim_next_dependencies_contract, claim_next_ordering_contract, dependencies_contract,
         dependency_cycle_race_contract, cross_board_dependency_recount_contract,
-        // `duplicate_repoint_large_closure_contract` is not listed for this backend.
+        member_history_dependency_counts_contract,
+        hosted_dependent_capacity_contract, duplicate_repoint_large_closure_contract,
+        // The slices of these contracts that need no inbox, `find_items` or item delete.
+        dependency_counter_transitions_contract, duplicate_dependency_repoint_without_inbox_contract,
+        owner_activity_list_contract,
         // Label deletes and status changes and deletes with items.
         duplicate_status_role_contract, item_change_values_contract, labels_contract,
         status_category_completion_contract, status_delete_rank_contract,
@@ -1730,12 +1734,12 @@ mod comments {
 /// every board that a write changes, keyed replay while those grants hold,
 /// hosted reads and event scope across boards, and writes from two pools.
 mod graph {
-    use std::{error::Error, sync::Arc};
+    use std::{error::Error, future::Future, sync::Arc, time::Duration};
 
     use board_core::{
         ActivityScope, AgentLookup, AnswerWait, BoardId, BoardRef, CommentKind, ConflictReason,
         Event, EventBody, EventKind, ItemId, ItemRef, PageRequest, SetWaiting, WaitState,
-        input::{MarkDuplicate, Precondition},
+        input::{ItemPatch, MarkDuplicate, Precondition},
     };
     use board_store::{
         Store, StoreError, WriteCtx,
@@ -1751,14 +1755,14 @@ mod graph {
     };
     use crate::harness::TestResult;
 
-    type Res<T> = Result<T, Box<dyn Error>>;
+    pub(super) type Res<T> = Result<T, Box<dyn Error>>;
 
-    async fn board(store: &Arc<dyn Store>, ctx: &WriteCtx, slug: &str) -> Res<BoardId> {
+    pub(super) async fn board(store: &Arc<dyn Store>, ctx: &WriteCtx, slug: &str) -> Res<BoardId> {
         let new = input(json!({ "slug": slug, "name": slug }))?;
         Ok(store.create_board(ctx, new).await?.value.board.id)
     }
 
-    async fn task(
+    pub(super) async fn task(
         store: &Arc<dyn Store>,
         ctx: &WriteCtx,
         board: BoardId,
@@ -1780,7 +1784,7 @@ mod graph {
         if_owner: None,
     };
 
-    fn mark() -> MarkDuplicate {
+    pub(super) fn mark() -> MarkDuplicate {
         MarkDuplicate {
             repoint_deps: false,
             message: None,
@@ -1831,6 +1835,13 @@ mod graph {
             let ask = keyed(&editor, "hg-wait", "set_waiting", 1)?;
             let set = run(eid, "set_waiting", at(a1), store.set_waiting(&ask, a1, wait()?, NONE)).await?;
             let wait_id = set.value.wait_id.ok_or("wait id")?;
+            let head = store.head().await?;
+            let requests = [
+                run(eid, "set_waiting", at(a1), store.set_waiting_with_replace(&editor, a1, wait()?, None, NONE)).await,
+                run(tid, "clear_waiting", at(a1), store.clear_waiting_with_options(&target, a1, board_store::ClearWaiting::default(), NONE)).await,
+            ];
+            assert_eq!(requests.map(|result| matches!(result, Err(StoreError::Unavailable(_)))), [true, true], "multi-wait method support");
+            assert_eq!(store.head().await?, head);
             assert!(run(eid, "set_waiting", at(a1), store.set_waiting(&ask, a1, wait()?, NONE)).await?.replayed);
             let read = store.get_wait_for_member(&ItemRef::Id(a1), None, eid).await?.wait.ok_or("wait")?;
             assert!(read.state == WaitState::Active && read.wait_id == wait_id, "{read:?}");
@@ -1881,6 +1892,351 @@ mod graph {
             store.set_admin_grants_only(false);
             Ok::<_, Box<dyn Error>>(())
         })
+    }
+
+    /// A hosted dependency write checks the board of the other endpoint, for
+    /// an add, a removal and a create; a refusal is a missing item and
+    /// changes no version and no event.
+    #[test]
+    #[rustfmt::skip]
+    fn hosted_dependencies_check_endpoint_boards() -> TestResult {
+        let workspace = workspace()?;
+        let store = conformance_store(&workspace.runtime_config(), &workspace.schema, None)?;
+        runtime()?.block_on(async {
+            let (owner, editor) = (agent(&store, "hd-owner", 141).await?, agent(&store, "hd-editor", 142).await?);
+            let eid = id(&editor)?;
+            let (a, c) = (board(&store, &owner, "hd-a").await?, board(&store, &owner, "hd-c").await?);
+            store.add_member(&owner, a, AgentLookup::Id(eid), None).await?;
+            let (mine, near, far) = (task(&store, &owner, a, "mine").await?, task(&store, &owner, a, "near").await?, task(&store, &owner, c, "far").await?);
+            let patch = |field: &str, item: ItemId| input::<ItemPatch>(json!({ (field): [item] }));
+            store.update_item(&owner, mine, patch("add_dependencies", far)?, NONE).await?;
+            let versions = || async { let mut v = Vec::new(); for i in [mine, near, far] { v.push(store.get_item(i).await?.value.card.version); } Ok::<_, StoreError>(v) };
+            let (before, head) = (versions().await?, store.head().await?);
+            store.set_admin_grants_only(true);
+            let add = run(eid, "update_item", at(near), store.update_item(&editor, near, patch("add_dependencies", far)?, NONE)).await;
+            let remove = run(eid, "update_item", at(mine), store.update_item(&editor, mine, patch("remove_dependencies", far)?, NONE)).await;
+            let new = input(json!({ "board": a, "kind": "task", "title": "new", "creator_level": "none", "dependencies": [far] }))?;
+            let create = run(eid, "create_item", Target::Board(BoardRef::Id(a)), store.create_item(&editor, new, None)).await.map(drop);
+            assert!(missing(&add, "item") && missing(&remove, "item") && missing(&create, "item"), "{add:?} {remove:?} {create:?}");
+            assert_eq!((versions().await?, store.head().await?), (before.clone(), head));
+            // The dependency check comes before any other write: an unknown label
+            // does not change the refusal.
+            let bad = input::<ItemPatch>(json!({ "add_dependencies": [far], "add_labels": ["no-such-label"] }))?;
+            let add = run(eid, "update_item", at(near), store.update_item(&editor, near, bad, NONE)).await;
+            let new = input(json!({ "board": a, "kind": "task", "title": "new", "creator_level": "none", "dependencies": [far], "labels": ["no-such-label"] }))?;
+            let create = run(eid, "create_item", Target::Board(BoardRef::Id(a)), store.create_item(&editor, new, None)).await.map(drop);
+            assert!(missing(&add, "item") && missing(&create, "item"), "{add:?} {create:?}");
+            assert_eq!((versions().await?, store.head().await?), (before, head));
+            run(eid, "update_item", at(mine), store.update_item(&editor, mine, patch("add_dependencies", near)?, NONE)).await?;
+            store.set_admin_grants_only(false);
+            assert_eq!(store.get_item(mine).await?.value.dependencies.len(), 2);
+            Ok::<_, Box<dyn Error>>(())
+        })
+    }
+
+    async fn bounded<T>(future: impl Future<Output = T>) -> Res<T> {
+        Ok(tokio::time::timeout(Duration::from_secs(12), future).await?)
+    }
+
+    /// A keyed hosted `update_item` that adds the dependency `end`; whether
+    /// it replayed.
+    async fn add_dependency(
+        store: &Arc<dyn Store>,
+        ctx: &WriteCtx,
+        tag: &str,
+        (item, end): (ItemId, ItemId),
+    ) -> Res<Result<bool, StoreError>> {
+        let ctx = keyed(ctx, tag, "update_item", 7)?;
+        let patch = input::<ItemPatch>(json!({ "add_dependencies": [end] }))?;
+        let run = run(
+            id(&ctx)?,
+            "update_item",
+            at(item),
+            store.update_item(&ctx, item, patch, NONE),
+        );
+        Ok(bounded(run).await?.map(|done| done.replayed))
+    }
+
+    /// A keyed hosted `create_item` on `board` with the dependency `end`.
+    async fn create_dependent(
+        store: &Arc<dyn Store>,
+        ctx: &WriteCtx,
+        tag: &str,
+        (board, end): (BoardId, ItemId),
+    ) -> Res<Result<bool, StoreError>> {
+        let ctx = keyed(ctx, tag, "create_item", 8)?;
+        let new = input(
+            json!({ "board": board, "kind": "task", "title": tag, "creator_level": "none", "dependencies": [end] }),
+        )?;
+        let target = Target::Board(BoardRef::Id(board));
+        let run = run(
+            id(&ctx)?,
+            "create_item",
+            target,
+            store.create_item(&ctx, new, None),
+        );
+        Ok(bounded(run).await?.map(|done| done.replayed))
+    }
+
+    /// A refused keyed hosted dependency request attempts no write: a trigger
+    /// that refuses an insert or a delete on the idempotency table never
+    /// fires, no row of the keys exists, and a missing write lock row is not
+    /// added.
+    #[test]
+    #[rustfmt::skip]
+    fn refused_dependency_request_attempts_no_write() -> TestResult {
+        let workspace = workspace()?;
+        let store = conformance_store(&workspace.runtime_config(), &workspace.schema, None)?;
+        let runtime = runtime()?;
+        let (editor, a, mine, far) = runtime.block_on(async {
+            let (owner, editor) = (agent(&store, "nw-owner", 151).await?, agent(&store, "nw-editor", 152).await?);
+            let (a, c) = (board(&store, &owner, "nw-a").await?, board(&store, &owner, "nw-c").await?);
+            store.add_member(&owner, a, AgentLookup::Id(id(&editor)?), None).await?;
+            let (mine, far) = (task(&store, &owner, a, "mine").await?, task(&store, &owner, c, "far").await?);
+            Ok::<_, Box<dyn Error>>((editor, a, mine, far))
+        })?;
+        let (who, schema, mut admin) = (id(&editor)?, workspace.schema.clone(), workspace.admin()?);
+        admin.batch_execute(&format!(
+            "INSERT INTO {schema}.idempotency(agent,key,method,fingerprint,result,cursor,created_at) VALUES('{who}','expired','m','f','{{}}','c',0); \
+             CREATE FUNCTION {schema}.refuse_write() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'write attempted'; END $$; \
+             CREATE TRIGGER refuse BEFORE INSERT OR DELETE ON {schema}.idempotency FOR EACH ROW EXECUTE FUNCTION {schema}.refuse_write()"
+        ))?;
+        let refused = runtime.block_on(async {
+            store.set_admin_grants_only(true);
+            let refused = [add_dependency(&store, &editor, "nw-up", (mine, far)).await?, create_dependent(&store, &editor, "nw-new", (a, far)).await?];
+            store.set_admin_grants_only(false);
+            Ok::<_, Box<dyn Error>>(refused)
+        })?;
+        assert!(refused.iter().all(|r| missing(r, "item")), "{refused:?}");
+        let keyed: i64 = admin.query_one(&format!("SELECT count(*) FROM {schema}.idempotency WHERE key IN ('nw-up','nw-new')"), &[])?.get(0);
+        assert_eq!(keyed, 0);
+        admin.batch_execute(&format!("DROP TRIGGER refuse ON {schema}.idempotency; DELETE FROM {schema}.settings WHERE key='postgres_write_lock'"))?;
+        let rename = || input::<ItemPatch>(json!({ "title": "renamed" }));
+        let write = runtime.block_on(bounded(store.update_item(&editor, mine, rename()?, NONE)))?;
+        assert!(matches!(&write, Err(StoreError::Internal(text)) if text.contains("write lock row missing")), "{write:?}");
+        let rows: i64 = admin.query_one(&format!("SELECT count(*) FROM {schema}.settings WHERE key='postgres_write_lock'"), &[])?.get(0);
+        assert_eq!(rows, 0);
+        Ok(())
+    }
+
+    /// A keyed hosted dependency write keeps its endpoint in the proof: the
+    /// replay holds while the caller holds the endpoint, and is a missing
+    /// item after the caller leaves the endpoint's board or the endpoint
+    /// moves to a board that the caller does not hold.
+    #[test]
+    #[rustfmt::skip]
+    fn keyed_dependency_replay_keeps_the_endpoint() -> TestResult {
+        let workspace = workspace()?;
+        let store = conformance_store(&workspace.runtime_config(), &workspace.schema, None)?;
+        runtime()?.block_on(async {
+            let (owner, editor) = (agent(&store, "kr-owner", 161).await?, agent(&store, "kr-editor", 162).await?);
+            let eid = id(&editor)?;
+            let (a, e, c, d) = (board(&store, &owner, "kr-a").await?, board(&store, &owner, "kr-e").await?, board(&store, &owner, "kr-c").await?, board(&store, &owner, "kr-d").await?);
+            for board in [a, e, c] {
+                store.add_member(&owner, board, AgentLookup::Id(eid), None).await?;
+            }
+            let (mine, left, moved) = (task(&store, &owner, a, "mine").await?, task(&store, &owner, e, "left").await?, task(&store, &owner, c, "moved").await?);
+            let local = WriteCtx { actor: board_core::ActorRef::LocalAdmin, ..owner.clone() };
+            store.set_admin_grants_only(true);
+            let ends = [("left", left), ("moved", moved)];
+            for (name, end) in ends {
+                let first = [add_dependency(&store, &editor, &format!("kr-up-{name}"), (mine, end)).await?, create_dependent(&store, &editor, &format!("kr-new-{name}"), (a, end)).await?];
+                assert!(matches!(first, [Ok(false), Ok(false)]), "{first:?}");
+                let again = [add_dependency(&store, &editor, &format!("kr-up-{name}"), (mine, end)).await?, create_dependent(&store, &editor, &format!("kr-new-{name}"), (a, end)).await?];
+                assert!(matches!(again, [Ok(true), Ok(true)]), "{again:?}");
+            }
+            store.remove_member(&local, e, AgentLookup::Id(eid), false).await?;
+            store.move_item_board(&local, moved, d, None, None, None, NONE, u64::MAX).await?;
+            for (name, end) in ends {
+                let refused = [add_dependency(&store, &editor, &format!("kr-up-{name}"), (mine, end)).await?, create_dependent(&store, &editor, &format!("kr-new-{name}"), (a, end)).await?];
+                assert!(refused.iter().all(|r| missing(r, "item")), "{name}: {refused:?}");
+            }
+            store.set_admin_grants_only(false);
+            Ok::<_, Box<dyn Error>>(())
+        })
+    }
+
+    /// An owner, and an editor that holds every board, with one task of the
+    /// owner on each of `count` boards.
+    async fn world(
+        store: &Arc<dyn Store>,
+        (tag, byte): (&str, u8),
+        count: usize,
+    ) -> Res<(WriteCtx, WriteCtx, Vec<BoardId>, Vec<ItemId>)> {
+        let owner = agent(store, &format!("{tag}-owner"), byte).await?;
+        let editor = agent(store, &format!("{tag}-editor"), byte + 1).await?;
+        let (mut boards, mut tasks) = (Vec::new(), Vec::new());
+        for n in 0..count {
+            let board = board(store, &owner, &format!("{tag}-{n}")).await?;
+            store
+                .add_member(&owner, board, AgentLookup::Id(id(&editor)?), None)
+                .await?;
+            tasks.push(task(store, &owner, board, &format!("t{n}")).await?);
+            boards.push(board);
+        }
+        Ok((owner, editor, boards, tasks))
+    }
+
+    fn rows(admin: &mut postgres::Client, schema: &str, filter: &str) -> Res<i64> {
+        Ok(admin
+            .query_one(
+                &format!("SELECT count(*) FROM {schema}.idempotency WHERE {filter}"),
+                &[],
+            )?
+            .get(0))
+    }
+
+    /// A keyed result that was stored with a proof that has no `ends` field
+    /// loads and replays.
+    #[test]
+    #[rustfmt::skip]
+    fn keyed_replay_loads_a_proof_without_ends() -> TestResult {
+        let workspace = workspace()?;
+        let store = conformance_store(&workspace.runtime_config(), &workspace.schema, None)?;
+        let (runtime, schema, mut admin) = (runtime()?, workspace.schema.clone(), workspace.admin()?);
+        let (editor, mine, end) = runtime.block_on(async {
+            let (_, editor, _, tasks) = world(&store, ("op", 181), 2).await?;
+            store.set_admin_grants_only(true);
+            let first = add_dependency(&store, &editor, "op-up", (tasks[0], tasks[1])).await?;
+            assert!(matches!(first, Ok(false)), "{first:?}");
+            store.set_admin_grants_only(false);
+            Ok::<_, Box<dyn Error>>((editor, tasks[0], tasks[1]))
+        })?;
+        let has_ends = |admin: &mut postgres::Client| -> Res<bool> {
+            Ok(admin.query_one(&format!("SELECT (substr(result,8)::jsonb->'hosted_scope') ? 'ends' FROM {schema}.idempotency WHERE key='op-up'"), &[])?.get(0))
+        };
+        assert!(has_ends(&mut admin)?);
+        admin.batch_execute(&format!("UPDATE {schema}.idempotency SET result='hosted:' || ((substr(result,8)::jsonb) #- '{{hosted_scope,ends}}')::text WHERE key='op-up'"))?;
+        assert!(!has_ends(&mut admin)?);
+        runtime.block_on(async {
+            store.set_admin_grants_only(true);
+            let again = add_dependency(&store, &editor, "op-up", (mine, end)).await?;
+            store.set_admin_grants_only(false);
+            assert!(matches!(again, Ok(true)), "{again:?}");
+            Ok::<_, Box<dyn Error>>(())
+        })
+    }
+
+    /// Two keyed hosted writes with the same key and request, from two pools
+    /// at the same time: one runs and the other replays, and the edge is
+    /// added one time.
+    #[test]
+    #[rustfmt::skip]
+    fn same_key_writers_run_once() -> TestResult {
+        let workspace = workspace()?;
+        let config = workspace.runtime_config();
+        let left = conformance_store(&config, &workspace.schema, None)?;
+        let right = conformance_store(&config, &workspace.schema, Some(left.store_id()))?;
+        runtime()?.block_on(async {
+            let (_, editor, _, tasks) = world(&left, ("sk", 191), 4).await?;
+            left.set_admin_grants_only(true);
+            right.set_admin_grants_only(true);
+            for (round, end) in tasks[1..].iter().enumerate() {
+                let key = format!("sk-up-{round}");
+                let (one, two) = bounded(async { tokio::join!(add_dependency(&left, &editor, &key, (tasks[0], *end)), add_dependency(&right, &editor, &key, (tasks[0], *end))) }).await?;
+                let mut flags = [one?, two?].into_iter().collect::<Result<Vec<_>, _>>()?;
+                flags.sort_unstable();
+                assert_eq!(flags, [false, true], "round {round}");
+                assert_eq!(left.get_item(tasks[0]).await?.value.dependencies.len(), round + 1);
+            }
+            Ok::<_, Box<dyn Error>>(())
+        })
+    }
+
+    /// A keyed hosted write that removes an edge and then fails on a cycle
+    /// leaves no change: no version, no event, no idempotency row.
+    #[test]
+    #[rustfmt::skip]
+    fn refused_keyed_write_after_a_change_leaves_no_trace() -> TestResult {
+        let workspace = workspace()?;
+        let store = conformance_store(&workspace.runtime_config(), &workspace.schema, None)?;
+        let (runtime, schema, mut admin) = (runtime()?, workspace.schema.clone(), workspace.admin()?);
+        let (editor, tasks, before) = runtime.block_on(async {
+            let (owner, editor, _, tasks) = world(&store, ("rb", 201), 3).await?;
+            let (mine, held, closer) = (tasks[0], tasks[1], tasks[2]);
+            let add = |item: ItemId| input::<ItemPatch>(json!({ "add_dependencies": [item] }));
+            store.update_item(&owner, mine, add(held)?, NONE).await?;
+            store.update_item(&owner, closer, add(mine)?, NONE).await?;
+            let mut versions = Vec::new();
+            for item in &tasks { versions.push(store.get_item(*item).await?.value.card.version); }
+            Ok::<_, Box<dyn Error>>((editor, tasks.clone(), (versions, store.head().await?)))
+        })?;
+        let total = rows(&mut admin, &schema, "true")?;
+        let refused = runtime.block_on(async {
+            store.set_admin_grants_only(true);
+            let ctx = keyed(&editor, "rb-up", "update_item", 7)?;
+            let patch = input::<ItemPatch>(json!({ "remove_dependencies": [tasks[1]], "add_dependencies": [tasks[2]] }))?;
+            let refused = bounded(run(id(&editor)?, "update_item", at(tasks[0]), store.update_item(&ctx, tasks[0], patch, NONE))).await?;
+            store.set_admin_grants_only(false);
+            let mut versions = Vec::new();
+            for item in &tasks { versions.push(store.get_item(*item).await?.value.card.version); }
+            assert_eq!(store.get_item(tasks[0]).await?.value.dependencies.len(), 1);
+            Ok::<_, Box<dyn Error>>((refused.map(drop), (versions, store.head().await?)))
+        })?;
+        assert!(matches!(&refused.0, Err(StoreError::Conflict(ConflictReason::DependencyCycle { .. }))), "{:?}", refused.0);
+        assert_eq!(refused.1, before);
+        assert_eq!((rows(&mut admin, &schema, "true")?, rows(&mut admin, &schema, "key='rb-up'")?), (total, 0));
+        Ok(())
+    }
+
+    /// A keyed dependency replay checks the board that the proof recorded for
+    /// the endpoint, also when the endpoint moved to a board that the caller
+    /// holds.
+    #[test]
+    #[rustfmt::skip]
+    fn replay_checks_the_recorded_board_of_an_endpoint() -> TestResult {
+        let workspace = workspace()?;
+        let store = conformance_store(&workspace.runtime_config(), &workspace.schema, None)?;
+        runtime()?.block_on(async {
+            let (owner, editor, boards, tasks) = world(&store, ("rd", 211), 3).await?;
+            let (mine, end) = (tasks[0], tasks[1]);
+            let local = WriteCtx { actor: board_core::ActorRef::LocalAdmin, ..owner.clone() };
+            store.set_admin_grants_only(true);
+            let both = || async { Ok::<_, Box<dyn Error>>([add_dependency(&store, &editor, "rd-up", (mine, end)).await?, create_dependent(&store, &editor, "rd-new", (boards[0], end)).await?]) };
+            let first = both().await?;
+            assert!(matches!(first, [Ok(false), Ok(false)]), "{first:?}");
+            store.move_item_board(&local, end, boards[2], None, None, None, NONE, u64::MAX).await?;
+            let moved = both().await?;
+            assert!(matches!(moved, [Ok(true), Ok(true)]), "{moved:?}");
+            store.remove_member(&local, boards[1], AgentLookup::Id(id(&editor)?), false).await?;
+            let refused = both().await?;
+            assert!(refused.iter().all(|r| missing(r, "item")), "{refused:?}");
+            store.set_admin_grants_only(false);
+            Ok::<_, Box<dyn Error>>(())
+        })
+    }
+
+    /// An expired idempotency row with the same agent, key and method does
+    /// not replay: a plain and a hosted keyed write run fresh and replace it.
+    #[test]
+    #[rustfmt::skip]
+    fn expired_key_runs_fresh_and_is_replaced() -> TestResult {
+        let workspace = workspace()?;
+        let store = conformance_store(&workspace.runtime_config(), &workspace.schema, None)?;
+        let (runtime, schema, mut admin) = (runtime()?, workspace.schema.clone(), workspace.admin()?);
+        let (editor, tasks) = runtime.block_on(async {
+            let (_, editor, _, tasks) = world(&store, ("ex", 221), 2).await?;
+            Ok::<_, Box<dyn Error>>((editor, tasks))
+        })?;
+        let who = id(&editor)?;
+        admin.batch_execute(&format!(
+            "INSERT INTO {schema}.idempotency(agent,key,method,fingerprint,result,cursor,created_at) \
+             VALUES('{who}','ex-plain','update_item','f','{{}}','c',0), ('{who}','ex-host','update_item','f','{{}}','c',0)"
+        ))?;
+        runtime.block_on(async {
+            let ctx = keyed(&editor, "ex-plain", "update_item", 7)?;
+            let rename = input::<ItemPatch>(json!({ "title": "renamed" }))?;
+            let plain = bounded(store.update_item(&ctx, tasks[0], rename, NONE)).await?;
+            assert!(matches!(&plain, Ok(done) if !done.replayed), "{:?}", plain.map(drop));
+            store.set_admin_grants_only(true);
+            let hosted = add_dependency(&store, &editor, "ex-host", (tasks[0], tasks[1])).await?;
+            store.set_admin_grants_only(false);
+            assert!(matches!(hosted, Ok(false)), "{hosted:?}");
+            Ok::<_, Box<dyn Error>>(())
+        })?;
+        let row = admin.query_one(&format!("SELECT count(*), min(created_at) FROM {schema}.idempotency WHERE key IN ('ex-plain','ex-host')"), &[])?;
+        assert_eq!((row.get::<_, i64>(0), row.get::<_, Option<i64>>(1).is_some_and(|at| at > 0)), (2, true));
+        Ok(())
     }
 
     /// Cross-board moves keep both board grants in their proof, and hosted
@@ -2011,7 +2367,7 @@ mod graph {
                 store.mark_duplicate(&owner, dup, of, mark()).await?;
                 if [d1, d3].contains(&dup) {
                     store.set_waiting(&owner, dup, asked.clone(), NONE).await?;
-                    store.clear_waiting(&owner, dup, None, NONE).await?;
+                    store.clear_waiting(&editor, dup, None, NONE).await?;
                 }
             }
             let keyed_task = |board, title: &str| input::<board_core::input::NewItem>(json!({ "board": board, "kind": "task", "title": title, "key": "r1-key", "creator_level": "none" }));
@@ -2021,7 +2377,7 @@ mod graph {
             let (parent, waited) = (task(&store, &owner, a, "parent").await?, task(&store, &owner, a, "waited").await?);
             let child = store.create_item(&editor, input(json!({ "board": a, "kind": "task", "title": "child", "parent": parent, "creator_level": "none" }))?, None).await?.value.item.id;
             store.set_waiting(&owner, waited, input(json!({ "agent": eid, "question": "q" }))?, NONE).await?;
-            store.clear_waiting(&owner, waited, None, NONE).await?;
+            store.clear_waiting(&editor, waited, None, NONE).await?;
             store.move_item_board(&owner, waited, b, None, None, None, NONE, u64::MAX).await?;
             let local = WriteCtx { actor: board_core::ActorRef::LocalAdmin, ..owner.clone() };
             let backlog = status(&store.list_statuses(a, board_core::ItemKind::Task).await?.value, "Backlog")?;
@@ -2505,5 +2861,262 @@ mod graph {
             assert!(![blocker.to_string(), s.to_string(), t.to_string()].iter().any(|id| text.contains(id)), "{text}");
             Ok::<_, Box<dyn Error>>(())
         })
+    }
+}
+
+/// The statements that the store runs, as the test hooks record them.
+mod statements {
+    use std::{future::Future, sync::Arc, time::Duration};
+
+    use board_core::{
+        ItemId, PageRequest, RepointReason, Timestamp,
+        input::{MarkDuplicate, Precondition, SetOwner},
+    };
+    use board_store::{Store, WriteCtx};
+    use board_store_postgres::store_tests::{Capture, capturing_store};
+    use serde_json::json;
+
+    use super::{
+        fixtures::{agent, input},
+        graph::{Res, board, mark, task},
+        items::{runtime, workspace},
+    };
+    use crate::harness::TestResult;
+
+    /// Runs `case` under a limit, so that a failing case never hangs.
+    async fn within<T>(case: impl Future<Output = Res<T>>) -> Res<T> {
+        let limit = Duration::from_secs(12);
+        tokio::time::timeout(limit, case)
+            .await
+            .map_err(|_| Box::<dyn std::error::Error>::from("the case took over 12 s"))?
+    }
+
+    /// The first page and the continuation of the activity list order by the
+    /// expressions and the null order of the `items_board_kind_activity`
+    /// index, and the pages hold the owned task first, then the unowned tasks
+    /// in id order, with a page boundary between two unowned tasks.
+    #[test]
+    fn activity_statements_use_the_index_order() -> TestResult {
+        let workspace = workspace()?;
+        let (store, capture) = capturing_store(&workspace.runtime_config(), &workspace.schema)?;
+        let (pages, statements) = runtime()?.block_on(within(async {
+            let ctx = agent(&store, "activity-order", 81).await?;
+            let board = board(&store, &ctx, "activity-order").await?;
+            let mut unowned = Vec::new();
+            for n in 0..5 {
+                unowned.push(task(&store, &ctx, board, &format!("unowned {n}")).await?);
+            }
+            let owned = task(&store, &ctx, board, "owned").await?;
+            let at = WriteCtx {
+                now: Timestamp(5),
+                ..ctx.clone()
+            };
+            let owner = SetOwner {
+                owner: ctx.actor.id(),
+                ..SetOwner::default()
+            };
+            store
+                .set_owner(&at, owned, owner, Precondition::default())
+                .await?;
+            let query: board_core::ItemQuery =
+                input(json!({ "board": board, "kind": "task", "sort": "activity" }))?;
+            let recording = capture.start(".items items");
+            let (mut pages, mut after) = (Vec::new(), None);
+            loop {
+                let request = PageRequest { limit: 2, after };
+                let page = store.list_items(query.clone(), request).await?;
+                pages.push(page.items.iter().map(|card| card.id).collect::<Vec<_>>());
+                after = page.next;
+                if after.is_none() || pages.len() > 6 {
+                    break;
+                }
+            }
+            unowned.sort_by_key(ToString::to_string);
+            let expected = [
+                vec![owned, unowned[0]],
+                unowned[1..3].to_vec(),
+                unowned[3..].to_vec(),
+            ];
+            Ok(((pages, expected, after), recording.take()?))
+        }))?;
+        assert_eq!(pages.0, pages.1, "pages of two, and no token on the last");
+        assert!(pages.2.is_none());
+        let order = "ORDER BY (items.owner_active_at IS NULL) NULLS FIRST,\
+            COALESCE(items.owner_active_at,9223372036854775807) NULLS FIRST,items.id";
+        let lists: Vec<_> = statements
+            .iter()
+            .filter(|s| s.contains(".items items"))
+            .collect();
+        assert_eq!(lists.len(), 3, "{statements:?}");
+        assert!(lists.iter().all(|s| s.contains(order)), "{lists:?}");
+        assert!(lists[1..].iter().all(|s| s.contains(")>($")), "{lists:?}");
+        Ok(())
+    }
+
+    async fn depending_on(
+        (store, ctx, board): (&std::sync::Arc<dyn Store>, &WriteCtx, board_core::BoardId),
+        title: &str,
+        dependencies: &[ItemId],
+    ) -> Res<ItemId> {
+        let new = input(json!({
+            "board": board, "kind": "task", "title": title, "creator_level": "none",
+            "dependencies": dependencies,
+        }))?;
+        Ok(store.create_item(ctx, new, None).await?.value.item.id)
+    }
+
+    /// A repoint of 64 dependents asks for the canonical's closure with one
+    /// statement, not one for each dependent. The dependent that is in the
+    /// closure stays on the duplicate.
+    #[test]
+    fn duplicate_repoint_reads_the_closure_in_one_statement() -> TestResult {
+        let workspace = workspace()?;
+        let (store, capture) = capturing_store(&workspace.runtime_config(), &workspace.schema)?;
+        let (marked, leaf, statements) = runtime()?.block_on(within(async {
+            let ctx = agent(&store, "repoint-count", 82).await?;
+            let at = (&store, &ctx, board(&store, &ctx, "repoint-count").await?);
+            let mut leaves = Vec::new();
+            for n in 0..64 {
+                leaves.push(depending_on(at, &format!("leaf {n}"), &[]).await?);
+            }
+            let mut middles = Vec::new();
+            for group in leaves.chunks(8) {
+                middles.push(depending_on(at, "middle", group).await?);
+            }
+            let canonical = depending_on(at, "canonical", &middles).await?;
+            let duplicate = depending_on(at, "duplicate", &[]).await?;
+            for n in 0..63 {
+                depending_on(at, &format!("dependent {n}"), &[duplicate]).await?;
+            }
+            // This leaf of the closure depends on the duplicate too.
+            let patch = input(json!({ "add_dependencies": [duplicate] }))?;
+            store
+                .update_item(&ctx, leaves[63], patch, Precondition::default())
+                .await?;
+            let recording = capture.start("WITH RECURSIVE reachable");
+            let options = MarkDuplicate {
+                repoint_deps: true,
+                ..mark()
+            };
+            let marked = store
+                .mark_duplicate(&ctx, duplicate, canonical, options)
+                .await?;
+            Ok((marked.value, leaves[63], recording.take()?))
+        }))?;
+        assert_eq!(marked.repointed.len(), 63, "{:?}", marked.repointed);
+        let skipped: Vec<_> = marked
+            .not_repointed
+            .iter()
+            .map(|n| (n.item.id, n.reason))
+            .collect();
+        assert_eq!(skipped, [(leaf, RepointReason::Cycle)]);
+        let closure = statements
+            .iter()
+            .filter(|s| s.contains("WITH RECURSIVE reachable"))
+            .count();
+        assert_eq!(closure, 1, "closure statements");
+        Ok(())
+    }
+
+    /// A dependent that already depends on the canonical only loses its edge
+    /// to the duplicate: the repoint does not walk the canonical's graph.
+    #[test]
+    fn redundant_repoint_does_not_walk_the_closure() -> TestResult {
+        let workspace = workspace()?;
+        let (store, capture) = capturing_store(&workspace.runtime_config(), &workspace.schema)?;
+        let (marked, dependencies, statements) = runtime()?.block_on(within(async {
+            let ctx = agent(&store, "repoint-redundant", 83).await?;
+            let at = (
+                &store,
+                &ctx,
+                board(&store, &ctx, "repoint-redundant").await?,
+            );
+            let mut middles = Vec::new();
+            for n in 0..3 {
+                let left = depending_on(at, &format!("left {n}"), &[]).await?;
+                let right = depending_on(at, &format!("right {n}"), &[]).await?;
+                middles.push(depending_on(at, "middle", &[left, right]).await?);
+            }
+            let canonical = depending_on(at, "canonical", &middles).await?;
+            let duplicate = depending_on(at, "duplicate", &[]).await?;
+            let dependent = depending_on(at, "dependent", &[duplicate, canonical]).await?;
+            let recording = capture.start("WITH RECURSIVE reachable");
+            let options = MarkDuplicate {
+                repoint_deps: true,
+                ..mark()
+            };
+            let marked = store
+                .mark_duplicate(&ctx, duplicate, canonical, options)
+                .await?;
+            let statements = recording.take()?;
+            let detail = store.get_item(dependent).await?.value;
+            let dependencies: Vec<_> = detail
+                .dependencies
+                .iter()
+                .map(|d| ItemId::from(d.id))
+                .collect();
+            Ok((marked.value, (dependencies, canonical), statements))
+        }))?;
+        assert!(marked.repointed.is_empty() && marked.not_repointed.is_empty());
+        assert_eq!(dependencies.0, [dependencies.1]);
+        let closure = statements
+            .iter()
+            .filter(|s| s.contains("WITH RECURSIVE reachable"))
+            .count();
+        assert_eq!(closure, 0, "closure statements");
+        Ok(())
+    }
+
+    /// One `head` call runs the same statements each time.
+    async fn head_statements(
+        (store, capture): (&Arc<dyn Store>, &Arc<Capture>),
+    ) -> Res<Vec<String>> {
+        let recording = capture.start("");
+        store.head().await?;
+        Ok(recording.take()?)
+    }
+
+    /// A capture sees the statements of its own store only, also when
+    /// another store uses the same schema, and a guard that drops without
+    /// `take` leaves nothing to the next capture.
+    #[test]
+    fn captures_are_per_store_and_clear_on_drop() -> TestResult {
+        let workspace = workspace()?;
+        let runtime_config = workspace.runtime_config();
+        let (first, one) = capturing_store(&runtime_config, &workspace.schema)?;
+        let (second, _) = capturing_store(&runtime_config, &workspace.schema)?;
+        runtime()?.block_on(within(async {
+            let single = head_statements((&first, &one)).await?;
+            assert_eq!(single.len(), 2, "{single:?}");
+            let recording = one.start("");
+            for _ in 0..3 {
+                second.head().await?;
+            }
+            first.head().await?;
+            assert_eq!(recording.take()?, single);
+            assert!(!one.is_open());
+            let abandoned = one.start("");
+            first.head().await?;
+            drop(abandoned);
+            assert!(!one.is_open());
+            assert_eq!(head_statements((&first, &one)).await?, single);
+            Ok(())
+        }))
+    }
+
+    /// A capture stops at 256 statements and says that it overflowed.
+    #[test]
+    fn captures_report_an_overflow() -> TestResult {
+        let workspace = workspace()?;
+        let (store, capture) = capturing_store(&workspace.runtime_config(), &workspace.schema)?;
+        runtime()?.block_on(within(async {
+            let recording = capture.start("");
+            for _ in 0..150 {
+                store.head().await?;
+            }
+            let error = recording.take().err().ok_or("no overflow reported")?;
+            assert!(error.to_string().contains("overflowed"), "{error}");
+            Ok(())
+        }))
     }
 }

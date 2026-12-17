@@ -58,7 +58,7 @@ pub use delivery::{
 mod activity;
 pub use activity::{
     disable_agent_releases_owned_items_contract, heartbeat_idempotency_contract,
-    heartbeat_steal_race_contract, owner_activity_queries_contract,
+    heartbeat_steal_race_contract, owner_activity_list_contract, owner_activity_queries_contract,
     owner_activity_refresh_contract, write_surface_contract,
 };
 mod attachments;
@@ -67,7 +67,8 @@ pub use attachments::{
     attachment_key_contract, attachment_owner_activity_contract, attachment_permissions_contract,
     attachment_quota_contract, attachment_quota_race_and_backup_contract,
     attachment_storage_full_contract, attachment_total_usage_contract, attachment_usage_contract,
-    fixture_blob_digest, idempotency_method_contract,
+    fixture_blob_digest, hosted_delete_replay_after_parent_delete_contract,
+    idempotency_method_contract,
 };
 mod comment_edits;
 pub use comment_edits::{
@@ -94,7 +95,9 @@ pub use inbox::{
     wait_target_expired_contract, wait_target_expired_delivery_contract,
     wait_target_expired_stored_text_contract, waiting_on_contract,
 };
-pub use inbox::{multi_wait_concurrency_contract, multi_wait_duplicate_contract};
+pub use inbox::{
+    multi_wait_concurrency_contract, multi_wait_contract, multi_wait_duplicate_contract,
+};
 mod history;
 pub use history::{
     activity_paging_filters_and_scope_contract, description_revisions_contract,
@@ -114,11 +117,12 @@ pub use boards_items::{
     atomic_key_replay_contract, board_alias_release_contract, board_aliases_contract,
     board_move_policy_contract, board_roles_admin_operations_contract,
     board_roles_last_admin_contract, bounds_contract, claim_next_filters_contract,
-    expired_item_owner_release_contract, hosted_keyed_create_retry_contract,
-    label_catalog_contract, label_membership_counter_races_contract, labels_contract,
-    member_item_statuses_contract, membership_ownership_contract,
-    projects_messages_instructions_contract, released_alias_keyed_retry_contract,
-    status_category_completion_contract, unresolved_mentions_contract,
+    expired_item_owner_release_contract, hosted_keyed_board_delete_replay_contract,
+    hosted_keyed_create_retry_contract, label_catalog_contract,
+    label_membership_counter_races_contract, labels_contract, member_item_statuses_contract,
+    membership_ownership_contract, projects_messages_instructions_contract,
+    released_alias_keyed_retry_contract, status_category_completion_contract,
+    unresolved_mentions_contract,
 };
 mod board_watches;
 pub use board_watches::{
@@ -179,8 +183,10 @@ mod dependencies;
 pub use dependencies::{
     claim_next_dependencies_contract, cross_board_dependency_contract,
     cross_board_dependency_recount_contract, dependencies_contract,
-    dependency_counter_maintenance_contract, dependency_cycle_race_contract,
-    dependency_notifications_contract, duplicate_repoint_large_closure_contract,
+    dependency_counter_maintenance_contract, dependency_counter_transitions_contract,
+    dependency_cycle_race_contract, dependency_notifications_contract,
+    duplicate_repoint_large_closure_contract, hosted_dependent_capacity_contract,
+    member_history_dependency_counts_contract,
 };
 mod ownership;
 pub use ownership::{
@@ -196,9 +202,10 @@ pub use mentions::{
 };
 mod relations;
 pub use relations::{
-    duplicate_dependency_repoint_contract, duplicate_mark_and_reopen_contract,
-    duplicate_permission_and_races_contract, duplicate_replacement_and_deletion_contract,
-    duplicate_status_role_contract, related_items_contract,
+    duplicate_dependency_repoint_contract, duplicate_dependency_repoint_without_inbox_contract,
+    duplicate_mark_and_reopen_contract, duplicate_permission_and_races_contract,
+    duplicate_replacement_and_deletion_contract, duplicate_status_role_contract,
+    related_items_contract,
 };
 mod resolve_refs;
 pub use resolve_refs::resolve_items_contract;
@@ -962,6 +969,8 @@ pub async fn idempotency_lookup_contract(store: Arc<dyn Store>) -> CaseResult {
     assert_eq!(replay.value, serde_json::json!(deleted.value));
     assert_eq!(replay.cursor, deleted.cursor);
     assert_ne!(replay.cursor, store.head().await?);
+    // The row's own time tells it from a later row under the same key.
+    assert_eq!(replay.created_at, ctx.now);
     for (method, fingerprint) in [
         ("delete_board", Fingerprint::from_bytes([92; 32])),
         ("delete_item", fingerprint.clone()),
@@ -1209,6 +1218,7 @@ pub async fn status_delete_rank_contract(store: Arc<dyn Store>) -> CaseResult {
     for item_id in [first.item.id, second.item.id] {
         assert_eq!(store.get_item(item_id).await?.value.card.status_id, queued);
     }
+    child_counters::status_delete_counter_events(&store).await?;
 
     let before_column = store
         .create_status(
@@ -3201,6 +3211,7 @@ where
     attachment_storage_full_contract(factory().await).await?;
     idempotency_method_contract(factory().await).await?;
     attachment_usage_contract(factory().await).await?;
+    hosted_delete_replay_after_parent_delete_contract(factory().await).await?;
     attachment_owner_activity_contract(factory().await).await?;
     attachment_quota_race_and_backup_contract(factory().await).await?;
     move_board_identity_aliases_history_contract(factory().await).await?;
@@ -3218,6 +3229,7 @@ where
     membership_ownership_contract(factory().await).await?;
     expired_item_owner_release_contract(factory().await).await?;
     hosted_keyed_create_retry_contract(factory().await).await?;
+    hosted_keyed_board_delete_replay_contract(factory().await).await?;
     unresolved_mentions_contract(factory().await).await?;
     member_item_statuses_contract(factory().await).await?;
     board_aliases_contract(factory().await).await?;
@@ -3272,6 +3284,7 @@ where
     delivery_repoint_contract(factory().await).await?;
     owner_activity_queries_contract(factory().await).await?;
     inbox_board_access_local_contract(factory().await).await?;
+    Box::pin(multi_wait_contract(factory().await)).await?;
     Box::pin(waiting_on_contract(factory().await)).await?;
     Box::pin(structured_wait_contract(factory().await)).await?;
     structured_wait_answer_race_contract(factory().await).await?;
@@ -3307,8 +3320,10 @@ where
     dependency_notifications_contract(factory().await).await?;
     claim_next_dependencies_contract(factory().await).await?;
     dependency_cycle_race_contract(factory().await).await?;
-    cross_board_dependency_recount_contract(factory().await).await?;
+    Box::pin(cross_board_dependency_recount_contract(factory().await)).await?;
+    member_history_dependency_counts_contract(factory().await).await?;
     duplicate_repoint_large_closure_contract(factory().await).await?;
+    hosted_dependent_capacity_contract(factory().await).await?;
     status_delete_rank_contract(factory().await).await?;
     pagination_board_contract(factory().await).await?;
     client_session_contract(factory().await).await?;
@@ -3440,6 +3455,13 @@ macro_rules! __conformance_tests {
                 let factory = $factory;
                 let $pattern = factory().await;
                 $crate::conformance::attachment_quota_race_and_backup_contract($store).await
+            }
+            #[tokio::test(flavor = "multi_thread")]
+            async fn hosted_delete_replay_after_parent_delete() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::hosted_delete_replay_after_parent_delete_contract($store)
+                    .await
             }
             #[tokio::test(flavor = "multi_thread")]
             async fn attachment_usage_contract() -> Result<(), $crate::StoreError> {
@@ -3623,10 +3645,24 @@ macro_rules! __conformance_tests {
             }
 
             #[tokio::test(flavor = "multi_thread")]
+            async fn member_history_dependency_counts_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::member_history_dependency_counts_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
             async fn duplicate_repoint_large_closure_contract() -> Result<(), $crate::StoreError> {
                 let factory = $factory;
                 let $pattern = factory().await;
                 $crate::conformance::duplicate_repoint_large_closure_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn hosted_dependent_capacity_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::hosted_dependent_capacity_contract($store).await
             }
 
             #[tokio::test(flavor = "multi_thread")]
@@ -3908,6 +3944,13 @@ macro_rules! __conformance_tests {
             }
 
             #[tokio::test(flavor = "multi_thread")]
+            async fn multi_wait_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::multi_wait_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
             async fn waiting_on_contract() -> Result<(), $crate::StoreError> {
                 let factory = $factory;
                 let $pattern = factory().await;
@@ -4054,6 +4097,12 @@ macro_rules! __conformance_tests {
                 let factory = $factory;
                 let $pattern = factory().await;
                 $crate::conformance::expired_item_owner_release_contract($store).await
+            }
+            #[tokio::test(flavor = "multi_thread")]
+            async fn hosted_keyed_board_delete_replay() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::hosted_keyed_board_delete_replay_contract($store).await
             }
             #[tokio::test(flavor = "multi_thread")]
             async fn hosted_keyed_create_retry() -> Result<(), $crate::StoreError> {

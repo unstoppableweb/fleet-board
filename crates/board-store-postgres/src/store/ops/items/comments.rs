@@ -401,7 +401,11 @@ pub(in crate::store) fn add_comment(
         reply_to,
         precondition: pre,
         mentions_members_only,
+        clear_wait,
     } = options;
+    if clear_wait.is_some() {
+        return Err(crate::store::db::deferred("comment clear_wait"));
+    }
     let mut t = load(&mut m.c, id, "item")?;
     t.subscribers = subscribers(&mut m.c, id)?;
     member(m, t.card.board_id, "item")?;
@@ -561,10 +565,15 @@ fn post_reply(
     let owner = refresh_activity(m, &mut t.card);
     let waiting = ending.map(|ending| {
         super::waits::clear(&mut t.card);
+        let kind = if ending.answers.is_some() {
+            board_core::WaitClearKind::Answered
+        } else {
+            board_core::WaitClearKind::Commented
+        };
         #[rustfmt::skip]
         return ItemChange::WaitingOn {
             from: ending.from, to: None, comment: Some(comment.id), answers: ending.answers,
-            reactivated: false, target_expired: false, clear_kind: None, forced: false, reason: None,
+            reactivated: false, target_expired: false, clear_kind: Some(kind), forced: false, reason: None,
         };
     });
     if changes.is_empty() && waiting.is_none() {

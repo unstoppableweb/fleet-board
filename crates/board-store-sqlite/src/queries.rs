@@ -12,9 +12,7 @@ use board_core::{
     RelatedItem, ResolvedRef, Seq, StatusCategory, StatusId, StatusRef, StoreId, Timestamp,
     input::ItemQuery,
 };
-use board_core::{
-    ItemChange, ItemSort, OwnerFilter, WaitId, WaitRead, WaitState, WaitView, WaitingSnapshot,
-};
+use board_core::{ItemSort, OwnerFilter, WaitRead, WaitState, WaitView};
 use board_store::{
     BoardColumn, BoardView, BoardWithStatuses, EventFilter, EventScan, FindItemsQuery,
     FindItemsSelector, ItemSearch, Snapshot, StoreError,
@@ -1407,17 +1405,6 @@ pub(crate) fn events(
     })
 }
 
-/// The latest wait of an item that is not active: the wait and the event
-/// that ended it.
-pub(crate) struct EndedWait {
-    pub snapshot: WaitingSnapshot,
-    pub wait_id: WaitId,
-    /// The ending event holds the structured answers.
-    pub answered: bool,
-    pub at: Timestamp,
-    pub comment: Option<CommentId>,
-}
-
 /// Finds the latest wait of an item that is not active, in the newest
 /// [`board_core::limits::WAIT_LOOKUP_EVENTS`] events of the item. Two
 /// statements on `events(item_id, seq)`: the sequence of the bound event
@@ -1429,7 +1416,7 @@ pub(crate) fn ended_wait(
     conn: &Connection,
     item: ItemId,
     scope: Option<(BoardId, AgentId)>,
-) -> Result<Option<EndedWait>> {
+) -> Result<Option<board_store::EndedWait>> {
     let has_rows: bool = conn
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM item_waits WHERE item_id=?1 AND state='active') \
@@ -1467,42 +1454,7 @@ pub(crate) fn ended_wait(
     {
         return Ok(None);
     }
-    let changes = match &found.body {
-        EventBody::ItemUpdated { changes, .. }
-        | EventBody::ItemMoved { changes, .. }
-        | EventBody::ItemReleased { changes, .. } => changes.as_deref(),
-        _ => None,
-    };
-    let Some((from, to, comment, answers)) =
-        changes
-            .unwrap_or_default()
-            .iter()
-            .find_map(|change| match change {
-                ItemChange::WaitingOn {
-                    from,
-                    to,
-                    comment,
-                    answers,
-                    ..
-                } => Some((from, to, comment, answers)),
-                _ => None,
-            })
-    else {
-        return Ok(None);
-    };
-    let Some(snapshot) = from.as_ref().filter(|_| to.is_none()) else {
-        return Ok(None);
-    };
-    let Some(wait_id) = snapshot.wait_id else {
-        return Ok(None);
-    };
-    Ok(Some(EndedWait {
-        snapshot: snapshot.clone(),
-        wait_id,
-        answered: answers.is_some(),
-        at: found.at,
-        comment: *comment,
-    }))
+    Ok(board_store::EndedWait::from_event(&found))
 }
 
 /// The statement of [`ended_wait`] that finds the oldest event inside the
@@ -1536,24 +1488,7 @@ pub(crate) fn wait_read(
     let fallback = || -> Result<Option<WaitView>> {
         Ok(ended_wait(conn, item, hosted_board.zip(member))?
             .filter(|ended| filter.wait.is_none_or(|id| id == ended.wait_id))
-            .map(|ended| WaitView {
-                state: if ended.answered {
-                    WaitState::Answered
-                } else {
-                    WaitState::Cleared
-                },
-                wait_id: ended.wait_id,
-                agent: ended.snapshot.agent,
-                asker: ended.snapshot.asker.map(|asker| *asker),
-                question: ended.snapshot.question,
-                questions: ended.snapshot.questions.map(Vec::from),
-                since: None,
-                ended_at: Some(ended.at),
-                comment: ended.comment,
-                clear_kind: None,
-                reason: None,
-                target_expired: false,
-            })
+            .map(board_store::EndedWait::into_view)
             .filter(matches_filter))
     };
 
@@ -2029,6 +1964,11 @@ pub(crate) fn history_page(
     )?;
     if member.is_none() {
         attachments::hydrate_comment_events(conn, &mut items, None)?;
+    } else {
+        // A member sees no dependency count on an event card.
+        for event in &mut items {
+            event.body.clear_dependency_counts();
+        }
     }
     let next = event_page_token(
         &mut items,
@@ -2417,11 +2357,12 @@ pub(crate) fn lookup_idempotency(
         return Ok(None);
     }
     let row = conn.query_row(
-        "SELECT method,fingerprint,result,cursor,inbox_cursor FROM idempotency WHERE agent=? AND key=? AND created_at>=?",
+        "SELECT method,fingerprint,result,cursor,inbox_cursor,created_at FROM idempotency WHERE agent=? AND key=? AND created_at>=?",
         rusqlite::params![agent.to_string(), key.as_str(), now.0.saturating_sub(board_core::limits::IDEMPOTENCY_KEY_RETENTION_MS)],
-        |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?, row.get::<_, String>(3)?, row.get::<_, Option<String>>(4)?)),
+        |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?, row.get::<_, String>(3)?, row.get::<_, Option<String>>(4)?, row.get::<_, i64>(5)?)),
     ).optional().map_err(db::error)?;
-    let Some((stored_method, stored_fingerprint, value, cursor, inbox_cursor)) = row else {
+    let Some((stored_method, stored_fingerprint, value, cursor, inbox_cursor, created_at)) = row
+    else {
         return Ok(None);
     };
     if stored_method != method || stored_fingerprint != fingerprint.to_string() {
@@ -2436,6 +2377,7 @@ pub(crate) fn lookup_idempotency(
         inbox_cursor: inbox_cursor
             .map(|c| c.parse().map_err(db::invalid))
             .transpose()?,
+        created_at: Timestamp(created_at),
     }))
 }
 
@@ -2530,6 +2472,7 @@ enum FindKey {
     Rank(BoardId, u64),
     /// Activity sort: `(unowned, owner activity, id)`.
     Activity(bool, i64, String),
+    Waiting(i64, String),
 }
 
 /// The pass of a `prefer_board` search: the preferred board's items, then the
@@ -2566,6 +2509,7 @@ pub(crate) fn find_items(
         db::require_board_member(conn, board, member)?;
     }
     let activity_sort = query.sort == ItemSort::Activity;
+    let waiting_sort = query.sort == ItemSort::Waiting;
     let limit = usize::try_from(request.limit).map_err(db::invalid)?;
     let title = query.search.title.as_ref();
     let budget = title.map(|_| board_core::limits::TITLE_SCAN_BUDGET);
@@ -2585,11 +2529,13 @@ pub(crate) fn find_items(
     } else if activity_sort {
         token::<(bool, i64, String)>(request)?
             .map(|(unowned, at, id)| (None, FindKey::Activity(unowned, at, id)))
+    } else if waiting_sort {
+        token::<(i64, String)>(request)?.map(|(since, id)| (None, FindKey::Waiting(since, id)))
     } else {
         token::<(BoardId, u64)>(request)?
             .map(|(board, number)| (None, FindKey::Rank(board, number)))
     };
-    let mut cards: Vec<(ItemCard, Option<FindPass>)> = Vec::new();
+    let mut cards: Vec<(ItemCard, Option<FindPass>, i64)> = Vec::new();
     let mut scanned = 0_usize;
     let mut last_read: Option<FindPosition> = None;
     let mut stopped_on_budget = false;
@@ -2611,6 +2557,10 @@ pub(crate) fn find_items(
                     " AND ((i.owner_active_at IS NULL),COALESCE(i.owner_active_at,9223372036854775807),i.id)>(?,?,?)",
                 );
                 values.extend([unowned.into(), at.into(), id.into()]);
+            }
+            (_, Some(FindKey::Waiting(since, id))) => {
+                sql.push_str(" AND (w.since,w.item_id)>(?,?)");
+                values.extend([since.into(), id.into()]);
             }
             (Some((FindPass::Preferred, board)), resume) => {
                 sql.push_str(" AND i.board_id=?");
@@ -2641,6 +2591,8 @@ pub(crate) fn find_items(
         }
         if activity_sort {
             sql.push_str(" ORDER BY (i.owner_active_at IS NULL),COALESCE(i.owner_active_at,9223372036854775807),i.id LIMIT ?");
+        } else if waiting_sort {
+            sql.push_str(" ORDER BY w.since,w.item_id LIMIT ?");
         } else {
             sql.push_str(rank_order);
         }
@@ -2670,6 +2622,8 @@ pub(crate) fn find_items(
             scanned += 1;
             let key = if activity_sort {
                 FindKey::Activity(found.unowned, found.active_at, found.id.clone())
+            } else if waiting_sort {
+                FindKey::Waiting(found.active_at, found.id.clone())
             } else {
                 FindKey::Rank(
                     found.board.parse().map_err(db::invalid)?,
@@ -2683,7 +2637,7 @@ pub(crate) fn find_items(
                     serde_json::from_value(serde_json::Value::String(found.category))
                         .map_err(db::json_error)?,
                 );
-                cards.push((card, pass));
+                cards.push((card, pass, found.active_at));
                 if cards.len() > limit {
                     break 'passes;
                 }
@@ -2696,13 +2650,15 @@ pub(crate) fn find_items(
     }
     let next_key = if cards.len() > limit {
         cards.truncate(limit);
-        cards.last().map(|(card, pass)| {
+        cards.last().map(|(card, pass, sort_at)| {
             let key = if activity_sort {
                 FindKey::Activity(
                     card.owner_active_at.is_none(),
                     card.owner_active_at.map_or(i64::MAX, |at| at.0),
                     card.id.to_string(),
                 )
+            } else if waiting_sort {
+                FindKey::Waiting(*sort_at, card.id.to_string())
             } else {
                 FindKey::Rank(card.board_id, card.number)
             };
@@ -2720,7 +2676,7 @@ pub(crate) fn find_items(
         })
         .transpose()?
         .map(PageToken);
-    let mut items: Vec<_> = cards.into_iter().map(|(card, _)| card).collect();
+    let mut items: Vec<_> = cards.into_iter().map(|(card, _, _)| card).collect();
     if let Some(member) = member {
         redact_card_links(conn, &mut items, member)?;
     }
@@ -2793,7 +2749,17 @@ pub(crate) fn find_source(
     }
     let card = format!("{card},1");
     let card = card.as_str();
-    let mut sql = if let Some(stale) = stale {
+    let mut sql = if query.sort == ItemSort::Waiting {
+        let waiting_on = search
+            .waiting_on
+            .ok_or_else(|| StoreError::Invalid("sort waiting requires waiting_on".into()))?;
+        values.push(waiting_on.to_string().into());
+        "SELECT i.card,(SELECT category FROM statuses WHERE id=i.status_id),i.board_id,i.number,i.title,0,w.since,i.id,1 \
+         FROM item_waits w INDEXED BY item_waits_active_agent_since \
+         CROSS JOIN items i ON i.id=w.item_id \
+         WHERE w.agent_id=? AND w.state='active'"
+            .to_owned()
+    } else if let Some(stale) = stale {
         values.push(stale.0.into());
         format!(
             "{card} FROM items i INDEXED BY items_activity WHERE i.kind='task' AND i.owner IS NOT NULL AND (i.owner_active_at IS NULL)=0 AND COALESCE(i.owner_active_at,9223372036854775807)<?"
@@ -2814,6 +2780,12 @@ pub(crate) fn find_source(
     } else {
         format!("{card} FROM items i WHERE 1=1")
     };
+    if query.sort == ItemSort::Waiting
+        && let Some(cutoff) = stale
+    {
+        sql.push_str(" AND i.kind='task' AND i.owner IS NOT NULL AND i.owner_active_at<?");
+        values.push(cutoff.0.into());
+    }
     append_find_selector(query, &mut sql, &mut values);
     if let Some(owner_state) = query.owner_state {
         if owner_state_index {

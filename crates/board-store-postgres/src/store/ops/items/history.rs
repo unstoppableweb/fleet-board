@@ -396,8 +396,14 @@ pub(in crate::store) fn history(
         events(c, &query)
     };
     let (owned, issuer) = (request.clone(), issuer(scan.as_ref()));
-    let finish: Finish = Arc::new(move |found: Vec<Event>, stopped: Option<u64>| {
+    let finish: Finish = Arc::new(move |mut found: Vec<Event>, stopped: Option<u64>| {
         let request = &owned;
+        if member.is_some() {
+            // A member sees no dependency count on an event card.
+            for event in &mut found {
+                event.body.clear_dependency_counts();
+            }
+        }
         let mut found = if newest_first {
             page(found, request, cursor, |e: &Event| {
                 newest(e.seq.0, NewestRead::History, item, mark)

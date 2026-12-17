@@ -1,9 +1,11 @@
-use super::{CaseResult, context, context_as, item_input, make_board, make_item, task_id};
+use super::{
+    CaseResult, board_input, context, context_as, item_input, make_board, make_item, task_id,
+};
 use crate::{BoardWithStatuses, InboxFilter, Store, StoreError, WriteCtx};
 use board_core::{
-    ActivityKind, ActivityQuery, ActivityScope, ConflictReason, EventBody, Fingerprint, ItemCard,
-    ItemChange, ItemKey, ItemKind, MarkDuplicate, PageRequest, StatusCategory, TaskId, Timestamp,
-    Topic,
+    ActivityKind, ActivityQuery, ActivityScope, ActorRef, AgentLookup, ConflictReason, EventBody,
+    Fingerprint, ItemCard, ItemChange, ItemKey, ItemKind, ItemRef, MarkDuplicate, PageRequest,
+    StatusCategory, StatusRef, TaskId, Timestamp, Topic,
     input::{
         ClaimItem, ClaimNext, ItemPatch, ItemQuery, MoveTo, Position, Precondition, ReleaseItem,
     },
@@ -459,7 +461,7 @@ pub async fn dependencies_contract(store: Arc<dyn Store>) -> CaseResult {
 /// needs no item or board delete and no inbox.
 #[doc(hidden)]
 pub async fn cross_board_dependency_recount_contract(store: Arc<dyn Store>) -> CaseResult {
-    cross_board_recounts(store).await.map(drop)
+    Box::pin(cross_board_recounts(store)).await.map(drop)
 }
 
 /// The recount part of the cross-board contract, with the context, boards
@@ -635,12 +637,28 @@ async fn cross_board_recounts(
         actor: board_core::ActorRef::LocalAdmin,
         ..at(4)
     };
+    // A second dependent, on the blocker's board, created later than the
+    // first: its board id sorts before the first one's board.
+    let mut second_input = item_input(
+        blocker_board.board.id,
+        None,
+        "second dependent",
+        Position::Bottom,
+        None,
+        None,
+    )?;
+    second_input.dependencies.push(task_id(blocker.id)?);
+    let second = store
+        .create_item(&at(4), second_input, None)
+        .await?
+        .value
+        .item;
     store.set_admin_grants_only(true);
     // A hosted cross-board move that changes the blocker's open state
     // announces one count-only recount on the dependent's board, for a
     // reader of the dependent's board and both boards of the move; a reader
     // of fewer of them receives none. A move that keeps the open state
-    // announces none.
+    // announces none. The recounts come in the order of the dependents' ids.
     let (home, away, own) = (
         blocker_board.board.id,
         destination.board.id,
@@ -660,8 +678,17 @@ async fn cross_board_recounts(
         let recounts: Vec<_> = moved
             .events
             .iter()
-            .filter(|event| event.item == Some(dependent.id) && event.body.is_dependency_recount())
+            .filter(|event| event.body.is_dependency_recount())
             .collect();
+        let order: Vec<_> = recounts.iter().map(|event| event.item).collect();
+        assert_eq!(
+            order,
+            if flips {
+                vec![Some(dependent.id), Some(second.id)]
+            } else {
+                Vec::new()
+            }
+        );
         let reads = |held: &[board_core::BoardId]| {
             let shown =
                 |e: &&&Arc<board_core::Event>| e.board_scope().iter().all(|b| held.contains(b));
@@ -673,8 +700,8 @@ async fn cross_board_recounts(
             reads(&[own, away]),
             reads(&[own]),
         ];
-        assert_eq!(seen, if flips { [1, 0, 0, 0] } else { [0; 4] });
-        assert_eq!(recounts.len(), usize::from(flips));
+        assert_eq!(seen, if flips { [2, 0, 0, 0] } else { [0; 4] });
+        assert_eq!(recounts.len(), 2 * usize::from(flips));
         assert_eq!(
             store.get_item(dependent.id).await?.value.card.version,
             before
@@ -726,6 +753,13 @@ async fn cross_board_recounts(
         assert_eq!(recount.board_scope(), scope);
     }
     store.set_admin_grants_only(false);
+    let unlink = ItemPatch {
+        remove_dependencies: vec![task_id(blocker.id)?],
+        ..ItemPatch::default()
+    };
+    store
+        .update_item(&at(4), second.id, unlink, Precondition::default())
+        .await?;
 
     let done_status = blocker_board.task_statuses[5].id;
     store
@@ -828,7 +862,7 @@ async fn cross_board_recounts(
 
 pub async fn cross_board_dependency_contract(store: Arc<dyn Store>) -> CaseResult {
     let (ctx, blocker_board, dependent_board, blocker, dependent) =
-        cross_board_recounts(Arc::clone(&store)).await?;
+        Box::pin(cross_board_recounts(Arc::clone(&store))).await?;
     let at = |now| WriteCtx {
         now: Timestamp(now),
         ..ctx.clone()
@@ -1199,6 +1233,16 @@ pub async fn cross_board_dependency_contract(store: Arc<dyn Store>) -> CaseResul
 }
 
 pub async fn dependency_counter_maintenance_contract(store: Arc<dyn Store>) -> CaseResult {
+    Box::pin(counter_maintenance(store, true)).await
+}
+
+/// The part of the counter contract that needs no inbox and no item delete.
+#[doc(hidden)]
+pub async fn dependency_counter_transitions_contract(store: Arc<dyn Store>) -> CaseResult {
+    Box::pin(counter_maintenance(store, false)).await
+}
+
+async fn counter_maintenance(store: Arc<dyn Store>, full: bool) -> CaseResult {
     let ctx = context(store.as_ref(), 1).await?;
     let at = |now| WriteCtx {
         now: Timestamp(now),
@@ -1279,17 +1323,19 @@ pub async fn dependency_counter_maintenance_contract(store: Arc<dyn Store>) -> C
             if item.id == transition_dependent.id
                 && fields.contains(&"open_deps".to_owned())
     )));
-    let cleared = store
-        .list_inbox(
-            transition_owner_id,
-            InboxFilter {
-                topic: Some(Topic::DepsCleared),
-                ..InboxFilter::default()
-            },
-            PageRequest::first(),
-        )
-        .await?;
-    assert_eq!(cleared.items.len(), 1);
+    if full {
+        let cleared = store
+            .list_inbox(
+                transition_owner_id,
+                InboxFilter {
+                    topic: Some(Topic::DepsCleared),
+                    ..InboxFilter::default()
+                },
+                PageRequest::first(),
+            )
+            .await?;
+        assert_eq!(cleared.items.len(), 1);
+    }
     store
         .release_item(
             &transition_owner,
@@ -1561,6 +1607,9 @@ pub async fn dependency_counter_maintenance_contract(store: Arc<dyn Store>) -> C
         Some(0)
     );
 
+    if !full {
+        return Ok(());
+    }
     let delete_blocker = store
         .create_item(
             &at(10),
@@ -2078,5 +2127,156 @@ pub async fn duplicate_repoint_large_closure_contract(store: Arc<dyn Store>) -> 
     assert!(kept.0.contains(&duplicate), "{kept:?}");
     let left = edges(store.get_item(duplicate.into()).await?.value);
     assert_eq!(left.1, [reached]);
+    Ok(())
+}
+
+/// A hosted caller whom a full dependency refuses is not told how many tasks
+/// block on it, nor that the dependents are on boards it cannot read; a local
+/// caller is told the count.
+#[doc(hidden)]
+pub async fn hosted_dependent_capacity_contract(store: Arc<dyn Store>) -> CaseResult {
+    use crate::write_scope::{Target, run};
+    let caller = context_as(store.as_ref(), "capacity-caller", 1).await?;
+    let other = context_as(store.as_ref(), "capacity-other", 1).await?;
+    let caller_id = caller.actor.id().ok_or(StoreError::Unauthorized)?;
+    let own = board_input("capacity-own", None)?;
+    let own = store.create_board(&caller, own).await?.value.board.id;
+    let away = board_input("capacity-away", None)?;
+    let away = store.create_board(&other, away).await?.value.board.id;
+    let mut tasks = Vec::new();
+    for title in ["dependency", "late dependent"] {
+        let input = item_input(own, None, title, Position::Bottom, None, None)?;
+        tasks.push(store.create_item(&caller, input, None).await?.value.item.id);
+    }
+    for number in 0..board_core::limits::MAX_DEPENDENTS {
+        let title = format!("hidden dependent {number}");
+        let mut input = item_input(away, None, &title, Position::Bottom, None, None)?;
+        input.dependencies.push(task_id(tasks[0])?);
+        store.create_item(&other, input, None).await?;
+    }
+    let blocker = task_id(tasks[0])?;
+    let patch = || ItemPatch {
+        add_dependencies: vec![blocker],
+        ..ItemPatch::default()
+    };
+    let target = Target::Item(ItemRef::Id(tasks[1]), None);
+    store.set_admin_grants_only(true);
+    let write = store.update_item(&caller, tasks[1], patch(), Precondition::default());
+    let hosted = run(caller_id, "update_item", target, write).await;
+    store.set_admin_grants_only(false);
+    assert!(
+        matches!(&hosted, Err(StoreError::Invalid(text))
+            if text == "dependency cannot take more dependents"),
+        "{hosted:?}"
+    );
+    let local = store
+        .update_item(&caller, tasks[1], patch(), Precondition::default())
+        .await;
+    assert!(
+        matches!(&local, Err(StoreError::Invalid(text))
+            if text.contains("already blocks 256 tasks")),
+        "{local:?}"
+    );
+    Ok(())
+}
+
+/// A member's item history holds no dependency count on an event card.
+pub async fn member_history_dependency_counts_contract(store: Arc<dyn Store>) -> CaseResult {
+    let owner = context(store.as_ref(), 1).await?;
+    let reader = context_as(store.as_ref(), "history-counts-reader", 1).await?;
+    let member = reader
+        .actor
+        .id()
+        .ok_or_else(|| StoreError::Internal("reader id".into()))?;
+    let source = make_board(&store, "history-counts-source", 1).await?;
+    let dependent_board = make_board(&store, "history-counts-dependent", 1).await?;
+    let spare = make_board(&store, "history-counts-spare", 1).await?;
+    let other_board = make_board(&store, "history-counts-other", 1).await?;
+    for held in [&source, &dependent_board, &spare] {
+        store
+            .add_member(&owner, held.board.id, AgentLookup::Id(member), None)
+            .await?;
+    }
+    let blocker = make_item(&store, source.board.id, None, "visible blocker", 1)
+        .await?
+        .item;
+    let other = make_item(&store, other_board.board.id, None, "other blocker", 1)
+        .await?
+        .item;
+    let mut input = item_input(
+        dependent_board.board.id,
+        None,
+        "dependent",
+        Position::Bottom,
+        None,
+        None,
+    )?;
+    input.dependencies = vec![task_id(blocker.id)?, task_id(other.id)?];
+    let dependent = store.create_item(&owner, input, None).await?.value.item;
+    let done = source
+        .task_statuses
+        .iter()
+        .find(|status| status.category == StatusCategory::Done)
+        .ok_or_else(|| StoreError::Internal("done status".into()))?
+        .id;
+    let local = WriteCtx {
+        actor: ActorRef::LocalAdmin,
+        ..owner.clone()
+    };
+    store.set_admin_grants_only(true);
+    let moved = async {
+        let none = Precondition::default();
+        for (board, status) in [(spare.board.id, None), (source.board.id, Some(done))] {
+            let status = status.map(StatusRef::Id);
+            store
+                .move_item_board(
+                    &local,
+                    blocker.id,
+                    board,
+                    status,
+                    None,
+                    None,
+                    none,
+                    u64::MAX,
+                )
+                .await?;
+        }
+        Ok::<_, StoreError>(())
+    }
+    .await;
+    store.set_admin_grants_only(false);
+    moved?;
+    for newest_first in [false, true] {
+        let page = tokio::time::timeout(
+            std::time::Duration::from_secs(12),
+            store.item_history_for_member(
+                dependent.id,
+                None,
+                PageRequest::first(),
+                newest_first,
+                member,
+            ),
+        )
+        .await
+        .map_err(|_| StoreError::Internal("member history timed out".into()))??;
+        assert!(
+            page.items
+                .iter()
+                .any(|event| event.body.is_dependency_recount()),
+            "{page:?}"
+        );
+        let wire = page
+            .items
+            .iter()
+            .map(|event| serde_json::to_value(&event.body))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|error| StoreError::Internal(error.to_string()))?;
+        for card in wire.iter().filter_map(|data| data["data"].get("item")) {
+            assert!(
+                card.get("dep_count").is_none() && card.get("open_deps").is_none(),
+                "{card}"
+            );
+        }
+    }
     Ok(())
 }

@@ -324,6 +324,10 @@ pub struct MessageSummary {
     /// Resolved structured answers on a wait-answer notice.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answers: Option<Vec<ResolvedWaitAnswer>>,
+    /// Set by inbox scoping when the generated text of the message must be
+    /// hidden though its item reference stays. Never on the wire.
+    #[serde(skip)]
+    pub text_hidden: bool,
 }
 
 impl From<&Message> for MessageSummary {
@@ -340,6 +344,7 @@ impl From<&Message> for MessageSummary {
             created_at: message.created_at,
             read_at: message.read_at,
             answers: message.answers.clone(),
+            text_hidden: false,
         }
     }
 }
@@ -1774,6 +1779,80 @@ pub fn overflow_digest(
 /// Subject shared by every backend's overflow digest.
 pub const OVERFLOW_SUBJECT: &str = "Inbox notification overflow";
 
+/// Heading of the per-item entries in an overflow digest body.
+pub const OVERFLOW_ITEMS_HEADING: &str = "\nMost-notified items:\n";
+
+/// Body that replaces the generated text of a notice about an item that the
+/// reader cannot read.
+pub const HIDDEN_NOTICE_BODY: &str = "This notice is about a task that you cannot read.";
+
+/// Body that replaces the generated text of a notice about a task that the
+/// reader can read, when the text named a board that the reader cannot read.
+pub const HIDDEN_BOARD_NOTICE_BODY: &str =
+    "This notice named a board that you cannot read. Read the task for its current state.";
+
+/// The topic counts of an overflow digest body: the text before the
+/// per-item entries.
+#[must_use]
+pub fn overflow_digest_counts(body: &str) -> &str {
+    body.split_once(OVERFLOW_ITEMS_HEADING)
+        .map_or(body, |(counts, _)| counts)
+}
+
+/// The tasks and boards that a notice built from `body` can name besides the
+/// task in its reference: the event's own task, the tasks that it relates,
+/// and the boards that the event records for them (a moved task's source and
+/// target boards included). A duplicate notice is built from an item move or
+/// release or a relation change, and a move notice from a board change; an
+/// event of another kind gives `None`.
+#[must_use]
+pub fn quoted_items(topic: Topic, body: &EventBody) -> Option<(Vec<ItemId>, Vec<BoardId>)> {
+    let (mut items, mut boards) = (Vec::new(), Vec::new());
+    match (topic, body) {
+        (
+            Topic::Duplicate,
+            EventBody::ItemMoved { item, changes, .. }
+            | EventBody::ItemReleased { item, changes, .. },
+        ) => {
+            items.push(item.id);
+            boards.push(item.board_id);
+            items.extend(item.duplicate_of.iter().map(|duplicate| duplicate.id));
+            boards.extend(item.duplicate_of.iter().map(|duplicate| duplicate.board_id));
+            for change in changes.as_deref().unwrap_or_default() {
+                if let ItemChange::Relations { added, .. } = change {
+                    items.extend(added.iter().map(|relation| relation.item.id));
+                    boards.extend(added.iter().map(|relation| relation.item.board_id));
+                }
+            }
+        }
+        (
+            Topic::Duplicate,
+            EventBody::RelationsChanged {
+                item_id,
+                item,
+                added,
+                ..
+            },
+        ) => {
+            items.push(*item_id);
+            boards.extend(item.iter().map(|card| card.board_id));
+            let duplicates = item.iter().filter_map(|card| card.duplicate_of.as_ref());
+            for duplicate in duplicates {
+                items.push(duplicate.id);
+                boards.push(duplicate.board_id);
+            }
+            items.extend(added.iter().map(|relation| relation.item.id));
+            boards.extend(added.iter().map(|relation| relation.item.board_id));
+        }
+        (Topic::Board, EventBody::ItemBoardChanged { item, from, to, .. }) => {
+            items.push(item.id);
+            boards.extend([from.board_id, to.board_id]);
+        }
+        _ => return None,
+    }
+    Some((items, boards))
+}
+
 /// Renders a digest from indexed topic counts and only the highest-count items.
 /// `top_items` should already be limited by the store query; rendering is
 /// bounded to 50 entries even if a larger slice is supplied.
@@ -1795,7 +1874,7 @@ pub fn overflow_digest_top(
     let mut items: Vec<_> = top_items.iter().take(limits::MAX_OVERFLOW_ITEMS).collect();
     items.sort_by(|a, b| overflow_item_order(a, b));
     if !items.is_empty() {
-        text.push_str("\nMost-notified items:\n");
+        text.push_str(OVERFLOW_ITEMS_HEADING);
         for item in &items {
             use std::fmt::Write as _;
             let _ = writeln!(
@@ -3141,5 +3220,85 @@ mod tests {
             50
         );
         assert!(top.as_str().contains("and 5 more items"));
+
+        let counts = overflow_digest_counts(top.as_str());
+        assert!(counts.contains("comment: 70"), "{counts}");
+        assert!(!counts.contains("Most-notified"), "{counts}");
+        assert!(!counts.contains("web#") && !counts.contains("more items"));
+        assert_eq!(overflow_digest_counts("no entries"), "no entries");
+    }
+
+    #[test]
+    fn quoted_items_names_the_other_tasks_and_the_source_board() {
+        let canonical = state(None, vec![], "Open").item;
+        let mut duplicate = state(None, vec![], "Open").item;
+        duplicate.duplicate_of = Some(crate::item::DuplicateOf {
+            id: canonical.id,
+            board_id: canonical.board_id,
+            number: canonical.number,
+        });
+        let moved = EventBody::ItemMoved {
+            item: duplicate.clone(),
+            from_status: duplicate.status_id,
+            reason: MoveReason::MarkedDuplicate,
+            message: None,
+            changes: None,
+            cleared_relation: None,
+        };
+        assert_eq!(
+            quoted_items(Topic::Duplicate, &moved),
+            Some((
+                vec![duplicate.id, canonical.id],
+                vec![duplicate.board_id, canonical.board_id]
+            ))
+        );
+        assert_eq!(quoted_items(Topic::Board, &moved), None);
+
+        let related = crate::item::Relation {
+            kind: RelationKind::DuplicatedBy,
+            item: RelatedItem {
+                id: duplicate.id,
+                board_id: duplicate.board_id,
+                number: duplicate.number,
+                title: duplicate.title.clone(),
+                status_category: None,
+            },
+        };
+        let relations = EventBody::RelationsChanged {
+            item_id: canonical.id,
+            item: None,
+            added: vec![related],
+            removed: vec![],
+            reason: RelationChangeReason::Marked,
+            derived: false,
+        };
+        assert_eq!(
+            quoted_items(Topic::Duplicate, &relations),
+            Some((vec![canonical.id, duplicate.id], vec![duplicate.board_id]))
+        );
+
+        let position = |board_id| crate::event::ItemBoardPosition {
+            board_id,
+            slug: BoardSlug::parse("web").unwrap(),
+            number: 1,
+        };
+        let source = BoardId::new();
+        let board_changed = EventBody::ItemBoardChanged {
+            item: canonical.clone(),
+            departure: false,
+            from: position(source),
+            to: position(canonical.board_id),
+            message: None,
+            changes: vec![],
+        };
+        assert_eq!(
+            quoted_items(Topic::Board, &board_changed),
+            Some((vec![canonical.id], vec![source, canonical.board_id]))
+        );
+        assert_eq!(quoted_items(Topic::Duplicate, &board_changed), None);
+        let reranked = EventBody::ColumnReranked {
+            status_id: StatusId::new(),
+        };
+        assert_eq!(quoted_items(Topic::Duplicate, &reranked), None);
     }
 }

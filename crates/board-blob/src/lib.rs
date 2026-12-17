@@ -25,7 +25,8 @@ pub use gcs::{fixture_crc32c, fixture_gcs_staged_file};
 #[cfg(feature = "conformance")]
 pub use local::{
     after_leaf_check, after_marker_parse, directory_syncs, fail_directory_sync, fail_marker_sync,
-    last_directory_sync, links_unsupported, shard_reads, short_marker_write, sync_clock,
+    fail_next_shard_open, last_directory_sync, links_unsupported, shard_reads, short_marker_write,
+    sync_clock,
 };
 
 pub use gcs::{

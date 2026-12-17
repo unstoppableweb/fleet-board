@@ -293,14 +293,35 @@ messages and enforces ownership.
   `inbox_after` batch, inbox event stream (live and replay) and inbox wait
   result set the item names of each message from the item's current board
   (`Store::scope_inbox_items`, one read snapshot). A message about an item
-  on a board where the caller holds a grant keeps its item and board
-  reference and its subject. Otherwise the message has no item and board
-  reference, a board-generated notice has no subject, and a direct message
-  keeps its subject. A deleted item counts as a board without a grant. The
+  on a board where the caller holds a grant keeps its item reference, and
+  `ref.board` is the item's current board. Otherwise the message has no item
+  and board reference, a board-generated notice has no subject, and a direct
+  message keeps its subject. A deleted item counts as a board without a
+  grant. A notice that is not a direct message and stored a board that the
+  caller cannot read keeps the readable item but has no subject, no answers
+  and a fixed body line; a duplicate or move notice with such a board is
+  hidden. A duplicate or move notice is also hidden when its event (read at
+  `ref.seq`) is missing or is not of a kind that fits the topic. When that
+  event names a task or board that the caller cannot read (the other task,
+  the destination board, the event's own item board or the source board), the
+  notice keeps the readable item and has no subject, no answers and a fixed
+  body line. A hidden notice has no `answers`, and the daemon replaces the
+  `body` of a full message with a fixed line and drops its `instructions`.
+  A hosted overflow digest keeps its
+  topic counts and has no per-item entries. The
   `board` and `about` filters and the page keys read the stored message, and
-  a page keeps every row it matched. A local daemon gives messages as
-  stored. The PostgreSQL store refuses a hosted inbox read. A hosted delivery
-  names an item, and a fleet mention
+  a page keeps every row it matched. The SQLite scoping read has its own
+  5 s time budget, not the `query_items` page budget, and an exhausted budget
+  is the retryable `unavailable` (`details.reason` `query_budget`). It takes
+  a `query_items` permit, so behind slow pages it can wait and then fail with
+  `details.reason` `query_busy`. A matched
+  inbox wait scopes its message within the reply deadline. The inbox event
+  stream scopes a page of ready events (at most 100, one generation) in one
+  read. That read ends with the stream (client close, revoked credential,
+  shutdown, end of the stream watch) and with the 5 s release deadline;
+  the client resumes from its last `Last-Event-ID`. A local daemon
+  gives messages as stored. The PostgreSQL store refuses a hosted inbox
+  read. A hosted delivery names an item, and a fleet mention
   summary quotes a comment, only while the recipient holds a grant on its
   current board. A duplicate notice names the other task only to a recipient
   with a grant on that task's board. A hosted `mark_duplicate` needs a grant on
@@ -344,6 +365,13 @@ messages and enforces ownership.
   download the grant on its attachment's board from before its content
   opens. A read whose watch ends while it runs runs again with a new
   watch. Hosted HTTP MCP tools use the same checks as RPC (§5).
+  A hosted `/mcp` `events/stream` that reads the inbox registers one watch
+  on the agent, its grants and item moves before its first scoping read,
+  within the 5 s decision budget; a timeout or an error is a retryable
+  `unavailable`. The frame gate checks that watch for every frame, as it
+  checks the board membership watch: a committed end or the end of the
+  frame's budget ends the stream, and the client resumes from its last
+  cursor. A board subscription and a local daemon do not change.
   A hosted download reads the watch of its own
   attachment, which a delete of the attachment, its comment, item or board,
   or an end of the caller's grant ends; a delete elsewhere does not end it.
@@ -562,15 +590,40 @@ that duplicate's board.
     `if_version` works with or without `wait`, and a replacement wait
     changes the version. Migration `0046` assigns IDs to active plain waits
     without one. With a daemon that lacks `wait.identity`, use `if_version`.
-  - **Wait re-activation** (feature `wait.reactivate`): the questions of a
-    wait that a comment or `clear_waiting` ended stay answerable, and the wait
-    can come back. `get_wait { item }` reads the oldest active row, else
+  - **Wait ends**: both stores use the actor's role, not the method, to
+    distinguish a reply from a withdrawal. The recipient can answer
+    (`answered`), comment (`commented`) or explicitly clear (`cleared`).
+    An asker who is not the recipient withdraws the wait (`withdrawn`).
+    All others, including board and local administrators, need `force: true`
+    (`forbidden/wait_clear_requires_force` otherwise). A deliberate clear
+    records `forced: true`, `clear_kind: "forced"` and any supplied reason.
+    Only the SQLite options method accepts force until `wait.multi` ships.
+  - **Wait re-activation** (feature `wait.reactivate`): a member can reactivate
+    a recipient clear or comment, or a duplicate end after the item reopens.
+    The recipient can also answer those structured waits late. Only the asker
+    or a local administrator can reactivate a withdrawal. It takes no late
+    answer. Forced, replaced, answered and unknown ends allow neither action.
+    `get_wait { item }` reads the oldest active row, else
     the visible end with greatest `ended_seq`. Only items without rows
     use the newest `waiting_on` change in the last `limits::WAIT_LOOKUP_EVENTS`
     (500) item events. Hosted fallback requires a visible event on the
     current board. Wire states are `active`, `cleared` and `answered`.
+    For `cleared`, check `clear_kind`, not the state alone. For a stored
+    `cleared` kind, compare the event actor or row `ended_by` with the
+    recipient first. A match keeps `cleared`. Otherwise a match with a
+    known asker means `withdrawn`. An absent or unmatched ender classifies
+    as `unknown`. Other explicit kinds take priority.
+    For a single-wait event without a kind (including SQLite before 0046),
+    use the answers, force flag or duplicate move or release, in that order. These
+    identify the outcome even without an actor. Otherwise compare the actor
+    ID with the recipient first. A matching recipient's comment or explicit
+    clear permits reactivation and a late answer to a structured question.
+    A match with a known asker means withdrawal. With no match or no actor,
+    the outcome is `unknown`, even with a comment ID. Neither action applies.
+    The shared contract covers 12 untyped ends: four operation records,
+    three recipient ends, one withdrawal and four unknown ends.
     `reactivate_wait { item, wait?, if_version?, if_owner? }`
-    makes a `cleared` wait the active wait again in one transaction: the same
+    makes an eligible wait active in one transaction: the same
     `wait_id`, questions and asker, `waiting_since` now, and one
     `item_updated` event whose `waiting_on` change has `from: null`, a `to` and
     `reactivated: true`. The notice rules read that change, so the waited-on
@@ -581,7 +634,7 @@ that duplicate's board.
     PostgreSQL returns `conflict/wait_cleared` if the request names an ID
     other than the active ID. An answered wait, a duplicate item or no wait is
     `conflict/wait_cleared` and writes nothing. `answer_wait` also accepts a
-    `cleared` wait with the same `wait_id`: it records the answer comment and
+    late answer with the same `wait_id`: it records the answer comment and
     the `waiting_on` change (`from` is the ended wait) as for an active wait,
     and the wait is then `answered`. An answered wait stays answered when its
     answer comment is deleted. Writes to one item run on the single
@@ -593,13 +646,6 @@ that duplicate's board.
     only the caller's wait on that recipient. A different asker or a competing
     reactivation gets `conflict/wait_exists`. Members can use `clear_waiting`;
     an untargeted clear of several waits returns `conflict/ambiguous_wait`.
-    A single-wait clear by the asker records `cleared`. The options path
-    records `withdrawn` if the asker is not the recipient.
-    `clear_waiting_with_options` requires `force: true` from anyone other than the
-    recipient, asker or local admin (`forbidden/wait_clear_requires_force`). It
-    records `clear_kind: "forced"`, `forced: true` and the optional reason.
-    `reactivate_wait` accepts cleared and withdrawn waits. `answer_wait` accepts
-    active and cleared waits only (`conflict/wait_cleared` otherwise).
   - **Expired wait targets** (feature `wait.target_expired`): the expiry sweep
     disables a non-human agent and, in the same write, records its active
     waits. It reads `item_waits_active_agent_since` in `(since, item_id,
@@ -761,7 +807,8 @@ again by it (maintainer decision 6).
   pull-request selectors (§3 "Pull-request references") and the owner-liveness
   filters (`stale_for_secs`, `owner_state`); every criterion given must hold.
   `waiting_on` uses `item_waits_active_agent_since` and returns each item
-  once. `find_items` rejects `sort: "waiting"`.
+  once. On SQLite, `find_items` with `sort: "waiting"` requires `waiting_on`
+  and pages by the recipient's active wait start time and item ID.
   The CLI's `task find --mine` is `find_items { owner: <caller> }` without a
   board (N2). Fields are
   indexed by `(key, value)` and links by `(kind, target)`, so each lookup
@@ -987,7 +1034,8 @@ search per end (the primary key `(kind, a, b)`, then the reverse index
   root does not issue a fresh mention notice. An explicit mention outside
   that copied quotation still does.
   A comment clears a wait automatically only for a single active wait
-  addressed to the commenter on the item.
+  addressed to the commenter on the item. On SQLite, the store option
+  `clear_wait` requires that exact active wait ID in the same transaction.
 - **Comment edits** (`comment.edit`). Only the
   comment's author edits it, agents and humans alike. Nobody edits words in
   another author's name: a board admin and the local administrator get
@@ -1698,8 +1746,8 @@ the optional `wait_id`, question, comment and notice fields, the
 `wait_cleared` conflict reason and the structured wait limits above. It does
 not add a migration: new fields are persisted in the existing JSON item,
 event, comment and message payloads. The feature `wait.reactivate` announces
-the `get_wait` and `reactivate_wait` methods, the late `answer_wait` of a
-cleared wait and the optional `reactivated` field of the `waiting_on` change.
+the `get_wait` and `reactivate_wait` methods, the late `answer_wait` of an
+eligible wait and the optional `reactivated` field of the `waiting_on` change.
 The feature `wait.target_expired` announces the optional `target_expired` field
 of the `waiting_on` change, the expiry-sweep event and asker notice for active
 waits on an expired non-human agent, and the expiry check in `set_waiting` and
@@ -1868,8 +1916,13 @@ Upload: `PUT /api/v1/attachments`
   holds (a refused upload never publishes), waits at most 30 s for the shared
   blob lock (else retryable `unavailable`, the staged file discarded),
   calls `publish`, then `add_attachment`, which rechecks everything in its
-  transaction. A failure before publish discards the staged bytes; a published
-  blob whose row never committed is left for the collector.
+  transaction. A failure before publication discards the staged bytes.
+  If the row does not commit after publication, the daemon tries to
+  record the blob in `blob_erasures` and erases it before it replies (§5,
+  comment delete). It keeps the file while another attachment uses the same
+  bytes. If it cannot record or finish the erasure, the next sweep or
+  collector pass cleans up the file. It returns the original
+  attachment write error.
 - **Bounded staging.** At most 4 uploads stage at once per daemon, so staged
   bytes stay under 4 × the file cap, and at most 2 per agent (beyond that,
   retryable `rate_limited`), so one agent can't hold every slot. Once it has
@@ -2156,7 +2209,7 @@ One structure and one text grammar serve every list, filter bar, saved view, CLI
   - `rank`: one board only, status position then rank (the board's columns). It is the default for one board. A board named twice (or by slug and id) counts as one. Across boards it is `invalid_request`, because manual order exists only within one status column of one board. With a grouping other than `status` (or with a sub-grouping) it is `invalid_request` too.
   - `unified`: priority (urgent first, unknown last), board slug and id, status position and id, rank. It is the default for several boards or `all_boards`.
   - `priority`, `created`, `updated`, `status_changed`, `title` (ASCII letters compared without case, then bytewise), `completed` (cards that are not complete come last in both directions), `estimate` (points; cards with no estimate come last in both directions, read as a second index range like `completed`) and `due` (the due date; cards with no due date come last in both directions, read the same way over migration 0039's indexes), each ascending or `_desc`.
-  - `waiting` (feature `query.waiting_order`): when the current wait started (`waiting_since`), each ascending or `_desc`. `waiting_desc` with `waiting:@me` is the "Waiting on you" list, newest first. The filter must have a top-level `waiting:` condition that names agents (or an OR group of only such conditions), so every card of the page has a wait; any other filter is `invalid_request`. A few waits read through the small set (`items_waiting_on`). Above the small-set cap, the page seeks in `items_waiting_since (waiting_on, waiting_since, id)` (migration `0041`) and never sorts all the waits: a top-level `waiting:` condition with one agent reads that agent's waits in key order from its token; several agents or an OR group read at most limit + 1 matching waits of each agent, one read per agent from the same token, and merge each read into the page by `(waiting_since, id)` (the page keeps at most limit + 1 rows plus one read). A read also visits that agent's waits that the scope or another condition rejects, under the page deadline. The token is the same on every path, so a page can continue on another path. A page never reads every task. `docs/perf/query-items-bench.md` measures each shape at 10,000 waits.
+  - `waiting` (feature `query.waiting_order`): the earliest active wait on each item among the recipients of the first qualifying term, ascending or `_desc`. `waiting_desc` with `waiting:@me` is the "Waiting on you" list, newest first. The filter must have a top-level `waiting:` condition that names agents (or an OR group of only such conditions), so every card of the page has a wait; any other filter is `invalid_request`. The small set groups active rows by item and uses `MIN(since)`. The other path seeks in `item_waits_active_agent_since`, checks for earlier selected waits with `item_waits_active_item`, and merges at most limit + 1 matches per recipient by `(since, item_id)`. A read also visits that agent's waits that the scope or another condition rejects, under the page deadline. The token is the same on every path, so a page can continue on another path. A page never reads every task. `docs/perf/query-items-bench.md` measures each shape at 10,000 waits.
   - Every order breaks ties by item id, in the order's direction.
 - **Result:** `{items, next?, cursor}`, the shape of a page (`Page<ItemCard>`). Each card carries its `status_category`. Agent references carry `presence`, as on the board view and `get_unified_column` (an optional field). The `cursor` is the one the page's snapshot is consistent with.
 - **Grouping:** `group_by` takes `status`, `status_category`, `owner`, `priority`, `label_group:NAME`, `project`, `parent` or `board`. `sub_group_by` takes another of them.
@@ -2221,7 +2274,7 @@ One structure and one text grammar serve every list, filter bar, saved view, CLI
   - A stop in the wait for a query permit or a read connection is `QueryBusy`. A stop after the page started, a lock wait included, is `QueryBudget`.
   - The page removes the handlers and puts the usual busy timeout (5 s) back when it ends, also after an error.
   - **The small set** (PR G). A selective filter, for example a rare owner, matches few cards. But the walk and the keyed range read each row that the filter rejects. So the page first does a probe:
-    - Some conditions of the top-level AND have an index: `owner`, `creator`, `waiting`, `parent` and `project` with a list of ids (`items_owner`, `items_created_by`, `items_waiting_on`, `items_parent`, `items_project`), and `label` with `includes_any` or `includes_all` (`item_labels_label`). A condition in an OR group, a negated condition and `empty` are not candidates.
+    - Some conditions of the top-level AND have an index: `owner`, `creator`, `waiting`, `parent` and `project` with a list of ids (`items_owner`, `items_created_by`, `item_waits_active_agent_since`, `items_parent`, `items_project`), and `label` with `includes_any` or `includes_all` (`item_labels_label`). A condition in an OR group, a negated condition and `empty` are not candidates.
     - Each condition gives one candidate, but `label` with `includes_all` gives one candidate for each of its values. The probe uses one order: the filter's terms in order, and inside an `includes_all` condition its label groups in order. For each candidate, the page counts the index entries, but reads at most `limits::QUERY_SMALL_SET_CAP + 1` (1,001) of them. The page counts at most `limits::QUERY_SMALL_SET_PROBES` (8) candidates, so the probe reads at most about 8,008 index entries. The order of the terms gives no selectivity guarantee: the store does not reorder them. So put the most selective term first. A candidate that the bound-value check skips is not a count, because it reads nothing. When no counted candidate fits, the page uses the walk or the keyed range, with no error. The first candidate with 1,000 entries or fewer selects the page's rows. The count includes every board and kind, because the read reads each entry of the index.
     - At or below the cap, one statement reads only the counted range of that index. Its `FROM` clause is a subquery that holds only the counted values, as the outer loop (`CROSS JOIN`). So another condition on the same column never becomes the index range. It applies the full filter. It sorts the rows with the order's full key and the same keyset predicate. `unified` sorts by `(-priority, board slug BINARY, board id, status position, status id, rank, id)` and `rank` by `(status position, status id, rank, id)`. The keyed orders, `completed` too, use their usual statements.
     - Above the cap, the page uses the walk or the keyed range. A filter that matches many rows fills a page fast there.
@@ -2601,40 +2654,71 @@ of every deleted item (below, "What an item or board delete clears").
   name `deleted-attachment`, the type `application/octet-stream` and a zero
   hash, and the removal events and the delete's own result carry only that
   metadata (id, size, uploader and time stay); each blob file that no
-  attachment uses any more gets a durable `blob_erasures` record in the
-  same transaction. The store does no file I/O: the daemon's attachment
-  service, which owns the blob files and the collector, erases those files
-  before the delete answers (under the exclusive blob lock, with the
-  references checked again, so a file that an upload of the same bytes uses
-  again stays), then removes the records. The erase runs in its own task,
-  so a client that drops the request after the commit does not stop it. A
-  file that the blob store cannot delete keeps its record. Each record
-  names the deletes that made it (`blob_erasure_sources`, ids only: a
-  comment, or a deleted item or board). The `unavailable` answer of a delete is
+  attachment uses any more gets a `blob_erasures` record in the same
+  transaction. SQLite reads the records and checks their references in
+  one snapshot. It syncs the WAL before the attachment service unlinks a
+  file. The attachment service holds the exclusive blob lock. It keeps
+  files still in use and erases unused files before the delete answers.
+  It then removes the records. The store write and the erase run in one
+  detached task. A dropped request does not stop that task. A file that
+  the blob store cannot delete keeps its record. Each record names the
+  deletes that own it (`blob_erasure_sources`). It stores only ids: a
+  comment, a deleted item or board, or a removed attachment.
+  A delete request takes one of four delete permits before it starts.
+  If none frees within 10 s, the answer is a retryable `unavailable` that says
+  the delete capacity is busy, and nothing is deleted.
+  The `unavailable` answer of a delete is
   `retryable: true` when a retry acts on the same deleted object:
   a keyed retry replays the result and runs the erase again, and an
   unkeyed second comment delete (by the comment id) changes nothing and
   runs it too; the retry answers success once the file is gone. An unkeyed
   item or board delete answers `retryable: false` and says that the delete
   committed: a second delete would resolve its number, key or slug again,
-  which can now name another item or board. The daemon tries to erase the
-  file at its next start or collector pass. A keyed retry of an item or board delete that
+  which can now name another item or board. The daemon tries the pending
+  erase again at its next start and at each collector pass.
+  An unkeyed attachment delete also answers `retryable: false` after commit.
+  A repeat answers `not_found`. After the erase, an unkeyed attachment
+  delete reads its item and comment again. If the item is gone, or the
+  comment is gone or deleted, the answer has the placeholder metadata
+  (`deleted-attachment`, `application/octet-stream`, a zero hash). If that
+  read fails, the answer is a non-retryable `unavailable` that names no
+  file metadata. Without a key, `board attach rm` sends the fixed key
+  `attach-rm:<attachment>`, so the same command replays the delete.
+  If a delete has committed and the owner of the blob root refuses the file
+  erase, the answer is a non-retryable `unavailable`.
+  The file and its pending record stay until the operator resolves the owner
+  or follows the restore guide.
+  A keyed delete reads its own ledger row again after the erase and answers
+  from it, so the answer has a redaction that a parent delete made during
+  the erase. The row must have the cursor and the write time (`created_at`)
+  of the request. A first write wrote its row at the request time. A writer
+  replay reads the time of its row by the lookup path of the request
+  (scoped for a hosted agent). If the row is gone, another row has the key,
+  or a read of the row fails, the delete answers the read-first
+  `unavailable` after the erase. A credential or visibility refusal stays.
+  A keyed retry of an item or board delete that
   named its target by number, key or slug cannot resolve that reference
   any more: it reads the deleted id from the delete's own `item_deleted`
   or `board_deleted` event at or before the stored result's cursor
   (`Store::deleted_at`), so it too fails while that delete's own record
-  stays pending. The pass also tries every other pending record,
-  but a file of another comment that keeps failing is only logged (the
-  error kind), so it never blocks another delete's answer. A record goes only as the erase found it: an
-  erased file's record goes, and a record whose key an attachment still
-  used goes only while that use exists, in the same transaction, so a
-  delete that removed the last use after the check keeps its own record.
-  An upload is admitted again under the publication lock, so an upload
-  admitted before a delete cannot publish the erased file again; a file
-  that an upload published before its attachment commit failed gets a
-  record at once and is erased before the upload answers. Logs carry the
-  error kind, never a blob key. A record that a stopped daemon left behind
-  is completed at the next start and at each collector pass;
+  stays pending. The pass also tries every other pending record. A file
+  that another delete owns does not block this delete's answer. The
+  pass removes the record for an erased file. If a file stays in use,
+  the store removes the record only if an attachment still uses it in
+  the transaction.
+  The daemon rechecks upload admission under the publication lock.
+  If the attachment write fails after publication,
+  the daemon tries to record and erase the unused file before it replies.
+  It keeps the file while another attachment uses the same bytes. This
+  work runs in the same task as the write. A dropped request does not
+  stop it. If recording or sweeping fails, the next sweep or collector
+  pass can clean up the file. The upload returns the original write error.
+  A standalone attachment delete also records and erases the file whose
+  last use it removes. The record names the attachment and its comment.
+  If the attachment has no comment, the record names the attachment and
+  its item. A delete of a different attachment does not own the record.
+  Erase and backup failures log the error kind, not a blob key. The daemon
+  tries any pending record at the next start and at each collector pass;
 
 - appends `comment_deleted` and `item_counters`.
 
@@ -2693,8 +2777,9 @@ generation right before they send:
   replay page (it reads every event from the store; its feed is only a
   wake). Each handoff carries the generation that the hub checked, and the
   HTTP SSE handler puts the formatted chunk with that tag in its egress
-  queue (up to 256 chunks, and one more that the producer holds, for a slow
-  client). When a chunk leaves the queue, the handler compares the tag with
+  queue (up to 256 chunks for a slow client, and the producer holds up to
+  100 more: the chunks of one page of a hosted inbox stream, one chunk on
+  any other stream). When a chunk leaves the queue, the handler compares the tag with
   `started` again: when they differ, the stream ends there and drops the
   queue, and the client resumes with `Last-Event-ID` and gets the redacted
   replay.
@@ -2807,7 +2892,10 @@ generation right before they send:
   a data-free 410. At a passed deadline, a read, a wait, a poll or a
   cancel gets the retryable `unavailable`; a first-run write with board data
   or a keyed replay gets the read-first `unavailable` (`retryable: false`);
-  a first-run `read_messages` gets `details.reread_ids`. A client follows
+  a first-run `read_messages` gets `details.reread_ids`. A scoping read of
+  a first-run `read_messages` that fails after the messages are marked read
+  gets the same answer; the failure of a keyed replay is a plain retryable
+  `unavailable`. A client follows
   `retryable` and the recovery details, not the status code. A wiki write
   reply holds no stored text. The hand-off
   is in process: the credential decision covers the return of the
@@ -2822,7 +2910,10 @@ generation right before they send:
   store records it in a commit note that the transport opens around the
   dispatch (a task-local scope in `board-store`). So a request's own delete
   does not withhold its reply. A delete that commits after the request's
-  commit and before the check does. The global check includes deletes
+  commit and before the check does. A first-run attachment delete whose
+  answer has the placeholder metadata holds no removable text: only the
+  credential check and a hosted watch decide its release. The global check
+  includes deletes
   of other text. For a hosted write or replay that watches the items in
   its result, the watches cover item deletes. Its generation check uses
   the last commit excluding item deletes. Board deletes, comment deletes
@@ -3060,7 +3151,7 @@ a relay already received, are delivered copies.
 | RPC method class | Methods | When `started` changed after the noted generation |
 |---|---|---|
 | Read | every method that does not mutate, except the two below | in the handler: waits for the generation to settle and runs the read again (after three runs, a retryable `unavailable`); in the request guard: a retryable `unavailable` (hosted: after a wait for a rollback within 5 s, and past it with no delete claimed) |
-| Keyed mutation, replayed | a mutation with an idempotency key (or a `create_item` key) whose result is a replay | waits for the generation to settle and reads the stored result again, which the delete rewrote, without running the request or a delete's erasure pass; when the stored result is gone or replaced, the read-first `unavailable` (`retryable: false`, `details.read_first`); in the request guard: the same read-first `unavailable`, also past the 5 s budget of a hosted reply; a hosted replay waits within that budget for a rollback and goes out when no delete commits |
+| Keyed mutation, replayed | a mutation with an idempotency key (or a `create_item` key) whose result is a replay | waits for the generation to settle and reads the stored result again, which the delete rewrote, without running the request again (a keyed delete replay runs its erasure pass once, before this read again); when the stored result is gone or replaced, the read-first `unavailable` (`retryable: false`, `details.read_first`); in the request guard: the same read-first `unavailable`, also past the 5 s budget of a hosted reply; a hosted replay waits within that budget for a rollback and goes out when no delete commits |
 | Mutation, first run | a mutation whose result comes from its own commit | never runs again; in the request guard, compared with the generation at the request's own commit: when it changed, the read-first `unavailable` that says the change committed; a hosted `read_messages` gets a retryable `unavailable`, and the same request reads its messages again; the eight methods whose replies hold no removable text are not checked (above) |
 | Upload, keyed replay | `PUT /api/v1/attachments` whose key replays | the read-first `unavailable`; a hosted replay waits within the 5 s budget for a rollback and goes out when no delete commits |
 | Upload, first run | `PUT /api/v1/attachments` that commits | as a first-run mutation |
@@ -3272,7 +3363,10 @@ wrote its own events, it clears every stored copy:
   `blob_erasures` record owned by the deleted item or board (in
   `blob_erasure_sources`), and the daemon erases it before the delete
   answers, with the rules of a comment delete (a retryable `unavailable`
-  while one of its own records stays pending).
+  while one of its own records stays pending). In the same transaction,
+  the delete takes ownership of pending records for the attachments and
+  comments it removes. A delete does not own records of another item or
+  board.
 - **Writer**: the delete runs alone in its writer batch, raises the
   redaction generation, truncates the WAL after the commit, and records the
   compaction marker, as a comment delete does.
@@ -3725,7 +3819,8 @@ fn feed(&self) -> EventFeed;
 - `WriteCtx { actor, now, idempotency: Option<Idempotency { key, method,
   fingerprint }> }`.
 - `lookup_idempotency(agent, key, method, fingerprint, now) -> Option<StoredResult
-  { value, cursor }>` (records are keyed by `(agent, key)`, so one agent can
+  { value, cursor, created_at }>`
+  (records are keyed by `(agent, key)`, so one agent can
   never replay another's result; results that carry a token are never stored) lets the daemon answer a retried mutation **before**
   resolving its refs: a retried `delete_board web` must replay its stored
   result even though `web` no longer resolves. The daemon checks it first
@@ -4386,13 +4481,25 @@ One database file `$BOARD_HOME/board.db`.
 
   **46 → 45 downgrade (multi-wait items).** Stop the daemon and every agent
   that can start it. Keep the schema 45 backup. Use the file-based
-  procedure above. This step requires version 46, at most one active wait
-  per item and no active structured project wait. It keeps events, including
-  expiry markers, and deletes the wait rows. Schema 45 reads an active wait
-  from the item. Otherwise it reads the first `waiting_on` change in the
-  newest matching event among the last 500 item events. That change must
-  reproduce the latest stored end, including its questions and outcome.
-  Schema 45 cannot distinguish withdrawal or forced closure from a clear.
+  procedure above. This step requires version 46. It keeps events and
+  deletes the wait rows. Schema 45 reads one active wait from the item.
+  Otherwise it reads the first `waiting_on` change in the newest matching
+  event among the last 500 item events. It cannot read an end beside an
+  active wait, or more than one end. The event must reproduce the stored
+  end on the current board, including questions, time, comment and outcome.
+  The board check also applies to items with only event history.
+
+  Schema 45 reads comments and duplicate ends as clears. The event keeps
+  the exact kind for the next upgrade. Schema 45 cannot enforce withdrawal,
+  forced closure or replacement, or recover expiry on an ended wait. The
+  step refuses those ends. It also refuses active or cleared structured
+  project waits because schema 45 cannot answer them after reactivation.
+
+  The card, item detail and item columns must agree with the active wait.
+  Schema 45 keeps the events, not the expiry flag. The next upgrade must
+  recover that flag from the newest `waiting_on` change. An expiry marker
+  without the assigned wait ID or a later change for another recipient
+  can prevent recovery. In that case the step refuses the downgrade.
   A refusal changes nothing. Rehearse the procedure on a copy.
 
   ```sql
@@ -4405,36 +4512,94 @@ One database file `$BOARD_HOME/board.db`.
     v INTEGER NOT NULL CONSTRAINT "this step needs user_version 46" CHECK (v=46));
   INSERT INTO downgrade_version_guard SELECT user_version FROM pragma_user_version;
   CREATE TEMP TABLE downgrade_waits_guard (
-    single_active INTEGER NOT NULL CONSTRAINT "items must have at most one active wait" CHECK (single_active=1),
+    single_wait INTEGER NOT NULL CONSTRAINT "items must have at most one wait" CHECK (single_wait=1),
     no_project_structured INTEGER NOT NULL CONSTRAINT "structured project waits must be absent" CHECK (no_project_structured=1),
-    readable INTEGER NOT NULL CONSTRAINT "schema 45 must reproduce the latest ended wait" CHECK (readable=1));
+    same_board INTEGER NOT NULL CONSTRAINT "ended waits must match the current board" CHECK (same_board=1),
+    readable INTEGER NOT NULL CONSTRAINT "schema 45 must reproduce each ended wait" CHECK (readable=1));
+  WITH latest AS MATERIALIZED (
+    SELECT i.id,i.kind,i.board_id,e.board_id AS origin,e.at,e.actor,
+      e.kind IN ('item_moved','item_released') AND json_extract(e.data,'$.reason')='marked_duplicate' AS marked,
+      (SELECT value FROM json_each(e.data,'$.changes') WHERE json_extract(value,'$.field')='waiting_on'
+       ORDER BY key LIMIT 1) AS delta
+    FROM items i JOIN events e ON e.seq=(
+      SELECT seq FROM events WHERE item_id=i.id AND kind IN ('item_updated','item_moved','item_released')
+        AND seq>=coalesce((SELECT seq FROM events WHERE item_id=i.id ORDER BY seq DESC LIMIT 1 OFFSET 499),0)
+        AND EXISTS (SELECT 1 FROM json_each(events.data,'$.changes') WHERE json_extract(value,'$.field')='waiting_on')
+      ORDER BY seq DESC LIMIT 1)
+    WHERE i.waiting_on IS NULL),
+  ends AS MATERIALIZED (
+    SELECT *,CASE
+      WHEN json_extract(delta,'$.clear_kind')='cleared' THEN CASE
+        WHEN actor=json_extract(delta,'$.from.agent.id') THEN 'cleared'
+        WHEN actor=json_extract(delta,'$.from.asker.id') THEN 'withdrawn'
+        ELSE 'unknown' END
+      WHEN json_extract(delta,'$.clear_kind') IS NOT NULL THEN json_extract(delta,'$.clear_kind')
+      WHEN json_extract(delta,'$.answers') IS NOT NULL THEN 'answered'
+      WHEN json_extract(delta,'$.forced') THEN 'forced'
+      WHEN marked THEN 'duplicate'
+      WHEN actor=json_extract(delta,'$.from.agent.id') THEN
+        CASE WHEN json_extract(delta,'$.comment') IS NOT NULL THEN 'commented' ELSE 'cleared' END
+      WHEN actor=json_extract(delta,'$.from.asker.id') THEN 'withdrawn'
+      ELSE 'unknown' END AS outcome
+    FROM latest WHERE json_extract(delta,'$.to') IS NULL AND json_extract(delta,'$.from.wait_id') IS NOT NULL)
   INSERT INTO downgrade_waits_guard SELECT
-    NOT EXISTS (SELECT 1 FROM item_waits WHERE state='active' GROUP BY item_id HAVING count(*) > 1),
+    NOT EXISTS (SELECT 1 FROM item_waits GROUP BY item_id HAVING count(*) > 1),
     NOT EXISTS (SELECT 1 FROM item_waits w JOIN items i ON i.id=w.item_id
-      WHERE i.kind='project' AND w.state='active' AND json_extract(w.data,'$.questions') IS NOT NULL),
-    NOT EXISTS (SELECT 1 FROM items i JOIN item_waits w ON w.wait_id=(
-      SELECT wait_id FROM item_waits WHERE item_id=i.id AND state!='active'
-      ORDER BY ended_seq DESC, wait_id DESC LIMIT 1)
-      WHERE i.waiting_on IS NULL AND (w.state NOT IN ('cleared','answered') OR (
-        SELECT e.at=w.ended_at AND json_extract(c.value,'$.to') IS NULL
-          AND json_extract(c.value,'$.from.wait_id')=w.wait_id
-          AND json_extract(c.value,'$.from.agent') IS json_extract(w.data,'$.agent')
-          AND json_extract(c.value,'$.from.asker') IS json_extract(w.data,'$.asker')
-          AND json_extract(c.value,'$.from.question')=w.question
-          AND json_extract(c.value,'$.from.questions') IS json_extract(w.data,'$.questions')
-          AND json_extract(c.value,'$.comment') IS w.ended_comment
-          AND (json_extract(c.value,'$.answers') IS NOT NULL)=(w.state='answered')
-        FROM events e CROSS JOIN json_each(e.data,'$.changes') c
-        WHERE e.item_id=i.id AND e.kind IN ('item_updated','item_moved','item_released')
-          AND e.seq>=coalesce((SELECT seq FROM events WHERE item_id=i.id
-            ORDER BY seq DESC LIMIT 1 OFFSET 499),0)
-          AND json_extract(c.value,'$.field')='waiting_on'
-        ORDER BY e.seq DESC,c.key LIMIT 1) IS NOT 1));
+      WHERE i.kind='project' AND w.state IN ('active','cleared') AND json_extract(w.data,'$.questions') IS NOT NULL)
+      AND NOT EXISTS (SELECT 1 FROM ends WHERE kind='project' AND json_extract(delta,'$.answers') IS NULL
+        AND json_extract(delta,'$.from.questions') IS NOT NULL),
+    NOT EXISTS (SELECT 1 FROM ends WHERE origin IS NOT board_id),
+    NOT EXISTS (SELECT 1 FROM ends WHERE outcome NOT IN ('cleared','commented','duplicate','answered')
+      OR (outcome='answered')<>(json_extract(delta,'$.answers') IS NOT NULL))
+      AND NOT EXISTS (SELECT 1 FROM item_waits w LEFT JOIN ends ON ends.id=w.item_id
+        WHERE w.state!='active' AND (w.state NOT IN ('cleared','answered') OR w.target_expired
+          OR origin IS NOT w.board_id OR at IS NOT w.ended_at
+          OR json_extract(delta,'$.from.wait_id') IS NOT w.wait_id
+          OR json_extract(delta,'$.from.agent') IS NOT json_extract(w.data,'$.agent')
+          OR json_extract(delta,'$.from.asker') IS NOT json_extract(w.data,'$.asker')
+          OR json_extract(delta,'$.from.question') IS NOT w.question
+          OR json_extract(delta,'$.from.questions') IS NOT json_extract(w.data,'$.questions')
+          OR json_extract(delta,'$.comment') IS NOT w.ended_comment
+          OR json_extract(delta,'$.reason') IS NOT json_extract(w.data,'$.clear_reason')
+          OR outcome IS NOT coalesce(json_extract(w.data,'$.clear_kind'),CASE
+            WHEN w.state='answered' THEN 'answered' WHEN w.ended_comment IS NOT NULL THEN 'commented' ELSE 'cleared' END)
+          OR ((outcome='cleared' OR (outcome='commented' AND json_extract(w.data,'$.clear_kind') IS NULL))
+            AND w.ended_by IS NOT w.agent_id)
+          OR (outcome='answered')<>(w.state='answered')));
+  CREATE TEMP TABLE downgrade_active_guard (
+    projected INTEGER NOT NULL CONSTRAINT "active wait projections must match" CHECK (projected=1),
+    expiry INTEGER NOT NULL CONSTRAINT "the upgrade must reproduce active wait expiry" CHECK (expiry=1));
+  WITH copies AS (SELECT id,card AS body FROM items UNION ALL SELECT id,data FROM items)
+  INSERT INTO downgrade_active_guard SELECT
+    NOT EXISTS (SELECT 1 FROM item_waits w WHERE w.state='active' AND NOT EXISTS (
+      SELECT 1 FROM items i WHERE i.id=w.item_id AND i.board_id=w.board_id AND i.number=w.item_number))
+    AND NOT EXISTS (SELECT 1 FROM items i LEFT JOIN item_waits w ON w.item_id=i.id AND w.state='active'
+      WHERE i.waiting_on IS NOT w.agent_id OR i.waiting_by IS NOT w.asker_id
+        OR i.waiting_question IS NOT w.question OR i.waiting_since IS NOT w.since)
+    AND NOT EXISTS (SELECT 1 FROM copies p LEFT JOIN item_waits w ON w.item_id=p.id AND w.state='active'
+      WHERE json_extract(body,'$.wait_id') IS NOT w.wait_id
+        OR json_extract(body,'$.waiting_on') IS NOT json_extract(w.data,'$.agent')
+        OR json_extract(body,'$.waiting_by') IS NOT json_extract(w.data,'$.asker')
+        OR json_extract(body,'$.waiting_on.id') IS NOT w.agent_id
+        OR json_extract(body,'$.waiting_by.id') IS NOT w.asker_id
+        OR json_extract(body,'$.waiting_question') IS NOT w.question
+        OR json_extract(body,'$.waiting_questions') IS NOT json_extract(w.data,'$.questions')
+        OR json_extract(body,'$.waiting_since') IS NOT w.since
+        OR (w.wait_id IS NOT NULL AND (json_extract(body,'$.id') IS NOT w.item_id
+          OR json_extract(body,'$.board_id') IS NOT w.board_id OR json_extract(body,'$.number') IS NOT w.item_number))),
+    NOT EXISTS (SELECT 1 FROM item_waits w WHERE w.state='active' AND w.target_expired IS NOT coalesce((
+      SELECT json_extract(c.value,'$.target_expired')=1 AND json_extract(c.value,'$.to.wait_id') IS w.wait_id
+        AND json_extract(c.value,'$.to.agent.id')=w.agent_id AND json_extract(c.value,'$.to.asker.id') IS w.asker_id
+        AND json_extract(c.value,'$.to.question')=w.question
+      FROM events e CROSS JOIN json_each(e.data,'$.changes') c
+      WHERE e.item_id=w.item_id AND e.kind IN ('item_updated','item_moved','item_released')
+        AND json_extract(c.value,'$.field')='waiting_on' ORDER BY e.seq DESC,c.key LIMIT 1),0));
   DELETE FROM item_waits WHERE state!='active';
   UPDATE items SET card=json_remove(card,'$.waits'), data=json_remove(data,'$.waits')
     WHERE json_extract(card,'$.waits') IS NOT NULL OR json_extract(data,'$.waits') IS NOT NULL;
   DROP TABLE item_waits;
   PRAGMA user_version=45;
+  DROP TABLE downgrade_active_guard;
   DROP TABLE downgrade_waits_guard;
   DROP TABLE downgrade_version_guard;
   COMMIT;
@@ -4790,6 +4955,13 @@ One database file `$BOARD_HOME/board.db`.
   rotate any secret that a deleted comment held even so. The same holds for
   every older `board.db.pre-<N>.bak` and for `board backup` output.
 
+  The step also refuses while `meta.vacuum_pending` exists. Start the
+  daemon again to finish compaction. The store tries when it opens.
+  If it cannot finish then, the writer tries again when idle. The store removes the
+  marker only after `VACUUM` and a verified WAL truncate. Do not remove
+  the marker by hand. Wait for the store to remove it. Then stop the
+  daemon and run the downgrade from the current schema version.
+
   Stop the daemon and every agent that can start it, in the launchd order
   above. To return to the schema-37 binary, run 46 → 45, 45 → 44, 44 → 43, 43 → 42, 42 → 41,
   41 → 40, 40 → 39 and 39 → 38 (above), then 38 → 37. For an older
@@ -4803,8 +4975,12 @@ One database file `$BOARD_HOME/board.db`.
   PRAGMA foreign_keys=ON;
   PRAGMA ignore_check_constraints=OFF;
   BEGIN IMMEDIATE;
-  CREATE TEMP TABLE downgrade_guard (safe INTEGER NOT NULL CHECK(safe=1));
+  CREATE TEMP TABLE downgrade_guard (
+    compacted INTEGER NOT NULL
+      CONSTRAINT "Compaction is not complete. Finish it and retry." CHECK(compacted=1),
+    safe INTEGER NOT NULL CHECK(safe=1));
   INSERT INTO downgrade_guard SELECT
+    NOT EXISTS (SELECT 1 FROM meta WHERE key='vacuum_pending'),
     (SELECT user_version FROM pragma_user_version)=38
     AND NOT EXISTS (
       SELECT 1 FROM events WHERE redacted=1
@@ -5122,6 +5298,7 @@ async fn backup(&self, dest: &Path) -> Result<Vec<BlobDigest>, StoreError>;
 |---|---|---|
 | upload | shared | from `publish` until its row commits or fails; it waits at most 30 s for the lock |
 | backup | shared | for the whole backup |
+| erase | exclusive | while it checks and erases pending files. It waits for any backup to finish copying its snapshot files. |
 | collector | exclusive | per page: while it lists one page of `BlobStore::list`, asks `attachment_keys_referenced` about it and deletes the eligible keys (`delete_many`, one directory fsync per shard); released between pages |
 
 A published blob is never deleted before its row exists, including content that
@@ -5137,14 +5314,20 @@ under the lock.
   a previous pass at least 10 minutes earlier already found it unreferenced
   **and** the object itself is at least 10 minutes old (a deduplicating
   upload refreshes it). `list` skips and logs unexpected entries
-  (`.DS_Store`, stray links) instead of failing the pass, and a failed
-  delete is logged and the pass goes on. Staging is emptied when the local
-  backend opens, not by the collector.
+  (`.DS_Store`, stray links) instead of failing the pass. The collector
+  starts with an erase pass. If it cannot make the records durable, the
+  collector does not delete any blob in that pass. For each page, the
+  collector checks its keys for pending records. It skips files with records.
+  A pass counts stat and delete failures without logging a blob key.
+  The local backend empties staging when it opens, not during collection.
 - **Shutdown drain.** At shutdown, after HTTP serving and the background tasks
   stop, `AttachmentService::drain` closes request-triggered erase admission,
   waits for every in-flight erase task, and takes the exclusive blob lock so
-  every detached guarded unlink and erasure update ends. A delete that arrives
-  after admission closes starts no unlink. When erasure rows remain, it returns
+  every detached guarded unlink and erasure update ends. A delete registers
+  at admission. Failed uploads register cleanup under the shared blob lock.
+  If admission is closed, cleanup leaves the record for startup.
+  A delete that arrives after admission closes starts no unlink.
+  When erasure rows remain, it returns
   a pending-erasure `unavailable` error and leaves its erasure record for the
   collector pass at the next start. When no erasure row remains, it succeeds.
   The daemon holds the home lock (`RunDir`) until the drain and store close
@@ -5156,8 +5339,8 @@ under the lock.
   into every backup's `attachments/`. The collector
   refuses to delete anything, logging an error on every pass, when the
   recorded id differs from the database's (a new `board.db` gets a new
-  id), and it won't adopt a blob store that records no id yet unless it holds
-  no blob; an upload into such a root is refused too. So a daemon
+  id). The daemon refuses to adopt an unmarked root that holds files.
+  It refuses uploads to that root too. So a daemon
   started on the wrong or an empty `board.db` (for example by a CLI
   command's auto-start in the middle of a restore) leaves the restored blobs
   alone, while a live store whose last attachment was deleted still
@@ -5166,17 +5349,27 @@ under the lock.
   Each erase, collection pass, upload adoption and delete request pins the
   attachments directory once and checks the owner of the blob root through that
   handle. When the owner of the blob root is not proven, an erase pass, a
-  collection pass and a delete request refuse and change nothing. The answer is
+  collection pass and a delete request refuse and change nothing. An
+  unmarked root is the exception for a delete (below). The answer is
   a retryable `unavailable` while the owner can still be proven, and a
   non-retryable `unavailable` when another database owns the root. An upload
   checks the owner before it reads its body, and publishes through the pin that
   it checked. An upload to a root that another database owns is refused with a
   non-retryable `unavailable`. A delete request gives a retryable refusal when
-  the attachments directory does not open. A root with no marker is adopted by
-  this database only when it holds no blob. A root that holds files and no
-  marker is refused with a non-retryable `unavailable`, and nothing in it is
-  deleted. Nothing in the files shows which database wrote them, so the
-  operator decides. Write the marker only when you know that every file in
+  the attachments directory does not open. The daemon adopts an unmarked
+  root only if it holds no files. An entry in the object directory
+  (`attachments/sha256/`) that is not part of the blob layout also counts.
+  If the unmarked root holds files, the daemon answers with a non-retryable
+  `unavailable`. It deletes nothing in the root. The listing goes on after
+  a shard or a leaf that it cannot read. If a part cannot be read and every
+  entry found is a blob, the answer is a retryable `unavailable`; an entry
+  that is not a blob gives the non-retryable answer. A delete never writes a
+  marker. Without a marker, a standalone attachment delete proceeds only if
+  the root is empty. A comment, item or board delete commits. The erase
+  pass then refuses, and keeps the erasure records and the files. The
+  delete answers a non-retryable `unavailable` when it owns such a record.
+  The files do not show which database
+  wrote them. Write the marker only when you know that every file in
   `attachments/` belongs to this database. After a restore, copy
   `attachments/store_id` from the backup. Write the id by hand only for the
   root this daemon always used, and only when the id that `board --json daemon
@@ -5186,10 +5379,12 @@ under the lock.
   the daemon, write the id into `attachments/store_id` with no trailing newline
   and mode 0600, and start the daemon. A marker makes the daemon treat
   every file in the root as its own, and a later collection pass can delete a
-  file that no attachment of this database references. If the origin of the
-  files is unknown, or they belong to another database, do not write the
-  marker: stop the daemon, move the files out of `attachments/` to a place
-  outside the data root, and start the daemon.
+  file that no attachment of this database references.
+  If you do not know the origin of the files, do not write the marker.
+  Do not write it if the files belong to another database.
+  Stop the daemon. Move the blob files and every other entry of the object
+  directory (a file, a folder or a link that is not a blob) outside the data
+  root. Start the daemon.
 - **Backup:** `board admin backup <dir>` (CLI), which calls the daemon's
   `backup` method. It is local administrator only, over the Unix socket; TCP is
   `forbidden`. `dir` must not exist or be empty; a trailing `/` is ignored,
@@ -5582,6 +5777,7 @@ on the owner event; message options accept `-` to read stdin.
     `last_admin`), `5` not found, `6` nothing to claim, `7` not registered or not authenticated, or
     `forbidden` (`admin_required`, `attachment_removal`, `move_board_source`,
     `author_required`, `structured_answer`, `comment_delete_required`,
+    `wait_clear_requires_force`,
     `urgent_sender_required` (an urgent send by an agent outside
     `delivery.urgent_senders`), or a refused `settings` change), `8` not a member of the board (the hint
     names `board board join`) or `conflict/too_many_aliases` (release an
@@ -5808,7 +6004,7 @@ Decision record: `docs/decisions/0001-web-ui-stack.md`.
   typical task open (164,100 B: the first load, the board view, the task panel,
   its lazy sections and the comment box, measured by a Playwright case in
   CI, never listed). Two more guard growth: each lazy chunk stays ≤ 40 KB,
-  and the total JS and CSS stays at or below 325,863 B (about 318.2 KB)
+  and the total JS and CSS stays at or below 322,817 B (about 315.2 KB)
   (`scripts/check-ui-budget.sh`). The total is only a growth alarm: it
   counts code no session loads at once and the overhead of splitting (the
   same code as one bundle measured 205,674 B against 230,954 B split), so it

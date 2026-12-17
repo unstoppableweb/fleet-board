@@ -24,6 +24,9 @@ pub(crate) struct Proof {
     boards: Vec<(BoardId, bool)>,
     named: Vec<BoardId>,
     items: Vec<ItemId>,
+    /// Dependency endpoints with their boards.
+    #[serde(default)]
+    ends: Vec<(BoardId, ItemId)>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -178,6 +181,35 @@ pub(crate) fn authorize(c: &mut Conn<'_, '_>, member: AgentId, scope: &Scope) ->
 
 fn item_missing() -> StoreError {
     StoreError::NotFound { what: "item" }
+}
+
+/// Checks a dependency endpoint of a saved proof in one statement that
+/// always reads all three facts: the member holds the recorded board, the
+/// item exists and the member holds the item's current board. Every failure
+/// is the same missing item, so the number of database calls does not show
+/// whether the item exists.
+fn endpoint_held(
+    c: &mut Conn<'_, '_>,
+    member: AgentId,
+    (board, item): (BoardId, ItemId),
+) -> Result<()> {
+    let row = c.row(
+        "SELECT EXISTS(SELECT 1 FROM @.board_members WHERE board_id=$1 AND agent_id=$3), \
+         EXISTS(SELECT 1 FROM @.items WHERE id=$2), \
+         EXISTS(SELECT 1 FROM @.items i JOIN @.board_members b ON b.board_id=i.board_id \
+         WHERE i.id=$2 AND b.agent_id=$3)",
+        &[&board.to_string(), &item.to_string(), &member.to_string()],
+    )?;
+    let facts = [
+        col::<bool>(&row, 0)?,
+        col::<bool>(&row, 1)?,
+        col::<bool>(&row, 2)?,
+    ];
+    if facts.iter().all(|fact| *fact) {
+        Ok(())
+    } else {
+        Err(item_missing())
+    }
 }
 
 /// The item of a comment or an attachment.
@@ -391,16 +423,24 @@ pub(crate) fn project(c: &mut Conn<'_, '_>, member: AgentId, value: &mut Value) 
     Ok(())
 }
 
+/// The board grants and the dependency endpoints that a write checked.
+pub(crate) type Checked = (Vec<(BoardId, bool)>, Vec<(BoardId, ItemId)>);
+
 /// The stored form of a keyed hosted result: the payload and its proof.
 /// The proof of a duplicate mark holds both of its tasks.
 pub(crate) fn remember(
     mut proof: Proof,
-    checked_boards: Vec<(BoardId, bool)>,
+    (checked_boards, checked_ends): Checked,
     (method, payload): (&str, Value),
 ) -> Result<String> {
     for grant in checked_boards {
         if !proof.boards.contains(&grant) {
             proof.boards.push(grant);
+        }
+    }
+    for end in checked_ends {
+        if !proof.ends.contains(&end) {
+            proof.ends.push(end);
         }
     }
     let ends = ["/item/id", "/canonical/id"];
@@ -492,6 +532,11 @@ pub(crate) fn replay(
             ops::require_board_admin(c, *board, member)?;
         }
     }
+    // A dependency endpoint reads as a missing item when the caller does not
+    // hold its recorded board or its current board.
+    for end in &saved.hosted_scope.ends {
+        endpoint_held(c, member, *end)?;
+    }
     if method != "delete_item" {
         for item in &saved.hosted_scope.items {
             ops::items::member_item(c, &ItemRef::Id(*item), member)?;
@@ -505,6 +550,7 @@ pub(crate) fn replay(
     Ok(Some(StoredResult {
         erasure: None,
         value: saved.payload,
+        created_at: board_core::Timestamp(col(&row, 5)?),
         cursor: col::<&str>(&row, 3)?.parse().map_err(invalid)?,
         inbox_cursor: col::<Option<&str>>(&row, 4)?
             .map(|cursor| cursor.parse().map_err(invalid))

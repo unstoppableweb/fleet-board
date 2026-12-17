@@ -421,6 +421,7 @@ fn error_exit_code(
                         | "author_required"
                         | "structured_answer"
                         | "comment_delete_required"
+                        | "wait_clear_requires_force"
                         | "urgent_sender_required"
                 )
             });
@@ -672,6 +673,16 @@ async fn run(mut cli: Cli, board_explicit: bool, unread: board_client::UnreadCou
             .as_ref()
             .map(|key| attach::child_key(key, "c"))
             .transpose()?
+    } else if let Command::Attach {
+        command: args::Attach::Rm { attachment, .. },
+    } = &cli.command
+        && parent_idempotency_key.is_none()
+    {
+        // A fixed key: the same command replays the remove and finishes a
+        // file erase that failed.
+        Some(board_core::IdempotencyKey::parse(&format!(
+            "attach-rm:{attachment}"
+        ))?)
     } else {
         parent_idempotency_key.clone()
     };
@@ -989,7 +1000,7 @@ async fn task_answer(
 }
 
 /// Reads the latest wait for a task with no active wait so an unkeyed
-/// `task answer` can answer a cleared (or freshly re-activated) wait when the
+/// `task answer` can answer an eligible wait when the
 /// daemon announces `wait.reactivate`.
 async fn latest_wait(
     client: &Client,
@@ -1015,7 +1026,11 @@ async fn latest_wait(
     let Some(wait) = latest.wait else {
         return Err(ApiError::conflict(ConflictReason::WaitCleared).into());
     };
-    if wait.state == board_core::WaitState::Answered {
+    if wait.state == board_core::WaitState::Answered
+        || wait
+            .clear_kind
+            .is_some_and(|kind| !kind.allows_late_answer())
+    {
         return Err(ApiError::conflict(ConflictReason::WaitCleared).into());
     }
     if expected_wait.is_some_and(|expected| expected != wait.wait_id) {

@@ -816,12 +816,14 @@ fn reopened(
 }
 
 /// The parent and project counters of the items of a status whose open
-/// state changes by `open`.
+/// state changes by `open`, one event each. With `per_item`, it writes the
+/// counters without events and returns their value before the change.
 pub(in crate::store) fn status_counters(
     m: &mut Mutation<'_, '_>,
     status: StatusId,
     open: i64,
-) -> Result<()> {
+    per_item: bool,
+) -> Result<Running> {
     let mut links = Vec::new();
     for column in ["project_id", "parent_id"] {
         let sql = format!(
@@ -835,13 +837,45 @@ pub(in crate::store) fn status_counters(
     }
     let deltas: std::collections::HashMap<_, _> = links.iter().copied().collect();
     let ids: Vec<_> = links.iter().map(|(link, _)| *link).collect();
+    let mut before = Running::new();
     chunked(m, &ids, |_, batch, mut t| {
         let open = deltas.get(&t.card.id).copied().unwrap_or(0);
         let body = adjust(&mut t, 0, open)?;
-        batch.events.push((t.card.board_id, t.card.id, body));
+        if per_item {
+            let mut start = body.clone();
+            step(&mut start, -open)?;
+            before.insert(t.card.id, (t.card.board_id, start));
+        } else {
+            batch.events.push((t.card.board_id, t.card.id, body));
+        }
         batch.rows.push(t);
         Ok(())
-    })
+    })?;
+    Ok(before)
+}
+
+/// The counter events of the parents and projects that an item opens or
+/// closes one at a time: each link with its board and its counters so far.
+pub(in crate::store) type Running = std::collections::HashMap<ItemId, (BoardId, EventBody)>;
+
+/// Moves the open count of a counters event by `open`.
+fn step(body: &mut EventBody, open: i64) -> Result<()> {
+    if let EventBody::ItemCounters {
+        item_id,
+        open_child_count,
+        open_task_count,
+        ..
+    } = body
+    {
+        let value = if matches!(item_id, ItemId::Task(_)) {
+            open_child_count
+        } else {
+            open_task_count
+        };
+        let next = value.unwrap_or(0).checked_add_signed(open);
+        *value = Some(next.ok_or_else(|| StoreError::Internal("invalid item counter".into()))?);
+    }
+    Ok(())
 }
 
 /// The item ids that a statement selects with one bound value.
@@ -1034,7 +1068,8 @@ pub(in crate::store) fn recategorized(
 /// Moves the items of a deleted status `from` to the bottom of `to`, in
 /// column order and in chunks, with a move event each; `then` removes the
 /// status, and the dependents of tasks whose open state changed are
-/// recounted last. The parent and project counters move in one pass. A
+/// recounted last. The counters of the parents and projects are written in
+/// one pass, and their events come before each item's move. A
 /// Duplicate status takes duplicates only. The result is the number of
 /// items.
 pub(in crate::store) fn evacuate(
@@ -1055,9 +1090,12 @@ pub(in crate::store) fn evacuate(
         done(from.category) && !done(to.category),
         done(from.category) != done(to.category),
     );
-    if flips {
-        status_counters(m, from.id, if done(to.category) { -1 } else { 1 })?;
-    }
+    let open = if done(to.category) { -1 } else { 1 };
+    let mut running = if flips {
+        status_counters(m, from.id, open, true)?
+    } else {
+        Running::new()
+    };
     let linked = if reopens {
         linked(&mut m.c, from.id)?
     } else {
@@ -1070,6 +1108,16 @@ pub(in crate::store) fn evacuate(
     chunked(m, &ids, |m, batch, mut t| {
         let rank = Rank::between(last.as_ref(), None).map_err(invalid)?;
         last = Some(rank.clone());
+        let links = [
+            t.card.project_id.map(ItemId::from),
+            t.card.parent_id.map(ItemId::from),
+        ];
+        for link in links.into_iter().flatten() {
+            if let Some((board, body)) = running.get_mut(&link) {
+                step(body, open)?;
+                batch.events.push((*board, link, body.clone()));
+            }
+        }
         let k = &mut t.card;
         (k.rank, k.status_id, k.status_category) = (rank, to.id, Some(to.category));
         (k.status_changed_at, k.completed_at) = (now, done(to.category).then_some(now));
@@ -1084,9 +1132,22 @@ pub(in crate::store) fn evacuate(
         }
         bump(m, &mut t);
         let changes = relations::transition_changes(changes.clone(), cleared.as_ref());
+        // The row keeps the final counters; the card shows the counters so far.
+        let mut item = t.card.clone();
+        if let Some((
+            _,
+            EventBody::ItemCounters {
+                open_child_count,
+                open_task_count,
+                ..
+            },
+        )) = running.get(&item.id)
+        {
+            (item.open_child_count, item.open_task_count) = (*open_child_count, *open_task_count);
+        }
         #[rustfmt::skip]
         batch.events.push((from.board_id, t.card.id, EventBody::ItemMoved {
-            item: t.card.clone(), from_status: from.id, changes, reason: board_core::MoveReason::StatusDeleted,
+            item, from_status: from.id, changes, reason: board_core::MoveReason::StatusDeleted,
             message: None, cleared_relation: cleared,
         }));
         batch.rows.push(t);

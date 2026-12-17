@@ -4,7 +4,7 @@ use crate::{
     db::{self, Mutation},
 };
 use board_core::{
-    Agent, AgentId, AgentName, AgentRef, DeliveryChannel, DeliveryChannelRegistration,
+    Agent, AgentId, AgentName, AgentRef, BoardId, DeliveryChannel, DeliveryChannelRegistration,
     DeliveryChannelState, DeliveryFailure, DeliveryFailureReason, DeliveryLane, DeliveryPayload,
     DeliveryPrefs, DeliveryResult, EventBody, InboxEventBody, ItemChange, LastDelivery, Message,
     MessageBody, MessageId, MessageKind, MessageRef, MessageSubject, Seq, Timestamp, Topic,
@@ -354,13 +354,13 @@ fn hides_item_title_checked(
     }
 }
 
-/// The current board of `item` with the item's number and title, when
-/// `member` holds a grant on that board.
+/// The current board of `item` with the item's number and title, and the
+/// board's id, when `member` holds a grant on that board.
 fn granted_item(
     conn: &Connection,
     item: board_core::ItemId,
     member: AgentId,
-) -> std::result::Result<Option<(String, i64, String)>, HeadFailure> {
+) -> std::result::Result<Option<(String, i64, String, BoardId)>, HeadFailure> {
     let current: Option<(String, i64, String, String)> = conn
         .query_row(
             "SELECT b.slug,i.number,i.title,b.id FROM items i JOIN boards b ON b.id=i.board_id WHERE i.id=?",
@@ -374,7 +374,7 @@ fn granted_item(
     };
     let board = board.parse().map_err(|_| HeadFailure::Record)?;
     let granted = db::is_board_member(conn, board, member)?;
-    Ok(granted.then_some((slug, number, title)))
+    Ok(granted.then_some((slug, number, title, board)))
 }
 
 fn read_message_record(
@@ -430,7 +430,7 @@ fn scope_item_names_checked(
         };
         message.item_ref = None;
         message.item_title = None;
-        if let Some((slug, number, title)) = granted_item(conn, item, member)? {
+        if let Some((slug, number, title, _)) = granted_item(conn, item, member)? {
             message.item_ref = Some(format!("{slug}#{number}"));
             if !hides_item_title_checked(conn, message.topic, seq_of(message))? {
                 message.item_title = Some(title);
@@ -464,17 +464,26 @@ fn scope_item_names_checked(
 }
 
 /// Sets the item names of hosted inbox messages from the current state for
-/// `member`. A message that references an item keeps its item and board
-/// reference when `member` holds a grant on the item's current board.
-/// Otherwise both references are cleared, and so is the subject of a
-/// message that is not a direct message, because the board built that
-/// subject from the item.
+/// `member`. A message that references an item keeps its item reference when
+/// `member` holds a grant on the item's current board; `ref.board` is then
+/// that board. A duplicate or move notice must also come from an event of a
+/// kind that fits its topic, read at its `ref.seq`; a missing or ill-fitting
+/// event hides the notice. When the event names a task or board that
+/// `member` cannot read, the notice keeps its readable task and sets
+/// `text_hidden`. When the board that a notice (not a direct message) stored
+/// is unreadable, a duplicate or move notice is hidden; any other notice
+/// about a readable task keeps its references and sets `text_hidden`. A
+/// notice with `text_hidden` has no subject and no answers. A hidden message
+/// has no references and no copied answers, and a hidden message that is not
+/// a direct message has no subject; the board builds that subject from the
+/// item.
 pub(crate) fn scope_inbox_names(
     conn: &Connection,
     messages: &mut [board_core::MessageSummary],
     member: AgentId,
 ) -> Result<()> {
     let mut readable = std::collections::HashMap::new();
+    let mut events = std::collections::HashMap::new();
     for message in messages {
         let Some(reference) = message.reference.as_mut() else {
             continue;
@@ -482,19 +491,112 @@ pub(crate) fn scope_inbox_names(
         let Some(item) = reference.item else {
             continue;
         };
-        if let std::collections::hash_map::Entry::Vacant(entry) = readable.entry(item) {
-            let granted = granted_item(conn, item, member).map_err(head_failure_to_store)?;
-            entry.insert(granted.is_some());
+        let current = item_readable(conn, &mut readable, item, member)?;
+        let mut visible = current.is_some();
+        let recorded = message
+            .topic
+            .filter(|topic| matches!(topic, Topic::Duplicate | Topic::Board));
+        // The text of a notice can name the board that it stored. A readable
+        // task keeps its reference; only the generated text is hidden.
+        if visible
+            && message.kind != MessageKind::Direct
+            && let Some(stored) = reference.board
+            && !db::is_board_member(conn, stored, member)?
+        {
+            if recorded.is_some() {
+                visible = false;
+            } else {
+                message.text_hidden = true;
+            }
         }
-        if !readable[&item] {
+        if let Some(topic) = recorded.filter(|_| visible) {
+            let names = match reference.seq {
+                None => None,
+                Some(seq) if events.contains_key(&(seq, topic)) => events[&(seq, topic)],
+                Some(seq) => {
+                    let known = event_names_readable(conn, &mut readable, topic, seq, member)?;
+                    events.insert((seq, topic), known);
+                    known
+                }
+            };
+            match names {
+                None => visible = false,
+                Some(false) => message.text_hidden = true,
+                Some(true) => {}
+            }
+        }
+        if let Some(board) = current.filter(|_| visible) {
+            reference.board = Some(board);
+            if message.text_hidden {
+                message.subject = None;
+                message.answers = None;
+            }
+        } else {
             reference.item = None;
             reference.board = None;
             if message.kind != MessageKind::Direct {
                 message.subject = None;
+                message.answers = None;
             }
         }
     }
     Ok(())
+}
+
+fn item_readable(
+    conn: &Connection,
+    cache: &mut std::collections::HashMap<board_core::ItemId, Option<BoardId>>,
+    item: board_core::ItemId,
+    member: AgentId,
+) -> Result<Option<BoardId>> {
+    if let Some(&known) = cache.get(&item) {
+        return Ok(known);
+    }
+    let granted = granted_item(conn, item, member).map_err(head_failure_to_store)?;
+    let board = granted.map(|(_, _, _, board)| board);
+    cache.insert(item, board);
+    Ok(board)
+}
+
+/// Whether `member` can read every task and board that the event at `seq`
+/// names for a notice of `topic`. A missing event, an unknown event and an
+/// event of a kind that does not fit the topic give `None`.
+fn event_names_readable(
+    conn: &Connection,
+    cache: &mut std::collections::HashMap<board_core::ItemId, Option<BoardId>>,
+    topic: Topic,
+    seq: Seq,
+    member: AgentId,
+) -> Result<Option<bool>> {
+    let Ok(seq) = i64::try_from(seq.0) else {
+        return Ok(None);
+    };
+    let row: Option<(String, String)> = conn
+        .query_row("SELECT kind,data FROM events WHERE seq=?", [seq], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })
+        .optional()
+        .map_err(db::error)?;
+    let Some((kind, data)) = row else {
+        return Ok(None);
+    };
+    let Some(body) = EventBody::decode(&kind, db::decode(&data)?).map_err(db::json_error)? else {
+        return Ok(None);
+    };
+    let Some((items, boards)) = board_core::quoted_items(topic, &body) else {
+        return Ok(None);
+    };
+    for item in items {
+        if item_readable(conn, cache, item, member)?.is_none() {
+            return Ok(Some(false));
+        }
+    }
+    for board in boards {
+        if !db::is_board_member(conn, board, member)? {
+            return Ok(Some(false));
+        }
+    }
+    Ok(Some(true))
 }
 
 fn enrich_payload(conn: &Connection, payload: &mut DeliveryPayload) -> Result<()> {
