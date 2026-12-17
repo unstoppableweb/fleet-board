@@ -87,14 +87,13 @@ A toolset decides only what is listed. It grants nothing: the daemon checks ever
 ## Activity
 
 Use `board_activity` in the `items` toolset. Select one `board`, `project`
-or `item`. With `activity.filters`, you can select all readable
+or `item`. On a local daemon with `activity.filters`, you can select all readable
 boards. For your own actions, pass `{"all_boards":true,"source":"me"}`.
 
 With that feature, you can combine these filters with `kinds` and `since`
 in any scope:
 
-- `source`: `me` or a user or agent name or ID. On a hosted daemon, you
-  must share a board with another source.
+- `source`: `me` or a user or agent name or ID.
 - `boards`: 1 to 200 board references.
 - `projects`: 1 to 50 project references. A move matches both projects.
 

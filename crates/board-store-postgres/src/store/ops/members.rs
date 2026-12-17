@@ -158,27 +158,6 @@ pub(in crate::store) fn list_members_with_presence(
     })
 }
 
-pub(in crate::store) fn activity_source(
-    conn: &mut Conn<'_, '_>,
-    lookup: &AgentLookup,
-    viewer: AgentId,
-) -> Result<AgentId> {
-    let (predicate, value) = match lookup {
-        AgentLookup::Id(id) => ("id=$1", id.to_string()),
-        AgentLookup::Name(name) => ("lower(name)=lower($1)", name.as_str().to_owned()),
-    };
-    let row = conn.opt(
-        &format!(
-            "SELECT id FROM @.agents WHERE {predicate} AND (id=$2 OR {SHARES_BOARD} \
-             AND mine.agent_id=$2 WHERE theirs.agent_id=agents.id))"
-        ),
-        &[&value, &viewer.to_string()],
-    )?;
-    col::<&str>(&row.ok_or(StoreError::NotFound { what: "agent" })?, 0)?
-        .parse()
-        .map_err(invalid)
-}
-
 pub(in crate::store) fn agents_sharing_a_board(
     c: &mut Conn<'_, '_>,
     caller: AgentId,

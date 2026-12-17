@@ -3674,29 +3674,26 @@ against the store and event tag) or integer milliseconds (inclusive timestamp
 bound). Invalid timeline cursors require a new snapshot. Clients gate the new
 `item_history.since` behavior on feature `activity` too.
 
-**Activity filters.** A store that supports `activity.filters` lets the
-daemon announce this feature alongside `activity`. Select one `board`,
+**Activity filters.** A local daemon announces `activity.filters` if its
+store supports it. Hosted daemons omit this feature and return
+`unsupported` for `all_boards`, `source`, `boards` or `projects`.
+Select one `board`,
 `project`, `item` or `all_boards: true`. The last scope combines the
 feeds of current boards the caller can read. The other optional fields
 restrict any scope. Different filters must all match. Within a list,
 one match is sufficient.
 
 - `source` selects the event actor by name or ID. `me` selects the
-  caller. Hosted callers can select themselves or a user or agent who
-  shares a board with them.
+  caller.
 - `boards` accepts 1 to 200 board references. `projects` accepts 1 to 50
   project references and matches the event's project or, for a move, its old project.
   The daemon checks list sizes before it removes duplicates. An empty
   or oversized list returns `invalid_request`.
 
-Each page checks current grants. For hosted `all_boards` reads, the
-cursor marks the newest readable event in the combined board feed,
-or the start of the log if the feed is empty. The daemon checks page
-and list bounds before it resolves references. Missing and unavailable
-references return `not_found`. An activity continuation belongs to the viewer,
-read mode, timeline, scope and filters. A mismatch returns
-`snapshot_required`. A sparse filter can return a short page within the
-hosted read deadline. Local activity reads have no page deadline.
+The local daemon checks page and list bounds before it resolves
+references. A continuation belongs to the viewer, timeline, scope and
+filters. A mismatch returns `snapshot_required`. Local activity reads
+have no page deadline.
 Continue with `next` as `after` until `next` is absent.
 SQLite migration `0047` and PostgreSQL migration `0007` add the
 `events_actor` index on `events(actor, seq)` for reads by source.

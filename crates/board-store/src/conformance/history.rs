@@ -835,30 +835,6 @@ pub async fn activity_paging_filters_and_scope_contract(store: Arc<dyn Store>) -
     assert_eq!(combined?, expected);
 
     let member = role_member.actor.id().ok_or(StoreError::Unauthorized)?;
-    let visible = store
-        .activity_for_member(across.clone(), PageRequest::first(), member)
-        .await?;
-    assert_eq!(visible.items, all);
-    assert_eq!(visible.cursor.seq, all[0].seq);
-    assert_eq!(visible.cursor.tag, all[0].tag);
-    let source = board_core::AgentLookup::Id(member);
-    assert_eq!(
-        store.activity_source_for_member(source, member).await?,
-        member
-    );
-    let reader = context(store.as_ref(), 61)
-        .await?
-        .actor
-        .id()
-        .ok_or(StoreError::Unauthorized)?;
-    let named =
-        board_core::AgentLookup::Name(board_core::AgentName::parse("activity-role-member")?);
-    assert_eq!(
-        store
-            .activity_source_for_member(named.clone(), reader)
-            .await?,
-        member
-    );
     let mut selected = across.clone();
     selected.filters.source = Some(member);
     selected.filters.boards = Some(vec![board.board.id]);
@@ -872,67 +848,21 @@ pub async fn activity_paging_filters_and_scope_contract(store: Arc<dyn Store>) -
         0
     );
 
-    let page = store
-        .activity_for_member(across.clone(), page_request(1, None), member)
-        .await?;
-    assert!(page.next.is_some());
-    let resume = page_request(1, page.next);
     let mut local = across.clone();
     local.filters.viewer = Some(member);
-    assert!(matches!(
-        store.activity(local.clone(), resume.clone()).await,
-        Err(StoreError::SnapshotRequired)
-    ));
-    let local_page = store.activity(local, page_request(1, None)).await?;
-    assert!(local_page.next.is_some());
-    assert!(matches!(
-        store
-            .activity(across.clone(), page_request(1, local_page.next))
-            .await,
-        Err(StoreError::SnapshotRequired)
-    ));
-    let mut changed = across.clone();
-    changed.filters.viewer = Some(member);
-    assert!(matches!(
-        store
-            .activity_for_member(changed, resume.clone(), member)
-            .await,
-        Err(StoreError::SnapshotRequired)
-    ));
-    let mut restricted = across.clone();
-    restricted.filters.boards = Some(vec![board.board.id]);
-    assert!(matches!(
-        store.activity_for_member(restricted, resume, member).await,
-        Err(StoreError::SnapshotRequired)
-    ));
-    let page = store
-        .activity_for_member(across.clone(), page_request(1, None), member)
-        .await?;
+    let page = store.activity(local.clone(), page_request(1, None)).await?;
     assert!(page.next.is_some());
-    store.leave_board(&role_member, board.board.id).await?;
-    assert!(matches!(
-        store.activity_source_for_member(named, reader).await,
-        Err(StoreError::NotFound { what: "agent" })
-    ));
-    let after_leave = store
-        .activity_for_member(across, page_request(1, page.next), member)
-        .await?;
-    assert_eq!(after_leave.items.len(), 0);
-    assert_eq!(after_leave.next, None);
-    let empty = store
-        .activity_for_member(
-            query(ActivityScope::AllBoards, Vec::new(), None),
-            page_request(1, None),
-            member,
-        )
-        .await?;
-    assert_eq!(empty.items.len(), 0);
-    assert_eq!(empty.next, None);
-    assert_eq!(
-        empty.cursor,
-        Cursor::start(store.store_id()),
-        "excluded events do not advance the empty activity feed"
-    );
+    let mut restricted = local.clone();
+    restricted.filters.boards = Some(vec![board.board.id]);
+    local.scope = ActivityScope::Board(board.board.id);
+    for changed in [across, restricted, local] {
+        assert!(matches!(
+            store
+                .activity(changed, page_request(1, page.next.clone()))
+                .await,
+            Err(StoreError::SnapshotRequired)
+        ));
+    }
 
     let comments = store
         .activity(
@@ -1069,6 +999,57 @@ pub async fn activity_paging_filters_and_scope_contract(store: Arc<dyn Store>) -
         assert_eq!(moves.len(), 2);
         assert!(moves.iter().all(|event| event.item == Some(first.id)));
         assert!(moves[0].seq > moves[1].seq);
+    }
+    Ok(())
+}
+
+pub async fn activity_filters_refused_for_members(store: Arc<dyn Store>) -> CaseResult {
+    let board = make_board(&store, "activity-refusal", 1).await?;
+    let member = context_as(store.as_ref(), "activity-refusal-member", 2).await?;
+    store.join_board(&member, board.board.id).await?;
+    let project = store
+        .create_item(
+            &context(store.as_ref(), 3).await?,
+            project_input(board.board.id, "Project")?,
+            None,
+        )
+        .await?
+        .value
+        .item;
+    let member_id = member.actor.id().ok_or(StoreError::Unauthorized)?;
+    let queries = [
+        query(ActivityScope::AllBoards, Vec::new(), None),
+        ActivityQuery {
+            filters: board_core::ActivityFilters {
+                source: Some(member_id),
+                ..Default::default()
+            },
+            ..query(ActivityScope::Board(board.board.id), Vec::new(), None)
+        },
+        ActivityQuery {
+            filters: board_core::ActivityFilters {
+                boards: Some(vec![board.board.id]),
+                ..Default::default()
+            },
+            ..query(ActivityScope::Board(board.board.id), Vec::new(), None)
+        },
+        ActivityQuery {
+            filters: board_core::ActivityFilters {
+                projects: Some(vec![project_id(project.id)?]),
+                ..Default::default()
+            },
+            ..query(ActivityScope::Board(board.board.id), Vec::new(), None)
+        },
+    ];
+    for activity in queries {
+        assert_eq!(
+            store
+                .activity_for_member(activity, PageRequest::first(), member_id)
+                .await,
+            Err(StoreError::Unavailable(
+                "activity filters are unavailable".into()
+            ))
+        );
     }
     Ok(())
 }

@@ -779,10 +779,7 @@ impl Board {
         };
         if let Some(source) = &params.source {
             let lookup = activity_source(source, filters.viewer)?;
-            let id = match member {
-                Some(viewer) => self.store.activity_source_for_member(lookup, viewer).await,
-                None => self.store.get_agent(&lookup).await.map(|agent| agent.id),
-            };
+            let id = self.store.get_agent(&lookup).await.map(|agent| agent.id);
             filters.source = Some(id.map_err(|error| map_read_error(member, error, "agent"))?);
         }
         if let Some(boards) = &params.boards {
@@ -1025,7 +1022,7 @@ impl Board {
                 .features
                 .push(feature::BOARD_JOIN_REQUIRES_GRANT.to_owned());
         }
-        if !self.store.supports_activity_filters() {
+        if self.store.admin_grants_only() || !self.store.supports_activity_filters() {
             manifest
                 .features
                 .retain(|name| *name != feature::ACTIVITY_FILTERS);
@@ -4481,7 +4478,7 @@ impl Board {
                 self.event_page(events, member.is_some())
             }
             RequestBody::Activity(mut params) => {
-                if !self.store.supports_activity_filters()
+                if (self.store.admin_grants_only() || !self.store.supports_activity_filters())
                     && (params.all_boards.is_some()
                         || params.source.is_some()
                         || params.boards.is_some()
@@ -4489,13 +4486,17 @@ impl Board {
                 {
                     return Err(ApiError::unsupported("activity filters are unavailable"));
                 }
-                let page = page_request(params.limit, params.after.take())?;
+                let member = self.hosted_read_member(&ctx.actor);
+                let local_page = if member.is_none() {
+                    Some(page_request(params.limit, params.after.take())?)
+                } else {
+                    None
+                };
                 board_core::ActivityFilters::validate_counts(
                     params.boards.as_ref().map(Vec::len),
                     params.projects.as_ref().map(Vec::len),
                 )
                 .map_err(|error| ApiError::invalid_request(error.to_string()))?;
-                let member = self.hosted_read_member(&ctx.actor);
                 let scope = match (
                     params.all_boards.unwrap_or(false),
                     &params.board,
@@ -4513,12 +4514,20 @@ impl Board {
                         ActivityScope::Item(self.resolve_event_item(item, &ctx.actor).await?)
                     }
                     _ => {
-                        return Err(ApiError::invalid_request(
-                            "exactly one of all_boards, board, project or item is required",
-                        ));
+                        return Err(ApiError::invalid_request(if member.is_some() {
+                            "exactly one of board, project or item is required"
+                        } else {
+                            "exactly one of all_boards, board, project or item is required"
+                        }));
                     }
                 };
-                let filters = self.activity_filters(&params, &ctx.actor).await?;
+                let (page, filters) = match local_page {
+                    Some(page) => (page, self.activity_filters(&params, &ctx.actor).await?),
+                    None => (
+                        page_request(params.limit, params.after)?,
+                        Default::default(),
+                    ),
+                };
                 let query = ActivityQuery {
                     scope,
                     kinds: params.kinds.unwrap_or_default(),

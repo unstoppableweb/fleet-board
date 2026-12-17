@@ -537,23 +537,19 @@ impl Store for PgStore {
         self.read(move |conn, store| items::activity(conn, store, (query, None, scans), &page))
             .await
     }
-    async fn activity_source_for_member(
-        &self,
-        lookup: AgentLookup,
-        viewer: AgentId,
-    ) -> Result<AgentId> {
-        let budget = Duration::from_millis(board_core::limits::QUERY_PAGE_BUDGET_MS);
-        self.lease(Some(budget), move |conn, _| {
-            members::activity_source(conn, &lookup, viewer)
-        })
-        .await
-    }
     async fn activity_for_member(
         &self,
         query: ActivityQuery,
         page: PageRequest,
         member: AgentId,
     ) -> Result<Page<Event>> {
+        if query.scope == board_core::ActivityScope::AllBoards
+            || query.filters != board_core::ActivityFilters::default()
+        {
+            return Err(StoreError::Unavailable(
+                "activity filters are unavailable".into(),
+            ));
+        }
         self.scanned(member, move |conn, store, scan| {
             let scans = Arc::clone(&scan.scans);
             items::activity(conn, store, (query, Some(scan), scans), &page)

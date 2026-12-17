@@ -422,7 +422,6 @@ pub(in crate::store) fn history(
 }
 
 /// The event kinds and change filters of an activity query.
-#[derive(Default)]
 struct Filters {
     after: Option<u64>,
     since_seq: u64,
@@ -482,26 +481,19 @@ pub(in crate::store) fn activity(
     query.normalize(request).map_err(invalid)?;
     let member = scan.as_ref().map(|s| s.member);
     if let Some(member) = member {
-        let scoped_board = match query.scope {
-            ActivityScope::Board(board) => Some(board),
-            _ => None,
-        };
-        for board in scoped_board
-            .iter()
-            .chain(query.filters.boards.iter().flatten())
-        {
-            crate::store::ops::require_member(c, *board, member).map_err(|error| match error {
-                StoreError::Conflict(board_core::ConflictReason::NotAMember { .. }) => {
-                    StoreError::NotFound { what: "board" }
-                }
-                error => error,
-            })?;
-        }
-        for project in query.filters.projects.iter().flatten() {
-            member_item(c, &ItemRef::Id((*project).into()), member)?;
-        }
         match query.scope {
-            ActivityScope::AllBoards | ActivityScope::Board(_) => {}
+            ActivityScope::AllBoards => {
+                return Err(StoreError::Unavailable(
+                    "activity filters are unavailable".into(),
+                ));
+            }
+            ActivityScope::Board(board) => crate::store::ops::require_member(c, board, member)
+                .map_err(|error| match error {
+                    StoreError::Conflict(board_core::ConflictReason::NotAMember { .. }) => {
+                        StoreError::NotFound { what: "board" }
+                    }
+                    error => error,
+                })?,
             ActivityScope::Item(item) => {
                 member_item(c, &ItemRef::Id(item), member)?;
             }
@@ -512,10 +504,11 @@ pub(in crate::store) fn activity(
     }
     let viewer = member.or(query.filters.viewer);
     let key = format!("activity {store:?} {member:?} {query:?}");
-    if request
-        .after
-        .as_ref()
-        .is_some_and(|page| !page.0.starts_with(SCAN_TOKEN))
+    if member.is_none()
+        && request
+            .after
+            .as_ref()
+            .is_some_and(|page| !page.0.starts_with(SCAN_TOKEN))
     {
         return Err(StoreError::SnapshotRequired);
     }
@@ -571,13 +564,9 @@ pub(in crate::store) fn activity(
             extra.push(filter);
         }
     }
-    let hosted_all = member.filter(|_| query.scope == ActivityScope::AllBoards);
-    let cursor = match hosted_all {
-        Some(viewer) => activity_head(c, store, viewer)?,
-        None => head(c, store)?,
-    };
     // Groups that match no event kind and no change filter read nothing.
     if !query.kinds.is_empty() && kinds.is_empty() && extra.is_empty() {
+        let cursor = head(c, store)?;
         return Ok(Page {
             items: Vec::new(),
             next: None,
@@ -585,6 +574,7 @@ pub(in crate::store) fn activity(
         });
     }
     let kinds: Vec<String> = kinds.into_iter().map(str::to_owned).collect();
+    let cursor = head(c, store)?;
     let read = |c: &mut Conn<'_, '_>, bound: Option<u64>| {
         let filters = Filters {
             after: bound.or(after),
@@ -599,49 +589,18 @@ pub(in crate::store) fn activity(
             &activity_query(&query.scope, &filters, member, request.limit)?,
         )
     };
-    let owned = request.clone();
+    let (owned, issuer) = (request.clone(), issuer(scan.as_ref()));
     let finish: Finish = Arc::new(move |found: Vec<Event>, stopped: Option<u64>| {
-        let stopped = if hosted_all.is_some() && stopped.is_some() {
-            let last = found.last().ok_or_else(|| {
-                StoreError::QueryBudget("activity read reached its deadline".into())
-            })?;
-            Some(last.seq.0)
-        } else {
-            stopped
-        };
         let mut found = page(found, &owned, cursor, |e: &Event| e.seq.0)?;
         let position = stopped.map(|at| encode(&at)).transpose()?.map(PageToken);
-        if let Some(position) = found.next.take().or(position) {
+        if member.is_some() {
+            resume(&mut found, &issuer, (&key, position))?;
+        } else if let Some(position) = found.next.take().or(position) {
             found.next = Some(scans.issue(viewer, key.clone(), position)?);
         }
         Ok(found)
     });
     scanned(c, (scan.as_ref(), request.limit), read, &finish)
-}
-
-fn activity_head(c: &mut Conn<'_, '_>, store_id: StoreId, viewer: AgentId) -> Result<Cursor> {
-    let mut grants = super::relations::Grants::new(viewer);
-    let mut filters = Filters::default();
-    loop {
-        let query = activity_query(&ActivityScope::AllBoards, &filters, Some(viewer), 31)?;
-        let batch = events(c, &query)?;
-        let boards: Vec<_> = batch.iter().flat_map(Event::board_scope).collect();
-        grants.load(c, &boards)?;
-        let count = batch.len();
-        for candidate in batch {
-            if grants.all(c, &candidate.board_scope())? {
-                return Ok(Cursor {
-                    store_id,
-                    seq: candidate.seq,
-                    tag: candidate.tag,
-                });
-            }
-            filters.after = Some(candidate.seq.0);
-        }
-        if count < 32 {
-            return Ok(Cursor::start(store_id));
-        }
-    }
 }
 
 /// The statement of one activity batch.
@@ -670,7 +629,6 @@ fn activity_query(
                 ('board_updated','member_joined','member_left','member_role_changed'))",
             );
             filters.apply(&mut sql)?;
-            granted(&mut sql, member);
             sql.bind(" ORDER BY seq DESC LIMIT ?", limit);
         }
         ActivityScope::Board(board) => {

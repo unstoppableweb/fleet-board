@@ -100,10 +100,11 @@ pub use inbox::{
 };
 mod history;
 pub use history::{
-    activity_paging_filters_and_scope_contract, description_revisions_contract,
-    history_keyed_replay_race_contract, item_change_values_contract,
-    item_history_since_cursor_contract, optional_history_fields_compatibility_contract,
-    owner_and_subscriber_history_contract, project_activity_history_contract,
+    activity_filters_refused_for_members, activity_paging_filters_and_scope_contract,
+    description_revisions_contract, history_keyed_replay_race_contract,
+    item_change_values_contract, item_history_since_cursor_contract,
+    optional_history_fields_compatibility_contract, owner_and_subscriber_history_contract,
+    project_activity_history_contract,
 };
 mod due;
 pub use due::{due_move_board_contract, due_write_contract};
@@ -3303,6 +3304,7 @@ where
     heartbeat_steal_race_contract(factory().await).await?;
     item_change_values_contract(factory().await).await?;
     owner_and_subscriber_history_contract(factory().await).await?;
+    activity_filters_refused_for_members(factory().await).await?;
     activity_paging_filters_and_scope_contract(factory().await).await?;
     project_activity_history_contract(factory().await).await?;
     item_history_since_cursor_contract(factory().await).await?;
@@ -4629,6 +4631,14 @@ macro_rules! __conformance_tests {
                 let factory = $factory;
                 let $pattern = factory().await;
                 $crate::conformance::owner_and_subscriber_history_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn activity_filters_refused_for_members() -> Result<(), $crate::StoreError>
+            {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::activity_filters_refused_for_members($store).await
             }
 
             #[tokio::test(flavor = "multi_thread")]
