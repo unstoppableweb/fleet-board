@@ -15203,6 +15203,55 @@ async fn mcp_task_wait_timeout_after_snapshot_required_says_so() -> TestResult {
     h.finish().await
 }
 
+/// A store that never serves an operation answers over HTTP with 501,
+/// `unsupported`, `retryable: false` and `details.reason: store_unsupported`,
+/// and the fixed message. The real store returns the gap from the event read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_store_gap_answers_501_over_http() -> TestResult {
+    let h = Harness::start_with_mcp().await?;
+    board_store_sqlite::test_support::fail_next_events_after_budgeted(
+        &h.sqlite,
+        board_store::StoreError::Unsupported("member-scoped event reads"),
+    );
+    let after = board_core::Cursor::start(h.board.store().store_id());
+    let (status, reply) = h
+        .rpc(json!({"method":"events_after","params":{"after":after,"budgeted":true}}))
+        .await?;
+    assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{reply}");
+    assert_eq!(
+        reply["error"],
+        json!({
+            "code": "unsupported",
+            "message": "member-scoped event reads is not supported by this store",
+            "details": { "reason": "store_unsupported" },
+            "retryable": false,
+        })
+    );
+    h.finish().await
+}
+
+/// A stream that fails to start keeps a store gap as its reply; every other
+/// failure is the fixed retryable reply.
+#[test]
+fn a_stream_start_failure_keeps_a_store_gap() {
+    use board_protocol::{ApiError, ErrorCode};
+    let gap =
+        board_http::test_support::stream_start_error(ApiError::store_unsupported("scoped reads"));
+    assert_eq!(gap.code, ErrorCode::Unsupported);
+    assert!(!gap.retryable);
+    assert_eq!(gap.details, Some(json!({"reason": "store_unsupported"})));
+    for error in [
+        ApiError::unavailable("database is locked", true),
+        ApiError::unsupported("unknown method"),
+        ApiError::internal("internal store error"),
+    ] {
+        let reply = board_http::test_support::stream_start_error(error);
+        assert_eq!(reply.code, ErrorCode::Unavailable);
+        assert!(reply.retryable);
+        assert_eq!(reply.message, "the stream could not start");
+    }
+}
+
 /// The HTTP MCP task wait reads the log in budgeted pages
 /// (the store's query probe counts each one) and holds no hub subscription
 /// (the daemon status shows 0 subscribers while it waits), so no catch-up

@@ -404,7 +404,7 @@ pub(in crate::store) fn add_comment(
         clear_wait,
     } = options;
     if clear_wait.is_some() {
-        return Err(crate::store::db::deferred("comment clear_wait"));
+        return Err(crate::store::db::deferred("comment wait clearing"));
     }
     let mut t = load(&mut m.c, id, "item")?;
     t.subscribers = subscribers(&mut m.c, id)?;

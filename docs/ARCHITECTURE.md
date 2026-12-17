@@ -3824,7 +3824,9 @@ serves an operation: the daemon maps it to `unsupported` with
 `details.reason` `store_unsupported`. A permanent gap is `Unsupported`; a
 transient failure (writer closed, database locked, blob I/O, a dropped
 connection) is `Unavailable`. The trait defaults of the operations a backend
-may leave out return `Unsupported`.
+may leave out return `Unsupported`. An `Unsupported` answer means the store
+changed nothing: a trait default runs nothing, and a PostgreSQL `deferred()`
+runs inside the write transaction before the commit and rolls back.
 
 `board-store` defines `#[async_trait] pub trait Store: Send + Sync +
 'static`, used as `Arc<dyn Store>`. It is **command-shaped**: one method per

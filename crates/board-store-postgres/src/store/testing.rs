@@ -862,9 +862,15 @@ pub fn member_event_filter_fails_closed(new: NewFixture<'_>) -> TestResult {
     };
     run(async {
         let plain = store.events_after(&start, &filter, 10).await;
-        expect!(plain, Err(StoreError::Unavailable(_)));
+        expect!(
+            plain,
+            Err(StoreError::Unsupported("member-scoped event reads"))
+        );
         let budgeted = store.events_after_budgeted(&start, &filter, 10).await;
-        expect!(budgeted, Err(StoreError::Unavailable(_)));
+        expect!(
+            budgeted,
+            Err(StoreError::Unsupported("member-scoped event reads"))
+        );
         Ok(())
     })
 }

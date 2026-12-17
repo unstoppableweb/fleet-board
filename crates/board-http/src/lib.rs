@@ -1632,6 +1632,19 @@ fn scope_write(
     scoped
 }
 
+/// The reply to a stream that could not start: a store gap passes through,
+/// every other failure is the fixed retryable reply.
+pub(crate) fn stream_start_error(error: ApiError) -> ApiError {
+    let gap = error.code == board_protocol::ErrorCode::Unsupported
+        && error.details.as_ref().and_then(|d| d["reason"].as_str())
+            == Some(board_protocol::STORE_UNSUPPORTED);
+    if gap {
+        error
+    } else {
+        ApiError::unavailable("the stream could not start", true)
+    }
+}
+
 async fn watch_hosted(
     board: &Board,
     actor: &ActorRef,
@@ -2842,9 +2855,7 @@ async fn inbox_events(
         let watch = watch_hosted(&state.board, &actor, false, None);
         stream.visibility = match tokio::time::timeout_at(by, watch).await {
             Ok(Ok(watch)) if tokio::time::Instant::now() < by => watch,
-            Ok(Err(_)) => {
-                return api_error(ApiError::unavailable("the stream could not start", true));
-            }
+            Ok(Err(error)) => return api_error(stream_start_error(error)),
             _ => return api_error(ApiError::unavailable("the read ran out of time", true)),
         };
     }
@@ -3310,6 +3321,12 @@ pub mod test_support {
         Step as McpStep, snapshot_step as mcp_snapshot_step,
     };
     pub use super::{needs_credential_recheck, presence_error_chunk};
+
+    /// The reply to a stream that could not start ([`super::stream_start_error`]).
+    #[must_use]
+    pub fn stream_start_error(error: board_protocol::ApiError) -> board_protocol::ApiError {
+        super::stream_start_error(error)
+    }
 
     pub fn reply_holds_decision(lock: &board_daemon::CredentialLock) -> bool {
         let Some(guard) = lock.try_decide() else {
