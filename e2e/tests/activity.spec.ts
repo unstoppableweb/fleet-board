@@ -311,11 +311,12 @@ test("a project label survives board access removal", async ({ page }) => {
   await page.getByRole("button", { name: "My Activity" }).press("Enter");
   const panel = activityPanel(page);
   const projects = panel.getByRole("combobox", { name: "Projects" });
+  const choices = page.getByRole("listbox", { name: /^Projects/ });
   await panel.getByRole("combobox", { name: "Boards" }).fill(lostBoard);
   await expect(page.getByRole("option", { name: "E2E activity-label-lost" })).toBeVisible();
   for (const title of ["Keep project", "Drop project"]) {
     await projects.fill(title);
-    await page.getByRole("option").filter({ hasText: title }).click();
+    await choices.getByRole("option").filter({ hasText: title }).click();
   }
   await expect(panel.getByText("Projects (2)")).toBeVisible();
   const pickerId = await projects.getAttribute("id");
@@ -329,9 +330,10 @@ test("a project label survives board access removal", async ({ page }) => {
   await page.evaluate(() => window.dispatchEvent(new Event("focus")));
   await expect(projects).not.toHaveAttribute("id", pickerId!);
   await projects.focus();
-  const selected = page.getByRole("option", { selected: true });
+  const selected = choices.getByRole("option", { selected: true });
   await expect(selected.first()).toBeVisible();
-  await expect(selected, "The readable project keeps its label").toHaveText([/Keep project/]);
+  await expect(selected.first(), "The readable project keeps its label").toContainText("Keep project");
+  await expect(selected).toHaveCount(1);
   await expect(panel.getByText("Projects (1)")).toBeVisible();
 });
 
