@@ -22,12 +22,12 @@ const V4_SQL: &str = include_str!("../migrations/0004_board_slug_triggers.sql");
 
 const V5_SQL: &str = include_str!("../migrations/0005_items_comments_attachments_wiki.sql");
 const V6_SQL: &str = include_str!("../migrations/0006_client_session.sql");
-const V7_SQL: &str = include_str!("../migrations/0007_events_actor.sql");
+const V8_SQL: &str = include_str!("../migrations/0008_events_actor.sql");
 const FAVORITES_SQL: &str = include_str!("../migrations/0007_favorites.sql");
 const FAVORITES_VERSION: i64 = 7;
 
 /// The schema version this code writes and reads.
-pub const CURRENT_VERSION: i64 = FAVORITES_VERSION;
+pub const CURRENT_VERSION: i64 = 8;
 
 /// The `meta` key of the PostgreSQL schema version.
 const VERSION_KEY: &str = "postgres_schema";
@@ -1434,7 +1434,7 @@ index key|favorites|favorites_pkey|2|pg_catalog.C|pg_catalog|text_ops
 table|favorites|r|p|false|false
 ";
 
-const V7_FACTS: &str = "\
+const V8_FACTS: &str = "\
 index|events|events_actor|btree|false|false|true|6 1|2 0||
 index key|events|events_actor|1|pg_catalog.C|pg_catalog|text_ops
 index key|events|events_actor|2||pg_catalog|int8_ops
@@ -1448,6 +1448,7 @@ pub(crate) const SCHEMA_FACTS: &[&str] = &[
     V5_FACTS,
     V6_FACTS,
     FAVORITES_FACTS,
+    V8_FACTS,
 ];
 
 /// An error returned by the migrator. Errors before commit leave the schema
@@ -1675,8 +1676,10 @@ where
         if version < 6 {
             transaction.batch_execute(&workspace_sql(V6_SQL, schema))?;
         }
-        transaction.batch_execute(&workspace_sql(V7_SQL, schema))?;
-        transaction.batch_execute(&workspace_sql(FAVORITES_SQL, schema))?;
+        if version < FAVORITES_VERSION {
+            transaction.batch_execute(&workspace_sql(FAVORITES_SQL, schema))?;
+        }
+        transaction.batch_execute(&workspace_sql(V8_SQL, schema))?;
         transaction.batch_execute("SET LOCAL search_path TO pg_catalog, pg_temp")?;
         if version == 0 {
             transaction.execute(
@@ -1788,7 +1791,7 @@ pub(crate) fn verify_schema(
     version: &str,
     meta_oid: Option<u32>,
 ) -> Result<StoreId, MigrateError> {
-    let favorites = version == FAVORITES_VERSION.to_string();
+    let favorites = matches!(version, "7" | "8");
     let (query, facts) = match version {
         "1" => (V1_CATALOG_FACTS, &SCHEMA_FACTS[..1]),
         "2" => (V2_CATALOG_FACTS, &SCHEMA_FACTS[..2]),
@@ -1796,7 +1799,8 @@ pub(crate) fn verify_schema(
         "4" => (V4_CATALOG_FACTS, &SCHEMA_FACTS[..4]),
         "5" => (V4_CATALOG_FACTS, &SCHEMA_FACTS[..5]),
         "6" => (V4_CATALOG_FACTS, &SCHEMA_FACTS[..6]),
-        _ if favorites => (V4_CATALOG_FACTS, SCHEMA_FACTS),
+        "7" => (V4_CATALOG_FACTS, &SCHEMA_FACTS[..7]),
+        "8" => (V4_CATALOG_FACTS, SCHEMA_FACTS),
         _ => return Err(MigrateError::SchemaCorrupt),
     };
     let mut rows = transaction.query(query, &[&schema])?;
@@ -1860,7 +1864,8 @@ pub(crate) fn verify_schema(
         &[&VERSION_KEY, &meta_oid],
     )?;
     let sqlite_schema = match version {
-        _ if favorites => "47",
+        "8" => "48",
+        "7" => "47",
         "6" => "45",
         "5" => "44",
         _ => "43",

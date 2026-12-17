@@ -1037,7 +1037,7 @@ fn version_five_workspace() -> Result<Workspace, Box<dyn Error>> {
 }
 
 #[test]
-fn a_version_six_workspace_indexes_existing_events_by_actor() -> TestResult {
+fn a_version_seven_workspace_indexes_existing_events_by_actor() -> TestResult {
     let workspace = version_five_workspace()?;
     let schema = &workspace.schema;
     let mut migrator = workspace.migrator()?;
@@ -1048,15 +1048,23 @@ fn a_version_six_workspace_indexes_existing_events_by_actor() -> TestResult {
                 .replace("\"__workspace__\"", &format!("\"{schema}\""))
         ))
         .map_err(safe("apply migration 0006"))?;
+    migrator
+        .batch_execute(&format!(
+            "{}\nUPDATE {schema}.meta SET value = '7' WHERE key = 'postgres_schema';",
+            include_str!("../../migrations/0007_favorites.sql")
+                .replace("\"__workspace__\"", &format!("\"{schema}\""))
+        ))
+        .map_err(safe("apply migration 0007"))?;
     seed_slug_owner(&mut migrator, schema)?;
     migrator
         .batch_execute(&format!(
             "INSERT INTO {schema}.events (seq, tag, at, actor, actor_name, kind, data)
              VALUES (12, 13, 14, 'agent_a', 'Alice', 'board_created', '{{}}')"
         ))
-        .map_err(safe("seed the version 6 event"))?;
+        .map_err(safe("seed the version 7 event"))?;
     let mut expected = meta(&mut migrator, schema)?;
     expected.insert("postgres_schema".into(), CURRENT_VERSION.to_string());
+    expected.insert("sqlite_schema".into(), SCHEMA_VERSION.to_string());
     migrate(&workspace.migrator_config(), NoTls, schema)?;
     assert_eq!(meta(&mut migrator, schema)?, expected);
     let indexed: bool = migrator

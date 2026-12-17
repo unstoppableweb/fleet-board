@@ -3712,7 +3712,7 @@ references. A continuation belongs to the viewer, timeline, scope and
 filters. A mismatch returns `snapshot_required`. Local activity reads
 have no page deadline.
 Continue with `next` as `after` until `next` is absent.
-SQLite migration `0047` and PostgreSQL migration `0007` add the
+SQLite migration `0048` and PostgreSQL migration `0008` add the
 `events_actor` index on `events(actor, seq)` for reads by source.
 
 | `kinds` group | Selected events |
@@ -4437,9 +4437,10 @@ One database file `$BOARD_HOME/board.db`.
     Tasks and projects share the `items` foreign key. The migration keeps
     all data, the store ID and both cursor sequences.
     PostgreSQL migration `0007` adds the same table and index.
-  - `0047` adds `events_actor` on `events(actor, seq)`. Activity for one
+  - `0048` adds `events_actor` on `events(actor, seq)`. Activity for one
     actor can seek by sequence without scanning other actors' events.
-    `CURRENT_SCHEMA_VERSION = 47` (exported as
+    The index adds no text columns to the token pass.
+    `CURRENT_SCHEMA_VERSION = 48` (exported as
     `board_store_sqlite::SCHEMA_VERSION`). A committed guard requires the
     migration files to be exactly `0001` through that version, so two
     branches that each add the next number cannot both land unrenumbered.
@@ -4530,20 +4531,20 @@ One database file `$BOARD_HOME/board.db`.
   COMMIT;
   ```
 
-  **47 → 46 downgrade (activity index).** Stop the daemon and every agent
-  that can start it. Keep the schema 46 backup. Use the file-based
+  **48 → 47 downgrade (activity index).** Stop the daemon and every agent
+  that can start it. Keep the schema 47 backup. Use the file-based
   procedure above. This step removes only the index.
 
   ```sql
-  -- 47 → 46: drop the event actor index.
+  -- 48 → 47: drop the event actor index.
   .bail on
   PRAGMA ignore_check_constraints=OFF;
   BEGIN IMMEDIATE;
   CREATE TEMP TABLE downgrade_version_guard (
-    v INTEGER NOT NULL CONSTRAINT "this step needs user_version 47" CHECK (v=47));
+    v INTEGER NOT NULL CONSTRAINT "this step needs user_version 48" CHECK (v=48));
   INSERT INTO downgrade_version_guard SELECT user_version FROM pragma_user_version;
   DROP INDEX events_actor;
-  PRAGMA user_version=46;
+  PRAGMA user_version=47;
   DROP TABLE downgrade_version_guard;
   COMMIT;
   ```
@@ -5058,7 +5059,7 @@ One database file `$BOARD_HOME/board.db`.
   daemon and run the downgrade from the current schema version.
 
   Stop the daemon and every agent that can start it, in the launchd order
-  above. To return to the schema-37 binary, run 47 → 46, 46 → 45, 45 → 44, 44 → 43, 43 → 42, 42 → 41,
+  above. To return to the schema-37 binary, run 48 → 47, 47 → 46, 46 → 45, 45 → 44, 44 → 43, 43 → 42, 42 → 41,
   41 → 40, 40 → 39 and 39 → 38 (above), then 38 → 37. For an older
   binary, run it first, then the 37 → 36 step below, the 36 → 35 step
   (the `0036` estimate note above) and the older steps, newest first. Use

@@ -15792,8 +15792,8 @@ fn runbook_40_to_39() -> Result<String, Box<dyn std::error::Error>> {
     runbook_step("  -- 40 → 39: put back the 0037 count index.")
 }
 
-fn runbook_47_to_46() -> Result<String, Box<dyn std::error::Error>> {
-    runbook_step("  -- 47 → 46: drop the event actor index.")
+fn runbook_48_to_47() -> Result<String, Box<dyn std::error::Error>> {
+    runbook_step("  -- 48 → 47: drop the event actor index.")
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -15805,9 +15805,9 @@ async fn event_actor_index_upgrade_preserves_store_and_cursor() -> TestResult {
     let head = store.head().await?;
     store.close().await?;
 
-    let step = runbook_47_to_46()?;
+    let step = runbook_48_to_47()?;
     run_in_sqlite3_shell(&path, &step)?;
-    refused_44_to_43(&path, &step, "this step needs user_version 47", 46)?;
+    refused_44_to_43(&path, &step, "this step needs user_version 48", 47)?;
     let index_keys = || -> TestResult<Option<String>> {
         Ok(Connection::open(&path)?.query_row(
             "SELECT group_concat(name) FROM (SELECT name FROM \
@@ -15823,6 +15823,11 @@ async fn event_actor_index_upgrade_preserves_store_and_cursor() -> TestResult {
     assert_eq!(index_keys()?.as_deref(), Some("actor,seq"));
     upgraded.close().await?;
     Ok(())
+}
+
+fn downgrade_to_waits(path: &std::path::Path) -> TestResult {
+    run_in_sqlite3_shell(path, &runbook_48_to_47()?)?;
+    run_in_sqlite3_shell(path, &favorites_downgrade()?)
 }
 
 fn favorites_downgrade() -> TestResult<String> {
@@ -15844,7 +15849,8 @@ async fn favorites_upgrade_and_downgrade_guards() -> TestResult {
     let private = store.inbox_head(agent).await?;
     store.close().await?;
     let step = favorites_downgrade()?;
-    let version = i64::from(SCHEMA_VERSION);
+    run_in_sqlite3_shell(&path, &runbook_48_to_47()?)?;
+    let version = 47_i64;
     let conn = Connection::open(&path)?;
     conn.pragma_update(None, "user_version", version + 1)?;
     refused_44_to_43(&path, &step, "wrong favorites schema", version + 1)?;
@@ -15864,7 +15870,7 @@ async fn favorites_upgrade_and_downgrade_guards() -> TestResult {
             let (number, _) = name.to_str()?.split_once('_')?;
             number.parse::<u32>().ok()
         })
-        .filter(|number| *number < SCHEMA_VERSION)
+        .filter(|number| i64::from(*number) < version)
         .max()
         .ok_or("missing predecessor")?;
     let count = board_store_sqlite::token_pass::count(&path, &std::fs::metadata(&path)?)?;
@@ -15884,6 +15890,7 @@ async fn favorites_upgrade_and_downgrade_guards() -> TestResult {
         .favorite(&keyed, board_core::ItemRef::Id(task.id))
         .await?;
     store.close().await?;
+    run_in_sqlite3_shell(&path, &runbook_48_to_47()?)?;
     let conn = Connection::open(&path)?;
     conn.execute("DELETE FROM favorites", [])?;
     conn.execute_batch(
@@ -16091,7 +16098,7 @@ fn assert_wait_refusal(path: &std::path::Path, guard: &str, version: i64) -> Tes
 }
 
 fn check_active_wait_guards(source: &std::path::Path) -> TestResult {
-    run_in_sqlite3_shell(source, &favorites_downgrade()?)?;
+    downgrade_to_waits(source)?;
     let projected = "active wait projections must match";
     let expiry = "the upgrade must reproduce active wait expiry";
     let original = Connection::open(source)?;
@@ -16137,7 +16144,7 @@ fn check_wait_downgrade_guards(
     member: board_core::AgentId,
 ) -> TestResult {
     use board_core::WaitClearKind::{Answered, Cleared, Commented, Duplicate, Forced, Replaced};
-    run_in_sqlite3_shell(source, &favorites_downgrade()?)?;
+    downgrade_to_waits(source)?;
     let ended = "schema 45 must reproduce each ended wait";
     let single = "items must have at most one wait";
     let cases = [
@@ -16285,7 +16292,7 @@ fn check_wait_downgrade_guards(
 }
 
 fn fixture_at_v45(path: &std::path::Path) -> TestResult {
-    run_in_sqlite3_shell(path, &favorites_downgrade()?)?;
+    downgrade_to_waits(path)?;
     run_in_sqlite3_shell(path, &runbook_46_to_45()?)
 }
 
@@ -22345,7 +22352,7 @@ async fn item_waits_upgrade_preserves_waits_store_id_and_history() -> TestResult
     let expiry_copy = dir.path().join("expiry-copy.db");
     migrated.backup(&expiry_copy).await?;
     migrated.close().await?;
-    run_in_sqlite3_shell(&expiry_copy, &favorites_downgrade()?)?;
+    downgrade_to_waits(&expiry_copy)?;
     assert_wait_refusal(
         &expiry_copy,
         "the upgrade must reproduce active wait expiry",
@@ -22688,7 +22695,7 @@ async fn item_waits_upgrade_preserves_waits_store_id_and_history() -> TestResult
         assert_eq!(read.clear_kind, Some(expected), "wait history kind");
         let copy = sample.with_extension("check.db");
         history.backup(&copy).await?;
-        run_in_sqlite3_shell(&copy, &favorites_downgrade()?)?;
+        downgrade_to_waits(&copy)?;
         let pre = Precondition::default();
         if matches!(expected, Commented | Cleared) {
             run_in_sqlite3_shell(&copy, &runbook_46_to_45()?)?;
@@ -22789,7 +22796,7 @@ async fn item_waits_upgrade_preserves_waits_store_id_and_history() -> TestResult
     let project_copy = dir.path().join("project-copy.db");
     projects.backup(&project_copy).await?;
     projects.close().await?;
-    run_in_sqlite3_shell(&project_copy, &favorites_downgrade()?)?;
+    downgrade_to_waits(&project_copy)?;
     assert_wait_refusal(&project_copy, "structured project waits must be absent", 46)?;
     for (item, wait) in [(task_plain.id, plain), (structured, w_struct.wait_id)] {
         upgraded
@@ -22864,7 +22871,7 @@ async fn item_waits_upgrade_preserves_waits_store_id_and_history() -> TestResult
         if item == task_plain.id {
             let moved = dir.path().join("moved-end.db");
             upgraded.backup(&moved).await?;
-            run_in_sqlite3_shell(&moved, &favorites_downgrade()?)?;
+            downgrade_to_waits(&moved)?;
             assert_wait_refusal(&moved, "ended waits must match the current board", 46)?;
         }
     }
@@ -22911,7 +22918,7 @@ async fn item_waits_upgrade_preserves_waits_store_id_and_history() -> TestResult
     pages(recipient_id, None, &[proj.id, task_plain.id]).await?;
     pages(other, None, &[proj.id]).await?;
     upgraded.close().await?;
-    run_in_sqlite3_shell(&copy, &favorites_downgrade()?)?;
+    downgrade_to_waits(&copy)?;
     assert_wait_refusal(&copy, "ended waits must match the current board", 46)?;
     assert_eq!(
         board_store_sqlite::token_pass::count(&copy, &std::fs::metadata(&copy)?)?.schema_version,
