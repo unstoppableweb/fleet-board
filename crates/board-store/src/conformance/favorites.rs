@@ -28,7 +28,9 @@ pub async fn favorites_contract(store: Arc<dyn Store>) -> CaseResult {
     let project = store.create_item(&owner, input, None).await?.value.item.id;
     let start = store.inbox_head(agent).await?;
     let shared = store.head().await?;
-    let empty = store.list_favorites(&reader.actor, false, None, None).await?;
+    let empty = store
+        .list_favorites(&reader.actor, false, None, None)
+        .await?;
     assert!(store.supports_favorites());
     assert_eq!(empty.items.len(), 0);
     assert!(empty.next.is_none());
@@ -49,7 +51,9 @@ pub async fn favorites_contract(store: Arc<dyn Store>) -> CaseResult {
         assert_eq!(write.cursor, shared);
         assert_eq!(write.events.len(), 0);
     }
-    let one = store.list_favorites(&reader.actor, false, None, None).await?;
+    let one = store
+        .list_favorites(&reader.actor, false, None, None)
+        .await?;
     assert_eq!(one.items, [task]);
     assert_eq!(one.inbox_cursor, head);
     assert_eq!(store.inbox_after(agent, &start, 10).await?.len(), 1);
@@ -98,7 +102,9 @@ pub async fn favorites_contract(store: Arc<dyn Store>) -> CaseResult {
     let both = store.inbox_head(agent).await?;
     assert_eq!(added.inbox_cursor, Some(both));
     check_pages(store.as_ref(), &reader.actor, task, project, both).await?;
-    let isolated = store.list_favorites(&owner.actor, false, None, None).await?;
+    let isolated = store
+        .list_favorites(&owner.actor, false, None, None)
+        .await?;
     assert_eq!(isolated.items.len(), 0);
     assert_eq!(store.inbox_after(other, &start, 10).await?.len(), 0);
     assert_eq!(
@@ -151,7 +157,9 @@ pub async fn favorites_contract(store: Arc<dyn Store>) -> CaseResult {
     }
     let destination = make_board(&store, "destination", 5).await?.board.id;
     store.set_admin_grants_only(true);
-    let hidden = store.list_favorites(&reader.actor, false, None, None).await?;
+    let hidden = store
+        .list_favorites(&reader.actor, false, None, None)
+        .await?;
     assert_eq!(hidden.items.len(), 0);
     assert_eq!(hidden.inbox_cursor, end);
     let denied = hosted_add(store.as_ref(), &reader, task).await;
@@ -173,7 +181,9 @@ pub async fn favorites_contract(store: Arc<dyn Store>) -> CaseResult {
         )
     };
     grant(board).await?;
-    let visible = store.list_favorites(&reader.actor, true, None, None).await?;
+    let visible = store
+        .list_favorites(&reader.actor, true, None, None)
+        .await?;
     assert_eq!(visible.items, [project]);
     hosted_add(store.as_ref(), &reader, hidden_project).await?;
     let hosted = WriteCtx {
