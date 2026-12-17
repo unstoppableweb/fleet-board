@@ -163,7 +163,112 @@ pub async fn inbox_board_access_contract(
         mention.mentions.mention_notices.is_empty(),
         store.admin_grants_only()
     );
-    quoted_board_notices(store, admin, board, other, recipient).await
+    quoted_board_notices(store, admin, board, other, recipient).await?;
+    deps_cleared_notices(store, admin, board, other).await
+}
+
+async fn bounded<T>(step: impl Future<Output = CaseResult<T>>) -> CaseResult<T> {
+    tokio::time::timeout(std::time::Duration::from_secs(12), step)
+        .await
+        .map_err(|_| StoreError::Internal("conformance step timed out".into()))?
+}
+
+async fn deps_cleared_notices(
+    store: &dyn Store,
+    admin: &WriteCtx,
+    board: BoardId,
+    other: BoardId,
+) -> CaseResult {
+    use crate::write_scope::{Target, run};
+    let admin_id = actor_id(admin)?;
+    let both = actor_id(&context_as(store, "deps-cleared-both", 2).await?)?;
+    let one = actor_id(&context_as(store, "deps-cleared-one", 2).await?)?;
+    for (agent, boards) in [(both, vec![board, other]), (one, vec![board])] {
+        for member in [board, other] {
+            let lookup = AgentLookup::Id(agent);
+            let target = Target::AdminBoard(BoardRef::Id(member));
+            if boards.contains(&member) {
+                let add = store.add_member(admin, member, lookup, None);
+                bounded(async { run(admin_id, "add_member", target, add).await.map(drop) }).await?;
+            } else {
+                let remove = store.remove_member(admin, member, lookup, false);
+                bounded(async {
+                    run(admin_id, "remove_member", target, remove)
+                        .await
+                        .map(drop)
+                })
+                .await?;
+            }
+        }
+    }
+    let seen = async |agent| {
+        bounded(async {
+            let page = store
+                .list_inbox(agent, InboxFilter::default(), PageRequest::first())
+                .await?;
+            let listed = page
+                .items
+                .iter()
+                .filter(|message| message.topic == Some(Topic::DepsCleared))
+                .count() as u64;
+            let counts = store.inbox_counts(agent).await?;
+            let counted = counts.by_topic.get("deps_cleared").copied().unwrap_or(0);
+            Ok((listed, counted))
+        })
+        .await
+    };
+    let before = (seen(both).await?, seen(one).await?);
+    let create = async |board, title: &str, blockers: &[ItemId]| {
+        let mut input = super::item_input(board, None, title, Position::Bottom, None, None)?;
+        if !blockers.is_empty() {
+            input.subscribers = vec![both, one];
+        }
+        for blocker in blockers {
+            input.dependencies.push(super::task_id(*blocker)?);
+        }
+        let target = Target::Board(BoardRef::Id(board));
+        let created = run(
+            admin_id,
+            "create_item",
+            target,
+            store.create_item(admin, input, None),
+        );
+        bounded(async { Ok(created.await?.value.item.id) }).await
+    };
+    let close = async |board, item| {
+        let statuses = store.get_board(board).await?.value.task_statuses;
+        let done = statuses
+            .into_iter()
+            .find(|status| status.category == StatusCategory::Done && status.role.is_none())
+            .ok_or_else(|| StoreError::Internal("fixture needs an ordinary done status".into()))?;
+        let to = MoveTo {
+            status: done.id,
+            position: Position::Bottom,
+        };
+        let target = Target::Item(ItemRef::Id(item), None);
+        let moved = store.move_item(admin, item, to, None, Precondition::default());
+        bounded(async { run(admin_id, "move_item", target, moved).await.map(drop) }).await
+    };
+    let far = create(other, "Remote blocker", &[]).await?;
+    let near = create(board, "Local blocker", &[]).await?;
+    create(board, "Blocked task", &[far, near]).await?;
+    close(other, far).await?;
+    close(board, near).await?;
+    let partial = u64::from(!store.admin_grants_only());
+    let after = (seen(both).await?, seen(one).await?);
+    assert_eq!(after.0.0 - before.0.0, 1, "full access: listed notices");
+    assert_eq!(after.0.1 - before.0.1, 1, "full access: counted notices");
+    assert_eq!(
+        after.1.0 - before.1.0,
+        partial,
+        "partial access: listed notices"
+    );
+    assert_eq!(
+        after.1.1 - before.1.1,
+        partial,
+        "partial access: counted notices"
+    );
+    Ok(())
 }
 
 /// Checks board notice admission with the store's default policy.
