@@ -26,6 +26,22 @@ export function useLayer(): string {
   return id;
 }
 
+export function dialogKeys(event: KeyboardEvent & { currentTarget: HTMLElement }, props: { busy?: boolean; onCancel: () => void }): void {
+  if (event.key === "Escape") {
+    event.preventDefault();
+    event.stopPropagation();
+    if (!props.busy) props.onCancel();
+  } else if (event.key === "Tab") {
+    const buttons = event.currentTarget.querySelectorAll<HTMLButtonElement>("button:not([disabled])");
+    const first = buttons[0];
+    const last = buttons[buttons.length - 1];
+    if (document.activeElement === (event.shiftKey ? first : last)) {
+      event.preventDefault();
+      (event.shiftKey ? last : first)?.focus();
+    }
+  }
+}
+
 /** Tells a layer's contents its id: a popover opened inside it is its child. */
 export function LayerProvider(props: { layer: string; children: JSX.Element }): JSX.Element {
   return <LayerContext.Provider value={props.layer}>{props.children}</LayerContext.Provider>;
