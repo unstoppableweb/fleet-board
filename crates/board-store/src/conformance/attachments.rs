@@ -455,7 +455,18 @@ pub async fn attachment_usage_contract(store: Arc<dyn Store>) -> CaseResult {
             .await?
             .comment_deleted
     );
+    assert!(
+        !store
+            .attachment_parent_deleted(item.id, Some(staged))
+            .await?
+    );
     store.delete_comment(&actor, staged).await?;
+    assert!(
+        store
+            .attachment_parent_deleted(item.id, Some(staged))
+            .await?
+    );
+    assert!(!store.attachment_parent_deleted(item.id, None).await?);
     let after = store
         .attachment_admission(item.id, Some(staged), agent)
         .await?;
@@ -620,6 +631,30 @@ pub async fn attachment_usage_contract(store: Arc<dyn Store>) -> CaseResult {
         ])
         .await?;
     assert_eq!(store.pending_blob_erasures().await?, Vec::<String>::new());
+    // A deleted item is a gone parent, with or without a comment, also
+    // with a comment of another item. That comment on its own live item is
+    // not gone.
+    let elsewhere = add_comment(store.as_ref(), &actor, other.id, 17).await?;
+    let precondition = Precondition::default();
+    store
+        .delete_item(&actor, item.id, false, false, precondition)
+        .await?;
+    assert!(store.attachment_parent_deleted(item.id, None).await?);
+    assert!(
+        store
+            .attachment_parent_deleted(item.id, Some(keeper))
+            .await?
+    );
+    assert!(
+        store
+            .attachment_parent_deleted(item.id, Some(elsewhere))
+            .await?
+    );
+    assert!(
+        !store
+            .attachment_parent_deleted(other.id, Some(elsewhere))
+            .await?
+    );
     Ok(())
 }
 
@@ -1516,5 +1551,158 @@ pub async fn attachment_owner_activity_contract(store: Arc<dyn Store>) -> CaseRe
         store.get_item(item.id).await?.value.card.owner_active_at,
         Some(Timestamp(120))
     );
+    Ok(())
+}
+
+/// A member's keyed attachment delete and keyed comment delete replay from
+/// the saved proof after a parent item delete removed their item: the
+/// answers hold no removable text. Another agent with the same key reads
+/// nothing, and its own delete is refused. A member whose grant on a
+/// board that still exists ended after the commit is refused.
+#[doc(hidden)]
+pub async fn hosted_delete_replay_after_parent_delete_contract(
+    store: Arc<dyn Store>,
+) -> CaseResult {
+    use crate::write_scope::{Target, run};
+    use board_core::{AgentLookup, BoardRole};
+    fn at(label: &'static str) -> impl FnOnce(StoreError) -> StoreError {
+        move |error| StoreError::Internal(format!("{label}: {error:?}"))
+    }
+    let board = make_board(&store, "hosted-parent-gone", 1).await?.board.id;
+    let owner = context(store.as_ref(), 1).await?;
+    let member = context_as(store.as_ref(), "hosted-parent-member", 2).await?;
+    let member_id = agent_id(&member)?;
+    let lookup = AgentLookup::Id(member_id);
+    store
+        .add_member(&owner, board, lookup.clone(), Some(BoardRole::Admin))
+        .await
+        .map_err(at("add the member"))?;
+    let keyed = |ctx: &WriteCtx, key: &str, method: &str| -> CaseResult<WriteCtx> {
+        let mut ctx = ctx.clone();
+        ctx.idempotency = Some(Idempotency {
+            key: key.parse()?,
+            method: method.to_owned(),
+            fingerprint: board_core::Fingerprint::from_bytes([71; 32]),
+        });
+        Ok(ctx)
+    };
+    let item = make_item(&store, board, None, "removed parent", 3)
+        .await?
+        .item;
+    let comment = add_comment(store.as_ref(), &member, item.id, 4).await?;
+    let input = attachment_input(item.id, None, "hosted-parent", "secret.txt", 3, 100, None)?;
+    let file = store.add_attachment(&member, input).await?.value.id;
+    let by_file = keyed(&member, "parent-gone-file", "delete_attachment")?;
+    let by_comment = keyed(&member, "parent-gone-comment", "delete_comment")?;
+    store.set_admin_grants_only(true);
+    let delete_file = store.delete_attachment(&by_file, file, None);
+    run(
+        member_id,
+        "delete_attachment",
+        Target::Attachment(file),
+        delete_file,
+    )
+    .await
+    .map_err(at("keyed attachment delete"))?;
+    let delete_comment = store.delete_comment(&by_comment, comment);
+    run(
+        member_id,
+        "delete_comment",
+        Target::Comment(comment, None),
+        delete_comment,
+    )
+    .await
+    .map_err(at("keyed comment delete"))?;
+    store.set_admin_grants_only(false);
+    let precondition = Precondition::default();
+    store
+        .delete_item(&owner, item.id, false, false, precondition)
+        .await
+        .map_err(at("parent item delete"))?;
+
+    store.set_admin_grants_only(true);
+    let replay = store.lookup_scoped_idempotency(&by_file);
+    let replay = run(
+        member_id,
+        "delete_attachment",
+        Target::Attachment(file),
+        replay,
+    )
+    .await
+    .map_err(at("attachment replay"))?;
+    let replay = replay.ok_or_else(|| StoreError::Internal("attachment replay: none".into()))?;
+    assert_eq!(
+        replay.value["name"], "deleted-attachment",
+        "attachment replay"
+    );
+    assert_eq!(replay.value["sha256"], "0".repeat(64), "attachment replay");
+    let replay = store.lookup_scoped_idempotency(&by_comment);
+    let target = Target::Comment(comment, None);
+    let replay = run(member_id, "delete_comment", target, replay)
+        .await
+        .map_err(at("comment replay"))?;
+    assert!(replay.is_some(), "comment replay: no answer");
+    // Another agent with the same key and fingerprint reads nothing.
+    let other = context_as(store.as_ref(), "hosted-parent-other", 5).await?;
+    let other_id = agent_id(&other)?;
+    let other_file = WriteCtx {
+        actor: other.actor.clone(),
+        ..by_file.clone()
+    };
+    let foreign = store.lookup_scoped_idempotency(&other_file);
+    let foreign = run(
+        other_id,
+        "delete_attachment",
+        Target::Attachment(file),
+        foreign,
+    );
+    let foreign = foreign.await;
+    assert!(
+        matches!(foreign, Ok(None)),
+        "other agent lookup: {foreign:?}"
+    );
+    let write = store.delete_attachment(&other_file, file, None);
+    let write = run(
+        other_id,
+        "delete_attachment",
+        Target::Attachment(file),
+        write,
+    );
+    assert!(write.await.is_err(), "other agent write: accepted");
+    store.set_admin_grants_only(false);
+
+    // A grant that ends after the commit, on a board that exists, refuses.
+    let kept = make_item(&store, board, None, "kept parent", 6).await?.item;
+    let input = attachment_input(kept.id, None, "hosted-kept", "kept.txt", 3, 100, None)?;
+    let kept_file = store.add_attachment(&member, input).await?.value.id;
+    let by_kept = keyed(&member, "kept-parent-file", "delete_attachment")?;
+    store.set_admin_grants_only(true);
+    let delete_kept = store.delete_attachment(&by_kept, kept_file, None);
+    run(
+        member_id,
+        "delete_attachment",
+        Target::Attachment(kept_file),
+        delete_kept,
+    )
+    .await
+    .map_err(at("kept attachment delete"))?;
+    store.set_admin_grants_only(false);
+    store
+        .remove_member(&owner, board, lookup, false)
+        .await
+        .map_err(at("remove the member"))?;
+    store.set_admin_grants_only(true);
+    let refused = store.lookup_scoped_idempotency(&by_kept);
+    let refused = run(
+        member_id,
+        "delete_attachment",
+        Target::Attachment(kept_file),
+        refused,
+    );
+    assert!(
+        refused.await.is_err(),
+        "kept replay: answered without a grant"
+    );
+    store.set_admin_grants_only(false);
     Ok(())
 }

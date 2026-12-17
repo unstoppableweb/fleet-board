@@ -1158,7 +1158,7 @@ pub(crate) fn idempotency_row(
         .0
         .saturating_sub(board_core::limits::IDEMPOTENCY_KEY_RETENTION_MS);
     c.opt(
-        "SELECT method,fingerprint,result,cursor,inbox_cursor FROM @.idempotency \
+        "SELECT method,fingerprint,result,cursor,inbox_cursor,created_at FROM @.idempotency \
          WHERE agent=$1 AND key=$2 AND created_at>=$3",
         &[&agent.to_string(), &key.as_str(), &since],
     )
@@ -1192,6 +1192,7 @@ pub(crate) fn lookup_idempotency(
     Ok(Some(board_store::StoredResult {
         erasure: None,
         value,
+        created_at: Timestamp(col(&row, 5)?),
         cursor: col::<&str>(&row, 3)?.parse().map_err(invalid)?,
         inbox_cursor: col::<Option<&str>>(&row, 4)?
             .map(|cursor| cursor.parse().map_err(invalid))

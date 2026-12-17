@@ -519,7 +519,108 @@ pub(super) async fn status_delete_counter_events(store: &Arc<dyn Store>) -> Case
         (EventKind::StatusDeleted, None, None),
     ];
     assert_eq!(seen, expected);
-    counters_after(store.as_ref(), parent, project).await
+    counters_after(store.as_ref(), parent, project).await?;
+    let bound = std::time::Duration::from_secs(12);
+    tokio::time::timeout(bound, parent_move_cards(store))
+        .await
+        .map_err(|_| StoreError::Internal("parent move cards timed out".into()))?
+}
+
+/// The events of a status delete as kind, item and the open-child count:
+/// that of a counters event, and that of the card of `parent`'s move.
+fn open_trace(
+    events: &[Arc<Event>],
+    parent: ItemId,
+) -> Vec<(EventKind, Option<ItemId>, Option<u64>)> {
+    let open = |body: &EventBody| match body {
+        EventBody::ItemCounters {
+            open_child_count, ..
+        } => *open_child_count,
+        EventBody::ItemMoved { item, .. } if item.id == parent => item.open_child_count,
+        _ => None,
+    };
+    let trace = events
+        .iter()
+        .map(|e| (e.body.kind(), e.item, open(&e.body)));
+    trace.collect()
+}
+
+/// A deleted status that holds a parent with its children: the parent's
+/// move card shows the open-child count reached at that point in column
+/// order, and the stored count is the final one.
+async fn parent_move_cards(store: &Arc<dyn Store>) -> CaseResult {
+    let board = make_board(store, "delete-parent-cards", 710).await?;
+    let ctx = context(store.as_ref(), 711).await?;
+    let closed = status_input("Closed", StatusCategory::Done)?;
+    let closed = store
+        .create_status(&ctx, board.board.id, ItemKind::Task, closed, None)
+        .await?
+        .value
+        .id;
+    let staging = status_input("Staging", StatusCategory::Backlog)?;
+    let staging = store
+        .create_status(&ctx, board.board.id, ItemKind::Task, staging, None)
+        .await?
+        .value
+        .id;
+    let finished = status_input("Finished", StatusCategory::Done)?;
+    let finished = store
+        .create_status(&ctx, board.board.id, ItemKind::Task, finished, None)
+        .await?
+        .value
+        .id;
+    let open = board.task_statuses[0].id;
+    let (write, id) = (&ctx, board.board.id);
+    let create = |status, title, position, parent| async move {
+        let input = item_input(id, Some(status), title, position, parent, None)?;
+        CaseResult::Ok(store.create_item(write, input, None).await?.value.item.id)
+    };
+    let (moved, counters) = (EventKind::ItemMoved, EventKind::ItemCounters);
+
+    // Opening: the parent comes first, so its card shows 0, then 1 and 2 follow.
+    let parent = create(closed, "reopened", Position::Bottom, None).await?;
+    let mut kids = Vec::new();
+    for title in ["first", "second"] {
+        let parent = Some(task_id(parent)?);
+        kids.push(create(closed, title, Position::Bottom, parent).await?);
+    }
+    let deleted = store.delete_status(&ctx, closed, Some(open)).await?;
+    let expected = [
+        (moved, Some(parent), Some(0)),
+        (counters, Some(parent), Some(1)),
+        (moved, Some(kids[0]), None),
+        (counters, Some(parent), Some(2)),
+        (moved, Some(kids[1]), None),
+        (EventKind::StatusDeleted, None, None),
+    ];
+    assert_eq!(open_trace(&deleted.events, parent), expected);
+    assert_eq!(
+        store.get_item(parent).await?.value.card.open_child_count,
+        Some(2)
+    );
+
+    // Closing: the parent sits between its children, so its card shows 1.
+    let parent = create(staging, "closing", Position::Bottom, None).await?;
+    let mut kids = Vec::new();
+    for (title, position) in [("third", Position::Top), ("fourth", Position::Bottom)] {
+        let parent = Some(task_id(parent)?);
+        kids.push(create(staging, title, position, parent).await?);
+    }
+    let deleted = store.delete_status(&ctx, staging, Some(finished)).await?;
+    let expected = [
+        (counters, Some(parent), Some(1)),
+        (moved, Some(kids[0]), None),
+        (moved, Some(parent), Some(1)),
+        (counters, Some(parent), Some(0)),
+        (moved, Some(kids[1]), None),
+        (EventKind::StatusDeleted, None, None),
+    ];
+    assert_eq!(open_trace(&deleted.events, parent), expected);
+    assert_eq!(
+        store.get_item(parent).await?.value.card.open_child_count,
+        Some(0)
+    );
+    Ok(())
 }
 
 async fn counters_after(store: &dyn Store, parent: ItemId, project: ItemId) -> CaseResult {

@@ -238,8 +238,14 @@ comment exceeds 16 KiB, its error reports the excess. During an interactive
 answer, the CLI also lets you choose one answer to edit while keeping the
 rest. Malformed JSON is `invalid_request` (exit 64); an unreadable input path
 follows the existing `unavailable` convention (exit 1).
-The handshake manifest lists these bounds. Active and cleared waits accept
-answers. An answered or replaced wait returns `conflict/wait_cleared` (exit 4);
+The handshake manifest lists these bounds. The recipient can clear without
+answering. The asker withdraws the wait. Others, including administrators,
+need force (`forbidden/wait_clear_requires_force`, exit 7). The CLI does not
+offer force. An active structured wait accepts answers. For `state: cleared`,
+check `clear_kind`: `cleared`, `commented` and `duplicate` after reopening
+allow late answers and reactivation. Only the asker or local administrator
+can reactivate `withdrawn`. A forced, replaced, answered or unknown end
+allows neither action. An ineligible answer gives `conflict/wait_cleared` (exit 4);
 same-key retries return the original result. The CLI always sends the current
 wait id or the explicit `--wait`; direct `answer_wait` RPC calls require
 `wait` from the item (omission is `invalid_request`). The CLI limits structured
@@ -528,7 +534,7 @@ The connection handshake (the daemon's welcome) comes before any request. If it 
 | 4 | Conflict, including `duplicate_chain`, `duplicate_status`, `too_many_relations`, `mark_duplicate_required`, `no_status_in_category`, `owner_only`, `last_admin`, `comment_deleted` (an edit, a reaction or an attachment upload on a deleted comment) and `revision_mismatch` (a stale `comment edit --if-revision`) |
 | 5 | Not found, including an unknown label and a task deleted during `task wait` |
 | 6 | No eligible task for next |
-| 7 | Missing registration, identity or valid authentication; `forbidden/admin_required` (a board-admin command run by a member or agent administration without `--admin`); `forbidden/attachment_removal` (`attach rm` by someone who is not the uploader, the item's owner or a board admin); `forbidden/move_board_source` (the actor is not the source-board admin, creator or owner); `forbidden/author_required` (a comment edit by someone who is not its author); `forbidden/structured_answer` (an edit of a structured wait answer); `forbidden/comment_delete_required` (a comment delete or revision purge by someone who is not its author, a board admin or the local administrator); `forbidden/urgent_sender_required` (an `inbox send --urgent` by an agent that is not in `delivery.urgent_senders`: send without `--urgent`, or ask a local administrator to add the sender); agent-kind `settings set` is forbidden |
+| 7 | Missing registration, identity or valid authentication; `forbidden/admin_required` (a board-admin command run by a member or agent administration without `--admin`); `forbidden/attachment_removal` (`attach rm` by someone who is not the uploader, the item's owner or a board admin); `forbidden/move_board_source` (the actor is not the source-board admin, creator or owner); `forbidden/author_required` (a comment edit by someone who is not its author); `forbidden/structured_answer` (an edit of a structured wait answer); `forbidden/comment_delete_required` (a comment delete or revision purge by someone who is not its author, a board admin or the local administrator); `forbidden/wait_clear_requires_force` (a wait clear that requires force); `forbidden/urgent_sender_required` (an `inbox send --urgent` by an agent that is not in `delivery.urgent_senders`: send without `--urgent`, or ask a local administrator to add the sender); agent-kind `settings set` is forbidden |
 | 8 | `conflict/not_a_member`; join the target board and read its instructions before moving the task. Also `conflict/too_many_aliases`; release one of the board's former slugs before renaming |
 | 9 | Unknown outcome: the request timed out (`timeout`), or its connection broke after it was sent, or the reply to a write was larger than the client reads (`unavailable` with `details.outcome: "unknown"`), so it may have been applied |
 | 64 | Usage or invalid request (EX_USAGE): a bad flag or argument (clap's parse errors included), a missing `-b` or `BOARD_SLUG`, a bad `BOARD_REQUEST_TIMEOUT` (also one over `24h`), or any `invalid_request` from the server, including a project or self-relation and `--repoint-deps` across boards |

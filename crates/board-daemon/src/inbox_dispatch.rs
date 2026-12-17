@@ -210,9 +210,14 @@ impl Board {
             return Ok(messages);
         }
         #[cfg(feature = "test-support")]
-        self.hooks()
-            .scope_inbox_reads
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        {
+            use std::sync::atomic::Ordering::SeqCst;
+            let hooks = self.hooks();
+            hooks.scope_inbox_reads.fetch_add(1, SeqCst);
+            if hooks.fail_inbox_scoping.swap(false, SeqCst) {
+                return Err(ApiError::unavailable("inbox scoping failed", true));
+            }
+        }
         let store = self.store();
         store
             .scope_inbox_items(agent, messages)
@@ -235,23 +240,57 @@ impl Board {
         Ok(message)
     }
 
-    /// [`Self::scope_inbox_summary`] for the message of a private stream
-    /// event.
+    /// [`Self::scope_inbox_summaries`] for the messages of a page of private
+    /// stream events: one read for the whole page. The events keep their
+    /// order; an event that needs no scoping is returned as it is.
+    pub async fn scope_inbox_events(
+        &self,
+        actor: &ActorRef,
+        mut events: Vec<Arc<InboxEvent>>,
+    ) -> Result<Vec<Arc<InboxEvent>>, ApiError> {
+        if self.hosted_read_member(actor).is_none() {
+            return Ok(events);
+        }
+        let mut places = Vec::new();
+        let mut messages = Vec::new();
+        for (place, event) in events.iter().enumerate() {
+            if let InboxEventBody::MessageReceived { message } = &event.body
+                && names_item(message)
+            {
+                places.push(place);
+                messages.push(message.clone());
+            }
+        }
+        if messages.is_empty() {
+            return Ok(events);
+        }
+        let scoped = self.scope_inbox_summaries(actor, messages).await?;
+        if scoped.len() != places.len() {
+            return Err(ApiError::internal(
+                "inbox scoping did not return one message per event",
+            ));
+        }
+        for (place, message) in places.into_iter().zip(scoped) {
+            let mut event = (*events[place]).clone();
+            event.body = InboxEventBody::MessageReceived { message };
+            events[place] = Arc::new(event);
+        }
+        Ok(events)
+    }
+
+    /// [`Self::scope_inbox_events`] for one event.
     pub async fn scope_inbox_event(
         &self,
         actor: &ActorRef,
         event: Arc<InboxEvent>,
     ) -> Result<Arc<InboxEvent>, ApiError> {
-        let InboxEventBody::MessageReceived { message } = &event.body else {
-            return Ok(event);
+        let scoped = self.scope_inbox_events(actor, vec![event]).await?;
+        let Ok([event]) = <[Arc<InboxEvent>; 1]>::try_from(scoped) else {
+            return Err(ApiError::internal(
+                "inbox scoping did not return exactly one event",
+            ));
         };
-        if self.hosted_read_member(actor).is_none() || !names_item(message) {
-            return Ok(event);
-        }
-        let message = self.scope_inbox_summary(actor, message.clone()).await?;
-        let mut scoped = (*event).clone();
-        scoped.body = InboxEventBody::MessageReceived { message };
-        Ok(Arc::new(scoped))
+        Ok(event)
     }
 
     /// Scopes the messages of a hosted `list_inbox`, `read_messages`,
