@@ -290,6 +290,9 @@ export default function AttachmentPreview(props: PreviewProps): JSX.Element {
     onCleanup(() => {
       disposed = true;
       clearTimeout(timer);
+      if (props.env.controller.reloading && document.activeElement?.closest(".preview-body, .preview-actions")) {
+        queueMicrotask(() => { if (document.activeElement === document.body) focus(); });
+      }
     });
     const feedback = (text: string): void => {
       if (disposed) return;
