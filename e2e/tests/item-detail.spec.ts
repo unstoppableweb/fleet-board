@@ -867,8 +867,15 @@ test("owner and subscriber pickers, and Subscribe / Unsubscribe for the signed-i
   // Not subscribed as its creator, so the human starts unsubscribed.
   const created = await createTask(state, board, "Assign me", { creator_level: "none" });
   const ref = `${board}#${created.item.number}`;
-  await openItem(page, state, board, created.item.number);
+  await openBoard(page, state, board);
+  const create = page.getByTestId("create-item");
+  await page.keyboard.press("c");
+  await expect(create).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(create).toHaveCount(0);
+  await page.locator(`article.card[data-ref="${ref}"]`).press("Space");
   const panel = itemPanel(page);
+  await expect(panel).toHaveAttribute("data-layout", "peek");
   const item = async () => (await rpc(state, "get_item", { item: ref })).item as { owner?: { name: string }; subscriber_ids?: string[] };
 
   // The owner write carries the item's version (`if_version`), as every property write does.
@@ -909,6 +916,8 @@ test("owner and subscriber pickers, and Subscribe / Unsubscribe for the signed-i
   await expect(palette).toBeVisible();
   await page.keyboard.press("Escape");
   await expect(palette).toHaveCount(0);
+  const draft = panel.getByTestId("comment-text");
+  await draft.fill("Keep this draft");
   const chunk = /\/ConfirmDialog-[\w-]+\.js$/;
   let release!: () => void;
   const held = new Promise<void>((resolve) => (release = resolve));
@@ -921,13 +930,19 @@ test("owner and subscriber pickers, and Subscribe / Unsubscribe for the signed-i
   try {
     await picker.selectOption(state.agent.id);
     await requested;
+    const pendingWrites = ownerWrites.length;
     await page.keyboard.press("ControlOrMeta+k");
     await frames(page);
     await expect(palette, "Quick open must stay closed during owner confirmation").toHaveCount(0);
     await page.keyboard.press("c");
-    await expect(page.getByTestId("create-item"), "New task must stay closed during owner confirmation").toHaveCount(0);
+    await frames(page);
+    await expect(create, "New task must stay closed during owner confirmation").toHaveCount(0);
     await page.keyboard.press("i");
-    expect(ownerWrites).toHaveLength(before);
+    expect(ownerWrites).toHaveLength(pendingWrites);
+    await page.goBack();
+    await page.getByTestId("confirm-cancel").click();
+    await expect(draft).toContainText("Keep this draft");
+    await expect(page.getByRole("alertdialog").getByRole("button", { name: "Cancel" })).toBeFocused();
     await page.keyboard.press("Escape");
     await expect(picker).toBeEnabled();
     await expect(panel).toBeVisible();
