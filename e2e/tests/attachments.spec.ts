@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { type Page } from "@playwright/test";
 import { test, expect } from "../backstop";
-import { authorize, boardUrl, createBoard, createTask, joinBoard, newAgent, openFeedGroups, readState, TINY_PNG, upload } from "../helpers";
+import { authorize, boardUrl, createBoard, createTask, joinBoard, newAgent, openFeedGroups, readState, rpc, TINY_PNG, upload } from "../helpers";
 
 // File attachments in the item panel (phase 13): upload through the panel,
 // list and card count, the preview (an image from a `blob:` URL), a download with
@@ -89,7 +89,7 @@ test("the preview renders files in tabs, caps large files and reopens from a cop
   await createTask(state, board, "Read the plans");
   const ref = `${board}#1`;
   const plan = "# Test plan\n\n| Case | Result |\n| :--- | ---: |\n| A1 | **pass** |\n\n```\nboard attach get att_1\n```\n";
-  await upload(state, { item: ref, name: "plan.md", type: "text/markdown" }, Buffer.from(plan));
+  const markdown = await upload(state, { item: ref, name: "plan.md", type: "text/markdown" }, Buffer.from(plan));
   await upload(state, { item: ref, name: "data.json", type: "application/json" }, Buffer.from('{"a":1,"b":[1,2]}'));
   const notes = await upload(state, { item: ref, name: "notes.txt", type: "text/plain" }, Buffer.from("line one\nline two\n"));
   await upload(state, { item: ref, name: "long.log", type: "text/x-log" }, Buffer.from("x".repeat(300 * 1024)));
@@ -183,4 +183,16 @@ test("the preview renders files in tabs, caps large files and reopens from a cop
   await page.keyboard.press("Escape");
   await expect(dialog).toHaveCount(0);
   await expect.poll(() => page.evaluate(() => location.hash)).toMatch(/\/i\/1$/);
+
+  const asker = await newAgent(state, "reader");
+  await joinBoard(state, board, asker);
+  await rpc(state, "set_waiting", { item: ref, agent: state.agent.name, question: "Ready to ship?" }, asker);
+  const waiting = `${state.httpUrl}/#/waiting/b/${board}/i/1`;
+  await page.goto(`${waiting}/a/${notes.attachment.id}`);
+  await expect(title).toHaveText("notes.txt");
+  await section(page).getByRole("button", { name: "plan.md", exact: true }).click();
+  await expect(title).toHaveText("plan.md");
+  await expect(page).toHaveURL(`${waiting}/a/${markdown.attachment.id}`);
+  await title.press("Escape");
+  await expect(page).toHaveURL(waiting);
 });

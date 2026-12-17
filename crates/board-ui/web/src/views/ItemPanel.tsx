@@ -83,6 +83,7 @@ export interface ItemPanelProps {
   membershipFailed?: boolean;
   retryMembership?: () => void;
   addressBoard?: string;
+  waitingSlug?: string;
   slug: () => string;
   /** The board view's kind (links to related items stay in it). */
   kind: "task" | "project";
@@ -584,13 +585,14 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
   const clicks = new Set<string>();
   let opener: HTMLElement | undefined;
   const addressedFile = (): string | null | undefined => {
-    const route = parseRoute(location.hash);
+    const waiting = props.layout === "pane";
+    const route = !waiting && parseRoute(location.hash);
     if (route) {
       if (route.item === props.number && route.slug === addressBoard() && route.kind === props.kind) return route.attachment ?? null;
       return;
     }
-    const item = parseUnifiedRoute(location.hash, props.layout === "pane" ? "waiting" : "unified")?.item;
-    return item?.number === props.number && item.slug === addressBoard() ? item.attachment ?? null : undefined;
+    const item = parseUnifiedRoute(location.hash, waiting ? "waiting" : "unified")?.item;
+    return item?.number === props.number && item.slug === (props.waitingSlug ?? addressBoard()) ? item.attachment ?? null : undefined;
   };
   let linked = controller.attachmentsEnabled ? addressedFile() ?? null : null;
   const [request, setRequest] = createSignal(linked ?? "", { equals: false });
