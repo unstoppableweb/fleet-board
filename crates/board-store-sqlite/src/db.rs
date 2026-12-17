@@ -61,7 +61,7 @@ pub(crate) const CLIENT_SESSION_SCHEMA_VERSION: u32 = 45;
 /// Migration 0046 adds the `item_waits` table for multiple active waits per item.
 pub(crate) const ITEM_WAITS_SCHEMA_VERSION: u32 = 46;
 
-pub(crate) const FAVORITES_SCHEMA_VERSION: u32 = 48;
+pub(crate) const FAVORITES_SCHEMA_VERSION: u32 = 47;
 
 /// Latest SQLite schema version understood by this backend.
 pub(crate) const CURRENT_SCHEMA_VERSION: u32 = FAVORITES_SCHEMA_VERSION;
@@ -1042,7 +1042,7 @@ fn apply_latest_migrations(conn: &Connection, from: u32) -> Result<()> {
             .map_err(error)?;
     }
     if from < FAVORITES_SCHEMA_VERSION {
-        conn.execute_batch(include_str!("../migrations/0048_favorites.sql"))
+        conn.execute_batch(include_str!("../migrations/0047_favorites.sql"))
             .map_err(error)?;
         conn.pragma_update(None, "user_version", FAVORITES_SCHEMA_VERSION)
             .map_err(error)?;

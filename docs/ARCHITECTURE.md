@@ -4393,16 +4393,12 @@ One database file `$BOARD_HOME/board.db`.
     (`item_waits_upgrade_preserves_waits_store_id_and_history`). All ten text
     columns of `item_waits` are registered in `token_pass.rs`. The downgrade
     checks that schema 45 can read the current wait from the item or its events.
-  - `0048` adds `favorites(agent,item)` with a composite primary key.
+  - `0047` adds `favorites(agent,item)` with a composite primary key.
     `favorites_item(item,agent)` finds the recipients before a delete.
     Tasks and projects share the `items` foreign key. The migration keeps
     all data, the store ID and both cursor sequences.
-    Draft numbers are SQLite `0048` and PostgreSQL `0008`. The activity
-    indexes reserve `0047` and `0007`. If Favorites merges first, it takes
-    `0047` and `0007`. The second change takes the next numbers. At merge,
-    align the files, migration steps, version constants, upgrade tests and
-    downgrade instructions with the actual predecessors. Ship no gap.
-    `CURRENT_SCHEMA_VERSION = 48` (exported as
+    PostgreSQL migration `0007` adds the same table and index.
+    `CURRENT_SCHEMA_VERSION = 47` (exported as
     `board_store_sqlite::SCHEMA_VERSION`). A committed guard requires the
     migration files to be exactly `0001` through that version, so two
     branches that each add the next number cannot both land unrenumbered.
@@ -4493,9 +4489,9 @@ One database file `$BOARD_HOME/board.db`.
   COMMIT;
   ```
 
-  **Favorites downgrade.** Stop the daemon and all agents that can start it.
+  **47 → 46 downgrade (favorites).** Stop the daemon and all agents that can start it.
   Back up the database. Use the file procedure above on a copy first.
-  The draft base is version 46. Do not run this step on a different base.
+  This step requires version 47.
   Refuse the downgrade if any favorites, private events for favorites, or
   retry results for favorites remain. Do not remove user data to force it.
 
@@ -4506,7 +4502,7 @@ One database file `$BOARD_HOME/board.db`.
   PRAGMA ignore_check_constraints=OFF;
   BEGIN IMMEDIATE;
   CREATE TEMP TABLE favorites_guard (
-    version INTEGER NOT NULL CONSTRAINT "wrong favorites schema" CHECK (version=48),
+    version INTEGER NOT NULL CONSTRAINT "wrong favorites schema" CHECK (version=47),
     empty INTEGER NOT NULL CONSTRAINT "favorites data remains" CHECK (empty=1));
   INSERT INTO favorites_guard SELECT user_version,
     NOT EXISTS (SELECT 1 FROM favorites)

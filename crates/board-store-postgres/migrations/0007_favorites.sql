@@ -8,5 +8,5 @@ CREATE TABLE "__workspace__".favorites (
 CREATE INDEX favorites_item ON "__workspace__".favorites (item, agent);
 
 UPDATE "__workspace__".meta
-    SET value = '48'
+    SET value = '47'
     WHERE key OPERATOR(pg_catalog.=) 'sqlite_schema';
