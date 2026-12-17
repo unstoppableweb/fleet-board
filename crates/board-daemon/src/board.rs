@@ -3746,13 +3746,15 @@ impl Board {
                 })
             }
             RequestBody::Favorite(params) => favorite_ack(
-                self.store
+                &self
+                    .store
                     .favorite(ctx, params.item)
                     .await
                     .map_err(map_store_error)?,
             ),
             RequestBody::Unfavorite(params) => favorite_ack(
-                self.store
+                &self
+                    .store
                     .unfavorite(ctx, params.item)
                     .await
                     .map_err(map_store_error)?,
@@ -6785,7 +6787,7 @@ fn claimed_written(
     })
 }
 
-fn favorite_ack(written: Written<()>) -> Result<Value, ApiError> {
+fn favorite_ack(written: &Written<()>) -> Result<Value, ApiError> {
     value(&rpc::MutationAck {
         cursor: written.cursor,
         replayed: written.replayed,
@@ -6855,7 +6857,7 @@ fn replay_result(method: &str, stored: StoredResult) -> Result<Value, ApiError> 
             })
         }
         "create_label" | "update_label" => label_written(restored(stored)?),
-        "favorite" | "unfavorite" => favorite_ack(restored(stored)?),
+        "favorite" | "unfavorite" => favorite_ack(&restored(stored)?),
         "delete_label" | "leave_board" => {
             let written = restored::<()>(stored)?;
             value(&serde_json::json!({"cursor":written.cursor,"replayed":true}))
