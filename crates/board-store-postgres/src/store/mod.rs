@@ -8,6 +8,7 @@ mod hosted;
 mod inbox;
 mod ops;
 mod store_impl;
+#[cfg(feature = "pg-tests")]
 #[doc(hidden)]
 pub mod testing;
 
@@ -84,7 +85,7 @@ type Session = std::result::Result<(PgClient, StoreId), RuntimeOpenError>;
 
 /// The PostgreSQL implementation of the backend-neutral store contract,
 /// bound to one workspace schema and its `store_id`.
-pub(crate) struct PgStore {
+pub struct PgStore {
     store_id: StoreId,
     schema: Arc<str>,
     sender: Option<mpsc::Sender<Job>>,
@@ -164,7 +165,7 @@ impl PgStore {
     /// passes [`crate::open_runtime`]'s checks with the same `store_id` (with `expected`, that
     /// one), also when it opens again after a loss. Blocks: call it off Tokio
     /// worker threads. Server notices are dropped, never logged.
-    pub(crate) fn open<T>(
+    pub fn open<T>(
         config: &Config,
         tls: T,
         schema: &str,
@@ -749,6 +750,7 @@ impl PgStore {
     }
 }
 
+#[cfg(feature = "pg-tests")]
 impl PgStore {
     /// Empties every reader slot, so the next read opens a session (tests
     /// only; call it off the runtime: a client blocks when it closes).
@@ -773,18 +775,43 @@ impl PgStore {
     }
 }
 
+impl PgStore {
+    /// Ends the writer after it runs the queued writes, and closes the
+    /// readers. Returns when the writer thread has ended, without blocking a
+    /// Tokio worker. Dropping the store does the same on a helper thread.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Internal`] when the writer thread panicked.
+    pub async fn close(mut self) -> Result<()> {
+        let (writer, readers) = self.detach();
+        tokio::task::spawn_blocking(move || {
+            drop(readers);
+            writer.map_or(Ok(()), thread::JoinHandle::join)
+        })
+        .await
+        .map_err(|error| StoreError::Internal(error.to_string()))?
+        .map_err(|_| StoreError::Internal("PostgreSQL writer panicked".into()))
+    }
+
+    /// Takes the writer thread and the reader sessions, and stops new writes.
+    fn detach(&mut self) -> (Option<thread::JoinHandle<()>>, VecDeque<Slot>) {
+        self.sender.take();
+        let mut pool = self
+            .readers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        pool.closed = true;
+        (self.writer.take(), std::mem::take(&mut pool.slots))
+    }
+}
+
 impl Drop for PgStore {
     fn drop(&mut self) {
-        self.sender.take();
-        let writer = self.writer.take();
-        let readers = {
-            let mut pool = self
-                .readers
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            pool.closed = true;
-            std::mem::take(&mut pool.slots)
-        };
+        let (writer, readers) = self.detach();
+        if writer.is_none() && readers.is_empty() {
+            return;
+        }
         // A helper drives graceful connection close and joins the writer.
         // The caller retains the clients until the helper starts.
         let pending = Arc::new(Mutex::new(readers));
