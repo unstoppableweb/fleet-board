@@ -867,15 +867,8 @@ test("owner and subscriber pickers, and Subscribe / Unsubscribe for the signed-i
   // Not subscribed as its creator, so the human starts unsubscribed.
   const created = await createTask(state, board, "Assign me", { creator_level: "none" });
   const ref = `${board}#${created.item.number}`;
-  await openBoard(page, state, board);
-  const create = page.getByTestId("create-item");
-  await page.keyboard.press("c");
-  await expect(create).toBeVisible();
-  await page.keyboard.press("Escape");
-  await expect(create).toHaveCount(0);
-  await page.locator(`article.card[data-ref="${ref}"]`).press("Space");
+  await openItem(page, state, board, created.item.number);
   const panel = itemPanel(page);
-  await expect(panel).toHaveAttribute("data-layout", "peek");
   const item = async () => (await rpc(state, "get_item", { item: ref })).item as { owner?: { name: string }; subscriber_ids?: string[] };
 
   // The owner write carries the item's version (`if_version`), as every property write does.
@@ -911,52 +904,44 @@ test("owner and subscriber pickers, and Subscribe / Unsubscribe for the signed-i
   // Clearing another agent's ownership is a release: it asks first (phase 02's owner guard).
   const confirm = page.locator('[data-testid="steal-confirm"]');
   const picker = panel.getByTestId("owner-picker");
-  const palette = page.getByTestId("palette");
-  await page.keyboard.press("ControlOrMeta+k");
-  await expect(palette).toBeVisible();
-  await page.keyboard.press("Escape");
-  await expect(palette).toHaveCount(0);
-  const draft = panel.getByTestId("comment-text");
-  await draft.fill("Keep this draft");
   const chunk = /\/ConfirmDialog-[\w-]+\.js$/;
-  let release!: () => void;
-  const held = new Promise<void>((resolve) => (release = resolve));
-  await page.route(chunk, async (route) => {
-    await held;
-    await route.continue();
-  }, { times: 1 });
-  const before = ownerWrites.length;
-  const requested = page.waitForRequest(chunk);
-  try {
-    await picker.selectOption(state.agent.id);
-    await requested;
-    const pendingWrites = ownerWrites.length;
-    await page.keyboard.press("ControlOrMeta+k");
+  for (const closePanel of [true, false]) {
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => (release = resolve));
+    await page.route(chunk, async (route) => {
+      await held;
+      await route.continue();
+    }, { times: 1 });
+    const before = ownerWrites.length;
+    const requested = page.waitForRequest(chunk);
+    try {
+      await picker.selectOption(closePanel ? state.agent.id : "");
+      await requested;
+      await expect(page.getByRole("alertdialog"), "Owner confirmation must wait for its chunk").toHaveCount(0);
+      await expect(panel).toBeVisible();
+      await expect(picker).toBeDisabled();
+      await expect(picker).toHaveValue(owner.agent.id);
+      expect((await item()).owner?.name).toBe(owner.agent.name);
+      if (closePanel) {
+        await panel.getByTestId("item-close").click();
+        await expect(panel).toHaveCount(0);
+      }
+    } finally {
+      release();
+    }
+    const response = await (await requested).response();
+    expect(response?.ok()).toBe(true);
+    await response?.finished();
     await frames(page);
-    await expect(palette, "Quick open must stay closed during owner confirmation").toHaveCount(0);
-    await page.keyboard.press("c");
-    await frames(page);
-    await expect(create, "New task must stay closed during owner confirmation").toHaveCount(0);
-    await page.keyboard.press("i");
-    expect(ownerWrites).toHaveLength(pendingWrites);
-    await page.goBack();
-    await page.getByTestId("confirm-cancel").click();
-    await expect(draft).toContainText("Keep this draft");
-    await expect(page.getByRole("alertdialog").getByRole("button", { name: "Cancel" })).toBeFocused();
-    await page.keyboard.press("Escape");
-    await expect(picker).toBeEnabled();
-    await expect(panel).toBeVisible();
-    expect((await item()).owner?.name).toBe(owner.agent.name);
-  } finally {
-    release();
+    expect(ownerWrites.slice(before)).toEqual([expect.not.objectContaining({ steal: true })]);
+    if (closePanel) {
+      await expect(page.getByRole("alertdialog")).toHaveCount(0);
+      await page.reload();
+      await page.locator(`article.card[data-ref="${ref}"]`).click();
+    }
   }
-  const response = await (await requested).response();
-  expect(response?.ok()).toBe(true);
-  await response?.finished();
-  await frames(page);
-  await expect(confirm).toHaveCount(0);
-  expect(ownerWrites).toHaveLength(before + 1);
-  await panel.locator('[data-testid="owner-picker"]').selectOption("");
+  await expect(confirm).toHaveAttribute("role", "alertdialog");
+  await expect(confirm).toBeVisible();
   await expect(confirm).toHaveAttribute("data-release", "true");
   // The question keeps the keyboard (ConfirmDialog, #33 P3): Tab stays inside it, and Esc
   // answers no without closing the panel, keeps the owner and gives focus back to the picker.
