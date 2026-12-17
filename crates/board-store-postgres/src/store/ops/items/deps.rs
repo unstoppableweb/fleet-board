@@ -97,9 +97,14 @@ fn dependency(m: &mut Mutation<'_, '_>, id: ItemId) -> Result<ItemDetail> {
     let item = load(&mut m.c, id, "item")?;
     if let Some(agent) = m.ctx.actor.id().filter(|_| m.admin_grants_only)
         && !m.ctx.actor.is_local_admin()
-        && !super::relations::Grants::new(agent).holds(&mut m.c, item.card.board_id)?
     {
-        return Err(StoreError::NotFound { what: "item" });
+        if !super::relations::Grants::new(agent).holds(&mut m.c, item.card.board_id)? {
+            return Err(StoreError::NotFound { what: "item" });
+        }
+        let end = (item.card.board_id, id);
+        if !m.checked_ends.contains(&end) {
+            m.checked_ends.push(end);
+        }
     }
     if item.card.kind != ItemKind::Task {
         return Err(invalid("dependencies must be tasks"));

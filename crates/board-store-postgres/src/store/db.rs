@@ -7,8 +7,8 @@ use std::sync::{
 };
 
 use board_core::{
-    ActorRef, AgentId, Board, BoardId, ConflictReason, Cursor, Event, EventBody, EventTag, Seq,
-    Settings, StoreId, Timestamp,
+    ActorRef, AgentId, Board, BoardId, ConflictReason, Cursor, Event, EventBody, EventTag, ItemId,
+    Seq, Settings, StoreId, Timestamp,
 };
 use board_store::{
     StoreError, WriteCtx,
@@ -321,30 +321,14 @@ pub(super) fn write_once<T: Serialize>(
     // One writer per workspace at a time, across processes: `events.seq` is
     // the next number, so the log order is the commit order. A row lock on
     // the workspace's own `settings` row conflicts with no table lock, so
-    // VACUUM and ANALYZE never wait for it. The first write adds the row.
+    // VACUUM and ANALYZE never wait for it. Migration 0005 creates the row,
+    // so a workspace without it is refused.
     let lock = format!("SELECT 1 FROM @.settings WHERE key='{WRITE_LOCK}' FOR UPDATE");
-    if c.opt(&lock, &[])?.is_none() {
-        c.exec(
-            &format!(
-                "INSERT INTO @.settings(key,value) VALUES('{WRITE_LOCK}','') ON CONFLICT DO NOTHING"
-            ),
-            &[],
-        )?;
-        c.opt(&lock, &[])?
-            .ok_or_else(|| StoreError::Internal("write lock row missing".into()))?;
-    }
+    c.opt(&lock, &[])?
+        .ok_or_else(|| StoreError::Internal("write lock row missing".into()))?;
     same_workspace(&mut c, store_id)?;
     let clock = test_clock().unwrap_or_else(Timestamp::now);
     let now_at_write = authorize_at(&mut c, ctx, clock)?;
-    // Retention uses the caller's time and runs before the replay lookup,
-    // so an expired key can be used again.
-    c.exec(
-        "DELETE FROM @.idempotency WHERE created_at<$1",
-        &[&ctx
-            .now
-            .0
-            .saturating_sub(board_core::limits::IDEMPOTENCY_KEY_RETENTION_MS)],
-    )?;
     let hosted = match &ctx.actor {
         ActorRef::Agent { agent, .. } if admin_grants_only => {
             let scope = scope.ok_or_else(write_scope::missing_scope)?;
@@ -378,6 +362,7 @@ pub(super) fn write_once<T: Serialize>(
             events: Vec::new(),
             admin_grants_only,
             checked_boards: Vec::new(),
+            checked_ends: Vec::new(),
         };
         let value = f(&mut m).map_err(|error| match hosted {
             Some((member, _)) => hosted::error(&mut m.c, member, error),
@@ -386,11 +371,21 @@ pub(super) fn write_once<T: Serialize>(
         let mut value = serde_json::to_value(value?).map_err(json_error)?;
         board_core::strip_agent_presence(&mut value);
         let cursor = head(&mut m.c, store_id)?;
+        // Retention uses the caller's time. The replay lookups ignore an
+        // expired row. This delete frees its key for the insert below.
+        m.c.exec(
+            "DELETE FROM @.idempotency WHERE created_at<$1",
+            &[&ctx
+                .now
+                .0
+                .saturating_sub(board_core::limits::IDEMPOTENCY_KEY_RETENTION_MS)],
+        )?;
         if let Some(idem) = &ctx.idempotency {
             let agent = ctx.actor.id().ok_or(StoreError::Unauthorized)?;
             let stored = match proof {
                 Some(proof) => {
-                    hosted::remember(proof, m.checked_boards, (&idem.method, value.clone()))?
+                    let checked = (m.checked_boards, m.checked_ends);
+                    hosted::remember(proof, checked, (&idem.method, value.clone()))?
                 }
                 None => hosted::remember_plain(&value)?,
             };
@@ -468,12 +463,7 @@ fn replay(c: &mut Conn<'_, '_>, ctx: &WriteCtx) -> Result<Option<Outcome>> {
         .id()
         .filter(|_| !ctx.actor.is_local_admin())
         .ok_or_else(|| StoreError::Invalid("local administration cannot use idempotency".into()))?;
-    let Some(row) = c.opt(
-        "SELECT method,fingerprint,result,cursor,inbox_cursor FROM @.idempotency \
-         WHERE agent=$1 AND key=$2",
-        &[&agent.to_string(), &idem.key.as_str()],
-    )?
-    else {
+    let Some(row) = super::ops::idempotency_row(c, agent, &idem.key, ctx.now)? else {
         return Ok(None);
     };
     if col::<&str>(&row, 0)? != idem.method || col::<&str>(&row, 1)? != idem.fingerprint.to_string()
@@ -505,6 +495,8 @@ pub(crate) struct Mutation<'a, 'c> {
     /// Board grants checked by the operation, with `true` for admin checks.
     pub(crate) admin_grants_only: bool,
     pub(crate) checked_boards: Vec<(BoardId, bool)>,
+    /// Dependency endpoints checked by the operation, with their boards.
+    pub(crate) checked_ends: Vec<(BoardId, ItemId)>,
 }
 
 impl Mutation<'_, '_> {

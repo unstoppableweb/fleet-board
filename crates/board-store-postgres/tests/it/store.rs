@@ -1733,7 +1733,7 @@ mod comments {
 /// every board that a write changes, keyed replay while those grants hold,
 /// hosted reads and event scope across boards, and writes from two pools.
 mod graph {
-    use std::{error::Error, sync::Arc};
+    use std::{error::Error, future::Future, sync::Arc, time::Duration};
 
     use board_core::{
         ActivityScope, AgentLookup, AnswerWait, BoardId, BoardRef, CommentKind, ConflictReason,
@@ -1929,6 +1929,161 @@ mod graph {
             run(eid, "update_item", at(mine), store.update_item(&editor, mine, patch("add_dependencies", near)?, NONE)).await?;
             store.set_admin_grants_only(false);
             assert_eq!(store.get_item(mine).await?.value.dependencies.len(), 2);
+            Ok::<_, Box<dyn Error>>(())
+        })
+    }
+
+    async fn bounded<T>(future: impl Future<Output = T>) -> Res<T> {
+        Ok(tokio::time::timeout(Duration::from_secs(12), future).await?)
+    }
+
+    /// A keyed hosted `update_item` that adds the dependency `end`; whether
+    /// it replayed.
+    async fn add_dependency(
+        store: &Arc<dyn Store>,
+        ctx: &WriteCtx,
+        tag: &str,
+        (item, end): (ItemId, ItemId),
+    ) -> Res<Result<bool, StoreError>> {
+        let ctx = keyed(ctx, tag, "update_item", 7)?;
+        let patch = input::<ItemPatch>(json!({ "add_dependencies": [end] }))?;
+        let run = run(
+            id(&ctx)?,
+            "update_item",
+            at(item),
+            store.update_item(&ctx, item, patch, NONE),
+        );
+        Ok(bounded(run).await?.map(|done| done.replayed))
+    }
+
+    /// A keyed hosted `create_item` on `board` with the dependency `end`.
+    async fn create_dependent(
+        store: &Arc<dyn Store>,
+        ctx: &WriteCtx,
+        tag: &str,
+        (board, end): (BoardId, ItemId),
+    ) -> Res<Result<bool, StoreError>> {
+        let ctx = keyed(ctx, tag, "create_item", 8)?;
+        let new = input(
+            json!({ "board": board, "kind": "task", "title": tag, "creator_level": "none", "dependencies": [end] }),
+        )?;
+        let target = Target::Board(BoardRef::Id(board));
+        let run = run(
+            id(&ctx)?,
+            "create_item",
+            target,
+            store.create_item(&ctx, new, None),
+        );
+        Ok(bounded(run).await?.map(|done| done.replayed))
+    }
+
+    /// A refused hosted dependency request attempts no write: a trigger that
+    /// refuses the delete of an expired idempotency row never fires, and a
+    /// missing write lock row is not added.
+    #[test]
+    #[rustfmt::skip]
+    fn refused_dependency_request_attempts_no_write() -> TestResult {
+        let workspace = workspace()?;
+        let store = conformance_store(&workspace.runtime_config(), &workspace.schema, None)?;
+        let runtime = runtime()?;
+        let (editor, mine, far) = runtime.block_on(async {
+            let (owner, editor) = (agent(&store, "nw-owner", 151).await?, agent(&store, "nw-editor", 152).await?);
+            let (a, c) = (board(&store, &owner, "nw-a").await?, board(&store, &owner, "nw-c").await?);
+            store.add_member(&owner, a, AgentLookup::Id(id(&editor)?), None).await?;
+            let (mine, far) = (task(&store, &owner, a, "mine").await?, task(&store, &owner, c, "far").await?);
+            Ok::<_, Box<dyn Error>>((editor, mine, far))
+        })?;
+        let (who, schema, mut admin) = (id(&editor)?, workspace.schema.clone(), workspace.admin()?);
+        admin.batch_execute(&format!(
+            "INSERT INTO {schema}.idempotency(agent,key,method,fingerprint,result,cursor,created_at) VALUES('{who}','expired','m','f','{{}}','c',0); \
+             CREATE FUNCTION {schema}.refuse_write() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'write attempted'; END $$; \
+             CREATE TRIGGER refuse BEFORE DELETE ON {schema}.idempotency FOR EACH ROW EXECUTE FUNCTION {schema}.refuse_write()"
+        ))?;
+        let refused = runtime.block_on(async {
+            store.set_admin_grants_only(true);
+            let patch = input::<ItemPatch>(json!({ "add_dependencies": [far] }))?;
+            let refused = bounded(run(who, "update_item", at(mine), store.update_item(&editor, mine, patch, NONE))).await?;
+            store.set_admin_grants_only(false);
+            Ok::<_, Box<dyn Error>>(refused)
+        })?;
+        assert!(missing(&refused, "item"), "{refused:?}");
+        admin.batch_execute(&format!("DROP TRIGGER refuse ON {schema}.idempotency; DELETE FROM {schema}.settings WHERE key='postgres_write_lock'"))?;
+        let rename = || input::<ItemPatch>(json!({ "title": "renamed" }));
+        let write = runtime.block_on(bounded(store.update_item(&editor, mine, rename()?, NONE)))?;
+        assert!(matches!(&write, Err(StoreError::Internal(text)) if text.contains("write lock row missing")), "{write:?}");
+        let rows: i64 = admin.query_one(&format!("SELECT count(*) FROM {schema}.settings WHERE key='postgres_write_lock'"), &[])?.get(0);
+        assert_eq!(rows, 0);
+        Ok(())
+    }
+
+    /// A keyed hosted dependency write keeps its endpoint in the proof: the
+    /// replay holds while the caller holds the endpoint, and is a missing
+    /// item after the caller leaves the endpoint's board or the endpoint
+    /// moves to a board that the caller does not hold.
+    #[test]
+    #[rustfmt::skip]
+    fn keyed_dependency_replay_keeps_the_endpoint() -> TestResult {
+        let workspace = workspace()?;
+        let store = conformance_store(&workspace.runtime_config(), &workspace.schema, None)?;
+        runtime()?.block_on(async {
+            let (owner, editor) = (agent(&store, "kr-owner", 161).await?, agent(&store, "kr-editor", 162).await?);
+            let eid = id(&editor)?;
+            let (a, e, c, d) = (board(&store, &owner, "kr-a").await?, board(&store, &owner, "kr-e").await?, board(&store, &owner, "kr-c").await?, board(&store, &owner, "kr-d").await?);
+            for board in [a, e, c] {
+                store.add_member(&owner, board, AgentLookup::Id(eid), None).await?;
+            }
+            let (mine, left, moved) = (task(&store, &owner, a, "mine").await?, task(&store, &owner, e, "left").await?, task(&store, &owner, c, "moved").await?);
+            let local = WriteCtx { actor: board_core::ActorRef::LocalAdmin, ..owner.clone() };
+            store.set_admin_grants_only(true);
+            let ends = [("left", left), ("moved", moved)];
+            for (name, end) in ends {
+                let first = [add_dependency(&store, &editor, &format!("kr-up-{name}"), (mine, end)).await?, create_dependent(&store, &editor, &format!("kr-new-{name}"), (a, end)).await?];
+                assert!(matches!(first, [Ok(false), Ok(false)]), "{first:?}");
+                let again = [add_dependency(&store, &editor, &format!("kr-up-{name}"), (mine, end)).await?, create_dependent(&store, &editor, &format!("kr-new-{name}"), (a, end)).await?];
+                assert!(matches!(again, [Ok(true), Ok(true)]), "{again:?}");
+            }
+            store.remove_member(&local, e, AgentLookup::Id(eid), false).await?;
+            store.move_item_board(&local, moved, d, None, None, None, NONE, u64::MAX).await?;
+            for (name, end) in ends {
+                let refused = [add_dependency(&store, &editor, &format!("kr-up-{name}"), (mine, end)).await?, create_dependent(&store, &editor, &format!("kr-new-{name}"), (a, end)).await?];
+                assert!(refused.iter().all(|r| missing(r, "item")), "{name}: {refused:?}");
+            }
+            store.set_admin_grants_only(false);
+            Ok::<_, Box<dyn Error>>(())
+        })
+    }
+
+    /// A change that only adds a hidden dependent to a blocker advances the
+    /// blocker's version, as in the SQLite store: a blocker-only reader's old
+    /// `if_version` conflicts with the new version, and a retry at that
+    /// version writes.
+    #[test]
+    #[rustfmt::skip]
+    fn dependent_only_change_advances_the_blocker_version() -> TestResult {
+        let workspace = workspace()?;
+        let store = conformance_store(&workspace.runtime_config(), &workspace.schema, None)?;
+        runtime()?.block_on(async {
+            let (owner, editor, reader) = (agent(&store, "dv-owner", 171).await?, agent(&store, "dv-editor", 172).await?, agent(&store, "dv-reader", 173).await?);
+            let (eid, rid) = (id(&editor)?, id(&reader)?);
+            let (x, y) = (board(&store, &owner, "dv-x").await?, board(&store, &owner, "dv-y").await?);
+            for (board, agent) in [(x, eid), (y, eid), (y, rid)] {
+                store.add_member(&owner, board, AgentLookup::Id(agent), None).await?;
+            }
+            let (dependent, blocker) = (task(&store, &owner, x, "dependent").await?, task(&store, &owner, y, "blocker").await?);
+            let seen = store.get_item_for_member(&ItemRef::Id(blocker), rid).await?.value.card.version;
+            let events = || async { Ok::<_, StoreError>(store.item_history_for_member(blocker, None, PageRequest { limit: 100, after: None }, false, rid).await?.items.len()) };
+            let before = events().await?;
+            store.set_admin_grants_only(true);
+            let patch = input::<ItemPatch>(json!({ "add_dependencies": [blocker] }))?;
+            run(eid, "update_item", at(dependent), store.update_item(&editor, dependent, patch, NONE)).await?;
+            let rename = || input::<ItemPatch>(json!({ "title": "renamed" }));
+            let old = Precondition { if_version: Some(seen), ..NONE };
+            let refused = run(rid, "update_item", at(blocker), store.update_item(&reader, blocker, rename()?, old)).await;
+            assert!(matches!(&refused, Err(StoreError::Conflict(ConflictReason::VersionMismatch { current_version })) if *current_version == seen + 1), "{refused:?}");
+            assert_eq!(events().await?, before);
+            let current = Precondition { if_version: Some(seen + 1), ..NONE };
+            run(rid, "update_item", at(blocker), store.update_item(&reader, blocker, rename()?, current)).await?;
+            store.set_admin_grants_only(false);
             Ok::<_, Box<dyn Error>>(())
         })
     }

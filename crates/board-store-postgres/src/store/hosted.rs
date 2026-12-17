@@ -24,6 +24,9 @@ pub(crate) struct Proof {
     boards: Vec<(BoardId, bool)>,
     named: Vec<BoardId>,
     items: Vec<ItemId>,
+    /// Dependency endpoints with their boards.
+    #[serde(default)]
+    ends: Vec<(BoardId, ItemId)>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -178,6 +181,17 @@ pub(crate) fn authorize(c: &mut Conn<'_, '_>, member: AgentId, scope: &Scope) ->
 
 fn item_missing() -> StoreError {
     StoreError::NotFound { what: "item" }
+}
+
+/// A removed membership of a dependency endpoint's board reads as a missing
+/// item.
+fn endpoint_missing(error: StoreError) -> StoreError {
+    match error {
+        StoreError::NotFound { .. } | StoreError::Conflict(ConflictReason::NotAMember { .. }) => {
+            item_missing()
+        }
+        error => error,
+    }
 }
 
 /// The item of a comment or an attachment.
@@ -391,16 +405,24 @@ pub(crate) fn project(c: &mut Conn<'_, '_>, member: AgentId, value: &mut Value) 
     Ok(())
 }
 
+/// The board grants and the dependency endpoints that a write checked.
+pub(crate) type Checked = (Vec<(BoardId, bool)>, Vec<(BoardId, ItemId)>);
+
 /// The stored form of a keyed hosted result: the payload and its proof.
 /// The proof of a duplicate mark holds both of its tasks.
 pub(crate) fn remember(
     mut proof: Proof,
-    checked_boards: Vec<(BoardId, bool)>,
+    (checked_boards, checked_ends): Checked,
     (method, payload): (&str, Value),
 ) -> Result<String> {
     for grant in checked_boards {
         if !proof.boards.contains(&grant) {
             proof.boards.push(grant);
+        }
+    }
+    for end in checked_ends {
+        if !proof.ends.contains(&end) {
+            proof.ends.push(end);
         }
     }
     let ends = ["/item/id", "/canonical/id"];
@@ -491,6 +513,12 @@ pub(crate) fn replay(
         if *admin {
             ops::require_board_admin(c, *board, member)?;
         }
+    }
+    // A dependency endpoint reads as a missing item when the caller does not
+    // hold its recorded board or its current board.
+    for (board, item) in &saved.hosted_scope.ends {
+        ops::require_member(c, *board, member).map_err(endpoint_missing)?;
+        ops::items::member_item(c, &ItemRef::Id(*item), member)?;
     }
     if method != "delete_item" {
         for item in &saved.hosted_scope.items {
