@@ -1814,6 +1814,8 @@ return `unsupported` on that store.
   distinguish tasks from projects. An exact ID returns zero or one match
   and excludes both paging parameters. Otherwise the page is in ID order
   (default 50, range 1 through 200). Pass `next` as `after` to continue.
+  Each read shares the `query_items` permit pool and page budget, including
+  the `query_busy` and `query_budget` errors.
 
 ### Wiki write transport
 
