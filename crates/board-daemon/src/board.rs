@@ -1201,11 +1201,9 @@ impl Board {
             #[cfg(feature = "test-support")]
             let refused_by_hook = board.hooks().take_refuse_credential_change();
             #[cfg(not(feature = "test-support"))]
-            let refused_by_hook = false;
-            let written = if refused_by_hook {
-                Err(StoreError::Invalid(
-                    "test hook: the store refused the credential change".to_owned(),
-                ))
+            let refused_by_hook: Option<StoreError> = None;
+            let written = if let Some(error) = refused_by_hook {
+                Err(error)
             } else {
                 match change {
                     CredentialChange::Rotate(digest) => {
@@ -1227,6 +1225,7 @@ impl Board {
                     | StoreError::Conflict(_)
                     | StoreError::Invalid(_)
                     | StoreError::Forbidden(_)
+                    | StoreError::Unsupported(_)
                     | StoreError::LocalAdminRequired),
                 ) => {
                     // Flags clear before the lock goes, so no frame decides
@@ -3700,9 +3699,7 @@ impl Board {
             // re-checks the credential before it answers.
             RequestBody::ResolveItems(params) => {
                 if !self.store.supports_resolve_items() {
-                    return Err(ApiError::unsupported(
-                        "resolve_items is not supported by this store",
-                    ));
+                    return Err(ApiError::store_unsupported("item reference resolution"));
                 }
                 if params.refs.is_empty() || params.refs.len() > limits::MAX_RESOLVE_REFS {
                     return Err(ApiError::invalid_request(format!(
@@ -5911,6 +5908,7 @@ pub fn store_error_class(error: &StoreError) -> &'static str {
         StoreError::Invalid(_) | StoreError::TokenInText { .. } => "invalid",
         StoreError::SnapshotRequired => "snapshot_required",
         StoreError::Unavailable(_) => "unavailable",
+        StoreError::Unsupported(_) => "unsupported",
         StoreError::QueryBudget(_) => "query_budget",
         StoreError::QueryBusy(_) => "query_busy",
         StoreError::Internal(_) => "internal",
@@ -6084,6 +6082,7 @@ pub fn map_store_error(error: StoreError) -> ApiError {
             ApiError::snapshot_required("event cursor is no longer valid; take a fresh snapshot")
         }
         StoreError::Unavailable(message) => ApiError::unavailable(message, true),
+        StoreError::Unsupported(what) => ApiError::store_unsupported(what),
         StoreError::QueryBudget(message) => ApiError::query_budget(message),
         StoreError::QueryBusy(message) => ApiError::query_busy(message),
         StoreError::Internal(_) => {
@@ -7347,6 +7346,65 @@ mod tests {
         }
     }
 
+    /// A disable that the store refuses with `Unsupported` ends known: the
+    /// agent's credential flags clear and its token stays valid.
+    #[tokio::test]
+    async fn a_disable_refused_as_unsupported_leaves_the_credential_state_known() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("board.db");
+        let store: Arc<dyn Store> = Arc::new(
+            tokio::task::spawn_blocking(move || SqliteStore::open(&path))
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+        let board = Board::new(Arc::clone(&store), metadata());
+        let admin = WriteCtx {
+            actor: ActorRef::LocalAdmin,
+            now: Timestamp(0),
+            idempotency: None,
+            surface: None,
+            client_session: None,
+        };
+        store
+            .register_agent(
+                &admin,
+                NewAgent {
+                    name: board_core::AgentName::parse("kept").unwrap(),
+                    parent: None,
+                    ttl_secs: None,
+                    kind: AgentKind::Agent,
+                    display_name: None,
+                    harness: None,
+                    harness_ref: None,
+                    delivery_channels: Vec::new(),
+                },
+                TokenDigest::new(Sha256::digest(b"bat_kept").into()),
+            )
+            .await
+            .unwrap();
+        let kept = board.authenticate("bat_kept").await.unwrap();
+        crate::test_support::refuse_next_credential_change_with(
+            &board,
+            StoreError::Unsupported("cancel agent deliveries"),
+        );
+        let request: Request = serde_json::from_value(serde_json::json!({
+            "method": "disable_agent",
+            "params": { "agent": "kept" },
+        }))
+        .unwrap();
+        let error = board
+            .dispatch(request, &ActorRef::LocalAdmin)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, board_protocol::ErrorCode::Unsupported);
+        assert!(
+            !*kept.revoked.borrow(),
+            "the refused disable left a flag set"
+        );
+        board.still_valid(&kept).await.unwrap();
+    }
+
     /// Two rotations finishing out of commit order must not revoke the newer
     /// token: revocation follows the committed state, per credential.
     #[tokio::test]
@@ -7457,6 +7515,88 @@ mod tests {
         Arc::try_unwrap(store).unwrap().close().await.unwrap();
     }
 
+    /// A store error that is a permanent gap answers `unsupported` (HTTP 501,
+    /// not retryable, reason `store_unsupported`); a transient store error
+    /// answers a retryable `unavailable`.
+    #[tokio::test]
+    async fn a_permanent_store_gap_answers_unsupported_and_a_transient_one_unavailable() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("board.db");
+        let store: Arc<dyn Store> = Arc::new(
+            tokio::task::spawn_blocking(move || SqliteStore::open(&path))
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+        let board = Board::new(Arc::clone(&store), metadata());
+        let admin = WriteCtx {
+            actor: ActorRef::LocalAdmin,
+            now: Timestamp(0),
+            idempotency: None,
+            surface: None,
+            client_session: None,
+        };
+        store
+            .register_agent(
+                &admin,
+                NewAgent {
+                    name: board_core::AgentName::parse("reader").unwrap(),
+                    parent: None,
+                    ttl_secs: None,
+                    kind: AgentKind::Agent,
+                    display_name: None,
+                    harness: None,
+                    harness_ref: None,
+                    delivery_channels: Vec::new(),
+                },
+                TokenDigest::new(Sha256::digest(b"bat_reader").into()),
+            )
+            .await
+            .unwrap();
+        let reader = board.authenticate("bat_reader").await.unwrap();
+        let cases = [
+            (
+                StoreError::Unsupported("item queries"),
+                board_protocol::ErrorCode::Unsupported,
+                501,
+                false,
+                Some("store_unsupported"),
+            ),
+            (
+                StoreError::Unavailable("database is locked".to_owned()),
+                board_protocol::ErrorCode::Unavailable,
+                503,
+                true,
+                None,
+            ),
+        ];
+        for (store_error, code, status, retryable, reason) in cases {
+            crate::test_support::fail_next_events_after(&board, store_error);
+            let body: Request = serde_json::from_value(serde_json::json!({
+                "method": "events_after",
+                "params": {
+                    "after": board_core::Cursor::start(store.store_id()),
+                    "limit": 1,
+                    "budgeted": false,
+                },
+            }))
+            .unwrap();
+            let error = board.dispatch(body, &reader.actor()).await.unwrap_err();
+            let wire = serde_json::to_string(&error).unwrap();
+            assert_eq!(error.code, code, "{wire}");
+            assert_eq!(error.code.http_status(), status, "{wire}");
+            assert_eq!(error.retryable, retryable, "{wire}");
+            assert_eq!(
+                error.details.as_ref().and_then(|d| d["reason"].as_str()),
+                reason,
+                "{wire}"
+            );
+            if reason.is_some() {
+                assert_eq!(error.message, "item queries is not supported by this store");
+            }
+        }
+    }
+
     #[test]
     fn store_errors_keep_protocol_codes_and_conflict_details() {
         let cases = [
@@ -7479,6 +7619,10 @@ mod tests {
             (
                 StoreError::Unavailable("writer closed".to_owned()),
                 board_protocol::ErrorCode::Unavailable,
+            ),
+            (
+                StoreError::Unsupported("wiki pages"),
+                board_protocol::ErrorCode::Unsupported,
             ),
         ];
         for (store_error, expected_code) in cases {

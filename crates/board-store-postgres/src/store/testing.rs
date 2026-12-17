@@ -197,7 +197,7 @@ pub fn slug_conflicts_digests_and_statuses(new: NewFixture<'_>) -> TestResult {
         let other_kind = resolve(ItemKind::Project, &by_id).await;
         expect!(other_kind, Err(StoreError::NotFound { .. }));
         let missing = store.delete_board(&ctx, first.board.id).await;
-        expect!(missing, Err(StoreError::Internal(text)) if text.contains("not yet implemented"));
+        expect!(missing, Err(StoreError::Unsupported(_)));
         Ok(())
     })
 }
@@ -862,9 +862,15 @@ pub fn member_event_filter_fails_closed(new: NewFixture<'_>) -> TestResult {
     };
     run(async {
         let plain = store.events_after(&start, &filter, 10).await;
-        expect!(plain, Err(StoreError::Unavailable(_)));
+        expect!(
+            plain,
+            Err(StoreError::Unsupported("member-scoped event reads"))
+        );
         let budgeted = store.events_after_budgeted(&start, &filter, 10).await;
-        expect!(budgeted, Err(StoreError::Unavailable(_)));
+        expect!(
+            budgeted,
+            Err(StoreError::Unsupported("member-scoped event reads"))
+        );
         Ok(())
     })
 }

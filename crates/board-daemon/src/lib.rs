@@ -55,7 +55,7 @@ pub mod test_support {
     pub struct Hooks {
         pub(crate) fail_revocation_read: AtomicBool,
         pub(crate) panic_after_commit: AtomicBool,
-        refuse_credential_change: AtomicBool,
+        refuse_credential_change: Mutex<Option<StoreError>>,
         skip_precommit_revocation: AtomicBool,
         fail_events_after: Mutex<Option<StoreError>>,
         fail_credential_check: Mutex<Option<StoreError>>,
@@ -90,9 +90,13 @@ pub mod test_support {
             self.panic_after_commit.swap(false, Ordering::SeqCst)
         }
 
-        /// Takes the one-shot "refuse the next credential change" flag.
-        pub(crate) fn take_refuse_credential_change(&self) -> bool {
-            self.refuse_credential_change.swap(false, Ordering::SeqCst)
+        /// Takes the error of the one-shot "refuse the next credential
+        /// change" hook, if one is set.
+        pub(crate) fn take_refuse_credential_change(&self) -> Option<StoreError> {
+            self.refuse_credential_change
+                .lock()
+                .ok()
+                .and_then(|mut slot| slot.take())
         }
 
         /// Takes the one-shot "no pre-commit revocation flags" flag.
@@ -188,10 +192,18 @@ pub mod test_support {
     /// The store refuses the next credential change before any commit (as
     /// a failed precondition does): nothing changes.
     pub fn refuse_next_credential_change(board: &Board) {
-        board
-            .hooks()
-            .refuse_credential_change
-            .store(true, Ordering::SeqCst);
+        refuse_next_credential_change_with(
+            board,
+            StoreError::Invalid("test hook: the store refused the credential change".to_owned()),
+        );
+    }
+
+    /// The store refuses the next credential change with `error`, and
+    /// commits nothing.
+    pub fn refuse_next_credential_change_with(board: &Board, error: StoreError) {
+        if let Ok(mut slot) = board.hooks().refuse_credential_change.lock() {
+            *slot = Some(error);
+        }
     }
 
     /// The next credential change stops after it sets its revocation flags

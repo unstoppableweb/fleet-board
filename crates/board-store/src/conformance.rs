@@ -2777,7 +2777,7 @@ pub async fn hosted_event_scan_continuation_contract(store: Arc<dyn Store>) -> C
     };
     let initial = store.head().await?;
     match store.events_after_page(&initial, &filter, 1).await {
-        Err(StoreError::Unavailable(_)) => return Ok(()),
+        Err(StoreError::Unsupported(_)) => return Ok(()),
         result => assert_eq!(result?.events, [] as [Arc<board_core::Event>; 0]),
     }
     let admin = WriteCtx {
