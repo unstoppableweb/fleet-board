@@ -1799,10 +1799,10 @@ mod graph {
         let result = runtime.block_on(store.favorite(&owner, ItemRef::Id(item)));
         assert!(matches!(result, Err(StoreError::Internal(text)) if text.contains("23514")));
         let page = runtime.block_on(store.list_favorites(recipient, false, None, None))?;
-        assert!(page.items.is_empty());
+        assert_eq!(page.items.len(), 0);
         assert_eq!(page.inbox_cursor, before);
         let events = runtime.block_on(store.inbox_after(recipient, &before, 1))?;
-        assert!(events.is_empty());
+        assert_eq!(events.len(), 0);
         migrator
             .batch_execute(&format!(
                 "ALTER TABLE {schema}.inbox_events DROP CONSTRAINT reject_favorite"

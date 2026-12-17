@@ -15530,9 +15530,9 @@ async fn favorite_changes_roll_back_and_deletes_notify_each_recipient_once() -> 
     assert!(store.favorite(&first, ItemRef::Id(child.id)).await.is_err());
     Connection::open(&path)?.execute_batch("DROP TRIGGER reject_favorite;")?;
     let empty = store.list_favorites(reader, false, None, None).await?;
-    assert!(empty.items.is_empty());
+    assert_eq!(empty.items.len(), 0);
     assert_eq!(empty.inbox_cursor, before);
-    assert!(store.inbox_after(reader, &before, 10).await?.is_empty());
+    assert_eq!(store.inbox_after(reader, &before, 10).await?.len(), 0);
     let unread = store.unread_count(reader).await?;
     store.favorite(&first, ItemRef::Id(child.id)).await?;
     store.favorite(&first, ItemRef::Id(parent.id)).await?;
@@ -15556,7 +15556,7 @@ async fn favorite_changes_roll_back_and_deletes_notify_each_recipient_once() -> 
             assert_eq!(events.len(), 1);
             assert_eq!(events[0].body, InboxEventBody::FavoritesChanged {});
             let page = store.list_favorites(reader, false, None, None).await?;
-            assert!(page.items.is_empty());
+            assert_eq!(page.items.len(), 0);
             for title in ["One", "Two"] {
                 let item = store
                     .create_item(&admin, task_input(board, title)?, None)
@@ -15588,7 +15588,7 @@ async fn favorite_changes_roll_back_and_deletes_notify_each_recipient_once() -> 
                 assert_eq!(event.body, InboxEventBody::FavoritesChanged {});
             }
             let page = store.list_favorites(agent, false, None, None).await?;
-            assert!(page.items.is_empty());
+            assert_eq!(page.items.len(), 0);
         }
         let rows: i64 = Connection::open(&path)?.query_row(
             "SELECT count(*) FROM favorites",

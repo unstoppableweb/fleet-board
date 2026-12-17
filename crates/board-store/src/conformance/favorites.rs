@@ -28,7 +28,7 @@ pub async fn favorites_contract(store: Arc<dyn Store>) -> CaseResult {
     let shared = store.head().await?;
     let empty = store.list_favorites(agent, false, None, None).await?;
     assert!(store.supports_favorites());
-    assert!(empty.items.is_empty());
+    assert_eq!(empty.items.len(), 0);
     assert!(empty.next.is_none());
     assert_eq!(empty.inbox_cursor, start);
 
@@ -42,7 +42,7 @@ pub async fn favorites_contract(store: Arc<dyn Store>) -> CaseResult {
     assert_eq!(changes, [head]);
     for write in writes {
         assert_eq!(write.cursor, shared);
-        assert!(write.events.is_empty());
+        assert_eq!(write.events.len(), 0);
     }
     let one = store.list_favorites(agent, false, None, None).await?;
     assert_eq!(one.items, [task]);
@@ -62,8 +62,8 @@ pub async fn favorites_contract(store: Arc<dyn Store>) -> CaseResult {
     assert_eq!(added.inbox_cursor, Some(both));
     check_pages(store.as_ref(), agent, task, project, both).await?;
     let isolated = store.list_favorites(other, false, None, None).await?;
-    assert!(isolated.items.is_empty());
-    assert!(store.inbox_after(other, &start, 10).await?.is_empty());
+    assert_eq!(isolated.items.len(), 0);
+    assert_eq!(store.inbox_after(other, &start, 10).await?.len(), 0);
     assert_eq!(
         store.inbox_after(other, &head, 10).await,
         Err(StoreError::SnapshotRequired)
@@ -82,7 +82,7 @@ pub async fn favorites_contract(store: Arc<dyn Store>) -> CaseResult {
     let events = store.inbox_after(agent, &start, 10).await?;
     assert_eq!(events.len(), 3);
     assert_eq!(store.inbox_after(agent, &head, 1).await?, events[1..2]);
-    assert!(store.inbox_after(agent, &end, 10).await?.is_empty());
+    assert_eq!(store.inbox_after(agent, &end, 10).await?.len(), 0);
     for (event, cursor) in events.iter().zip([head, both, end]) {
         assert_eq!(event.recipient, agent);
         assert_eq!(event.body, InboxEventBody::FavoritesChanged {});
@@ -115,7 +115,7 @@ pub async fn favorites_contract(store: Arc<dyn Store>) -> CaseResult {
     let destination = make_board(&store, "destination", 5).await?.board.id;
     store.set_admin_grants_only(true);
     let hidden = store.list_favorites(agent, false, None, None).await?;
-    assert!(hidden.items.is_empty());
+    assert_eq!(hidden.items.len(), 0);
     assert_eq!(hidden.inbox_cursor, end);
     let denied = hosted_add(store.as_ref(), &reader, task).await;
     assert!(matches!(denied, Err(StoreError::NotFound { .. })));
@@ -165,7 +165,7 @@ pub async fn favorites_contract(store: Arc<dyn Store>) -> CaseResult {
     )
     .await?;
     let hidden = store.list_favorites(agent, true, Some(task), None).await?;
-    assert!(hidden.items.is_empty());
+    assert_eq!(hidden.items.len(), 0);
     assert!(matches!(
         hosted_add(store.as_ref(), &hosted, task).await,
         Err(StoreError::NotFound { .. })
@@ -229,7 +229,7 @@ async fn check_pages(
     assert_eq!(both.items, [project, task]);
     assert!(both.next.is_none());
     let beyond = list(page(1, Some(PageToken(task.to_string())))).await?;
-    assert!(beyond.items.is_empty());
+    assert_eq!(beyond.items.len(), 0);
     for invalid in [
         page(0, None),
         page(201, None),
@@ -243,6 +243,6 @@ async fn check_pages(
     let invalid = store.list_favorites(agent, false, Some(task), Some(page(1, None)));
     assert!(matches!(invalid.await, Err(StoreError::Invalid(_))));
     let hidden = store.list_favorites(agent, true, None, None).await?;
-    assert!(hidden.items.is_empty());
+    assert_eq!(hidden.items.len(), 0);
     Ok(())
 }
