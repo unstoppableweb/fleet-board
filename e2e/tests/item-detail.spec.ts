@@ -873,10 +873,12 @@ test("owner and subscriber pickers, and Subscribe / Unsubscribe for the signed-i
 
   // The owner write carries the item's version (`if_version`), as every property write does.
   const ownerWrites: Array<Record<string, unknown>> = [];
+  let prioritySent = false;
   page.on("request", (request) => {
     if (request.method() !== "POST" || !request.url().endsWith("/api/v1/rpc")) return;
     const body = request.postDataJSON() as { method?: string; params?: Record<string, unknown> } | null;
     if (body?.method === "set_owner" && body.params) ownerWrites.push(body.params);
+    if (body?.method === "update_item" && body.params?.priority === "high") prioritySent = true;
   });
   const ownerBefore = ((await rpc(state, "get_item", { item: ref })).item as { version: number }).version;
   await expect(panel.locator(`[data-testid="owner-picker"] option[value="${owner.agent.id}"]`)).toHaveCount(1);
@@ -903,7 +905,51 @@ test("owner and subscriber pickers, and Subscribe / Unsubscribe for the signed-i
   await expect.poll(async () => (await item()).subscriber_ids ?? []).toEqual([]);
   // Clearing another agent's ownership is a release: it asks first (phase 02's owner guard).
   const confirm = page.locator('[data-testid="steal-confirm"]');
-  await panel.locator('[data-testid="owner-picker"]').selectOption("");
+  const picker = panel.getByTestId("owner-picker");
+  const chunk = /\/ConfirmDialog-[\w-]+\.js$/;
+  for (const closePanel of [true, false]) {
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => (release = resolve));
+    await page.route(chunk, async (route) => {
+      await held;
+      await route.continue();
+    }, { times: 1 });
+    const before = ownerWrites.length;
+    const requested = page.waitForRequest(chunk);
+    try {
+      await picker.selectOption(closePanel ? state.agent.id : "");
+      await requested;
+      await expect(page.getByRole("alertdialog"), "Owner confirmation must wait for its chunk").toHaveCount(0);
+      await expect(panel).toBeVisible();
+      await expect(picker).toBeDisabled();
+      await expect(picker).toHaveValue(owner.agent.id);
+      expect((await item()).owner?.name).toBe(owner.agent.name);
+      if (closePanel) {
+        await panel.getByTestId("item-close").click();
+        await expect(panel).toHaveCount(0);
+        await page.locator(`article.card[data-ref="${ref}"]`).click();
+        const priority = panel.getByTestId("item-priority");
+        await priority.selectOption("high");
+        await expect.poll(() => prioritySent, { message: "The priority request must not wait for the owner dialog", timeout: 5000 }).toBe(true);
+        await expect(priority).toBeEnabled();
+        await expect(priority).toHaveValue("high");
+        await expect(picker).toBeEnabled();
+      }
+    } finally {
+      release();
+    }
+    const response = await (await requested).response();
+    expect(response?.ok()).toBe(true);
+    await response?.finished();
+    await frames(page);
+    expect(ownerWrites.slice(before)).toEqual([expect.not.objectContaining({ steal: true })]);
+    if (closePanel) {
+      await expect(page.getByRole("alertdialog")).toHaveCount(0);
+      await page.reload();
+    }
+  }
+  await expect(confirm).toHaveAttribute("role", "alertdialog");
+  await expect(confirm).toBeVisible();
   await expect(confirm).toHaveAttribute("data-release", "true");
   // The question keeps the keyboard (ConfirmDialog, #33 P3): Tab stays inside it, and Esc
   // answers no without closing the panel, keeps the owner and gives focus back to the picker.

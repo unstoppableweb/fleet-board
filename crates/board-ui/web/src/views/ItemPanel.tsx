@@ -57,7 +57,6 @@ import { allowsBoardSelfJoin, allowsBoardSelfJoinAfterRefusal, boardMembershipGu
 import "./panelStyles";
 import "../styles/properties.css";
 import { withStyles } from "../lazyStyles";
-import { ConfirmDialog } from "../ui/ConfirmDialog";
 import { HiddenDialog } from "../ui/layers";
 import { keyLabel, registerShortcut } from "../ui/shortcuts";
 import { dueLabel, dueMark, todaySignal } from "../due";
@@ -1074,6 +1073,16 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
 
 /** "Move to board…" (phase 17), its own chunk: loaded the first time the dialog opens. */
 const LazyMoveBoardDialog = lazyPanel(() => import("./MoveBoardDialog").then((m) => m.default), "the move dialog");
+type ConfirmDialogComponent = typeof import("../ui/ConfirmDialog")["ConfirmDialog"];
+let confirmDialogLoad: Promise<ConfirmDialogComponent> | undefined;
+const loadConfirmDialog = (): Promise<ConfirmDialogComponent> => {
+  confirmDialogLoad ??= import("../ui/ConfirmDialog").then((module) => module.ConfirmDialog).catch((error: unknown) => {
+    confirmDialogLoad = undefined;
+    throw error;
+  });
+  return confirmDialogLoad;
+};
+const ConfirmDialog = lazyPanel(loadConfirmDialog, "the confirmation dialog");
 
 type Write = (what: string, busy: (value: boolean) => void, run: () => Promise<unknown>) => Promise<boolean>;
 
@@ -1233,7 +1242,14 @@ function Fields(p: { lead?: () => boolean; card: ItemCard; props: ItemPanelProps
     setSteal(null);
     open?.resolve(yes);
   };
-  onCleanup(() => answerSteal(false));
+  let disposed = false;
+  let releaseWait!: () => void;
+  const gone = new Promise<void>((resolve) => (releaseWait = resolve));
+  onCleanup(() => {
+    disposed = true;
+    releaseWait();
+    answerSteal(false);
+  });
   let picker: HTMLSelectElement | undefined;
   /**
    * Asks before taking the item to `to` (an agent id; null: no owner). The Owner field
@@ -1241,9 +1257,16 @@ function Fields(p: { lead?: () => boolean; card: ItemCard; props: ItemPanelProps
    */
   const confirmSteal =
     (to: string | null) =>
-    (ask: StealAsk): Promise<boolean> => {
-      if (p.blocked()) return Promise.resolve(false);
+    async (ask: StealAsk): Promise<boolean> => {
+      if (disposed || p.blocked()) return false;
       if (picker) picker.value = card().owner?.id ?? "";
+      try {
+        await Promise.race([withStyles(loadConfirmDialog), gone]);
+      } catch (error) {
+        if (!disposed) p.report(PANEL_WHAT.owner, error);
+        return false;
+      }
+      if (disposed || p.blocked()) return false;
       return new Promise((resolve) => setSteal({ ...ask, to: to === null ? null : nameOf(to), resolve }));
     };
   // The selects, `I` and the menus all pick through the pickers' write queue (`queuePick`, below).

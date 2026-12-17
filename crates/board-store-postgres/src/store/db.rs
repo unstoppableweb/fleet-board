@@ -2,13 +2,13 @@
 //! log. The SQLite store's `db` module is the behavior this one follows.
 
 use std::sync::{
-    Arc,
+    Arc, Mutex,
     atomic::{AtomicI64, Ordering},
 };
 
 use board_core::{
-    ActorRef, AgentId, Board, BoardId, ConflictReason, Cursor, Event, EventBody, EventTag, Seq,
-    Settings, StoreId, Timestamp,
+    ActorRef, AgentId, Board, BoardId, ConflictReason, Cursor, Event, EventBody, EventTag, ItemId,
+    Seq, Settings, StoreId, Timestamp,
 };
 use board_store::{
     StoreError, WriteCtx,
@@ -159,12 +159,108 @@ impl ToSql for Hidden<'_> {
 
 type ToSqlResult = std::result::Result<IsNull, Box<dyn std::error::Error + Sync + Send>>;
 
+/// The most statements, and the most bytes of statement text, that a
+/// capture keeps.
+const CAPTURE_STATEMENTS: usize = 256;
+const CAPTURE_BYTES: usize = 256 * 1024;
+
+#[derive(Debug, Default)]
+struct Kept {
+    /// Only statements with this text are kept and counted.
+    filter: String,
+    sql: Vec<String>,
+    bytes: usize,
+    overflowed: bool,
+}
+
+/// The statements that one test store runs while a [`Recording`] is open.
+/// Bind values are not kept. A store with no capture takes no lock.
+#[derive(Debug, Default)]
+#[cfg_attr(
+    not(feature = "pg-tests"),
+    allow(unreachable_pub, reason = "the test store exports it")
+)]
+pub struct Capture(Mutex<Option<Kept>>);
+
+impl Capture {
+    fn kept(&self) -> std::sync::MutexGuard<'_, Option<Kept>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn push(&self, sql: &str) {
+        let mut kept = self.kept();
+        let Some(kept) = kept.as_mut().filter(|kept| sql.contains(&kept.filter)) else {
+            return;
+        };
+        if kept.sql.len() >= CAPTURE_STATEMENTS || kept.bytes + sql.len() > CAPTURE_BYTES {
+            kept.overflowed = true;
+        } else {
+            kept.bytes += sql.len();
+            kept.sql.push(sql.to_owned());
+        }
+    }
+}
+
+#[cfg(feature = "pg-tests")]
+impl Capture {
+    /// Whether a capture is open.
+    #[must_use]
+    pub fn is_open(&self) -> bool {
+        self.kept().is_some()
+    }
+
+    /// Starts to keep the statements that hold `filter` (all of them, for
+    /// the empty text), from none. The guard stops and clears the capture
+    /// when it drops.
+    #[must_use]
+    pub fn start(self: &Arc<Self>, filter: &str) -> Recording {
+        *self.kept() = Some(Kept {
+            filter: filter.to_owned(),
+            ..Kept::default()
+        });
+        Recording(Arc::clone(self))
+    }
+}
+
+/// An open capture of one store.
+#[cfg(feature = "pg-tests")]
+#[derive(Debug)]
+pub struct Recording(Arc<Capture>);
+
+#[cfg(feature = "pg-tests")]
+impl Recording {
+    /// The statements that ran, each with its schema name. The capture stops.
+    ///
+    /// # Errors
+    ///
+    /// The capture overflowed: more than 256 statements or 256 KiB of text.
+    pub fn take(self) -> Result<Vec<String>> {
+        let kept = self.0.kept().take().unwrap_or_default();
+        if kept.overflowed {
+            return Err(StoreError::Internal(format!(
+                "the statement capture overflowed ({CAPTURE_STATEMENTS} statements or {CAPTURE_BYTES} bytes)"
+            )));
+        }
+        Ok(kept.sql)
+    }
+}
+
+#[cfg(feature = "pg-tests")]
+impl Drop for Recording {
+    fn drop(&mut self) {
+        self.0.kept().take();
+    }
+}
+
 /// A transaction bound to one workspace schema. Statements write each table
 /// as `@.name`, which becomes `"schema".name`.
 pub(crate) struct Conn<'a, 'c> {
     tx: &'a mut Tx<'c>,
     schema: &'a str,
     test_clock: Option<&'a AtomicI64>,
+    capture: Option<&'a Capture>,
 }
 
 impl<'a, 'c> Conn<'a, 'c> {
@@ -173,11 +269,17 @@ impl<'a, 'c> Conn<'a, 'c> {
             tx,
             schema,
             test_clock: None,
+            capture: None,
         }
     }
 
     pub(super) fn with_test_clock(mut self, clock: &'a AtomicI64) -> Self {
         self.test_clock = Some(clock);
+        self
+    }
+
+    pub(super) fn with_capture(mut self, capture: Option<&'a Capture>) -> Self {
+        self.capture = capture;
         self
     }
 
@@ -194,6 +296,9 @@ impl<'a, 'c> Conn<'a, 'c> {
         run: impl FnOnce(&mut Tx<'c>, &str, Params<'_>) -> std::result::Result<R, postgres::Error>,
     ) -> std::result::Result<R, postgres::Error> {
         let sql = self.sql(sql);
+        if let Some(capture) = self.capture {
+            capture.push(&sql);
+        }
         let hidden: Vec<Hidden<'_>> = params.iter().map(|param| Hidden(*param)).collect();
         let params: Vec<&(dyn ToSql + Sync)> = hidden.iter().map(|param| param as _).collect();
         run(&mut *self.tx, &sql, &params)
@@ -223,6 +328,7 @@ impl<'a, 'c> Conn<'a, 'c> {
     ) -> Result<std::result::Result<u64, postgres::Error>> {
         let mut savepoint = self.tx.savepoint("guarded").map_err(error)?;
         let result = Conn::new(&mut savepoint, self.schema)
+            .with_capture(self.capture)
             .call(sql, params, |tx, sql, p| tx.execute(sql, p));
         match result {
             Ok(count) => savepoint.commit().map(|()| Ok(count)).map_err(error),
@@ -307,7 +413,7 @@ pub(crate) fn settings(c: &mut Conn<'_, '_>) -> Result<Settings> {
 /// One write transaction (see `PgStore::write`).
 pub(super) fn write_once<T: Serialize>(
     client: &mut PgClient,
-    (schema, store_id): (&str, StoreId),
+    (schema, store_id, capture): (&str, StoreId, Option<&Capture>),
     (ctx, admin_grants_only, scope): (&WriteCtx, bool, Option<&Scope>),
     test_clock: impl FnOnce() -> Option<Timestamp>,
     f: impl FnOnce(&mut Mutation<'_, '_>) -> Result<T>,
@@ -315,36 +421,20 @@ pub(super) fn write_once<T: Serialize>(
     let mut tx = client
         .transaction(IsolationLevel::ReadCommitted, false)
         .map_err(error)?;
-    let mut c = Conn::new(&mut tx, schema);
+    let mut c = Conn::new(&mut tx, schema).with_capture(capture);
     c.tx.batch_execute("SET LOCAL lock_timeout = '5s'")
         .map_err(error)?;
     // One writer per workspace at a time, across processes: `events.seq` is
     // the next number, so the log order is the commit order. A row lock on
     // the workspace's own `settings` row conflicts with no table lock, so
-    // VACUUM and ANALYZE never wait for it. The first write adds the row.
+    // VACUUM and ANALYZE never wait for it. Migration 0005 creates the row,
+    // so a workspace without it is refused.
     let lock = format!("SELECT 1 FROM @.settings WHERE key='{WRITE_LOCK}' FOR UPDATE");
-    if c.opt(&lock, &[])?.is_none() {
-        c.exec(
-            &format!(
-                "INSERT INTO @.settings(key,value) VALUES('{WRITE_LOCK}','') ON CONFLICT DO NOTHING"
-            ),
-            &[],
-        )?;
-        c.opt(&lock, &[])?
-            .ok_or_else(|| StoreError::Internal("write lock row missing".into()))?;
-    }
+    c.opt(&lock, &[])?
+        .ok_or_else(|| StoreError::Internal("write lock row missing".into()))?;
     same_workspace(&mut c, store_id)?;
     let clock = test_clock().unwrap_or_else(Timestamp::now);
     let now_at_write = authorize_at(&mut c, ctx, clock)?;
-    // Retention uses the caller's time and runs before the replay lookup,
-    // so an expired key can be used again.
-    c.exec(
-        "DELETE FROM @.idempotency WHERE created_at<$1",
-        &[&ctx
-            .now
-            .0
-            .saturating_sub(board_core::limits::IDEMPOTENCY_KEY_RETENTION_MS)],
-    )?;
     let hosted = match &ctx.actor {
         ActorRef::Agent { agent, .. } if admin_grants_only => {
             let scope = scope.ok_or_else(write_scope::missing_scope)?;
@@ -358,6 +448,7 @@ pub(super) fn write_once<T: Serialize>(
             hosted::replay(&mut c, member, ctx, scope)?.map(|stored| Outcome {
                 value: stored.value,
                 events: Vec::new(),
+                inbox_events: Vec::new(),
                 cursor: stored.cursor,
                 inbox_cursor: stored.inbox_cursor,
                 replayed: true,
@@ -376,8 +467,10 @@ pub(super) fn write_once<T: Serialize>(
             ctx,
             now_at_write,
             events: Vec::new(),
+            inbox_events: Vec::new(),
             admin_grants_only,
             checked_boards: Vec::new(),
+            checked_ends: Vec::new(),
         };
         let value = f(&mut m).map_err(|error| match hosted {
             Some((member, _)) => hosted::error(&mut m.c, member, error),
@@ -386,11 +479,30 @@ pub(super) fn write_once<T: Serialize>(
         let mut value = serde_json::to_value(value?).map_err(json_error)?;
         board_core::strip_agent_presence(&mut value);
         let cursor = head(&mut m.c, store_id)?;
+        let inbox_cursor = m
+            .inbox_events
+            .iter()
+            .rfind(|event| Some(event.recipient) == ctx.actor.id())
+            .map(|event| Cursor {
+                store_id,
+                seq: event.seq,
+                tag: event.tag,
+            });
+        // Retention uses the caller's time. The replay lookups ignore an
+        // expired row. This delete frees its key for the insert below.
+        m.c.exec(
+            "DELETE FROM @.idempotency WHERE created_at<$1",
+            &[&ctx
+                .now
+                .0
+                .saturating_sub(board_core::limits::IDEMPOTENCY_KEY_RETENTION_MS)],
+        )?;
         if let Some(idem) = &ctx.idempotency {
             let agent = ctx.actor.id().ok_or(StoreError::Unauthorized)?;
             let stored = match proof {
                 Some(proof) => {
-                    hosted::remember(proof, m.checked_boards, (&idem.method, value.clone()))?
+                    let checked = (m.checked_boards, m.checked_ends);
+                    hosted::remember(proof, checked, (&idem.method, value.clone()))?
                 }
                 None => hosted::remember_plain(&value)?,
             };
@@ -398,10 +510,11 @@ pub(super) fn write_once<T: Serialize>(
             let params: Params<'_> = &[
                 &agent.to_string(), &idem.key.as_str(), &idem.method,
                 &idem.fingerprint.to_string(), &stored, &cursor.to_string(), &ctx.now.0,
+                &inbox_cursor.map(|private| private.to_string()),
             ];
             m.c.exec(
-                "INSERT INTO @.idempotency(agent,key,method,fingerprint,result,cursor,created_at) \
-                 VALUES($1,$2,$3,$4,$5,$6,$7)",
+                "INSERT INTO @.idempotency(agent,key,method,fingerprint,result,cursor,created_at,\
+                 inbox_cursor) VALUES($1,$2,$3,$4,$5,$6,$7,$8)",
                 params,
             )?;
         }
@@ -411,8 +524,9 @@ pub(super) fn write_once<T: Serialize>(
         Outcome {
             value,
             events: m.events,
+            inbox_events: m.inbox_events,
             cursor,
-            inbox_cursor: None,
+            inbox_cursor,
             replayed: false,
         }
     };
@@ -427,21 +541,34 @@ pub(super) fn clock_override(clock: &AtomicI64) -> Option<Timestamp> {
 
 /// Checks scoped replay credentials against the request and daemon clocks.
 pub(crate) fn authorize_write(c: &mut Conn<'_, '_>, ctx: &WriteCtx) -> Result<Timestamp> {
-    let clock = c
-        .test_clock
-        .and_then(clock_override)
-        .unwrap_or_else(Timestamp::now);
+    let clock = read_clock(c);
     authorize_at(c, ctx, clock)
 }
 
+fn read_clock(c: &Conn<'_, '_>) -> Timestamp {
+    c.test_clock
+        .and_then(clock_override)
+        .unwrap_or_else(Timestamp::now)
+}
+
+pub(super) fn authorize_reader(c: &mut Conn<'_, '_>, actor: &ActorRef) -> Result<()> {
+    let now = read_clock(c);
+    authorize_actor(c, actor, now)
+}
+
 fn authorize_at(c: &mut Conn<'_, '_>, ctx: &WriteCtx, clock: Timestamp) -> Result<Timestamp> {
-    let authorize_at = ctx.now.max(clock);
-    let board_core::ActorRef::Agent {
+    let now = ctx.now.max(clock);
+    authorize_actor(c, &ctx.actor, now)?;
+    Ok(now)
+}
+
+fn authorize_actor(c: &mut Conn<'_, '_>, actor: &ActorRef, now: Timestamp) -> Result<()> {
+    let ActorRef::Agent {
         agent,
         token_digest,
-    } = &ctx.actor
+    } = actor
     else {
-        return Ok(authorize_at);
+        return Ok(());
     };
     let valid = c.flag(
         "SELECT EXISTS(SELECT 1 FROM @.agents WHERE id=$1 AND state='active' AND token_sha256=$2 \
@@ -449,11 +576,11 @@ fn authorize_at(c: &mut Conn<'_, '_>, ctx: &WriteCtx, clock: Timestamp) -> Resul
         &[
             &agent.id.to_string(),
             &token_digest.as_bytes().as_slice(),
-            &authorize_at.0,
+            &now.0,
         ],
     )?;
     if valid {
-        Ok(authorize_at)
+        Ok(())
     } else {
         Err(StoreError::Unauthorized)
     }
@@ -468,12 +595,7 @@ fn replay(c: &mut Conn<'_, '_>, ctx: &WriteCtx) -> Result<Option<Outcome>> {
         .id()
         .filter(|_| !ctx.actor.is_local_admin())
         .ok_or_else(|| StoreError::Invalid("local administration cannot use idempotency".into()))?;
-    let Some(row) = c.opt(
-        "SELECT method,fingerprint,result,cursor,inbox_cursor FROM @.idempotency \
-         WHERE agent=$1 AND key=$2",
-        &[&agent.to_string(), &idem.key.as_str()],
-    )?
-    else {
+    let Some(row) = super::ops::idempotency_row(c, agent, &idem.key, ctx.now)? else {
         return Ok(None);
     };
     if col::<&str>(&row, 0)? != idem.method || col::<&str>(&row, 1)? != idem.fingerprint.to_string()
@@ -485,6 +607,7 @@ fn replay(c: &mut Conn<'_, '_>, ctx: &WriteCtx) -> Result<Option<Outcome>> {
     Ok(Some(Outcome {
         value,
         events: Vec::new(),
+        inbox_events: Vec::new(),
         cursor: col::<&str>(&row, 3)?.parse().map_err(invalid)?,
         inbox_cursor: col::<Option<&str>>(&row, 4)?
             .map(|cursor| cursor.parse().map_err(invalid))
@@ -502,9 +625,12 @@ pub(crate) struct Mutation<'a, 'c> {
     /// `ctx.now`.
     pub(crate) now_at_write: Timestamp,
     pub(crate) events: Vec<Arc<Event>>,
+    pub(crate) inbox_events: Vec<Arc<board_core::InboxEvent>>,
     /// Board grants checked by the operation, with `true` for admin checks.
     pub(crate) admin_grants_only: bool,
     pub(crate) checked_boards: Vec<(BoardId, bool)>,
+    /// Dependency endpoints checked by the operation, with their boards.
+    pub(crate) checked_ends: Vec<(BoardId, ItemId)>,
 }
 
 impl Mutation<'_, '_> {

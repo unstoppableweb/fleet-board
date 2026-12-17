@@ -5,8 +5,7 @@ store, and stages the first part of the PostgreSQL `Store`. It is not wired
 into `boardd` and is not ready for production use until the store wiring
 follow-up lands. It requires
 PostgreSQL 17 and a UTF8 database. Version 7 matches the ported tables of
-SQLite schema 45 and adds the hosted blob state and the event actor index
-from SQLite schema 47. Upgrades preserve the store
+SQLite schema 47 and adds the hosted blob state. Upgrades preserve the store
 ID and existing rows.
 
 | Migration | Schema changes |
@@ -18,6 +17,16 @@ ID and existing rows.
 | `0005_items_comments_attachments_wiki.sql` | Item graph, comments, mentions, attachments, blob state and erasure, wiki, and the metadata write lock |
 | `0006_client_session.sql` | Caller session column (`events.client_session`) matching SQLite schema 45 |
 | `0007_events_actor.sql` | Activity index on `events(actor, seq)` |
+| `0007_favorites.sql` | Private favorites and the reverse item index |
+
+Grant `SELECT`, `INSERT`, and `DELETE` on `favorites` to the runtime role.
+The store also needs `INSERT` on `inbox_events`. The writer stages each
+private event in its transaction and publishes it in commit order.
+PostgreSQL item and board deletes are off. Before enabling them, the writer
+must record one `favorites_changed` per owner with current read access in
+the delete transaction. Hosted stores check current board membership.
+The cascade must remove hidden favorites without notifying their owners.
+General inbox operations and scoped item queries remain unavailable.
 
 The schema owner (the migrating role) is trusted. The verifier detects
 accidental schema changes that would break the store at runtime. It does not
@@ -44,16 +53,16 @@ workspace with another `store_id` is refused. Each refusal has its own
 `PermissionDenied` or `StoreIdMismatch`), and no variant holds server text. It
 does not run migrations or require access to the private lock tables.
 
-`PgStore` (crate private; built only with `pg-tests`) opens one writer and
+`PgStore` (public with the `store` feature) opens one writer and
 five readers as the runtime role. `boardd` does not construct it, and this
 staged backend is not ready for production use until its wiring follow-up
 lands. Every session needs the read-write primary,
 passes `open_runtime` with the same `store_id`, and uses the search path
 `pg_catalog, pg_temp`. Grant only the table write privileges the store needs,
-by name: `INSERT` only (append-only) on `events` and `instruction_revisions`;
+by name: `INSERT` only on `events`, `inbox_events` and `instruction_revisions`;
 `INSERT` and `UPDATE` on `agents`, `boards` and `settings` (including row
 locking on the write-lock row); `INSERT` and `DELETE` on `board_aliases` and
-`idempotency`; and `INSERT`, `UPDATE` and `DELETE` on `board_members`,
+`idempotency` and `favorites`; and `INSERT`, `UPDATE` and `DELETE` on `board_members`,
 `board_watches`, `labels` and `statuses`.
 
 Pin `log_parameter_max_length = 0` and `debug_print_plan = off`

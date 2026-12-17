@@ -24,9 +24,9 @@ pub(in crate::store) use write::remove_label;
 pub(in crate::store) use comments::{
     add_comment, change_subscribers, comment, comments, set_subscription_level,
 };
-pub(in crate::store) use history::{
-    Finish, Progress, Scan, Scans, activity, history, mentions_of, visible,
-};
+#[cfg(feature = "pg-tests")]
+pub(in crate::store) use history::{Finish, scanned, visible};
+pub(in crate::store) use history::{Progress, Scan, Scans, activity, history, mentions_of};
 pub(in crate::store) use owners::{
     claim_item, claim_next_task, heartbeat_item, move_item, release_item, set_owner,
 };
@@ -1132,9 +1132,22 @@ pub(in crate::store) fn evacuate(
         }
         bump(m, &mut t);
         let changes = relations::transition_changes(changes.clone(), cleared.as_ref());
+        // The row keeps the final counters; the card shows the counters so far.
+        let mut item = t.card.clone();
+        if let Some((
+            _,
+            EventBody::ItemCounters {
+                open_child_count,
+                open_task_count,
+                ..
+            },
+        )) = running.get(&item.id)
+        {
+            (item.open_child_count, item.open_task_count) = (*open_child_count, *open_task_count);
+        }
         #[rustfmt::skip]
         batch.events.push((from.board_id, t.card.id, EventBody::ItemMoved {
-            item: t.card.clone(), from_status: from.id, changes, reason: board_core::MoveReason::StatusDeleted,
+            item, from_status: from.id, changes, reason: board_core::MoveReason::StatusDeleted,
             message: None, cleared_relation: cleared,
         }));
         batch.rows.push(t);

@@ -96,9 +96,8 @@ the base rules and one file per surface under `src/styles/`. The split is
 made by `crates/board-ui/web/scripts/split-styles.mjs` from the section
 comments (`/* ---- Name ---- */`) of the single stylesheet, so a branch
 that still edits the old `styles.css` can be split again after a rebase
-(see the script's header). The lazy panels' surface files
-(`activity.css`, `attachments.css`, `inbox-panel.css`,
-`board-settings-page.css`) are imported by `views/panelStyles.ts` instead,
-so they load with the panels (docs/agents/web.md, "Build shape"); moving a
-rule between files keeps the ratchet's per-file counts only when the rule
-is lint-clean.
+(see the script's header). The lazy panels share styles through
+`views/panelStyles.ts` and `views/sidePanelStyles.ts`. Keep the attachment
+list and chips in `attachments.css`, which `views/panelStyles.ts` imports.
+Only `AttachmentPreview.tsx` imports `attachment-preview.css`.
+Move only lint-clean rules between files to keep the ratchet's per-file counts.

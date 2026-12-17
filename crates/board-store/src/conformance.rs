@@ -81,6 +81,8 @@ pub use item_redaction::{
     item_delete_former_canonical_contract, item_delete_purged_summary_contract,
     item_delete_quote_contract, item_delete_quote_subject_contract, item_delete_redaction_contract,
 };
+mod favorites;
+pub use favorites::favorites_contract;
 mod inbox;
 pub use inbox::{
     comment_threads_contract, inbox_board_access_contract, inbox_board_access_local_contract,
@@ -169,9 +171,9 @@ pub use races::{
 mod move_board;
 pub use move_board::{
     move_board_dependencies_and_quota_contract, move_board_duplicate_cards_contract,
-    move_board_identity_aliases_history_contract, move_board_member_limit_contract,
-    move_board_people_notifications_contract, move_board_permissions_contract,
-    move_board_status_associations_contract,
+    move_board_hosted_enrollment_contract, move_board_identity_aliases_history_contract,
+    move_board_member_limit_contract, move_board_people_notifications_contract,
+    move_board_permissions_contract, move_board_status_associations_contract,
 };
 mod pull_requests;
 pub use pull_requests::{
@@ -187,6 +189,7 @@ pub use dependencies::{
     dependency_counter_maintenance_contract, dependency_counter_transitions_contract,
     dependency_cycle_race_contract, dependency_notifications_contract,
     duplicate_repoint_large_closure_contract, hosted_dependent_capacity_contract,
+    member_history_dependency_counts_contract,
 };
 mod ownership;
 pub use ownership::{
@@ -3201,6 +3204,7 @@ where
     F: Fn() -> Fut,
     Fut: Future<Output = Arc<dyn Store>>,
 {
+    favorites_contract(factory().await).await?;
     attachment_crud_contract(factory().await).await?;
     attachment_key_contract(factory().await).await?;
     attachment_permissions_contract(factory().await).await?;
@@ -3221,6 +3225,7 @@ where
     move_board_people_notifications_contract(factory().await).await?;
     move_board_permissions_contract(factory().await).await?;
     move_board_member_limit_contract(factory().await).await?;
+    move_board_hosted_enrollment_contract(factory().await).await?;
     atomic_key_replay_contract(factory().await).await?;
     status_category_completion_contract(factory().await).await?;
     label_membership_counter_races_contract(factory().await).await?;
@@ -3322,6 +3327,7 @@ where
     claim_next_dependencies_contract(factory().await).await?;
     dependency_cycle_race_contract(factory().await).await?;
     Box::pin(cross_board_dependency_recount_contract(factory().await)).await?;
+    member_history_dependency_counts_contract(factory().await).await?;
     duplicate_repoint_large_closure_contract(factory().await).await?;
     hosted_dependent_capacity_contract(factory().await).await?;
     status_delete_rank_contract(factory().await).await?;
@@ -3396,6 +3402,12 @@ macro_rules! conformance_tests {
 macro_rules! __conformance_tests {
     ($factory:expr, $pattern:pat, $store:ident) => {
         mod board_store_conformance {
+            #[tokio::test(flavor = "multi_thread")]
+            async fn favorites_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::favorites_contract($store).await
+            }
             #[tokio::test(flavor = "multi_thread")]
             async fn attachment_crud_contract() -> Result<(), $crate::StoreError> {
                 let factory = $factory;
@@ -3642,6 +3654,13 @@ macro_rules! __conformance_tests {
                 let factory = $factory;
                 let $pattern = factory().await;
                 $crate::conformance::cross_board_dependency_recount_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn member_history_dependency_counts_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::member_history_dependency_counts_contract($store).await
             }
 
             #[tokio::test(flavor = "multi_thread")]
@@ -4889,6 +4908,13 @@ macro_rules! __conformance_tests {
                 let factory = $factory;
                 let $pattern = factory().await;
                 $crate::conformance::move_board_member_limit_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn move_board_hosted_enrollment_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::move_board_hosted_enrollment_contract($store).await
             }
 
             #[tokio::test(flavor = "multi_thread")]

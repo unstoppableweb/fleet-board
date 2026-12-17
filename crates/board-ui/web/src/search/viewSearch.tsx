@@ -49,7 +49,7 @@ export function createViewSearch(paused: () => boolean = () => false): ViewSearc
   createEffect(() => {
     if (query().trim() !== "" && kit() === null && !failed()) untrack(load);
   });
-  const queryFilter = createMemo(() => (query().trim() === "" ? null : (kit()?.cardFilter(query()) ?? null)));
+  const queryFilter = createMemo(() => kit()?.cardFilter(query()) ?? null);
   createEffect(
     on(query, (q) => {
       if (!paused()) replaceHash(withQuery(location.hash, q));

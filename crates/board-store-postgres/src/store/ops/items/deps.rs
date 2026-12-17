@@ -3,7 +3,7 @@
 //! card, and the `dependents` change of each dependency. A hosted reader
 //! sees and counts the dependencies on its own boards only.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use board_core::{
     ActorRef, AgentId, BoardId, ClearedRelation, DependencyRef, DependencyTransfer, EventBody,
@@ -97,9 +97,14 @@ fn dependency(m: &mut Mutation<'_, '_>, id: ItemId) -> Result<ItemDetail> {
     let item = load(&mut m.c, id, "item")?;
     if let Some(agent) = m.ctx.actor.id().filter(|_| m.admin_grants_only)
         && !m.ctx.actor.is_local_admin()
-        && !super::relations::Grants::new(agent).holds(&mut m.c, item.card.board_id)?
     {
-        return Err(StoreError::NotFound { what: "item" });
+        if !super::relations::Grants::new(agent).holds(&mut m.c, item.card.board_id)? {
+            return Err(StoreError::NotFound { what: "item" });
+        }
+        let end = (item.card.board_id, id);
+        if !m.checked_ends.contains(&end) {
+            m.checked_ends.push(end);
+        }
     }
     if item.card.kind != ItemKind::Task {
         return Err(invalid("dependencies must be tasks"));
@@ -125,6 +130,42 @@ pub(super) fn cycle(c: &mut Conn<'_, '_>, task: ItemId, dependency: ItemId) -> R
          SELECT EXISTS(SELECT 1 FROM reachable WHERE id=$2)",
         &[&dependency.to_string(), &task.to_string()],
     )
+}
+
+/// Whether `task` is in the closure of `dependency` among `tasks`. The
+/// closure is read at the first call, and the next calls reuse it.
+fn in_closure(
+    c: &mut Conn<'_, '_>,
+    closure: &mut Option<BTreeSet<ItemId>>,
+    (dependency, tasks): (ItemId, &[ItemId]),
+    task: ItemId,
+) -> Result<bool> {
+    if closure.is_none() {
+        *closure = Some(reachable_from(c, dependency, tasks)?);
+    }
+    Ok(closure.as_ref().is_some_and(|set| set.contains(&task)))
+}
+
+/// The tasks of `tasks` that are reachable from `dependency`, itself
+/// included, in one statement.
+fn reachable_from(
+    c: &mut Conn<'_, '_>,
+    dependency: ItemId,
+    tasks: &[ItemId],
+) -> Result<BTreeSet<ItemId>> {
+    if tasks.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    let ids: Vec<String> = tasks.iter().map(ToString::to_string).collect();
+    c.rows(
+        "WITH RECURSIVE reachable(id) AS (SELECT $1::text COLLATE \"C\" UNION \
+         SELECT d.depends_on FROM @.task_deps d JOIN reachable r ON d.task=r.id) \
+         SELECT id FROM reachable WHERE id=ANY($2::text[])",
+        &[&dependency.to_string(), &ids],
+    )?
+    .iter()
+    .map(|row| col::<&str>(row, 0)?.parse().map_err(invalid))
+    .collect()
 }
 
 /// Refuses `additional` dependents past the bound of a dependency. The
@@ -422,6 +463,7 @@ pub(super) fn plan(
     dependents: &[ItemId],
 ) -> Result<Plan> {
     let mut plan = Plan::default();
+    let mut closure = None;
     for dependent in dependents {
         let board = load(&mut m.c, *dependent, "dependent task")?.card.board_id;
         let held = match &m.ctx.actor {
@@ -440,7 +482,7 @@ pub(super) fn plan(
         {
             plan.actions.push((*dependent, false));
             None
-        } else if cycle(&mut m.c, *dependent, canonical)? {
+        } else if in_closure(&mut m.c, &mut closure, (canonical, dependents), *dependent)? {
             Some(RepointReason::Cycle)
         } else {
             plan.actions.push((*dependent, true));

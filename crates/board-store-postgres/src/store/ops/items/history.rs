@@ -145,13 +145,29 @@ pub(in crate::store) type Finish =
 pub(in crate::store) struct Progress {
     pub(in crate::store) finish: Option<Finish>,
     found: Option<(Vec<Event>, Option<u64>)>,
+    /// Set by the first path that builds the page of the read.
+    taken: bool,
 }
 
 impl Progress {
-    /// The page so far, when the scan read one batch.
+    /// The page so far, when the scan read one batch and no path built the
+    /// page of the read.
     pub(in crate::store) fn page(&mut self) -> Option<Result<Page<Event>>> {
+        if self.taken {
+            return None;
+        }
         let (finish, (kept, at)) = (self.finish.take()?, self.found.take()?);
+        self.taken = true;
         Some(finish(kept, at))
+    }
+
+    /// The page at the end of the scan, or `QueryBudget` when a path built
+    /// the page of the read.
+    fn end(&mut self, finish: &Finish, kept: Vec<Event>, at: Option<u64>) -> Result<Page<Event>> {
+        if std::mem::replace(&mut self.taken, true) {
+            return Err(StoreError::QueryBudget(String::new()));
+        }
+        finish(kept, at)
     }
 }
 
@@ -252,7 +268,7 @@ fn issuer(scan: Option<&Scan>) -> Issuer {
 
 /// Reads with `visible` and builds the page; a hosted read keeps its page
 /// builder with its progress first.
-fn scanned(
+pub(in crate::store) fn scanned(
     c: &mut Conn<'_, '_>,
     (scan, limit): (Option<&Scan>, u32),
     read: impl FnMut(&mut Conn<'_, '_>, Option<u64>) -> Result<Vec<Event>>,
@@ -262,7 +278,14 @@ fn scanned(
         scan.done.lock().map_err(invalid)?.finish = Some(Arc::clone(finish));
     }
     let (found, stopped) = visible(c, (scan, limit), read)?;
-    finish(found, stopped)
+    match scan {
+        Some(scan) => scan
+            .done
+            .lock()
+            .map_err(invalid)?
+            .end(finish, found, stopped),
+        None => finish(found, stopped),
+    }
 }
 
 /// Whether a statement ended at its time limit.
@@ -397,8 +420,14 @@ pub(in crate::store) fn history(
         events(c, &query)
     };
     let (owned, issuer) = (request.clone(), issuer(scan.as_ref()));
-    let finish: Finish = Arc::new(move |found: Vec<Event>, stopped: Option<u64>| {
+    let finish: Finish = Arc::new(move |mut found: Vec<Event>, stopped: Option<u64>| {
         let request = &owned;
+        if member.is_some() {
+            // A member sees no dependency count on an event card.
+            for event in &mut found {
+                event.body.clear_dependency_counts();
+            }
+        }
         let mut found = if newest_first {
             page(found, request, cursor, |e: &Event| {
                 newest(e.seq.0, NewestRead::History, item, mark)
@@ -590,7 +619,13 @@ pub(in crate::store) fn activity(
         )
     };
     let (owned, issuer) = (request.clone(), issuer(scan.as_ref()));
-    let finish: Finish = Arc::new(move |found: Vec<Event>, stopped: Option<u64>| {
+    let finish: Finish = Arc::new(move |mut found: Vec<Event>, stopped: Option<u64>| {
+        if member.is_some() {
+            // A member sees no dependency count on an event card.
+            for event in &mut found {
+                event.body.clear_dependency_counts();
+            }
+        }
         let mut found = page(found, &owned, cursor, |e: &Event| e.seq.0)?;
         let position = stopped.map(|at| encode(&at)).transpose()?.map(PageToken);
         if member.is_some() {

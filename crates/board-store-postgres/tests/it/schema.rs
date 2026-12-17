@@ -8,10 +8,14 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use board_core::{AgentId, InboxEventBody, ItemId, MessageId, StoreId, WikiPath};
-use board_store_postgres::{
-    CURRENT_VERSION, MigrateError, RuntimeOpenError, migrate, open_runtime,
+use board_core::{
+    AgentId, Cursor, EventTag, InboxEvent, InboxEventBody, ItemId, MessageId, Seq, StoreId,
+    Timestamp, WikiPath,
 };
+use board_store_postgres::{
+    CURRENT_VERSION, MigrateError, RuntimeOpenError, conformance_store, migrate, open_runtime,
+};
+use board_store_sqlite::SCHEMA_VERSION;
 use postgres::{Client, Config, GenericClient, IsolationLevel, NoTls, error::SqlState};
 
 use crate::{
@@ -20,7 +24,7 @@ use crate::{
 };
 
 /// The SQLite tables this workspace ports, plus the hosted blob state.
-const PORTED: [&str; 45] = [
+const PORTED: [&str; 46] = [
     "agents",
     "attachments",
     "blob_erasure_sources",
@@ -38,6 +42,7 @@ const PORTED: [&str; 45] = [
     "deliveries",
     "delivery_channels",
     "events",
+    "favorites",
     "hook_cursors",
     "idempotency",
     "inbox_events",
@@ -681,15 +686,10 @@ fn a_fresh_workspace_migrates_once_and_keeps_its_store_id() -> TestResult {
     assert!(non_superuser, "the test migrator must not be a superuser");
     migrate(&workspace.migrator_config(), NoTls, &workspace.schema)?;
     let first = meta(&mut migrator, &workspace.schema)?;
-    assert_eq!(CURRENT_VERSION, 7);
-    assert!(
-        first.get("postgres_schema").map(String::as_str) == Some("7"),
-        "meta does not record PostgreSQL schema version 7"
-    );
-    assert!(
-        first.get("sqlite_schema").map(String::as_str) == Some("45"),
-        "meta does not record SQLite schema version 45"
-    );
+    let postgres = CURRENT_VERSION.to_string();
+    let sqlite = SCHEMA_VERSION.to_string();
+    assert_eq!(first.get("postgres_schema"), Some(&postgres));
+    assert_eq!(first.get("sqlite_schema"), Some(&sqlite));
     first
         .get("store_id")
         .ok_or("no store_id")?
@@ -764,13 +764,13 @@ fn a_version_one_workspace_upgrades_and_preserves_existing_rows() -> TestResult 
     let before = replica_rows(&mut migrator)?;
     let mut expected_meta = meta(&mut migrator, schema)?;
     expected_meta.insert("postgres_schema".into(), CURRENT_VERSION.to_string());
-    expected_meta.insert("sqlite_schema".into(), "45".into());
+    expected_meta.insert("sqlite_schema".into(), SCHEMA_VERSION.to_string());
 
     for _ in 0..2 {
         migrate(&workspace.migrator_config(), NoTls, schema)?;
         assert!(
             meta(&mut migrator, schema)? == expected_meta,
-            "migration did not update the schema versions"
+            "migration changed more than the schema versions"
         );
         assert!(
             replica_rows(&mut migrator)? == before,
@@ -850,13 +850,13 @@ fn a_version_two_workspace_upgrades_and_preserves_existing_rows() -> TestResult 
     let before = existing_rows(&mut migrator)?;
     let mut expected_meta = meta(&mut migrator, schema)?;
     expected_meta.insert("postgres_schema".into(), CURRENT_VERSION.to_string());
-    expected_meta.insert("sqlite_schema".into(), "45".into());
+    expected_meta.insert("sqlite_schema".into(), SCHEMA_VERSION.to_string());
 
     for _ in 0..2 {
         migrate(&workspace.migrator_config(), NoTls, schema)?;
         assert!(
             meta(&mut migrator, schema)? == expected_meta,
-            "the version 2 migration did not update the schema versions"
+            "the version 2 migration changed more than the schema versions"
         );
         assert!(
             existing_rows(&mut migrator)? == before,
@@ -998,7 +998,7 @@ fn a_version_four_workspace_upgrades_and_preserves_existing_rows() -> TestResult
     let before = snapshot(&mut migrator)?;
     let mut expected_meta = meta(&mut migrator, schema)?;
     expected_meta.insert("postgres_schema".into(), CURRENT_VERSION.to_string());
-    expected_meta.insert("sqlite_schema".into(), "45".into());
+    expected_meta.insert("sqlite_schema".into(), SCHEMA_VERSION.to_string());
     for _ in 0..2 {
         migrate(&workspace.migrator_config(), NoTls, schema)?;
         assert!(
@@ -1075,6 +1075,105 @@ fn a_version_six_workspace_indexes_existing_events_by_actor() -> TestResult {
 }
 
 #[test]
+fn favorites_upgrade_keeps_workspace_and_private_head() -> TestResult {
+    let workspace = version_five_workspace()?;
+    let schema = &workspace.schema;
+    let mut migrator = workspace.migrator()?;
+    let mut steps = BTreeMap::new();
+    for entry in std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/migrations"))? {
+        let path = entry?.path();
+        let name = path
+            .file_stem()
+            .and_then(|name| name.to_str())
+            .ok_or("name")?;
+        let (number, _) = name.split_once('_').ok_or("step")?;
+        let number = number.parse::<i64>()?;
+        if (6..CURRENT_VERSION).contains(&number) {
+            steps.insert(number, path);
+        }
+    }
+    assert_eq!(steps.keys().next_back(), Some(&(CURRENT_VERSION - 1)));
+    for (number, path) in steps {
+        let sql =
+            std::fs::read_to_string(path)?.replace("\"__workspace__\"", &format!("\"{schema}\""));
+        migrator
+            .batch_execute(&format!(
+                "{sql}\nUPDATE {schema}.meta SET value='{number}' WHERE key='postgres_schema';"
+            ))
+            .map_err(safe("apply the predecessor migration"))?;
+    }
+    seed_slug_owner(&mut migrator, schema)?;
+    let recipient = AgentId::new();
+    let recipient_text = recipient.to_string();
+    let agent: board_core::Agent = serde_json::from_value(serde_json::json!({
+        "id": recipient, "name": "reader", "kind": "agent", "created_at": 1
+    }))?;
+    migrator
+        .batch_execute(&insert_agent(schema, &recipient_text, "reader", 2))
+        .map_err(safe("seed the inbox agent"))?;
+    let event = InboxEvent {
+        recipient,
+        seq: Seq(1),
+        tag: EventTag(9),
+        at: Timestamp(10),
+        redacted: false,
+        body: InboxEventBody::MessagesRead {
+            ids: vec![MessageId::new()],
+        },
+    };
+    let data = serde_json::to_string(&event)?;
+    migrator
+        .execute(
+            &format!("UPDATE {schema}.agents SET data=$2,inbox_seq=1,inbox_tag=9 WHERE id=$1"),
+            &[&recipient_text, &serde_json::to_string(&agent)?],
+        )
+        .map_err(safe("seed private head"))?;
+    migrator
+        .execute(
+            &format!(
+                "INSERT INTO {schema}.inbox_events (recipient,seq,tag,at,kind,data)
+                 VALUES ($1,1,9,10,$2,$3)"
+            ),
+            &[&recipient_text, &event.body.kind(), &data],
+        )
+        .map_err(safe("seed private event"))?;
+    let mut expected = meta(&mut migrator, schema)?;
+    expected.insert("postgres_schema".into(), CURRENT_VERSION.to_string());
+    expected.insert("sqlite_schema".into(), SCHEMA_VERSION.to_string());
+    migrate(&workspace.migrator_config(), NoTls, schema)?;
+    assert_eq!(meta(&mut migrator, schema)?, expected);
+    assert_eq!(tables(&mut migrator, schema)?, PORTED);
+    workspace.grant_store_access()?;
+    let store = conformance_store(&workspace.runtime_config(), schema, None)?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let lookup = board_core::AgentLookup::Id(recipient);
+    assert_eq!(runtime.block_on(store.get_agent(&lookup))?, agent);
+    let start = Cursor::start(store.store_id());
+    let events = runtime.block_on(store.inbox_after(recipient, &start, 10))?;
+    assert_eq!(events, [std::sync::Arc::new(event)]);
+    assert_eq!(
+        runtime.block_on(store.inbox_head(recipient))?,
+        Cursor {
+            store_id: store.store_id(),
+            seq: Seq(1),
+            tag: EventTag(9),
+        }
+    );
+    let preserved: bool = migrator
+        .query_one(
+            &format!("SELECT NOT EXISTS (SELECT 1 FROM {schema}.favorites)"),
+            &[],
+        )
+        .map_err(safe("check favorites table"))?
+        .try_get(0)
+        .map_err(safe("read favorites table check"))?;
+    assert!(preserved);
+    Ok(())
+}
+
+#[test]
 fn a_version_five_workspace_upgrades_and_preserves_existing_rows() -> TestResult {
     let workspace = version_five_workspace()?;
     let schema = &workspace.schema;
@@ -1103,7 +1202,7 @@ fn a_version_five_workspace_upgrades_and_preserves_existing_rows() -> TestResult
     let before = snapshot(&mut migrator)?;
     let mut expected_meta = meta(&mut migrator, schema)?;
     expected_meta.insert("postgres_schema".into(), CURRENT_VERSION.to_string());
-    expected_meta.insert("sqlite_schema".into(), "45".into());
+    expected_meta.insert("sqlite_schema".into(), SCHEMA_VERSION.to_string());
     for _ in 0..2 {
         migrate(&workspace.migrator_config(), NoTls, schema)?;
         assert!(
@@ -1628,7 +1727,7 @@ fn a_version_three_workspace_upgrades_and_preserves_existing_rows() -> TestResul
     let before = slug_rows(&mut runtime, schema)?;
     let mut expected_meta = meta(&mut runtime, schema)?;
     expected_meta.insert("postgres_schema".into(), CURRENT_VERSION.to_string());
-    expected_meta.insert("sqlite_schema".into(), "45".into());
+    expected_meta.insert("sqlite_schema".into(), SCHEMA_VERSION.to_string());
 
     for _ in 0..2 {
         migrate(&workspace.migrator_config(), NoTls, schema)?;
@@ -1835,7 +1934,7 @@ fn current_workspaces_refuse_row_level_security() -> TestResult {
 
 #[test]
 fn current_workspaces_refuse_disabled_foreign_key_triggers() -> TestResult {
-    for table in ["messages", "deliveries", "board_watches"] {
+    for table in ["messages", "deliveries", "board_watches", "favorites"] {
         let workspace = migrated()?;
         let schema = &workspace.schema;
         workspace
@@ -2041,8 +2140,6 @@ fn a_current_workspace_must_have_all_ported_tables() -> TestResult {
 
 #[test]
 fn invalid_metadata_is_not_repaired_by_migration() -> TestResult {
-    let noncanonical =
-        format!("UPDATE {{meta}} SET value = '0{CURRENT_VERSION}' WHERE key = 'postgres_schema'");
     for (change, expected) in [
         (
             "DELETE FROM {meta} WHERE key = 'store_id'",
@@ -2064,7 +2161,10 @@ fn invalid_metadata_is_not_repaired_by_migration() -> TestResult {
             "DELETE FROM {meta} WHERE key = 'postgres_schema'",
             MigrateError::VersionUnreadable,
         ),
-        (noncanonical.as_str(), MigrateError::SchemaCorrupt),
+        (
+            "UPDATE {meta} SET value = '0' || value WHERE key = 'postgres_schema'",
+            MigrateError::SchemaCorrupt,
+        ),
     ] {
         let workspace = migrated()?;
         let schema = &workspace.schema;
@@ -2525,26 +2625,27 @@ fn an_error_at_commit_has_an_unknown_outcome() -> TestResult {
 
 #[test]
 fn a_newer_schema_version_is_refused_and_left_unchanged() -> TestResult {
+    let found = CURRENT_VERSION + 1;
     let workspace = migrated()?;
     let mut migrator = workspace.migrator()?;
     migrator
         .execute(
             &format!(
-                "UPDATE {}.meta SET value = '8' WHERE key = 'postgres_schema'",
+                "UPDATE {}.meta SET value = '{found}' WHERE key = 'postgres_schema'",
                 workspace.schema
             ),
             &[],
         )
-        .map_err(safe("set version 8"))?;
+        .map_err(safe("set a newer version"))?;
     let before = meta(&mut migrator, &workspace.schema)?;
     let result = migrate(&workspace.migrator_config(), NoTls, &workspace.schema);
     assert!(
-        result == Err(MigrateError::Newer { found: 8 }),
+        result == Err(MigrateError::Newer { found }),
         "migration did not refuse the newer version"
     );
     assert_eq!(
         open_runtime(&mut workspace.runtime()?, &workspace.schema, None),
-        Err(RuntimeOpenError::Newer { found: 8 })
+        Err(RuntimeOpenError::Newer { found })
     );
     assert!(
         meta(&mut migrator, &workspace.schema)? == before,

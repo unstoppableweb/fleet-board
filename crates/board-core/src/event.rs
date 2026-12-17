@@ -213,6 +213,59 @@ impl EventBody {
                     && changes.as_ref().is_none_or(Vec::is_empty)))
     }
 
+    /// Removes the dependency counts from the item card of this payload.
+    pub fn clear_dependency_counts(&mut self) {
+        let card = match self {
+            EventBody::ItemBoardChanged { item, .. }
+            | EventBody::ItemCreated { item, .. }
+            | EventBody::ItemUpdated { item, .. }
+            | EventBody::ItemMoved { item, .. }
+            | EventBody::ItemClaimed { item, .. }
+            | EventBody::ItemReleased { item, .. }
+            | EventBody::OwnerChanged { item, .. }
+            | EventBody::SubscribersChanged { item, .. }
+            | EventBody::DescriptionRevisionsPurged { item }
+            | EventBody::AttachmentAdded { item, .. }
+            | EventBody::AttachmentRemoved { item, .. } => Some(item),
+            EventBody::RelationsChanged { item, .. } => item.as_mut(),
+            EventBody::WikiPageCreated { .. }
+            | EventBody::WikiPageUpdated { .. }
+            | EventBody::BoardCreated { .. }
+            | EventBody::BoardUpdated { .. }
+            | EventBody::BoardDeleted { .. }
+            | EventBody::MemberJoined { .. }
+            | EventBody::MemberLeft { .. }
+            | EventBody::MemberRoleChanged { .. }
+            | EventBody::BoardWatchChanged { .. }
+            | EventBody::StatusCreated { .. }
+            | EventBody::StatusUpdated { .. }
+            | EventBody::StatusesReordered { .. }
+            | EventBody::StatusDeleted { .. }
+            | EventBody::ColumnReranked { .. }
+            | EventBody::OwnerActivity { .. }
+            | EventBody::ItemDeleted { .. }
+            | EventBody::ItemCounters { .. }
+            | EventBody::CommentAdded { .. }
+            | EventBody::CommentEdited { .. }
+            | EventBody::CommentDeleted { .. }
+            | EventBody::CommentRevisionsPurged { .. }
+            | EventBody::ReactionAdded { .. }
+            | EventBody::ReactionRemoved { .. }
+            | EventBody::ThreadResolved { .. }
+            | EventBody::ThreadReopened { .. }
+            | EventBody::LabelCreated { .. }
+            | EventBody::LabelUpdated { .. }
+            | EventBody::LabelDeleted { .. }
+            | EventBody::SettingsChanged { .. }
+            | EventBody::AgentRegistered { .. }
+            | EventBody::AgentUpdated { .. } => None,
+        };
+        if let Some(card) = card {
+            card.dep_count = None;
+            card.open_deps = None;
+        }
+    }
+
     fn card(&self) -> Option<&ItemCard> {
         match self {
             EventBody::ItemBoardChanged { item, .. }
@@ -227,7 +280,37 @@ impl EventBody {
             | EventBody::AttachmentAdded { item, .. }
             | EventBody::AttachmentRemoved { item, .. } => Some(item),
             EventBody::RelationsChanged { item, .. } => item.as_ref(),
-            _ => None,
+            EventBody::WikiPageCreated { .. }
+            | EventBody::WikiPageUpdated { .. }
+            | EventBody::BoardCreated { .. }
+            | EventBody::BoardUpdated { .. }
+            | EventBody::BoardDeleted { .. }
+            | EventBody::MemberJoined { .. }
+            | EventBody::MemberLeft { .. }
+            | EventBody::MemberRoleChanged { .. }
+            | EventBody::BoardWatchChanged { .. }
+            | EventBody::StatusCreated { .. }
+            | EventBody::StatusUpdated { .. }
+            | EventBody::StatusesReordered { .. }
+            | EventBody::StatusDeleted { .. }
+            | EventBody::ColumnReranked { .. }
+            | EventBody::OwnerActivity { .. }
+            | EventBody::ItemDeleted { .. }
+            | EventBody::ItemCounters { .. }
+            | EventBody::CommentAdded { .. }
+            | EventBody::CommentEdited { .. }
+            | EventBody::CommentDeleted { .. }
+            | EventBody::CommentRevisionsPurged { .. }
+            | EventBody::ReactionAdded { .. }
+            | EventBody::ReactionRemoved { .. }
+            | EventBody::ThreadResolved { .. }
+            | EventBody::ThreadReopened { .. }
+            | EventBody::LabelCreated { .. }
+            | EventBody::LabelUpdated { .. }
+            | EventBody::LabelDeleted { .. }
+            | EventBody::SettingsChanged { .. }
+            | EventBody::AgentRegistered { .. }
+            | EventBody::AgentUpdated { .. } => None,
         }
     }
 }

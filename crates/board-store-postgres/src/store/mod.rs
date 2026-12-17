@@ -3,9 +3,12 @@
 
 mod client;
 mod db;
+mod favorites;
 mod hosted;
+mod inbox;
 mod ops;
 mod store_impl;
+#[cfg(feature = "pg-tests")]
 #[doc(hidden)]
 pub mod testing;
 
@@ -62,6 +65,7 @@ const STALL_GRACE: Duration = Duration::from_millis(250);
 struct Outcome {
     value: serde_json::Value,
     events: Vec<Arc<Event>>,
+    inbox_events: Vec<Arc<board_core::InboxEvent>>,
     cursor: Cursor,
     inbox_cursor: Option<Cursor>,
     replayed: bool,
@@ -81,7 +85,7 @@ type Session = std::result::Result<(PgClient, StoreId), RuntimeOpenError>;
 
 /// The PostgreSQL implementation of the backend-neutral store contract,
 /// bound to one workspace schema and its `store_id`.
-pub(crate) struct PgStore {
+pub struct PgStore {
     store_id: StoreId,
     schema: Arc<str>,
     sender: Option<mpsc::Sender<Job>>,
@@ -95,6 +99,8 @@ pub(crate) struct PgStore {
     /// Hosted mode (`Store::set_admin_grants_only`), read by each write job.
     admin_grants_only: Arc<AtomicBool>,
     test_clock: Arc<AtomicI64>,
+    /// The statements of a test store; `None` for every other store.
+    capture: Option<Arc<db::Capture>>,
     /// The private positions of hosted event scans.
     scans: Arc<ops::items::Scans>,
 }
@@ -159,7 +165,7 @@ impl PgStore {
     /// passes [`crate::open_runtime`]'s checks with the same `store_id` (with `expected`, that
     /// one), also when it opens again after a loss. Blocks: call it off Tokio
     /// worker threads. Server notices are dropped, never logged.
-    pub(crate) fn open<T>(
+    pub fn open<T>(
         config: &Config,
         tls: T,
         schema: &str,
@@ -257,6 +263,7 @@ impl PgStore {
         let (inbox_feed, _) = broadcast::channel(board_store::EVENT_FEED_CAPACITY);
         let (sender, mut receiver) = mpsc::channel::<Job>(1024);
         let publisher = feed.clone();
+        let private_publisher = inbox_feed.clone();
         let reconnect = Arc::clone(&connect);
         let writer = thread::Builder::new()
             .name("board-postgres-writer".into())
@@ -299,6 +306,9 @@ impl PgStore {
                         for event in &outcome.events {
                             let _ = publisher.send(Arc::clone(event));
                         }
+                        for event in &outcome.inbox_events {
+                            let _ = private_publisher.send(Arc::clone(event));
+                        }
                     }
                     let _ = job.reply.send(result);
                 }
@@ -325,6 +335,7 @@ impl PgStore {
             query_permits: Arc::new(Semaphore::new(QUERY_READERS)),
             admin_grants_only: Arc::new(AtomicBool::new(false)),
             test_clock: Arc::new(AtomicI64::new(i64::MIN)),
+            capture: None,
             scans: Arc::default(),
         })
     }
@@ -354,6 +365,7 @@ impl PgStore {
         let permit = acquire(&self.permits, deadline).await?;
         let (readers, connect) = (Arc::clone(&self.readers), Arc::clone(&self.reconnect));
         let clock = Arc::clone(&self.test_clock);
+        let capture = self.capture.clone();
         let schema = Arc::clone(&self.schema);
         let store_id = self.store_id;
         // The worker owns the permits until it returns its connection, also
@@ -385,7 +397,13 @@ impl PgStore {
             if let Some((_, at)) = deadline {
                 client.arm(at + STALL_GRACE);
             }
-            let result = read_once(&mut client, &schema, store_id, timeout_ms, &clock, f);
+            let result = read_once(
+                &mut client,
+                (&schema, store_id, capture.as_deref()),
+                timeout_ms,
+                &clock,
+                f,
+            );
             let lost = client.is_closed() || lost_session(&result, &mut client);
             client.ready();
             let slot = if lost || client.is_closed() {
@@ -449,13 +467,14 @@ impl PgStore {
         let scope = board_store::write_scope::capture();
         let admin_grants_only = Arc::clone(&self.admin_grants_only);
         let clock = Arc::clone(&self.test_clock);
+        let capture = self.capture.clone();
         let work: Work = Box::new(move |client| {
             retried(|| {
                 let grants = admin_grants_only.load(Ordering::SeqCst);
                 let context = (&ctx, grants, scope.as_ref());
                 db::write_once(
                     client,
-                    (&schema, store_id),
+                    (&schema, store_id, capture.as_deref()),
                     context,
                     || db::clock_override(&clock),
                     |m| f(m, input.clone()),
@@ -689,8 +708,7 @@ async fn acquire(
 
 fn read_once<T>(
     client: &mut PgClient,
-    schema: &str,
-    store_id: StoreId,
+    (schema, store_id, capture): (&str, StoreId, Option<&db::Capture>),
     timeout_ms: Option<u128>,
     clock: &AtomicI64,
     f: impl FnOnce(&mut Conn<'_, '_>, StoreId) -> Result<T>,
@@ -703,7 +721,9 @@ fn read_once<T>(
             .map_err(db::error)?;
     }
     // Under the bound: a locked `meta` must not hold a budgeted reader.
-    let mut conn = Conn::new(&mut tx, schema).with_test_clock(clock);
+    let mut conn = Conn::new(&mut tx, schema)
+        .with_test_clock(clock)
+        .with_capture(capture);
     db::same_workspace(&mut conn, store_id)?;
     let value = f(&mut conn, store_id)?;
     tx.commit().map_err(db::error)?;
@@ -730,6 +750,7 @@ impl PgStore {
     }
 }
 
+#[cfg(feature = "pg-tests")]
 impl PgStore {
     /// Empties every reader slot, so the next read opens a session (tests
     /// only; call it off the runtime: a client blocks when it closes).
@@ -754,18 +775,43 @@ impl PgStore {
     }
 }
 
+impl PgStore {
+    /// Ends the writer after it runs the queued writes, and closes the
+    /// readers. Returns when the writer thread has ended, without blocking a
+    /// Tokio worker. Dropping the store does the same on a helper thread.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::Internal`] when the writer thread panicked.
+    pub async fn close(mut self) -> Result<()> {
+        let (writer, readers) = self.detach();
+        tokio::task::spawn_blocking(move || {
+            drop(readers);
+            writer.map_or(Ok(()), thread::JoinHandle::join)
+        })
+        .await
+        .map_err(|error| StoreError::Internal(error.to_string()))?
+        .map_err(|_| StoreError::Internal("PostgreSQL writer panicked".into()))
+    }
+
+    /// Takes the writer thread and the reader sessions, and stops new writes.
+    fn detach(&mut self) -> (Option<thread::JoinHandle<()>>, VecDeque<Slot>) {
+        self.sender.take();
+        let mut pool = self
+            .readers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        pool.closed = true;
+        (self.writer.take(), std::mem::take(&mut pool.slots))
+    }
+}
+
 impl Drop for PgStore {
     fn drop(&mut self) {
-        self.sender.take();
-        let writer = self.writer.take();
-        let readers = {
-            let mut pool = self
-                .readers
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            pool.closed = true;
-            std::mem::take(&mut pool.slots)
-        };
+        let (writer, readers) = self.detach();
+        if writer.is_none() && readers.is_empty() {
+            return;
+        }
         // A helper drives graceful connection close and joins the writer.
         // The caller retains the clients until the helper starts.
         let pending = Arc::new(Mutex::new(readers));

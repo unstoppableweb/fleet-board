@@ -8,7 +8,11 @@ use board_core::{
 use board_store::{StoreError, WriteCtx};
 use rusqlite::{Connection, OptionalExtension, params, types::Value};
 use serde::{Serialize, de::DeserializeOwned};
-use std::{path::Path, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+    sync::Arc,
+};
 
 const BOARD_ALIASES_SCHEMA_VERSION: u32 = 25;
 const BOARD_ALIAS_TRIGGERS_SCHEMA_VERSION: u32 = 26;
@@ -60,10 +64,13 @@ pub(crate) const CLIENT_SESSION_SCHEMA_VERSION: u32 = 45;
 
 /// Migration 0046 adds the `item_waits` table for multiple active waits per item.
 pub(crate) const ITEM_WAITS_SCHEMA_VERSION: u32 = 46;
+
+pub(crate) const FAVORITES_SCHEMA_VERSION: u32 = 47;
+
 const EVENTS_ACTOR_SCHEMA_VERSION: u32 = 47;
 
 /// Latest SQLite schema version understood by this backend.
-pub(crate) const CURRENT_SCHEMA_VERSION: u32 = EVENTS_ACTOR_SCHEMA_VERSION;
+pub(crate) const CURRENT_SCHEMA_VERSION: u32 = FAVORITES_SCHEMA_VERSION;
 
 /// The message the `0026` triggers raise when a write would make a board's
 /// current slug another board's alias.
@@ -1046,6 +1053,12 @@ fn apply_latest_migrations(conn: &Connection, from: u32) -> Result<()> {
         conn.pragma_update(None, "user_version", EVENTS_ACTOR_SCHEMA_VERSION)
             .map_err(error)?;
     }
+    if from < FAVORITES_SCHEMA_VERSION {
+        conn.execute_batch(include_str!("../migrations/0047_favorites.sql"))
+            .map_err(error)?;
+        conn.pragma_update(None, "user_version", FAVORITES_SCHEMA_VERSION)
+            .map_err(error)?;
+    }
     Ok(())
 }
 
@@ -1880,6 +1893,8 @@ pub(crate) struct Mutation<'a> {
     pub(crate) checkpoint: bool,
     pub(crate) revoked_agents: Vec<AgentId>,
     pub(crate) deleted_board_grants: Vec<(AgentId, BoardId)>,
+    /// Boards of the blockers each dependent had earlier in this write.
+    pub(crate) blocker_boards: BTreeMap<TaskId, BTreeSet<BoardId>>,
 }
 
 #[derive(Clone, Copy)]
@@ -1894,7 +1909,54 @@ pub(crate) struct NotificationSuppression<'a> {
     pub(crate) mentions: &'a [AgentId],
 }
 
+/// Boards that hold the blockers of a task, read from the dependency table.
+pub(crate) fn blocker_boards(conn: &Connection, task: TaskId) -> Result<BTreeSet<BoardId>> {
+    let mut statement = conn
+        .prepare(
+            "SELECT DISTINCT i.board_id FROM task_deps d JOIN items i ON i.id=d.depends_on WHERE d.task=?",
+        )
+        .map_err(error)?;
+    let rows = statement
+        .query_map([task.to_string()], |row| row.get::<_, String>(0))
+        .map_err(error)?
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(error)?;
+    rows.iter()
+        .map(|board| board.parse().map_err(invalid))
+        .collect()
+}
+
 impl Mutation<'_> {
+    /// Adds the boards of the task's current blockers to the write's record.
+    pub(crate) fn remember_blocker_boards(&mut self, task: TaskId) -> Result<()> {
+        if self.admin_grants_only {
+            let boards = blocker_boards(self.conn, task)?;
+            self.blocker_boards.entry(task).or_default().extend(boards);
+        }
+        Ok(())
+    }
+
+    /// Adds the blocker boards of every task that depends on the blocker.
+    pub(crate) fn remember_dependent_boards(&mut self, blocker: TaskId) -> Result<()> {
+        if !self.admin_grants_only {
+            return Ok(());
+        }
+        let mut statement = self
+            .conn
+            .prepare("SELECT task FROM task_deps INDEXED BY task_deps_reverse WHERE depends_on=?")
+            .map_err(error)?;
+        let dependents = statement
+            .query_map([blocker.to_string()], |row| row.get::<_, String>(0))
+            .map_err(error)?
+            .collect::<std::result::Result<Vec<_>, _>>()
+            .map_err(error)?;
+        drop(statement);
+        for dependent in dependents {
+            self.remember_blocker_boards(dependent.parse().map_err(invalid)?)?;
+        }
+        Ok(())
+    }
+
     fn record_admin_board(&mut self, board: BoardId) {
         if self.admin_grants_only && !self.replay_admin_boards.contains(&board) {
             self.replay_admin_boards.push(board);
