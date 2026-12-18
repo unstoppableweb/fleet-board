@@ -727,18 +727,17 @@ function Unified(props: UnifiedViewProps & { boards: readonly BoardSummary[] }):
   /** What quick open lists: every shown board's loaded cards, the daemon's title search, then boards returned by the board list (plus Unified). */
   const paletteProviders = ({ loadedCards, titleSearch, boards }: PaletteKit): PaletteProvider[] => {
     const slugOf = (board: string): string | undefined => byId.get(board)?.ctx.slug();
-    const describe = (card: ItemCard, slug?: string): { detail: string; open: () => void } => {
+    const describe = (card: ItemCard, slug: string) => {
       const entry = byId.get(card.board_id);
-      const cardSlug = slug ?? slugOf(card.board_id) ?? card.board_id;
-      const status = entry?.store.status(card.status_id)?.name ?? (card.status_category === undefined ? "" : (CATEGORY_LABEL[card.status_category as keyof typeof CATEGORY_LABEL] ?? ""));
       return {
-        detail: status === "" ? `${cardSlug}#${card.number}` : `${cardSlug}#${card.number} · ${status}`,
+        status: entry?.store.status(card.status_id),
+        fallbackStatus: CATEGORY_LABEL[card.status_category as keyof typeof CATEGORY_LABEL],
         // A board this view has (shown or not) opens the item's page here, through the
         // opener (also when it is open as the peek); another (created since the view
         // loaded) opens it on its own board.
         open: () => {
           if (entry !== undefined) openItem(entry, card.number);
-          else setHash(itemHash(cardSlug, "task", card.number));
+          else setHash(itemHash(slug, "task", card.number));
         },
       };
     };
@@ -748,7 +747,8 @@ function Unified(props: UnifiedViewProps & { boards: readonly BoardSummary[] }):
           for (const id of entry.store.heldIds(status.id)) {
             const card = entry.store.card(id);
             if (card === undefined) continue;
-            yield { card, slug: slugOfBoard(entry), labelName: labelNameOn(entry), ...describe(card) };
+          const slug = slugOfBoard(entry);
+          yield { card, slug, labelName: labelNameOn(entry), ...describe(card, slug) };
           }
         }
       }

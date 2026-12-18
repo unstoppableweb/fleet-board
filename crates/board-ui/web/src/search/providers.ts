@@ -6,7 +6,7 @@
 // commands and places. This module is the shell's contract and the card
 // providers' helpers; the palette itself (`Palette.tsx`) is a lazy chunk.
 import type { ApiClient } from "../api/client";
-import { TITLE_SEARCH_FEATURE, type ItemCard, type ItemKind, type PageToken } from "../api/types";
+import { TITLE_SEARCH_FEATURE, type ItemCard, type ItemKind, type PageToken, type Status, type StatusCategory } from "../api/types";
 import { setHash } from "../egress";
 import { boardHash, UNIFIED_HASH } from "../route";
 import { redactText } from "../safeLinks";
@@ -20,14 +20,21 @@ export interface PaletteResult {
   label: string;
   /** The label's matched spans, highlighted. */
   spans?: Span[];
-  /** Trailing detail: `web#12 · In Progress`. */
-  detail?: string;
+  detail?: string | PaletteItemDetail;
   /** Higher first within the provider's group. */
   score: number;
   /** Promotes this row to the top while the highlight has not moved (exact board slug). */
   pinFirst?: boolean;
   /** What Enter or a click does; the palette closes first. */
   run: () => void;
+}
+
+export interface PaletteItemDetail {
+  slug: string;
+  number: number;
+  status: string;
+  category: StatusCategory | "duplicate";
+  color?: string;
 }
 
 export interface PaletteProvider {
@@ -65,15 +72,29 @@ export const PROVIDER_LIMIT = 30;
  */
 export const TITLE_SEARCH_PAGES = 5;
 
+interface CardDescription {
+  status?: Status;
+  fallbackStatus?: string;
+  open: () => void;
+}
+
 /** A card the views know, with what the palette shows for it. */
-export interface KnownCard {
+export interface KnownCard extends CardDescription {
   card: ItemCard;
   /** The card's board's slug, and its label names, for matching. */
   slug: string;
   labelName: (id: string) => string | undefined;
-  /** `web#12 · In Progress`. */
-  detail: string;
-  open: () => void;
+}
+
+function itemDetail(card: ItemCard, slug: string, description: CardDescription): PaletteItemDetail {
+  const { status, fallbackStatus } = description;
+  return {
+    slug,
+    number: card.number,
+    status: status?.name ?? fallbackStatus ?? "",
+    category: status?.role === "duplicate" ? "duplicate" : status?.category ?? card.status_category ?? "unknown",
+    color: status?.color,
+  };
 }
 
 /** Matches a prepared query against a board's redacted name and slug. */
@@ -177,7 +198,7 @@ export function loadedCards(id: string, cards: () => Iterable<KnownCard>, kind?:
       for (const known of cards()) {
         const found = matchCard(prepared, cardText(known.card, known.slug, known.labelName));
         if (found === null) continue;
-        results.push({ id: known.card.id, label: known.card.title, spans: found.titleSpans, detail: known.detail, score: found.score, run: known.open });
+        results.push({ id: known.card.id, label: known.card.title, spans: found.titleSpans, detail: itemDetail(known.card, known.slug, known), score: found.score, run: known.open });
       }
       results.sort((a, b) => b.score - a.score);
       return results.slice(0, PROVIDER_LIMIT);
@@ -198,7 +219,7 @@ export function titleSearch(
     preferBoard?: () => string | undefined;
     /** A board's slug when the view knows it (else it is read once, with `get_board`). */
     slugOf: (board: string) => string | undefined;
-    describe: (card: ItemCard, slug: string) => { detail: string; open: () => void };
+    describe: (card: ItemCard, slug: string) => CardDescription;
   },
 ): PaletteProvider | null {
   if (!(client.manifest?.features.includes(TITLE_SEARCH_FEATURE) ?? false)) return null;
@@ -239,11 +260,12 @@ export function titleSearch(
       }
       const slugs = await Promise.all(items.map((card) => slugOf(card.board_id)));
       return items.map((card, index) => {
-        const { detail, open } = options.describe(card, slugs[index] ?? card.board_id);
+        const slug = slugs[index] ?? card.board_id;
+        const description = options.describe(card, slug);
         // The daemon matched a substring; the fuzzy matcher finds it for the highlight.
         const found = fuzzy(query, card.title);
         // The daemon's order stands (the preferred board's first): the score is the position.
-        return { id: card.id, label: card.title, spans: found?.spans ?? [], detail, score: items.length - index, run: open };
+        return { id: card.id, label: card.title, spans: found?.spans ?? [], detail: itemDetail(card, slug, description), score: items.length - index, run: description.open };
       });
     },
   };

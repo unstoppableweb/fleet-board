@@ -3,13 +3,15 @@
 // once other providers settle. An exact board slug pins first if the highlight
 // is still on the first row. Enter opens the highlighted row now (with no row
 // it does nothing); Esc closes and returns focus to the opener. Lazy chunk.
-import { createEffect, createSignal, on, onCleanup, onMount, type JSX } from "solid-js";
+import { createEffect, createSignal, on, onCleanup, onMount, Show, type JSX } from "solid-js";
 import { Portal } from "solid-js/web";
 import { MenuList, type MenuItem, type MenuListApi } from "../ui/Menu";
 import { uid } from "../ui/ids";
 import { SearchIcon } from "../ui/icons";
+import { StatusGlyph } from "../ui/StatusGlyph";
+import { HEX } from "../views/context";
 import { prepare } from "./fuzzy";
-import { boards, loadedCards, PROVIDER_LIMIT, titleSearch, type PaletteKit, type PaletteProvider, type PaletteResult } from "./providers";
+import { boards, loadedCards, PROVIDER_LIMIT, titleSearch, type PaletteItemDetail, type PaletteKit, type PaletteProvider, type PaletteResult } from "./providers";
 import { redactText } from "../safeLinks";
 import "../ui/field.css";
 import "../ui/dialog.css";
@@ -34,6 +36,24 @@ export function arrange(groups: ReadonlyArray<readonly PaletteResult[]>): Palett
     for (const result of group) seen.add(result.id);
     return [...group].sort((a, b) => Number(b.pinFirst === true) - Number(a.pinFirst === true) || b.score - a.score);
   });
+}
+
+function ItemDetail({ slug, number, status, category, color }: PaletteItemDetail): JSX.Element {
+  const board = redactText(slug);
+  return (
+    <span class="palette-item-detail">
+      <span class="card-ref" title={`${board}#${number}`}>
+        <span class="ref-slug">{board}</span>
+        <span class="ref-num">#{number}</span>
+      </span>
+      <Show when={status}>
+        <span class="palette-status">
+          <StatusGlyph category={category} color={color && HEX.test(color) ? color : undefined} />
+          <span>{redactText(status)}</span>
+        </span>
+      </Show>
+    </span>
+  );
 }
 
 export function Palette(props: PaletteProps): JSX.Element {
@@ -82,7 +102,9 @@ export function Palette(props: PaletteProps): JSX.Element {
       // Titles are agent-written: shown with no sign-in token. The matched
       // spans index the title as written, so a redacted one shows none.
       const label = redactText(result.label);
-      next.push({ id: result.id, label, spans: label === result.label ? result.spans : undefined, count: result.detail === undefined ? undefined : redactText(result.detail), group, groupLabel, title: label, testid: "palette-result" });
+      const detail = result.detail;
+      const count = typeof detail === "string" ? redactText(detail) : detail && <ItemDetail {...detail} />;
+      next.push({ id: result.id, label, spans: label === result.label ? result.spans : undefined, count, group, groupLabel, title: label, testid: "palette-result" });
     };
     let promoted: string | undefined;
     if (allowPin) {

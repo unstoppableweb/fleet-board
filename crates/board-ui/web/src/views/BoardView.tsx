@@ -644,24 +644,21 @@ export function BoardView(props: {
   onCleanup(registerShortcut({ ...QUICK_OPEN, when: () => !openerBusy(), run: () => setPaletteOpen(true) }));
   /** What quick open lists: this board's loaded cards, the daemon's title search, then boards returned by the board list (plus Unified). */
   const paletteProviders = ({ loadedCards, titleSearch, boards }: PaletteKit): PaletteProvider[] => {
-    const describe = (card: ItemCard, slug?: string): { detail: string; open: () => void } => {
-      const cardSlug = slug ?? boardSlug(card.board_id) ?? card.board_id;
-      const status = card.board_id === store.board()?.id ? store.status(card.status_id)?.name : undefined;
-      const where = status ?? (card.status_category === undefined ? "" : CATEGORY_NAME[card.status_category as keyof typeof CATEGORY_NAME] ?? "");
-      return {
-        detail: where === "" ? `${cardSlug}#${card.number}` : `${cardSlug}#${card.number} · ${where}`,
-        open: () => {
-          if (card.board_id === store.board()?.id) openItem(card.number);
-          else setHash(itemHash(cardSlug, kind, card.number));
-        },
-      };
-    };
+    const describe = (card: ItemCard, slug: string) => ({
+      status: card.board_id === store.board()?.id ? store.status(card.status_id) : undefined,
+      fallbackStatus: CATEGORY_NAME[card.status_category ?? ""],
+      open: () => {
+        if (card.board_id === store.board()?.id) openItem(card.number);
+        else setHash(itemHash(slug, kind, card.number));
+      },
+    });
     const known = function* (): Iterable<KnownCard> {
       for (const status of store.statuses()) {
         for (const id of store.heldIds(status.id)) {
           const card = store.card(id);
           if (card === undefined) continue;
-          yield { card, slug: boardSlugNow(), labelName, ...describe(card) };
+          const slug = boardSlugNow();
+          yield { card, slug, labelName, ...describe(card, slug) };
         }
       }
     };
