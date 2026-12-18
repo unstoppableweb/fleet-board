@@ -6,20 +6,59 @@
 //! running daemon. The server frees the lock when the session ends,
 //! also after a crash.
 //!
+//! The session thread checks the lock row in `pg_locks` every [`TICK`]
+//! and reports the end of the lock on a watch of the [`WorkspaceLock`].
+//! Every call of the session has a deadline on the client, and the
+//! client closes the socket at the deadline: no call blocks the thread
+//! for longer.
+//!
 //! The lock does not fence the store's writer. A holder whose
-//! session ends keeps writing to its end. Nothing here detects the
-//! end of the session yet.
+//! session ends keeps writing before it stops.
 
-use std::{fmt, sync::mpsc, thread};
+use std::{
+    fmt,
+    sync::mpsc,
+    thread,
+    time::{Duration, Instant},
+};
 
-use postgres::Client;
 use sha2::{Digest, Sha256};
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 
-use crate::{connect::Connector, migrate::valid_schema_name};
+use crate::{
+    connect::Connector,
+    migrate::valid_schema_name,
+    open::{RuntimeOpenError, SetupError},
+    store::{
+        RECONNECT_TIMEOUT,
+        client::{self, PgClient},
+    },
+};
 
-/// How long one statement of the lock session can run, in milliseconds.
-const STATEMENT_TIMEOUT_MS: u32 = 3000;
+/// The time between two checks of the lock row.
+pub(crate) const TICK: Duration = Duration::from_secs(5);
+
+/// The `statement_timeout` of the lock session, in milliseconds.
+const STATEMENT_TIMEOUT_MS: u64 = 3000;
+
+/// How many failed checks in a row end the lock.
+const FAILURES: u32 = 2;
+
+/// The time that boardd gives itself to stop after it sees the end of
+/// the lock, or after a PostgreSQL start fails. Then it exits with
+/// code 1.
+pub const FAILSAFE: Duration = Duration::from_secs(10);
+
+/// The deadline of one call on the lock session. It is a little more
+/// than the server's timeout: a statement that the server ends counts
+/// as a failed check, and a peer that never answers ends the session.
+const CALL: Duration = Duration::from_millis(STATEMENT_TIMEOUT_MS + 1000);
+
+/// The check of the lock row: 1 row when this session has the lock.
+const PROBE: &str = "SELECT count(*) FROM pg_catalog.pg_locks \
+    WHERE locktype = 'advisory' AND granted AND objsubid = 1 \
+    AND pid = pg_catalog.pg_backend_pid() \
+    AND ((classid::pg_catalog.int8 << 32) | objid::pg_catalog.int8) = $1";
 
 /// The text that starts the hash of every key.
 const KEY_DOMAIN: &[u8] = b"fleet-board workspace lock v1\0";
@@ -87,6 +126,7 @@ pub struct WorkspaceLock {
     stop: mpsc::Sender<()>,
     /// The session thread sends on it after the session is closed.
     closed: oneshot::Receiver<()>,
+    gone: watch::Receiver<bool>,
 }
 
 impl fmt::Debug for WorkspaceLock {
@@ -96,50 +136,80 @@ impl fmt::Debug for WorkspaceLock {
 }
 
 impl WorkspaceLock {
-    /// Takes the lock of `schema` on a new session of `config`. Blocks.
+    /// Takes the lock of `schema` on a new session of `config`, and
+    /// checks it every `tick`. Blocks, for at most the connect budget
+    /// of the config.
     pub(crate) fn take(
         config: &postgres::Config,
-        connector: Connector,
+        connector: &Connector,
         schema: &str,
+        tick: Duration,
     ) -> Result<Self, LockError> {
         if !valid_schema_name(schema) {
             return Err(LockError::InvalidSchemaName);
         }
         let mut config = config.clone();
         crate::connect::with_keepalives(&mut config);
-        let mut client = config.connect(connector).map_err(|_| LockError::Database)?;
+        let configs = client::async_configs(&config).ok_or(LockError::Database)?;
+        let per_address = config
+            .get_connect_timeout()
+            .copied()
+            .unwrap_or(RECONNECT_TIMEOUT);
+        let deadline = Instant::now()
+            .checked_add(client::budget(configs.len(), per_address))
+            .ok_or(LockError::Database)?;
         let key = lock_key(schema);
-        client
-            .batch_execute(&format!("SET statement_timeout = {STATEMENT_TIMEOUT_MS}"))
-            .map_err(|_| LockError::Database)?;
-        // A lock on a standby does not exclude a boardd on the primary.
-        let read_only: String = client
-            .query_one("SHOW transaction_read_only", &[])
-            .and_then(|row| row.try_get(0))
-            .map_err(|_| LockError::Database)?;
-        if read_only != "off" {
-            return Err(LockError::Database);
-        }
-        let taken: bool = client
-            .query_one("SELECT pg_catalog.pg_try_advisory_lock($1)", &[&key])
-            .and_then(|row| row.try_get(0))
-            .map_err(|_| LockError::Database)?;
+        // The connect checks that the server is writable (a lock on a
+        // standby does not exclude a boardd on the primary).
+        let (client, taken) = PgClient::connect(
+            &configs,
+            connector,
+            per_address,
+            deadline,
+            &client::resolve,
+            |client| {
+                client
+                    .batch_execute(&format!("SET statement_timeout = {STATEMENT_TIMEOUT_MS}"))
+                    .map_err(SetupError::initialize)?;
+                let rows = client
+                    .query("SELECT pg_catalog.pg_try_advisory_lock($1)", &[&key])
+                    .map_err(SetupError::initialize)?;
+                rows.first()
+                    .and_then(|row| row.try_get::<_, bool>(0).ok())
+                    .ok_or(SetupError::Terminal(RuntimeOpenError::Database))
+            },
+        )
+        .map_err(|_| LockError::Database)?;
         if !taken {
+            client.abort();
             return Err(LockError::Held);
         }
         let (stop, wait) = mpsc::channel();
         let (done, closed) = oneshot::channel();
+        let (sender, gone) = watch::channel(false);
         thread::Builder::new()
             .name("board-postgres-lock".into())
-            .spawn(move || run_session(client, &wait, key, done))
+            .spawn(move || run_session(client, &wait, key, tick, &sender, done))
             .map_err(|_| LockError::Database)?;
-        Ok(Self { stop, closed })
+        Ok(Self { stop, closed, gone })
+    }
+
+    /// A watch of the lock. Its value turns true when the check finds
+    /// that the session has no lock row, or that the session is closed,
+    /// or after [`FAILURES`] failed checks in a row. If the session
+    /// thread ends with no stop message (a panic), the sender drops
+    /// with the value false: treat that as the same end.
+    #[must_use]
+    pub fn lost(&self) -> watch::Receiver<bool> {
+        self.gone.clone()
     }
 
     /// Frees the lock and closes the session. Returns after the session
     /// is closed, or after the session thread ended with no signal (a
     /// panic). It uses no blocking thread of the runtime: a cancelled
-    /// blocking task does not end the wait early.
+    /// blocking task does not end the wait early. The unlock has a
+    /// deadline on the client: this does not wait for a server that
+    /// never answers.
     pub async fn release(mut self) {
         let _ = self.stop.send(());
         let _ = (&mut self.closed).await;
@@ -154,17 +224,97 @@ impl Drop for WorkspaceLock {
 }
 
 /// Runs the session, then signals `done`. `done` stays in this frame
-/// and `client` moves into [`hold_session`]: the session closes first
+/// and `client` moves into [`watch_session`]: the session closes first
 /// on a return and on an unwind, and `done` drops or sends after it.
-fn run_session(client: Client, wait: &mpsc::Receiver<()>, key: i64, done: oneshot::Sender<()>) {
-    hold_session(client, wait, key);
+fn run_session(
+    client: PgClient,
+    wait: &mpsc::Receiver<()>,
+    key: i64,
+    tick: Duration,
+    gone: &watch::Sender<bool>,
+    done: oneshot::Sender<()>,
+) {
+    watch_session(client, wait, key, tick, gone);
     let _ = done.send(());
 }
 
-/// Keeps the session open for a stop message or a closed channel,
-/// frees the lock and closes the session. A failed unlock is no error:
-/// closing the session frees the lock.
-fn hold_session(mut client: Client, wait: &mpsc::Receiver<()>, key: i64) {
-    let _ = wait.recv();
-    let _ = client.execute("SELECT pg_catalog.pg_advisory_unlock($1)", &[&key]);
+/// What one check says about the lock.
+#[derive(Debug, PartialEq, Eq)]
+enum Verdict {
+    /// The session has the lock row. The count of failures is 0.
+    Held,
+    /// A failed check, and the count of failures in a row.
+    Failed(u32),
+    /// The lock is gone.
+    Lost,
+}
+
+/// The verdict of one check. `rows` is the count that the check read
+/// (`None` for a statement error or a timeout), `closed` says that the
+/// session is closed and `failures` is the count of failed checks in
+/// a row before this one.
+fn verdict(rows: Option<i64>, closed: bool, failures: u32) -> Verdict {
+    match rows {
+        _ if closed => Verdict::Lost,
+        Some(count) if count > 0 => Verdict::Held,
+        Some(_) => Verdict::Lost,
+        None if failures.saturating_add(1) >= FAILURES => Verdict::Lost,
+        None => Verdict::Failed(failures + 1),
+    }
+}
+
+/// Checks the lock row at each tick, up to a stop message (or a dropped
+/// lock) or the end of the lock. A stop frees the lock and closes the
+/// session. The end of the lock sets `gone` and closes the socket.
+/// Each call has the deadline [`CALL`] on the client. A failed unlock
+/// is no error: closing the session frees the lock.
+fn watch_session(
+    mut client: PgClient,
+    wait: &mpsc::Receiver<()>,
+    key: i64,
+    tick: Duration,
+    gone: &watch::Sender<bool>,
+) {
+    let mut failures = 0;
+    let mut next = Instant::now() + tick;
+    while wait.recv_timeout(next.saturating_duration_since(Instant::now()))
+        == Err(mpsc::RecvTimeoutError::Timeout)
+    {
+        next = (next + tick).max(Instant::now());
+        client.arm(Instant::now() + CALL);
+        let rows = client
+            .query(PROBE, &[&key])
+            .ok()
+            .and_then(|rows| rows.first().and_then(|row| row.try_get::<_, i64>(0).ok()));
+        client.ready();
+        match verdict(rows, client.is_closed(), failures) {
+            Verdict::Held => failures = 0,
+            Verdict::Failed(count) => failures = count,
+            Verdict::Lost => {
+                gone.send_replace(true);
+                client.abort();
+                return;
+            }
+        }
+    }
+    client.arm(Instant::now() + CALL);
+    let _ = client.query("SELECT pg_catalog.pg_advisory_unlock($1)", &[&key]);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{FAILURES, Verdict, verdict};
+
+    #[test]
+    fn the_verdict_follows_the_probe_and_the_failure_count() {
+        // A row means the session has the lock, and ends the count.
+        assert_eq!(verdict(Some(1), false, 1), Verdict::Held);
+        // No row ends the lock in one check. A closed session does too.
+        assert_eq!(verdict(Some(0), false, 0), Verdict::Lost);
+        assert_eq!(verdict(Some(1), true, 0), Verdict::Lost);
+        assert_eq!(verdict(None, true, 0), Verdict::Lost);
+        // A failed probe is one failure; `FAILURES` in a row end it.
+        assert_eq!(verdict(None, false, 0), Verdict::Failed(1));
+        assert_eq!(verdict(None, false, FAILURES - 1), Verdict::Lost);
+    }
 }

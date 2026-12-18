@@ -425,6 +425,9 @@ async fn run(cli: Cli) -> Result<()> {
         // The record names this process, which holds the run lock. A
         // SQLite start keeps its last phase for the spawner.
         startup.failed();
+        // This path keeps the lock to the end of the process. A
+        // blocking read that does not return must not delay that end.
+        arm_exit_failsafe();
     }
     tokio::task::spawn_blocking(move || drop(owner)).await?;
     result
@@ -496,6 +499,13 @@ impl Opened {
 struct KeptLock(Option<board_store_postgres::WorkspaceLock>);
 
 impl KeptLock {
+    /// The watch of the lock: true when the lock is gone.
+    fn watch(&self) -> Option<tokio::sync::watch::Receiver<bool>> {
+        self.0
+            .as_ref()
+            .map(board_store_postgres::WorkspaceLock::lost)
+    }
+
     /// Frees the lock and waits for its session to close.
     async fn release(mut self) {
         if let Some(lock) = self.0.take() {
@@ -511,6 +521,39 @@ impl Drop for KeptLock {
             std::mem::forget(lock);
         }
     }
+}
+
+/// Ends when the workspace lock is gone: its watch is true, or its
+/// thread ended with no stop. Never ends for a start with no lock.
+async fn workspace_lock_gone(watch: Option<tokio::sync::watch::Receiver<bool>>) {
+    match watch {
+        Some(mut watch) => {
+            let _ = watch.wait_for(|gone| *gone).await;
+        }
+        None => std::future::pending().await,
+    }
+}
+
+/// Ends the process after [`board_store_postgres::FAILSAFE`] if it
+/// did not end by then. A PostgreSQL start that fails, or a lock that
+/// is gone, can leave a session or a blocking read that stops the end
+/// of the runtime. The diagnostic goes through the log queue, and a
+/// flush bounds it. `std::process::exit` is the exit: the workspace
+/// denies `unsafe`, and no safe wrapper of `_exit` is in its
+/// dependencies. The first call arms it; a next call does nothing.
+fn arm_exit_failsafe() {
+    static ARMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if ARMED.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("boardd-failsafe".into())
+        .spawn(|| {
+            std::thread::sleep(board_store_postgres::FAILSAFE);
+            tracing::error!("daemon.failsafe_exit: the process did not stop in time; exiting");
+            log_queue::flush(LOG_FLUSH_WAIT);
+            std::process::exit(1)
+        });
 }
 
 /// Ends the process after a store that did not close in time. A session
@@ -684,6 +727,10 @@ async fn run_owned(
     // without it came from the shutdown request (`board daemon stop`).
     let signalled = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let signal_flag = Arc::clone(&signalled);
+    // Set when the workspace lock is gone: the stop is then an error.
+    let lock_gone = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let lock_flag = Arc::clone(&lock_gone);
+    let lock_watch = lock.as_ref().and_then(KeptLock::watch);
     let signals = tokio::spawn(async move {
         let cause = tokio::select! {
             signal = shutdown_signal(interrupt, terminate, hangup) => signal,
@@ -694,6 +741,12 @@ async fn run_owned(
             () = home_removed(watched_home) => {
                 tracing::info!("daemon.home_removed");
                 "home_removed"
+            }
+            () = workspace_lock_gone(lock_watch) => {
+                tracing::error!("daemon.workspace_lock_lost: the workspace lock was lost; stopping");
+                lock_flag.store(true, std::sync::atomic::Ordering::Release);
+                arm_exit_failsafe();
+                "workspace_lock_lost"
             }
         };
         signal_flag.store(true, std::sync::atomic::Ordering::Release);
@@ -747,6 +800,15 @@ async fn run_owned(
     // while this one drains its writes.
     if let Some(lock) = lock {
         lock.release().await;
+    }
+    // A stop for a lock that is gone is an error: exit 1 makes a
+    // supervisor start boardd again, and the record stays.
+    if lock_gone.load(std::sync::atomic::Ordering::Acquire) {
+        return Err(database::Refused {
+            code: 1,
+            text: "the workspace lock was lost; stopped".into(),
+        }
+        .into());
     }
     // Only a clean stop clears the heartbeat record; any error path above
     // leaves it, so the next start reports an unclean end.

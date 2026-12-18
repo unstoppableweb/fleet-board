@@ -37,7 +37,7 @@ use tokio_postgres::tls::{
 use tokio_rustls::TlsConnector;
 
 use crate::{
-    lock::{LockError, WorkspaceLock},
+    lock::{LockError, TICK, WorkspaceLock},
     migrate::{self, MigrateError, MigrateOutcome},
     open::{self, RuntimeOpenError},
     store::PgStore,
@@ -577,7 +577,18 @@ impl Endpoint {
     ///
     /// A fixed-text [`LockError`].
     pub fn lock_workspace(&self, schema: &str) -> Result<WorkspaceLock, LockError> {
-        WorkspaceLock::take(&self.url.config, self.connector.clone(), schema)
+        WorkspaceLock::take(&self.url.config, &self.connector, schema, TICK)
+    }
+
+    /// [`Endpoint::lock_workspace`] with a shorter tick, for tests.
+    #[cfg(feature = "pg-tests")]
+    #[doc(hidden)]
+    pub fn lock_workspace_with_tick(
+        &self,
+        schema: &str,
+        tick: std::time::Duration,
+    ) -> Result<WorkspaceLock, LockError> {
+        WorkspaceLock::take(&self.url.config, &self.connector, schema, tick)
     }
 
     /// Opens the store of `schema` ([`PgStore::open`]). Blocks: call it off

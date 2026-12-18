@@ -21,7 +21,7 @@ pub use connect::{
     UrlError,
 };
 #[cfg(feature = "store")]
-pub use lock::{LockError, WorkspaceLock, lock_key};
+pub use lock::{FAILSAFE, LockError, WorkspaceLock, lock_key};
 pub use migrate::{CURRENT_VERSION, MigrateError, MigrateOutcome, migrate};
 pub use open::{RuntimeOpenError, open_runtime};
 #[cfg(feature = "store")]

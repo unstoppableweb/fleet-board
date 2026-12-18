@@ -222,7 +222,7 @@ impl Drop for LookupSlot<'_> {
     }
 }
 
-pub(super) fn resolve(name: &str, port: u16, until: Instant) -> Vec<IpAddr> {
+pub(crate) fn resolve(name: &str, port: u16, until: Instant) -> Vec<IpAddr> {
     if let Ok(ip) = name.parse() {
         return vec![ip];
     }
@@ -301,7 +301,7 @@ impl PgClient {
     /// address can use the attempt deadline for setup. A failed primary
     /// probe or setup transport failure advances to the next address.
     /// Workspace and policy failures end the attempt.
-    pub(super) fn connect<T, S>(
+    pub(crate) fn connect<T, S>(
         configs: &[tokio_postgres::Config],
         tls: &T,
         per_address: Duration,

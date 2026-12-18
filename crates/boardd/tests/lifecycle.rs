@@ -2096,3 +2096,79 @@ fn boardd_starts_on_postgres_and_one_boardd_serves_a_schema() -> TestResult {
     assert_eq!(code, Some(0), "migrate runs after the daemon is down");
     Ok(())
 }
+
+/// The server ends the session of the workspace lock of a live
+/// `boardd --store postgres`: the daemon logs the fixed line, drains,
+/// prints the fixed text and exits with code 1 within a bound, and
+/// the failsafe is not needed. No URL part is in the output.
+#[test]
+#[ignore = "needs BOARD_TEST_POSTGRES_URL; the postgres CI job runs it"]
+fn boardd_exits_1_when_the_server_ends_its_lock_session() -> TestResult {
+    let server = std::env::var("BOARD_TEST_POSTGRES_URL")
+        .map_err(|_| "BOARD_TEST_POSTGRES_URL is not set")?;
+    let mut workspace = LiveWorkspace::new(&server)?;
+    let home = tempfile::Builder::new()
+        .prefix("fb-pg-gone-")
+        .tempdir_in("/tmp")?;
+    let (owner_file, runtime_file) = (
+        home.path().join("owner.url"),
+        home.path().join("runtime.url"),
+    );
+    write_private(&owner_file, workspace.url.as_bytes())?;
+    write_private(&runtime_file, workspace.runtime_url.as_bytes())?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let mut migrate = migrate_command(home.path());
+    migrate
+        .args(["migrate", "--database-schema", &workspace.schema])
+        .args(["--database-sslmode", "disable"])
+        .env("BOARD_DATABASE_OWNER_URL_FILE", &owner_file);
+    assert_eq!(runtime.block_on(finished(migrate))?.0, Some(0));
+    workspace.grant_runtime()?;
+    let log = home.path().join("daemon.log");
+    let mut child = runtime.block_on(async {
+        let mut command = postgres_command(home.path(), &workspace.schema, &runtime_file);
+        command
+            .args(["--log", "trace"])
+            .stdout(Stdio::null())
+            .stderr(std::fs::File::create(&log)?);
+        let mut child = command.spawn()?;
+        ready(home.path(), &mut child).await?;
+        TestResult::Ok(child)
+    })?;
+    // The synchronous client runs outside the runtime.
+    let ended: bool = workspace
+        .admin
+        .query_one(
+            "SELECT pg_catalog.pg_terminate_backend(pid) FROM pg_catalog.pg_locks \
+             WHERE locktype = 'advisory' AND objsubid = 1 \
+             AND ((classid::bigint << 32) | objid::bigint) = $1",
+            &[&board_store_postgres::lock_key(&workspace.schema)],
+        )?
+        .try_get(0)?;
+    assert!(ended);
+    let output = runtime.block_on(async {
+        let status = tokio::time::timeout(Duration::from_secs(30), child.wait())
+            .await
+            .map_err(|_| "the daemon did not stop")??;
+        assert_eq!(status.code(), Some(1));
+        TestResult::Ok(tokio::fs::read_to_string(&log).await?)
+    })?;
+    let fixed = "daemon.workspace_lock_lost: the workspace lock was lost; stopping";
+    assert!(output.lines().any(|line| line.ends_with(fixed)), "{output}");
+    assert!(output.contains("daemon.shutdown_requested"));
+    assert!(!output.contains("daemon.failsafe_exit"));
+    assert_eq!(
+        output.lines().last(),
+        Some("boardd: the workspace lock was lost; stopped")
+    );
+    for part in [
+        workspace.runtime.as_str(),
+        workspace.owner.as_str(),
+        "postgresql://",
+    ] {
+        assert!(!output.contains(part), "the log has a URL part");
+    }
+    Ok(())
+}

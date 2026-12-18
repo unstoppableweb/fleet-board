@@ -1,7 +1,21 @@
 //! The workspace lock: one holder for each schema, for every role,
 //! and a release that frees the schema immediately.
 
+use std::{
+    error::Error,
+    io::{Read, Write},
+    net::{Shutdown, TcpListener, TcpStream},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    thread,
+    time::Duration,
+};
+
 use board_store_postgres::{Endpoint, LockError, TlsMode, lock_key};
+use postgres::config::Host;
 
 use crate::{connect::url_of, fixture::Workspace, harness::TestResult};
 
@@ -86,6 +100,158 @@ fn release_frees_the_lock_before_it_returns() -> TestResult {
         lock = runtime.lock_workspace(&workspace.schema)?;
     }
     drop(free);
+    Ok(())
+}
+
+/// The session of the lock of `schema`, as the administrator sees it in
+/// `pg_locks`. Other cases run on the same server: the key finds it.
+fn lock_pid(admin: &mut postgres::Client, schema: &str) -> Result<i32, Box<dyn Error>> {
+    let row = admin.query_one(
+        "SELECT pid FROM pg_catalog.pg_locks WHERE locktype = 'advisory' \
+         AND objsubid = 1 AND ((classid::bigint << 32) | objid::bigint) = $1",
+        &[&lock_key(schema)],
+    )?;
+    Ok(row.try_get(0)?)
+}
+
+/// A session that the server ends is seen within two ticks, and a live
+/// one is never reported as ended.
+#[test]
+fn an_ended_lock_session_is_seen_within_two_ticks() -> TestResult {
+    let workspace = Workspace::new()?;
+    let runtime = endpoint(&workspace.runtime_config())?;
+    let tick = Duration::from_millis(100);
+    let lock = runtime.lock_workspace_with_tick(&workspace.schema, tick)?;
+    let mut watch = lock.lost();
+    thread::sleep(tick * 6);
+    assert!(!*watch.borrow(), "a live session was reported as ended");
+    let mut admin = workspace.admin()?;
+    let pid = lock_pid(&mut admin, &workspace.schema)?;
+    let ended: bool = admin
+        .query_one("SELECT pg_terminate_backend($1)", &[&pid])?
+        .try_get(0)?;
+    assert!(ended);
+    let tokio = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let bound = tick * 2 + Duration::from_millis(500);
+    let seen =
+        tokio.block_on(async { tokio::time::timeout(bound, watch.wait_for(|ended| *ended)).await });
+    assert!(seen.is_ok(), "the ended session was not seen in time");
+    // The lock is free, and release has nothing to wait for.
+    tokio.block_on(lock.release());
+    tokio.block_on(runtime.lock_workspace(&workspace.schema)?.release());
+    Ok(())
+}
+
+/// A TCP proxy to the fixture server. While `stall` is set, it drops
+/// what both sides send and keeps the sockets open: a peer that never
+/// answers.
+struct Proxy {
+    port: u16,
+    stall: Arc<AtomicBool>,
+}
+
+impl Proxy {
+    fn start(server: &postgres::Config) -> Result<Self, Box<dyn Error>> {
+        let (Some(Host::Tcp(host)), Some(port)) =
+            (server.get_hosts().first(), server.get_ports().first())
+        else {
+            return Err("the server has no TCP host".into());
+        };
+        let server = (host.clone(), *port);
+        let listener = TcpListener::bind(("127.0.0.1", 0))?;
+        let stall = Arc::new(AtomicBool::new(false));
+        let proxy = Self {
+            port: listener.local_addr()?.port(),
+            stall: Arc::clone(&stall),
+        };
+        thread::spawn(move || {
+            for client in listener.incoming().flatten() {
+                let Ok(upstream) = TcpStream::connect(&server) else {
+                    continue;
+                };
+                let pairs = [
+                    (client.try_clone(), upstream.try_clone()),
+                    (Ok(upstream), Ok(client)),
+                ];
+                for (from, to) in pairs {
+                    let (Ok(mut from), Ok(mut to)) = (from, to) else {
+                        continue;
+                    };
+                    let stall = Arc::clone(&stall);
+                    thread::spawn(move || {
+                        let mut buffer = [0_u8; 4096];
+                        while let Ok(count @ 1..) = from.read(&mut buffer) {
+                            let sent = stall.load(Ordering::SeqCst)
+                                || to.write_all(&buffer[..count]).is_ok();
+                            if !sent {
+                                break;
+                            }
+                        }
+                        let _ = to.shutdown(Shutdown::Both);
+                    });
+                }
+            }
+        });
+        Ok(proxy)
+    }
+}
+
+/// Runs `work` on a new thread and gives up after `bound`.
+fn within<T: Send + 'static>(
+    bound: Duration,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Option<T> {
+    let (done, result) = mpsc::channel();
+    thread::spawn(move || {
+        let _ = done.send(work());
+    });
+    result.recv_timeout(bound).ok()
+}
+
+/// A server that stops answering never holds a call of the lock session
+/// past its deadline: not the connect, not a probe, not the unlock.
+#[test]
+fn a_stalled_server_ends_each_call_of_the_lock_session_at_its_deadline() -> TestResult {
+    let workspace = Workspace::new()?;
+    let proxy = Proxy::start(&workspace.runtime_config())?;
+    let real = workspace.runtime_config();
+    let (Some(port), Some(_)) = (real.get_ports().first(), real.get_hosts().first()) else {
+        return Err("the server has no port".into());
+    };
+    let url = url_of(&real)?.replacen(&format!(":{port}/"), &format!(":{}/", proxy.port), 1);
+    let url = format!("{url}?connect_timeout=1");
+    let through = || Endpoint::new(&url, TlsMode::Disable, None);
+    let tokio = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    // 1. A server that accepts and never answers: the connect ends.
+    proxy.stall.store(true, Ordering::SeqCst);
+    let schema = workspace.schema.clone();
+    let endpoint = through()?;
+    let taken = within(Duration::from_secs(8), move || {
+        endpoint.lock_workspace(&schema).map(drop)
+    });
+    assert_eq!(taken, Some(Err(LockError::Database)), "the connect hung");
+    // 2. A probe that never answers ends the session and the lock.
+    proxy.stall.store(false, Ordering::SeqCst);
+    let tick = Duration::from_millis(100);
+    let lock = through()?.lock_workspace_with_tick(&format!("{}_b", workspace.schema), tick)?;
+    let mut watch = lock.lost();
+    proxy.stall.store(true, Ordering::SeqCst);
+    let seen = tokio.block_on(async {
+        tokio::time::timeout(Duration::from_secs(8), watch.wait_for(|ended| *ended)).await
+    });
+    assert!(seen.is_ok(), "the stalled probe never ended");
+    tokio.block_on(lock.release());
+    // 3. An unlock that never answers ends at the deadline.
+    proxy.stall.store(false, Ordering::SeqCst);
+    let lock = through()?.lock_workspace(&format!("{}_c", workspace.schema))?;
+    proxy.stall.store(true, Ordering::SeqCst);
+    let released = tokio
+        .block_on(async { tokio::time::timeout(Duration::from_secs(8), lock.release()).await });
+    assert!(released.is_ok(), "the unlock hung");
     Ok(())
 }
 

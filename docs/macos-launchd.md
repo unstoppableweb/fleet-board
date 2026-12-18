@@ -224,8 +224,9 @@ It keeps the board data and logs.
 
 ## PostgreSQL
 
-`boardd --store postgres` is for internal use only: do not run it in
-production: lock-loss shutdown is not built yet. The runbook is
+`boardd --store postgres` is an internal milestone: the writer is not
+fenced, and a boardd that loses its lock stops within about 13 seconds
+with exit code 1, which launchd restarts. The runbook is
 [`postgres.md`](postgres.md). In the launchd agent:
 
 - Set `BOARD_DATABASE_URL_FILE` to a file with mode `0600` in a private

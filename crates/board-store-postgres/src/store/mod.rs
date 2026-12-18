@@ -1,7 +1,7 @@
 //! The PostgreSQL `Store`: one writer thread and five read-only connections,
 //! the SQLite store's shape, each with the search path `pg_catalog, pg_temp`.
 
-mod client;
+pub(crate) mod client;
 mod db;
 mod favorites;
 mod gaps;
@@ -58,7 +58,7 @@ const WRITER_RECONNECT_PAUSE: Duration = Duration::from_millis(250);
 const MAX_STATEMENT_MS: u128 = i32::MAX as u128;
 /// The deadline of one session reconnect when the configuration sets no
 /// `connect_timeout`.
-const RECONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const RECONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long past its deadline a budgeted read's session stays open, so the
 /// server's `statement_timeout` ends a slow statement first and the session
 /// stays in the pool.

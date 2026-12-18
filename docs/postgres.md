@@ -4,10 +4,9 @@
 `boardd --store postgres` serves it. The crate needs PostgreSQL 17 and a
 UTF8 database.
 
-**PostgreSQL mode is internal. Do not run it in production: lock-loss
-shutdown is not built yet.** A boardd that loses its workspace lock does
-not stop itself, and its writer is not fenced (see "The workspace
-lock").
+**PostgreSQL mode is an internal milestone.** A boardd that loses its
+workspace lock stops itself, but its writer is not fenced: it can write
+for about 13 seconds after the loss (see "The workspace lock").
 
 ## Two roles
 
@@ -191,9 +190,25 @@ exits 3. The lock does not replace the offline upgrade.
   client socket of a session when the server or the network path is
   dead. They are a separate setting: they do not free the lock on the
   server, and the writer does not react to them (see "Not a fence").
+- **Lock-loss shutdown:** the lock session runs one query every 5
+  seconds. It checks that its own session has the lock row in
+  `pg_locks`. A missing row, or a closed session, ends the lock in one
+  check.
+  A failed query, or one that takes more than 3 seconds, counts as one
+  failure; 2 failures in a row are a loss. Each call of the session
+  (connect, query, unlock) also has a deadline on the client: boardd
+  closes the socket when a server does not answer. On a loss boardd logs
+  `daemon.workspace_lock_lost`, drains the store as for SIGTERM, prints
+  `the workspace lock was lost; stopped` and exits with code 1. A
+  supervisor starts it again. If the process does not end in 10
+  seconds, boardd exits with code 1 at that time. The same 10 seconds
+  apply to a start that fails after the lock is taken.
 - **Not a fence:** the store writer uses a separate session. Loss of the
-  lock session frees the lock without stopping the writer. Another
-  session can then take the lock while that writer is active.
+  lock session frees the lock and does not stop the writer. Another
+  session can take the lock while that writer is active. The
+  worst case from the loss to the detection is about 13 seconds (2
+  failures with a 3 second timeout each, 5 seconds apart), and the
+  drain of the store follows. A fence in each write is a separate task.
 - **One writable server:** the lock session uses the same URL as the
   migrate session and the store. The URL must send all of these sessions
   to the same writable server. Not supported: a DNS name or a proxy that
@@ -213,9 +228,9 @@ exits 3. The lock does not replace the offline upgrade.
 
 ## Start the daemon
 
-**Do not run it in production: lock-loss shutdown is not built yet.**
-Make the schema first (`boardd migrate`). Then start boardd as the
-runtime role:
+This is an internal milestone: the writer is not fenced (see "The
+workspace lock"). Make the schema first (`boardd migrate`). Then
+start boardd as the runtime role:
 
 ```sh
 export BOARD_DATABASE_URL_FILE=/run/secrets/board-runtime-url
