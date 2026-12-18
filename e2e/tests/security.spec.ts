@@ -580,16 +580,17 @@ for (const scripts of [false, true]) {
         if (url.startsWith(remote) || url.includes("probe") || (url.startsWith(origin + "/api/") && request.frame() !== page.mainFrame())) counts.browser++;
       });
       armed = true;
-      await open.click();
-      let address = page.url();
+      let address = "";
       page.on("framenavigated", frame => {
         if ((address && frame === page.mainFrame() && frame.url() !== address) || frame.url().startsWith(remote) || frame.url().startsWith(origin + "/api/")) counts.navigation++;
       });
+      await open.click();
       const report = page.getByTestId("report");
       await expect(page.getByTestId("preview-unavailable")).toBeVisible();
       await expect(page.getByRole("button", { name: "Check for HTML" }), "HTML report requires an explicit check").toHaveCount(1);
       await page.getByRole("button", { name: "Check for HTML" }).click();
       await expect(report).toHaveAttribute("data-state", "loaded");
+      address = page.url();
       if (scripts) await report.getByRole("button", { name: "Run scripts" }).click();
       const shell = report.frameLocator("iframe");
       const guest = shell.frameLocator("iframe");
