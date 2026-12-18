@@ -440,7 +440,7 @@ fn upload_values(
     for outcome in outcomes {
         match outcome {
             UploadOutcome::Success { result, .. } => {
-                successes.push(attachment_result(client, serde_json::to_value(result)?))
+                successes.push(attachment_result(client, serde_json::to_value(result)?));
             }
             UploadOutcome::Failure {
                 file,
