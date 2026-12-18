@@ -1,3 +1,9 @@
+/** How much of a text attachment the preview reads first; the stream is cancelled there. */
+export const TEXT_PREVIEW_MAX = 256 * 1024;
+
+/** The largest text file "Show all" reads whole; past it, the preview offers the download. */
+export const SHOW_ALL_MAX = 2 * 1024 * 1024;
+
 /** The largest pretty-printed JSON the preview builds; past it, the file shows as it is. */
 export const PRETTY_JSON_MAX = 1024 * 1024;
 /** The deepest nesting the preview pretty-prints. */
@@ -112,4 +118,12 @@ export function prettyJson(text: string, whole: boolean): string {
     return text;
   }
   return prettyBounded(value) ?? text;
+}
+
+/** The previous or next attachment in a group (a comment's, or the item's own), wrapping around; null alone. */
+export function stepAttachment<T extends { id: string }>(group: readonly T[], id: string, delta: 1 | -1): T | null {
+  if (group.length < 2) return null;
+  const at = group.findIndex((a) => a.id === id);
+  if (at < 0) return null;
+  return group[(at + delta + group.length) % group.length] ?? null;
 }

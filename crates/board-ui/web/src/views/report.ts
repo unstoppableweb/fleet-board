@@ -1,5 +1,5 @@
 import { loadTokenTable, redactParts } from "../safeLinks";
-import { TEXT_PREVIEW_MAX } from "../store/attachments";
+import { TEXT_PREVIEW_MAX } from "../store/attachmentPreview";
 import { imageBudgetProblem, imageInfo } from "../store/imageInfo";
 import { redactShown } from "./previewCut";
 

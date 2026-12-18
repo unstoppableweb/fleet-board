@@ -1,7 +1,8 @@
 // A capped text preview's cut: its own module, so the
 // attachment preview's lazy chunk carries it and the token-redaction tests
 // (markdown.test.ts) reach it without a DOM.
-import { TEXT_PREVIEW_MAX, type PreviewKind } from "../store/attachments";
+import { TEXT_PREVIEW_MAX } from "../store/attachmentPreview";
+import type { PreviewKind } from "../store/attachments";
 import { cutTokenStart } from "../cutToken";
 import { decodedView, mayRedact, redactEdits, redactTracked, type View } from "../safeLinks";
 
