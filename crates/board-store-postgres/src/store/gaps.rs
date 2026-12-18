@@ -20,6 +20,7 @@ pub(super) const GAPS: StoreGaps = StoreGaps {
         "delivery.lanes", "delivery.maybe_started", "delivery.status", "inbox.hook", "inbox",
         "inbox.stream", "inbox.more", "query", "query.due", "query.waiting_order", "stats",
         "item.resolve_refs", "item.title_search", "board.unified_column", "attachments",
+        "attachment.paths",
         "comment.threads", "comment.edit", "comment.delete", "comment.reactions", "wiki.write",
         "wiki.read", "wait.target_expired",
     ],
@@ -103,7 +104,7 @@ mod tests {
                 "list_attachments_for_member", "attachment_blob_for_member",
             ],
             methods: &["list_attachments", "get_attachment", "delete_attachment", "backup"],
-            features: &["attachments"],
+            features: &["attachments", "attachment.paths"],
         },
         Group { // comment threads, edits, deletes and reactions
             store_fns: &[

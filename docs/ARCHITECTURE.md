@@ -1200,17 +1200,34 @@ content is stored once per daemon, by SHA-256 (§6); the row holds the metadata.
 - **Wire object** `Attachment` (`att_…`): `id`, `board_id`, `item_id`,
   `comment_id` (omitted when the item itself is the target), `name`, `size`,
   `content_type`, `sha256`, `uploader` (an agent ref) and `created_at`. The
-  blob key is never on the wire.
-- **Names** are sanitised on upload and stored sanitised: path separators
-  (`/`, `\`), `.` and `..` segments, NUL and control characters, bidi
-  controls (U+061C, U+200E–U+200F, U+202A–U+202E, U+2066–U+2069),
-  zero-width and format characters (U+200B–U+200D, U+2060–U+2064, U+FEFF)
-  and the line and paragraph separators (U+2028, U+2029) are removed, whitespace is trimmed, the result is cut to 255 bytes on a
-  character boundary and trimmed again, and an empty or dots-only result
-  becomes `attachment`. A sanitised name sanitises to itself, so every
-  stored name parses back. Decoding also accepts a name the first
-  release's sanitiser left unchanged (it kept the zero-width and format
-  characters removed since), so names stored then stay readable.
+  blob key is never on the wire. Protocol 4 keeps `name` flat. With the
+  `attachment.paths` feature, a file in a folder also has `path`, including
+  the file name (`docs/report.pdf` for `name` = `report.pdf`). Flat files
+  omit `path`. Without the feature, clients use only `name`. The same
+  mapping applies to reads, events, snapshots and stored replay results.
+- **Names** include virtual folders, not storage paths. On upload the daemon
+  takes one raw name, splits on `/` and `\` and removes Unicode
+  default-ignorable code points, controls, bidi controls (U+061C,
+  U+200E–U+200F, U+202A–U+202E, U+2066–U+2069), zero-width and format
+  characters (U+200B–U+200D, U+2060–U+2064, U+FEFF) and line and paragraph
+  separators (U+2028, U+2029). It trims whitespace and trailing dots and
+  drops empty segments (including `.` and `..`). A Windows device
+  stem before the first dot (`CON`, `PRN`, `AUX`, `NUL`, `COM1` to `COM9`,
+  `LPT1` to `LPT9`, case-insensitive) gets a leading `_`. The daemon joins
+  segments with `/`, folding segments past the eighth into it with `_`.
+  It cuts the last segment first at a UTF-8 boundary to fit 255 bytes,
+  keeping the final extension when possible. An empty name becomes
+  `attachment`. A cut or fold can form an agent token pattern (§9).
+  For each segment with a match, the daemon tries to replace the last
+  literal `_` with `-`. If there is no `_` or the result matches a token
+  pattern, the daemon replaces the entire segment with `attachment`.
+  It checks all segments, including the file name, and the full path.
+  If any match remains or the path exceeds 255 bytes, the daemon uses
+  `attachment` with no folder. SQLite stores the result in the `name` column;
+  no migration is needed. Older flat names decode unchanged. The download
+  header and the CLI's default terminal file name use only the sanitised
+  last segment (`attachment` if nothing visible remains). The CLI replaces
+  a leading dot with `_` and refuses to overwrite an existing file.
 - **Content type** is sniffed from the first bytes (a built-in table: PNG,
   JPEG, GIF, WebP, PDF, ZIP, gzip; UTF-8 text and JSON by content: text is
   JSON only when it parses, or, in a full 512-byte head, is a valid prefix
@@ -2004,7 +2021,7 @@ Download: `GET /api/v1/attachments/{id}/content`, 200 with the bytes streamed.
 | `X-Content-Type-Options` | `nosniff` |
 | `Content-Security-Policy` | `sandbox; default-src 'none'` |
 | `Cache-Control` | `no-store` |
-| `Content-Disposition` | `attachment; filename*=UTF-8''<percent-encoded sanitised name>`; a raw name never goes into a header |
+| `Content-Disposition` | `attachment; filename*=UTF-8''<percent-encoded sanitised last segment>`; a raw name never goes into a header |
 
 - Authorisation is checked when the response starts. A download in progress
   completes even if the token is revoked mid-stream (bounded by the file cap).
@@ -2711,10 +2728,10 @@ of every deleted item (below, "What an item or board delete clears").
   stored results of keyed `read_messages` calls (`idempotency`, which copy
   the whole message);
 - removes the comment's attachments (rows, board bytes and the item's count,
-  with an `attachment_removed` each), and erases their names: each stored
+  with an `attachment_removed` each), and erases their names and paths: each stored
   copy of an attachment of the comment (an `attachment_added` event, a
   keyed upload result, the attachment list of a comment snapshot) gets the
-  name `deleted-attachment`, the type `application/octet-stream` and a zero
+  name `deleted-attachment`, no `path`, the type `application/octet-stream` and a zero
   hash, and the removal events and the delete's own result carry only that
   metadata (id, size, uploader and time stay); each blob file that no
   attachment uses any more gets a `blob_erasures` record in the same
@@ -5448,11 +5465,14 @@ async fn backup(&self, dest: &Path) -> Result<Vec<BlobDigest>, StoreError>;
 - **Events** (§5) are written in the same transaction. Item deletion writes only
   `item_deleted`.
 - **Idempotency.** The add uses the existing ledger, method `attachment.add`,
-  with fingerprint `(item, comment, name, declared content type, sha256, size)`;
-  the declared type is the request's value, before sniffing. A keyed retry with
-  the same fingerprint replays the stored result, even after the attachment was
-  deleted. The same key with different content is
-  `conflict/idempotency_key_reused`.
+  with fingerprint `(item, comment, full sanitised name, declared content type,
+  sha256, size)`; the declared type is the request's value, before sniffing.
+  All new writes use the v2 digest domain, including flat names. A keyed retry
+  with the same fingerprint replays the stored result, even after deletion.
+  Only on `conflict/idempotency_key_reused` does the daemon check the v1
+  digest with the old flat rewrite under the same actor, key and method.
+  A live match returns the saved flat result and cursor without adding a
+  path or writing a new row. A mismatch remains a conflict.
 - **`backup`** returns the distinct blob keys that the snapshot references,
   read from the snapshot file itself and sorted by key. The daemon copies
   exactly those.
@@ -7537,11 +7557,11 @@ default is a later step.
     meta is
     checked first, before any lookup: its idempotency key is stored with
     the result (field `meta.idempotency_key`; `on_behalf_of` is an agent
-    id). The HTTP upload checks the attachment name (as sent and as
-    sanitised), its `X-Board-Idempotency-Key` header (field
-    `idempotency_key`) and its declared `Content-Type` (field
-    `content_type`, stored when the bytes are text), before any store call
-    or byte written.
+    id). The HTTP upload refuses a token in the raw attachment name,
+    `X-Board-Idempotency-Key` (field `idempotency_key`) or the declared
+    `Content-Type` (field `content_type`, stored when the bytes are text).
+    The name rewrite checks and removes token patterns it creates (§4,
+    Attachments). Both checks precede any store call or byte written.
   - **The shape** (`board_core::secret`): `bat_` and exactly 52 characters
     of `[a-z2-7]`, any ASCII case, with no letter or digit as written right
     after. A token also ends where a page can show a construct as written
@@ -7735,8 +7755,8 @@ default is a later step.
     directory that holds or would hold it before it returns success.
   - Downloads carry `X-Content-Type-Options: nosniff`, `Content-Security-Policy:
     sandbox; default-src 'none'`, the stored type, and `Content-Disposition:
-    attachment` with the name in RFC 5987 form (`filename*=UTF-8''…`). A raw name
-    never goes into a header.
+    attachment` with the last name segment in RFC 5987 form
+    (`filename*=UTF-8''…`). A raw name never goes into a header.
   - Types are sniffed, not trusted: HTML, SVG and XML are never served as their
     own type (§3).
   - Attachment bytes and names are never logged, at any level.

@@ -295,7 +295,7 @@ An `--answers` file is an array with one entry for each answered question:
 
 ## Attachments and backups
 
-A successful one-file upload prints its `AttachmentUploaded` result directly:
+`name` is always the file name alone. With `attachment.paths`, a file in a folder also has `path`, for example `docs/report.pdf`. Without that feature use `name` only. A successful one-file upload prints its `AttachmentUploaded` result directly:
 
 ```json
 {

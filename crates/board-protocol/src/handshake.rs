@@ -210,6 +210,7 @@ pub mod feature {
     pub const BOARD_INSTRUCTIONS_EDIT: &str = "board.instructions_edit";
     /// The daemon supports file attachment metadata and content routes.
     pub const ATTACHMENTS: &str = "attachments";
+    pub const ATTACHMENT_PATHS: &str = "attachment.paths";
     /// The raw Markdown wiki write route is available.
     pub const WIKI_WRITE: &str = "wiki.write";
     /// The wiki read and list routes are available.
@@ -437,6 +438,7 @@ impl Manifest {
                 feature::ACTIVITY_FILTERS,
                 feature::ITEM_OWNER_GUARD,
                 feature::ATTACHMENTS,
+                feature::ATTACHMENT_PATHS,
                 feature::WIKI_WRITE,
                 feature::WIKI_READ,
                 feature::DELIVERY_RECOVERY,
