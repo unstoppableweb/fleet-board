@@ -14,6 +14,7 @@ import { attachmentErrorText, formatBytes, uploadSummary } from "../store/attach
 import type { ItemController, UploadFile, UploadOutcome } from "../store/itemController";
 import { PaperclipIcon } from "./Card";
 import { lazyPanel } from "./lazy";
+import { attachmentName } from "./attachmentName";
 import { redactText } from "../safeLinks";
 import "./panelStyles";
 import { CloseIcon } from "../ui/icons";
@@ -28,7 +29,7 @@ export function saveBlob(blob: Blob, name: string): void {
   const link = document.createElement("a");
   link.href = url;
   // The suggested name is agent-written: no token in the DOM (PR #106 gate).
-  link.download = redactText(name);
+  link.download = attachmentName(name);
   link.rel = "noopener";
   link.hidden = true;
   document.body.append(link);

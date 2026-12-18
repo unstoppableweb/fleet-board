@@ -22,6 +22,7 @@ import { PreviewDivider } from "./PreviewDivider";
 import { previewTabs, type PreviewProps, type PreviewTab } from "./previewTabs";
 import { DownloadIcon, FitIcon, FullIcon, RawIcon, RenderIcon } from "./previewIcons";
 import { download, type AttachmentsEnv } from "./Attachments";
+import { attachmentName } from "./attachmentName";
 import { Markdown } from "./Markdown";
 import { PREVIEW_OVERREAD, redactShown, withheldTail } from "./previewCut";
 import { redactText } from "../safeLinks";
@@ -337,7 +338,7 @@ export default function AttachmentPreview(props: PreviewProps): JSX.Element {
               return (
                 <div class="preview-tab" role="presentation">
                   <button type="button" role="tab" id={tab.label} aria-controls={body} aria-selected={current()} tabIndex={current() ? 0 : -1}
-                    onKeyDown={event => keys(event, tab)} onClick={() => select(tab)}>{name()}</button>
+                    title={name()} aria-label={name()} onKeyDown={event => keys(event, tab)} onClick={() => select(tab)}>{attachmentName(name())}</button>
                   <Tooltip label={close()}>
                     <button type="button" class="ui-button ui-icon-button" data-variant="ghost" data-size="sm" aria-label={close()}
                       tabIndex={current() ? 0 : -1} onClick={() => remove(tab)}><CloseIcon /></button>
