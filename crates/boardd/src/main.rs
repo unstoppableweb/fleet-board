@@ -14,15 +14,15 @@ use board_daemon::{
     startup_handoff::{StartupHandoff, StartupSignal},
 };
 use board_http::Listeners;
-use board_protocol::{DaemonInfo, PROTOCOL_MAX, PROTOCOL_MIN, ProtocolRange};
+use board_protocol::{DaemonInfo, PROTOCOL_MAX, PROTOCOL_MIN, ProtocolRange, feature};
 use board_store::Store;
+use board_store_postgres::PgStore;
 use board_store_sqlite::SqliteStore;
 use clap::Parser;
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::Layer as _;
 use tracing_subscriber::filter::{FilterExt as _, filter_fn};
 use tracing_subscriber::layer::SubscriberExt as _;
-use tracing_subscriber::util::SubscriberInitExt as _;
 
 mod database;
 mod liveness;
@@ -32,6 +32,10 @@ mod startup;
 /// How long an exit waits for queued log lines to reach stderr.
 const LOG_FLUSH_WAIT: Duration = Duration::from_secs(1);
 
+/// How long a forced exit waits for its watchdog thread to end the
+/// process, whatever the main thread does.
+const EXIT_WATCHDOG: Duration = Duration::from_secs(2);
+
 /// Who ends the start: the startup signal watcher or `run_owned`, and the
 /// signal the watcher kept.
 static STARTUP: StartupHandoff = StartupHandoff::new();
@@ -39,10 +43,40 @@ static STARTUP: StartupHandoff = StartupHandoff::new();
 /// The fleet-board daemon. Always runs in the foreground.
 #[derive(Debug, Parser)]
 #[command(name = "boardd", version, about)]
+#[command(
+    after_help = "Database credentials are read only from BOARD_DATABASE_URL or \
+    BOARD_DATABASE_URL_FILE (daemon) and BOARD_DATABASE_OWNER_URL or \
+    BOARD_DATABASE_OWNER_URL_FILE (`boardd migrate`). They are never accepted as arguments."
+)]
 struct Cli {
-    /// Data root (defaults to ~/.fleet-board).
+    /// Data root (defaults to ~/.fleet-board). With `--store
+    /// postgres` it keeps the run directory, the socket and the
+    /// logs.
     #[arg(long, env = "BOARD_HOME")]
     home: Option<PathBuf>,
+    /// The store backend. `postgres` is for internal use only and needs
+    /// --database-schema and a runtime URL (docs/postgres.md).
+    #[arg(
+        long,
+        env = "BOARD_STORE",
+        hide_env_values = true,
+        value_enum,
+        default_value = "sqlite",
+        value_name = "BACKEND"
+    )]
+    store: database::StoreArg,
+    #[command(flatten)]
+    database: database::DatabaseArgs,
+    /// Pin the `store_id` that the workspace schema must have (`--store
+    /// postgres` only).
+    #[arg(
+        long = "database-store-id",
+        env = "BOARD_DATABASE_STORE_ID",
+        hide_env_values = true,
+        value_name = "ID",
+        value_parser = clap::value_parser!(std::ffi::OsString)
+    )]
+    database_store_id: Option<std::ffi::OsString>,
     /// Loopback HTTP address; port zero selects an available port.
     #[arg(long, env = "BOARD_HTTP_ADDR", default_value = "127.0.0.1:4740")]
     http_addr: SocketAddr,
@@ -257,6 +291,13 @@ async fn serve() -> ExitCode {
             report("already running");
             ExitCode::from(3)
         }
+        Err(error) if error.is::<database::Refused>() => {
+            let code = error
+                .downcast_ref::<database::Refused>()
+                .map_or(1, |refused| refused.code);
+            report(&format!("boardd: {error}"));
+            ExitCode::from(code)
+        }
         Err(error) => {
             report(&format!("boardd: {error:#}"));
             ExitCode::FAILURE
@@ -300,6 +341,15 @@ fn warn_fleet_session_env() {
     }
 }
 
+/// Whether `target` is a PostgreSQL driver or TLS log target: its name
+/// starts with `rustls`, `tokio_rustls`, `tokio_postgres` or
+/// `postgres`.
+fn database_target(target: &str) -> bool {
+    ["rustls", "tokio_rustls", "tokio_postgres", "postgres"]
+        .iter()
+        .any(|prefix| target.starts_with(prefix))
+}
+
 async fn run(cli: Cli) -> Result<()> {
     // Logging comes first, so even startup and its signals leave a line.
     // Colour only on a terminal: an autostarted daemon's stderr is its log
@@ -308,17 +358,20 @@ async fn run(cli: Cli) -> Result<()> {
     // and a closed stderr never stops the daemon.
     // `log_allowed` runs next to the `--log` filter, so no directive can
     // turn on rmcp's request and result payloads (message text).
+    // The driver and TLS targets log nothing: their lines can name the
+    // database host. boardd installs no `log` bridge: a library that
+    // logs through the `log` crate reaches no line.
     let filter = EnvFilter::try_new(&cli.log)
         .context("invalid --log filter")?
-        .and(filter_fn(board_http::log_allowed));
-    tracing_subscriber::registry()
-        .with(
-            tracing_subscriber::fmt::layer()
-                .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr()))
-                .with_writer(|| log_queue::QuietStderr)
-                .with_filter(filter),
-        )
-        .try_init()
+        .and(filter_fn(board_http::log_allowed))
+        .and(filter_fn(|metadata| !database_target(metadata.target())));
+    let subscriber = tracing_subscriber::registry().with(
+        tracing_subscriber::fmt::layer()
+            .with_ansi(std::io::IsTerminal::is_terminal(&std::io::stderr()))
+            .with_writer(|| log_queue::QuietStderr)
+            .with_filter(filter),
+    );
+    tracing::subscriber::set_global_default(subscriber)
         .map_err(|error| anyhow::anyhow!("initialize tracing: {error}"))?;
     log_queue::start().context("start the log writer")?;
     warn_fleet_session_env();
@@ -336,7 +389,11 @@ async fn run(cli: Cli) -> Result<()> {
         cli.wiki_max_import_pages,
     )
     .context("invalid wiki limits")?;
+    // A PostgreSQL start reads and checks its settings before the run
+    // directory is locked: a refusal leaves no file and no lock.
+    let backend = database::backend(cli.store, &cli.database, cli.database_store_id)?;
     let settings = Settings {
+        backend,
         address: cli.http_addr,
         allow_remote_https: cli.allow_remote_https,
         attachment_limits,
@@ -361,7 +418,14 @@ async fn run(cli: Cli) -> Result<()> {
     startup.phase("locked");
     // All paths below, including error cleanup, keep the lock alive until the
     // store is drained and discovery has been removed on a blocking thread.
+    let postgres = matches!(settings.backend, database::Backend::Postgres(_));
     let result = run_owned(&owner, settings, startup_signals, &startup).await;
+    if postgres && result.is_err() {
+        // A refused PostgreSQL start leaves no `run/starting` record.
+        // The record names this process, which holds the run lock. A
+        // SQLite start keeps its last phase for the spawner.
+        startup.failed();
+    }
     tokio::task::spawn_blocking(move || drop(owner)).await?;
     result
 }
@@ -369,6 +433,7 @@ async fn run(cli: Cli) -> Result<()> {
 /// The daemon's settings, resolved from the command line before the run
 /// directory is locked.
 struct Settings {
+    backend: database::Backend,
     address: SocketAddr,
     allow_remote_https: bool,
     attachment_limits: AttachmentLimits,
@@ -380,6 +445,126 @@ struct Settings {
     mcp_events: bool,
 }
 
+/// The open store of either backend. `close` needs the concrete type.
+enum Opened {
+    Sqlite(Arc<SqliteStore>),
+    Postgres(Arc<PgStore>),
+}
+
+impl Opened {
+    /// A clone of the same allocation, as the trait object.
+    fn store(&self) -> Arc<dyn Store> {
+        match self {
+            Self::Sqlite(store) => store.clone(),
+            Self::Postgres(store) => store.clone(),
+        }
+    }
+
+    /// The number of owners of the store.
+    fn refs(&self) -> usize {
+        match self {
+            Self::Sqlite(store) => Arc::strong_count(store),
+            Self::Postgres(store) => Arc::strong_count(store),
+        }
+    }
+
+    /// Ends the store: the writer runs its queued writes, then stops.
+    async fn close(self) -> Result<()> {
+        let in_use = || anyhow::anyhow!("store still in use after HTTP shutdown");
+        match self {
+            Self::Sqlite(store) => {
+                Arc::try_unwrap(store)
+                    .map_err(|_| in_use())?
+                    .close()
+                    .await?;
+            }
+            Self::Postgres(store) => {
+                Arc::try_unwrap(store)
+                    .map_err(|_| in_use())?
+                    .close()
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The workspace lock of a PostgreSQL start. Only [`KeptLock::release`]
+/// frees it. A drop (an error or a panic) keeps the session open to the
+/// end of the process: the system closes it then. No other boardd takes
+/// the schema while this process can touch the store.
+struct KeptLock(Option<board_store_postgres::WorkspaceLock>);
+
+impl KeptLock {
+    /// Frees the lock and waits for its session to close.
+    async fn release(mut self) {
+        if let Some(lock) = self.0.take() {
+            lock.release().await;
+        }
+    }
+}
+
+impl Drop for KeptLock {
+    fn drop(&mut self) {
+        if let Some(lock) = self.0.take() {
+            // A drop of `lock` ends its session.
+            std::mem::forget(lock);
+        }
+    }
+}
+
+/// Ends the process after a store that did not close in time. A session
+/// can run: the lock stays. The system closes every session and the
+/// lock together at the exit. Nothing here writes to stderr directly: a
+/// watchdog thread ends the process after [`EXIT_WATCHDOG`] whatever
+/// the main thread does, and the diagnostic goes through the log queue,
+/// which a flush bounds.
+fn exit_with_sessions_open() -> ! {
+    let _ = std::thread::Builder::new()
+        .name("boardd-exit".into())
+        .spawn(|| {
+            std::thread::sleep(EXIT_WATCHDOG);
+            std::process::exit(1)
+        });
+    tracing::error!(
+        "daemon.close_failed: the store did not close in time; exiting with the workspace lock kept"
+    );
+    log_queue::flush(LOG_FLUSH_WAIT);
+    std::process::exit(1)
+}
+
+/// Opens the store of `backend`. A PostgreSQL start takes the
+/// workspace lock first. The caller frees the lock after it closes
+/// the store: no new boardd takes the schema while this one drains
+/// its writes. The lock is kept on every error path.
+async fn open_backend(
+    backend: database::Backend,
+    home: &std::path::Path,
+    startup: &startup::Startup,
+) -> Result<(Opened, Option<KeptLock>)> {
+    match backend {
+        database::Backend::Sqlite => {
+            let path = home.join("board.db");
+            startup.phase("store_open");
+            let store = tokio::task::spawn_blocking(move || SqliteStore::open(&path)).await??;
+            Ok((Opened::Sqlite(Arc::new(store)), None))
+        }
+        database::Backend::Postgres(start) => {
+            startup.phase("workspace_lock");
+            let lock = KeptLock(Some(start.lock().await?));
+            startup.phase("store_open");
+            let store = start.open().await?;
+            tracing::info!(
+                backend = "postgres",
+                schema = start.schema(),
+                store_id = %store.store_id(),
+                "daemon.store"
+            );
+            Ok((Opened::Postgres(Arc::new(store)), Some(lock)))
+        }
+    }
+}
+
 async fn run_owned(
     owner: &Arc<RunDir>,
     settings: Settings,
@@ -387,6 +572,7 @@ async fn run_owned(
     startup: &startup::Startup,
 ) -> Result<()> {
     let Settings {
+        backend,
         address,
         allow_remote_https,
         attachment_limits,
@@ -404,9 +590,16 @@ async fn run_owned(
         started_at,
     ));
     liveness.report_previous();
-    let path = owner.home().join("board.db");
-    startup.phase("store_open");
-    let store = Arc::new(tokio::task::spawn_blocking(move || SqliteStore::open(&path)).await??);
+    let (opened, lock) = open_backend(backend, owner.home(), startup).await?;
+    // No clone of the store is kept here: the shutdown waits for
+    // the owners.
+    let (store_id, has_blobs) = {
+        let store = opened.store();
+        (
+            store.store_id(),
+            !store.gaps().features.contains(&feature::ATTACHMENTS),
+        )
+    };
     startup.phase("store_ready");
     let listeners = Listeners::bind(&owner.socket(), address).await?;
     startup.phase("listening");
@@ -431,15 +624,20 @@ async fn run_owned(
             min: PROTOCOL_MIN,
             max: PROTOCOL_MAX,
         },
-        store_id: store.store_id(),
+        store_id,
         socket: owner.socket(),
         http_url: meta.http_url.clone(),
     };
-    let blobs: Arc<dyn BlobStore> =
-        Arc::new(LocalBlobStore::open(owner.home().join("attachments")).await?);
+    let mut board = Board::with_presence_window(opened.store(), meta, presence_window);
+    // A store with the attachments gap has no blob store: no
+    // directory, no attachment collector.
+    if has_blobs {
+        let blobs: Arc<dyn BlobStore> =
+            Arc::new(LocalBlobStore::open(owner.home().join("attachments")).await?);
+        board = board.with_attachments(blobs, BlobLock::default(), attachment_limits);
+    }
     let board = Arc::new(
-        Board::with_presence_window(store.clone(), meta, presence_window)
-            .with_attachments(blobs, BlobLock::default(), attachment_limits)
+        board
             .with_wiki_limits(wiki_limits)
             .with_mcp_http(mcp_http)
             .with_mcp_events(mcp_events),
@@ -531,15 +729,24 @@ async fn run_owned(
     // SSE producers cancel when shutdown is signalled. Give their Drop paths a
     // chance to release store handles before explicitly joining the writer.
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
-    while Arc::strong_count(&store) > 1 && tokio::time::Instant::now() < deadline {
+    while opened.refs() > 1 && tokio::time::Instant::now() < deadline {
         tokio::time::sleep(std::time::Duration::from_millis(1)).await;
     }
-    let store = Arc::try_unwrap(store)
-        .map_err(|_| anyhow::anyhow!("store still in use after HTTP shutdown"))?;
-    store.close().await?;
+    if let Err(error) = opened.close().await {
+        if lock.is_some() {
+            exit_with_sessions_open();
+        }
+        return Err(error);
+    }
+    // An error keeps the lock to the end of the process.
     if let Err(error) = result {
         tracing::error!(error = %error, "daemon.failed");
         return Err(error.into());
+    }
+    // After the store is closed: no new boardd takes the schema
+    // while this one drains its writes.
+    if let Some(lock) = lock {
+        lock.release().await;
     }
     // Only a clean stop clears the heartbeat record; any error path above
     // leaves it, so the next start reports an unclean end.

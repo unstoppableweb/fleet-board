@@ -9,7 +9,7 @@ use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpListener, TcpStream},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc,
     },
     thread,
@@ -25,7 +25,7 @@ use board_core::{
 use board_store::{EventFilter, Idempotency, Store, StoreError, WriteCtx, conformance};
 use postgres::{Config, NoTls};
 
-use super::{PgStore, READERS, Slot, check_in, pool};
+use super::{CLOSE_TIMEOUT, PgStore, READERS, Reconnect, Slot, check_in, pool};
 use crate::{MigrateError, RuntimeOpenError};
 
 type TestResult = Result<(), Box<dyn Error>>;
@@ -1646,6 +1646,166 @@ pub fn sessions_close_after_the_store(new: NewFixture<'_>) -> TestResult {
         );
         thread::sleep(Duration::from_millis(5));
     }
+}
+
+/// A lock on `meta` that ends with a rollback when it drops: a failed
+/// assert leaves no read that waits on it.
+struct MetaLock(postgres::Client);
+
+impl Drop for MetaLock {
+    fn drop(&mut self) {
+        let _ = self.0.batch_execute("ROLLBACK");
+    }
+}
+
+/// Locks `meta`, then starts a read (or, with `write`, a write) on
+/// `runtime` and drops its caller after 300 ms: the worker stays with
+/// its reader and permit (the writer thread stays with its job).
+/// Returns when the server shows the statement as blocked. Declare
+/// `runtime` before the lock: the lock drops first.
+fn stall_read(
+    workspace: &Fixture,
+    store: &PgStore,
+    runtime: &tokio::runtime::Runtime,
+    write: bool,
+) -> Result<MetaLock, Box<dyn Error>> {
+    let mut lock = MetaLock(workspace.admin.connect(NoTls).map_err(MigrateError::from)?);
+    let mut observer = workspace.admin.connect(NoTls).map_err(MigrateError::from)?;
+    let role = workspace.runtime.get_user().ok_or("no runtime user")?;
+    lock.0
+        .batch_execute(&format!(
+            "BEGIN; LOCK TABLE ONLY {}.meta IN ACCESS EXCLUSIVE MODE",
+            workspace.schema
+        ))
+        .map_err(MigrateError::from)?;
+    let blocker: i32 = lock
+        .0
+        .query_one("SELECT pg_backend_pid()", &[])
+        .and_then(|row| row.try_get(0))
+        .map_err(MigrateError::from)?;
+    let read = runtime.block_on(async {
+        tokio::time::timeout(Duration::from_millis(300), async {
+            if write {
+                agent(store, "stalled").await.map(|_| ())
+            } else {
+                store.head().await.map(|_| ()).map_err(Into::into)
+            }
+        })
+        .await
+    });
+    assert!(read.is_err(), "the statement must wait on meta");
+    let waiting = "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE usename = $1 \
+                   AND $2 = ANY(pg_blocking_pids(pid)))";
+    let until = Instant::now() + Duration::from_secs(3);
+    loop {
+        let blocked: bool = observer
+            .query_one(waiting, &[&role, &blocker])
+            .and_then(|row| row.try_get(0))
+            .map_err(MigrateError::from)?;
+        if blocked {
+            return Ok(lock);
+        }
+        assert!(Instant::now() < until, "the read must wait on meta");
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// `close` returns after a read that its caller dropped has ended: no
+/// session of the store is open when it returns.
+pub fn close_waits_for_dropped_reads(new: NewFixture<'_>) -> TestResult {
+    let (workspace, store) = workspace(new)?;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    let lock = stall_read(&workspace, &store, &runtime, false)?;
+    let mut closing = Box::pin(store.close());
+    let early = runtime
+        .block_on(async { tokio::time::timeout(Duration::from_millis(500), &mut closing).await });
+    drop(lock);
+    runtime.block_on(async { tokio::time::timeout(Duration::from_secs(10), closing).await })??;
+    assert!(early.is_err(), "close returned while a read ran");
+    let mut observer = workspace.admin.connect(NoTls).map_err(MigrateError::from)?;
+    let role = workspace.runtime.get_user().ok_or("no runtime user")?;
+    let count = "SELECT count(*) FROM pg_stat_activity WHERE usename = $1";
+    let until = Instant::now() + Duration::from_secs(5);
+    loop {
+        let open: i64 = observer
+            .query_one(count, &[&role])
+            .and_then(|row| row.try_get(0))
+            .map_err(MigrateError::from)?;
+        if open == 0 {
+            return Ok(());
+        }
+        assert!(Instant::now() < until, "{open} sessions open after close");
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// `close` gives up with a fixed `Unavailable` text when a read that
+/// its caller dropped does not end before the deadline (here 700 ms).
+pub fn close_gives_up_on_a_stalled_read(new: NewFixture<'_>) -> TestResult {
+    gives_up(new, false)
+}
+
+/// The same when the writer thread waits on a write that its caller
+/// dropped: the join of the writer is inside the deadline.
+pub fn close_gives_up_on_a_stalled_writer(new: NewFixture<'_>) -> TestResult {
+    gives_up(new, true)
+}
+
+fn gives_up(new: NewFixture<'_>, write: bool) -> TestResult {
+    let (workspace, store) = workspace(new)?;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    let lock = stall_read(&workspace, &store, &runtime, write)?;
+    let begun = Instant::now();
+    let closed = runtime.block_on(async {
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            store.close_within(Duration::from_millis(700)),
+        )
+        .await
+    });
+    drop(lock);
+    let Ok(closed) = closed else {
+        return Err("close did not end".into());
+    };
+    assert!(
+        matches!(&closed, Err(StoreError::Unavailable(text)) if text == CLOSE_TIMEOUT),
+        "close must give up with the fixed text"
+    );
+    assert!(begun.elapsed() < Duration::from_secs(3), "close was late");
+    Ok(())
+}
+
+/// A reconnect thread that panics leaves the count: `close` returns and
+/// the count is zero.
+pub fn close_ends_after_a_panicking_reconnect(new: NewFixture<'_>) -> TestResult {
+    let (_workspace, mut store) = workspace(new)?;
+    store.reconnect = Arc::new(Reconnect {
+        open: Arc::new(
+            |_: Option<StoreId>, _: Option<Duration>| -> super::Session {
+                panic!("reconnect hook")
+            },
+        ),
+        attempt: Duration::from_secs(1),
+        running: AtomicUsize::new(0),
+        next: AtomicU64::new(0),
+    });
+    store.forget_readers()?;
+    let reconnect = Arc::clone(&store.reconnect);
+    run(async {
+        for _ in 0..READERS {
+            let read = store.head().await;
+            expect!(read, Err(StoreError::Unavailable(_)));
+        }
+        let closed = store.close_within(Duration::from_secs(5)).await;
+        assert!(closed.is_ok(), "close must end after the panic");
+        Ok(())
+    })?;
+    assert_eq!(reconnect.running.load(Ordering::SeqCst), 0);
+    Ok(())
 }
 
 /// A refused write ends its transaction before it returns: another handle
