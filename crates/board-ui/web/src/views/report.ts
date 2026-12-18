@@ -1,5 +1,5 @@
 import { loadTokenTable, redactParts } from "../safeLinks";
-import { TEXT_PREVIEW_MAX } from "../store/attachments";
+import { TEXT_PREVIEW_MAX } from "../store/attachmentPreview";
 import { redactShown } from "./previewCut";
 
 export const scriptsAvailable = import.meta.env.VITE_REPORT_SCRIPTS === "1";

@@ -1883,7 +1883,7 @@ the manifest has the `attachments` feature (types in `api/types.ts`:
   between, and a CRLF (in a link title, say) is never one (PR #127 re-check
   2). With no blank line before that point, nothing is shown; "Show all"
   renders it whole
-  (`downloadAttachment(…, maxBytes)` cancels the stream once it has them;
+  (`readHead` in the lazy preview cancels the stream once it has them;
   the browser may already hold one more network chunk, about 1 MB at most,
   but no more is read) and says so, with "Show all" up to 2 MB. Actions: View raw (markdown and JSON),
   Copy link, Download, Close all tabs. Hover, focus or press File information
@@ -1945,8 +1945,11 @@ the manifest has the `attachments` feature (types in `api/types.ts`:
 
 ### Isolated HTML reports
 
-`views/report.ts` loads only with `AttachmentPreview.tsx`. Do not import it
-from the task or board entry. **Check for HTML** reads a generic binary
+`views/report.ts` and `store/attachmentPreview.ts` load only with
+`AttachmentPreview.tsx`. Keep them out of the task and board entry. The
+preview passes its capped reader to `downloadAttachment`. The client
+authenticates the request and handles errors before it calls the reader.
+**Check for HTML** reads a generic binary
 attachment through the authenticated client, up to the declared size plus
 one byte. A plain text candidate uses its existing Blob. Check the MIME
 essence and exact length. Require UTF-8 without NUL, at most 262,144 bytes,

@@ -12,7 +12,8 @@ import { createEffect, createMemo, createSignal, For, on, onCleanup, onMount, Sh
 import type { Attachment } from "../api/types";
 import { imageBudgetProblem, imageInfo } from "../store/imageInfo";
 import { modalOpen } from "../search/viewSearch";
-import { formatBytes, prettyJson, previewKind, SHOW_ALL_MAX, stepAttachment, TEXT_PREVIEW_MAX, type PreviewKind } from "../store/attachments";
+import { formatBytes } from "../store/attachments";
+import { prettyJson, previewKind, SHOW_ALL_MAX, stepAttachment, TEXT_PREVIEW_MAX, type PreviewKind } from "../store/attachmentPreview";
 import { Button, IconButton } from "../ui/Button";
 import { CloseIcon, InfoIcon, LinkIcon } from "../ui/icons";
 import { Tooltip } from "../ui/Tooltip";
@@ -37,6 +38,30 @@ type Loaded =
   | { state: "report"; source: string; blocked: boolean }
   | { state: "text"; text: string; whole: boolean };
 
+/**
+ * At most the first `maxBytes` of a response body, typed like the response:
+ * reading stops, and the rest of the stream is cancelled, once that many
+ * bytes have arrived, so a preview never fetches a whole large file.
+ */
+async function readHead(response: Response, maxBytes: number): Promise<Blob> {
+  if (!response.body) throw new Error("Missing attachment stream");
+  const reader = response.body.getReader();
+  const parts: Uint8Array[] = [];
+  let read = 0;
+  try {
+    while (read < maxBytes) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      const part = value.byteLength > maxBytes - read ? value.subarray(0, maxBytes - read) : value;
+      parts.push(part);
+      read += part.byteLength;
+    }
+  } finally {
+    void reader.cancel().catch(() => undefined);
+  }
+  return new Blob(parts as BlobPart[], { type: response.headers.get("Content-Type") ?? "" });
+}
+
 /** One attachment's bytes, read for its kind; a new attachment (or "Show all") reads again. */
 function load(env: AttachmentsEnv, attachment: Attachment, kind: PreviewKind, whole: boolean, check: boolean, done: (loaded: Loaded) => void): () => void {
   const abort = new AbortController();
@@ -45,7 +70,7 @@ function load(env: AttachmentsEnv, attachment: Attachment, kind: PreviewKind, wh
   if (kind === "none" && !check) done({ state: "failed", why: "none" });
   else {
     const cap = check ? attachment.size + 1 : kind === "image" || whole ? undefined : TEXT_PREVIEW_MAX + PREVIEW_OVERREAD;
-    env.controller.downloadAttachment(attachment.id, abort.signal, cap).then(
+    env.controller.downloadAttachment(attachment.id, abort.signal, cap === undefined ? undefined : response => readHead(response, cap)).then(
       async (blob) => {
         if (!alive) return;
         const plain = essence(attachment.content_type) === "text/plain" ? await blob.text() : undefined;
