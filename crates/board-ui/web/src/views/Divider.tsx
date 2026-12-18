@@ -1,23 +1,22 @@
-import { onCleanup, onMount, type JSX } from "solid-js";
+import { createSignal, onCleanup, onMount, type JSX, type Signal } from "solid-js";
+import { readPreference, writePreference } from "../settings";
+import { navWidth, WIDTH_KEY } from "./navWidth";
 
-export function Divider(props: {
-  class: string;
-  label: string;
-  controls: string;
-  vertical: boolean;
-  leading?: boolean;
-  size: number;
-  min: number;
-  max: number;
-  setup(host: HTMLElement, cancel: () => void): void;
-  resize(value: number): void;
-  commit(value?: number): void;
-  restore(): void;
-}): JSX.Element {
+export function Divider(props: { controls: string; rail?: Signal<number> }): JSX.Element {
+  const rail = props.rail;
+  const key = rail ? WIDTH_KEY : "fleet-board.attachment-preview-width";
+  const saved = rail ? rail[0]() : readPreference(key).width;
+  let width = typeof saved === "number" && Number.isFinite(saved) && saved > 0 ? saved : undefined;
+  let height: number | undefined;
+  const [vertical, setVertical] = createSignal(true);
+  const [min, setMin] = createSignal(0);
+  const [max, setMax] = createSignal(0);
+  const [size, setSize] = createSignal(0);
   let handle!: HTMLDivElement;
+  let host: HTMLElement;
   let drag: { id: number; offset: number; start: number } | undefined;
   let frame = 0;
-  const position = (event: PointerEvent) => (props.vertical ? event.clientX : event.clientY) * (props.leading ? 1 : -1);
+  const position = (event: PointerEvent) => (vertical() ? event.clientX : event.clientY) * (rail ? 1 : -1);
   const release = (): void => {
     if (!drag) return;
     cancelAnimationFrame(frame);
@@ -28,49 +27,97 @@ export function Divider(props: {
   const cancel = (event?: PointerEvent): void => {
     if (!drag || (event && drag.id !== event.pointerId)) return;
     release();
-    props.restore();
+    resize(vertical() ? width : height);
   };
-  onMount(() => props.setup(handle.parentElement!, cancel));
-  onCleanup(release);
+  function resize(value?: number): void {
+    if (rail) {
+      const next = navWidth(value, window.innerWidth);
+      setSize(next);
+      rail[1](next);
+    } else {
+      const span = vertical() ? host.clientWidth : host.clientHeight;
+      const initial = span - 12 - Math.round(span * (vertical() ? 0.48 : 0.56));
+      const next = Math.max(min(), Math.min(max(), Math.round(value ?? initial)));
+      setSize(next);
+      host.style.setProperty("--preview-size", `${next}px`);
+    }
+  }
+  function commit(value?: number): void {
+    resize(value);
+    const next = value === undefined && !rail ? undefined : size();
+    if (vertical()) {
+      width = next;
+      writePreference(key, rail ? { widthPx: width } : { width });
+    } else height = next;
+  }
+  onMount(() => {
+    host = handle.parentElement!;
+    const measure = (): void => {
+      release();
+      if (rail) {
+        setMin(200);
+        setMax(navWidth(360, window.innerWidth));
+      } else {
+        const across = host.clientWidth >= 900;
+        setVertical(across);
+        host.dataset.split = across ? "wide" : "stack";
+        setMin(across ? 360 : Math.max(0, Math.round(host.clientHeight * 0.32) - 12));
+        setMax(across ? Math.min(960, host.clientWidth - 492) : Math.max(0, Math.round(host.clientHeight * 0.68) - 12));
+      }
+      resize(vertical() ? width : height);
+    };
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(rail ? document.documentElement : host);
+    onCleanup(() => {
+      release();
+      observer.disconnect();
+      if (rail) rail[1](width ?? 240);
+      else {
+        delete host.dataset.split;
+        host.style.removeProperty("--preview-size");
+      }
+    });
+  });
   const keyboard = (event: KeyboardEvent): void => {
-    if (event.altKey || event.ctrlKey || event.metaKey || event.isComposing || (event.shiftKey && !props.leading)) return;
-    const step = props.leading ? (event.shiftKey ? 32 : 8) : -16;
+    if (event.altKey || event.ctrlKey || event.metaKey || event.isComposing || (event.shiftKey && !rail)) return;
+    const step = rail ? (event.shiftKey ? 32 : 8) : -16;
     const action = event.key;
-    if (drag && action === "Escape" && props.leading) cancel();
+    if (drag && action === "Escape" && rail) cancel();
     else if (drag) return;
-    else if (action === (props.vertical ? "ArrowLeft" : "ArrowUp")) props.commit(props.size - step);
-    else if (action === (props.vertical ? "ArrowRight" : "ArrowDown")) props.commit(props.size + step);
-    else if (action === "Home") props.commit(props.min);
-    else if (action === "End") props.commit(props.max);
-    else if (action === "Enter") props.commit();
+    else if (action === (vertical() ? "ArrowLeft" : "ArrowUp")) commit(size() - step);
+    else if (action === (vertical() ? "ArrowRight" : "ArrowDown")) commit(size() + step);
+    else if (action === "Home") commit(min());
+    else if (action === "End") commit(max());
+    else if (action === "Enter") commit();
     else return;
     event.preventDefault();
     event.stopPropagation();
   };
   return (
-    <div ref={handle} class={props.class} tabIndex={0} role="separator" aria-label={props.label}
+    <div ref={handle} class={rail ? "nav-resize" : "preview-divider"} tabIndex={0} role="separator" aria-label={rail ? "Navigation width" : "Resize preview"}
       aria-description="Drag or use arrow keys. Home and End set the limits. Enter or double-click resets."
-      aria-controls={props.controls} aria-orientation={props.vertical ? "vertical" : "horizontal"}
-      aria-valuemin={props.min} aria-valuemax={props.max} aria-valuenow={props.size} aria-valuetext={`${props.size} pixels`}
-      onKeyDown={keyboard} onDblClick={() => props.commit()}
+      aria-controls={props.controls} aria-orientation={vertical() ? "vertical" : "horizontal"}
+      aria-valuemin={min()} aria-valuemax={max()} aria-valuenow={size()} aria-valuetext={`${size()} pixels`}
+      onKeyDown={keyboard} onDblClick={() => commit()}
       onPointerDown={(event) => {
         if (!event.isPrimary || event.button !== 0 || drag) return;
         handle.focus();
         handle.setPointerCapture(event.pointerId);
-        drag = { id: event.pointerId, start: props.size, offset: props.size - position(event) };
+        drag = { id: event.pointerId, start: size(), offset: size() - position(event) };
       }}
       onPointerMove={(event) => {
         if (drag?.id !== event.pointerId) return;
         const next = position(event) + drag.offset;
         cancelAnimationFrame(frame);
-        frame = requestAnimationFrame(() => props.resize(next));
+        frame = requestAnimationFrame(() => resize(next));
       }}
       onPointerUp={(event) => {
         if (drag?.id !== event.pointerId) return;
         const next = position(event) + drag.offset;
         if (next === drag.start) return cancel();
         release();
-        props.commit(next);
+        commit(next);
       }}
       onPointerCancel={cancel} onLostPointerCapture={cancel}
     />

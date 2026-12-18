@@ -56,7 +56,7 @@ export function Shell(props: {
   const [wide, setWide] = createSignal(desktop.matches);
   const [drawer, setDrawer] = createSignal(false);
   const [account, setAccount] = createSignal<Account>();
-  const [width, setWidth] = createSignal(navWidth(readPreference(WIDTH_KEY).widthPx, Infinity));
+  const width = createSignal(navWidth(readPreference(WIDTH_KEY).widthPx, Infinity));
   const loaded = createMemo((before: boolean) => before || drawer() || (props.wanted && wide()), false);
   const view = () => props.route.view;
   let nav!: HTMLElement;
@@ -122,7 +122,7 @@ export function Shell(props: {
       opener: () => <Show when={!wide()}><IconButton ref={(node) => { opener = node; }} label="Open navigation" shortcut="["
         icon={BoardsIcon} aria-controls="left-nav" aria-expanded={drawer()} onClick={enter} testid="nav-open" /></Show>,
     }}>
-      <div class="shell" style={{ "--nav-width": `${width()}px` }}>
+      <div class="shell" style={{ "--nav-width": `${width[0]()}px` }}>
         <div class="nav-slot" hidden={!drawer() && (!wide() || !props.wanted)} role={drawer() ? "dialog" : undefined}
           aria-modal={drawer() || undefined} aria-label={drawer() ? "Navigation" : undefined} onKeyDown={keyboard}
           onClick={(event) => {
@@ -146,7 +146,7 @@ export function Shell(props: {
             <Show when={loaded()}>
               <LeftNav client={props.client} view={props.alias ?? view()} settings={props.route.settings !== null} wide={wide()}
                 connection={account()?.connection} reconnecting={props.identity === "reconnecting"}
-                width={width()} resize={setWidth} onUnauthorized={props.onUnauthorized} />
+                width={width} onUnauthorized={props.onUnauthorized} />
             </Show>
             <Show when={props.client.agent}>
               {(agent) => <SignedIn agent={agent()} activity={account()?.activity} toggle={() => account()?.toggle()} />}

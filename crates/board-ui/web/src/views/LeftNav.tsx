@@ -1,4 +1,4 @@
-import { createEffect, createMemo, createResource, createSignal, For, on, onCleanup, Show, type JSX } from "solid-js";
+import { createEffect, createMemo, createResource, createSignal, For, on, onCleanup, Show, type JSX, type Signal } from "solid-js";
 import { isApiError, type ApiClient } from "../api/client";
 import { allowsBoardSelfJoin } from "../features";
 import { boardHash, parseRouteKey, settingsHash } from "../route";
@@ -16,34 +16,8 @@ import "../styles/left-nav.css";
 
 const SECTIONS = "board.nav.sections.v1";
 
-type ResizeProps = { width: number; resize: (width: number) => void };
-
-function ResizeHandle(props: ResizeProps): JSX.Element {
-  const [viewport, setViewport] = createSignal(window.innerWidth);
-  const clamp = (value: number) => navWidth(value, viewport());
-  let preferred = props.width;
-  const restore = () => props.resize(preferred);
-  const setup = (_host: HTMLElement, cancel: () => void): void => {
-    const measure = () => {
-      cancel();
-      setViewport(window.innerWidth);
-    };
-    window.addEventListener("resize", measure);
-    onCleanup(() => window.removeEventListener("resize", measure));
-  };
-  onCleanup(restore);
-  return (
-    <Divider class="nav-resize" label="Navigation width" controls="left-nav" leading vertical
-      min={200} max={clamp(360)} size={clamp(props.width)} setup={setup} restore={restore}
-      resize={(value) => props.resize(clamp(value))} commit={(value = 240) => {
-        preferred = clamp(value);
-        restore();
-        writePreference(WIDTH_KEY, { widthPx: preferred });
-      }} />
-  );
-}
-
-export default function LeftNav(props: ResizeProps & {
+export default function LeftNav(props: {
+  width: Signal<number>;
   client: ApiClient;
   view: string | null;
   settings: boolean;
@@ -153,7 +127,7 @@ export default function LeftNav(props: ResizeProps & {
       </div>
       <div class="nav-footer"><SettingsMenu /></div>
       <Show when={!client.agent}><SignedOut reconnecting={props.reconnecting} /></Show>
-      <Show when={props.wide}><ResizeHandle width={props.width} resize={props.resize} /></Show>
+      <Show when={props.wide}><Divider controls="left-nav" rail={props.width} /></Show>
     </>
   );
 }
