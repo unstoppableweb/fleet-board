@@ -197,7 +197,7 @@ pub fn slug_conflicts_digests_and_statuses(new: NewFixture<'_>) -> TestResult {
         let other_kind = resolve(ItemKind::Project, &by_id).await;
         expect!(other_kind, Err(StoreError::NotFound { .. }));
         let missing = store.delete_board(&ctx, first.board.id).await;
-        expect!(missing, Err(StoreError::Internal(text)) if text.contains("not yet implemented"));
+        expect!(missing, Err(StoreError::Unsupported(_)));
         Ok(())
     })
 }
@@ -862,9 +862,15 @@ pub fn member_event_filter_fails_closed(new: NewFixture<'_>) -> TestResult {
     };
     run(async {
         let plain = store.events_after(&start, &filter, 10).await;
-        expect!(plain, Err(StoreError::Unavailable(_)));
+        expect!(
+            plain,
+            Err(StoreError::Unsupported("member-scoped event reads"))
+        );
         let budgeted = store.events_after_budgeted(&start, &filter, 10).await;
-        expect!(budgeted, Err(StoreError::Unavailable(_)));
+        expect!(
+            budgeted,
+            Err(StoreError::Unsupported("member-scoped event reads"))
+        );
         Ok(())
     })
 }
@@ -1004,25 +1010,53 @@ pub fn sessions_refuse_parameter_logging(new: NewFixture<'_>) -> TestResult {
     Ok(())
 }
 
+/// The `log` records of this process, kept as text for the cases that check
+/// that no secret reaches a log.
+#[derive(Debug)]
+pub struct LogCapture(Mutex<String>);
+
+impl log::Log for LogCapture {
+    fn enabled(&self, _: &log::Metadata<'_>) -> bool {
+        true
+    }
+
+    fn log(&self, record: &log::Record<'_>) {
+        use std::fmt::Write as _;
+        if let Ok(mut text) = self.0.lock() {
+            let _ = writeln!(text, "{}", record.args());
+        }
+    }
+
+    fn flush(&self) {}
+}
+
+impl LogCapture {
+    /// Every record, one per line.
+    pub fn text(&self) -> String {
+        self.0.lock().map(|text| text.clone()).unwrap_or_default()
+    }
+}
+
+/// Installs the process-wide capture at `trace` on the first call. Other
+/// calls return the same capture. Other cases also write to it: a case checks
+/// only its own sentinels.
+pub fn capture_logs() -> Result<&'static LogCapture, String> {
+    static CAPTURE: LogCapture = LogCapture(Mutex::new(String::new()));
+    static INSTALLED: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
+    INSTALLED
+        .get_or_init(|| {
+            log::set_logger(&CAPTURE).map_err(|e| e.to_string())?;
+            log::set_max_level(log::LevelFilter::Trace);
+            Ok(())
+        })
+        .clone()
+        .map(|()| &CAPTURE)
+}
+
 /// The driver logs statements and bind values at debug level. The bind
 /// values show as hidden, so no name, digest or text reaches the log.
 pub fn driver_debug_logs_hold_no_bind_values(new: NewFixture<'_>) -> TestResult {
-    use std::fmt::Write as _;
-    struct Capture(Mutex<String>);
-    impl log::Log for Capture {
-        fn enabled(&self, _: &log::Metadata<'_>) -> bool {
-            true
-        }
-        fn log(&self, record: &log::Record<'_>) {
-            if let Ok(mut text) = self.0.lock() {
-                let _ = writeln!(text, "{}", record.args());
-            }
-        }
-        fn flush(&self) {}
-    }
-    static CAPTURE: Capture = Capture(Mutex::new(String::new()));
-    log::set_logger(&CAPTURE).map_err(|e| e.to_string())?;
-    log::set_max_level(log::LevelFilter::Debug);
+    let capture = capture_logs()?;
     let workspace = new()?;
     let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
     let proxy = Proxy::listen(&workspace, listener, Startup::Notice)?;
@@ -1036,7 +1070,7 @@ pub fn driver_debug_logs_hold_no_bind_values(new: NewFixture<'_>) -> TestResult 
         store.create_board(&ctx, new).await?;
         Ok(())
     })?;
-    let text = CAPTURE.0.lock().map_err(|e| e.to_string())?.clone();
+    let text = capture.text();
     assert!(text.contains("executing statement"), "no statement");
     assert!(text.contains("<hidden>"), "no hidden value");
     assert!(!text.contains("5c1e"), "a bind value reached the log");

@@ -111,7 +111,8 @@ mod items {
         open_child_count_races_contract, pagination_board_contract, snapshot_read_race_contract,
         stale_credential_writes_contract, unresolved_mentions_contract,
         // Comments, subscribers, history, activity and mentions.
-        activity_paging_filters_and_scope_contract, bounds_contract, client_session_contract,
+        activity_filters_refused_for_members, activity_paging_filters_and_scope_contract,
+        bounds_contract, client_session_contract,
         done_claim_reopen_contract,
         history_keyed_replay_race_contract, identity_attribution_contract,
         if_owner_handoff_race_contract, item_history_since_cursor_contract,
@@ -1178,6 +1179,7 @@ mod comments {
             scope,
             kinds: Vec::new(),
             since: None,
+            filters: board_core::ActivityFilters::default(),
         }
     }
 

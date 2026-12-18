@@ -184,6 +184,7 @@ pub async fn dependencies_contract(store: Arc<dyn Store>) -> CaseResult {
                 scope: ActivityScope::Item(dependent.id),
                 kinds: vec![ActivityKind::Deps],
                 since: None,
+                filters: board_core::ActivityFilters::default(),
             },
             PageRequest::first(),
         )
@@ -556,6 +557,7 @@ async fn cross_board_recounts(
                 scope: ActivityScope::Item(blocker.id),
                 kinds: vec![ActivityKind::Deps],
                 since: None,
+                filters: board_core::ActivityFilters::default(),
             },
             PageRequest::first(),
         )
@@ -2421,6 +2423,7 @@ pub async fn member_history_dependency_counts_contract(store: Arc<dyn Store>) ->
             scope,
             kinds: vec![ActivityKind::Deps, ActivityKind::Edits],
             since: None,
+            filters: board_core::ActivityFilters::default(),
         };
         let page = tokio::time::timeout(
             std::time::Duration::from_secs(12),
@@ -2478,7 +2481,7 @@ pub async fn member_history_dependency_counts_contract(store: Arc<dyn Store>) ->
             events.iter().any(|event| has_counts(&event.body)),
         )
     };
-    // A backend without member event scans reports the read as unavailable.
+    // A backend without member event scans reports the read as unsupported.
     scan.member = Some(member);
     let scanned = tokio::time::timeout(
         std::time::Duration::from_secs(12),
@@ -2487,7 +2490,7 @@ pub async fn member_history_dependency_counts_contract(store: Arc<dyn Store>) ->
     .await
     .map_err(|_| StoreError::Internal("member event scan timed out".into()))?;
     match scanned {
-        Err(StoreError::Unavailable(_)) => return Ok(()),
+        Err(StoreError::Unsupported(_)) => return Ok(()),
         scanned => {
             let (recount, _, counted) = counted_cards(&scanned?.events);
             assert!(

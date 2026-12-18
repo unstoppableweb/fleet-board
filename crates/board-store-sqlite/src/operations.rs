@@ -3613,6 +3613,10 @@ impl SqliteStore {
 
 #[async_trait]
 impl Store for SqliteStore {
+    fn supports_activity_filters(&self) -> bool {
+        true
+    }
+
     fn admin_grants_only(&self) -> bool {
         self.admin_grants_only.load(Ordering::Relaxed)
     }
@@ -7200,8 +7204,11 @@ impl Store for SqliteStore {
         query: board_core::ActivityQuery,
         page: PageRequest,
     ) -> Result<Page<Event>> {
-        self.read(move |conn, timeline| queries::activity(conn, timeline, query, &page, None))
-            .await
+        let scans = Arc::clone(&self.scan_continuations);
+        self.read(move |conn, timeline| {
+            queries::activity(conn, timeline, query, &page, None, &scans)
+        })
+        .await
     }
     async fn activity_for_member(
         &self,
@@ -7209,6 +7216,13 @@ impl Store for SqliteStore {
         page: PageRequest,
         member: AgentId,
     ) -> Result<Page<Event>> {
+        if query.scope == board_core::ActivityScope::AllBoards
+            || query.filters != board_core::ActivityFilters::default()
+        {
+            return Err(StoreError::Unavailable(
+                "activity filters are unavailable".into(),
+            ));
+        }
         let scans = Arc::clone(&self.scan_continuations);
         self.read_budgeted(move |conn, timeline, deadline| {
             queries::activity(
@@ -7216,7 +7230,8 @@ impl Store for SqliteStore {
                 timeline,
                 query,
                 &page,
-                Some((member, deadline, &scans)),
+                Some((member, deadline)),
+                &scans,
             )
         })
         .await

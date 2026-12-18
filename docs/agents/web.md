@@ -156,7 +156,7 @@ user-facing guards. Two growth guards follow:
 
 - **Each lazy chunk ≤ 40 KB** (`UI_CHUNK_BUDGET_KB`): every JS or CSS file
   `index.html` doesn't reference, so no one surface grows too big.
-- **Total at most 323,131 B** (about 315.6 KB) covers all JS and CSS in
+- **Total at most 326,356 B** (about 318.7 KB) covers all JS and CSS in
   `dist/`, lazy chunks included. `UI_TOTAL_BUDGET_KB` overrides it in whole
   KB. Lazy chunks are also listed on their own.
   It is only a growth alarm, not a measure of what a user loads: it counts
@@ -374,8 +374,9 @@ script and the entry stylesheet: nothing is preloaded, and the lazy chunks
 are never preloaded.
 
 The task panel loads `attachments.css` for the file list, chips and Attach button.
-Only `AttachmentPreview.tsx` imports `attachment-preview.css`. The scrim,
-dialog and viewer styles load when the first preview opens.
+Only `AttachmentPreview.tsx` imports `attachment-preview.css`. The split,
+tab bar and viewer styles load when the first file opens; the task keeps only
+the click bridge and the empty preview slot on its usual path.
 
 Figures (`scripts/build-ui.sh`, Node's zlib at level 9, main after the
 board settings gate fixes, plus the primitives kit): first
@@ -1257,8 +1258,8 @@ Discard. A session change (a switch, a 401, a heal) closes it without going
 on, and so does any navigation App carries out meanwhile (`moveTo`): a
 leave a newer move made moot is dropped, never carried out late by a
 question that loads after it. When the switch question opens over it, the
-keys are the topmost question's (`modalStack.ts`). It is portalled onto the modal layer after any open dialog (the create
-form, an attachment preview) and takes the keys first, as the switch
+keys are the topmost question's (`modalStack.ts`). It is portalled onto the modal layer after any open dialog (such as the create
+form) and takes the keys first, as the switch
 question does. This follows Linear, which asks before an unsaved comment is
 left. Closing or reloading the tab with any registered draft unsaved gets
 the browser's `beforeunload` warning (App's, for every editor and the
@@ -1831,7 +1832,9 @@ the manifest has the `attachments` feature (types in `api/types.ts`:
   task.
 - **Preview** (`AttachmentPreview.tsx`, a lazy chunk): a
   click on an attachment's name in the section or on a comment's chip
-  opens a lightbox over the panel (`attachment-preview-dialog`). The kind
+  opens a split preview beside the task (`attachment-preview`). The task
+  keeps the full list. Only files opened by the viewer or a link become tabs.
+  The task stays editable. Tab moves freely between the two panes. The kind
   is judged by the stored `content_type` and the response's, never the
   name (`previewKind`): the raster allowlist (`image/png`, `image/jpeg`,
   `image/gif`, `image/webp`) as an `<img>` from a `blob:` URL, fitted to
@@ -1883,14 +1886,23 @@ the manifest has the `attachments` feature (types in `api/types.ts`:
   (`downloadAttachment(…, maxBytes)` cancels the stream once it has them;
   the browser may already hold one more network chunk, about 1 MB at most,
   but no more is read) and says so, with "Show all" up to 2 MB. Actions: View raw (markdown and JSON),
-  Copy link, Download, Close. Keys: Esc closes the preview only and focus
-  returns to the opener; ← and → step through the group (a comment's
-  files, or the section's list); Tab stays inside. The address shows the
+  Copy link, Download, Close all tabs. Hover, focus or press File information
+  for the name, type, size, uploader, date and position among open tabs.
+  On a tab, ← and → cycle through the strip. Home and End select the first
+  and last tabs. Delete or the tab's close button closes one file. Closing
+  the selected tab selects its right neighbor, or the left one at the end.
+  Closing the last tab or pressing Esc closes the preview and returns focus
+  to the opener. Editors and overlays handle Esc first. The address shows the
   open file (`…/i/<n>/a/<att_…>`, `withAttachment`), so a copied link or a
   reload reopens it, even for an attachment beyond the loaded pages (read
   alone with `get_attachment`); following another attachment's address on
   the same item switches the preview. The object URL is revoked and the fetch aborted when
-  the preview closes or steps.
+  the preview closes or changes tabs. Switching tasks clears the tabs.
+  Drag the divider or focus it and use the arrow keys (16 px per step).
+  Home and End set the limits. Enter or a double-click resets the size.
+  The preview spans 360–960 px and leaves at least 480 px for the task.
+  Below 900 px of available width it sits under the task. Only the wide
+  width is saved locally, in `fleet-board.attachment-preview-width`.
 - **Section** (`AttachmentsSection`, below Links; `attachments-section`,
   `data-count`): every attachment of the item and its comments in upload
   order (`list_attachments`, 100 a page, "More attachments"): the name
@@ -1907,7 +1919,7 @@ the manifest has the `attachments` feature (types in `api/types.ts`:
   The panel's write rules apply: disabled and refused while a reload's read
   is pending, an answer applied only on the timeline it was sent in.
 - **Comments**: each comment shows its attachments as chips (a click
-  downloads). The comment form's Attach picks up to 20 files, shown as
+  opens a preview tab). The comment form's Attach picks up to 20 files, shown as
   removable chips; Post adds the comment first, then uploads each file with
   `X-Board-Comment`, and reports which did not attach.
 - **Reconciliation** (`store/attachments.ts`, `item.ts`): attachments never
@@ -1920,7 +1932,10 @@ the manifest has the `attachments` feature (types in `api/types.ts`:
   add (a later page may remove it). The count (`attachment_count`, the
   item's own plus its comments') applies by seq, on the card (the board's
   counter map) and in the panel. A reload empties the set and its
-  tombstones and lists again; a reset reloads the board as before.
+  tombstones and requests the first page. Open tabs keep the file name
+  and type. The preview checks each missing ID with `get_attachment`.
+  A removal event or a `not_found` response closes that tab. A failed
+  connection does not. Only current metadata enables the viewer and actions.
 - **Activity**: `attachment_added`/`_removed` read "attached report.pdf
   (to a comment)" / "removed the attachment report.pdf" with a `file-chip`
   part, in the panel feed and the board activity panel, whose Files filter

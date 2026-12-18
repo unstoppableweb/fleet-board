@@ -20,6 +20,7 @@ doctest = false
 store = [
     "dep:async-trait", "dep:board-store", "dep:bytes", "dep:log", "dep:rand",
     "dep:tokio", "dep:tokio-postgres",
+    "dep:rustls", "dep:rustls-pki-types", "dep:rustls-platform-verifier", "dep:tokio-rustls",
 ]
 # Also builds the store's cases, which the integration binary runs.
 pg-tests = ["store", "board-store/conformance"]
@@ -35,8 +36,12 @@ board-store = { workspace = true, optional = true }
 bytes = { workspace = true, optional = true }
 log = { workspace = true, optional = true }
 rand = { workspace = true, optional = true }
+rustls = { workspace = true, optional = true }
+rustls-pki-types = { workspace = true, optional = true }
+rustls-platform-verifier = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }
 tokio-postgres = { workspace = true, optional = true }
+tokio-rustls = { workspace = true, optional = true }
 
 # The live parity test opens a SQLite store with its own migrations and
 # reads its schema. Test-only: no SQLite code in the library.

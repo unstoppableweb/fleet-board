@@ -26,6 +26,7 @@ const V4_SQL: &str = include_str!("../migrations/0004_board_slug_triggers.sql");
 
 const V5_SQL: &str = include_str!("../migrations/0005_items_comments_attachments_wiki.sql");
 const V6_SQL: &str = include_str!("../migrations/0006_client_session.sql");
+const V8_SQL: &str = include_str!("../migrations/0008_events_actor.sql");
 const FAVORITES_SQL: &str = include_str!("../migrations/0007_favorites.sql");
 const FAVORITES_VERSION: i64 = 7;
 const ITEM_WAITS_SQL: &str = include_str!("../migrations/0009_item_waits.sql");
@@ -1439,6 +1440,12 @@ index key|favorites|favorites_pkey|2|pg_catalog.C|pg_catalog|text_ops
 table|favorites|r|p|false|false
 ";
 
+const V8_FACTS: &str = "\
+index|events|events_actor|btree|false|false|true|6 1|2 0||
+index key|events|events_actor|1|pg_catalog.C|pg_catalog|text_ops
+index key|events|events_actor|2||pg_catalog|int8_ops
+";
+
 const ITEM_WAITS_FACTS: &str = r"
 column|item_waits|1|wait_id|text|true||||pg_catalog.C
 column|item_waits|2|item_id|text|true||||pg_catalog.C
@@ -1502,6 +1509,7 @@ pub(crate) const SCHEMA_FACTS: &[&str] = &[
     V5_FACTS,
     V6_FACTS,
     FAVORITES_FACTS,
+    V8_FACTS,
     ITEM_WAITS_FACTS,
 ];
 
@@ -1732,6 +1740,9 @@ where
         }
         if version < FAVORITES_VERSION {
             transaction.batch_execute(&workspace_sql(FAVORITES_SQL, schema))?;
+        }
+        if version < 8 {
+            transaction.batch_execute(&workspace_sql(V8_SQL, schema))?;
         }
         transaction.batch_execute(&workspace_sql(ITEM_WAITS_SQL, schema))?;
         transaction.batch_execute("SET LOCAL search_path TO pg_catalog, pg_temp")?;
@@ -2015,7 +2026,7 @@ pub(crate) fn verify_schema(
     meta_oid: Option<u32>,
 ) -> Result<StoreId, MigrateError> {
     let waits = version == ITEM_WAITS_VERSION.to_string();
-    let favorites = waits || version == FAVORITES_VERSION.to_string();
+    let favorites = waits || matches!(version, "7" | "8");
     let (query, facts) = match version {
         "1" => (V1_CATALOG_FACTS, &SCHEMA_FACTS[..1]),
         "2" => (V2_CATALOG_FACTS, &SCHEMA_FACTS[..2]),
@@ -2023,8 +2034,9 @@ pub(crate) fn verify_schema(
         "4" => (V4_CATALOG_FACTS, &SCHEMA_FACTS[..4]),
         "5" => (V4_CATALOG_FACTS, &SCHEMA_FACTS[..5]),
         "6" => (V4_CATALOG_FACTS, &SCHEMA_FACTS[..6]),
+        "7" => (V4_CATALOG_FACTS, &SCHEMA_FACTS[..7]),
+        "8" => (V4_CATALOG_FACTS, &SCHEMA_FACTS[..8]),
         _ if waits => (V4_CATALOG_FACTS, SCHEMA_FACTS),
-        _ if favorites => (V4_CATALOG_FACTS, &SCHEMA_FACTS[..7]),
         _ => return Err(MigrateError::SchemaCorrupt),
     };
     let mut rows = transaction.query(query, &[&schema])?;
@@ -2091,7 +2103,8 @@ pub(crate) fn verify_schema(
         &[&VERSION_KEY, &meta_oid],
     )?;
     let sqlite_schema = match version {
-        _ if favorites => "47",
+        _ if waits || version == "8" => "48",
+        "7" => "47",
         "6" => "45",
         "5" => "44",
         _ => "43",

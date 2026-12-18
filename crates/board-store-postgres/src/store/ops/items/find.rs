@@ -273,7 +273,7 @@ pub(in crate::store) fn find_items(
     let recipient = query
         .search
         .waiting_on
-        .ok_or_else(|| deferred("find_items"))?;
+        .ok_or_else(|| deferred("item queries without a wait recipient"))?;
     query.validate()?;
     if let Some((board, agent)) = query.prefer_board.zip(member) {
         crate::store::ops::require_member(c, board, agent).map_err(super::read::hidden)?;

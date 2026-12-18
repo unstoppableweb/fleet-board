@@ -95,9 +95,9 @@ pub(crate) fn json_error(error: serde_json::Error) -> StoreError {
 pub(crate) fn invalid(error: impl std::fmt::Display) -> StoreError {
     StoreError::Invalid(error.to_string())
 }
-/// A method or a case that a later change of this backend adds.
-pub(crate) fn deferred(what: &str) -> StoreError {
-    StoreError::Internal(format!("{what} not yet implemented in PostgreSQL backend"))
+/// A method or a case that this backend does not serve.
+pub(crate) fn deferred(what: &'static str) -> StoreError {
+    StoreError::Unsupported(what)
 }
 pub(crate) fn integer(value: u64) -> Result<i64> {
     i64::try_from(value).map_err(invalid)
@@ -747,9 +747,7 @@ impl Mutation<'_, '_> {
 /// Rejects filters whose membership predicate this backend cannot apply.
 pub(crate) fn check_event_filter(filter: &board_store::EventFilter) -> Result<()> {
     if filter.member.is_some() {
-        return Err(StoreError::Unavailable(
-            "member-scoped event reads are unavailable in PostgreSQL".into(),
-        ));
+        return Err(deferred("member-scoped event reads"));
     }
     Ok(())
 }
@@ -806,4 +804,48 @@ pub(crate) fn event(row: &Row) -> Result<Event> {
             .map_err(json_error)?
             .ok_or_else(|| StoreError::Internal("unknown stored event".into()))?,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    /// Every label passed to `deferred` is a public name: words and spaces,
+    /// never an identifier with an underscore.
+    #[test]
+    fn deferred_labels_are_public_names() {
+        fn files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    files(&path, out);
+                } else if path.extension().is_some_and(|ext| ext == "rs") {
+                    out.push(path);
+                }
+            }
+        }
+        let mut all = Vec::new();
+        files(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+            &mut all,
+        );
+        let mut seen = 0;
+        for path in all {
+            for part in std::fs::read_to_string(&path)
+                .unwrap()
+                .split("deferred(\"")
+                .skip(1)
+            {
+                let label = part.split('"').next().unwrap();
+                seen += 1;
+                assert!(
+                    !label.is_empty()
+                        && label
+                            .chars()
+                            .all(|c| c.is_ascii_lowercase() || c == ' ' || c == '-'),
+                    "{}: label {label:?} is not a public name",
+                    path.display()
+                );
+            }
+        }
+        assert!(seen >= 52, "found {seen} labels");
+    }
 }

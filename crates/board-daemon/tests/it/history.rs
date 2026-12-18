@@ -50,6 +50,53 @@ async fn call(
 }
 
 #[tokio::test]
+async fn activity_filters_require_identity_and_bounded_lists() -> TestResult {
+    let (_directory, board, actor) = Box::pin(setup()).await?;
+    let agent = actor.as_agent().ok_or("registered agent")?.clone();
+    assert_eq!(
+        board_core::ActivityFilters::source_ref("me", None),
+        Err(board_core::event::ActivitySourceError::IdentityRequired)
+    );
+    for admin in [
+        ActorRef::LocalAdmin,
+        ActorRef::LocalAdminOnBehalfOf { agent },
+    ] {
+        for params in [
+            json!({"all_boards":true}),
+            json!({"all_boards":true,"boards":["history"]}),
+            json!({"all_boards":true,"projects":["history#1"]}),
+            json!({"all_boards":true,"source":"me"}),
+        ] {
+            let result = call(&board, &admin, json!({"method":"activity","params":params})).await;
+            assert_eq!(
+                result.err().map(|error| error.code),
+                Some(ErrorCode::Unauthorized)
+            );
+        }
+    }
+    for params in [
+        json!({"all_boards":true,"boards":[]}),
+        json!({"all_boards":true,"boards":vec!["history"; 201]}),
+        json!({"all_boards":true,"projects":[]}),
+        json!({"all_boards":true,"projects":vec!["history#1"; 51]}),
+        json!({"board":"missing","limit":501}),
+        json!({"board":"missing","boards":vec!["history"; 201]}),
+        json!({"board":"missing","projects":vec!["history#1"; 51]}),
+        json!({"all_boards":true,"source":"missing","limit":0}),
+        json!({"all_boards":true,"board":"history"}),
+        json!({"all_boards":false}),
+    ] {
+        let result = call(&board, &actor, json!({"method":"activity","params":params})).await;
+        assert_eq!(
+            result.err().map(|error| error.code),
+            Some(ErrorCode::InvalidRequest),
+            "activity validates filter bounds and scope"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn activity_validates_scope_and_project_kind_before_querying() -> TestResult {
     let (_directory, board, actor) = Box::pin(setup()).await?;
     call(

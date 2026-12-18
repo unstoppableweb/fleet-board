@@ -4,6 +4,7 @@
 mod client;
 mod db;
 mod favorites;
+mod gaps;
 mod hosted;
 mod inbox;
 mod ops;

@@ -883,7 +883,7 @@ test("captures the panel's attachments with a preview and comment chips, and the
     await target.screenshot({ path: join(output, `item-attachments${suffix}.png`), animations: "disabled" });
     // The preview: an image, then the markdown notes, then closed again.
     await section.locator('[data-testid="attachment"][data-name="dashboard-mockup.png"] [data-testid="attachment-open"]').click();
-    const preview = target.locator('[data-testid="attachment-preview-dialog"]');
+    const preview = target.locator('[data-testid="attachment-preview"]');
     await expect.poll(() => preview.locator('[data-testid="preview-image"]').evaluate((el: HTMLImageElement) => el.complete && el.naturalWidth > 0)).toBe(true);
     await target.screenshot({ path: join(output, `item-attachment-preview${suffix}.png`), animations: "disabled" });
     await target.keyboard.press("Escape");

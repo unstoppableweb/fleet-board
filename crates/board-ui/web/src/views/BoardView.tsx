@@ -1285,6 +1285,7 @@ export function BoardView(props: {
             mount={Number(key.split(" ")[1])}
             boardId={store.board()?.id ?? props.slug}
             hidden={unavailable()}
+            routeSlug={props.slug}
             slug={slug}
             kind={kind}
             rpc={props.client.rpc}

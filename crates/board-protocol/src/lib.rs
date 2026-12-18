@@ -19,7 +19,7 @@ pub use board_core;
 /// Reexports daemon discovery record types.
 pub use discovery::{DaemonInfo, ProtocolRange};
 /// Reexports structured RPC error types.
-pub use error::{ApiError, ErrorCode, MALFORMED_REQUEST, TOKEN_IN_TEXT};
+pub use error::{ApiError, ErrorCode, MALFORMED_REQUEST, STORE_UNSUPPORTED, TOKEN_IN_TEXT};
 /// Reexports the stable event envelope.
 pub use event::EventEnvelope;
 /// Reexports handshake types and feature names.

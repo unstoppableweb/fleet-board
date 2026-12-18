@@ -5591,7 +5591,7 @@ expression: listed
       "openWorldHint": false,
       "readOnlyHint": true
     },
-    "description": "A board's activity feed, grouped by kind, since a cursor or time.",
+    "description": "Read activity for one board, project, item or all readable boards. Filter by source, boards, projects, kind and time.",
     "inputSchema": {
       "additionalProperties": false,
       "description": "Parameters for `activity`.",
@@ -5603,10 +5603,28 @@ expression: listed
             "null"
           ]
         },
+        "all_boards": {
+          "description": "Select all readable boards as the scope.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "board": {
           "description": "Board whose activity is requested; exactly one scope is required.",
           "type": [
             "string",
+            "null"
+          ]
+        },
+        "boards": {
+          "description": "Restrict the scope to 1 to 200 boards.",
+          "items": {
+            "description": "A board: its id (`brd_…`) or slug.",
+            "type": "string"
+          },
+          "type": [
+            "array",
             "null"
           ]
         },
@@ -5700,6 +5718,17 @@ expression: listed
             "null"
           ]
         },
+        "projects": {
+          "description": "Match 1 to 50 projects at the time of the event.",
+          "items": {
+            "description": "An item: its id (`tsk_…` or `prj_…`), `board#number` (such as `web#42`), or `board/key`.",
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
         "since": {
           "anyOf": [
             {
@@ -5721,6 +5750,13 @@ expression: listed
             }
           ],
           "description": "Return events after this board cursor or Unix timestamp in milliseconds."
+        },
+        "source": {
+          "description": "Event author by name or ID, or `me` for the caller.",
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "type": "object"

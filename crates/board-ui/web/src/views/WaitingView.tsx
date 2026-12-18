@@ -853,6 +853,7 @@ export default function WaitingView(props: WaitingViewProps): JSX.Element {
             {(_key: string) => {
               const opened = untrack(pane);
               if (opened === null) return null;
+              const waitingSlug = untrack(props.item)?.slug;
               const id = opened.id;
               const entry = entryFor(opened.boardId);
               const order = (): string[] => walkRows().map((r) => r.card.id);
@@ -867,6 +868,7 @@ export default function WaitingView(props: WaitingViewProps): JSX.Element {
                   mount={untrack(paneGen)}
                   kind={opened.kind}
                   addressBoard={opened.boardId}
+                  waitingSlug={waitingSlug}
                   slug={() => {
                     props.waiting.tick();
                     return feed.slug(opened.boardId) ?? opened.boardId;

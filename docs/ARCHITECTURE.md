@@ -1577,6 +1577,11 @@ The manifest is how clients gate optional behaviour, as in fleet-rs:
   `task.keys`, `task.parent`, `events.sse`, `presence`) marks a change in what an
   existing method or event *does*, where a missing field cannot be told
   apart from an older daemon;
+- a daemon lists only the methods and features its store serves: it leaves
+  out `Store::gaps()` (section 6) from `methods` and `features`, and a gated method
+  answers `unsupported` with `details.reason` `store_unsupported`. For a
+  store without attachments it also leaves out the three attachment limits;
+  for a store with `comment.reactions` in its gaps, the `reactions` names list is empty;
 - `events` lists the event kinds this daemon may send;
 - `conflict_reasons` and `topics` (optional, added in orchestrator-gaps
   phase 04) list the `conflict` reasons and inbox notification topics this
@@ -1631,7 +1636,9 @@ unauthenticated local-administrator Unix socket.
   (missing, unknown, rotated or disabled token), `forbidden` 403
   (authenticated, but the access matrix does not allow it), `not_found` 404,
   `conflict` 409, `snapshot_required` 410, `rate_limited` 429 (retryable;
-  `send_message` beyond its per-sender limits), `unsupported` 501,
+  `send_message` beyond its per-sender limits), `unsupported` 501 (also an
+  operation the store never serves: `details.reason` is `store_unsupported`
+  and `retryable` is false),
   `unavailable` 503, `timeout` 504 (the client gave up waiting; the request
   outcome is unknown), `internal` 500. The one exception to the mapping is
   413 for an upload over the file cap, which keeps the code
@@ -2323,7 +2330,8 @@ One structure and one text grammar serve every list, filter bar, saved view, CLI
   data)` for the kinds the client knows. An unknown kind is skipped and its
   cursor still advances.
 - Snapshot (golden) tests pin the JSON of every request, response and event;
-  a change to a golden file is a protocol change and is reviewed as one.
+  a change to a golden file is a protocol change and is reviewed as one. The
+  error entries include `unsupported_store_unsupported`.
 
 ## 5. Events
 
@@ -3681,14 +3689,38 @@ when the claim also steals, and the previous owner remains recorded.
 refs and current owner in the event card preserve their display names.
 
 **Reads.** `item_history {item, since?, limit?, after?, newest_first?}` is oldest first, and newest first with `newest_first: true` (feature `list.newest_first`; `list_comments {item, limit?, after?, newest_first?}` takes the option too): `next` then pages to older items, `since` stays the lower bound, and a token of the other order is `invalid_request`. A newest-first token names its read, its item and its `since`, so a token that another read, item or `since` made is `invalid_request` (send the same item and `since` with each `next`); forward tokens do not name them. A newest-first read walks the same indexes in descending order: `(item_id, seq)` for the history and `(item_id, created_at, id)` for the comments. The walk is live: each page reads the rows that exist when it runs, below its token.
-`activity {board?, project?, item?, kinds?, since?, limit?, after?}` requires
-exactly one scope and returns newest first. Both return
+`activity {board?, project?, item?, all_boards?, source?, boards?, projects?, kinds?, since?, limit?, after?}`
+requires exactly one scope and returns newest first. Both reads return
 `{items: [EventEnvelope], next?, cursor}`; the cursor is the snapshot log
 head, and `after` is an opaque keyset token. Limits default to 100, maximum
 500. `since` is either a cursor string (exclusive sequence bound, validated
 against the store and event tag) or integer milliseconds (inclusive timestamp
 bound). Invalid timeline cursors require a new snapshot. Clients gate the new
 `item_history.since` behavior on feature `activity` too.
+
+**Activity filters.** A local daemon announces `activity.filters` if its
+store supports it. Hosted daemons omit this feature and return
+`unsupported` for `all_boards`, `source`, `boards` or `projects`.
+Select one `board`,
+`project`, `item` or `all_boards: true`. The last scope combines the
+feeds of current boards the caller can read. The other optional fields
+restrict any scope. Different filters must all match. Within a list,
+one match is sufficient.
+
+- `source` selects the event actor by name or ID. `me` selects the
+  caller.
+- `boards` accepts 1 to 200 board references. `projects` accepts 1 to 50
+  project references and matches the event's project or, for a move, its old project.
+  The daemon checks list sizes before it removes duplicates. An empty
+  or oversized list returns `invalid_request`.
+
+The local daemon checks page and list bounds before it resolves
+references. A continuation belongs to the viewer, timeline, scope and
+filters. A mismatch returns `snapshot_required`. Local activity reads
+have no page deadline.
+Continue with `next` as `after` until `next` is absent.
+SQLite migration `0048` and PostgreSQL migration `0008` add the
+`events_actor` index on `events(actor, seq)` for reads by source.
 
 | `kinds` group | Selected events |
 |---|---|
@@ -3707,8 +3739,10 @@ bound). Invalid timeline cursors require a new snapshot. Clients gate the new
 Omitted or empty `kinds` includes all events in the requested scope. Board
 feeds include board-level membership, role and policy changes; item and project
 feeds include their item-scoped events.
-Reads use the existing registered-agent read access; they require no board
-membership. A deleted item no longer resolves by reference, but board and
+Local reads require a registered identity but not board membership.
+Hosted reads apply the same board grants and redaction rules in each
+scope. Neither local administrator form can read activity.
+A deleted item does not resolve by reference, but board and
 project feeds retain its committed events.
 
 **Historical projects.** Migration `0008` adds `events.project_id` and
@@ -3814,6 +3848,24 @@ PostgreSQL item and board deletes are off. Before enabling them, the writer
 must record one `favorites_changed` per owner with current read access in
 the delete transaction. The cascade must remove hidden favorites without
 notifying their owners.
+
+`StoreError::Unsupported(&'static str)` is the answer of a store that never
+serves an operation: the daemon maps it to `unsupported` with
+`details.reason` `store_unsupported`. A permanent gap is `Unsupported`; a
+transient failure (writer closed, database locked, blob I/O, a dropped
+connection) is `Unavailable`. The trait defaults of the operations a backend
+may leave out return `Unsupported`. An `Unsupported` answer means the store
+changed nothing: a trait default runs nothing, and a PostgreSQL `deferred()`
+runs inside the write transaction before the commit and rolls back.
+
+`Store::gaps()` returns a `StoreGaps { methods, features }` of wire names the
+store never serves (the default is none, and SQLite has none). The daemon reads
+it at start and leaves those names out of the manifest. `dispatch` answers a gated
+method with `unsupported` before any authorization, write scope or store call.
+The daemon does not start the delivery worker for a store whose gaps list
+`inbox.delivery`. The PostgreSQL store builds its lists from one table in
+`store/gaps.rs`, and a unit test ties the table to its stubs and to the
+protocol names.
 
 `board-store` defines `#[async_trait] pub trait Store: Send + Sync +
 'static`, used as `Arc<dyn Store>`. It is **command-shaped**: one method per
@@ -4410,7 +4462,10 @@ One database file `$BOARD_HOME/board.db`.
     Tasks and projects share the `items` foreign key. The migration keeps
     all data, the store ID and both cursor sequences.
     PostgreSQL migration `0007` adds the same table and index.
-    `CURRENT_SCHEMA_VERSION = 47` (exported as
+  - `0048` adds `events_actor` on `events(actor, seq)`. Activity for one
+    actor can seek by sequence without scanning other actors' events.
+    The index adds no text columns to the token pass.
+    `CURRENT_SCHEMA_VERSION = 48` (exported as
     `board_store_sqlite::SCHEMA_VERSION`). A committed guard requires the
     migration files to be exactly `0001` through that version, so two
     branches that each add the next number cannot both land unrenumbered.
@@ -4498,6 +4553,24 @@ One database file `$BOARD_HOME/board.db`.
   ALTER TABLE comments DROP COLUMN reply_to;
   PRAGMA user_version=31;
   DROP TABLE downgrade_guard;
+  COMMIT;
+  ```
+
+  **48 → 47 downgrade (activity index).** Stop the daemon and every agent
+  that can start it. Keep the schema 47 backup. Use the file-based
+  procedure above. This step removes only the index.
+
+  ```sql
+  -- 48 → 47: drop the event actor index.
+  .bail on
+  PRAGMA ignore_check_constraints=OFF;
+  BEGIN IMMEDIATE;
+  CREATE TEMP TABLE downgrade_version_guard (
+    v INTEGER NOT NULL CONSTRAINT "this step needs user_version 48" CHECK (v=48));
+  INSERT INTO downgrade_version_guard SELECT user_version FROM pragma_user_version;
+  DROP INDEX events_actor;
+  PRAGMA user_version=47;
+  DROP TABLE downgrade_version_guard;
   COMMIT;
   ```
 
@@ -5011,7 +5084,7 @@ One database file `$BOARD_HOME/board.db`.
   daemon and run the downgrade from the current schema version.
 
   Stop the daemon and every agent that can start it, in the launchd order
-  above. To return to the schema-37 binary, run 46 → 45, 45 → 44, 44 → 43, 43 → 42, 42 → 41,
+  above. To return to the schema-37 binary, run 48 → 47, 47 → 46, 46 → 45, 45 → 44, 44 → 43, 43 → 42, 42 → 41,
   41 → 40, 40 → 39 and 39 → 38 (above), then 38 → 37. For an older
   binary, run it first, then the 37 → 36 step below, the 36 → 35 step
   (the `0036` estimate note above) and the older steps, newest first. Use
@@ -5487,6 +5560,31 @@ event `seq` allocation must be serialised so commit order equals `seq` order
 writer task), and the feed is fed by `LISTEN/NOTIFY` carrying the seq, with
 the durable log as the source of truth; `store_id` lives in a `meta` table;
 the read snapshot for `get_board_view` is a `REPEATABLE READ` transaction.
+
+The `store` feature also has the connection input (`connect.rs`).
+`Endpoint::new` takes a `postgres://` or `postgresql://` URL of at most
+4,096 bytes with no control character, the TLS mode and an optional CA file.
+It binds the parsed URL and the `Connector` of the same mode, and its
+`migrate`, `open_runtime` and `open_store` methods are the only public way
+to connect with the URL. The driver `Config` stays private: no public item
+returns it. `Endpoint` keeps no copy of the URL text; its `Debug` prints
+`<redacted>`, and it has no `Display`, `Clone`, `Serialize` or `PartialEq`.
+A URL that sets `sslmode`, `sslnegotiation`, `sslrootcert`, `sslcert`,
+`sslkey`, `channel_binding` or `target_session_attrs` is refused with a
+fixed message, also when the key is percent-encoded. A URL with a `hostaddr`
+and no `host` is refused. `verify-full` (the default) sets the driver's
+`Require` mode and refuses a Unix socket host. `disable` needs every host to
+be a loopback IP address (`127.0.0.0/8` or `::1`) or a Unix socket; a host
+name, `localhost` included, is refused. There is no `require`, `prefer` or
+`verify-ca` mode. `Connector` makes the TLS side with rustls (the aws-lc-rs
+provider is passed to the builder). It checks the certificate chain and the
+server name (the URL host) against the platform roots, or, with a CA file,
+against exactly the certificates of that file. It reports no channel
+binding: SCRAM runs without `-PLUS`. Every error type of this layer is a
+fixed-text enum with no `source` and no text from the driver, the URL, a
+path or a certificate. A failed handshake sets a class (`Untrusted`,
+`NameMismatch`, `Expired` or `Other`), which `Endpoint::last_failure`
+returns.
 
 `PgStore` (public with the `store` feature) stages the first part of
 the trait (`store/store_impl.rs` lists it). `PgStore::open` opens it, and
@@ -6054,7 +6152,7 @@ Decision record: `docs/decisions/0001-web-ui-stack.md`.
   typical task open (160 KB: the first load, the board view, the task panel,
   its lazy sections and the comment box, measured by a Playwright case in
   CI, never listed). Two more guard growth: each lazy chunk stays ≤ 40 KB,
-  and the total JS and CSS stays at or below 323,131 B (about 315.6 KB)
+  and the total JS and CSS stays at or below 326,356 B (about 318.7 KB)
   (`scripts/check-ui-budget.sh`). The total is only a growth alarm: it
   counts code no session loads at once and the overhead of splitting (the
   same code as one bundle measured 205,674 B against 230,954 B split), so it

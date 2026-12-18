@@ -1595,6 +1595,7 @@ pub async fn related_items_contract(store: Arc<dyn Store>) -> CaseResult {
                     scope: ActivityScope::Item(a.id),
                     kinds: vec![ActivityKind::Relations],
                     since: None,
+                    filters: board_core::ActivityFilters::default(),
                 },
                 PageRequest::first(),
             )

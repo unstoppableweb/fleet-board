@@ -393,6 +393,7 @@ pub async fn move_board_identity_aliases_history_contract(store: Arc<dyn Store>)
                 scope: ActivityScope::Item(original.id),
                 kinds: Vec::new(),
                 since: None,
+                filters: board_core::ActivityFilters::default(),
             },
             PageRequest::first(),
         )
@@ -921,6 +922,7 @@ pub async fn move_board_status_associations_contract(store: Arc<dyn Store>) -> C
                 scope: board_core::ActivityScope::Project(source_project_id),
                 kinds: Vec::new(),
                 since: None,
+                filters: board_core::ActivityFilters::default(),
             },
             PageRequest::first(),
         )
@@ -932,6 +934,7 @@ pub async fn move_board_status_associations_contract(store: Arc<dyn Store>) -> C
                 scope: board_core::ActivityScope::Project(target_project_id),
                 kinds: Vec::new(),
                 since: None,
+                filters: board_core::ActivityFilters::default(),
             },
             PageRequest::first(),
         )

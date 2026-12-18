@@ -730,7 +730,7 @@ test("the switch question over an open attachment preview is on top and owns Esc
   await authorize(page, state);
   await page.goto(`${boardUrl(state, board)}/i/1`);
   await page.locator('[data-testid="attachment-open"]').click();
-  const preview = page.locator('[data-testid="attachment-preview-dialog"]');
+  const preview = page.locator('[data-testid="attachment-preview"]');
   await expect(preview).toBeVisible();
 
   await page.evaluate((v) => (location.hash = `#token=${encodeURIComponent(v)}`), other.token);
@@ -746,6 +746,7 @@ test("the switch question over an open attachment preview is on top and owns Esc
   await page.keyboard.press("Escape");
   await expect(switchDialog(page)).toHaveCount(0);
   await expect(preview, "Escape answered the question, not the preview").toBeVisible();
+  await expect(preview.getByRole("tab", { selected: true })).toBeFocused();
   await expect(page.locator('[data-testid="signed-in"]')).toHaveAttribute("title", new RegExp(`Signed in as ${state.agent.name} `));
   expect(await storedIs(page, other.token)).toBe(false);
   // The next Escape closes the preview.
