@@ -24,6 +24,7 @@ use tracing_subscriber::filter::{FilterExt as _, filter_fn};
 use tracing_subscriber::layer::SubscriberExt as _;
 use tracing_subscriber::util::SubscriberInitExt as _;
 
+mod database;
 mod liveness;
 mod log_queue;
 mod startup;
@@ -131,6 +132,14 @@ enum Command {
         #[arg(long, value_name = "DB")]
         count: PathBuf,
     },
+    /// Brings a PostgreSQL workspace schema to the current version (creates
+    /// it on the first run) and prints its store id. Uses the owner role.
+    /// Starts no daemon and takes no lock: stop boardd first.
+    #[command(after_help = "The owner database URL is read only from \
+        BOARD_DATABASE_OWNER_URL or BOARD_DATABASE_OWNER_URL_FILE (a file \
+        with no group or other permission bit). The URL is not an \
+        argument.")]
+    Migrate(database::DatabaseArgs),
 }
 
 /// Names of the `FLEET_*` and `CLAUDE_*` variables that a re-executed boardd
@@ -207,8 +216,17 @@ async fn serve() -> ExitCode {
             report("boardd: usage: boardd [--home DIR] redact-tokens --count DB");
             return ExitCode::from(2);
         }
+        // A usage error of the migration names no argument: a mistaken
+        // `--database-url` argument may carry the URL.
+        Err(error) if error.use_stderr() && std::env::args_os().any(|arg| arg == "migrate") => {
+            report(database::MIGRATE_USAGE);
+            return ExitCode::from(2);
+        }
         Err(error) => error.exit(),
     };
+    if let Some(Command::Migrate(args)) = cli.command {
+        return database::run_migrate(args).await;
+    }
     if let Some(Command::RedactTokens { count }) = &cli.command {
         return match count_tokens(cli.home.as_deref(), count) {
             Ok(()) => ExitCode::SUCCESS,

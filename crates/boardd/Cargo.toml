@@ -21,6 +21,7 @@ board-blob.workspace = true
 board-protocol.workspace = true
 board-store.workspace = true
 board-store-sqlite.workspace = true
+board-store-postgres = { workspace = true, features = ["store"] }
 board-daemon.workspace = true
 board-http.workspace = true
 tokio.workspace = true
@@ -34,6 +35,8 @@ tempfile.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
 http-body-util.workspace = true
+# Makes and drops the disposable schema of the live `boardd migrate` case.
+postgres.workspace = true
 
 [lints]
 workspace = true

@@ -500,7 +500,10 @@ impl ProcessGroup {
         // Keeps the kernel from reaping the pin by itself
         // (an inherited ignored SIGCHLD). Fail closed: no pin, no spawn.
         install()?;
-        let pin = Command::new(program)
+        // The pin runs with an empty environment.
+        let mut command = Command::new(program);
+        command.env_clear();
+        let pin = command
             .process_group(0)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())

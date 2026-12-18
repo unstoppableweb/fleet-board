@@ -940,3 +940,341 @@ async fn a_token_count_refuses_a_hard_link_to_the_live_database() -> TestResult 
     );
     Ok(())
 }
+
+/// Fake database URL parts. A URL built from them names a closed loopback
+/// port; a command that uses it fails to connect.
+const SENTINEL_USER: &str = "sentinel_user_8a1c";
+const SENTINEL_PASSWORD: &str = "sentinel_pw_5d2f";
+const SENTINEL_HOST: &str = "sentinel-host-3e9b.invalid";
+const SENTINEL_DATABASE: &str = "sentinel_db_7c4a";
+
+/// A URL with every sentinel part, for a port that nothing listens on. The
+/// `hostaddr` sends the connection to the loopback address.
+fn sentinel_url(port: u16) -> String {
+    format!(
+        "postgresql://{SENTINEL_USER}:{SENTINEL_PASSWORD}@{SENTINEL_HOST}:{port}/{SENTINEL_DATABASE}?hostaddr=127.0.0.1"
+    )
+}
+
+fn closed_port() -> TestResult<u16> {
+    Ok(std::net::TcpListener::bind("127.0.0.1:0")?
+        .local_addr()?
+        .port())
+}
+
+/// `boardd` with a private home and none of the database variables.
+fn migrate_command(home: &Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_boardd"));
+    command.env("BOARD_HOME", home).env("HOME", home);
+    for name in [
+        "BOARD_DATABASE_OWNER_URL",
+        "BOARD_DATABASE_OWNER_URL_FILE",
+        "BOARD_DATABASE_SCHEMA",
+        "BOARD_DATABASE_SSLMODE",
+        "BOARD_DATABASE_CA_FILE",
+    ] {
+        command.env_remove(name);
+    }
+    command
+}
+
+/// The exit code, stdout and stderr of a finished command.
+async fn finished(mut command: Command) -> TestResult<(Option<i32>, String, String)> {
+    let output = command.output().await?;
+    Ok((
+        output.status.code(),
+        String::from_utf8(output.stdout)?,
+        String::from_utf8(output.stderr)?,
+    ))
+}
+
+/// Security boundary: a failed `migrate` prints a fixed text that holds no
+/// part of the URL (user, password, host, database) and no port, with and
+/// without `--log trace`; mode `disable` adds the one fixed warning line.
+#[tokio::test]
+async fn a_failed_migrate_prints_no_part_of_the_url() -> TestResult {
+    let home = tempfile::Builder::new()
+        .prefix("fb-migrate-fail-")
+        .tempdir_in("/tmp")?;
+    let port = closed_port()?;
+    let plain = format!(
+        "postgresql://{SENTINEL_USER}:{SENTINEL_PASSWORD}@127.0.0.1:{port}/{SENTINEL_DATABASE}"
+    );
+    for (url, mode, expected) in [
+        (
+            sentinel_url(port),
+            "verify-full",
+            "boardd: database error\n",
+        ),
+        (
+            plain,
+            "disable",
+            "boardd: warning: database TLS is off (loopback only)\nboardd: database error\n",
+        ),
+    ] {
+        for log in [&[][..], &["--log", "trace"][..]] {
+            let mut command = migrate_command(home.path());
+            command
+                .args(log)
+                .args(["migrate", "--database-schema", "workspace"])
+                .args(["--database-sslmode", mode])
+                .env("BOARD_DATABASE_OWNER_URL", &url);
+            let (code, stdout, stderr) = finished(command).await?;
+            assert_eq!(code, Some(1), "{mode}: exit code");
+            assert_eq!(stdout, "", "{mode}: stdout");
+            assert_eq!(stderr, expected, "{mode}: stderr");
+            for part in [
+                SENTINEL_USER,
+                SENTINEL_PASSWORD,
+                SENTINEL_HOST,
+                SENTINEL_DATABASE,
+                "127.0.0.1",
+                port.to_string().as_str(),
+            ] {
+                assert!(
+                    !stdout.contains(part) && !stderr.contains(part),
+                    "{mode}: output has a URL part"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Security boundary: a usage error of `migrate` prints a fixed text that
+/// holds no argument: a URL given as an argument is never printed back.
+#[tokio::test]
+async fn a_migrate_usage_error_prints_no_argument() -> TestResult {
+    let home = tempfile::Builder::new()
+        .prefix("fb-migrate-usage-")
+        .tempdir_in("/tmp")?;
+    let url = sentinel_url(closed_port()?);
+    let joined = format!("--database-url={url}");
+    for extra in [
+        vec!["--database-url", url.as_str()],
+        vec![joined.as_str()],
+        vec![url.as_str()],
+    ] {
+        let mut command = migrate_command(home.path());
+        command
+            .args(["migrate", "--database-schema", "workspace"])
+            .args(extra);
+        let (code, stdout, stderr) = finished(command).await?;
+        assert_eq!(code, Some(2));
+        assert_eq!(stdout, "");
+        assert_eq!(
+            stderr,
+            "boardd: usage: boardd migrate --database-schema NAME [--database-sslmode MODE] [--database-ca-file PATH]; database credentials come from the environment, never from arguments\n"
+        );
+    }
+    Ok(())
+}
+
+/// Security boundary: the URL file of `migrate` is opened and then checked.
+/// A group or other permission bit, a missing path, a directory, a file over
+/// 4,097 bytes, both variables and neither variable are refused with a fixed
+/// text that names the variable and never the path. A 0400 or 0600 file, also
+/// through a symbolic link, passes the check (the run then fails to connect).
+#[tokio::test]
+async fn a_migrate_url_file_must_be_private_and_small() -> TestResult {
+    use std::os::unix::fs::PermissionsExt as _;
+    let home = tempfile::Builder::new()
+        .prefix("fb-migrate-file-")
+        .tempdir_in("/tmp")?;
+    let links = tempfile::Builder::new()
+        .prefix("fb-migrate-link-")
+        .tempdir_in("/tmp")?;
+    let url = format!("{}\n", sentinel_url(closed_port()?));
+    let write = |name: &str, bytes: &[u8], mode: u32| -> TestResult<PathBuf> {
+        let path = home.path().join(name);
+        std::fs::write(&path, bytes)?;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode))?;
+        Ok(path)
+    };
+    let run = |file: Option<&Path>, value: Option<&str>| {
+        let mut command = migrate_command(home.path());
+        command.args(["migrate", "--database-schema", "workspace"]);
+        if let Some(file) = file {
+            command.env("BOARD_DATABASE_OWNER_URL_FILE", file);
+        }
+        if let Some(value) = value {
+            command.env("BOARD_DATABASE_OWNER_URL", value);
+        }
+        finished(command)
+    };
+    let name = "BOARD_DATABASE_OWNER_URL_FILE";
+    let big = vec![b'x'; 5000];
+    let refused = [
+        (
+            write("open.url", url.as_bytes(), 0o644)?,
+            "the file must not be accessible by group or others (chmod 600)",
+        ),
+        (
+            write("group.url", url.as_bytes(), 0o640)?,
+            "the file must not be accessible by group or others (chmod 600)",
+        ),
+        (
+            write("other.url", url.as_bytes(), 0o604)?,
+            "the file must not be accessible by group or others (chmod 600)",
+        ),
+        (
+            write("big.url", &big, 0o600)?,
+            "the file is longer than 4097 bytes",
+        ),
+        (home.path().join("missing.url"), "the file was not found"),
+        (home.path().to_path_buf(), "the path is not a regular file"),
+    ];
+    for (path, text) in refused {
+        let (code, stdout, stderr) = run(Some(&path), None).await?;
+        assert_eq!((code, stdout.as_str()), (Some(2), ""));
+        assert_eq!(stderr, format!("boardd: {name}: {text}\n"));
+    }
+    let (code, _, stderr) =
+        run(Some(&write("both.url", url.as_bytes(), 0o600)?), Some("x")).await?;
+    assert_eq!(code, Some(2));
+    assert_eq!(
+        stderr,
+        "boardd: BOARD_DATABASE_OWNER_URL and BOARD_DATABASE_OWNER_URL_FILE are both set; set only one\n"
+    );
+    let (code, _, stderr) = run(None, None).await?;
+    assert_eq!(code, Some(2));
+    assert_eq!(
+        stderr,
+        "boardd: the database URL is not set; set BOARD_DATABASE_OWNER_URL_FILE or BOARD_DATABASE_OWNER_URL\n"
+    );
+    for mode in [0o400, 0o600] {
+        let file = write(&format!("ok{mode:o}.url"), url.as_bytes(), mode)?;
+        let link = links.path().join(format!("link{mode:o}.url"));
+        std::os::unix::fs::symlink(&file, &link)?;
+        for path in [&file, &link] {
+            let (code, stdout, stderr) = run(Some(path), None).await?;
+            assert_eq!(code, Some(1), "mode {mode:o}: the file passes the check");
+            assert_eq!(
+                (stdout.as_str(), stderr.as_str()),
+                ("", "boardd: database error\n")
+            );
+        }
+    }
+    Ok(())
+}
+
+/// A disposable workspace on the server of `BOARD_TEST_POSTGRES_URL`: the
+/// schema and its empty lock table belong to a new login role. Dropped with
+/// the guard.
+struct LiveWorkspace {
+    admin: postgres::Client,
+    schema: String,
+    role: String,
+    url: String,
+}
+
+impl LiveWorkspace {
+    fn new(server: &str) -> TestResult<Self> {
+        let mut admin = postgres::Client::connect(server, postgres::NoTls)?;
+        let config: postgres::Config = server.parse()?;
+        let (Some(postgres::config::Host::Tcp(host)), Some(port)) =
+            (config.get_hosts().first(), config.get_ports().first())
+        else {
+            return Err("the server URL needs a TCP host and a port".into());
+        };
+        let database: String = admin
+            .query_one("SELECT pg_catalog.current_database()::text", &[])?
+            .try_get(0)?;
+        let schema = format!("fbt_boardd_{}_{}", std::process::id(), unique_nanos());
+        let role = format!("{schema}_own");
+        admin.batch_execute(&format!(
+            "CREATE ROLE {role} LOGIN NOINHERIT NOCREATEDB NOCREATEROLE; \
+             CREATE SCHEMA {schema} AUTHORIZATION {role}; \
+             SET ROLE {role}; CREATE TABLE {schema}.migration_lock (); RESET ROLE;"
+        ))?;
+        Ok(Self {
+            admin,
+            url: format!("postgresql://{role}@{host}:{port}/{database}"),
+            schema,
+            role,
+        })
+    }
+}
+
+impl Drop for LiveWorkspace {
+    fn drop(&mut self) {
+        let _ = self.admin.batch_execute(&format!(
+            "DROP SCHEMA IF EXISTS {} CASCADE; DROP ROLE IF EXISTS {}",
+            self.schema, self.role
+        ));
+    }
+}
+
+fn unique_nanos() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_nanos())
+}
+
+/// A live `boardd migrate` against a disposable PostgreSQL server (the
+/// `postgres` CI job runs it with `--ignored`; the `rust` job has no server).
+/// The owner URL comes from a 0600 file behind a symbolic link, with a line
+/// end. The first run creates the schema, the second finds it current with
+/// the same store id, and a schema that does not exist exits 4.
+#[test]
+#[ignore = "needs BOARD_TEST_POSTGRES_URL; the postgres CI job runs it"]
+fn boardd_migrate_creates_then_finds_the_schema_current() -> TestResult {
+    use std::os::unix::fs::PermissionsExt as _;
+    let server = std::env::var("BOARD_TEST_POSTGRES_URL")
+        .map_err(|_| "BOARD_TEST_POSTGRES_URL is not set")?;
+    let workspace = LiveWorkspace::new(&server)?;
+    let home = tempfile::Builder::new()
+        .prefix("fb-migrate-live-")
+        .tempdir_in("/tmp")?;
+    let file = home.path().join("owner.url");
+    std::fs::write(&file, format!("{}\n", workspace.url))?;
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600))?;
+    let link = home.path().join("owner-link.url");
+    std::os::unix::fs::symlink(&file, &link)?;
+    // The synchronous PostgreSQL client above needs no runtime around it.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let run = |schema: &str| {
+        let mut command = migrate_command(home.path());
+        command
+            .args(["migrate", "--database-schema", schema])
+            .args(["--database-sslmode", "disable"])
+            .env("BOARD_DATABASE_OWNER_URL_FILE", &link);
+        runtime.block_on(finished(command))
+    };
+    let version = board_store_postgres::CURRENT_VERSION;
+    let warning = "boardd: warning: database TLS is off (loopback only)\n";
+    let (code, first, stderr) = run(&workspace.schema)?;
+    assert_eq!((code, stderr.as_str()), (Some(0), warning));
+    let mut lines = first.lines();
+    assert_eq!(
+        lines.next(),
+        Some(format!("schema: {}", workspace.schema).as_str())
+    );
+    let store_id = lines
+        .next()
+        .and_then(|line| line.strip_prefix("store_id: dbs_"));
+    assert!(store_id.is_some_and(|id| !id.is_empty()), "store_id line");
+    assert_eq!(
+        lines.next(),
+        Some(format!("version: 0 -> {version} (created)").as_str())
+    );
+    assert_eq!(lines.next(), None);
+    let (code, second, stderr) = run(&workspace.schema)?;
+    assert_eq!((code, stderr.as_str()), (Some(0), warning));
+    assert_eq!(
+        second,
+        first.replace(
+            &format!("version: 0 -> {version} (created)"),
+            &format!("version: {version} -> {version} (already current)")
+        )
+    );
+    let (code, stdout, stderr) = run("fbt_boardd_no_such_schema")?;
+    assert_eq!((code, stdout.as_str()), (Some(4), ""));
+    assert_eq!(
+        stderr,
+        format!("{warning}boardd: the workspace schema does not exist\n")
+    );
+    Ok(())
+}

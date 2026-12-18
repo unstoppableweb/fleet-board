@@ -37,7 +37,7 @@ use tokio_postgres::tls::{
 use tokio_rustls::TlsConnector;
 
 use crate::{
-    migrate::{self, MigrateError},
+    migrate::{self, MigrateError, MigrateOutcome},
     open::{self, RuntimeOpenError},
     store::PgStore,
 };
@@ -504,7 +504,7 @@ impl Endpoint {
     /// # Errors
     ///
     /// A redacted [`MigrateError`].
-    pub fn migrate(&self, schema: &str) -> Result<(), MigrateError> {
+    pub fn migrate(&self, schema: &str) -> Result<MigrateOutcome, MigrateError> {
         migrate::migrate(&self.url.config, self.connector.clone(), schema)
     }
 

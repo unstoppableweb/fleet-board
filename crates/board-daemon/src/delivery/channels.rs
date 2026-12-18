@@ -202,8 +202,9 @@ impl ExecChannel {
         };
         let mut command = Command::new(program);
         command.env_clear();
-        // FLEET_* and CLAUDE_* never reach a child, even when named: they can
-        // hold the session credential of whoever started boardd.
+        // FLEET_*, CLAUDE_* and BOARD_DATABASE_* never reach a child, even
+        // when named: they may carry the session credential of whoever started
+        // boardd or a database URL.
         for name in ["PATH", "HOME"]
             .into_iter()
             .chain(env.iter().map(String::as_str))

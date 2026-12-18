@@ -1,9 +1,10 @@
 # PostgreSQL workspace schema
 
 This crate migrates and validates the PostgreSQL workspace schema for the
-store, and stages the first part of the PostgreSQL `Store`. It is not wired
-into `boardd` and is not ready for production use until the store wiring
-follow-up lands. It requires
+store, and stages the first part of the PostgreSQL `Store`. `boardd` uses it
+for `boardd migrate` only (see [`docs/postgres.md`](../../docs/postgres.md));
+the daemon does not start on it, and it is not ready for production use: the
+store wiring follow-up is open. It requires
 PostgreSQL 17 and a UTF8 database. Version 8 matches the ported tables of
 SQLite schema 48 and adds the hosted blob state. Upgrades preserve the store
 ID and existing rows.
@@ -54,9 +55,9 @@ workspace with another `store_id` is refused. Each refusal has its own
 does not run migrations or require access to the private lock tables.
 
 `PgStore` (public with the `store` feature) opens one writer and
-five readers as the runtime role. `boardd` does not construct it, and this
-staged backend is not ready for production use until its wiring follow-up
-lands. Every session needs the read-write primary,
+five readers as the runtime role. The `boardd` daemon does not construct
+it, and this staged backend is not ready for production use: its wiring
+follow-up is open. Every session needs the read-write primary,
 passes `open_runtime` with the same `store_id`, and uses the search path
 `pg_catalog, pg_temp`. Grant only the table write privileges the store needs,
 by name: `INSERT` only on `events`, `inbox_events` and `instruction_revisions`;
