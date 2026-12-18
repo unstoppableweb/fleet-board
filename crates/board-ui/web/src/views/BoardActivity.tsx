@@ -49,6 +49,7 @@ function ActivityEntry(p: {
     p.track();
     return id === undefined ? undefined : p.feed.item(id);
   };
+  const canRetry = () => p.board && id && !info() && p.feed.lookupFailed(id);
   const link = createMemo(() => {
     const found = info();
     if (found === undefined || found.gone) return;
@@ -75,7 +76,7 @@ function ActivityEntry(p: {
           <Show when={link()} fallback={<span class="muted">{info()?.gone ? "a deleted item" : "an item"}</span>}>
             {(target) => <a href={target().href} data-testid="activity-item">{redactText(target().label)}</a>}
           </Show>
-          <Show when={p.board && id && !info() && p.feed.lookupFailed(id)}>
+          <Show when={canRetry()}>
             <button type="button" class="tool" onClick={() => id && p.feed.resolve(id, true)}>Retry</button>
           </Show>
         </Show>
