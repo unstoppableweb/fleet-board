@@ -248,7 +248,7 @@ export function BoardActivityPanel(props: ActivityPanelProps): JSX.Element {
       return {
         ...result,
         rows: result.rows.map((row) => row.map<Part>((part) => {
-          if (part.t === "item") return { t: "text", text: "an item" };
+          if (part.t === "item") return { t: "text", text: `${part.slug ?? ""}#${part.number} ${part.title}` };
           if (part.t === "ref") return { t: "text", text: part.slug ? `${part.slug}#${part.number}` : "a board" };
           return part;
         })),
