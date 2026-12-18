@@ -29,7 +29,13 @@ test("HTML report: static content, style and tab lifetime", async ({ page }) => 
   await upload(state, { item, name: "other.txt", type: "text/plain" }, Buffer.from("Notes"));
   const details = `<html>${"<div>".repeat(140)}Details${"</div>".repeat(140)}`;
   await upload(state, { item, name: "details.html", type: "text/html" }, Buffer.from(details));
-  const table = "<table><tr><td>42</td></tr></table>";
+  const large = Buffer.from(TINY_PNG);
+  large.writeUInt32BE(20000, 16);
+  const image = (bytes: Buffer) => `data:image/png;base64,${bytes.toString("base64")}`;
+  const table = `<table><tr><td>42</td></tr></table><img src="${image(TINY_PNG)}">`;
+  for (const [name, body] of [["chart", `<img src="${image(large)}">`], ["plot", `<style>body{background:url('${image(large)}')}</style>`]] as const) {
+    await upload(state, { item, name: `${name}.html`, type: "text/html" }, Buffer.from(`<!doctype html>${body}`));
+  }
   for (const [name, body] of [["summary.html", `<html>${table}`], ["draft.html", `<html><p>Summary${table}</p>`]] as const) {
     await upload(state, { item, name, type: "text/html" }, Buffer.from(body));
   }
@@ -72,6 +78,13 @@ test("HTML report: static content, style and tab lifetime", async ({ page }) => 
   await section(page).getByTestId("attachment-open").filter({ hasText: "summary.html" }).click();
   await check.click();
   await expect(guest.locator("td")).toHaveText("42");
+  await expect(guest.locator("img")).toHaveJSProperty("naturalWidth", 1);
+  for (const name of ["chart.html", "plot.html"]) {
+    await section(page).getByTestId("attachment-open").filter({ hasText: name }).click();
+    await check.click();
+    await expect(report).toHaveAttribute("data-state", "complex");
+    await expect(report.locator("iframe, button")).toHaveCount(0);
+  }
   await section(page).getByTestId("attachment-open").filter({ hasText: "draft.html" }).click();
   await check.click();
   await expect(report.getByRole("status")).toContainText("too complex to show");

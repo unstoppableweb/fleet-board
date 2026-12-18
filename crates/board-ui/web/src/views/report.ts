@@ -1,5 +1,6 @@
 import { loadTokenTable, redactParts } from "../safeLinks";
 import { TEXT_PREVIEW_MAX } from "../store/attachments";
+import { imageBudgetProblem, imageInfo } from "../store/imageInfo";
 import { redactShown } from "./previewCut";
 
 export const reportLimit = "HTML preview needs the complete file. The limit is 256 KB.";
@@ -62,7 +63,11 @@ export function showReport(host: HTMLElement, html: string, source: boolean, sta
     if (stage === "check") {
       if (event.data === "limit") return close("limit");
       try {
-        if (event.data === "blocked" || !clean(event.data)) return close("blocked");
+        if (event.data === "blocked") return close("blocked");
+        const images = event.data.pop();
+        if (!clean(event.data)) return close("blocked");
+        if (!Array.isArray(images) || images.some(bytes => !(bytes instanceof Uint8Array))) return close("limit");
+        if (images.some(bytes => imageBudgetProblem(imageInfo(bytes)))) return close("complex");
       } catch {
         return close("failed");
       }

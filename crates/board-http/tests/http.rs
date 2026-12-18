@@ -1205,7 +1205,7 @@ async fn fixed_report_shell() -> TestResult {
         headers["content-security-policy"],
         concat!(
             "default-src 'none'; sandbox allow-scripts; frame-ancestors 'self'; ",
-            "script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; ",
+            "script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; ",
             "font-src data:; media-src data: blob:; connect-src 'none'; form-action 'none'; ",
             "frame-src 'none'; base-uri 'none'; worker-src 'none'; object-src 'none'"
         )

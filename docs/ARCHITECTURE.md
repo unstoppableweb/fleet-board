@@ -7231,8 +7231,9 @@ default is a later step.
   The guest always has an empty sandbox attribute. It cannot run scripts.
   No forms, top navigation, popups, downloads, modal dialogs or same origin.
   Deny network resources, connections, workers, base URLs and string evaluation.
-  Permit the shell script, inline styles, local data images, fonts and
-  media, and blob images and media. Do not widen the board CSP.
+  Permit the shell script, inline styles, data images, fonts and media,
+  and blob media. Check each embedded raster against the standalone image
+  limits before display. Do not widen the board CSP.
   - The board validates the shell window, opaque origin, random challenge
     and one transferred port. The shell checks the exact parent origin and
     window. Send only attachment text and approval to the shell on that
