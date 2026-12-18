@@ -619,6 +619,7 @@ export function BoardView(props: {
   const [listOrder, setListOrder] = createSignal<() => Iterable<string>>();
   const opener = itemOpener({
     root: () => root,
+    drawer: openDrawer,
     openKey: () => (props.item() === null ? null : String(props.item())),
     card: (id) => {
       const card = store.card(id);

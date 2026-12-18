@@ -865,6 +865,7 @@ function Unified(props: UnifiedViewProps & { boards: readonly BoardSummary[] }):
   });
   const opener = itemOpener({
     root: () => root,
+    drawer: drawer[0],
     openKey: () => {
       const current = open();
       return current === null ? null : `${current.entry.id} ${current.number}`;
@@ -924,7 +925,7 @@ function Unified(props: UnifiedViewProps & { boards: readonly BoardSummary[] }):
         if (meta?.layout !== "peek") return;
         queueMicrotask(() =>
           queueMicrotask(() => {
-            if (open() !== null) return;
+            if (open() !== null || drawer[0]() === "mine") return;
             const active = document.activeElement;
             const matchingActive =
               id !== undefined &&
