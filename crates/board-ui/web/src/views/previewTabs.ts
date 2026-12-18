@@ -2,6 +2,7 @@ import { batch, createEffect, createMemo, createSignal, on, onCleanup, type Acce
 import { uid } from "../ui/ids";
 import type { Attachment } from "../api/types";
 import type { AttachmentsEnv } from "./Attachments";
+import { attachmentPath } from "./attachmentName";
 
 export interface PreviewProps {
   env: AttachmentsEnv;
@@ -17,7 +18,7 @@ export interface PreviewTab {
   id: string;
   label: string;
   name: string;
-  content_type: string;
+  title: string;
   mode: Signal<boolean>;
   whole: boolean;
   top: number;
@@ -41,10 +42,12 @@ export function previewTabs(props: PreviewProps, focus: () => void) {
     return tab && live()?.find(entry => entry.id === tab.id);
   });
 
-  function add({ id, name, content_type }: Attachment): PreviewTab {
+  function add(file: Attachment): PreviewTab {
+    const { id, name } = file;
     const known = tabs().find(tab => tab.id === id);
     if (known) return known;
-    const tab = { id, name, content_type, label: uid("file"), mode: createSignal(false), whole: false, top: 0, left: 0 };
+    const title = attachmentPath(file, props.env.paths) ?? name;
+    const tab = { id, name, title, label: uid("file"), mode: createSignal(false), whole: false, top: 0, left: 0 };
     setTabs([...tabs(), tab]);
     return tab;
   }

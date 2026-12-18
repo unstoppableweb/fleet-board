@@ -14,7 +14,7 @@ import { attachmentErrorText, formatBytes, uploadSummary } from "../store/attach
 import type { ItemController, UploadFile, UploadOutcome } from "../store/itemController";
 import { PaperclipIcon } from "./Card";
 import { lazyPanel } from "./lazy";
-import { attachmentName } from "./attachmentName";
+import { attachmentName, attachmentPath } from "./attachmentName";
 import { redactText } from "../safeLinks";
 import "./panelStyles";
 import { CloseIcon } from "../ui/icons";
@@ -117,13 +117,16 @@ export function AttachmentChips(p: { env: AttachmentsEnv; comment: string }): JS
     <Show when={list().length > 0}>
       <div class="attachment-chips" data-testid="comment-attachments">
         <For each={list()}>
-          {(a) => (
-            <button type="button" class="file-chip attachment-chip" data-testid="attachment-chip" data-id={a.id} title={redactText(`Open ${a.name} (${formatBytes(a.size)})`)} onClick={(event) => p.env.preview(a, event.currentTarget)}>
-              <PaperclipIcon />
-              <span class="file-chip-name">{redactText(a.name)}</span>
-              <span class="muted">{formatBytes(a.size)}</span>
-            </button>
-          )}
+          {(a) => {
+            const path = attachmentPath(a, p.env.paths) ?? a.name;
+            return (
+              <button type="button" class="file-chip attachment-chip" data-testid="attachment-chip" data-id={a.id} title={redactText(`Open ${path} (${formatBytes(a.size)})`)} onClick={(event) => p.env.preview(a, event.currentTarget)}>
+                <PaperclipIcon />
+                <span class="file-chip-name">{redactText(path)}</span>
+                <span class="muted">{formatBytes(a.size)}</span>
+              </button>
+            );
+          }}
         </For>
       </div>
     </Show>

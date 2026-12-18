@@ -5,7 +5,7 @@ export function attachmentPath(file: Attachment, paths?: boolean): string | unde
   if (paths && typeof file.path === "string" && file.path.includes("/")) return file.path;
 }
 
-export function attachmentName(path: string): string {
-  const name = redactText(redactText(path).split("/").at(-1) ?? "");
-  return !name || /[\\\p{Cc}\p{Bidi_Control}]|[. ]$/u.test(name) ? "attachment" : name;
+export function attachmentName(leaf: string): string {
+  const name = redactText(leaf);
+  return !name || /[/\\\p{Cc}\p{Bidi_Control}]|[. ]$/u.test(name) ? "attachment" : name;
 }

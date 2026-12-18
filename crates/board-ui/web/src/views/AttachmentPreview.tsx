@@ -305,7 +305,7 @@ export default function AttachmentPreview(props: PreviewProps): JSX.Element {
     const description = createMemo(() => {
       const list = tabs();
       const position = list.length > 1 ? ` · ${list.indexOf(tab) + 1} of ${list.length}` : "";
-      return redactText(`${attachment.name} · ${attachment.content_type} · ${formatBytes(attachment.size)} · @${attachment.uploader.name} · ${new Date(attachment.created_at).toLocaleDateString()}${position}`);
+      return redactText(`${tab.title} · ${attachment.content_type} · ${formatBytes(attachment.size)} · @${attachment.uploader.name} · ${new Date(attachment.created_at).toLocaleDateString()}${position}`);
     });
     let timer: number | undefined;
     let disposed = false;
@@ -354,12 +354,12 @@ export default function AttachmentPreview(props: PreviewProps): JSX.Element {
           <div class="preview-tabs" ref={strip} role="tablist" aria-label="Open attachments" onScroll={edges} on:wheel={wheel}>
             <For each={tabs()}>{tab => {
               const current = () => selected() === tab;
-              const name = createMemo(() => props.blocked() ? "Attachment" : redactText(tab.name));
-              const close = () => `Close ${name()}`;
+              const title = createMemo(() => props.blocked() ? "Attachment" : redactText(tab.title));
+              const close = () => `Close ${title()}`;
               return (
                 <div class="preview-tab" role="presentation">
                   <button type="button" role="tab" id={tab.label} aria-controls={body} aria-selected={current()} tabIndex={current() ? 0 : -1}
-                    title={name()} aria-label={name()} onKeyDown={event => keys(event, tab)} onClick={() => select(tab)}>{attachmentName(name())}</button>
+                    title={title()} aria-label={title()} onKeyDown={event => keys(event, tab)} onClick={() => select(tab)}>{props.blocked() ? "Attachment" : attachmentName(tab.name)}</button>
                   <Tooltip label={close()}>
                     <button type="button" class="ui-button ui-icon-button" data-variant="ghost" data-size="sm" aria-label={close()}
                       tabIndex={current() ? 0 : -1} onClick={() => remove(tab)}><CloseIcon /></button>

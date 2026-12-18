@@ -145,7 +145,7 @@ export default function AttachmentTree(props: TreeProps): JSX.Element {
             if (query()) setCollapsed(paths);
             else setManual(paths);
           }}>
-            <ChevronRightIcon />{attachmentName(node)}
+            <ChevronRightIcon />{attachmentName(redactText(node).split("/").at(-1) ?? "")}
           </button>
           <Show when={expanded()}><ul class="attachments" role="group">{branch(node)}</ul></Show>
         </li>

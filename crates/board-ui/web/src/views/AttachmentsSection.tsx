@@ -16,7 +16,7 @@ import { redactText } from "../safeLinks";
 import { Button } from "../ui/Button";
 import "./panelStyles";
 import { CloseIcon } from "../ui/icons";
-import { attachmentName, attachmentPath } from "./attachmentName";
+import { attachmentPath } from "./attachmentName";
 import { lazyPanel } from "./lazy";
 
 const AttachmentTree = lazyPanel(() => import("./files/AttachmentTree").then(module => module.default), "the attachment list");
@@ -33,7 +33,7 @@ function AttachmentRow(p: { env: AttachmentsEnv; attachment: Attachment; frozen:
     <div class="attachment" data-testid="attachment" data-id={a.id} data-name={redactText(a.name)} data-type={redactText(a.content_type)} data-comment={a.comment_id}>
       <div class="attachment-line">
         <button type="button" class="link-button attachment-name" data-testid="attachment-open" title={redactText(`Open ${a.name}`)} onClick={(event) => p.env.preview(a, event.currentTarget)}>
-          {attachmentName(a.name)}
+          {redactText(a.name)}
         </button>
         <span class="attachment-size" data-testid="attachment-size">
           {formatBytes(a.size)}
