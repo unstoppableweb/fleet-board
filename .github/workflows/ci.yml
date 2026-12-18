@@ -147,6 +147,51 @@ jobs:
         with:
           cache-on-failure: true
       - run: cargo clippy --locked -p board-store-postgres --all-targets --features pg-tests
+      - run: cargo test --locked -p board-store-postgres --features pg-tests --lib
+      # A second server with TLS for the connector's cases. Two certificate
+      # authorities and a server certificate for 127.0.0.1 and localhost are
+      # made here with openssl in the runner's temporary folder; no
+      # certificate or key is in the repository. The container uses the
+      # service container's image (the same digest), trust authentication on
+      # loopback, port 5433 inside and outside (the log step below, which
+      # filters on port 5432, finds only the service container). The key is
+      # mode 0600 and owned by uid 999, the image's postgres user.
+      - name: Start a PostgreSQL server with TLS
+        run: |
+          set -euo pipefail
+          id=$(docker ps --filter "publish=5432" --format '{{.ID}}' | head -n 1)
+          test -n "$id" || { echo "postgres service container not found"; exit 1; }
+          image=$(docker inspect --format '{{.Config.Image}}' "$id")
+          dir="$RUNNER_TEMP/postgres-tls"
+          mkdir -p "$dir"
+          cd "$dir"
+          openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj "/CN=fleet-board test CA" \
+            -keyout ca.key -out ca.pem
+          openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj "/CN=fleet-board other CA" \
+            -keyout other.key -out other-ca.pem
+          openssl req -newkey rsa:2048 -nodes -subj "/CN=fleet-board test server" \
+            -keyout server.key -out server.csr
+          printf 'subjectAltName=DNS:localhost,IP:127.0.0.1\nbasicConstraints=CA:FALSE\n' > server.ext
+          openssl x509 -req -in server.csr -CA ca.pem -CAkey ca.key -CAcreateserial -days 2 \
+            -extfile server.ext -out server.pem
+          chmod 600 server.key
+          chmod 644 server.pem ca.pem other-ca.pem
+          sudo chown 999:999 server.key server.pem
+          docker run -d --name postgres-tls -e POSTGRES_HOST_AUTH_METHOD=trust \
+            -p 127.0.0.1:5433:5433 \
+            -v "$dir/server.pem:/tls/server.pem:ro" -v "$dir/server.key:/tls/server.key:ro" \
+            "$image" -c port=5433 -c ssl=on \
+            -c ssl_cert_file=/tls/server.pem -c ssl_key_file=/tls/server.key
+          for _ in $(seq 1 30); do
+            docker exec postgres-tls pg_isready -h 127.0.0.1 -p 5433 -U postgres -d postgres && break
+            sleep 2
+          done
+          docker exec postgres-tls pg_isready -h 127.0.0.1 -p 5433 -U postgres -d postgres
+          {
+            echo "BOARD_TEST_POSTGRES_TLS_URL=postgresql://postgres@127.0.0.1:5433/postgres"
+            echo "BOARD_TEST_POSTGRES_CA_FILE=$dir/ca.pem"
+            echo "BOARD_TEST_POSTGRES_WRONG_CA_FILE=$dir/other-ca.pem"
+          } >> "$GITHUB_ENV"
       - run: cargo test --locked -p board-store-postgres --features pg-tests --test it
       # The server log of the service: a runtime-role session logged a
       # marker (so runtime statements are logged) and the store sent
@@ -161,6 +206,12 @@ jobs:
           if grep -qi '7e7e7e7e7e7e' "$RUNNER_TEMP/postgres.log"; then
             echo "a sentinel value reached the server log"; exit 1
           fi
+      # On a failure, the last 50 lines of the TLS container's log. The
+      # container uses trust authentication and no client sends a secret: the
+      # log has none.
+      - name: TLS server log (last 50 lines)
+        if: failure()
+        run: docker logs --tail 50 postgres-tls 2>&1 || true
 
   web:
     needs: changes

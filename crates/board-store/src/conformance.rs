@@ -81,6 +81,8 @@ pub use item_redaction::{
     item_delete_former_canonical_contract, item_delete_purged_summary_contract,
     item_delete_quote_contract, item_delete_quote_subject_contract, item_delete_redaction_contract,
 };
+mod favorites;
+pub use favorites::favorites_contract;
 mod inbox;
 pub use inbox::{
     comment_threads_contract, inbox_board_access_contract, inbox_board_access_local_contract,
@@ -100,10 +102,11 @@ pub use inbox::{
 };
 mod history;
 pub use history::{
-    activity_paging_filters_and_scope_contract, description_revisions_contract,
-    history_keyed_replay_race_contract, item_change_values_contract,
-    item_history_since_cursor_contract, optional_history_fields_compatibility_contract,
-    owner_and_subscriber_history_contract, project_activity_history_contract,
+    activity_filters_refused_for_members, activity_paging_filters_and_scope_contract,
+    description_revisions_contract, history_keyed_replay_race_contract,
+    item_change_values_contract, item_history_since_cursor_contract,
+    optional_history_fields_compatibility_contract, owner_and_subscriber_history_contract,
+    project_activity_history_contract,
 };
 mod due;
 pub use due::{due_move_board_contract, due_write_contract};
@@ -168,9 +171,9 @@ pub use races::{
 mod move_board;
 pub use move_board::{
     move_board_dependencies_and_quota_contract, move_board_duplicate_cards_contract,
-    move_board_identity_aliases_history_contract, move_board_member_limit_contract,
-    move_board_people_notifications_contract, move_board_permissions_contract,
-    move_board_status_associations_contract,
+    move_board_hosted_enrollment_contract, move_board_identity_aliases_history_contract,
+    move_board_member_limit_contract, move_board_people_notifications_contract,
+    move_board_permissions_contract, move_board_status_associations_contract,
 };
 mod pull_requests;
 pub use pull_requests::{
@@ -2775,7 +2778,7 @@ pub async fn hosted_event_scan_continuation_contract(store: Arc<dyn Store>) -> C
     };
     let initial = store.head().await?;
     match store.events_after_page(&initial, &filter, 1).await {
-        Err(StoreError::Unavailable(_)) => return Ok(()),
+        Err(StoreError::Unsupported(_)) => return Ok(()),
         result => assert_eq!(result?.events, [] as [Arc<board_core::Event>; 0]),
     }
     let admin = WriteCtx {
@@ -3201,6 +3204,7 @@ where
     F: Fn() -> Fut,
     Fut: Future<Output = Arc<dyn Store>>,
 {
+    favorites_contract(factory().await).await?;
     attachment_crud_contract(factory().await).await?;
     attachment_key_contract(factory().await).await?;
     attachment_permissions_contract(factory().await).await?;
@@ -3221,6 +3225,7 @@ where
     move_board_people_notifications_contract(factory().await).await?;
     move_board_permissions_contract(factory().await).await?;
     move_board_member_limit_contract(factory().await).await?;
+    move_board_hosted_enrollment_contract(factory().await).await?;
     atomic_key_replay_contract(factory().await).await?;
     status_category_completion_contract(factory().await).await?;
     label_membership_counter_races_contract(factory().await).await?;
@@ -3304,6 +3309,7 @@ where
     heartbeat_steal_race_contract(factory().await).await?;
     item_change_values_contract(factory().await).await?;
     owner_and_subscriber_history_contract(factory().await).await?;
+    activity_filters_refused_for_members(factory().await).await?;
     activity_paging_filters_and_scope_contract(factory().await).await?;
     project_activity_history_contract(factory().await).await?;
     item_history_since_cursor_contract(factory().await).await?;
@@ -3396,6 +3402,12 @@ macro_rules! conformance_tests {
 macro_rules! __conformance_tests {
     ($factory:expr, $pattern:pat, $store:ident) => {
         mod board_store_conformance {
+            #[tokio::test(flavor = "multi_thread")]
+            async fn favorites_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::favorites_contract($store).await
+            }
             #[tokio::test(flavor = "multi_thread")]
             async fn attachment_crud_contract() -> Result<(), $crate::StoreError> {
                 let factory = $factory;
@@ -4641,6 +4653,14 @@ macro_rules! __conformance_tests {
             }
 
             #[tokio::test(flavor = "multi_thread")]
+            async fn activity_filters_refused_for_members() -> Result<(), $crate::StoreError>
+            {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::activity_filters_refused_for_members($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
             async fn activity_paging_filters_and_scope_contract() -> Result<(), $crate::StoreError>
             {
                 let factory = $factory;
@@ -4888,6 +4908,13 @@ macro_rules! __conformance_tests {
                 let factory = $factory;
                 let $pattern = factory().await;
                 $crate::conformance::move_board_member_limit_contract($store).await
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn move_board_hosted_enrollment_contract() -> Result<(), $crate::StoreError> {
+                let factory = $factory;
+                let $pattern = factory().await;
+                $crate::conformance::move_board_hosted_enrollment_contract($store).await
             }
 
             #[tokio::test(flavor = "multi_thread")]

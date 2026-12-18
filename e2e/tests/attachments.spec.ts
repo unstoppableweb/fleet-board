@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { type Page } from "@playwright/test";
 import { test, expect } from "../backstop";
-import { authorize, boardUrl, createBoard, createTask, joinBoard, newAgent, openFeedGroups, readState, TINY_PNG, upload } from "../helpers";
+import { authorize, boardUrl, createBoard, createTask, joinBoard, newAgent, openFeedGroups, readState, rpc, TINY_PNG, upload } from "../helpers";
 
 // File attachments in the item panel (phase 13): upload through the panel,
 // list and card count, the preview (an image from a `blob:` URL), a download with
@@ -42,8 +42,8 @@ test("uploads, previews, downloads and removes attachments, live across actors",
   // Preview: rasters only, from a blob: URL of an authenticated fetch.
   const opener = rows.nth(0).locator('[data-testid="attachment-open"]');
   await opener.click();
-  const dialog = page.locator('[data-testid="attachment-preview-dialog"]');
-  await expect(dialog.locator('[data-testid="preview-title"]')).toHaveText("pixel.png");
+  const dialog = page.locator('[data-testid="attachment-preview"]');
+  await expect(dialog.getByRole("tab", { selected: true })).toHaveText("pixel.png");
   const img = dialog.locator('[data-testid="preview-image"]');
   await expect(img).toHaveAttribute("src", /^blob:/);
   await expect.poll(() => img.evaluate((el: HTMLImageElement) => el.complete && el.naturalWidth)).toBe(1);
@@ -83,13 +83,13 @@ test("uploads, previews, downloads and removes attachments, live across actors",
   expect(errors).toEqual([]);
 });
 
-test("the preview renders markdown, JSON and text, steps with the arrows, caps large files and reopens from a copied link", async ({ page }) => {
+test("the preview renders files in tabs, caps large files and reopens from a copied link", async ({ page }) => {
   const state = readState();
   const board = await createBoard(state, "previews");
   await createTask(state, board, "Read the plans");
   const ref = `${board}#1`;
   const plan = "# Test plan\n\n| Case | Result |\n| :--- | ---: |\n| A1 | **pass** |\n\n```\nboard attach get att_1\n```\n";
-  await upload(state, { item: ref, name: "plan.md", type: "text/markdown" }, Buffer.from(plan));
+  const markdown = await upload(state, { item: ref, name: "plan.md", type: "text/markdown" }, Buffer.from(plan));
   await upload(state, { item: ref, name: "data.json", type: "application/json" }, Buffer.from('{"a":1,"b":[1,2]}'));
   const notes = await upload(state, { item: ref, name: "notes.txt", type: "text/plain" }, Buffer.from("line one\nline two\n"));
   await upload(state, { item: ref, name: "long.log", type: "text/x-log" }, Buffer.from("x".repeat(300 * 1024)));
@@ -101,12 +101,14 @@ test("the preview renders markdown, JSON and text, steps with the arrows, caps l
   await expect(panel(page)).toHaveAttribute("data-loaded", "true", { timeout: 15_000 });
   const rows = section(page).locator('[data-testid="attachment"]');
   await expect(rows).toHaveCount(6);
-  const dialog = page.locator('[data-testid="attachment-preview-dialog"]');
-  const title = dialog.locator('[data-testid="preview-title"]');
+  const dialog = page.locator('[data-testid="attachment-preview"]');
+  const title = dialog.getByRole("tab", { selected: true });
 
   // Markdown: headings, a table with aligned columns, a code block with Copy.
   await rows.nth(0).locator('[data-testid="attachment-open"]').click();
   await expect(title).toHaveText("plan.md");
+  await expect(title).toBeFocused();
+  await expect(dialog.getByRole("tab")).toHaveCount(1);
   const md = dialog.locator('[data-testid="preview-markdown"]');
   await expect(md.locator("th")).toHaveText(["Case", "Result"]);
   await expect(md.locator("td").nth(1)).toHaveAttribute("data-align", "right");
@@ -116,16 +118,27 @@ test("the preview renders markdown, JSON and text, steps with the arrows, caps l
   await dialog.locator('[data-testid="preview-raw"]').click();
   await expect(dialog.locator('[data-testid="preview-text"]')).toContainText("| Case | Result |");
 
-  // → steps through the section's files: JSON pretty-printed, text in monospace.
-  await page.keyboard.press("ArrowRight");
+  // Each click opens one tab. The attachment list remains on the task.
+  await rows.nth(1).locator('[data-testid="attachment-open"]').click();
   await expect(title).toHaveText("data.json");
   await expect(dialog.locator('[data-testid="preview-text"]')).toHaveText('{\n  "a": 1,\n  "b": [\n    1,\n    2\n  ]\n}');
-  await page.keyboard.press("ArrowRight");
+  await rows.nth(2).locator('[data-testid="attachment-open"]').click();
   await expect(title).toHaveText("notes.txt");
   await expect(dialog.locator('[data-testid="preview-text"]')).toHaveText("line one\nline two\n");
+  await expect(dialog.getByRole("tab")).toHaveCount(3);
+  await expect(rows).toHaveCount(6);
+  await rows.nth(0).locator('[data-testid="attachment-open"]').click();
+  await expect(dialog.getByRole("tab")).toHaveCount(3);
+  await expect(title).toHaveText("plan.md");
+  await title.press("ArrowRight");
+  await expect(title).toHaveText("data.json");
+  await title.press("Delete");
+  await expect(title).toHaveText("notes.txt");
+  await expect(title).toBeFocused();
+  await expect(dialog.getByRole("tab")).toHaveCount(2);
 
   // A long file shows its first 256 KB, then all of it on request.
-  await page.keyboard.press("ArrowRight");
+  await rows.nth(3).locator('[data-testid="attachment-open"]').click();
   await expect(title).toHaveText("long.log");
   await expect(dialog.locator('[data-testid="preview-cut"]')).toContainText("Showing the first 256 KB of 300 KB");
   const text = dialog.locator('[data-testid="preview-text"]');
@@ -133,39 +146,80 @@ test("the preview renders markdown, JSON and text, steps with the arrows, caps l
   await dialog.locator('[data-testid="preview-show-all"]').click();
   await expect.poll(() => text.evaluate((el) => el.textContent?.length ?? 0)).toBe(300 * 1024);
   await expect(dialog.locator('[data-testid="preview-cut"]')).toHaveCount(0);
-  // The body is a named region in the focus trap: Tab reaches it and PageDown scrolls it.
+  // The body is a named tabpanel: Tab reaches it and PageDown scrolls it.
   const body = dialog.locator('[data-testid="preview-body"]');
-  await expect(body).toHaveAttribute("role", "region");
-  await expect(body).toHaveAttribute("aria-label", "Contents of long.log");
+  await expect(body).toHaveAttribute("role", "tabpanel");
+  await expect(body).toHaveAccessibleName("long.log");
   await dialog.locator('[data-testid="preview-close"]').focus();
   await page.keyboard.press("Tab");
   await expect(body).toBeFocused();
   expect(await body.evaluate((el) => el.scrollTop)).toBe(0);
   await page.keyboard.press("PageDown");
   await expect.poll(() => body.evaluate((el) => el.scrollTop)).toBeGreaterThan(0);
-  // Tab from the last stop wraps to the first control, never out of the dialog.
-  await page.keyboard.press("Tab");
-  await expect(dialog.locator('[data-testid="preview-prev"]')).toBeFocused();
+  const divider = panel(page).getByRole("separator", { name: "Resize preview" });
+  await divider.focus();
+  await page.keyboard.press("Shift+Tab");
+  await expect.poll(() => panel(page).locator(".item-content :focus").count()).toBe(1);
 
   // An empty file previews as empty; a binary offers its download; ← steps back.
-  await page.keyboard.press("ArrowRight");
+  await rows.nth(4).locator('[data-testid="attachment-open"]').click();
   await expect(title).toHaveText("empty.txt");
   await expect(dialog.locator('[data-testid="preview-text"]')).toHaveText("");
-  await page.keyboard.press("ArrowRight");
+  await rows.nth(5).locator('[data-testid="attachment-open"]').click();
   await expect(title).toHaveText("blob.bin");
   await expect(dialog.locator('[data-testid="preview-unavailable"]')).toContainText("no preview for application/octet-stream");
   await expect(dialog.locator('[data-testid="preview-download-fallback"]')).toBeVisible();
-  await page.keyboard.press("ArrowLeft");
+  await title.press("ArrowLeft");
   await expect(title).toHaveText("empty.txt");
 
   // The address names the open file, so a copied link (or a reload) reopens it.
   await expect.poll(() => page.evaluate(() => location.hash)).toMatch(/\/i\/1\/a\/att_[0-9A-Za-z]+$/);
   await page.reload();
-  await expect(page.locator('[data-testid="attachment-preview-dialog"] [data-testid="preview-title"]')).toHaveText("empty.txt", { timeout: 15_000 });
+  await expect(title).toHaveText("empty.txt", { timeout: 15_000 });
+  await expect(dialog.getByRole("tab")).toHaveCount(1);
   // Following another file's address on the same item switches the preview.
   await page.evaluate((id) => (location.hash = location.hash.replace(/\/a\/att_[0-9A-Za-z]+$/, `/a/${id}`)), notes.attachment.id as string);
   await expect(title).toHaveText("notes.txt");
   await page.keyboard.press("Escape");
   await expect(dialog).toHaveCount(0);
   await expect.poll(() => page.evaluate(() => location.hash)).toMatch(/\/i\/1$/);
+
+  const asker = await newAgent(state, "reader");
+  await joinBoard(state, board, asker);
+  await rpc(state, "set_waiting", { item: ref, agent: state.agent.name, question: "Ready to ship?" }, asker);
+  const waiting = `${state.httpUrl}/#/waiting/b/${board}/i/1`;
+  await page.goto(`${waiting}/a/${notes.attachment.id}`);
+  await expect(title).toHaveText("notes.txt");
+  await section(page).getByRole("button", { name: "plan.md", exact: true }).click();
+  await expect(title).toHaveText("plan.md");
+  await expect(page).toHaveURL(`${waiting}/a/${markdown.attachment.id}`);
+  await title.press("Escape");
+  await expect(page).toHaveURL(waiting);
+
+  const saved = `${boardUrl(state, board)}/i/1/a/`;
+  let failLookup = true;
+  await page.route("**/api/v1/rpc", (route) => {
+    const request = route.request().postDataJSON();
+    if (request.method === "list_attachments") {
+      request.params.limit = 1;
+      return route.continue({ postData: JSON.stringify(request) });
+    }
+    if (failLookup && request.method === "get_attachment" && request.params.attachment === notes.attachment.id) {
+      failLookup = false;
+      return route.abort();
+    }
+    return route.fallback();
+  });
+  await page.goto(saved + notes.attachment.id);
+  await expect(dialog).toContainText("Could not load the preview.");
+  await expect(page).toHaveURL(saved + notes.attachment.id);
+  await dialog.getByRole("button", { name: "Retry" }).click();
+  await expect(title).toHaveText("notes.txt");
+  await expect(page).toHaveURL(saved + notes.attachment.id);
+  const slug = `${board}-renamed`;
+  await rpc(state, "update_board", { board, slug });
+  await expect(page).toHaveURL(`${boardUrl(state, slug)}/i/1/a/${notes.attachment.id}`);
+  await page.goto(saved + markdown.attachment.id);
+  await expect(title).toHaveText("plan.md");
+  await expect(dialog.getByRole("tab")).toHaveCount(2);
 });

@@ -16,26 +16,32 @@ doctest = false
 # PostgreSQL server. Only the `postgres` CI job enables it, so
 # `cargo test --workspace` needs no server.
 [features]
-# Also builds the crate-private `PgStore` (part of the `Store` so far) and
-# its cases, which the integration binary runs.
-pg-tests = [
+# Builds the public `PgStore` (the first part of the `Store`).
+store = [
     "dep:async-trait", "dep:board-store", "dep:bytes", "dep:log", "dep:rand", "dep:serde",
     "dep:serde_json", "dep:tokio", "dep:tokio-postgres",
+    "dep:rustls", "dep:rustls-pki-types", "dep:rustls-platform-verifier", "dep:tokio-rustls",
 ]
+# Also builds the store's cases, which the integration binary runs.
+pg-tests = ["store", "board-store/conformance"]
 
 [dependencies]
 board-core.workspace = true
 postgres.workspace = true
-# The crate-private store and its cases (`pg-tests` only).
+# The store (`store` feature) and its cases (`pg-tests` only).
 async-trait = { workspace = true, optional = true }
-board-store = { workspace = true, optional = true, features = ["conformance"] }
+board-store = { workspace = true, optional = true }
 bytes = { workspace = true, optional = true }
 log = { workspace = true, optional = true }
 rand = { workspace = true, optional = true }
+rustls = { workspace = true, optional = true }
+rustls-pki-types = { workspace = true, optional = true }
+rustls-platform-verifier = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }
 tokio-postgres = { workspace = true, optional = true }
+tokio-rustls = { workspace = true, optional = true }
 
 # The live parity test opens a SQLite store with its own migrations and
 # reads its schema. Test-only: no SQLite code in the library.

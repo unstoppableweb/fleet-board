@@ -1676,6 +1676,7 @@ fn apply_dependency_repoints(
                 dependent.into(),
                 duplicate_board.id,
             )?);
+        m.remember_blocker_boards(dependent)?;
         m.conn
             .execute(
                 "DELETE FROM task_deps WHERE task=? AND depends_on=?",
@@ -3046,6 +3047,9 @@ fn move_item_board(
         joined.push(reference);
     }
 
+    if let ItemId::Task(task) = id {
+        m.remember_dependent_boards(task)?;
+    }
     let new_number: u64 = m
         .conn
         .query_row(
@@ -3609,12 +3613,38 @@ impl SqliteStore {
 
 #[async_trait]
 impl Store for SqliteStore {
+    fn supports_activity_filters(&self) -> bool {
+        true
+    }
+
     fn admin_grants_only(&self) -> bool {
         self.admin_grants_only.load(Ordering::Relaxed)
     }
 
     fn supports_resolve_items(&self) -> bool {
         true
+    }
+
+    fn supports_favorites(&self) -> bool {
+        true
+    }
+
+    async fn favorite(&self, ctx: &WriteCtx, item: ItemRef) -> Result<Written<()>> {
+        self.set_favorite(ctx, item, true).await
+    }
+
+    async fn unfavorite(&self, ctx: &WriteCtx, item: ItemRef) -> Result<Written<()>> {
+        self.set_favorite(ctx, item, false).await
+    }
+
+    async fn list_favorites(
+        &self,
+        actor: &board_core::ActorRef,
+        members_only: bool,
+        item: Option<ItemId>,
+        page: Option<PageRequest>,
+    ) -> Result<board_store::FavoritesPage> {
+        self.favorite_page(actor, members_only, item, page).await
     }
 
     fn set_admin_grants_only(&self, enabled: bool) {
@@ -4540,8 +4570,7 @@ impl Store for SqliteStore {
         let clock = self.writer_clock.clone();
         self.read(move |conn, _| {
             db::authorize_write(conn, &ctx, ctx.now.max(clock.now()))?;
-            let member = ctx.actor.id().ok_or(StoreError::Unauthorized)?;
-            scope.check_agent(member)?;
+            let member = scope.replay_agent(&ctx.actor)?;
             crate::hosted::HostedGate::new(conn, member).replay(&ctx, &scope)
         })
         .await
@@ -4956,6 +4985,7 @@ impl Store for SqliteStore {
                 vec![id.to_string().into()],
             )?;
             let deleted_items = item_ids.iter().copied().collect::<HashSet<_>>();
+            crate::favorites::notify_delete(m, &deleted_items)?;
             let mut removed_by_dependent = BTreeMap::<TaskId, Vec<ItemSnapshot>>::new();
             let mut removed_by_dependency =
                 BTreeMap::<TaskId, (Vec<ItemSnapshot>, Vec<ItemSnapshot>)>::new();
@@ -4996,6 +5026,7 @@ impl Store for SqliteStore {
                             "task dependency references a project".into(),
                         ));
                     };
+                    m.remember_blocker_boards(task)?;
                     removed_by_dependent
                         .entry(task)
                         .or_default()
@@ -6590,6 +6621,9 @@ impl Store for SqliteStore {
                 if final_count > board_core::limits::MAX_DEPENDENCIES {
                     return Err(StoreError::Invalid("at most 64 dependencies".into()));
                 }
+                if !removals.is_empty() {
+                    m.remember_blocker_boards(task)?;
+                }
                 for dependency in removals {
                     removed_dependencies.push(dependency_snapshot(
                         m.conn,
@@ -7170,8 +7204,11 @@ impl Store for SqliteStore {
         query: board_core::ActivityQuery,
         page: PageRequest,
     ) -> Result<Page<Event>> {
-        self.read(move |conn, timeline| queries::activity(conn, timeline, query, &page, None))
-            .await
+        let scans = Arc::clone(&self.scan_continuations);
+        self.read(move |conn, timeline| {
+            queries::activity(conn, timeline, query, &page, None, &scans)
+        })
+        .await
     }
     async fn activity_for_member(
         &self,
@@ -7179,6 +7216,13 @@ impl Store for SqliteStore {
         page: PageRequest,
         member: AgentId,
     ) -> Result<Page<Event>> {
+        if query.scope == board_core::ActivityScope::AllBoards
+            || query.filters != board_core::ActivityFilters::default()
+        {
+            return Err(StoreError::Unavailable(
+                "activity filters are unavailable".into(),
+            ));
+        }
         let scans = Arc::clone(&self.scan_continuations);
         self.read_budgeted(move |conn, timeline, deadline| {
             queries::activity(
@@ -7186,7 +7230,8 @@ impl Store for SqliteStore {
                 timeline,
                 query,
                 &page,
-                Some((member, deadline, &scans)),
+                Some((member, deadline)),
+                &scans,
             )
         })
         .await
@@ -8451,6 +8496,7 @@ fn delete_tree(
         stack.extend(children.into_iter().rev().map(|child| (child, false)));
     }
 
+    crate::favorites::notify_delete(m, &deleted_ids)?;
     let mut removed_by_dependent: BTreeMap<TaskId, Vec<ItemSnapshot>> = BTreeMap::new();
     let mut removed_by_dependency =
         BTreeMap::<TaskId, (Vec<ItemSnapshot>, Vec<ItemSnapshot>)>::new();
@@ -8487,6 +8533,7 @@ fn delete_tree(
                     "task dependency references a project".into(),
                 ));
             };
+            m.remember_blocker_boards(task)?;
             let snapshot =
                 item_snapshot_on_board(m.conn, deleted.card.id, dependent.card.board_id)?;
             removed_by_dependent.entry(task).or_default().push(snapshot);

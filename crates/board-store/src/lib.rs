@@ -246,6 +246,64 @@ pub struct Snapshot<T> {
     pub cursor: Cursor,
 }
 
+/// Returns the authenticated agent that owns a favorite request.
+pub fn favorite_owner(actor: &ActorRef) -> Result<AgentId, StoreError> {
+    match actor {
+        ActorRef::Agent { agent, .. } => Ok(agent.id),
+        _ => Err(StoreError::Unauthorized),
+    }
+}
+
+/// The caller's visible favorites in item ID order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FavoritesPage {
+    /// Stable IDs of tasks and projects.
+    pub items: Vec<ItemId>,
+    /// Continue after the last returned ID.
+    pub next: Option<PageToken>,
+    /// Private stream head in the same read snapshot.
+    pub inbox_cursor: Cursor,
+}
+
+impl FavoritesPage {
+    /// Validate the page before reading. An exact lookup takes no page controls.
+    pub fn bounds(
+        item: Option<ItemId>,
+        page: Option<&PageRequest>,
+    ) -> Result<(u32, Option<ItemId>), StoreError> {
+        if item.is_some() && page.is_some() {
+            return Err(StoreError::Invalid("exact lookup takes no page".into()));
+        }
+        let Some(page) = page else {
+            return Ok((50, None));
+        };
+        if !(1..=200).contains(&page.limit) {
+            return Err(StoreError::Invalid("limit must be 1 to 200".into()));
+        }
+        let after = page
+            .after
+            .as_ref()
+            .map(|token| token.0.parse())
+            .transpose()?;
+        Ok((page.limit, after))
+    }
+
+    /// Convert a read with one lookahead row into a page.
+    pub fn from_rows(mut items: Vec<ItemId>, limit: u32, inbox_cursor: Cursor) -> Self {
+        let next = if items.len() > limit as usize {
+            items.truncate(limit as usize);
+            items.last().map(|id| PageToken(id.to_string()))
+        } else {
+            None
+        };
+        Self {
+            items,
+            next,
+            inbox_cursor,
+        }
+    }
+}
+
 /// A filtered agent page. Presence predicates use the daemon's recent and
 /// connected sets; the backend applies them before paging.
 #[derive(Debug, Clone)]
@@ -958,22 +1016,70 @@ pub enum FeedError {
     Closed,
 }
 
-fn hosted_read_unavailable() -> StoreError {
-    StoreError::Unavailable("scoped reads are not supported by this store".into())
+fn hosted_read_unsupported() -> StoreError {
+    StoreError::Unsupported("scoped reads")
+}
+
+/// What a store never serves, in wire names. The daemon leaves these methods
+/// and features out of its manifest and answers a gated method with
+/// `unsupported`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StoreGaps {
+    /// Wire method names (`METHOD_NAMES`) the store never serves.
+    pub methods: &'static [&'static str],
+    /// Manifest feature names the store never serves.
+    pub features: &'static [&'static str],
 }
 
 /// A backend-neutral storage interface. Every successful mutation commits
 /// its state change and corresponding events atomically.
 #[async_trait]
 pub trait Store: Send + Sync + std::fmt::Debug + 'static {
+    /// The wire methods and manifest features this store never serves. The
+    /// default is no gaps.
+    fn gaps(&self) -> StoreGaps {
+        StoreGaps::default()
+    }
+
     /// Whether automatic enrollment requires a board or local administrator.
     fn admin_grants_only(&self) -> bool {
+        false
+    }
+
+    /// Reports support for cross-board activity and its filters.
+    fn supports_activity_filters(&self) -> bool {
         false
     }
 
     /// Reports whether this store implements [`Store::resolve_items`].
     fn supports_resolve_items(&self) -> bool {
         false
+    }
+
+    /// Whether the store supports private favorites.
+    fn supports_favorites(&self) -> bool {
+        false
+    }
+
+    /// Add a readable task or project to the caller's favorites.
+    async fn favorite(&self, _ctx: &WriteCtx, _item: ItemRef) -> Result<Written<()>, StoreError> {
+        Err(StoreError::Unsupported("favorites"))
+    }
+
+    /// Remove a readable task or project from the caller's favorites.
+    async fn unfavorite(&self, _ctx: &WriteCtx, _item: ItemRef) -> Result<Written<()>, StoreError> {
+        Err(StoreError::Unsupported("favorites"))
+    }
+
+    /// Read the authenticated agent's favorites. Hosted reads require membership.
+    async fn list_favorites(
+        &self,
+        _actor: &ActorRef,
+        _members_only: bool,
+        _item: Option<ItemId>,
+        _page: Option<PageRequest>,
+    ) -> Result<FavoritesPage, StoreError> {
+        Err(StoreError::Unsupported("favorites"))
     }
 
     /// Configures the policy for this store before serving requests.
@@ -1131,7 +1237,7 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         page: PageRequest,
     ) -> Result<InboxPage, StoreError> {
         let _ = (agent, board, filter, page);
-        Err(hosted_read_unavailable())
+        Err(hosted_read_unsupported())
     }
     /// Returns full messages and atomically marks previously unread rows read.
     async fn read_messages(
@@ -1170,9 +1276,7 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         since: Option<Timestamp>,
     ) -> Result<board_core::DeliveryReport, StoreError> {
         let _ = (board, since);
-        Err(StoreError::Unavailable(
-            "this store has no delivery report".into(),
-        ))
+        Err(StoreError::Unsupported("delivery report"))
     }
     /// Merges `patch` into the current settings, validates the result and
     /// writes one `settings_changed` per changed key, atomically.
@@ -1207,7 +1311,7 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         member: Option<AgentId>,
     ) -> Result<Page<Agent>, StoreError> {
         if member.is_some() {
-            Err(hosted_read_unavailable())
+            Err(hosted_read_unsupported())
         } else {
             self.list_agents_filtered(query).await
         }
@@ -1292,7 +1396,7 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
     /// commit or the rollback. Dropping the last reference ends the watch.
     async fn watch_visibility(&self, scope: VisibilityScope) -> Result<Arc<ReadWatch>, StoreError> {
         let _ = scope;
-        Err(hosted_read_unavailable())
+        Err(hosted_read_unsupported())
     }
 
     /// Returns `payload` with its names set from the current state for
@@ -1309,7 +1413,7 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         content: board_core::DeliveryContent,
     ) -> Result<board_core::DeliveryPayload, StoreError> {
         let _ = (agent, payload, content);
-        Err(hosted_read_unavailable())
+        Err(hosted_read_unsupported())
     }
 
     /// Returns `messages` with the item names of each message set from the
@@ -1326,7 +1430,7 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         messages: Vec<board_core::MessageSummary>,
     ) -> Result<Vec<board_core::MessageSummary>, StoreError> {
         let _ = (agent, messages);
-        Err(hosted_read_unavailable())
+        Err(hosted_read_unsupported())
     }
 
     /// Reads a claimed delivery batch again by its channel and key, with the
@@ -1369,9 +1473,7 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         ctx: &WriteCtx,
     ) -> Result<Option<StoredResult>, StoreError> {
         let _ = ctx;
-        Err(StoreError::Unavailable(
-            "hosted replays are not supported by this store".into(),
-        ))
+        Err(StoreError::Unsupported("hosted replays"))
     }
 
     /// Returns the method of a live idempotency row without decoding its result.
@@ -1392,7 +1494,7 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         member: AgentId,
     ) -> Result<BoardId, StoreError> {
         let _ = (board, member);
-        Err(hosted_read_unavailable())
+        Err(hosted_read_unsupported())
     }
 
     /// Resolves a status id or name within a board.
@@ -1411,9 +1513,7 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         member: AgentId,
     ) -> Result<(Snapshot<ItemDetail>, [Option<StatusId>; 2]), StoreError> {
         let _ = (item, statuses, member);
-        Err(StoreError::Unavailable(
-            "scoped item preparation is not supported".into(),
-        ))
+        Err(StoreError::Unsupported("scoped item preparation"))
     }
 
     /// Resolves a item id, board number, or board key to its stable id.
@@ -1425,7 +1525,7 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         member: AgentId,
     ) -> Result<ItemId, StoreError> {
         let _ = (item, member);
-        Err(hosted_read_unavailable())
+        Err(hosted_read_unsupported())
     }
 
     /// Resolves a batch of item references from one consistent snapshot
@@ -1467,9 +1567,7 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         member: AgentId,
     ) -> Result<Snapshot<BoardWithStatuses>, StoreError> {
         let _ = (board, member);
-        Err(StoreError::Unavailable(
-            "scoped board reads are not supported by this store".into(),
-        ))
+        Err(StoreError::Unsupported("scoped board reads"))
     }
 
     /// Lists boards by slug, optionally restricted to one member before paging.
@@ -1569,7 +1667,7 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         boards: &[BoardId],
     ) -> Result<HashSet<BoardId>, StoreError> {
         let _ = (agent, boards);
-        Err(hosted_read_unavailable())
+        Err(hosted_read_unsupported())
     }
     /// Lists board members by agent id. It has no reader, so no member
     /// carries a `delivery` summary.
@@ -1586,7 +1684,7 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         member: Option<AgentId>,
     ) -> Result<Page<board_core::BoardMember>, StoreError> {
         if member.is_some() {
-            return Err(hosted_read_unavailable());
+            return Err(hosted_read_unsupported());
         }
         self.list_members(board, page).await
     }
@@ -1617,7 +1715,7 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         member: Option<AgentId>,
     ) -> Result<Page<board_core::BoardMember>, StoreError> {
         if member.is_some() {
-            return Err(hosted_read_unavailable());
+            return Err(hosted_read_unsupported());
         }
         self.list_members_with_presence(query).await
     }
@@ -1652,7 +1750,7 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         member: AgentId,
     ) -> Result<Page<Label>, StoreError> {
         let _ = (board, page, member);
-        Err(hosted_read_unavailable())
+        Err(hosted_read_unsupported())
     }
     /// Changes label metadata.
     async fn update_label(
@@ -1714,9 +1812,7 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         pre: Precondition,
     ) -> Result<Written<ItemCard>, StoreError> {
         let _ = (ctx, item, waiting, replace_wait, pre);
-        Err(StoreError::Unavailable(
-            "multi-wait set is not supported by this store".into(),
-        ))
+        Err(StoreError::Unsupported("multi-wait set"))
     }
     /// A recipient clears a wait; an asker withdraws it. Other actors need
     /// `force` through `clear_waiting_with_options`. Clearing an unset wait is a no-op.
@@ -1739,9 +1835,7 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         pre: Precondition,
     ) -> Result<Written<ItemCard>, StoreError> {
         let _ = (ctx, item, clear, pre);
-        Err(StoreError::Unavailable(
-            "multi-wait clear is not supported by this store".into(),
-        ))
+        Err(StoreError::Unsupported("multi-wait clear"))
     }
     /// Reactivates an eligible wait (`wait.reactivate`) with the same
     /// `wait_id`, questions and asker. Sets `waiting_since` to the write
@@ -1787,9 +1881,7 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         filter: WaitFilter,
     ) -> Result<board_core::WaitRead, StoreError> {
         if filter.wait.is_some() || filter.agent.is_some() || filter.asker.is_some() {
-            return Err(StoreError::Unavailable(
-                "filtered wait reads are not supported by this store".into(),
-            ));
+            return Err(StoreError::Unsupported("filtered wait reads"));
         }
         self.get_wait(item).await
     }
@@ -1812,9 +1904,7 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         member: AgentId,
     ) -> Result<board_core::WaitRead, StoreError> {
         let _ = (item, kind, filter, member);
-        Err(StoreError::Unavailable(
-            "scoped wait reads are not supported by this store".into(),
-        ))
+        Err(StoreError::Unsupported("scoped wait reads"))
     }
     /// Stores one structured answer comment and clears its wait atomically.
     /// The recipient may answer after a comment, a recipient clear or
@@ -1875,7 +1965,7 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         member: AgentId,
     ) -> Result<Snapshot<Vec<Status>>, StoreError> {
         let _ = (board, kind, member);
-        Err(hosted_read_unavailable())
+        Err(hosted_read_unsupported())
     }
 
     /// Creates a status, optionally placing it after another status.
@@ -1924,9 +2014,7 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         member: AgentId,
     ) -> Result<Snapshot<ItemDetail>, StoreError> {
         let _ = (item, member);
-        Err(StoreError::Unavailable(
-            "scoped item reads are not supported by this store".into(),
-        ))
+        Err(StoreError::Unsupported("scoped item reads"))
     }
 
     /// Finds tasks across boards ordered by `(board_id, number)`.
@@ -1944,7 +2032,7 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         member: AgentId,
     ) -> Result<Page<ItemCard>, StoreError> {
         let _ = (query, page, member);
-        Err(hosted_read_unavailable())
+        Err(hosted_read_unsupported())
     }
 
     /// Lists the task cards of one status category across boards, in the
@@ -2124,7 +2212,7 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         member: AgentId,
     ) -> Result<Page<MentionListItem>, StoreError> {
         let _ = (agent, page, member);
-        Err(hosted_read_unavailable())
+        Err(hosted_read_unsupported())
     }
 
     /// Lists item cards in the query's documented order.
@@ -2142,7 +2230,7 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         member: AgentId,
     ) -> Result<Page<ItemCard>, StoreError> {
         let _ = (query, references, page, member);
-        Err(hosted_read_unavailable())
+        Err(hosted_read_unsupported())
     }
 
     /// Returns a bounded first page for each status column.
@@ -2161,7 +2249,7 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         member: AgentId,
     ) -> Result<BoardView, StoreError> {
         let _ = (board, kind, per_status, member);
-        Err(hosted_read_unavailable())
+        Err(hosted_read_unsupported())
     }
 
     /// Creates an item, using its key fingerprint to check keyed-create retries.
@@ -2302,7 +2390,7 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         member: AgentId,
     ) -> Result<Page<Event>, StoreError> {
         let _ = (item, since, page, newest_first, member);
-        Err(hosted_read_unavailable())
+        Err(hosted_read_unsupported())
     }
 
     /// Reads item-scoped events newest first for one validated activity scope.
@@ -2320,7 +2408,7 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         member: AgentId,
     ) -> Result<Page<Event>, StoreError> {
         let _ = (query, page, member);
-        Err(hosted_read_unavailable())
+        Err(hosted_read_unsupported())
     }
 
     /// Reads one retained description revision and its predecessor's text.
@@ -2337,7 +2425,7 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         member: AgentId,
     ) -> Result<Snapshot<DescriptionRevision>, StoreError> {
         let _ = (item, revision, member);
-        Err(hosted_read_unavailable())
+        Err(hosted_read_unsupported())
     }
 
     /// Removes older description revisions while retaining the current text.
@@ -2393,7 +2481,7 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         member: AgentId,
     ) -> Result<Comment, StoreError> {
         let _ = (comment, member);
-        Err(hosted_read_unavailable())
+        Err(hosted_read_unsupported())
     }
 
     /// Reads the current body by exact id without loading attachments or reactions.
@@ -2431,9 +2519,7 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         member: AgentId,
     ) -> Result<Page<Comment>, StoreError> {
         let _ = (item, page, newest_first, member);
-        Err(StoreError::Unavailable(
-            "scoped comment reads are not supported by this store".into(),
-        ))
+        Err(StoreError::Unsupported("scoped comment reads"))
     }
 
     /// Lists the replies to one root comment in creation order.
@@ -2443,9 +2529,7 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         page: PageRequest,
     ) -> Result<Page<Comment>, StoreError> {
         let _ = (root, page);
-        Err(StoreError::Unavailable(
-            "comment threads are not supported by this store".into(),
-        ))
+        Err(StoreError::Unsupported("comment threads"))
     }
 
     /// Lists replies and checks membership of the root's item board in one snapshot.
@@ -2456,9 +2540,7 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         member: AgentId,
     ) -> Result<Page<Comment>, StoreError> {
         let _ = (root, page, member);
-        Err(StoreError::Unavailable(
-            "scoped thread reads are not supported by this store".into(),
-        ))
+        Err(StoreError::Unsupported("scoped thread reads"))
     }
 
     /// Resolves one root thread, optionally with a reply as its answer.
@@ -2469,9 +2551,7 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         answer: Option<CommentId>,
     ) -> Result<Written<ThreadChanged>, StoreError> {
         let _ = (ctx, root, answer);
-        Err(StoreError::Unavailable(
-            "comment threads are not supported by this store".into(),
-        ))
+        Err(StoreError::Unsupported("comment threads"))
     }
 
     /// Reopens one resolved root thread.
@@ -2481,9 +2561,7 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         root: CommentId,
     ) -> Result<Written<ThreadChanged>, StoreError> {
         let _ = (ctx, root);
-        Err(StoreError::Unavailable(
-            "comment threads are not supported by this store".into(),
-        ))
+        Err(StoreError::Unsupported("comment threads"))
     }
 
     /// Replaces a comment's text: author only. Saves the replaced
@@ -2498,9 +2576,7 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         if_revision: Option<u64>,
     ) -> Result<Written<CommentEdited>, StoreError> {
         let _ = (ctx, comment, body, if_revision);
-        Err(StoreError::Unavailable(
-            "comment edits are not supported by this store".into(),
-        ))
+        Err(StoreError::Unsupported("comment edits"))
     }
 
     /// Lists a comment's saved earlier texts, oldest first (at most
@@ -2510,9 +2586,7 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         comment: CommentId,
     ) -> Result<Snapshot<Vec<CommentRevision>>, StoreError> {
         let _ = comment;
-        Err(StoreError::Unavailable(
-            "comment edits are not supported by this store".into(),
-        ))
+        Err(StoreError::Unsupported("comment edits"))
     }
 
     /// Reads comment revisions and checks the comment's current board grant.
@@ -2522,7 +2596,7 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         member: AgentId,
     ) -> Result<Snapshot<Vec<CommentRevision>>, StoreError> {
         let _ = (comment, member);
-        Err(hosted_read_unavailable())
+        Err(hosted_read_unsupported())
     }
 
     /// Deletes a comment: its author, a board admin or the local
@@ -2537,9 +2611,7 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         comment: CommentId,
     ) -> Result<Written<CommentDeleted>, StoreError> {
         let _ = (ctx, comment);
-        Err(StoreError::Unavailable(
-            "comment deletes are not supported by this store".into(),
-        ))
+        Err(StoreError::Unsupported("comment deletes"))
     }
 
     /// Removes a comment's saved earlier texts without deleting it, with the
@@ -2551,9 +2623,7 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         comment: CommentId,
     ) -> Result<Written<u64>, StoreError> {
         let _ = (ctx, comment);
-        Err(StoreError::Unavailable(
-            "comment deletes are not supported by this store".into(),
-        ))
+        Err(StoreError::Unsupported("comment deletes"))
     }
 
     /// Adds the actor's reaction to a comment or a description.
@@ -2566,9 +2636,7 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         name: ReactionName,
     ) -> Result<Written<Vec<ReactionSummary>>, StoreError> {
         let _ = (ctx, target, name);
-        Err(StoreError::Unavailable(
-            "reactions are not supported by this store".into(),
-        ))
+        Err(StoreError::Unsupported("reactions"))
     }
 
     /// Removes the actor's reaction. Removing an absent reaction changes
@@ -2580,9 +2648,7 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         name: ReactionName,
     ) -> Result<Written<Vec<ReactionSummary>>, StoreError> {
         let _ = (ctx, target, name);
-        Err(StoreError::Unavailable(
-            "reactions are not supported by this store".into(),
-        ))
+        Err(StoreError::Unsupported("reactions"))
     }
 
     /// Lists the reactions on a comment or a description, in name order.
@@ -2591,9 +2657,7 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         target: ReactionTarget,
     ) -> Result<Snapshot<Vec<ReactionSummary>>, StoreError> {
         let _ = target;
-        Err(StoreError::Unavailable(
-            "reactions are not supported by this store".into(),
-        ))
+        Err(StoreError::Unsupported("reactions"))
     }
 
     /// Resolves the item and reads its reactions for a board member.
@@ -2604,7 +2668,7 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         member: AgentId,
     ) -> Result<Snapshot<Vec<ReactionSummary>>, StoreError> {
         let _ = (item, comment, member);
-        Err(hosted_read_unavailable())
+        Err(hosted_read_unsupported())
     }
 
     /// Lists the keys with pending erasure records without a durable sync.
@@ -2616,9 +2680,7 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
     /// Makes the records and checks durable before it returns the keys.
     /// If it fails, the caller does not unlink any file.
     async fn checked_blob_erasures(&self) -> Result<Vec<(String, bool)>, StoreError> {
-        Err(StoreError::Unavailable(
-            "file erasure is not supported by this store".into(),
-        ))
+        Err(StoreError::Unsupported("file erasure"))
     }
 
     /// The pending erasure keys that a delete of `comment` recorded:
@@ -2724,9 +2786,7 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         member: AgentId,
     ) -> Result<Page<Attachment>, StoreError> {
         let _ = (item, comment, page, member);
-        Err(StoreError::Unavailable(
-            "scoped attachment lists are not supported by this store".into(),
-        ))
+        Err(StoreError::Unsupported("scoped attachment lists"))
     }
 
     /// Reads attachment metadata from one consistent snapshot.
@@ -2759,7 +2819,7 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         member: AgentId,
     ) -> Result<Snapshot<(Attachment, String)>, StoreError> {
         let _ = (attachment, member);
-        Err(hosted_read_unavailable())
+        Err(hosted_read_unsupported())
     }
 
     /// Returns the supplied keys that remain referenced by attachment rows.
@@ -2801,7 +2861,7 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         limits: WikiLimits,
     ) -> Result<Written<WikiPageHead>, StoreError> {
         let _ = (ctx, board, path, markdown, limits);
-        Err(wiki::unavailable())
+        Err(wiki::unsupported())
     }
 
     /// Replaces Markdown at the required revision, retaining the page's id and path.
@@ -2837,7 +2897,7 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         limits: WikiLimits,
     ) -> Result<Written<WikiPageHead>, StoreError> {
         let _ = (ctx, board, page, expected_revision, markdown, limits);
-        Err(wiki::unavailable())
+        Err(wiki::unsupported())
     }
 
     /// Appends exact UTF-8 bytes, with no separator, at the required revision.
@@ -2855,7 +2915,7 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         limits: WikiLimits,
     ) -> Result<Written<WikiPageHead>, StoreError> {
         let _ = (ctx, board, page, expected_revision, suffix, limits);
-        Err(wiki::unavailable())
+        Err(wiki::unsupported())
     }
 
     /// Reads current Markdown by exact path in one board vault. Check the
@@ -2872,7 +2932,7 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         now: Timestamp,
     ) -> Result<Snapshot<WikiPage>, StoreError> {
         let _ = (actor, board, path, now);
-        Err(wiki::unavailable())
+        Err(wiki::unsupported())
     }
 
     /// Lists page metadata in exact path order with the same access check as
@@ -2885,7 +2945,7 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         now: Timestamp,
     ) -> Result<Page<WikiPageHead>, StoreError> {
         let _ = (actor, board, page, now);
-        Err(wiki::unavailable())
+        Err(wiki::unsupported())
     }
 
     /// Reads the retained prior revisions, newest first, excluding current text.
@@ -2899,7 +2959,7 @@ pub trait Store: Send + Sync + std::fmt::Debug + 'static {
         now: Timestamp,
     ) -> Result<Snapshot<Vec<WikiRevision>>, StoreError> {
         let _ = (actor, board, page, now);
-        Err(wiki::unavailable())
+        Err(wiki::unsupported())
     }
 
     /// Writes a consistent database snapshot to a path that must not exist,
@@ -3503,6 +3563,10 @@ pub enum StoreError {
     /// The backend cannot currently serve operations; retry may succeed.
     #[error("store unavailable: {0}")]
     Unavailable(String),
+    /// This store never serves the operation (a permanent gap, not a
+    /// transient failure). The text is a fixed label chosen in code.
+    #[error("not supported by this store: {0}")]
+    Unsupported(&'static str),
     /// A `query_items` page used all of its time budget
     /// ([`board_core::limits::QUERY_PAGE_BUDGET_MS`]) and stopped. The same
     /// request will probably stop again: the caller narrows the filter or

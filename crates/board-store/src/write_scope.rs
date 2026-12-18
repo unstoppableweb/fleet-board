@@ -109,6 +109,15 @@ pub fn missing_scope() -> StoreError {
 }
 
 impl Scope {
+    pub fn replay_agent(&self, actor: &board_core::ActorRef) -> Result<AgentId, StoreError> {
+        let member = match self.method {
+            "favorite" | "unfavorite" => crate::favorite_owner(actor)?,
+            _ => actor.id().ok_or(StoreError::Unauthorized)?,
+        };
+        self.check_agent(member)?;
+        Ok(member)
+    }
+
     /// Checks that the captured request belongs to this actor.
     pub fn check_agent(&self, agent: AgentId) -> Result<(), StoreError> {
         if self.agent != agent {

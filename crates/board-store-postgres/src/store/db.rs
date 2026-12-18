@@ -95,9 +95,9 @@ pub(crate) fn json_error(error: serde_json::Error) -> StoreError {
 pub(crate) fn invalid(error: impl std::fmt::Display) -> StoreError {
     StoreError::Invalid(error.to_string())
 }
-/// A method or a case that a later change of this backend adds.
-pub(crate) fn deferred(what: &str) -> StoreError {
-    StoreError::Internal(format!("{what} not yet implemented in PostgreSQL backend"))
+/// A method or a case that this backend does not serve.
+pub(crate) fn deferred(what: &'static str) -> StoreError {
+    StoreError::Unsupported(what)
 }
 pub(crate) fn integer(value: u64) -> Result<i64> {
     i64::try_from(value).map_err(invalid)
@@ -176,6 +176,10 @@ struct Kept {
 /// The statements that one test store runs while a [`Recording`] is open.
 /// Bind values are not kept. A store with no capture takes no lock.
 #[derive(Debug, Default)]
+#[cfg_attr(
+    not(feature = "pg-tests"),
+    allow(unreachable_pub, reason = "the test store exports it")
+)]
 pub struct Capture(Mutex<Option<Kept>>);
 
 impl Capture {
@@ -197,7 +201,10 @@ impl Capture {
             kept.sql.push(sql.to_owned());
         }
     }
+}
 
+#[cfg(feature = "pg-tests")]
+impl Capture {
     /// Whether a capture is open.
     #[must_use]
     pub fn is_open(&self) -> bool {
@@ -218,9 +225,11 @@ impl Capture {
 }
 
 /// An open capture of one store.
+#[cfg(feature = "pg-tests")]
 #[derive(Debug)]
 pub struct Recording(Arc<Capture>);
 
+#[cfg(feature = "pg-tests")]
 impl Recording {
     /// The statements that ran, each with its schema name. The capture stops.
     ///
@@ -238,6 +247,7 @@ impl Recording {
     }
 }
 
+#[cfg(feature = "pg-tests")]
 impl Drop for Recording {
     fn drop(&mut self) {
         self.0.kept().take();
@@ -438,6 +448,7 @@ pub(super) fn write_once<T: Serialize>(
             hosted::replay(&mut c, member, ctx, scope)?.map(|stored| Outcome {
                 value: stored.value,
                 events: Vec::new(),
+                inbox_events: Vec::new(),
                 cursor: stored.cursor,
                 inbox_cursor: stored.inbox_cursor,
                 replayed: true,
@@ -456,6 +467,7 @@ pub(super) fn write_once<T: Serialize>(
             ctx,
             now_at_write,
             events: Vec::new(),
+            inbox_events: Vec::new(),
             admin_grants_only,
             checked_boards: Vec::new(),
             checked_ends: Vec::new(),
@@ -467,6 +479,15 @@ pub(super) fn write_once<T: Serialize>(
         let mut value = serde_json::to_value(value?).map_err(json_error)?;
         board_core::strip_agent_presence(&mut value);
         let cursor = head(&mut m.c, store_id)?;
+        let inbox_cursor = m
+            .inbox_events
+            .iter()
+            .rfind(|event| Some(event.recipient) == ctx.actor.id())
+            .map(|event| Cursor {
+                store_id,
+                seq: event.seq,
+                tag: event.tag,
+            });
         // Retention uses the caller's time. The replay lookups ignore an
         // expired row. This delete frees its key for the insert below.
         m.c.exec(
@@ -489,10 +510,11 @@ pub(super) fn write_once<T: Serialize>(
             let params: Params<'_> = &[
                 &agent.to_string(), &idem.key.as_str(), &idem.method,
                 &idem.fingerprint.to_string(), &stored, &cursor.to_string(), &ctx.now.0,
+                &inbox_cursor.map(|private| private.to_string()),
             ];
             m.c.exec(
-                "INSERT INTO @.idempotency(agent,key,method,fingerprint,result,cursor,created_at) \
-                 VALUES($1,$2,$3,$4,$5,$6,$7)",
+                "INSERT INTO @.idempotency(agent,key,method,fingerprint,result,cursor,created_at,\
+                 inbox_cursor) VALUES($1,$2,$3,$4,$5,$6,$7,$8)",
                 params,
             )?;
         }
@@ -502,8 +524,9 @@ pub(super) fn write_once<T: Serialize>(
         Outcome {
             value,
             events: m.events,
+            inbox_events: m.inbox_events,
             cursor,
-            inbox_cursor: None,
+            inbox_cursor,
             replayed: false,
         }
     };
@@ -518,21 +541,34 @@ pub(super) fn clock_override(clock: &AtomicI64) -> Option<Timestamp> {
 
 /// Checks scoped replay credentials against the request and daemon clocks.
 pub(crate) fn authorize_write(c: &mut Conn<'_, '_>, ctx: &WriteCtx) -> Result<Timestamp> {
-    let clock = c
-        .test_clock
-        .and_then(clock_override)
-        .unwrap_or_else(Timestamp::now);
+    let clock = read_clock(c);
     authorize_at(c, ctx, clock)
 }
 
+fn read_clock(c: &Conn<'_, '_>) -> Timestamp {
+    c.test_clock
+        .and_then(clock_override)
+        .unwrap_or_else(Timestamp::now)
+}
+
+pub(super) fn authorize_reader(c: &mut Conn<'_, '_>, actor: &ActorRef) -> Result<()> {
+    let now = read_clock(c);
+    authorize_actor(c, actor, now)
+}
+
 fn authorize_at(c: &mut Conn<'_, '_>, ctx: &WriteCtx, clock: Timestamp) -> Result<Timestamp> {
-    let authorize_at = ctx.now.max(clock);
-    let board_core::ActorRef::Agent {
+    let now = ctx.now.max(clock);
+    authorize_actor(c, &ctx.actor, now)?;
+    Ok(now)
+}
+
+fn authorize_actor(c: &mut Conn<'_, '_>, actor: &ActorRef, now: Timestamp) -> Result<()> {
+    let ActorRef::Agent {
         agent,
         token_digest,
-    } = &ctx.actor
+    } = actor
     else {
-        return Ok(authorize_at);
+        return Ok(());
     };
     let valid = c.flag(
         "SELECT EXISTS(SELECT 1 FROM @.agents WHERE id=$1 AND state='active' AND token_sha256=$2 \
@@ -540,11 +576,11 @@ fn authorize_at(c: &mut Conn<'_, '_>, ctx: &WriteCtx, clock: Timestamp) -> Resul
         &[
             &agent.id.to_string(),
             &token_digest.as_bytes().as_slice(),
-            &authorize_at.0,
+            &now.0,
         ],
     )?;
     if valid {
-        Ok(authorize_at)
+        Ok(())
     } else {
         Err(StoreError::Unauthorized)
     }
@@ -571,6 +607,7 @@ fn replay(c: &mut Conn<'_, '_>, ctx: &WriteCtx) -> Result<Option<Outcome>> {
     Ok(Some(Outcome {
         value,
         events: Vec::new(),
+        inbox_events: Vec::new(),
         cursor: col::<&str>(&row, 3)?.parse().map_err(invalid)?,
         inbox_cursor: col::<Option<&str>>(&row, 4)?
             .map(|cursor| cursor.parse().map_err(invalid))
@@ -588,6 +625,7 @@ pub(crate) struct Mutation<'a, 'c> {
     /// `ctx.now`.
     pub(crate) now_at_write: Timestamp,
     pub(crate) events: Vec<Arc<Event>>,
+    pub(crate) inbox_events: Vec<Arc<board_core::InboxEvent>>,
     /// Board grants checked by the operation, with `true` for admin checks.
     pub(crate) admin_grants_only: bool,
     pub(crate) checked_boards: Vec<(BoardId, bool)>,
@@ -709,9 +747,7 @@ impl Mutation<'_, '_> {
 /// Rejects filters whose membership predicate this backend cannot apply.
 pub(crate) fn check_event_filter(filter: &board_store::EventFilter) -> Result<()> {
     if filter.member.is_some() {
-        return Err(StoreError::Unavailable(
-            "member-scoped event reads are unavailable in PostgreSQL".into(),
-        ));
+        return Err(StoreError::Unsupported("member-scoped event reads"));
     }
     Ok(())
 }
@@ -768,4 +804,48 @@ pub(crate) fn event(row: &Row) -> Result<Event> {
             .map_err(json_error)?
             .ok_or_else(|| StoreError::Internal("unknown stored event".into()))?,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    /// Every label passed to `deferred` is a public name: words and spaces,
+    /// never an identifier with an underscore.
+    #[test]
+    fn deferred_labels_are_public_names() {
+        fn files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    files(&path, out);
+                } else if path.extension().is_some_and(|ext| ext == "rs") {
+                    out.push(path);
+                }
+            }
+        }
+        let mut all = Vec::new();
+        files(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+            &mut all,
+        );
+        let mut seen = 0;
+        for path in all {
+            for part in std::fs::read_to_string(&path)
+                .unwrap()
+                .split("deferred(\"")
+                .skip(1)
+            {
+                let label = part.split('"').next().unwrap();
+                seen += 1;
+                assert!(
+                    !label.is_empty()
+                        && label
+                            .chars()
+                            .all(|c| c.is_ascii_lowercase() || c == ' ' || c == '-'),
+                    "{}: label {label:?} is not a public name",
+                    path.display()
+                );
+            }
+        }
+        assert!(seen >= 52, "found {seen} labels");
+    }
 }

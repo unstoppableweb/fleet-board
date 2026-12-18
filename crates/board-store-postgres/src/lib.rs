@@ -1,21 +1,30 @@
 //! The PostgreSQL store backend (ADR 0004, ARCHITECTURE §6 "Postgres
 //! later"). It has workspace migrations and runtime schema validation.
-//! `boardd` does not depend on it. The first part of the `Store` is crate
-//! private and builds only with `pg-tests`, until every method and the full
-//! conformance suite are in place.
+//! `boardd` does not depend on it. The first part of the `Store` is
+//! [`PgStore`], which builds with the `store` feature. The other methods and
+//! the full conformance suite are not in place yet.
 
+#[cfg(feature = "store")]
+mod connect;
 mod migrate;
 mod open;
-#[cfg(feature = "pg-tests")]
+#[cfg(feature = "store")]
 mod store;
 
+#[cfg(feature = "store")]
+pub use connect::{
+    Connect, Connector, ConnectorError, Endpoint, EndpointError, TlsFailure, TlsMode, TlsStream,
+    UrlError,
+};
 pub use migrate::{CURRENT_VERSION, MigrateError, migrate};
 pub use open::{RuntimeOpenError, open_runtime};
+#[cfg(feature = "store")]
+pub use store::PgStore;
 #[cfg(feature = "pg-tests")]
 #[doc(hidden)]
 pub use store::testing as store_tests;
 
-/// Opens the crate-private store for the `it` binary's conformance cases.
+/// Opens the store for the `it` binary's conformance cases.
 /// Blocks: call it off Tokio worker threads.
 ///
 /// # Errors

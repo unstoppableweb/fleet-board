@@ -40,8 +40,12 @@ impl Workspace {
     /// owns the schema. The runtime role starts with schema usage and default
     /// sequence privileges only.
     pub(crate) fn new() -> Result<Self, Box<dyn Error>> {
+        Self::new_on(server_config()?)
+    }
+
+    /// [`Workspace::new`] on the server that `config` names.
+    pub(crate) fn new_on(mut config: Config) -> Result<Self, Box<dyn Error>> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
-        let mut config = server_config()?;
         let mut admin = connect(&config, "connect as administrator")?;
         let database: String = admin
             .query_one("SELECT pg_catalog.current_database()::text", &[])
@@ -119,7 +123,7 @@ impl Workspace {
                      {schema}.blob_states, {schema}.mention_events, {schema}.mention_sources,
                      {schema}.wiki_pages, {schema}.wiki_vault_usage TO {runtime};
                  GRANT SELECT, INSERT, DELETE ON
-                     {schema}.comment_reaction_notices, {schema}.comment_reactions,
+                     {schema}.favorites, {schema}.comment_reaction_notices, {schema}.comment_reactions,
                      {schema}.comment_revisions, {schema}.comment_thread_participants,
                      {schema}.item_description_revisions, {schema}.item_fields, {schema}.item_labels,
                      {schema}.item_links, {schema}.item_pull_requests, {schema}.mentions,
@@ -160,7 +164,7 @@ impl Workspace {
                 "REVOKE INSERT, UPDATE, DELETE ON {schema}.agents, {schema}.events, \
                      {schema}.messages, {schema}.inbox_events, {schema}.boards, \
                      {schema}.board_aliases FROM {runtime}; \
-                 GRANT INSERT ON {schema}.events, {schema}.instruction_revisions TO {runtime}; \
+                 GRANT INSERT ON {schema}.events, {schema}.inbox_events, {schema}.instruction_revisions TO {runtime}; \
                  GRANT INSERT, UPDATE ON {schema}.agents, {schema}.boards, {schema}.settings \
                      TO {runtime}; \
                  GRANT INSERT, DELETE ON {schema}.board_aliases, {schema}.idempotency TO {runtime}; \

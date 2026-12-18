@@ -138,6 +138,7 @@ fn query(
         scope,
         kinds,
         since,
+        filters: board_core::ActivityFilters::default(),
     }
 }
 
@@ -820,6 +821,49 @@ pub async fn activity_paging_filters_and_scope_contract(store: Arc<dyn Store>) -
     let unique: HashSet<_> = all.iter().map(|event| event.seq).collect();
     assert_eq!(unique.len(), all.len());
 
+    let across = query(ActivityScope::AllBoards, Vec::new(), None);
+    let mut expected = all.clone();
+    expected
+        .extend(activity_all(store.as_ref(), ActivityScope::Board(other_board.board.id)).await?);
+    expected.sort_unstable_by_key(|event| std::cmp::Reverse(event.seq));
+    let combined = collect_activity(store.as_ref(), across.clone(), 2).await;
+    assert!(
+        combined.is_ok(),
+        "all-board activity must accept a paged read: {:?}",
+        combined.as_ref().err()
+    );
+    assert_eq!(combined?, expected);
+
+    let member = role_member.actor.id().ok_or(StoreError::Unauthorized)?;
+    let mut selected = across.clone();
+    selected.filters.source = Some(member);
+    selected.filters.boards = Some(vec![board.board.id]);
+    selected.kinds = vec![ActivityKind::Subscribers];
+    let joined = collect_activity(store.as_ref(), selected.clone(), 1).await?;
+    assert_eq!(joined.len(), 1);
+    assert!(matches!(joined[0].body, EventBody::MemberJoined { .. }));
+    selected.filters.boards = Some(vec![other_board.board.id]);
+    assert_eq!(
+        collect_activity(store.as_ref(), selected, 1).await?.len(),
+        0
+    );
+
+    let mut local = across.clone();
+    local.filters.viewer = Some(member);
+    let page = store.activity(local.clone(), page_request(1, None)).await?;
+    assert!(page.next.is_some());
+    let mut restricted = local.clone();
+    restricted.filters.boards = Some(vec![board.board.id]);
+    local.scope = ActivityScope::Board(board.board.id);
+    for changed in [across, restricted, local] {
+        assert!(matches!(
+            store
+                .activity(changed, page_request(1, page.next.clone()))
+                .await,
+            Err(StoreError::SnapshotRequired)
+        ));
+    }
+
     let comments = store
         .activity(
             query(
@@ -929,6 +973,84 @@ pub async fn activity_paging_filters_and_scope_contract(store: Arc<dyn Store>) -
             .iter()
             .all(|event| event.item == Some(second.id))
     );
+    let mut projects = Vec::new();
+    let writer = context(store.as_ref(), 70).await?;
+    for title in ["Source", "Destination"] {
+        let created = store
+            .create_item(&writer, project_input(board.board.id, title)?, None)
+            .await?;
+        let id = project_id(created.value.item.id)?;
+        projects.push(id);
+        let change = ItemPatch {
+            project: Some(Some(id)),
+            ..ItemPatch::default()
+        };
+        store
+            .update_item(&writer, first.id, change, Precondition::default())
+            .await?;
+    }
+    let mut edits = query(ActivityScope::AllBoards, vec![ActivityKind::Edits], None);
+    edits.filters.source = writer.actor.id();
+    edits.filters.boards = Some(vec![board.board.id]);
+    for count in [2, 1] {
+        projects.truncate(count);
+        edits.filters.projects = Some(projects.clone());
+        let moves = collect_activity(store.as_ref(), edits.clone(), 1).await?;
+        assert_eq!(moves.len(), 2);
+        assert!(moves.iter().all(|event| event.item == Some(first.id)));
+        assert!(moves[0].seq > moves[1].seq);
+    }
+    Ok(())
+}
+
+pub async fn activity_filters_refused_for_members(store: Arc<dyn Store>) -> CaseResult {
+    let board = make_board(&store, "activity-refusal", 1).await?;
+    let member = context_as(store.as_ref(), "activity-refusal-member", 2).await?;
+    store.join_board(&member, board.board.id).await?;
+    let project = store
+        .create_item(
+            &context(store.as_ref(), 3).await?,
+            project_input(board.board.id, "Project")?,
+            None,
+        )
+        .await?
+        .value
+        .item;
+    let member_id = member.actor.id().ok_or(StoreError::Unauthorized)?;
+    let queries = [
+        query(ActivityScope::AllBoards, Vec::new(), None),
+        ActivityQuery {
+            filters: board_core::ActivityFilters {
+                source: Some(member_id),
+                ..board_core::ActivityFilters::default()
+            },
+            ..query(ActivityScope::Board(board.board.id), Vec::new(), None)
+        },
+        ActivityQuery {
+            filters: board_core::ActivityFilters {
+                boards: Some(vec![board.board.id]),
+                ..board_core::ActivityFilters::default()
+            },
+            ..query(ActivityScope::Board(board.board.id), Vec::new(), None)
+        },
+        ActivityQuery {
+            filters: board_core::ActivityFilters {
+                projects: Some(vec![project_id(project.id)?]),
+                ..board_core::ActivityFilters::default()
+            },
+            ..query(ActivityScope::Board(board.board.id), Vec::new(), None)
+        },
+    ];
+    for activity in queries {
+        assert_eq!(
+            store
+                .activity_for_member(activity, PageRequest::first(), member_id)
+                .await,
+            Err(StoreError::Unavailable(
+                "activity filters are unavailable".into()
+            ))
+        );
+    }
     Ok(())
 }
 
@@ -1011,6 +1133,22 @@ pub async fn project_activity_history_contract(store: Arc<dyn Store>) -> CaseRes
             _ => None,
         })
         .ok_or_else(|| StoreError::Internal("project move did not update the task".into()))?;
+    let mut projects = query(ActivityScope::Board(board.board.id), Vec::new(), None);
+    let source = project_id(project_a.id)?;
+    let destination = project_id(project_b.id)?;
+    for ids in [vec![source], vec![destination], vec![source, destination]] {
+        projects.filters.projects = Some(ids);
+        let events = collect_activity(store.as_ref(), projects.clone(), 1).await;
+        assert!(
+            events.is_ok(),
+            "project filters must accept a paged read: {:?}",
+            events.as_ref().err()
+        );
+        assert_eq!(
+            events?.iter().filter(|event| event.seq == move_seq).count(),
+            1
+        );
+    }
     store
         .update_item(
             &context(store.as_ref(), 30).await?,

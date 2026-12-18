@@ -50,9 +50,6 @@ export function toUploads(files: Iterable<File>): UploadFile[] {
   return Array.from(files, (file) => ({ name: file.name, blob: file }));
 }
 
-/** What a preview steps through: the section's whole list, or the files of the attachment's comment. */
-export type PreviewScope = "all" | "comment";
-
 /** What the section and the comment form need from the panel. */
 export interface AttachmentsEnv {
   controller: ItemController;
@@ -68,8 +65,8 @@ export interface AttachmentsEnv {
    * non-member, the app's handling of 401 and 403); returns whether it did.
    */
   handled: (error: unknown) => boolean;
-  /** Opens the preview of `attachment`; ← and → step through `scope`'s files, read live. */
-  preview: (attachment: Attachment, scope: PreviewScope) => void;
+  /** Opens the preview of `attachment` from the clicked control. */
+  preview: (attachment: Attachment, opener?: HTMLElement) => void;
 }
 
 /** Shows an upload's outcome: nothing when every file attached. */
@@ -106,7 +103,7 @@ export const AttachmentsSection = lazyPanel(() => import("./AttachmentsSection")
 /** The attachment preview, loaded the first time one opens. */
 export const AttachmentPreview = lazyPanel(() => import("./AttachmentPreview").then((m) => m.default), "the preview");
 
-/** A comment's attachments as chips; a click opens the preview, where ← and → step through the comment's files. */
+/** A comment's attachments as chips; a click opens one file in the preview tabs. */
 export function AttachmentChips(p: { env: AttachmentsEnv; comment: string }): JSX.Element {
   const list = (): readonly Attachment[] => {
     p.env.track();
@@ -117,7 +114,7 @@ export function AttachmentChips(p: { env: AttachmentsEnv; comment: string }): JS
       <div class="attachment-chips" data-testid="comment-attachments">
         <For each={list()}>
           {(a) => (
-            <button type="button" class="file-chip attachment-chip" data-testid="attachment-chip" data-id={a.id} title={redactText(`Open ${a.name} (${formatBytes(a.size)})`)} onClick={() => p.env.preview(a, "comment")}>
+            <button type="button" class="file-chip attachment-chip" data-testid="attachment-chip" data-id={a.id} title={redactText(`Open ${a.name} (${formatBytes(a.size)})`)} onClick={(event) => p.env.preview(a, event.currentTarget)}>
               <PaperclipIcon />
               <span class="file-chip-name">{redactText(a.name)}</span>
               <span class="muted">{formatBytes(a.size)}</span>

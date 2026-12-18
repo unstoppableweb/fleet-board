@@ -392,6 +392,7 @@ export interface MultiBoardItemPanelProps<E extends BoardEntry> {
   mount: number;
   kind: ItemKind;
   addressBoard?: string;
+  waitingSlug?: string;
   slug: () => string;
   boardSlug: (id: string) => string | undefined;
   rpc?: Rpc;
@@ -435,6 +436,7 @@ export function MultiBoardItemPanel<E extends BoardEntry>(props: MultiBoardItemP
       membershipFailed={requiresGrant && (props.entry.view.board(), store.membershipFailed)}
       retryMembership={() => props.entry.controller.retryMembership()}
       addressBoard={props.addressBoard}
+      waitingSlug={props.waitingSlug}
       slug={props.slug}
       estimateScale={() => {
         props.entry.view.board();

@@ -592,6 +592,50 @@ async fn next_message(
     .await?
 }
 
+/// An SSE body read frame by frame, keeping the messages of one chunk.
+struct Frames {
+    body: Incoming,
+    parser: SseParser,
+    queued: std::collections::VecDeque<Value>,
+}
+
+impl Frames {
+    fn new(body: Incoming) -> Self {
+        Self {
+            body,
+            parser: SseParser::new(),
+            queued: std::collections::VecDeque::new(),
+        }
+    }
+
+    /// Every frame up to and including the first one of `kind`.
+    async fn read_through(&mut self, kind: &str) -> TestResult<Vec<Value>> {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut read = Vec::new();
+            loop {
+                while let Some(data) = self.queued.pop_front() {
+                    let done = data["kind"] == kind;
+                    read.push(data);
+                    if done {
+                        return Ok(read);
+                    }
+                }
+                let Some(frame) = self.body.frame().await else {
+                    return Err("SSE ended before the frame".into());
+                };
+                if let Ok(bytes) = frame?.into_data() {
+                    for message in self.parser.feed(&bytes) {
+                        if !message.data.is_empty() {
+                            self.queued.push_back(serde_json::from_str(&message.data)?);
+                        }
+                    }
+                }
+            }
+        })
+        .await?
+    }
+}
+
 /// The raw `presence_resync` blocks (each message's text up to its blank
 /// line) in the order the server sent them, to assert on what one message
 /// carried on the wire rather than on the parser's last event id.
@@ -2281,6 +2325,153 @@ async fn hosted_board_events_partial_move_resets_live_and_replay() -> TestResult
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_activity_new_fields_are_unsupported_before_resolution() -> TestResult {
+    use board_store_sqlite::test_support::{move_watch_calls, set_query_probe};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let harness =
+        Harness::start_gated(None, None, "127.0.0.1:0", McpMode::On(None), None, true).await?;
+    let reader = event_test_boards(&harness, &["granted", "hidden"]).await?;
+    let watches = move_watch_calls(&harness.sqlite);
+    let queries = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&queries);
+    set_query_probe(
+        &harness.sqlite,
+        Some(Arc::new(move |_, _| {
+            counted.fetch_add(1, Ordering::SeqCst);
+        })),
+    );
+    for scope in [
+        json!({"board":"missing-board"}),
+        json!({"project":"missing-project#1"}),
+        json!({"item":"missing-item#1"}),
+        json!({}),
+    ] {
+        for field in [
+            json!({"all_boards":true}),
+            json!({"source":"missing-source"}),
+            json!({"boards":["missing-board"]}),
+            json!({"projects":["missing-project#1"]}),
+        ] {
+            let mut params = scope.clone();
+            for (key, value) in field.as_object().ok_or("activity field")? {
+                params[key] = value.clone();
+            }
+            let (status, reply) = harness
+                .rpc_as(
+                    true,
+                    Some(&reader),
+                    json!({"method":"activity","params":params}),
+                )
+                .await?;
+            assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
+            assert_eq!(reply["error"]["code"], "unsupported");
+            assert_eq!(
+                move_watch_calls(&harness.sqlite),
+                watches,
+                "HTTP activity refusal registered a watch"
+            );
+            assert_eq!(
+                queries.load(Ordering::SeqCst),
+                0,
+                "HTTP activity refusal ran a query"
+            );
+            assert_eq!(
+                reply["error"]["message"],
+                "activity filters are unavailable"
+            );
+            let tool = harness
+                .mcp_send(McpRequest {
+                    path: "/mcp?toolsets=all",
+                    token: Some(&reader),
+                    message: Some(&mcp_call(1, "board_activity", &params)),
+                    ..McpRequest::default()
+                })
+                .await?;
+            assert_eq!(tool.status, StatusCode::OK, "MCP activity call failed");
+            assert_eq!(tool.body["error"]["code"], -32602);
+            assert!(
+                tool.body["error"]["message"]
+                    .as_str()
+                    .is_some_and(|message| message.contains("activity.filters"))
+            );
+            assert_eq!(
+                move_watch_calls(&harness.sqlite),
+                watches,
+                "MCP activity refusal registered a watch"
+            );
+            assert_eq!(
+                queries.load(Ordering::SeqCst),
+                0,
+                "MCP activity refusal ran a query"
+            );
+        }
+    }
+    for params in [
+        json!({"all_boards":true,"boards":["hidden"]}),
+        json!({"all_boards":true}),
+    ] {
+        let (status, reply) = harness
+            .rpc_as(
+                true,
+                Some(&reader),
+                json!({"method":"activity","params":params}),
+            )
+            .await?;
+        assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
+        assert_eq!(reply["error"]["code"], "unsupported");
+        assert_eq!(
+            reply["error"]["message"],
+            "activity filters are unavailable"
+        );
+    }
+    set_query_probe(&harness.sqlite, None);
+    for params in [
+        json!({"board":"granted","kind":"project","title":"Project"}),
+        json!({"board":"granted","kind":"task","title":"Task","project":"granted#1"}),
+    ] {
+        harness
+            .fixture_ok(None, json!({"method":"create_item","params":params}))
+            .await?;
+    }
+    for mut params in [
+        json!({"board":"granted","since":0,"limit":1}),
+        json!({"project":"granted#1","kinds":["edits"],"limit":1}),
+        json!({"item":"granted#2","kinds":["edits"],"limit":1}),
+    ] {
+        let read = |params| {
+            harness.rpc_as(
+                true,
+                Some(&reader),
+                json!({"method":"activity","params":params}),
+            )
+        };
+        let (status, reply) = read(params.clone()).await?;
+        assert_eq!(status, StatusCode::OK);
+        assert!(reply["result"]["items"].is_array());
+        if params.get("board").is_some() {
+            params["after"] = reply["result"]["next"]
+                .as_str()
+                .ok_or("activity next")?
+                .into();
+            assert_eq!(read(params).await?.0, StatusCode::OK);
+        }
+    }
+    let announces = |host: &Harness| {
+        host.board
+            .manifest()
+            .features
+            .iter()
+            .any(|feature| feature == "activity.filters")
+    };
+    assert!(!announces(&harness));
+    let local = Harness::start_gated(None, None, "127.0.0.1:0", McpMode::Off, None, false).await?;
+    assert!(announces(&local));
+    local.finish().await?;
+    harness.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hosted_history_pages_only_count_granted_events() -> TestResult {
     let h = Harness::start_gated(None, None, "127.0.0.1:0", McpMode::Off, None, true).await?;
     let token = event_test_boards(&h, &["granted", "hidden"]).await?;
@@ -2508,6 +2699,77 @@ async fn hosted_recount_reaches_a_single_board_subscription_with_both_grants() -
     for body in [&mut live, &mut replay] {
         let message = next_message(body, &mut SseParser::new()).await?;
         assert_eq!(serde_json::from_str::<Value>(&message.data)?, *event);
+    }
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_replay_and_live_recount_frames_carry_no_dependency_counts() -> TestResult {
+    let h = Harness::start_gated(None, None, "127.0.0.1:0", McpMode::Off, None, true).await?;
+    let token = event_test_boards(&h, &["granted", "other", "outside"]).await?;
+    for board in ["other", "outside", "granted"] {
+        event_test_write(&h, board).await?;
+    }
+    assert_eq!(
+        h.rpc(json!({"method":"update_item","params":{
+            "item":"granted#1","add_dependencies":["other#1","outside#1"]
+        }}))
+        .await?
+        .0,
+        StatusCode::OK
+    );
+    let after = h.board.store().head().await?;
+    let bearer = format!("Bearer {token}");
+    let auth = [("Authorization", bearer.as_str())];
+    let path = "/api/v1/events?board=granted";
+    let mut live = Frames::new(h.tcp(path, &auth).await?.into_body());
+    // An event written after the subscription arrives on the open stream.
+    event_test_write(&h, "granted").await?;
+    let opened = live.read_through("item_created").await?;
+    assert_eq!(opened.len(), 1, "{opened:?}");
+    assert_eq!(
+        h.rpc(json!({"method":"move_item","params":{
+            "item":"other#1","to":{"status":"Done"}
+        }}))
+        .await?
+        .0,
+        StatusCode::OK
+    );
+    let mut replay = Frames::new(
+        h.tcp(&format!("{path}&after={after}"), &auth)
+            .await?
+            .into_body(),
+    );
+    let store = h.board.store();
+    let raw = store
+        .events_after(&after, &EventFilter::default(), 20)
+        .await?;
+    let stored = raw
+        .iter()
+        .find(|event| event.body.is_dependency_recount())
+        .ok_or("no recount event")?;
+    assert_eq!(
+        EventEnvelope::from_event(store.store_id(), stored).data["item"]["dep_count"],
+        2
+    );
+    // The encoder output of the event as the store holds it, with no member read.
+    let encoded = serde_json::to_value(EventEnvelope::from_hosted_event(store.store_id(), stored))?;
+    assert!(encoded["data"]["item"].get("dep_count").is_none());
+    assert!(encoded["data"]["item"].get("open_deps").is_none());
+    assert_eq!(encoded["data"]["dependency_counts_omitted"], true);
+    for (name, frames, expected) in [
+        ("live", live.read_through("item_updated").await?, 1),
+        ("replay", replay.read_through("item_updated").await?, 2),
+    ] {
+        assert_eq!(frames.len(), expected, "{name}: {frames:?}");
+        for data in &frames {
+            let card = data["data"]["item"].as_object().ok_or("missing card")?;
+            assert!(
+                !card.contains_key("dep_count") && !card.contains_key("open_deps"),
+                "{name} frame with counts: {data}"
+            );
+        }
+        assert_eq!(frames.last(), Some(&encoded), "{name}");
     }
     h.finish().await
 }
@@ -15086,6 +15348,55 @@ async fn mcp_task_wait_timeout_after_snapshot_required_says_so() -> TestResult {
         "a timeout after snapshot_required does not say so"
     );
     h.finish().await
+}
+
+/// A store that never serves an operation answers over HTTP with 501,
+/// `unsupported`, `retryable: false` and `details.reason: store_unsupported`,
+/// and the fixed message. The real store returns the gap from the event read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_store_gap_answers_501_over_http() -> TestResult {
+    let h = Harness::start_with_mcp().await?;
+    board_store_sqlite::test_support::fail_next_events_after_budgeted(
+        &h.sqlite,
+        board_store::StoreError::Unsupported("member-scoped event reads"),
+    );
+    let after = board_core::Cursor::start(h.board.store().store_id());
+    let (status, reply) = h
+        .rpc(json!({"method":"events_after","params":{"after":after,"budgeted":true}}))
+        .await?;
+    assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{reply}");
+    assert_eq!(
+        reply["error"],
+        json!({
+            "code": "unsupported",
+            "message": "member-scoped event reads is not supported by this store",
+            "details": { "reason": "store_unsupported" },
+            "retryable": false,
+        })
+    );
+    h.finish().await
+}
+
+/// A stream that fails to start keeps a store gap as its reply; every other
+/// failure is the fixed retryable reply.
+#[test]
+fn a_stream_start_failure_keeps_a_store_gap() {
+    use board_protocol::{ApiError, ErrorCode};
+    let gap =
+        board_http::test_support::stream_start_error(ApiError::store_unsupported("scoped reads"));
+    assert_eq!(gap.code, ErrorCode::Unsupported);
+    assert!(!gap.retryable);
+    assert_eq!(gap.details, Some(json!({"reason": "store_unsupported"})));
+    for error in [
+        ApiError::unavailable("database is locked", true),
+        ApiError::unsupported("unknown method"),
+        ApiError::internal("internal store error"),
+    ] {
+        let reply = board_http::test_support::stream_start_error(error);
+        assert_eq!(reply.code, ErrorCode::Unavailable);
+        assert!(reply.retryable);
+        assert_eq!(reply.message, "the stream could not start");
+    }
 }
 
 /// The HTTP MCP task wait reads the log in budgeted pages

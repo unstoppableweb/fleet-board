@@ -24,9 +24,9 @@ pub(in crate::store) use write::remove_label;
 pub(in crate::store) use comments::{
     add_comment, change_subscribers, comment, comments, set_subscription_level,
 };
-pub(in crate::store) use history::{
-    Finish, Progress, Scan, Scans, activity, history, mentions_of, visible,
-};
+#[cfg(feature = "pg-tests")]
+pub(in crate::store) use history::{Finish, scanned, visible};
+pub(in crate::store) use history::{Progress, Scan, Scans, activity, history, mentions_of};
 pub(in crate::store) use owners::{
     claim_item, claim_next_task, heartbeat_item, move_item, release_item, set_owner,
 };

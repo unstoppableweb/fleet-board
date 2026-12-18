@@ -199,6 +199,8 @@ pub const COLUMNS: &[(&str, &str, Handling)] = &[
     ("item_relations", "b", ID),
     ("item_relations", "data", Json(8)),
     ("item_relations", "created_by", ID),
+    ("favorites", "agent", ID),
+    ("favorites", "item", ID),
     ("item_subscribers", "item", ID),
     ("item_subscribers", "agent", ID),
     ("item_subscribers", "level", ENUM),
@@ -531,6 +533,7 @@ pub fn count(path: &Path, approved: &std::fs::Metadata) -> std::result::Result<C
             || (schema_version < db::WIKI_SCHEMA_VERSION
                 && matches!(*table, "wiki_pages" | "wiki_revisions" | "wiki_vault_usage"))
             || (schema_version < db::ITEM_WAITS_SCHEMA_VERSION && *table == "item_waits")
+            || (schema_version < db::FAVORITES_SCHEMA_VERSION && *table == "favorites")
     }) {
         return Err(Refused::NotABoardDatabase);
     }

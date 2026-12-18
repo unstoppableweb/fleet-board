@@ -393,6 +393,7 @@ pub async fn move_board_identity_aliases_history_contract(store: Arc<dyn Store>)
                 scope: ActivityScope::Item(original.id),
                 kinds: Vec::new(),
                 since: None,
+                filters: board_core::ActivityFilters::default(),
             },
             PageRequest::first(),
         )
@@ -921,6 +922,7 @@ pub async fn move_board_status_associations_contract(store: Arc<dyn Store>) -> C
                 scope: board_core::ActivityScope::Project(source_project_id),
                 kinds: Vec::new(),
                 since: None,
+                filters: board_core::ActivityFilters::default(),
             },
             PageRequest::first(),
         )
@@ -932,6 +934,7 @@ pub async fn move_board_status_associations_contract(store: Arc<dyn Store>) -> C
                 scope: board_core::ActivityScope::Project(target_project_id),
                 kinds: Vec::new(),
                 since: None,
+                filters: board_core::ActivityFilters::default(),
             },
             PageRequest::first(),
         )
@@ -2056,5 +2059,113 @@ pub async fn move_board_duplicate_cards_contract(store: Arc<dyn Store>) -> CaseR
         .relations
         .duplicates;
     assert_eq!(duplicates.iter().map(|d| d.id).collect::<Vec<_>>(), [kept]);
+    Ok(())
+}
+
+async fn bounded<T>(future: impl Future<Output = CaseResult<T>>) -> CaseResult<T> {
+    tokio::time::timeout(std::time::Duration::from_secs(12), future)
+        .await
+        .map_err(|_| StoreError::Internal("a store call took over 12 s".into()))?
+}
+
+/// A hosted move by a mover who does not administer the target board is
+/// refused and leaves the event head as it was. Otherwise the move enrolls
+/// the people of the item on the target board.
+#[doc(hidden)]
+pub async fn move_board_hosted_enrollment_contract(store: Arc<dyn Store>) -> CaseResult {
+    use crate::write_scope::{Target, run};
+    use board_core::{AgentLookup, BoardRef, BoardRole};
+
+    // Each row: hosted store, mover administers the target, move accepted.
+    for (row, (hosted, target_admin, accepted)) in [
+        (true, false, false),
+        (true, true, true),
+        (false, false, true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        store.set_admin_grants_only(false);
+        let name = |part: &str| format!("move-enroll-{row}-{part}");
+        let admin = context_as(store.as_ref(), &name("admin"), 200).await?;
+        let mover = context_as(store.as_ref(), &name("mover"), 201).await?;
+        let subscriber = context_as(store.as_ref(), &name("subscriber"), 202).await?;
+        let (mover_id, subscriber_id) = (actor_id(&mover)?, actor_id(&subscriber)?);
+        let mut boards = Vec::new();
+        for part in ["source", "target"] {
+            let input = board_input(&name(part), None)?;
+            boards.push(
+                bounded(store.create_board(&admin, input))
+                    .await?
+                    .value
+                    .board
+                    .id,
+            );
+        }
+        let (source, target) = (boards[0], boards[1]);
+        let target_role = target_admin.then_some(BoardRole::Admin);
+        for (board, role) in [(source, None), (target, target_role)] {
+            let member = AgentLookup::Id(mover_id);
+            bounded(store.add_member(&admin, board, member, role)).await?;
+        }
+        let mut input = item_input(
+            source,
+            None,
+            "people follow the move",
+            Position::default(),
+            None,
+            None,
+        )?;
+        input.subscribers = vec![subscriber_id];
+        let item = bounded(store.create_item(&mover, input, None))
+            .await?
+            .value
+            .item
+            .id;
+
+        let head = bounded(store.head()).await?;
+        store.set_admin_grants_only(hosted);
+        let target_ref = Target::Move(ItemRef::Id(item), BoardRef::Id(target));
+        let moved = run(
+            mover_id,
+            "move_item_board",
+            target_ref,
+            bounded(move_task(
+                store.as_ref(),
+                &mover,
+                item,
+                target,
+                None,
+                None,
+                Precondition::default(),
+                u64::MAX,
+            )),
+        )
+        .await;
+        store.set_admin_grants_only(false);
+        let members = bounded(store.list_members(target, PageRequest::first())).await?;
+        let held = members
+            .items
+            .iter()
+            .any(|member| member.agent.id == subscriber_id);
+        if !accepted {
+            assert!(
+                matches!(
+                    moved,
+                    Err(StoreError::Forbidden(crate::ForbiddenReason::AdminRequired { board }))
+                        if board == target
+                ),
+                "row {row}: refused"
+            );
+            assert_eq!(bounded(store.head()).await?, head, "row {row}: head");
+            assert!(!held, "row {row}: subscriber membership");
+            continue;
+        }
+        let moved = moved?;
+        assert_eq!(moved.value.item.board_id, target, "row {row}");
+        let joined: Vec<_> = moved.value.joined.iter().map(|agent| agent.id).collect();
+        assert_eq!(joined, [subscriber_id], "row {row}: joined");
+        assert!(held, "row {row}: subscriber membership");
+    }
     Ok(())
 }

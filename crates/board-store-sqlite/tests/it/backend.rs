@@ -2237,12 +2237,6 @@ async fn item_searches_use_their_lookup_indexes() -> TestResult {
             "items_owner_board_number",
         ),
         (
-            "waiting_on",
-            "SELECT i.card FROM items AS i INDEXED BY items_waiting_on
-             WHERE i.waiting_on=?1 ORDER BY i.board_id,i.number LIMIT ?2",
-            "items_waiting_on",
-        ),
-        (
             "category",
             "SELECT i.card FROM statuses AS s INDEXED BY statuses_category
              CROSS JOIN items AS i INDEXED BY items_column ON i.status_id=s.id
@@ -2352,6 +2346,28 @@ async fn item_searches_use_their_lookup_indexes() -> TestResult {
     };
     let board = scoped_fixture_board(&store, &admin, "title-visible").await?;
     scoped_fixture_board(&store, &admin, "title-private").await?;
+    let waiting = board_store::FindItemsQuery::from_search(board_store::ItemSearch {
+        waiting_on: Some(member),
+        ..Default::default()
+    });
+    for after in [None, Some((board, 1))] {
+        let plan = test_support::find_rank_plan(&connection, &waiting, None, after)?;
+        let range = if after.is_some() {
+            "(agent_id=? AND (board_id,item_number)>(?,?))"
+        } else {
+            "(agent_id=?)"
+        };
+        assert!(
+            plan.iter().any(|step| step.starts_with("SEARCH w ")
+                && step.contains("item_waits_active_agent_rank")
+                && step.contains(range)),
+            "{plan:?}"
+        );
+        assert!(
+            !plan.iter().any(|step| step.contains("TEMP B-TREE")),
+            "{plan:?}"
+        );
+    }
     for granted in [false, true] {
         if granted {
             store
@@ -2370,6 +2386,96 @@ async fn item_searches_use_their_lookup_indexes() -> TestResult {
             "{plan:?}"
         );
     }
+    let mut task = task_input(board, "Fresh wait")?;
+    task.owner = admin.actor.id();
+    task.pull_requests
+        .push(board_core::PullRequestRef::parse("wait/repo#1")?);
+    let item = store.create_item(&admin, task, None).await?.value.item;
+    store
+        .set_waiting(
+            &admin,
+            item.id,
+            board_core::SetWaiting {
+                agent: member,
+                question: board_core::WaitingQuestion::parse("Ready?")?,
+                questions: None,
+            },
+            Precondition::default(),
+        )
+        .await?;
+    let mut stale = waiting.clone();
+    stale.active_before = Some(Timestamp(admin.now.0 + 1));
+    let page = store
+        .find_items(stale.clone(), PageRequest::first())
+        .await?;
+    assert_eq!(page.items.len(), 1);
+    assert_eq!(page.items[0].id, item.id);
+    stale.active_before = Some(admin.now);
+    assert_eq!(
+        store
+            .find_items(stale.clone(), PageRequest::first())
+            .await?
+            .items,
+        []
+    );
+    let plan = test_support::find_rank_plan(&connection, &stale, None, None)?;
+    assert!(
+        plan.iter().any(|step| step.starts_with("SEARCH i ")
+            && step.contains("items_activity")
+            && step.contains("<?")),
+        "stale rank search must seek the activity cutoff: {plan:?}"
+    );
+    assert!(
+        plan.iter()
+            .any(|step| step.contains("item_waits_active_item")),
+        "stale rank search must check the recipient by item: {plan:?}"
+    );
+    let mut exact = waiting.clone();
+    exact.selector = Some(board_store::FindItemsSelector::PullRequest(
+        board_core::PullRequestRef::parse("wait/repo#99")?,
+    ));
+    let mut repo = waiting.clone();
+    repo.selector = Some(board_store::FindItemsSelector::Repo(
+        board_core::RepoRef::parse("wait/missing")?,
+    ));
+    stale.selector = Some(board_store::FindItemsSelector::Repo(
+        board_core::RepoRef::parse("wait/repo")?,
+    ));
+    let mut state = waiting.clone();
+    state.owner_state = Some(board_core::AgentState::Active);
+    let mut category = state.clone();
+    category.owner_state = Some(board_core::AgentState::Disabled);
+    category.search.category = Some(StatusCategory::Backlog);
+    let mut field = waiting.clone();
+    field.search.fields.push("scope=missing".parse()?);
+    let mut title = waiting;
+    title.search.title = Some(board_core::TitleQuery::parse("Absent title")?);
+    let since = "item_waits_active_agent_since";
+    let rank = "item_waits_active_agent_rank";
+    let mut failures = Vec::new();
+    for (name, query, index) in [
+        ("exact", exact, "item_pull_requests_ref"),
+        ("repo", repo, "item_pull_requests_repo"),
+        ("repo-cutoff", stale, "items_activity"),
+        ("state", state, since),
+        ("state-category", category, since),
+        ("field", field, since),
+        ("title", title, rank),
+    ] {
+        let plan = test_support::find_rank_plan(&connection, &query, None, None)?;
+        let page = store.find_items(query, PageRequest::first()).await?;
+        let expected_len = usize::from(name == "state");
+        assert_eq!(page.items.len(), expected_len, "{name}");
+        let uses_index = plan.iter().any(|step| {
+            step.starts_with("SEARCH ")
+                && step.contains(index)
+                && (name != "repo-cutoff" || step.contains("<?"))
+        });
+        if !uses_index || plan.iter().any(|step| step.contains(rank)) != (index == rank) {
+            failures.push(format!("{name} expected {index}: {plan:?}"));
+        }
+    }
+    assert_eq!(failures, Vec::<String>::new(), "{}", failures.join("\n"));
     drop(store);
     Ok(())
 }
@@ -3769,6 +3875,267 @@ async fn hosted_activation_preserves_only_memberships_left_after_audit() -> Test
     ));
     board_store::conformance::inbox_board_access_contract(&store, &admin, board, other, removed)
         .await?;
+    store.close().await?;
+    Ok(())
+}
+
+/// A blocker row with a malformed board id fails the write that clears the
+/// last open blocker; the write changes nothing, and the same write succeeds
+/// after the row is repaired.
+#[tokio::test]
+async fn deps_cleared_admission_fails_the_write_on_a_malformed_blocker_board() -> TestResult {
+    for corrupt_first in [false, true] {
+        malformed_blocker_board_case(corrupt_first).await?;
+    }
+    Ok(())
+}
+
+/// One run of the malformed blocker board case. The blocker with the
+/// malformed board id is created first or second.
+async fn malformed_blocker_board_case(corrupt_first: bool) -> TestResult {
+    use board_core::{AgentLookup, ItemId};
+    use board_store::write_scope::{Target, run};
+    let ScopedReadFixture { dir, store, admin } = ScopedReadFixture::new().await?;
+    let admin_id = admin.actor.id().ok_or("admin id")?;
+    let reader = fixture_actor(&store, "deps-reader", 14, 10).await?;
+    let reader_id = reader.id().ok_or("reader id")?;
+    let granted = scoped_fixture_board(&store, &admin, "deps-granted").await?;
+    let remote = scoped_fixture_board(&store, &admin, "deps-remote").await?;
+    store
+        .add_member(&admin, granted, AgentLookup::Id(reader_id), None)
+        .await?;
+    let done = |board| {
+        let store = &store;
+        async move {
+            Ok::<_, board_store::StoreError>(
+                store.get_board(board).await?.value.task_statuses[5].id,
+            )
+        }
+    };
+    let task = |item: board_core::ItemId| match item {
+        ItemId::Task(task) => Ok(task),
+        ItemId::Project(_) => Err("task expected"),
+    };
+    let open = store
+        .create_item(&admin, task_input(granted, "Open blocker")?, None)
+        .await?
+        .value
+        .item
+        .id;
+    // Two closed blockers on the board without a grant: one keeps its board;
+    // the other gets a malformed board id below.
+    let mut remote_blockers = Vec::new();
+    for title in ["Closed blocker", "Corrupted blocker"] {
+        let item = store
+            .create_item(&admin, task_input(remote, title)?, None)
+            .await?
+            .value
+            .item
+            .id;
+        store
+            .move_item(
+                &admin,
+                item,
+                MoveTo {
+                    status: done(remote).await?,
+                    position: Position::Bottom,
+                },
+                None,
+                Precondition::default(),
+            )
+            .await?;
+        remote_blockers.push(item);
+    }
+    let closed = remote_blockers[usize::from(!corrupt_first)];
+    let mut dependent = task_input(granted, "Blocked task")?;
+    dependent.subscribers = vec![reader_id];
+    dependent.dependencies = vec![
+        task(open)?,
+        task(remote_blockers[0])?,
+        task(remote_blockers[1])?,
+    ];
+    let dependent = store
+        .create_item(&admin, dependent, None)
+        .await?
+        .value
+        .item
+        .id;
+    let raw = Connection::open(dir.path().join("board.db"))?;
+    raw.pragma_update(None, "foreign_keys", false)?;
+    let set_board = |board: &str| {
+        raw.execute(
+            "UPDATE items SET board_id=? WHERE id=?",
+            params![board, closed.to_string()],
+        )
+    };
+    set_board("not-a-board")?;
+    store.set_admin_grants_only(true);
+    let close_open = || async {
+        let to = MoveTo {
+            status: done(granted).await?,
+            position: Position::Bottom,
+        };
+        let target = Target::Item(board_core::ItemRef::Id(open), None);
+        let moved = store.move_item(&admin, open, to, None, Precondition::default());
+        tokio::time::timeout(
+            std::time::Duration::from_secs(12),
+            run(admin_id, "move_item", target, moved),
+        )
+        .await
+        .map_err(|_| board_store::StoreError::Internal("timed out".into()))?
+    };
+    let head = store.head().await?;
+    let failed = close_open().await;
+    assert!(
+        matches!(failed, Err(StoreError::Invalid(_))),
+        "{:?}",
+        failed.map(|_| ())
+    );
+    assert_eq!(store.head().await?, head, "a failed write adds no event");
+    let unchanged = store.get_item(open).await?.value;
+    assert_ne!(unchanged.card.status_id, done(granted).await?);
+    assert_eq!(
+        store.get_item(dependent).await?.value.card.open_deps,
+        Some(1)
+    );
+    set_board(&remote.to_string())?;
+    close_open().await?;
+    assert_eq!(
+        store.get_item(dependent).await?.value.card.open_deps,
+        Some(0)
+    );
+    let notices = store
+        .list_inbox(
+            reader_id,
+            board_store::InboxFilter {
+                topic: Some(board_core::Topic::DepsCleared),
+                ..board_store::InboxFilter::default()
+            },
+            PageRequest::first(),
+        )
+        .await?;
+    assert!(
+        notices.items.is_empty(),
+        "the reader has no grant on the remote board"
+    );
+    Ok(())
+}
+
+/// A `deps_cleared` notice for a recipient at the unread limit is counted in the
+/// overflow digest only when the recipient has a grant on every blocker board.
+#[tokio::test]
+async fn deps_cleared_overflow_digest_counts_only_recipients_with_every_blocker_board() -> TestResult
+{
+    use board_core::{AgentLookup, ItemId};
+    use board_store::write_scope::{Target, run};
+    // The topic counts, the digest item count and the message count.
+    type Digest = (Vec<(String, i64)>, i64, i64);
+    let ScopedReadFixture { dir, store, admin } = ScopedReadFixture::new().await?;
+    let admin_id = admin.actor.id().ok_or("admin id")?;
+    let inside = fixture_actor(&store, "digest-inside", 14, 10).await?;
+    let outside = fixture_actor(&store, "digest-outside", 15, 10).await?;
+    let ids = [inside.id().ok_or("inside id")?, outside.id().ok_or("id")?];
+    let granted = scoped_fixture_board(&store, &admin, "digest-granted").await?;
+    let remote = scoped_fixture_board(&store, &admin, "digest-remote").await?;
+    for (agent, boards) in [(ids[0], vec![granted, remote]), (ids[1], vec![granted])] {
+        for board in boards {
+            store
+                .add_member(&admin, board, AgentLookup::Id(agent), None)
+                .await?;
+        }
+    }
+    let done = store.get_board(granted).await?.value.task_statuses[5].id;
+    let remote_done = store.get_board(remote).await?.value.task_statuses[5].id;
+    let mut ends = Vec::new();
+    for (board, status) in [(granted, done), (remote, remote_done)] {
+        let item = store
+            .create_item(&admin, task_input(board, "Blocker")?, None)
+            .await?
+            .value
+            .item
+            .id;
+        ends.push((item, status));
+    }
+    // The blocker on the remote board is closed; the one on the granted board
+    // is open.
+    let (remote_item, remote_status) = ends[1];
+    let move_to = |status| MoveTo {
+        status,
+        position: Position::Bottom,
+    };
+    store
+        .move_item(
+            &admin,
+            remote_item,
+            move_to(remote_status),
+            None,
+            Precondition::default(),
+        )
+        .await?;
+    let ItemId::Task(open) = ends[0].0 else {
+        return Err("task expected".into());
+    };
+    let ItemId::Task(closed) = remote_item else {
+        return Err("task expected".into());
+    };
+    let mut dependent = task_input(granted, "Blocked task")?;
+    dependent.subscribers = ids.to_vec();
+    dependent.dependencies = vec![open, closed];
+    store.create_item(&admin, dependent, None).await?;
+
+    let raw = Connection::open(dir.path().join("board.db"))?;
+    for agent in ids {
+        raw.execute(
+            "UPDATE agents SET unread_count=10000 WHERE id=?",
+            [agent.to_string()],
+        )?;
+    }
+    let digest = |agent: board_core::AgentId| -> TestResult<Digest> {
+        let who = agent.to_string();
+        let mut topics = raw.prepare(
+            "SELECT topic,count FROM inbox_overflow_topics WHERE recipient=? ORDER BY topic",
+        )?;
+        let topics = topics
+            .query_map([&who], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<Result<Vec<_>, _>>()?;
+        let items = raw.query_row(
+            "SELECT overflow_item_count FROM agents WHERE id=?",
+            [&who],
+            |row| row.get(0),
+        )?;
+        let messages = raw.query_row(
+            "SELECT COUNT(*) FROM messages WHERE recipient=?",
+            [&who],
+            |row| row.get(0),
+        )?;
+        Ok((topics, items, messages))
+    };
+    let before = (digest(ids[0])?, digest(ids[1])?);
+    store.set_admin_grants_only(true);
+    let target = Target::Item(board_core::ItemRef::Id(ends[0].0), None);
+    let moved = store.move_item(
+        &admin,
+        ends[0].0,
+        move_to(ends[0].1),
+        None,
+        Precondition::default(),
+    );
+    tokio::time::timeout(
+        std::time::Duration::from_secs(12),
+        run(admin_id, "move_item", target, moved),
+    )
+    .await
+    .map_err(|_| board_store::StoreError::Internal("timed out".into()))??;
+
+    let (topics, items, messages) = digest(ids[0])?;
+    assert_eq!(topics, vec![("deps_cleared".to_owned(), 1)]);
+    assert_eq!(items, before.0.1 + 1, "the item is counted in the digest");
+    assert_eq!(messages, before.0.2 + 1, "one digest message");
+    assert_eq!(
+        digest(ids[1])?,
+        before.1,
+        "no digest change without a grant"
+    );
     store.close().await?;
     Ok(())
 }
@@ -7364,6 +7731,7 @@ async fn hosted_event_reads_require_a_budget_without_client_opt_in() -> TestResu
                     scope: board_core::ActivityScope::Board(board),
                     kinds: Vec::new(),
                     since: None,
+                    filters: board_core::ActivityFilters::default(),
                 },
                 PageRequest::first(),
                 member
@@ -11057,6 +11425,7 @@ async fn v7_history_migration_backfills_historical_project_activity() -> TestRes
                 scope: board_core::ActivityScope::Project(project_a),
                 kinds: Vec::new(),
                 since: None,
+                filters: board_core::ActivityFilters::default(),
             },
             board_core::PageRequest::first(),
         )
@@ -11067,6 +11436,7 @@ async fn v7_history_migration_backfills_historical_project_activity() -> TestRes
                 scope: board_core::ActivityScope::Project(project_b),
                 kinds: Vec::new(),
                 since: None,
+                filters: board_core::ActivityFilters::default(),
             },
             board_core::PageRequest::first(),
         )
@@ -15422,6 +15792,296 @@ fn runbook_40_to_39() -> Result<String, Box<dyn std::error::Error>> {
     runbook_step("  -- 40 → 39: put back the 0037 count index.")
 }
 
+fn runbook_48_to_47() -> Result<String, Box<dyn std::error::Error>> {
+    runbook_step("  -- 48 → 47: drop the event actor index.")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn event_actor_index_upgrade_preserves_store_and_cursor() -> TestResult {
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("activity.db");
+    let store = SqliteStore::open(&path)?;
+    test_actor(&store).await?;
+    let head = store.head().await?;
+    store.close().await?;
+
+    let step = runbook_48_to_47()?;
+    run_in_sqlite3_shell(&path, &step)?;
+    refused_44_to_43(&path, &step, "this step needs user_version 48", 47)?;
+    let index_keys = || -> TestResult<Option<String>> {
+        Ok(Connection::open(&path)?.query_row(
+            "SELECT group_concat(name) FROM (SELECT name FROM \
+             pragma_index_info('events_actor') ORDER BY seqno)",
+            [],
+            |row| row.get(0),
+        )?)
+    };
+    assert_eq!(index_keys()?, None);
+    let upgraded = SqliteStore::open(&path)?;
+    assert_eq!(upgraded.store_id(), head.store_id);
+    assert_eq!(upgraded.head().await?, head);
+    assert_eq!(index_keys()?.as_deref(), Some("actor,seq"));
+    upgraded.close().await?;
+    Ok(())
+}
+
+fn downgrade_to_waits(path: &std::path::Path) -> TestResult {
+    run_in_sqlite3_shell(path, &runbook_48_to_47()?)?;
+    run_in_sqlite3_shell(path, &favorites_downgrade()?)
+}
+
+fn favorites_downgrade() -> TestResult<String> {
+    runbook_step("  -- Remove the empty favorites table.")
+}
+
+#[tokio::test]
+async fn favorites_upgrade_and_downgrade_guards() -> TestResult {
+    let ScopedReadFixture { dir, store, admin } = ScopedReadFixture::new().await?;
+    let path = dir.path().join("board.db");
+    let board = scoped_fixture_board(&store, &admin, "favorites").await?;
+    let agent = admin.actor.id().ok_or("agent")?;
+    let task = store
+        .create_item(&admin, task_input(board, "Task")?, None)
+        .await?
+        .value
+        .item;
+    let head = store.head().await?;
+    let private = store.inbox_head(agent).await?;
+    store.close().await?;
+    let step = favorites_downgrade()?;
+    run_in_sqlite3_shell(&path, &runbook_48_to_47()?)?;
+    let version = 47_i64;
+    let conn = Connection::open(&path)?;
+    conn.pragma_update(None, "user_version", version + 1)?;
+    refused_44_to_43(&path, &step, "wrong favorites schema", version + 1)?;
+    conn.pragma_update(None, "user_version", version)?;
+    conn.execute(
+        "INSERT INTO favorites(agent,item) VALUES(?,?)",
+        params![agent.to_string(), task.id.to_string()],
+    )?;
+    refused_44_to_43(&path, &step, "favorites data remains", version)?;
+    conn.execute("DELETE FROM favorites", [])?;
+    drop(conn);
+    run_in_sqlite3_shell(&path, &step)?;
+    let predecessor = std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/migrations"))?
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let (number, _) = name.to_str()?.split_once('_')?;
+            number.parse::<u32>().ok()
+        })
+        .filter(|number| i64::from(*number) < version)
+        .max()
+        .ok_or("missing predecessor")?;
+    let count = board_store_sqlite::token_pass::count(&path, &std::fs::metadata(&path)?)?;
+    assert_eq!(count.schema_version, predecessor);
+    let store = SqliteStore::open(&path)?;
+    assert_eq!(store.store_id(), head.store_id);
+    assert_eq!(store.head().await?, head);
+    assert_eq!(store.inbox_head(agent).await?, private);
+    assert_eq!(store.get_item(task.id).await?.value.card, task);
+    let mut keyed = admin;
+    keyed.idempotency = Some(Idempotency {
+        key: board_core::IdempotencyKey::parse("favorite-key")?,
+        method: "favorite".into(),
+        fingerprint: board_core::Fingerprint::from_bytes([5; 32]),
+    });
+    store
+        .favorite(&keyed, board_core::ItemRef::Id(task.id))
+        .await?;
+    store.close().await?;
+    run_in_sqlite3_shell(&path, &runbook_48_to_47()?)?;
+    let conn = Connection::open(&path)?;
+    conn.execute("DELETE FROM favorites", [])?;
+    conn.execute_batch(
+        "CREATE TEMP TABLE saved_events AS SELECT * FROM inbox_events; DELETE FROM inbox_events;",
+    )?;
+    refused_44_to_43(&path, &step, "favorites data remains", version)?;
+    conn.execute("DELETE FROM idempotency WHERE method='favorite'", [])?;
+    conn.execute("INSERT INTO inbox_events SELECT * FROM saved_events", [])?;
+    refused_44_to_43(&path, &step, "favorites data remains", version)?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn favorite_changes_roll_back_and_deletes_notify_each_recipient_once() -> TestResult {
+    use board_core::{InboxEventBody, ItemId, ItemRef};
+
+    let ScopedReadFixture { dir, store, admin } = ScopedReadFixture::new().await?;
+    let board = scoped_fixture_board(&store, &admin, "favorites").await?;
+    let first = WriteCtx {
+        actor: fixture_actor(&store, "first-reader", 23, 11).await?,
+        ..admin.clone()
+    };
+    let second = WriteCtx {
+        actor: fixture_actor(&store, "second-reader", 24, 11).await?,
+        ..admin.clone()
+    };
+    let reader = first.actor.id().ok_or("reader")?;
+    let other = second.actor.id().ok_or("other")?;
+    let observer = admin.actor.id().ok_or("observer")?;
+    let parent = store
+        .create_item(&admin, task_input(board, "Parent")?, None)
+        .await?
+        .value
+        .item;
+    let ItemId::Task(parent_id) = parent.id else {
+        return Err("expected task".into());
+    };
+    let mut input = task_input(board, "Child")?;
+    input.parent = Some(parent_id);
+    let child = store.create_item(&admin, input, None).await?.value.item;
+    let path = dir.path().join("board.db");
+    let before = store.inbox_head(reader).await?;
+    Connection::open(&path)?.execute_batch(
+        "CREATE TRIGGER reject_favorite AFTER INSERT ON inbox_events
+         WHEN NEW.kind='favorites_changed' BEGIN SELECT RAISE(ABORT,'rollback'); END;",
+    )?;
+    assert!(store.favorite(&first, ItemRef::Id(child.id)).await.is_err());
+    Connection::open(&path)?.execute_batch("DROP TRIGGER reject_favorite;")?;
+    let empty = store
+        .list_favorites(&first.actor, false, None, None)
+        .await?;
+    assert_eq!(empty.items.len(), 0);
+    assert_eq!(empty.inbox_cursor, before);
+    assert_eq!(store.inbox_after(reader, &before, 10).await?.len(), 0);
+    let unread = store.unread_count(reader).await?;
+    store.favorite(&first, ItemRef::Id(child.id)).await?;
+    store.favorite(&first, ItemRef::Id(parent.id)).await?;
+    store.favorite(&second, ItemRef::Id(child.id)).await?;
+    assert_eq!(store.unread_count(reader).await?, unread);
+    let current = store.get_item(child.id).await?.value.card;
+    assert_eq!(current.version, child.version);
+    for bulk in [false, true] {
+        if bulk {
+            let single = store
+                .create_item(&admin, task_input(board, "Single")?, None)
+                .await?
+                .value
+                .item;
+            store.favorite(&first, ItemRef::Id(single.id)).await?;
+            let cursor = store.inbox_head(reader).await?;
+            store
+                .delete_item(&admin, single.id, false, false, Precondition::default())
+                .await?;
+            let events = store.inbox_after(reader, &cursor, 10).await?;
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].body, InboxEventBody::FavoritesChanged {});
+            let page = store
+                .list_favorites(&first.actor, false, None, None)
+                .await?;
+            assert_eq!(page.items.len(), 0);
+            for title in ["One", "Two"] {
+                let item = store
+                    .create_item(&admin, task_input(board, title)?, None)
+                    .await?
+                    .value
+                    .item;
+                for ctx in [&first, &second] {
+                    store.favorite(ctx, ItemRef::Id(item.id)).await?;
+                }
+            }
+        }
+        let heads = [
+            (&first.actor, reader, store.inbox_head(reader).await?),
+            (&second.actor, other, store.inbox_head(other).await?),
+            (&admin.actor, observer, store.inbox_head(observer).await?),
+        ];
+        if bulk {
+            store.delete_board(&admin, board).await?;
+        } else {
+            store
+                .delete_item(&admin, parent.id, true, false, Precondition::default())
+                .await?;
+        }
+        for (actor, agent, cursor) in heads {
+            let events = store.inbox_after(agent, &cursor, 10).await?;
+            assert_eq!(events.len(), usize::from(agent != observer));
+            for event in events {
+                assert_eq!(event.recipient, agent);
+                assert_eq!(event.body, InboxEventBody::FavoritesChanged {});
+            }
+            let page = store.list_favorites(actor, false, None, None).await?;
+            assert_eq!(page.items.len(), 0);
+        }
+        let rows: i64 =
+            Connection::open(&path)?
+                .query_row("SELECT count(*) FROM favorites", [], |row| row.get(0))?;
+        assert_eq!(rows, 0);
+    }
+    store.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn hidden_favorite_delete_notifies_only_current_members() -> TestResult {
+    use board_core::{AgentLookup, BoardRef, InboxEventBody, ItemRef};
+    use board_store::write_scope::{Target, run};
+
+    let ScopedReadFixture { dir, store, admin } = ScopedReadFixture::new().await?;
+    let board = scoped_fixture_board(&store, &admin, "hidden-favorite-delete").await?;
+    let reader = WriteCtx {
+        actor: fixture_actor(&store, "former-reader", 25, 11).await?,
+        ..admin.clone()
+    };
+    let reader_id = reader.actor.id().ok_or("reader")?;
+    let owner = admin.actor.id().ok_or("owner")?;
+    store
+        .add_member(&admin, board, AgentLookup::Id(reader_id), None)
+        .await?;
+    let item = store
+        .create_item(&admin, task_input(board, "Hidden")?, None)
+        .await?
+        .value
+        .item
+        .id;
+    store.set_admin_grants_only(true);
+    for (agent, ctx) in [(reader_id, &reader), (owner, &admin)] {
+        run(
+            agent,
+            "favorite",
+            Target::Item(ItemRef::Id(item), None),
+            store.favorite(ctx, ItemRef::Id(item)),
+        )
+        .await?;
+    }
+    run(
+        owner,
+        "remove_member",
+        Target::AdminBoard(BoardRef::Id(board)),
+        store.remove_member(&admin, board, AgentLookup::Id(reader_id), false),
+    )
+    .await?;
+    let page = store
+        .list_favorites(&reader.actor, true, Some(item), None)
+        .await?;
+    assert_eq!(page.items.len(), 0);
+    let before = store.inbox_head(owner).await?;
+    run(
+        owner,
+        "delete_item",
+        Target::Item(ItemRef::Id(item), None),
+        store.delete_item(&admin, item, false, false, Precondition::default()),
+    )
+    .await?;
+    assert_eq!(
+        store.inbox_head(reader_id).await?,
+        page.inbox_cursor,
+        "a hidden favorite delete must not advance the former member's inbox"
+    );
+    let events = store.inbox_after(owner, &before, 10).await?;
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].body, InboxEventBody::FavoritesChanged {});
+    let rows: i64 = Connection::open(dir.path().join("board.db"))?.query_row(
+        "SELECT count(*) FROM favorites WHERE item=?",
+        [item.to_string()],
+        |row| row.get(0),
+    )?;
+    assert_eq!(rows, 0);
+    store.close().await?;
+    Ok(())
+}
+
 fn runbook_46_to_45() -> Result<String, Box<dyn std::error::Error>> {
     runbook_step("  -- 46 → 45: remove item_waits and card.waits when single-wait compatible.")
 }
@@ -15438,6 +16098,7 @@ fn assert_wait_refusal(path: &std::path::Path, guard: &str, version: i64) -> Tes
 }
 
 fn check_active_wait_guards(source: &std::path::Path) -> TestResult {
+    downgrade_to_waits(source)?;
     let projected = "active wait projections must match";
     let expiry = "the upgrade must reproduce active wait expiry";
     let original = Connection::open(source)?;
@@ -15483,6 +16144,7 @@ fn check_wait_downgrade_guards(
     member: board_core::AgentId,
 ) -> TestResult {
     use board_core::WaitClearKind::{Answered, Cleared, Commented, Duplicate, Forced, Replaced};
+    downgrade_to_waits(source)?;
     let ended = "schema 45 must reproduce each ended wait";
     let single = "items must have at most one wait";
     let cases = [
@@ -15629,8 +16291,13 @@ fn check_wait_downgrade_guards(
     Ok(())
 }
 
+fn fixture_at_v45(path: &std::path::Path) -> TestResult {
+    downgrade_to_waits(path)?;
+    run_in_sqlite3_shell(path, &runbook_46_to_45()?)
+}
+
 fn fixture_at_v44(path: &std::path::Path) -> TestResult {
-    run_in_sqlite3_shell(path, &runbook_46_to_45()?)?;
+    fixture_at_v45(path)?;
     let connection = Connection::open(path)?;
     let count: i64 = connection.query_row(
         "SELECT count(*) FROM events WHERE client_session IS NOT NULL",
@@ -15690,7 +16357,7 @@ async fn wiki_v43_upgrade_preserves_board_and_cursor() -> TestResult {
         .board;
     let head = store.head().await?;
     store.close().await?;
-    run_in_sqlite3_shell(&path, &runbook_46_to_45()?)?;
+    fixture_at_v45(&path)?;
     run_in_sqlite3_shell(&path, &runbook_45_to_44()?)?;
     let downgrade = runbook_44_to_43()?;
     run_in_sqlite3_shell(&path, &downgrade)?;
@@ -15794,7 +16461,7 @@ async fn client_session_v44_upgrade_preserves_store_and_records_session() -> Tes
     let head = store.head().await?;
     store.close().await?;
 
-    run_in_sqlite3_shell(&path, &runbook_46_to_45()?)?;
+    fixture_at_v45(&path)?;
     let downgrade = runbook_45_to_44()?;
     run_in_sqlite3_shell(&path, &downgrade)?;
     refused_44_to_43(&path, &downgrade, "this step needs user_version 45", 44)?;
@@ -15898,7 +16565,7 @@ async fn client_session_v44_upgrade_preserves_store_and_records_session() -> Tes
             .join("client-session-upgrade.db.pre-45.bak")
             .is_file()
     );
-    run_in_sqlite3_shell(&path, &runbook_46_to_45()?)?;
+    fixture_at_v45(&path)?;
     refused_44_to_43(&path, &downgrade, "client_session data must be absent", 45)?;
     Ok(())
 }
@@ -15978,7 +16645,7 @@ async fn wiki_v44_downgrade_refuses_data_events_and_keys() -> TestResult {
         .update_wiki_page(&ctx, board, page.id, 1, "replacement".into(), limits)
         .await?;
     store.close().await?;
-    run_in_sqlite3_shell(&path, &runbook_46_to_45()?)?;
+    fixture_at_v45(&path)?;
     run_in_sqlite3_shell(&path, &runbook_45_to_44()?)?;
 
     let step = runbook_44_to_43()?;
@@ -21650,7 +22317,7 @@ async fn item_waits_upgrade_preserves_waits_store_id_and_history() -> TestResult
     let struct_wait_id = w_struct.wait_id.ok_or("missing structured wait_id")?;
     store.close().await?;
 
-    run_in_sqlite3_shell(&path, &runbook_46_to_45()?)?;
+    fixture_at_v45(&path)?;
     assert_eq!(
         board_store_sqlite::token_pass::count(&path, &std::fs::metadata(&path)?)?.schema_version,
         45
@@ -21685,6 +22352,7 @@ async fn item_waits_upgrade_preserves_waits_store_id_and_history() -> TestResult
     let expiry_copy = dir.path().join("expiry-copy.db");
     migrated.backup(&expiry_copy).await?;
     migrated.close().await?;
+    downgrade_to_waits(&expiry_copy)?;
     assert_wait_refusal(
         &expiry_copy,
         "the upgrade must reproduce active wait expiry",
@@ -21791,7 +22459,7 @@ async fn item_waits_upgrade_preserves_waits_store_id_and_history() -> TestResult
     let column_copy = dir.path().join("column-copy.db");
     column_store.backup(&column_copy).await?;
     column_store.close().await?;
-    run_in_sqlite3_shell(&column_copy, &runbook_46_to_45()?)?;
+    fixture_at_v45(&column_copy)?;
     let again = SqliteStore::open(&column_copy)?;
     assert_eq!(again.get_wait(task_plain.id).await?.wait, Some(wait));
     again.close().await?;
@@ -21885,6 +22553,33 @@ async fn item_waits_upgrade_preserves_waits_store_id_and_history() -> TestResult
     );
     assert_eq!(upgraded.head().await?, head);
     let writer = ctx(asker, 41);
+    let pages = async |agent, prefer_board, expected: &[board_core::ItemId]| -> TestResult {
+        let mut query = board_store::FindItemsQuery::from_search(board_store::ItemSearch {
+            waiting_on: Some(agent),
+            ..Default::default()
+        });
+        query.prefer_board = prefer_board;
+        let all = upgraded
+            .find_items(query.clone(), PageRequest::first())
+            .await?;
+        assert_eq!(
+            all.items.iter().map(|item| item.id).collect::<Vec<_>>(),
+            expected
+        );
+        let mut after = None;
+        for id in expected {
+            let page = upgraded
+                .find_items(query.clone(), PageRequest { limit: 1, after })
+                .await?;
+            assert_eq!(page.items.len(), 1);
+            assert_eq!(page.items[0].id, *id);
+            after = page.next;
+        }
+        assert!(after.is_none());
+        Ok(())
+    };
+    pages(recipient_id, None, &found_ids).await?;
+    pages(recipient_id, Some(board.id), &found_ids).await?;
     let reader = named_actor(&upgraded, "destination-reader", 79).await?;
     let viewer = reader.id().ok_or("reader")?;
     let dest = upgraded
@@ -21939,7 +22634,7 @@ async fn item_waits_upgrade_preserves_waits_store_id_and_history() -> TestResult
     let compatible = dir.path().join("compatible.db");
     answers.backup(&compatible).await?;
     answers.close().await?;
-    run_in_sqlite3_shell(&compatible, &runbook_46_to_45()?)?;
+    fixture_at_v45(&compatible)?;
     assert_eq!(
         Connection::open(&compatible)?
             .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0))?,
@@ -22000,6 +22695,7 @@ async fn item_waits_upgrade_preserves_waits_store_id_and_history() -> TestResult
         assert_eq!(read.clear_kind, Some(expected), "wait history kind");
         let copy = sample.with_extension("check.db");
         history.backup(&copy).await?;
+        downgrade_to_waits(&copy)?;
         let pre = Precondition::default();
         if matches!(expected, Commented | Cleared) {
             run_in_sqlite3_shell(&copy, &runbook_46_to_45()?)?;
@@ -22100,6 +22796,7 @@ async fn item_waits_upgrade_preserves_waits_store_id_and_history() -> TestResult
     let project_copy = dir.path().join("project-copy.db");
     projects.backup(&project_copy).await?;
     projects.close().await?;
+    downgrade_to_waits(&project_copy)?;
     assert_wait_refusal(&project_copy, "structured project waits must be absent", 46)?;
     for (item, wait) in [(task_plain.id, plain), (structured, w_struct.wait_id)] {
         upgraded
@@ -22174,6 +22871,7 @@ async fn item_waits_upgrade_preserves_waits_store_id_and_history() -> TestResult
         if item == task_plain.id {
             let moved = dir.path().join("moved-end.db");
             upgraded.backup(&moved).await?;
+            downgrade_to_waits(&moved)?;
             assert_wait_refusal(&moved, "ended waits must match the current board", 46)?;
         }
     }
@@ -22188,6 +22886,7 @@ async fn item_waits_upgrade_preserves_waits_store_id_and_history() -> TestResult
         .reactivate_wait(&admin, task_plain.id, plain, Precondition::default())
         .await?;
     assert_eq!(ranked()?, 2);
+    pages(recipient_id, Some(dest), &[task_plain.id, proj.id]).await?;
     upgraded
         .move_item_board(
             &admin,
@@ -22203,11 +22902,27 @@ async fn item_waits_upgrade_preserves_waits_store_id_and_history() -> TestResult
     assert_eq!(ranked()?, 2);
     let copy = dir.path().join("waits-upgrade-clean.db");
     upgraded.backup(&copy).await?;
+    let other = second.actor.id().ok_or("second recipient")?;
+    upgraded
+        .set_waiting_with_replace(
+            &admin,
+            proj.id,
+            board_core::SetWaiting {
+                agent: other,
+                ..wait_in("Project status", None)?
+            },
+            None,
+            Precondition::default(),
+        )
+        .await?;
+    pages(recipient_id, None, &[proj.id, task_plain.id]).await?;
+    pages(other, None, &[proj.id]).await?;
     upgraded.close().await?;
+    downgrade_to_waits(&copy)?;
     assert_wait_refusal(&copy, "ended waits must match the current board", 46)?;
     assert_eq!(
         board_store_sqlite::token_pass::count(&copy, &std::fs::metadata(&copy)?)?.schema_version,
-        SCHEMA_VERSION
+        46
     );
     Ok(())
 }

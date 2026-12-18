@@ -35,7 +35,7 @@ import { attachDnd } from "../dnd/dnd";
 import { isStale, STALE_OPTIONS } from "../filters";
 import { matchesPrFilter } from "../pullRequests";
 import { parsePrFilter } from "../pullRequests";
-import { hashQuery, itemHash, parseUnifiedRoute, unifiedItemHash, UNIFIED_HASH, withQuery } from "../route";
+import { hashQuery, itemHash, parseUnifiedRoute, unifiedItemHash, UNIFIED_HASH, withAttachment, withQuery } from "../route";
 import type { KnownCard, PaletteKit, PaletteProvider } from "../search/providers";
 import { SearchField } from "../ui/SearchField";
 import { createViewSearch, modalOpen } from "../search/viewSearch";
@@ -969,7 +969,7 @@ function Unified(props: UnifiedViewProps & { boards: readonly BoardSummary[] }):
     // The search the address carries wins (Back or Forward to it); typing never re-runs this.
     const q = untrack(() => (location.hash.includes("?") ? hashQuery(location.hash) : query()));
     const slug = current.entry.ctx.slug();
-    const hash = unifiedRowHref(slug, current.number, q);
+    const hash = withAttachment(unifiedRowHref(slug, current.number, q), shown.attachment ?? null);
     if (location.hash !== hash) props.replaceItem(hash);
   });
   const [agentsWanted, setAgentsWanted] = createSignal(false);

@@ -228,7 +228,37 @@ impl EventBody {
             | EventBody::AttachmentAdded { item, .. }
             | EventBody::AttachmentRemoved { item, .. } => Some(item),
             EventBody::RelationsChanged { item, .. } => item.as_mut(),
-            _ => None,
+            EventBody::WikiPageCreated { .. }
+            | EventBody::WikiPageUpdated { .. }
+            | EventBody::BoardCreated { .. }
+            | EventBody::BoardUpdated { .. }
+            | EventBody::BoardDeleted { .. }
+            | EventBody::MemberJoined { .. }
+            | EventBody::MemberLeft { .. }
+            | EventBody::MemberRoleChanged { .. }
+            | EventBody::BoardWatchChanged { .. }
+            | EventBody::StatusCreated { .. }
+            | EventBody::StatusUpdated { .. }
+            | EventBody::StatusesReordered { .. }
+            | EventBody::StatusDeleted { .. }
+            | EventBody::ColumnReranked { .. }
+            | EventBody::OwnerActivity { .. }
+            | EventBody::ItemDeleted { .. }
+            | EventBody::ItemCounters { .. }
+            | EventBody::CommentAdded { .. }
+            | EventBody::CommentEdited { .. }
+            | EventBody::CommentDeleted { .. }
+            | EventBody::CommentRevisionsPurged { .. }
+            | EventBody::ReactionAdded { .. }
+            | EventBody::ReactionRemoved { .. }
+            | EventBody::ThreadResolved { .. }
+            | EventBody::ThreadReopened { .. }
+            | EventBody::LabelCreated { .. }
+            | EventBody::LabelUpdated { .. }
+            | EventBody::LabelDeleted { .. }
+            | EventBody::SettingsChanged { .. }
+            | EventBody::AgentRegistered { .. }
+            | EventBody::AgentUpdated { .. } => None,
         };
         if let Some(card) = card {
             card.dep_count = None;
@@ -250,7 +280,37 @@ impl EventBody {
             | EventBody::AttachmentAdded { item, .. }
             | EventBody::AttachmentRemoved { item, .. } => Some(item),
             EventBody::RelationsChanged { item, .. } => item.as_ref(),
-            _ => None,
+            EventBody::WikiPageCreated { .. }
+            | EventBody::WikiPageUpdated { .. }
+            | EventBody::BoardCreated { .. }
+            | EventBody::BoardUpdated { .. }
+            | EventBody::BoardDeleted { .. }
+            | EventBody::MemberJoined { .. }
+            | EventBody::MemberLeft { .. }
+            | EventBody::MemberRoleChanged { .. }
+            | EventBody::BoardWatchChanged { .. }
+            | EventBody::StatusCreated { .. }
+            | EventBody::StatusUpdated { .. }
+            | EventBody::StatusesReordered { .. }
+            | EventBody::StatusDeleted { .. }
+            | EventBody::ColumnReranked { .. }
+            | EventBody::OwnerActivity { .. }
+            | EventBody::ItemDeleted { .. }
+            | EventBody::ItemCounters { .. }
+            | EventBody::CommentAdded { .. }
+            | EventBody::CommentEdited { .. }
+            | EventBody::CommentDeleted { .. }
+            | EventBody::CommentRevisionsPurged { .. }
+            | EventBody::ReactionAdded { .. }
+            | EventBody::ReactionRemoved { .. }
+            | EventBody::ThreadResolved { .. }
+            | EventBody::ThreadReopened { .. }
+            | EventBody::LabelCreated { .. }
+            | EventBody::LabelUpdated { .. }
+            | EventBody::LabelDeleted { .. }
+            | EventBody::SettingsChanged { .. }
+            | EventBody::AgentRegistered { .. }
+            | EventBody::AgentUpdated { .. } => None,
         }
     }
 }
@@ -675,12 +735,76 @@ pub enum ActivityKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ActivityScope {
+    /// Every readable board.
+    AllBoards,
     /// Every item on a board.
     Board(BoardId),
     /// Items associated with a project.
     Project(ProjectId),
     /// One item.
     Item(ItemId),
+}
+
+/// Optional filters shared by activity readers.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ActivityFilters {
+    /// Authenticated caller for local continuation binding, not a grant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub viewer: Option<AgentId>,
+    /// Actor whose events are included.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<AgentId>,
+    /// Boards included by the filter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boards: Option<Vec<BoardId>>,
+    /// Projects included by the filter.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub projects: Option<Vec<ProjectId>>,
+}
+
+/// A source selector needs an identity or a valid account reference.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum ActivitySourceError {
+    /// The caller has no identity for `me`.
+    #[error("source requires a signed-in identity")]
+    IdentityRequired,
+    /// The supplied reference has invalid syntax.
+    #[error("invalid activity source")]
+    Invalid,
+}
+
+impl ActivityFilters {
+    /// Resolves `me` without consulting a caller-supplied identity.
+    pub fn source_ref(
+        source: &str,
+        viewer: Option<AgentId>,
+    ) -> Result<crate::AgentLookup, ActivitySourceError> {
+        if source.trim() == "me" {
+            return viewer
+                .map(crate::AgentLookup::Id)
+                .ok_or(ActivitySourceError::IdentityRequired);
+        }
+        source.parse().map_err(|_| ActivitySourceError::Invalid)
+    }
+
+    /// Checks list lengths prior to reference resolution and deduplication.
+    pub fn validate_counts(
+        boards: Option<usize>,
+        projects: Option<usize>,
+    ) -> Result<(), crate::CoreError> {
+        for (field, count, max) in [
+            ("boards", boards, crate::limits::MAX_UNIFIED_BOARDS),
+            ("projects", projects, crate::limits::MAX_FILTER_VALUES),
+        ] {
+            if count.is_some_and(|count| !(1..=max).contains(&count)) {
+                return Err(crate::CoreError::invalid(
+                    field,
+                    format!("expected 1 to {max} values"),
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// A validated activity-feed query passed to a store.
@@ -693,6 +817,31 @@ pub struct ActivityQuery {
     /// Lower bound for the event stream, if supplied.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub since: Option<ActivitySince>,
+    /// Source, board and project filters.
+    #[serde(default)]
+    pub filters: ActivityFilters,
+}
+
+impl ActivityQuery {
+    /// Checks bounds and gives equivalent queries one continuation key.
+    pub fn normalize(&mut self, page: &crate::PageRequest) -> Result<(), crate::CoreError> {
+        crate::PageRequest::new(Some(page.limit), None)?;
+        ActivityFilters::validate_counts(
+            self.filters.boards.as_ref().map(Vec::len),
+            self.filters.projects.as_ref().map(Vec::len),
+        )?;
+        if let Some(boards) = &mut self.filters.boards {
+            boards.sort_unstable();
+            boards.dedup();
+        }
+        if let Some(projects) = &mut self.filters.projects {
+            projects.sort_unstable();
+            projects.dedup();
+        }
+        self.kinds.sort_unstable_by_key(|kind| *kind as u8);
+        self.kinds.dedup();
+        Ok(())
+    }
 }
 
 /// Why an item changed status.

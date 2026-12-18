@@ -1397,6 +1397,11 @@ pub(crate) fn events(
     .map(|(seq, tag)| Cursor { seq, tag, ..cursor });
     if filter.member.is_none() {
         attachments::hydrate_comment_events(conn, &mut events, None)?;
+    } else {
+        // A member sees no dependency count on an event card.
+        for event in &mut events {
+            event.body.clear_dependency_counts();
+        }
     }
     Ok(EventScan {
         events: events.into_iter().map(Arc::new).collect(),
@@ -1653,6 +1658,8 @@ const SCAN_WINDOW: i64 = 1024;
 /// The sequence and tag of an examined event row.
 type EventPosition = (Seq, EventTag);
 
+type ScopedEventRead<'a> = (AgentId, &'a Deadline, &'a Continuations);
+
 /// Read small, ordered batches. Only rows that pass the full grant check
 /// count towards the result. Replay preserves ordinary partial-scope rows
 /// so the transport can request a snapshot.
@@ -1807,8 +1814,6 @@ fn event_scope_visible(
     }
     Ok(true)
 }
-
-type ScopedEventRead<'a> = (AgentId, &'a Deadline, &'a Continuations);
 
 fn event_page_token(
     items: &mut Vec<Event>,
@@ -1995,11 +2000,14 @@ pub(crate) fn activity(
     timeline: StoreId,
     mut query: ActivityQuery,
     request: &PageRequest,
-    access: Option<ScopedEventRead<'_>>,
+    access: Option<(AgentId, &Deadline)>,
+    scans: &Continuations,
 ) -> Result<Page<Event>> {
-    let member = access.map(|(member, _, _)| member);
+    query.normalize(request).map_err(db::invalid)?;
+    let member = access.map(|(member, _)| member);
     if let Some(member) = member {
         match query.scope {
+            ActivityScope::AllBoards => {}
             ActivityScope::Board(board) => {
                 if !db::is_board_member(conn, board, member)? {
                     return Err(StoreError::NotFound { what: "board" });
@@ -2013,20 +2021,17 @@ pub(crate) fn activity(
             }
         }
     }
-    query.kinds.sort_unstable_by_key(|kind| *kind as u8);
-    query.kinds.dedup();
-    let scoped =
-        access.map(|(member, _, scans)| (scans, Scope::Activity(member, query.clone()), timeline));
-    let private = scoped
-        .as_ref()
-        .map(|(scans, scope, _)| scans.page_after(conn, timeline, request, scope))
-        .transpose()?
-        .flatten();
-    let after: Option<u64> = if private.is_some() {
-        private
-    } else {
-        token(request)?
+    let scope = match member {
+        Some(id) => Scope::Activity(id, query.clone()),
+        None => Scope::LocalActivity(query.clone()),
     };
+    let after = scans.page_after(conn, timeline, request, &scope)?;
+    let after = match after {
+        None if member.is_some() => token(request)?,
+        None if request.after.is_some() => return Err(StoreError::SnapshotRequired),
+        value => value,
+    };
+    let scoped = Some((scans, scope, timeline));
     let mut since_seq = 0;
     let mut since_at = None;
     match query.since {
@@ -2075,6 +2080,7 @@ pub(crate) fn activity(
     }
     kinds.sort_unstable();
     kinds.dedup();
+    let head = db::head(conn, timeline)?;
     if !query.kinds.is_empty()
         && kinds.is_empty()
         && !include_dependencies
@@ -2085,7 +2091,7 @@ pub(crate) fn activity(
         return Ok(Page {
             items: Vec::new(),
             next: None,
-            cursor: db::head(conn, timeline)?,
+            cursor: head,
         });
     }
 
@@ -2096,20 +2102,21 @@ pub(crate) fn activity(
         waiting: include_waiting,
         relations: include_relations,
     };
-    let head = db::head(conn, timeline)?;
     let (mut items, resume) = read_event_rows(
         conn,
         request.limit + 1,
         member,
         false,
         true,
-        access.map(|(_, deadline, _)| deadline),
+        access.map(|(_, deadline)| deadline),
         |position, batch| {
             activity_sql(
                 &query,
-                position.or(after),
-                since_seq,
-                since_at,
+                ActivityBounds {
+                    after: position.or(after),
+                    since_seq,
+                    since_at,
+                },
                 &kinds,
                 extra_filters,
                 batch,
@@ -2118,6 +2125,11 @@ pub(crate) fn activity(
     )?;
     if member.is_none() {
         attachments::hydrate_comment_events(conn, &mut items, None)?;
+    } else {
+        // A member sees no dependency count on an event card.
+        for event in &mut items {
+            event.body.clear_dependency_counts();
+        }
     }
     let next = event_page_token(&mut items, request, resume, |seq| db::encode(&seq), scoped)?;
     Ok(Page {
@@ -2140,11 +2152,16 @@ struct ActivityExtraFilters {
     relations: bool,
 }
 
-fn activity_sql(
-    query: &ActivityQuery,
+#[derive(Debug, Clone, Copy)]
+struct ActivityBounds {
     after: Option<u64>,
     since_seq: u64,
     since_at: Option<i64>,
+}
+
+fn activity_sql(
+    query: &ActivityQuery,
+    bounds: ActivityBounds,
     kinds: &[&str],
     extra_filters: ActivityExtraFilters,
     fetch_limit: i64,
@@ -2157,6 +2174,21 @@ fn activity_sql(
         values.push(fetch_limit.into());
     };
     match &query.scope {
+        ActivityScope::AllBoards => {
+            sql = format!(
+                "SELECT {PROJECTION} FROM events WHERE EXISTS(SELECT 1 FROM boards b WHERE b.id=events.board_id) AND (item_id IS NOT NULL OR kind IN {BOARD_ACTIVITY_KINDS})"
+            );
+            values = Vec::new();
+            append_activity_filters(
+                &mut sql,
+                &mut values,
+                bounds,
+                kinds,
+                extra_filters,
+                &query.filters,
+            )?;
+            limit(&mut sql, &mut values);
+        }
         ActivityScope::Board(board) => {
             // Item events, plus the board events that record who may do
             // what (membership, roles) and the board's own settings.
@@ -2167,11 +2199,10 @@ fn activity_sql(
             append_activity_filters(
                 &mut sql,
                 &mut values,
-                after,
-                since_seq,
-                since_at,
+                bounds,
                 kinds,
                 extra_filters,
+                &query.filters,
             )?;
             limit(&mut sql, &mut values);
         }
@@ -2183,11 +2214,10 @@ fn activity_sql(
             append_activity_filters(
                 &mut sql,
                 &mut values,
-                after,
-                since_seq,
-                since_at,
+                bounds,
                 kinds,
                 extra_filters,
+                &query.filters,
             )?;
             limit(&mut sql, &mut values);
         }
@@ -2200,11 +2230,10 @@ fn activity_sql(
                 append_activity_filters(
                     &mut arm,
                     &mut values,
-                    after,
-                    since_seq,
-                    since_at,
+                    bounds,
                     kinds,
                     extra_filters,
+                    &query.filters,
                 )?;
                 limit(&mut arm, &mut values);
                 Ok((arm, values))
@@ -2226,22 +2255,48 @@ fn activity_sql(
 fn append_activity_filters(
     sql: &mut String,
     values: &mut Vec<Value>,
-    after: Option<u64>,
-    since_seq: u64,
-    since_at: Option<i64>,
+    bounds: ActivityBounds,
     kinds: &[&str],
     extra: ActivityExtraFilters,
+    filters: &board_core::ActivityFilters,
 ) -> Result<()> {
     sql.push_str(" AND kind<>'owner_activity'");
     sql.push_str(" AND seq>?");
-    values.push(db::integer(since_seq)?.into());
-    if let Some(after) = after {
+    values.push(db::integer(bounds.since_seq)?.into());
+    if let Some(after) = bounds.after {
         sql.push_str(" AND seq<?");
         values.push(db::integer(after)?.into());
     }
-    if let Some(at) = since_at {
+    if let Some(at) = bounds.since_at {
         sql.push_str(" AND at>=?");
         values.push(at.into());
+    }
+    if let Some(source) = filters.source {
+        sql.push_str(" AND actor=?");
+        values.push(source.to_string().into());
+    }
+    if let Some(boards) = &filters.boards {
+        sql.push_str(" AND board_id IN (");
+        sql.push_str(&vec!["?"; boards.len()].join(","));
+        sql.push(')');
+        values.extend(boards.iter().map(|board| Value::Text(board.to_string())));
+    }
+    if let Some(projects) = &filters.projects {
+        sql.push_str(" AND (project_id IN (");
+        sql.push_str(&vec!["?"; projects.len()].join(","));
+        sql.push_str(") OR from_project_id IN (");
+        sql.push_str(&vec!["?"; projects.len()].join(","));
+        sql.push_str("))");
+        values.extend(
+            projects
+                .iter()
+                .map(|project| Value::Text(project.to_string())),
+        );
+        values.extend(
+            projects
+                .iter()
+                .map(|project| Value::Text(project.to_string())),
+        );
     }
     let dependency_filter = "(EXISTS(SELECT 1 FROM json_each(events.data,'$.changes') AS change WHERE json_extract(change.value,'$.field') IN ('dependencies','dependents')) OR EXISTS(SELECT 1 FROM json_each(events.data,'$.fields') AS field WHERE field.value='open_deps'))";
     let subscriber_filter = "EXISTS(SELECT 1 FROM json_each(events.data,'$.changes') AS change WHERE json_extract(change.value,'$.field')='subscription_level')";
@@ -2486,6 +2541,30 @@ enum FindPass {
     After,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum FindRank {
+    Item,
+    Member,
+    Recipient,
+}
+
+impl FindRank {
+    pub(crate) fn after(self) -> &'static str {
+        match self {
+            Self::Recipient => " AND (w.board_id,w.item_number)>(?,?)",
+            Self::Item | Self::Member => " AND (i.board_id,i.number)>(?,?)",
+        }
+    }
+
+    pub(crate) fn order(self) -> &'static str {
+        match self {
+            Self::Item => " ORDER BY i.board_id,i.number LIMIT ?",
+            Self::Member => " ORDER BY bm.board_id,i.number LIMIT ?",
+            Self::Recipient => " ORDER BY w.board_id,w.item_number LIMIT ?",
+        }
+    }
+}
+
 /// Finds items across boards (`find_items`).
 ///
 /// A driving source (an indexed criterion, the pull-request selector, or every
@@ -2504,7 +2583,11 @@ pub(crate) fn find_items(
     member: Option<AgentId>,
 ) -> Result<Page<ItemCard>> {
     query.validate()?;
-    let (base, base_values, rank_order) = find_source(query, member)?;
+    let (base, base_values, rank) = find_source(query, member)?;
+    let (board_key, number_key) = match rank {
+        FindRank::Recipient => (" AND w.board_id", " AND w.item_number>?"),
+        FindRank::Item | FindRank::Member => (" AND i.board_id", " AND i.number>?"),
+    };
     if let Some((board, member)) = query.prefer_board.zip(member) {
         db::require_board_member(conn, board, member)?;
     }
@@ -2563,28 +2646,31 @@ pub(crate) fn find_items(
                 values.extend([since.into(), id.into()]);
             }
             (Some((FindPass::Preferred, board)), resume) => {
-                sql.push_str(" AND i.board_id=?");
+                sql.push_str(board_key);
+                sql.push_str("=?");
                 values.push(board.to_string().into());
                 if let Some(FindKey::Rank(_, number)) = resume {
-                    sql.push_str(" AND i.number>?");
+                    sql.push_str(number_key);
                     values.push(db::integer(number)?.into());
                 }
             }
             (Some((FindPass::Before, board)), resume) => {
                 if let Some(FindKey::Rank(after, number)) = resume {
-                    sql.push_str(" AND (i.board_id,i.number)>(?,?)");
+                    sql.push_str(rank.after());
                     values.extend([after.to_string().into(), db::integer(number)?.into()]);
                 }
-                sql.push_str(" AND i.board_id<?");
+                sql.push_str(board_key);
+                sql.push_str("<?");
                 values.push(board.to_string().into());
             }
             // Resuming after the preferred board, the token's board is past it.
             (Some((FindPass::After, board)), None) => {
-                sql.push_str(" AND i.board_id>?");
+                sql.push_str(board_key);
+                sql.push_str(">?");
                 values.push(board.to_string().into());
             }
             (_, Some(FindKey::Rank(board, number))) => {
-                sql.push_str(" AND (i.board_id,i.number)>(?,?)");
+                sql.push_str(rank.after());
                 values.extend([board.to_string().into(), db::integer(number)?.into()]);
             }
             (None, None) => {}
@@ -2594,7 +2680,7 @@ pub(crate) fn find_items(
         } else if waiting_sort {
             sql.push_str(" ORDER BY w.since,w.item_id LIMIT ?");
         } else {
-            sql.push_str(rank_order);
+            sql.push_str(rank.order());
         }
         // Without a title every row matches, so a pass reads only what the
         // page still needs; a title search reads up to the rest of its budget.
@@ -2689,16 +2775,15 @@ pub(crate) fn find_items(
 
 /// The `find_items` driving source and every SQL criterion, without the
 /// keyset, order or limit. A title with no indexed criterion reads every
-/// item in `(board, number)` order; otherwise a stale cutoff walks the
-/// activity index (it only matches owned tasks), then an indexed search
-/// criterion, then the activity order or the owner-state index, then the
-/// pull-request selector. The ninth column says whether a row passes the
+/// item in `(board, number)` order. Waiting order uses the wait start index.
+/// Rank order uses the recipient index only when `waiting_on` is the sole
+/// indexed criterion. The ninth column says whether a row passes the
 /// criteria not already in `WHERE`.
 pub(crate) fn find_source(
     query: &FindItemsQuery,
     member: Option<AgentId>,
-) -> Result<(String, Vec<Value>, &'static str)> {
-    let rank = " ORDER BY i.board_id,i.number LIMIT ?";
+) -> Result<(String, Vec<Value>, FindRank)> {
+    let mut rank = FindRank::Item;
     let stale = query.active_before;
     let activity_sort = query.sort == ItemSort::Activity;
     let search = &query.search;
@@ -2706,7 +2791,7 @@ pub(crate) fn find_source(
     let mut values: Vec<Value> = Vec::new();
     let mut owner_state_index = false;
     // A title alone drives nothing: it is matched on the rows another source reads.
-    let indexed_search = ItemSearch {
+    let mut indexed_search = ItemSearch {
         title: None,
         ..search.clone()
     };
@@ -2739,7 +2824,7 @@ pub(crate) fn find_source(
             let sql = format!(
                 "{card},({filter}) FROM board_members bm INDEXED BY board_members_agent CROSS JOIN items i ON i.board_id=bm.board_id WHERE bm.agent_id=?"
             );
-            return Ok((sql, values, " ORDER BY bm.board_id,i.number LIMIT ?"));
+            return Ok((sql, values, FindRank::Member));
         }
         return Ok((
             format!("{card},({filter}) FROM items i WHERE 1=1"),
@@ -2763,6 +2848,23 @@ pub(crate) fn find_source(
         values.push(stale.0.into());
         format!(
             "{card} FROM items i INDEXED BY items_activity WHERE i.kind='task' AND i.owner IS NOT NULL AND (i.owner_active_at IS NULL)=0 AND COALESCE(i.owner_active_at,9223372036854775807)<?"
+        )
+    } else if query.sort == ItemSort::Rank
+        && query.selector.is_none()
+        && query.owner_state.is_none()
+        && indexed_search
+            == (ItemSearch {
+                waiting_on: search.waiting_on,
+                ..ItemSearch::default()
+            })
+        && let Some(agent) = indexed_search.waiting_on.take()
+    {
+        rank = FindRank::Recipient;
+        values.push(agent.to_string().into());
+        format!(
+            "{card} FROM item_waits w INDEXED BY item_waits_active_agent_rank \
+             CROSS JOIN items i ON i.id=w.item_id \
+             WHERE w.agent_id=? AND w.state='active'"
         )
     } else if query.selector.is_none() && !indexed_search.is_empty() {
         // A search matches unowned tasks and projects too, whatever the
@@ -2795,7 +2897,7 @@ pub(crate) fn find_source(
         }
         values.push(db::enum_text(&owner_state)?.into());
     }
-    append_search_filters(search, &mut sql, &mut values)?;
+    append_search_filters(&indexed_search, &mut sql, &mut values)?;
     if let Some(kind) = query.kind {
         sql.push_str(" AND i.kind=?");
         values.push(db::enum_text(&kind)?.into());
@@ -3072,9 +3174,11 @@ pub fn activity_sql_without_extra_filters(
 ) -> Result<(String, Vec<Value>)> {
     activity_sql(
         query,
-        after,
-        since_seq,
-        since_at,
+        ActivityBounds {
+            after,
+            since_seq,
+            since_at,
+        },
         kinds,
         ActivityExtraFilters::default(),
         i64::from(fetch_limit),
