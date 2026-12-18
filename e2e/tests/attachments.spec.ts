@@ -270,6 +270,49 @@ test("a stream reset keeps the attachment search and open folders", async ({ pag
   await expect(folder).toHaveAttribute("aria-expanded", "true");
 });
 
+test("attachment search finds a path on the next page", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "pages");
+  await createTask(state, board, "Read reports");
+  for (const name of ["first.txt", "reports/second.txt"]) {
+    await upload(state, { item: `${board}#1`, name, type: "text/plain" }, Buffer.from(name));
+  }
+  await page.route("**/api/v1/rpc", route => {
+    const request = route.request().postDataJSON();
+    if (request.method !== "list_attachments") return route.fallback();
+    request.params.limit = 1;
+    return route.continue({ postData: JSON.stringify(request) });
+  });
+  await authorize(page, state);
+  await page.goto(`${boardUrl(state, board)}/i/1`);
+  const files = section(page);
+  await expect(files.getByTestId("attachments-more")).toBeVisible();
+  await expect(files.getByTestId("attachment-open")).toHaveText("first.txt");
+  await files.getByRole("searchbox").fill("reports/");
+  await expect(files.getByTestId("attachment-open")).toHaveText("second.txt");
+});
+
+test("without attachment.paths a nested file uses only its name", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "flat");
+  await createTask(state, board, "Read reports");
+  await upload(state, { item: `${board}#1`, name: "reports/one.txt", type: "text/plain" }, Buffer.from("one"));
+  await page.route("**/api/v1/hello", async route => {
+    const response = await route.fetch();
+    const json = await response.json();
+    json.manifest.features = json.manifest.features.filter((name: string) => name !== "attachment.paths");
+    await route.fulfill({ response, json });
+  });
+  await authorize(page, state);
+  await page.goto(`${boardUrl(state, board)}/i/1`);
+  const files = section(page);
+  await expect(files.getByTestId("attachment-open")).toHaveText("one.txt");
+  await expect(files.getByRole("tree")).toHaveCount(0);
+  await expect(files.getByRole("searchbox")).toHaveCount(0);
+  await files.getByTestId("attachment-open").click();
+  await expect(page.getByRole("tab", { selected: true })).toHaveAttribute("title", "one.txt");
+});
+
 test("the preview renders files in tabs, caps large files and reopens from a copied link", async ({ page }) => {
   const state = readState();
   const board = await createBoard(state, "previews");
