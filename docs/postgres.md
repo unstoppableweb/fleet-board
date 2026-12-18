@@ -87,8 +87,8 @@ owner. A grant on one of them is refused by the schema check.
 Stop `boardd` and automatic restarts. Drain and close all workspace pools.
 The wait upgrade requires an offline workspace. Apply the owner logging
 settings above to existing roles. If `auto_explain` is loaded, pin
-`auto_explain.log_min_duration = -1` for both roles. Start matching clients
-only on success.
+`auto_explain.log_min_duration = -1` for both roles. Keep clients offline
+through the runtime check below.
 
 The command takes the [workspace lock](#the-workspace-lock). If another
 session holds the lock, the command exits 3 and changes nothing. It
@@ -109,6 +109,19 @@ version: 0 -> 9 (created)        # or "8 -> 9 (upgraded)", or "9 -> 9 (already c
 ```
 
 The `store_id` stays the same on every next run.
+
+When `boardd migrate` succeeds, copy `store_id` from its stdout. For an
+upgrade to version 9, connect as the owner and grant the runtime role
+access to the new table:
+
+```sql
+GRANT SELECT, INSERT, UPDATE ON SCHEMA.item_waits TO RUNTIME;
+```
+
+Use the runtime role for the open check. On the `board_store_postgres`
+runtime `Endpoint`, call `open_runtime(schema, Some(store_id))` with the
+schema and store ID from the command output. Start matching clients only
+if the check returns the same store ID.
 
 | Option | Variable | Meaning |
 |---|---|---|
