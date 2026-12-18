@@ -185,8 +185,12 @@ export function BoardActivityPanel(props: ActivityPanelProps): JSX.Element {
       pending = undefined;
     }
   };
+  let focusSeq: string | undefined;
   if (mine) {
     const refresh = (): void => {
+      const row = document.activeElement?.closest<HTMLElement>("[data-seq]");
+      focusSeq = row && body?.contains(row) ? row.dataset.seq : undefined;
+      if (focusSeq) closeButton?.focus();
       void feed.reload();
       void readBoards();
     };
@@ -271,6 +275,11 @@ export function BoardActivityPanel(props: ActivityPanelProps): JSX.Element {
   createEffect(() => {
     track();
     if (!feed.loaded && body) body.scrollTop = 0;
+    if (focusSeq && feed.loaded) {
+      const row = body?.querySelector(`[data-seq="${focusSeq}"]`);
+      if (document.activeElement === closeButton) row?.querySelector<HTMLElement>(".activity-item a")?.focus();
+      if (!row || document.activeElement !== closeButton) focusSeq = undefined;
+    }
   });
   const errorText = (): string => {
     track();
