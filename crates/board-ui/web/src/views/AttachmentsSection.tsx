@@ -6,7 +6,7 @@
 // The card count is in the entry; the comment chips and the comment form's
 // attach control are the panel's. Every byte goes through an authenticated `fetch` and an object URL
 // (see `Attachments.tsx`); names are agent-written: text only.
-import { createSignal, For, Show, type Accessor, type JSX } from "solid-js";
+import { createSignal, For, onCleanup, onMount, Show, type Accessor, type JSX } from "solid-js";
 import type { Attachment } from "../api/types";
 import { attachmentErrorText, canRemoveAttachment, formatBytes } from "../store/attachments";
 import type { UploadFile } from "../store/itemController";
@@ -16,6 +16,10 @@ import { redactText } from "../safeLinks";
 import { Button } from "../ui/Button";
 import "./panelStyles";
 import { CloseIcon } from "../ui/icons";
+import { attachmentName } from "./attachmentName";
+import { lazyPanel } from "./lazy";
+
+const AttachmentTree = lazyPanel(() => import("./AttachmentTree.jsx").then(module => module.default), "the attachment list");
 
 /** One attachment in the section: name (download), size, type, uploader, time; preview and remove. */
 function AttachmentRow(p: { env: AttachmentsEnv; attachment: Attachment; frozen: () => boolean; removing: Accessor<string | null>; remove: (a: Attachment) => void }): JSX.Element {
@@ -26,10 +30,10 @@ function AttachmentRow(p: { env: AttachmentsEnv; attachment: Attachment; frozen:
     return canRemoveAttachment(a, p.env.self, p.env.controller.store.card?.owner?.id, p.env.admin());
   };
   return (
-    <li class="attachment" data-testid="attachment" data-id={a.id} data-name={redactText(a.name)} data-type={redactText(a.content_type)} data-comment={a.comment_id}>
+    <div class="attachment" data-testid="attachment" data-id={a.id} data-name={redactText(a.name)} data-type={redactText(a.content_type)} data-comment={a.comment_id}>
       <div class="attachment-line">
         <button type="button" class="link-button attachment-name" data-testid="attachment-open" title={redactText(`Open ${a.name}`)} onClick={(event) => p.env.preview(a, event.currentTarget)}>
-          {redactText(a.name)}
+          {attachmentName(a.name)}
         </button>
         <span class="attachment-size" data-testid="attachment-size">
           {formatBytes(a.size)}
@@ -59,7 +63,7 @@ function AttachmentRow(p: { env: AttachmentsEnv; attachment: Attachment; frozen:
         </Show>
         <time dateTime={new Date(a.created_at).toISOString()}>{ago(a.created_at, p.env.now())}</time>
       </div>
-    </li>
+    </div>
   );
 }
 
@@ -71,6 +75,18 @@ export default function AttachmentsSection(p: { env: AttachmentsEnv; frozen: () 
   const [over, setOver] = createSignal(false);
   const [removing, setRemoving] = createSignal<string | null>(null);
   let input: HTMLInputElement | undefined;
+  let lost: Attachment | undefined;
+  const row = (file: Attachment) => {
+    const node = <AttachmentRow env={p.env} attachment={file} frozen={p.frozen} removing={removing} remove={remove} /> as HTMLElement;
+    onCleanup(() => {
+      if (node.parentElement?.contains(document.activeElement)) lost = file;
+    });
+    onMount(() => {
+      if (lost === file && document.activeElement === document.body) node.querySelector("button")?.focus();
+      if (lost === file) lost = undefined;
+    });
+    return node;
+  };
   const list = (): readonly Attachment[] => {
     p.env.track();
     return store.attachments.all;
@@ -171,9 +187,11 @@ export default function AttachmentsSection(p: { env: AttachmentsEnv; frozen: () 
         </Button>
       </div>
       <Show when={list().length > 0} fallback={<p class="muted attach-hint">{store.attachments.loaded || failed() ? "No attachments. Drop files here or use Attach files." : "Loading…"}</p>}>
-        <ul class="attachments" data-testid="attachments">
-          <For each={list()}>{(a) => <AttachmentRow env={p.env} attachment={a} frozen={p.frozen} removing={removing} remove={remove} />}</For>
-        </ul>
+        <Show when={count() > 1 || list().length > 1 || list()[0]?.name.includes("/")} fallback={
+          <ul class="attachments" data-testid="attachments"><For each={list()}>{file => <li>{row(file)}</li>}</For></ul>
+        }>
+          <AttachmentTree files={list()} row={row} />
+        </Show>
       </Show>
       <Show
         when={failed()}

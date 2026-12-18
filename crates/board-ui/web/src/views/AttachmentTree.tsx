@@ -1,0 +1,111 @@
+import { createEffect, createMemo, createSignal, For, Show, type JSX } from "solid-js";
+import type { Attachment } from "../api/types";
+import { redactText } from "../safeLinks";
+import { ChevronRightIcon } from "../ui/icons";
+import { attachmentGroups, attachmentIndex } from "./attachmentTree";
+import { attachmentName } from "./attachmentName";
+import "../styles/attachment-tree.css";
+
+interface TreeProps {
+  files: readonly Attachment[];
+  row: (file: Attachment) => JSX.Element;
+}
+
+export default function AttachmentTree(props: TreeProps): JSX.Element {
+  const files = createMemo(() => props.files);
+  const index = createMemo(() => attachmentIndex(files()));
+  const groups = createMemo(() => attachmentGroups(index(), ""));
+  const [open, setOpen] = createSignal(new Set<string>());
+  let tree!: HTMLUListElement;
+  let nodes: HTMLElement[] = [];
+  let active: HTMLElement | undefined;
+
+  function tabStops(node: HTMLElement, value: number): void {
+    node.tabIndex = value;
+    if (!node.hasAttribute("aria-expanded")) {
+      for (const button of node.querySelectorAll("button")) {
+        button.tabIndex = button.matches(".attachment-name") ? -1 : value;
+      }
+    }
+  }
+
+  function activate(node: HTMLElement | undefined): void {
+    if (active) tabStops(active, -1);
+    active = node;
+    if (active) tabStops(active, 0);
+  }
+
+  createEffect(() => {
+    groups();
+    open();
+    const position = active ? nodes.indexOf(active) : 0;
+    nodes = [...tree.querySelectorAll<HTMLElement>("[role=treeitem]")];
+    for (const node of nodes) tabStops(node, -1);
+    const lost = active && !tree.contains(active);
+    if (!active || lost) activate(nodes[position] ?? nodes.at(-1));
+    else tabStops(active, 0);
+    if (lost && document.activeElement === document.body) active?.focus();
+  });
+
+  function keys(event: KeyboardEvent): void {
+    if (event.altKey || event.metaKey || event.ctrlKey || event.shiftKey || event.isComposing || !active) return;
+    const target = event.target;
+    if (target !== active && !(target instanceof Element && target.matches(".attachment-name"))) return;
+    const at = nodes.indexOf(active);
+    const expanded = active.getAttribute("aria-expanded");
+    let next: HTMLElement | undefined | null;
+    switch (event.key) {
+      case "Home": next = nodes[0]; break;
+      case "End": next = nodes.at(-1); break;
+      case "ArrowDown": next = nodes[at + 1]; break;
+      case "ArrowUp": next = nodes[at - 1]; break;
+      case "ArrowLeft":
+        if (expanded === "true") active.querySelector("button")?.click();
+        else next = active.parentElement?.closest<HTMLElement>("[role=treeitem]");
+        break;
+      case "ArrowRight":
+        if (expanded === "false") active.querySelector("button")?.click();
+        else if (expanded) next = nodes[at + 1];
+        break;
+      case "Enter": {
+        if (target !== active || event.repeat) return;
+        const button = active.querySelector("button");
+        if (!expanded) button?.focus();
+        button?.click();
+        break;
+      }
+      default: return;
+    }
+    event.preventDefault();
+    next?.focus();
+  }
+
+  function branch(parent: string): JSX.Element {
+    return <For each={groups().get(parent)}>{node => {
+      if (typeof node !== "string") return <li role="treeitem" aria-label={redactText(node.name)}>{props.row(node)}</li>;
+      const expanded = () => open().has(node);
+      return (
+        <li role="treeitem" aria-label={redactText(node)} aria-expanded={expanded()}>
+          <button type="button" class="attachment-folder" tabIndex={-1} onClick={event => {
+            event.currentTarget.parentElement?.focus();
+            const paths = new Set(open());
+            if (!paths.delete(node)) paths.add(node);
+            setOpen(paths);
+          }}>
+            <ChevronRightIcon />{attachmentName(node)}
+          </button>
+          <Show when={expanded()}><ul class="attachments" role="group">{branch(node)}</ul></Show>
+        </li>
+      );
+    }}</For>;
+  }
+
+  return (
+    <ul ref={tree} class="attachments attachment-tree" data-testid="attachments" role="tree" aria-label="Attachments"
+      onKeyDown={keys} onFocusIn={event => {
+        if (event.target instanceof Element) activate(event.target.closest<HTMLElement>("[role=treeitem]") ?? undefined);
+      }}>
+      {branch("")}
+    </ul>
+  );
+}
