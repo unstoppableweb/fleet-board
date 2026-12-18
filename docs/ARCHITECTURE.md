@@ -6193,8 +6193,8 @@ Decision record: `docs/decisions/0001-web-ui-stack.md`.
     before showing Source or rendering. A detected token leaves only a notice and
     Download. Keep the original bytes, attachment route and sniff rules.
     Reports are static. Guest scripts do not run. Chromium sent UDP from
-    the interactive test guest. Script support requires stronger isolation
-    (fleet-board#616). Source, tab changes and close destroy the current
+    the interactive test guest. Script support requires stronger isolation.
+    Source, tab changes and close destroy the current
     guest and channel (§9).
 - **Budgets**: ≤ 80 KB gzipped JS + CSS for the **first load**: the entry
   script and stylesheet `index.html` references plus every file it

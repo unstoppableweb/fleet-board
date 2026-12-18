@@ -2001,7 +2001,7 @@ message API. See ARCHITECTURE §§8.2 and 9 for the boundary and limits.
 Report scripts do not run. The guest always has an empty sandbox attribute.
 Only the fixed shell has a script grant for the private channel. Chromium
 sent WebRTC UDP packets from the interactive test guest. Script support
-requires stronger isolation and a probe with zero UDP arrivals (fleet-board#616).
+requires stronger isolation and a probe with zero UDP arrivals.
 Run the report cases in `security.spec.ts`, `attachments.spec.ts` and
 `token-link.spec.ts`. Count browser requests, daemon ingress and loopback HTTP, TCP and
 ICE traffic. Check the exact list of static CSP failures separately. Count
