@@ -128,7 +128,7 @@ function addCopyButtons(root: HTMLElement): void {
   }
 }
 
-function Report(props: { tab: PreviewTab; source: string; fallback?: () => void }): JSX.Element {
+function Report(props: { tab: PreviewTab; panel: HTMLElement; source: string; fallback?: () => void }): JSX.Element {
   const [source, setSource] = props.tab.mode;
   const [state, setState] = createSignal<ReportState>(props.source ? "loading" : "blocked");
   const [retry, setRetry] = createSignal(0);
@@ -139,8 +139,8 @@ function Report(props: { tab: PreviewTab; source: string; fallback?: () => void 
     if (raw && state() === "loaded") return void setState("source");
     setState("loading");
     onCleanup(showReport(host, props.source, raw, result => {
-      if ((result === "failed" || result === "complex") && props.fallback) return props.fallback();
-      setState(result);
+      if (props.fallback && ["failed", "complex", "limit", "markup"].includes(result)) return props.fallback();
+      setState(result === "markup" ? "blocked" : result);
     }));
   }));
   return (
@@ -158,7 +158,7 @@ function Report(props: { tab: PreviewTab; source: string; fallback?: () => void 
       </Show>
       <Show when={state() === "loading"}><span role="status">Checking report…</span></Show>
       <Show when={state() === "failed"}>
-        <div role="status">Could not show this report. <Button size="sm" onClick={() => setRetry(value => value + 1)}>Retry</Button></div>
+        <div role="status">Could not show this report. <Button size="sm" onClick={() => { props.panel.focus(); setRetry(value => value + 1); }}>Retry</Button></div>
       </Show>
       <Show when={state() === "source" || state() === "complex" || state() === "blocked"}>
         <pre class="preview-text" data-testid="preview-text">{state() === "blocked" ? "Source redacted." : props.source}</pre>
@@ -244,7 +244,7 @@ function Body(p: { env: AttachmentsEnv; attachment: Attachment; tab: PreviewTab;
         )}
       </Show>
       <Show when={(() => { const value = loaded(); return value.state === "report" ? value : null; })()} keyed>
-        {value => <Report tab={tab} source={value.source}
+        {value => <Report tab={tab} panel={body} source={value.source}
           fallback={generic ? undefined : () => setLoaded({ state: "text", text: value.source, whole: true })} />}
       </Show>
       <Show when={(() => { const v = loaded(); return v.state === "image" ? v.url : null; })()}>

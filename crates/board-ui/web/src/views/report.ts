@@ -41,13 +41,13 @@ function clean(groups: unknown): boolean {
 
 export type ReportState = "loading" | "loaded" | "blocked" | "failed" | "source" | "limit" | "complex";
 
-export function showReport(host: HTMLElement, html: string, source: boolean, status: (state: ReportState) => void) {
+export function showReport(host: HTMLElement, html: string, source: boolean, status: (state: ReportState | "markup") => void) {
   const frame = document.createElement("iframe");
   const challenge = "v1:" + Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, "0")).join("");
   let port: MessagePort | undefined;
   let stage: "start" | "ready" | "check" | "approved" | "loaded" | "closed" = "start";
   const timer = window.setTimeout(() => close("failed"), 10000);
-  function close(result?: ReportState) {
+  function close(result?: ReportState | "markup") {
     if (stage === "closed") return;
     stage = "closed";
     clearTimeout(timer);
@@ -63,7 +63,7 @@ export function showReport(host: HTMLElement, html: string, source: boolean, sta
     if (stage === "check") {
       if (event.data === "limit") return close("limit");
       try {
-        if (event.data === "blocked") return close("blocked");
+        if (event.data === "blocked") return close("markup");
         const images = event.data.pop();
         if (!clean(event.data)) return close("blocked");
         if (!Array.isArray(images) || images.some(bytes => !(bytes instanceof Uint8Array))) return close("limit");
