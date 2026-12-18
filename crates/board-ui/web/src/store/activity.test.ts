@@ -325,6 +325,36 @@ describe("My Activity", () => {
     expect(seqs(feed)).toEqual([2]);
   });
 
+  it("a failed batch retries in place and a missing item does not retry", async () => {
+    const { rpc, calls } = fakeRpc();
+    const feed = new ActivityFeed(rpc, { mine: true, resolveRefs: true });
+    const load = feed.load();
+    calls[0]?.resolve(page([event(8, "comment_added"), event(7, "comment_added", "tsk_2")], 8, "older"));
+    await load;
+    feed.resolve("tsk_1");
+    feed.resolve("tsk_2");
+    await flush();
+    calls[1]?.reject({ code: "unavailable" });
+    await flush();
+    expect(feed.lookupFailed("tsk_1")).toBe(true);
+    expect(feed.lookupFailed("tsk_2")).toBe(true);
+    feed.resolve("tsk_1", true);
+    expect(feed.lookupFailed("tsk_2")).toBe(false);
+    await flush();
+    expect(calls[2]).toMatchObject({ method: "resolve_items", params: { refs: ["tsk_1", "tsk_2"] } });
+    const item = { id: "tsk_1", number: 1, board_id: "brd_b", title: "Found", kind: "task" };
+    calls[2]?.resolve({ items: [{ ref: item.id, item }], cursor: `${store}.8.t` });
+    await flush();
+    expect(feed.item("tsk_1")?.title).toBe("Found");
+    expect(feed.item("tsk_2")).toBeUndefined();
+    expect(feed.lookupFailed("tsk_2")).toBe(false);
+    feed.resolve("tsk_2");
+    await flush();
+    expect(calls).toHaveLength(3);
+    expect(seqs(feed)).toEqual([8, 7]);
+    expect(feed.more).toBe(true);
+  });
+
   it("a lookup omits an item and a selected board becomes unreadable", async () => {
     const { rpc, calls } = fakeRpc();
     const feed = new ActivityFeed(rpc, { mine: true, resolveRefs: true });

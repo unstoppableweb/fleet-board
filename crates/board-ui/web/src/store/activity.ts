@@ -119,7 +119,7 @@ export class ActivityFeed {
   private heldOverflow = false;
   private disposed = false;
   private readonly infos = new Map<string, ItemInfo & { seq: number }>();
-  private readonly lookups = new Map<string, "pending" | "failed">();
+  private readonly lookups = new Map<string, "pending" | "missing" | string[]>();
   private readonly listeners = new Set<() => void>();
   private abort = new AbortController();
   private readonly queued: string[] = [];
@@ -310,15 +310,24 @@ export class ActivityFeed {
   }
 
   lookupFailed(id: string): boolean {
-    return this.lookups.get(id) === "failed";
+    return Array.isArray(this.lookups.get(id));
   }
 
   /** My Activity needs current references, even when an event includes a card. */
   resolve(id: string, retry = false): void {
+    if (this.disposed || this.infos.has(id)) return;
     const state = this.lookups.get(id);
-    if (this.disposed || this.infos.has(id) || state === "pending" || (state === "failed" && !retry)) return;
+    if (state) {
+      if (retry && Array.isArray(state)) {
+        for (const ref of state) {
+          this.lookups.delete(ref);
+          this.resolve(ref);
+        }
+        this.notify();
+      }
+      return;
+    }
     this.lookups.set(id, "pending");
-    if (state === "failed") this.notify();
     if (!this.scope.all_boards) return void this.lookup(id);
     if (this.queued.push(id) === 1) {
       const signal = this.abort.signal;
@@ -339,7 +348,7 @@ export class ActivityFeed {
             this.infos.set(id, { number: item.number, title: item.title, kind: item.kind, board: item.board_id, slug: item.board_slug, seq: -1 });
           }
           if (this.infos.has(id)) this.lookups.delete(id);
-          else this.lookups.set(id, "failed");
+          else this.lookups.set(id, result ? "missing" : refs);
         }
         this.notify();
       } else {
@@ -361,11 +370,12 @@ export class ActivityFeed {
       },
       (error: unknown) => {
         if (signal.aborted) return;
-        if (!this.scope.all_boards && isRecord(error) && error.code === "not_found") {
+        const missing = errorCode(error) === "not_found";
+        if (!this.scope.all_boards && missing) {
           this.lookups.delete(id);
           this.rememberGone(id, -1);
         } else {
-          this.lookups.set(id, "failed");
+          this.lookups.set(id, missing ? "missing" : [id]);
           this.notify();
         }
       },

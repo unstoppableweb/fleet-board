@@ -75,6 +75,9 @@ function ActivityEntry(p: {
           <Show when={link()} fallback={<span class="muted">{info()?.gone ? "a deleted item" : "an item"}</span>}>
             {(target) => <a href={target().href} data-testid="activity-item">{redactText(target().label)}</a>}
           </Show>
+          <Show when={p.board && id && !info() && p.feed.lookupFailed(id)}>
+            <button type="button" class="tool" onClick={() => id && p.feed.resolve(id, true)}>Retry</button>
+          </Show>
         </Show>
         <span class="spacer" />
         <time dateTime={new Date(p.event.at).toISOString()}>{ago(p.event.at, p.now())}</time>
