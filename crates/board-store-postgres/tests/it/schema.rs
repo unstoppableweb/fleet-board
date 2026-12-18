@@ -1128,15 +1128,27 @@ fn predecessor_workspace() -> Result<Workspace, Box<dyn Error>> {
 
 #[test]
 fn wait_upgrade_keeps_active_identity_and_recipient_key() -> TestResult {
-    check_wait_upgrade(false)
+    check_wait_upgrade(WaitUpgrade::Copy)
 }
 
 #[test]
 fn wait_upgrade_refuses_parameter_logging() -> TestResult {
-    check_wait_upgrade(true)
+    check_wait_upgrade(WaitUpgrade::Logging)
 }
 
-fn check_wait_upgrade(unsafe_logging: bool) -> TestResult {
+#[test]
+fn wait_upgrade_rolls_back_inconsistent_rows() -> TestResult {
+    check_wait_upgrade(WaitUpgrade::Rollback)
+}
+
+#[derive(Clone, Copy)]
+enum WaitUpgrade {
+    Copy,
+    Logging,
+    Rollback,
+}
+
+fn check_wait_upgrade(case: WaitUpgrade) -> TestResult {
     let workspace = predecessor_workspace()?;
     let schema = &workspace.schema;
     let mut migrator = workspace.migrator()?;
@@ -1169,12 +1181,23 @@ fn check_wait_upgrade(unsafe_logging: bool) -> TestResult {
                  VALUES ('{status}','{board}','task','Open','active',1,'{{}}')"
         ))
         .map_err(safe("seed wait participants"))?;
-    let mut sparse = detail.clone();
-    sparse.card.id = ItemId::Task(board_core::TaskId::new());
-    sparse.card.number = 4;
-    sparse.card.wait_id = Some(board_core::WaitId::new());
-    sparse.card.waiting_since = None;
-    sparse.card.updated_at = Timestamp(40);
+    let variant = |number, since: Option<i64>| {
+        let mut other = detail.clone();
+        other.card.id = ItemId::Task(board_core::TaskId::new());
+        other.card.number = number;
+        other.card.wait_id = Some(board_core::WaitId::new());
+        other.card.waiting_since = since.map(Timestamp);
+        other.card.updated_at = Timestamp(since.unwrap_or(40));
+        other
+    };
+    let mut structured = variant(2, Some(12));
+    structured.card.waiting_question = Some("é".repeat(501));
+    structured.card.waiting_questions = Some(serde_json::from_value(serde_json::json!([
+        {"id":"scope", "header":"Scope", "question":"Which items?"}
+    ]))?);
+    let expired = variant(3, Some(23));
+    let sparse = variant(4, None);
+    let rows = [&detail, &structured, &expired, &sparse];
     let insert = format!(
         "INSERT INTO {schema}.items (id,board_id,kind,status_id,number,title,description,
          priority,rank,version,comment_count,created_by,created_by_name,created_at,updated_at,
@@ -1182,7 +1205,7 @@ fn check_wait_upgrade(unsafe_logging: bool) -> TestResult {
          VALUES ($1,'{board}','task','{status}',$2,$3,'',0,'a0',2,0,'{asker}',
          'asker',1,$4,1,'{recipient}','{asker}',$5,$6,$7,$8)"
     );
-    for legacy in [&detail, &sparse] {
+    for legacy in rows {
         let card = &legacy.card;
         migrator
             .execute(
@@ -1200,8 +1223,76 @@ fn check_wait_upgrade(unsafe_logging: bool) -> TestResult {
             )
             .map_err(safe("seed active wait"))?;
     }
+    let snapshot = serde_json::json!({
+        "agent":expired.card.waiting_on, "asker":expired.card.waiting_by,
+        "question":question, "wait_id":expired.card.wait_id
+    });
+    let event = serde_json::json!({"changes":[{
+        "field":"waiting_on", "from":snapshot, "to":snapshot, "target_expired":true
+    }]});
+    migrator
+        .execute(
+            &format!(
+                "INSERT INTO {schema}.events (seq,tag,at,board_id,item_id,actor_name,kind,data)
+                 VALUES (1,2,24,'{board}',$1,'system','item_updated',$2)"
+            ),
+            &[&expired.card.id.to_string(), &event.to_string()],
+        )
+        .map_err(safe("seed expired target"))?;
     let mut expected = meta(&mut migrator, schema)?;
-    if unsafe_logging {
+    if matches!(case, WaitUpgrade::Rollback) {
+        let mut ordered = rows;
+        ordered.sort_by_key(|row| row.card.id.to_string());
+        let mut second = ordered[1].clone();
+        let original = |client: &mut Client| {
+            client
+                .query_one(
+                    &format!("SELECT json_agg(i ORDER BY id)::text FROM {schema}.items i"),
+                    &[],
+                )
+                .map(|row| row.get::<_, String>(0))
+                .map_err(safe("snapshot waiting items"))
+        };
+        let duplicate = MigrateError::Database {
+            sqlstate: Some("23505".into()),
+        };
+        for (target, error) in [(asker, MigrateError::SchemaCorrupt), (recipient, duplicate)] {
+            if target == recipient {
+                second.card.wait_id = ordered[0].card.wait_id;
+            }
+            migrator
+                .execute(
+                    &format!(
+                        "UPDATE {schema}.items SET waiting_on=$1, card=$2, data=$3 WHERE id=$4"
+                    ),
+                    &[
+                        &target.to_string(),
+                        &serde_json::to_string(&second.card)?,
+                        &serde_json::to_string(&second)?,
+                        &second.card.id.to_string(),
+                    ],
+                )
+                .map_err(safe("seed inconsistent second row"))?;
+            let before = original(&mut migrator)?;
+            assert_eq!(
+                migrate(&workspace.migrator_config(), NoTls, schema),
+                Err(error),
+                "wait upgrade must refuse the inconsistent second row"
+            );
+            assert_eq!(meta(&mut migrator, schema)?, expected);
+            assert!(
+                !tables(&mut migrator, schema)?
+                    .iter()
+                    .any(|table| table == "item_waits")
+            );
+            assert!(
+                original(&mut migrator)? == before,
+                "failed wait upgrade must restore every source row"
+            );
+        }
+        return Ok(());
+    }
+    if matches!(case, WaitUpgrade::Logging) {
         let config = workspace.migrator_config();
         let role = config.get_user().ok_or("no migrator role")?;
         workspace
@@ -1266,25 +1357,63 @@ fn check_wait_upgrade(unsafe_logging: bool) -> TestResult {
         ],
     );
     assert_eq!(sqlstate(duplicate).as_deref(), Some(UNIQUE_VIOLATION));
-    let row = migrator
-        .query_one(
-            &format!(
-                "SELECT i.waiting_since,w.since,i.card,i.data FROM {schema}.items i
-                 JOIN {schema}.item_waits w ON w.item_id=i.id WHERE i.number=4"
-            ),
-            &[],
-        )
-        .map_err(safe("read sparse wait"))?;
-    let card: board_core::ItemCard = serde_json::from_str(row.get(2))?;
-    let detail: board_core::ItemDetail = serde_json::from_str(row.get(3))?;
-    assert_eq!(card, detail.card);
-    assert_eq!(card.waiting_since, Some(Timestamp(40)));
-    assert_eq!(row.get::<_, i64>(1), 40);
-    assert_eq!(
-        row.get::<_, Option<i64>>(0),
-        Some(40),
-        "sparse wait column must match updated_at"
-    );
+    workspace.grant_store_access()?;
+    let store = conformance_store(&workspace.runtime_config(), schema, None)?;
+    let query = board_store::FindItemsQuery::from_search(board_store::ItemSearch {
+        waiting_on: Some(recipient),
+        ..board_store::ItemSearch::default()
+    });
+    let page = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(store.find_items(query, board_core::PageRequest::first()))?;
+    let ids: Vec<_> = page.items.iter().map(|card| card.id).collect();
+    assert_eq!(ids, rows.map(|legacy| legacy.card.id));
+    for legacy in rows {
+        let source = &legacy.card;
+        let row = migrator
+            .query_one(
+                &format!(
+                    "SELECT i.waiting_since,w.since,i.card,i.data,w.target_expired,w.data
+                     FROM {schema}.items i JOIN {schema}.item_waits w ON w.item_id=i.id
+                     WHERE i.id=$1 AND w.wait_id=$2 AND w.item_number=i.number AND w.state='active'"
+                ),
+                &[
+                    &source.id.to_string(),
+                    &source.wait_id.ok_or("wait")?.to_string(),
+                ],
+            )
+            .map_err(safe("read projected wait"))?;
+        let card: board_core::ItemCard = serde_json::from_str(row.get(2))?;
+        let detail: board_core::ItemDetail = serde_json::from_str(row.get(3))?;
+        let data: serde_json::Value = serde_json::from_str(row.get(5))?;
+        let questions = serde_json::to_value(&source.waiting_questions)?;
+        assert_eq!(data["questions"], questions);
+        assert_eq!(card, detail.card, "wait detail must match the card");
+        assert_eq!(card.waits.len(), 1, "missing migrated wait entry");
+        let entry = &card.waits[0];
+        let since = source.waiting_since.unwrap_or(source.updated_at);
+        assert_eq!(Some(entry.wait_id), source.wait_id);
+        assert_eq!(Some(&entry.agent), source.waiting_on.as_ref());
+        assert_eq!(entry.asker, source.waiting_by);
+        assert_eq!(entry.since, since);
+        assert_eq!(card.waiting_since, Some(since));
+        assert_eq!(row.get::<_, i64>(1), since.0);
+        let full = source.waiting_question.as_deref().ok_or("question")?;
+        let preview = board_core::wait_question_preview(full);
+        assert_eq!(entry.question_preview, preview.0);
+        assert_eq!(entry.question_truncated, preview.1);
+        assert_eq!(entry.question_count, (source.number == 2).then_some(1));
+        let marked = source.number == 3;
+        assert_eq!(entry.target_expired, marked, "lost target expiry");
+        assert_eq!(row.get::<_, i64>(4), i64::from(marked));
+        let column: Option<i64> = row.get(0);
+        assert_eq!(
+            column,
+            Some(since.0),
+            "sparse wait column must match updated_at"
+        );
+    }
     Ok(())
 }
 
