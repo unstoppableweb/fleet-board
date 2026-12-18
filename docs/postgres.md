@@ -240,7 +240,7 @@ that the schema must have (the `store_id:` line of `boardd migrate`).
 Another id is exit 4. Set it: with no pin, a wrong schema name that
 names another workspace starts with no error.
 
-The store has gaps: delivery, the inbox, queries and search,
+The store has gaps: delivery, the inbox, favorites, queries and search,
 attachments, comment edits, deletes, reactions and threads, wiki pages,
 `delete_item`, `delete_board` and `backup`. The manifest does not list
 them, and a call answers `unsupported` and writes nothing. Hosted mode

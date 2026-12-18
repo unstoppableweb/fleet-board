@@ -9,7 +9,8 @@ pub(super) const GAPS: StoreGaps = StoreGaps {
     methods: &[
         "delete_item", "delete_board", "test_delivery", "delivery_report", "inbox_hook",
         "ack_inbox_hook", "send_message", "list_inbox", "read_messages", "mark_read",
-        "inbox_counts", "inbox_after", "repoint_fleet_channel", "resolve_items", "find_items",
+        "inbox_counts", "inbox_after", "favorite", "unfavorite", "list_favorites",
+        "repoint_fleet_channel", "resolve_items", "find_items",
         "query_items", "facet_counts", "stats", "get_unified_column", "parse_filter",
         "list_attachments", "get_attachment", "delete_attachment", "backup", "list_thread",
         "resolve_thread", "reopen_thread", "edit_comment", "list_comment_revisions",
@@ -75,6 +76,11 @@ mod tests {
             ],
             features: &["inbox", "inbox.stream", "inbox.more", "wait.target_expired"],
         },
+        Group {
+            store_fns: &[],
+            methods: &["favorite", "unfavorite", "list_favorites"],
+            features: &["favorites.v1"],
+        },
         Group { // fleet repoint
             store_fns: &["repoint_fleet_channel", "accept_fleet_repoint", "refuse_fleet_repoint"],
             methods: &["repoint_fleet_channel"],
@@ -92,7 +98,7 @@ mod tests {
             ],
             features: &[
                 "query", "query.due", "query.waiting_order", "stats", "item.resolve_refs",
-                "item.title_search", "board.unified_column", "favorites.v1",
+                "item.title_search", "board.unified_column",
             ],
         },
         Group { // attachments and backup

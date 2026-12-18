@@ -1054,7 +1054,6 @@ impl Board {
             manifest.methods.retain(|name| {
                 !matches!(name.as_str(), "favorite" | "unfavorite" | "list_favorites")
             });
-            manifest.events.retain(|kind| kind != "favorites_changed");
         }
         manifest
             .methods
@@ -1062,6 +1061,9 @@ impl Board {
         manifest
             .features
             .retain(|name| !self.gaps.features.contains(&name.as_str()));
+        if !manifest.has_feature(feature::FAVORITES) {
+            manifest.events.retain(|kind| kind != "favorites_changed");
+        }
         if !manifest.has_feature(feature::ATTACHMENTS) {
             manifest
                 .features
@@ -6252,6 +6254,7 @@ fn gap_label(method: &str) -> &'static str {
         "inbox_hook" | "ack_inbox_hook" => "inbox hooks",
         "send_message" | "list_inbox" | "read_messages" | "mark_read" | "inbox_counts"
         | "inbox_after" => "inbox",
+        "favorite" | "unfavorite" | "list_favorites" => "the favorites API",
         "repoint_fleet_channel" => "fleet repoint",
         "resolve_items" => "item reference resolution",
         "find_items" | "query_items" | "get_unified_column" | "parse_filter" => "item queries",

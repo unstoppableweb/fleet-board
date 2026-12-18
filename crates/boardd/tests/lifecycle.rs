@@ -2002,9 +2002,7 @@ fn boardd_starts_on_postgres_and_one_boardd_serves_a_schema() -> TestResult {
             assert!(!manifest.features.iter().any(|f| f == name), "{name}");
         }
         assert!(!manifest.has_feature("favorites.v1"));
-        for method in ["favorite", "unfavorite", "list_favorites"] {
-            assert!(manifest.has_method(method), "{method}");
-        }
+        assert!(!manifest.events.iter().any(|kind| kind == "favorites_changed"));
         let query = json!({"all_boards":true,"kind":"task","filter":"favorite:me"});
         let mut facets = query.clone();
         facets["property"] = json!("board");
@@ -2030,6 +2028,34 @@ fn boardd_starts_on_postgres_and_one_boardd_serves_a_schema() -> TestResult {
         assert_eq!(registered["ok"], json!(true), "{registered}");
         let listed = rpc(&info.socket, json!({"method":"list_agents","params":{}})).await?;
         assert!(listed.to_string().contains("\"first\""), "{listed}");
+        let token = registered["result"]["token"]
+            .as_str()
+            .ok_or("registration token missing")?;
+        let send = async |method: &str, params: Value| -> TestResult<Value> {
+            as_agent(
+                &info.socket,
+                token,
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/rpc")
+                    .header("Content-Type", "application/json"),
+                serde_json::to_vec(&json!({"method":method,"params":params}))?,
+            )
+            .await
+        };
+        let board = send("create_board", json!({"slug":"stars"})).await?;
+        assert_eq!(board["ok"], true);
+        let task = json!({"board":"stars","kind":"task","title":"Star"});
+        let created = send("create_item", task).await?;
+        let item = created["result"]["item"]["id"]
+            .as_str()
+            .ok_or("item id missing")?;
+        for method in ["favorite", "unfavorite", "list_favorites"] {
+            assert!(!manifest.has_method(method), "{method}");
+            let reply = send(method, json!({"item":item})).await?;
+            assert_eq!(reply["error"]["code"], "unsupported", "{method}");
+            assert_eq!(reply["error"]["details"]["reason"], "store_unsupported");
+        }
         // A gap method answers a typed error and writes nothing.
         let refused = rpc(
             &info.socket,
@@ -2099,16 +2125,11 @@ fn boardd_starts_on_postgres_and_one_boardd_serves_a_schema() -> TestResult {
     ] {
         assert!(!daemon_output.contains(part), "the log has a URL part");
     }
-    // The gap method wrote no row. The daemon is down: the lock
-    // is free.
-    let messages: i64 = workspace
-        .admin
-        .query_one(
-            &format!("SELECT count(*) FROM {}.messages", workspace.schema),
-            &[],
-        )?
-        .get(0);
-    assert_eq!(messages, 0);
+    for table in ["messages", "favorites", "inbox_events"] {
+        let sql = format!("SELECT count(*) FROM {}.{table}", workspace.schema);
+        let rows: i64 = workspace.admin.query_one(&sql, &[])?.get(0);
+        assert_eq!(rows, 0, "{table}");
+    }
     let (code, _, _) = migrate()?;
     assert_eq!(code, Some(0), "migrate runs after the daemon is down");
     Ok(())
