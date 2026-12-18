@@ -9,6 +9,8 @@ function project(html) {
   const limit = 262144;
   let chars = new Blob([html]).size, values = chars, space = 3 * limit, nodes = limit;
   if (chars > limit) throw limit;
+  const hint = /prefetch|preconnect|prerender|modulepreload/i;
+  complex = hint.test(html) || /<frame(set)?\b/i.test(html);
   const parse = value => new DOMParser().parseFromString(value, "text/html");
   const parsed = parse(html);
   const text = [], attrs = [], body = [], lines = [], urls = [], open = [], images = [];
@@ -49,10 +51,12 @@ function project(html) {
       else style(node.textContent);
     }
     if (node.matches("template[shadowrootmode],template[shadowroot]")) throw "blocked";
-    if (/^(animate.*|set)$/i.test(tag) || (tag === "link" && /prefetch|preconnect|prerender/i.test(node.getAttribute("rel")))) complex = true;
+    if (/^(animate.*|set|use|marker|tref)$/i.test(tag)) complex = true;
     for (const { localName: name, value } of node.attributes) {
       if (attrs.length >= limit || (values -= value.length) < 0) throw limit;
       attrs.push(value);
+      if (hint.test(value) || tag === "meta" && /speculat|preload/i.test(value)) complex = true;
+      if (name === "href" && /gradient$|^(pattern|filter|hatch|feImage)$/i.test(tag) && !/^data:/i.test(value)) complex = true;
       if (/^(href|src|action|formaction|poster|background|cite|longdesc|usemap|manifest|codebase|lowsrc|dynsrc|profile|icon)$/i.test(name) || (name === "data" && tag === "object")) {
         link(value, /^(background:|poster:|src:(img|input)$|href:(image|feImage)$)/.test(name + ":" + tag));
       } else if (name === "style" || node instanceof SVGElement) style(value);

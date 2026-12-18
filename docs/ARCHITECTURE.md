@@ -6192,6 +6192,10 @@ Decision record: `docs/decisions/0001-web-ui-stack.md`.
     Never render cut text. Check the source and the inert markup projection
     before showing Source or rendering. A detected token leaves only a notice and
     Download. Keep the original bytes, attachment route and sniff rules.
+    The board context never inserts report content as HTML or runs it;
+    it displays report bytes only as text nodes.
+    The network test counts browser requests and arrivals at the local
+    listeners, but an IP literal cannot show a DNS lookup.
     Reports are static. Guest scripts do not run. Chromium sent UDP from
     the interactive test guest. Script support requires stronger isolation.
     Source, tab changes and close destroy the current

@@ -572,9 +572,15 @@ test("HTML report: opaque guest and zero network (static)", async ({ page }) => 
       </script>`;
     const result = await upload(state, { item, name: "hostile.html", type: "text/html" }, Buffer.from(html));
     const hints = [];
-    for (const rel of ["preconnect", "dns-prefetch", "prefetch"]) {
-      const body = `<!doctype html><link rel="${rel}" href="${rel === "prefetch" ? api : remote}"><p>Hints</p>`;
-      hints.push(await upload(state, { item, name: `hint-${rel}.html`, type: "text/html" }, Buffer.from(body)));
+    for (const [name, markup] of Object.entries({
+      connect: `<link rel="preconnect" href="${remote}">`,
+      dns: `<link rel="dns-prefetch" href="${remote}">`,
+      fetch: `<link rel="prefetch" href="${api}">`,
+      frames: `<frameset><link rel="preconnect" href="${remote}"></frameset>`,
+      control: `<meta http-equiv="x-dns-prefetch-control" content="on">`,
+    })) {
+      const body = `<!doctype html>${markup}<p>Hints</p>`;
+      hints.push(await upload(state, { item, name: `hint-${name}.html`, type: "text/html" }, Buffer.from(body)));
     }
     const replace = await upload(state, { item, name: "replace.html", type: "text/html" }, Buffer.from(`<!doctype html>
       <meta http-equiv="refresh" content="0;url=${remote}/first"><p>Local</p>
@@ -664,7 +670,7 @@ test("HTML report: opaque guest and zero network (static)", async ({ page }) => 
       expect(observed).toEqual(allowed);
     }
     await page.waitForTimeout(250);
-    expect(allowed).toEqual({ content: 5, shell: 5 });
+    expect(allowed).toEqual({ content: 7, shell: 7 });
     expect(observed).toEqual(allowed);
     expect(unexpected).toBe(0);
     counts.browser += pending.size;
