@@ -65,6 +65,7 @@ postgres = "0.19"
 # Its async client (the same crate `postgres` wraps), for a connect that
 # ends at its deadline.
 tokio-postgres = "0.7"
+
 # The store's TLS connector: rustls with the aws-lc-rs provider (the one
 # `reqwest` uses), the system roots through the platform verifier, and PEM
 # parsing from `rustls-pki-types`. No glue crate for the driver.

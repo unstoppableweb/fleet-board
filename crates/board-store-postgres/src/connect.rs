@@ -1,8 +1,9 @@
 //! The database URL and the TLS connector of the PostgreSQL store.
 //!
-//! The URL is a secret. [`DatabaseUrl`] parses it into a driver `Config`,
-//! keeps no copy of the text, and prints `<redacted>`. Every error type here
-//! is a fixed-text enum with no `source` and no driver text.
+//! The URL is a secret. [`Endpoint`] is the one way to use it: it parses the
+//! URL into a driver `Config` that stays private, binds the config to its
+//! [`Connector`], keeps no copy of the text, and prints `<redacted>`. Every
+//! error type here is a fixed-text enum with no `source` and no driver text.
 //!
 //! [`Connector`] is the only TLS code of the store. It has two modes. With
 //! `verify-full` it checks the certificate chain and the server name with
@@ -24,6 +25,7 @@ use std::{
     task::{Context, Poll},
 };
 
+use board_core::StoreId;
 use postgres::config::{ChannelBinding, Config, Host, SslMode, SslNegotiation};
 use rustls::{CertificateError, ClientConfig, RootCertStore};
 use rustls_pki_types::{CertificateDer, ServerName, pem::PemObject};
@@ -33,6 +35,12 @@ use tokio_postgres::tls::{
     ChannelBinding as TlsChannelBinding, MakeTlsConnect, TlsConnect, TlsStream as PgTlsStream,
 };
 use tokio_rustls::TlsConnector;
+
+use crate::{
+    migrate::{self, MigrateError},
+    open::{self, RuntimeOpenError},
+    store::PgStore,
+};
 
 /// The URL text is at most this many bytes.
 const MAX_URL_BYTES: usize = 4096;
@@ -74,11 +82,13 @@ pub enum UrlError {
     /// The URL sets a query key that this crate sets itself. The name is from
     /// the fixed list.
     ForbiddenOption(&'static str),
-    /// `disable` with a host that is not a loopback address, `localhost` or a
-    /// Unix socket.
+    /// `disable` with a host that is not a loopback IP address or a Unix
+    /// socket.
     NonLocalPlaintext,
     /// `verify-full` with a Unix socket host.
     UnixSocketWithTls,
+    /// A `hostaddr` and no `host`.
+    HostAddressOnly,
 }
 
 impl fmt::Display for UrlError {
@@ -95,10 +105,13 @@ impl fmt::Display for UrlError {
                 "the database URL sets the option `{key}`; TLS and session options come from flags"
             ),
             Self::NonLocalPlaintext => f.write_str(
-                "TLS mode disable needs every host to be a loopback address, localhost or a Unix socket",
+                "TLS mode disable needs every host to be a loopback IP address or a Unix socket",
             ),
             Self::UnixSocketWithTls => {
                 f.write_str("TLS mode verify-full does not support a Unix socket host")
+            }
+            Self::HostAddressOnly => {
+                f.write_str("the database URL has a hostaddr and no host name")
             }
         }
     }
@@ -108,8 +121,8 @@ impl std::error::Error for UrlError {}
 
 /// A parsed database URL. It keeps the driver `Config` and no copy of the
 /// text. `Debug` prints `<redacted>`. There is no `Display`, `Clone`,
-/// `Serialize` or `PartialEq`.
-pub struct DatabaseUrl {
+/// `Serialize` or `PartialEq`, and no accessor returns the `Config`.
+pub(crate) struct DatabaseUrl {
     config: Config,
 }
 
@@ -124,7 +137,7 @@ impl DatabaseUrl {
     /// has the TLS mode of `mode`, the `postgres` negotiation, channel
     /// binding `prefer` and, when the URL has none, the application name
     /// `fleet-board`.
-    pub fn parse(raw: &str, mode: TlsMode) -> Result<Self, UrlError> {
+    pub(crate) fn parse(raw: &str, mode: TlsMode) -> Result<Self, UrlError> {
         let raw = raw
             .strip_suffix("\r\n")
             .or_else(|| raw.strip_suffix('\n'))
@@ -150,6 +163,9 @@ impl DatabaseUrl {
         if hosts.is_empty() && addresses.is_empty() {
             return Err(UrlError::Invalid);
         }
+        if hosts.is_empty() {
+            return Err(UrlError::HostAddressOnly);
+        }
         match mode {
             TlsMode::VerifyFull => {
                 if hosts.iter().any(is_unix_socket) {
@@ -171,13 +187,6 @@ impl DatabaseUrl {
             config.application_name("fleet-board");
         }
         Ok(Self { config })
-    }
-
-    /// The driver config. The caller never formats it: its `Debug` text has
-    /// the user, the database and the hosts.
-    #[must_use]
-    pub fn config(&self) -> &Config {
-        &self.config
     }
 }
 
@@ -230,15 +239,13 @@ fn is_unix_socket(host: &Host) -> bool {
     }
 }
 
-/// A Unix socket, `localhost` or a loopback address (`127.0.0.0/8`, `::1`).
+/// A Unix socket or a loopback IP address literal (`127.0.0.0/8`, `::1`).
+/// A host name, `localhost` included, is not local.
 fn is_local_host(host: &Host) -> bool {
     match host {
         #[cfg(unix)]
         Host::Unix(_) => true,
-        Host::Tcp(name) => {
-            name.eq_ignore_ascii_case("localhost")
-                || name.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
-        }
+        Host::Tcp(name) => name.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback()),
     }
 }
 
@@ -249,7 +256,8 @@ pub enum ConnectorError {
     CaFileWithoutTls,
     /// The CA file did not open or read.
     CaFileUnreadable,
-    /// The CA file has no certificate, or a section that is not one.
+    /// The CA file is empty, has a section that is not a certificate, or has
+    /// a certificate that does not load as a root.
     CaFileInvalid,
     /// The rustls config did not build.
     TlsSetup,
@@ -417,6 +425,124 @@ fn load_roots(path: &Path) -> Result<RootCertStore, ConnectorError> {
     Ok(roots)
 }
 
+/// A refused [`Endpoint`] input. The text is fixed; it has no part of the
+/// URL, the path or the driver, and the error has no `source`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EndpointError {
+    /// The URL is refused.
+    Url(UrlError),
+    /// The connector is refused.
+    Connector(ConnectorError),
+}
+
+impl fmt::Display for EndpointError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Url(error) => error.fmt(f),
+            Self::Connector(error) => error.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for EndpointError {}
+
+impl From<UrlError> for EndpointError {
+    fn from(error: UrlError) -> Self {
+        Self::Url(error)
+    }
+}
+
+impl From<ConnectorError> for EndpointError {
+    fn from(error: ConnectorError) -> Self {
+        Self::Connector(error)
+    }
+}
+
+/// A database URL bound to its connector. It is the only public way to
+/// connect with a URL: the parsed driver `Config` stays inside it, and every
+/// call connects with the connector that was built for the same TLS mode.
+/// `Debug` prints `<redacted>`. There is no `Display`, `Clone`, `Serialize`
+/// or `PartialEq`.
+pub struct Endpoint {
+    url: DatabaseUrl,
+    connector: Connector,
+}
+
+impl fmt::Debug for Endpoint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Endpoint(<redacted>)")
+    }
+}
+
+impl Endpoint {
+    /// Parses `raw_url` for `mode` (see [`UrlError`]) and builds the
+    /// connector for the same `mode` and `ca_file` (see [`Connector::new`]).
+    ///
+    /// # Errors
+    ///
+    /// A fixed-text [`EndpointError`].
+    pub fn new(
+        raw_url: &str,
+        mode: TlsMode,
+        ca_file: Option<&Path>,
+    ) -> Result<Self, EndpointError> {
+        let url = DatabaseUrl::parse(raw_url, mode)?;
+        let connector = Connector::new(mode, ca_file)?;
+        Ok(Self { url, connector })
+    }
+
+    /// The class of the last handshake that failed on this endpoint;
+    /// `None` when the last handshake succeeded or none has run.
+    #[must_use]
+    pub fn last_failure(&self) -> Option<TlsFailure> {
+        self.connector.last_failure()
+    }
+
+    /// Runs the migrations of `schema` ([`crate::migrate`]). Blocks: call it
+    /// off Tokio worker threads.
+    ///
+    /// # Errors
+    ///
+    /// A redacted [`MigrateError`].
+    pub fn migrate(&self, schema: &str) -> Result<(), MigrateError> {
+        migrate::migrate(&self.url.config, self.connector.clone(), schema)
+    }
+
+    /// Connects and checks the workspace `schema` ([`crate::open_runtime`]).
+    /// Blocks: call it off Tokio worker threads.
+    ///
+    /// # Errors
+    ///
+    /// A redacted [`RuntimeOpenError`]; a failed connection is
+    /// `RuntimeOpenError::Database`.
+    pub fn open_runtime(
+        &self,
+        schema: &str,
+        expected: Option<StoreId>,
+    ) -> Result<StoreId, RuntimeOpenError> {
+        let mut client = self
+            .url
+            .config
+            .connect(self.connector.clone())
+            .map_err(|_| RuntimeOpenError::Database)?;
+        open::open_runtime(&mut client, schema, expected)
+    }
+
+    /// Opens the store of `schema` ([`PgStore::open`]). Blocks: call it off
+    /// Tokio worker threads.
+    ///
+    /// # Errors
+    ///
+    /// A redacted [`RuntimeOpenError`].
+    pub fn open_store(
+        &self,
+        schema: &str,
+        expected: Option<StoreId>,
+    ) -> Result<PgStore, RuntimeOpenError> {
+        PgStore::open(&self.url.config, self.connector.clone(), schema, expected)
+    }
+}
+
 impl<S> MakeTlsConnect<S> for Connector
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -525,5 +651,47 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for TlsStream<S> {
 impl<S: AsyncRead + AsyncWrite + Unpin> PgTlsStream for TlsStream<S> {
     fn channel_binding(&self) -> TlsChannelBinding {
         TlsChannelBinding::none()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SENTINEL_URL: &str =
+        "postgres://sentinel-user-7e7e:sentinel-pass-7e7e@127.0.0.1:1/sentinel-db-7e7e";
+
+    #[test]
+    fn debug_prints_no_part_of_the_url() {
+        let url = DatabaseUrl::parse(SENTINEL_URL, TlsMode::Disable).unwrap();
+        assert_eq!(
+            format!("{url:?} {url:#?}"),
+            "DatabaseUrl(<redacted>) DatabaseUrl(<redacted>)"
+        );
+        let endpoint = Endpoint::new(SENTINEL_URL, TlsMode::Disable, None).unwrap();
+        assert_eq!(format!("{endpoint:?}"), "Endpoint(<redacted>)");
+        assert_eq!(format!("{endpoint:#?}"), "Endpoint(<redacted>)");
+        let error =
+            Endpoint::new("mysql://sentinel-user-7e7e@h/db", TlsMode::Disable, None).unwrap_err();
+        assert_eq!(error, EndpointError::Url(UrlError::NotPostgresUrl));
+        assert!(std::error::Error::source(&error).is_none());
+        assert!(!format!("{error} {error:?}").contains("sentinel"));
+    }
+
+    #[test]
+    fn the_config_has_the_forced_options() {
+        let config = |raw: &str, mode| DatabaseUrl::parse(raw, mode).unwrap().config;
+        let full = config("postgres://u:pw?sslmode=x@h/db", TlsMode::VerifyFull);
+        assert_eq!(full.get_password(), Some(b"pw?sslmode=x".as_slice()));
+        assert_eq!(full.get_application_name(), Some("fleet-board"));
+        assert_eq!(full.get_ssl_mode(), SslMode::Require);
+        assert_eq!(full.get_ssl_negotiation(), SslNegotiation::Postgres);
+        assert_eq!(full.get_channel_binding(), ChannelBinding::Prefer);
+        let named = config(
+            "postgres://u@127.0.0.1/db?application_name=mine",
+            TlsMode::Disable,
+        );
+        assert_eq!(named.get_application_name(), Some("mine"));
+        assert_eq!(named.get_ssl_mode(), SslMode::Disable);
     }
 }

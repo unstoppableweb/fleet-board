@@ -13,7 +13,8 @@ mod store;
 
 #[cfg(feature = "store")]
 pub use connect::{
-    Connect, Connector, ConnectorError, DatabaseUrl, TlsFailure, TlsMode, TlsStream, UrlError,
+    Connect, Connector, ConnectorError, Endpoint, EndpointError, TlsFailure, TlsMode, TlsStream,
+    UrlError,
 };
 pub use migrate::{CURRENT_VERSION, MigrateError, migrate};
 pub use open::{RuntimeOpenError, open_runtime};

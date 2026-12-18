@@ -2,14 +2,24 @@
 //! cases need no server: they use a closed loopback port. The TLS cases need
 //! a server with TLS (see `tls_env`).
 
-use std::{error::Error, fmt::Write as _, net::TcpListener, path::PathBuf, time::Duration};
+use std::{
+    error::Error,
+    fmt::Write as _,
+    net::TcpListener,
+    path::PathBuf,
+    sync::atomic::{AtomicU32, Ordering},
+};
 
+use board_store::Store;
 use board_store_postgres::{
-    Connector, ConnectorError, DatabaseUrl, PgStore, TlsFailure, TlsMode, UrlError, migrate,
+    Connector, ConnectorError, Endpoint, EndpointError, TlsFailure, TlsMode, UrlError,
     store_tests::capture_logs,
 };
 
-use crate::harness::{TestResult, URL_VAR};
+use crate::{
+    fixture::Workspace,
+    harness::{TestResult, URL_VAR, local_config},
+};
 
 const USER: &str = "sentinel-user-7e7e";
 const PASSWORD: &str = "sentinel-pass-7e7e";
@@ -51,18 +61,20 @@ fn errors_and_logs_hold_no_url_part() -> TestResult {
     let raw = format!(
         "postgresql://{USER}:{PASSWORD}@{HOST}:{port}/{DATABASE}?hostaddr=127.0.0.1&connect_timeout=2"
     );
-    let url = DatabaseUrl::parse(&raw, TlsMode::VerifyFull)?;
-    assert_eq!(format!("{url:?}"), "DatabaseUrl(<redacted>)");
+    let endpoint = Endpoint::new(&raw, TlsMode::VerifyFull, None)?;
+    assert_eq!(format!("{endpoint:?}"), "Endpoint(<redacted>)");
     let connector = Connector::new(TlsMode::VerifyFull, None)?;
     assert_clean("the connector Debug", &format!("{connector:?}"), &port);
     // Each error comes from a real failed connect or a refused input.
-    let migrated = migrate(url.config(), connector.clone(), "sentinel_schema").unwrap_err();
+    let migrated = endpoint.migrate("sentinel_schema").unwrap_err();
     assert_clean("migrate", &texts(&migrated), &port);
-    let opened = PgStore::open(url.config(), connector, "sentinel_schema", None).unwrap_err();
+    let runtime = endpoint.open_runtime("sentinel_schema", None).unwrap_err();
+    assert_clean("open_runtime", &texts(&runtime), &port);
+    let opened = endpoint.open_store("sentinel_schema", None).unwrap_err();
     assert_clean("open", &texts(&opened), &port);
     let bad_port = format!("postgres://{USER}:{PASSWORD}@{HOST}:{PATH}/{DATABASE}");
-    let refused = DatabaseUrl::parse(&bad_port, TlsMode::VerifyFull).unwrap_err();
-    assert_eq!(refused, UrlError::Invalid);
+    let refused = Endpoint::new(&bad_port, TlsMode::VerifyFull, None).unwrap_err();
+    assert_eq!(refused, EndpointError::Url(UrlError::Invalid));
     assert_clean("a refused URL", &texts(&refused), &port);
     let missing = std::path::Path::new("/").join(PATH).join("ca.pem");
     let unreadable = Connector::new(TlsMode::VerifyFull, Some(&missing)).unwrap_err();
@@ -78,7 +90,11 @@ fn errors_and_logs_hold_no_url_part() -> TestResult {
 
 #[test]
 fn url_rules() {
-    let parse = |raw: &str, mode| DatabaseUrl::parse(raw, mode).map(|_| ());
+    let parse = |raw: &str, mode| match Endpoint::new(raw, mode, None) {
+        Ok(_) => Ok(()),
+        Err(EndpointError::Url(error)) => Err(error),
+        Err(other) => panic!("{other}"),
+    };
     let (full, plain) = (TlsMode::VerifyFull, TlsMode::Disable);
     let sized = |bytes: usize| {
         format!(
@@ -128,7 +144,37 @@ fn url_rules() {
         ),
         ("postgres://u@127.5.5.5:1/db", plain, Ok(())),
         ("postgres://u@[::1]/db", plain, Ok(())),
-        ("postgres://u@LocalHost/db", plain, Ok(())),
+        (
+            "postgres://u@localhost/db",
+            plain,
+            Err(UrlError::NonLocalPlaintext),
+        ),
+        (
+            "postgres://u@LocalHost/db",
+            plain,
+            Err(UrlError::NonLocalPlaintext),
+        ),
+        (
+            "postgres://u@127.0.0.1,localhost/db",
+            plain,
+            Err(UrlError::NonLocalPlaintext),
+        ),
+        (
+            "postgres://u@localhost/db?hostaddr=127.0.0.1",
+            plain,
+            Err(UrlError::NonLocalPlaintext),
+        ),
+        ("postgres://u@localhost/db", full, Ok(())),
+        (
+            "postgres:///db?hostaddr=127.0.0.1",
+            full,
+            Err(UrlError::HostAddressOnly),
+        ),
+        (
+            "postgres:///db?hostaddr=127.0.0.1",
+            plain,
+            Err(UrlError::HostAddressOnly),
+        ),
     ] {
         assert_eq!(parse(raw, mode), want, "{raw:?} in {mode:?}");
     }
@@ -146,7 +192,12 @@ fn url_rules() {
         for raw in [
             format!("postgres://u@h/db?{key}=x"),
             format!("postgres://u@h/db?connect_timeout=1&{key}=x"),
-            format!("postgres://u@h/db?{}=x", key.replacen("ss", "%73s", 1)),
+            format!(
+                "postgres://u@h/db?%{:02X}{}=x",
+                key.as_bytes()[0],
+                &key[1..]
+            ),
+            format!("postgres://u@h/db?{}=x", key.replace('_', "%5F")),
         ] {
             let error = parse(&raw, full).unwrap_err();
             assert!(
@@ -161,23 +212,6 @@ fn url_rules() {
         assert_eq!(parse(raw, full), Err(UrlError::UnixSocketWithTls), "{raw}");
         assert_eq!(parse(raw, plain), Ok(()), "{raw}");
     }
-}
-
-#[test]
-fn the_parsed_config_has_the_forced_options() -> TestResult {
-    let config = |raw: &str, mode| DatabaseUrl::parse(raw, mode).map(|url| url.config().clone());
-    let full = config("postgres://u:pw?sslmode=x@h/db", TlsMode::VerifyFull)?;
-    assert_eq!(full.get_password(), Some(b"pw?sslmode=x".as_slice()));
-    assert_eq!(full.get_application_name(), Some("fleet-board"));
-    assert_eq!(format!("{:?}", full.get_ssl_mode()), "Require");
-    assert_eq!(format!("{:?}", full.get_ssl_negotiation()), "Postgres");
-    let named = config(
-        "postgres://u@127.0.0.1/db?application_name=mine",
-        TlsMode::Disable,
-    )?;
-    assert_eq!(named.get_application_name(), Some("mine"));
-    assert_eq!(format!("{:?}", named.get_ssl_mode()), "Disable");
-    Ok(())
 }
 
 #[test]
@@ -252,43 +286,67 @@ fn tls_env() -> Result<Option<TlsEnv>, String> {
 enum Failed {
     Setup,
     Connect(Option<TlsFailure>),
-    Query,
+    Open,
 }
 
-/// Connects with `raw` in `verify-full` and `ca`, and runs two queries: the
-/// result is `SELECT 1` and whether the session uses TLS.
-fn connect_with(raw: &str, ca: Option<&PathBuf>) -> Result<(i32, bool), Failed> {
-    let url = DatabaseUrl::parse(raw, TlsMode::VerifyFull).map_err(|_| Failed::Setup)?;
-    let connector =
-        Connector::new(TlsMode::VerifyFull, ca.map(PathBuf::as_path)).map_err(|_| Failed::Setup)?;
-    let mut config = url.config().clone();
-    config.connect_timeout(Duration::from_secs(10));
-    let mut client = config
-        .connect(connector.clone())
-        .map_err(|_| Failed::Connect(connector.last_failure()))?;
-    let one = client
-        .query_one("SELECT 1", &[])
-        .map_err(|_| Failed::Query)?
-        .get(0);
-    let sql = "SELECT ssl FROM pg_stat_ssl WHERE pid = pg_backend_pid()";
-    let tls = client
-        .query_one(sql, &[])
-        .map_err(|_| Failed::Query)?
-        .get(0);
-    Ok((one, tls))
+static SCHEMAS: AtomicU32 = AtomicU32::new(0);
+
+/// A plain-text session to the local server of `raw`, for the schema setup
+/// and cleanup of `connect_with`; `None` when `raw` does not name a local
+/// server.
+fn plain_session(raw: &str) -> Option<postgres::Client> {
+    local_config(raw).ok()?.connect(postgres::NoTls).ok()
+}
+
+/// Connects with `raw` in `verify-full` and `ca` through the public
+/// endpoint: a migrate of a new schema, then `open_runtime` on it. A plain
+/// session creates the schema first and drops it afterwards.
+fn connect_with(raw: &str, ca: Option<&PathBuf>) -> Result<(), Failed> {
+    let endpoint = Endpoint::new(raw, TlsMode::VerifyFull, ca.map(PathBuf::as_path))
+        .map_err(|_| Failed::Setup)?;
+    let schema = format!(
+        "tls_case_{}_{}",
+        std::process::id(),
+        SCHEMAS.fetch_add(1, Ordering::Relaxed)
+    );
+    let mut plain = plain_session(raw);
+    if let Some(plain) = plain.as_mut() {
+        plain
+            .batch_execute(&format!(
+                "CREATE SCHEMA \"{schema}\"; CREATE TABLE \"{schema}\".migration_lock ()"
+            ))
+            .map_err(|_| Failed::Setup)?;
+    }
+    let result = endpoint
+        .migrate(&schema)
+        .map_err(|_| Failed::Connect(endpoint.last_failure()))
+        .and_then(|()| {
+            endpoint
+                .open_runtime(&schema, None)
+                .map(drop)
+                .map_err(|_| Failed::Open)
+        });
+    if let Some(plain) = plain.as_mut() {
+        let _ = plain.batch_execute(&format!("DROP SCHEMA \"{schema}\" CASCADE"));
+    }
+    result
 }
 
 #[test]
 fn tls_verifies_the_chain_and_the_name() -> TestResult {
     let Some(env) = tls_env()? else { return Ok(()) };
-    assert_eq!(connect_with(&env.url, Some(&env.ca)), Ok((1, true)));
+    assert_eq!(connect_with(&env.url, Some(&env.ca)), Ok(()));
     assert_eq!(
         connect_with(&env.url, Some(&env.wrong_ca)),
         Err(Failed::Connect(Some(TlsFailure::Untrusted)))
     );
+    // The platform roots do not include the test authority.
+    assert_eq!(
+        connect_with(&env.url, None),
+        Err(Failed::Connect(Some(TlsFailure::Untrusted)))
+    );
     // The host name is not in the certificate; `hostaddr` sends the connection to the server.
-    let url = DatabaseUrl::parse(&env.url, TlsMode::VerifyFull)?;
-    let config = url.config();
+    let config = local_config(&env.url)?;
     let (user, port) = (
         config.get_user().unwrap_or("postgres"),
         config.get_ports()[0],
@@ -306,13 +364,63 @@ fn a_server_without_tls_is_never_used_in_plain_text() -> TestResult {
     let Some(_) = tls_env()? else { return Ok(()) };
     // The plain-text server of the other cases refuses the TLS request.
     let raw = std::env::var(URL_VAR)?;
-    let mut plain = DatabaseUrl::parse(&raw, TlsMode::Disable)?.config().clone();
-    plain.connect_timeout(Duration::from_secs(10));
+    let mut plain = local_config(&raw)?;
+    plain.connect_timeout(std::time::Duration::from_secs(10));
     assert!(
         plain.connect(postgres::NoTls).is_ok(),
         "the plain-text server is not reachable"
     );
     // The handshake never starts: no failure class is set.
     assert_eq!(connect_with(&raw, None), Err(Failed::Connect(None)));
+    Ok(())
+}
+
+/// A URL for the login of `config`: its user, password, loopback host, port
+/// and database.
+fn url_of(config: &postgres::Config) -> Result<String, Box<dyn Error>> {
+    let (Some(user), Some(password), Some(database)) = (
+        config.get_user(),
+        config.get_password(),
+        config.get_dbname(),
+    ) else {
+        return Err("the login has no user, password or database".into());
+    };
+    let (Some(postgres::config::Host::Tcp(host)), Some(port)) =
+        (config.get_hosts().first(), config.get_ports().first())
+    else {
+        return Err("the login has no TCP host".into());
+    };
+    let password = String::from_utf8(password.to_vec())?;
+    Ok(format!(
+        "postgresql://{user}:{password}@{host}:{port}/{database}"
+    ))
+}
+
+#[test]
+fn the_runtime_role_opens_the_store_over_tls() -> TestResult {
+    let Some(env) = tls_env()? else { return Ok(()) };
+    let mut server = local_config(&env.url)?;
+    server.connect_timeout(std::time::Duration::from_secs(10));
+    let workspace = Workspace::new_on(server)?;
+    let (mode, ca) = (TlsMode::VerifyFull, Some(env.ca.as_path()));
+    let owner = Endpoint::new(&url_of(&workspace.migrator_config())?, mode, ca)?;
+    owner.migrate(&workspace.schema)?;
+    workspace.grant_store_access()?;
+    let runtime = Endpoint::new(&url_of(&workspace.runtime_config())?, mode, ca)?;
+    let store_id = runtime.open_runtime(&workspace.schema, None)?;
+    let store = runtime.open_store(&workspace.schema, Some(store_id))?;
+    let tokio = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    tokio.block_on(store.head())?;
+    tokio.block_on(store.close())?;
+    // The same login over the wrong authority is refused as untrusted.
+    let wrong = Endpoint::new(
+        &url_of(&workspace.runtime_config())?,
+        mode,
+        Some(env.wrong_ca.as_path()),
+    )?;
+    assert!(wrong.open_runtime(&workspace.schema, None).is_err());
+    assert_eq!(wrong.last_failure(), Some(TlsFailure::Untrusted));
     Ok(())
 }
