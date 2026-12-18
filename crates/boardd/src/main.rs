@@ -32,6 +32,10 @@ mod startup;
 /// How long an exit waits for queued log lines to reach stderr.
 const LOG_FLUSH_WAIT: Duration = Duration::from_secs(1);
 
+/// How long a forced exit waits for its watchdog thread to end the
+/// process, whatever the main thread does.
+const EXIT_WATCHDOG: Duration = Duration::from_secs(2);
+
 /// Who ends the start: the startup signal watcher or `run_owned`, and the
 /// signal the watcher kept.
 static STARTUP: StartupHandoff = StartupHandoff::new();
@@ -511,11 +515,21 @@ impl Drop for KeptLock {
 
 /// Ends the process after a store that did not close in time. A session
 /// can run: the lock stays. The system closes every session and the
-/// lock together at the exit.
+/// lock together at the exit. Nothing here writes to stderr directly: a
+/// watchdog thread ends the process after [`EXIT_WATCHDOG`] whatever
+/// the main thread does, and the diagnostic goes through the log queue,
+/// which a flush bounds.
 fn exit_with_sessions_open() -> ! {
-    tracing::error!("daemon.close_failed");
+    let _ = std::thread::Builder::new()
+        .name("boardd-exit".into())
+        .spawn(|| {
+            std::thread::sleep(EXIT_WATCHDOG);
+            std::process::exit(1)
+        });
+    tracing::error!(
+        "daemon.close_failed: the store did not close in time; exiting with the workspace lock kept"
+    );
     log_queue::flush(LOG_FLUSH_WAIT);
-    report("boardd: the store did not close in time; exiting with the workspace lock kept");
     std::process::exit(1)
 }
 

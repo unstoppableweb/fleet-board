@@ -1642,14 +1642,16 @@ impl Drop for MetaLock {
     }
 }
 
-/// Locks `meta`, then starts a read on `runtime` and drops its caller
-/// after 300 ms: the worker stays with its reader and permit. Returns
-/// when the server shows the read as blocked. Declare `runtime` before
-/// the lock: the lock drops first.
+/// Locks `meta`, then starts a read (or, with `write`, a write) on
+/// `runtime` and drops its caller after 300 ms: the worker stays with
+/// its reader and permit (the writer thread stays with its job).
+/// Returns when the server shows the statement as blocked. Declare
+/// `runtime` before the lock: the lock drops first.
 fn stall_read(
     workspace: &Fixture,
     store: &PgStore,
     runtime: &tokio::runtime::Runtime,
+    write: bool,
 ) -> Result<MetaLock, Box<dyn Error>> {
     let mut lock = MetaLock(workspace.admin.connect(NoTls).map_err(MigrateError::from)?);
     let mut observer = workspace.admin.connect(NoTls).map_err(MigrateError::from)?;
@@ -1665,9 +1667,17 @@ fn stall_read(
         .query_one("SELECT pg_backend_pid()", &[])
         .and_then(|row| row.try_get(0))
         .map_err(MigrateError::from)?;
-    let read = runtime
-        .block_on(async { tokio::time::timeout(Duration::from_millis(300), store.head()).await });
-    assert!(read.is_err(), "the read must wait on meta");
+    let read = runtime.block_on(async {
+        tokio::time::timeout(Duration::from_millis(300), async {
+            if write {
+                agent(store, "stalled").await.map(|_| ())
+            } else {
+                store.head().await.map(|_| ()).map_err(Into::into)
+            }
+        })
+        .await
+    });
+    assert!(read.is_err(), "the statement must wait on meta");
     let waiting = "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE usename = $1 \
                    AND $2 = ANY(pg_blocking_pids(pid)))";
     let until = Instant::now() + Duration::from_secs(3);
@@ -1691,7 +1701,7 @@ pub fn close_waits_for_dropped_reads(new: NewFixture<'_>) -> TestResult {
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
-    let lock = stall_read(&workspace, &store, &runtime)?;
+    let lock = stall_read(&workspace, &store, &runtime, false)?;
     let mut closing = Box::pin(store.close());
     let early = runtime
         .block_on(async { tokio::time::timeout(Duration::from_millis(500), &mut closing).await });
@@ -1718,11 +1728,21 @@ pub fn close_waits_for_dropped_reads(new: NewFixture<'_>) -> TestResult {
 /// `close` gives up with a fixed `Unavailable` text when a read that
 /// its caller dropped does not end before the deadline (here 700 ms).
 pub fn close_gives_up_on_a_stalled_read(new: NewFixture<'_>) -> TestResult {
+    gives_up(new, false)
+}
+
+/// The same when the writer thread waits on a write that its caller
+/// dropped: the join of the writer is inside the deadline.
+pub fn close_gives_up_on_a_stalled_writer(new: NewFixture<'_>) -> TestResult {
+    gives_up(new, true)
+}
+
+fn gives_up(new: NewFixture<'_>, write: bool) -> TestResult {
     let (workspace, store) = workspace(new)?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
-    let lock = stall_read(&workspace, &store, &runtime)?;
+    let lock = stall_read(&workspace, &store, &runtime, write)?;
     let begun = Instant::now();
     let closed = runtime.block_on(async {
         tokio::time::timeout(

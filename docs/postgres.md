@@ -152,6 +152,13 @@ exits 3.
   partition, the server ends the session when its server-side keepalive
   probes fail. Exit 5 (exit 3 for `boardd migrate`) after such a stop
   is normal: try again after a minute.
+- **A forced exit:** a clean stop drains the store: the writer ran its
+  queued writes and every session is closed. If the store does not
+  close in 15 seconds, boardd exits with code 1 and keeps the lock to
+  the exit. This closes the local connections only. PostgreSQL ends the
+  server sessions on its own, and the end of the writer and the release
+  of the lock can be at different times. The result of a COMMIT that
+  the server did not acknowledge can be unknown to the caller.
 - **Server-side keepalives:** the `ALTER ROLE` lines above for both the
   `OWNER` and the `RUNTIME` role make the server probe an idle client
   every 10 seconds after 30 seconds, and end the session after 3 missed

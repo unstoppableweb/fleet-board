@@ -1480,10 +1480,15 @@ the daemon and the client can be built in parallel.
   URL and the CA file (a refusal leaves no run directory file, also in a
   data root that another boardd owns); (2) the run lock; (3) the
   workspace lock; (4) open the store. A SQLite start has steps 2 and 4.
-  A stop closes the store first and frees the workspace lock after. If
-  the store does not close in 15 seconds, or the close fails, boardd
-  exits with code 1 and keeps the lock to the exit: the system then
-  closes every session and the lock together.
+  A stop closes the store first and frees the workspace lock after. A
+  successful close drains the store: the writer ran its queued writes
+  and every session is closed. If the store does not close in 15
+  seconds, or the close fails, boardd exits with code 1 and keeps the
+  lock to the exit. This forced exit closes the local connections
+  only. PostgreSQL ends the server sessions on its own, and the end of
+  the writer and the release of the lock can be at different times. The
+  result of a COMMIT that the server did not acknowledge can be unknown
+  to the caller.
 - **Readiness**: the daemon is ready when `run/daemon.json` exists, its `pid`
   is alive, and `GET /api/v1/hello` over its `socket` answers. `daemon.json`
   is written (atomically: temp file + rename) only after the store is open
@@ -5655,9 +5660,11 @@ values of the one-number key form are reserved in the database
 dedicated session without waiting, and refuses a read-only server.
 `WorkspaceLock::release` returns after the session is closed and the
 lock is free. The daemon takes it before it opens the store and frees
-it after `PgStore::close` returns. `close` returns after the writer
-has ended, every read that a caller dropped has returned its session
-and every reconnect has ended. An error or a panic after the lock keeps
+it after `PgStore::close` returns. A successful `close` drains the
+store: the writer ran its queued writes, every read that a caller
+dropped returned its session and every reconnect ended. After 15
+seconds `close` returns an error, and the daemon exits with code 1
+with the lock kept. An error or a panic after the lock keeps
 it to the end of the process (the daemon's `KeptLock`). `boardd
 migrate` takes it too. The URL must send the lock, migrate and daemon
 sessions to the same writable server: the daemon and `boardd migrate`
