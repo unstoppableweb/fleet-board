@@ -254,12 +254,13 @@ fn is_local_host(host: &Host) -> bool {
 pub enum ConnectorError {
     /// A CA file with `disable`.
     CaFileWithoutTls,
-    /// The CA file did not open or read.
+    /// The CA file did not open as a regular file. A read error after
+    /// the open is `CaFileInvalid`.
     CaFileUnreadable,
     /// The CA file has no certificate section (it is empty or has only
-    /// other sections, which are skipped), has a certificate section
-    /// that does not decode, or has a certificate that does not load as
-    /// a root.
+    /// other sections, which are skipped), has a malformed certificate
+    /// section, gives a read error while the sections are parsed, or
+    /// has a certificate that does not load as a root.
     CaFileInvalid,
     /// The rustls config did not build.
     TlsSetup,
