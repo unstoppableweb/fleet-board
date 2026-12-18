@@ -80,7 +80,12 @@ export default function AttachmentTree(props: TreeProps): JSX.Element {
     if (active) tabStops(active, 0);
   }
 
+  const managesFiles = createMemo(() => {
+    track();
+    return env.admin() || controller.store.card?.owner?.id === env.self;
+  });
   createEffect(() => {
+    managesFiles();
     groups();
     exceptions();
     const position = active ? nodes.indexOf(active) : 0;
