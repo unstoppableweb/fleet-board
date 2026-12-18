@@ -1559,7 +1559,8 @@ fn unique_nanos() -> u128 {
 /// `postgres` CI job runs it with `--ignored`; the `rust` job has no server).
 /// The owner URL comes from a 0600 file behind a symbolic link, with a line
 /// end. The first run creates the schema, the second finds it current with
-/// the same store id, and a schema that does not exist exits 4.
+/// the same store id, a workspace lock that a session has taken exits 3,
+/// and a schema that does not exist exits 4.
 #[test]
 #[ignore = "needs BOARD_TEST_POSTGRES_URL; the postgres CI job runs it"]
 fn boardd_migrate_creates_then_finds_the_schema_current() -> TestResult {
@@ -1612,6 +1613,23 @@ fn boardd_migrate_creates_then_finds_the_schema_current() -> TestResult {
             &format!("version: {version} -> {version} (already current)")
         )
     );
+    // A holder of the workspace lock stops a migration with exit 3. The
+    // migration runs again when the holder releases the lock.
+    let holder = board_store_postgres::Endpoint::new(
+        &workspace.url,
+        board_store_postgres::TlsMode::Disable,
+        None,
+    )?;
+    let lock = holder.lock_workspace(&workspace.schema)?;
+    let (code, stdout, stderr) = run(&workspace.schema)?;
+    assert_eq!((code, stdout.as_str()), (Some(3), ""));
+    assert_eq!(
+        stderr,
+        format!("{warning}boardd: a boardd is serving this workspace; stop it first\n")
+    );
+    runtime.block_on(lock.release());
+    let (code, _, _) = run(&workspace.schema)?;
+    assert_eq!(code, Some(0));
     let (code, stdout, stderr) = run("fbt_boardd_no_such_schema")?;
     assert_eq!((code, stdout.as_str()), (Some(4), ""));
     assert_eq!(

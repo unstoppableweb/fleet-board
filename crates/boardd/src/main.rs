@@ -134,7 +134,8 @@ enum Command {
     },
     /// Brings a PostgreSQL workspace schema to the current version (creates
     /// it on the first run) and prints its store id. Uses the owner role.
-    /// Starts no daemon and takes no lock: stop boardd first.
+    /// Starts no daemon. Takes the workspace lock: exits 3 while a
+    /// boardd serves the schema. Stop boardd first.
     #[command(after_help = "The owner database URL is read only from \
         BOARD_DATABASE_OWNER_URL or BOARD_DATABASE_OWNER_URL_FILE (a file \
         with no group or other permission bit). The URL is not an \

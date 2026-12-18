@@ -24,6 +24,9 @@ CREATE ROLE RUNTIME LOGIN NOINHERIT NOCREATEDB NOCREATEROLE;
 ALTER ROLE RUNTIME SET log_parameter_max_length = 0;
 ALTER ROLE RUNTIME SET log_parameter_max_length_on_error = 0;
 ALTER ROLE RUNTIME SET debug_print_plan = off;
+ALTER ROLE RUNTIME SET tcp_keepalives_idle = 30;
+ALTER ROLE RUNTIME SET tcp_keepalives_interval = 10;
+ALTER ROLE RUNTIME SET tcp_keepalives_count = 3;
 CREATE SCHEMA SCHEMA AUTHORIZATION OWNER;
 SET ROLE OWNER;
 CREATE TABLE SCHEMA.migration_lock ();
@@ -75,8 +78,10 @@ owner. A grant on one of them is refused by the schema check.
 
 ## Run `boardd migrate`
 
-Stop `boardd` first. The command takes no lock and starts no daemon. It makes
-the schema the first time and upgrades it on a next run. A second run on a current
+Stop `boardd` first. The command starts no daemon. It takes the
+workspace lock (see "The workspace lock"): while a boardd serves the
+schema, the command exits 3 and changes nothing. It makes the schema the
+first time and upgrades it on a next run. A second run on a current
 schema changes nothing. It uses no `--home` directory.
 
 ```sh
@@ -107,10 +112,40 @@ The `store_id` stays the same on every next run.
 | 0 | Done, also when the schema was already current. |
 | 1 | A failure: connection, TLS, authentication, lock wait, server version or encoding, or an unknown commit result (run the command again). |
 | 2 | A usage or configuration error: an option, the schema name, the URL, the CA file or the URL file. |
+| 3 | A boardd is serving the schema: stop it first. |
 | 4 | The workspace refuses migration: the schema is missing, not empty, corrupt, not usable as the current schema, newer than this build, or has an unreadable version. |
 
 After a TLS failure, a second line names the class: the certificate is not
 trusted, not valid for the host, or expired.
+
+## The workspace lock
+
+One boardd serves a schema. A session-level advisory lock on a key made
+from the schema name enforces this. `boardd migrate` takes the lock. The
+lock is per database, not per role. It never waits: a second holder
+exits 3 immediately.
+
+- **A stopped boardd:** a clean stop and a crash free the lock when the
+  server ends the session. After a crash of the host, or a network
+  partition, the server ends the session when its keepalive probes fail.
+  The `ALTER ROLE` lines above make that take about a minute. Exit 3
+  after such a stop is normal: try again after a minute.
+- **Not a fence:** the lock does not fence the store's writer. A boardd
+  whose session ends (`pg_terminate_backend`, a failover, a restart or a
+  partition) keeps its writer to its end, and boardd does not detect the
+  end of the session in this version. A second boardd can take the lock
+  and write at the same time.
+- **One host:** the lock session uses the same URL as the store. Use one
+  host in the URL. boardd refuses a lock on a read-only server.
+- **Pooling:** do not connect through a proxy in transaction pooling
+  mode (for example PgBouncer): it breaks session locks. Connect to the
+  server, or use session pooling.
+- **Role settings:** do not set `idle_session_timeout` or
+  `idle_in_transaction_session_timeout` for the runtime role.
+- **Connections:** one boardd uses 7 sessions of the runtime role: 1
+  writer, 5 readers and 1 lock session. `boardd migrate` uses 1 for the
+  lock and 1 for the migration. Set `max_connections` and the connection
+  cap of the roles for them.
 
 ## The database URL
 

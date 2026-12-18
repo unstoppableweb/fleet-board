@@ -72,6 +72,8 @@ fn errors_and_logs_hold_no_url_part() -> TestResult {
     assert_clean("open_runtime", &texts(&runtime), &port);
     let opened = endpoint.open_store("sentinel_schema", None).unwrap_err();
     assert_clean("open", &texts(&opened), &port);
+    let locked = endpoint.lock_workspace("sentinel_schema").unwrap_err();
+    assert_clean("lock_workspace", &texts(&locked), &port);
     let bad_port = format!("postgres://{USER}:{PASSWORD}@{HOST}:{PATH}/{DATABASE}");
     let refused = Endpoint::new(&bad_port, TlsMode::VerifyFull, None).unwrap_err();
     assert_eq!(refused, EndpointError::Url(UrlError::Invalid));
@@ -377,7 +379,7 @@ fn a_server_without_tls_is_never_used_in_plain_text() -> TestResult {
 
 /// A URL for the login of `config`: its user, password, loopback host, port
 /// and database.
-fn url_of(config: &postgres::Config) -> Result<String, Box<dyn Error>> {
+pub(crate) fn url_of(config: &postgres::Config) -> Result<String, Box<dyn Error>> {
     let (Some(user), Some(password), Some(database)) = (
         config.get_user(),
         config.get_password(),

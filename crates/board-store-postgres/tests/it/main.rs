@@ -5,5 +5,6 @@
 mod connect;
 mod fixture;
 mod harness;
+mod lock;
 mod schema;
 mod store;

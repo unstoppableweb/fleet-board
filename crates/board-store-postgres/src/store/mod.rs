@@ -179,12 +179,7 @@ impl PgStore {
         <T::TlsConnect as TlsConnect<Socket>>::Future: Send,
     {
         let mut config = config.clone();
-        // Short keepalives close a dead peer under a stalled connect.
-        config
-            .keepalives(true)
-            .keepalives_idle(Duration::from_secs(10))
-            .keepalives_interval(Duration::from_secs(5))
-            .keepalives_retries(3);
+        crate::connect::with_keepalives(&mut config);
         let workspace = schema.to_owned();
         let configs = client::async_configs(&config).ok_or(RuntimeOpenError::Database)?;
         // Each lookup, address and setup has `connect_timeout` (or the
