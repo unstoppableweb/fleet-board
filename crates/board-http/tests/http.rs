@@ -1235,7 +1235,11 @@ async fn fixed_report_shell() -> TestResult {
                 assert_eq!(&reply.headers()[name], value);
             }
         }
-        for key in ["set-cookie", "access-control-allow-origin", "x-board-unread"] {
+        for key in [
+            "set-cookie",
+            "access-control-allow-origin",
+            "x-board-unread",
+        ] {
             assert!(!reply.headers().contains_key(key));
         }
         if method == "POST" {
