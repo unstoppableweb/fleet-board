@@ -354,6 +354,7 @@ pub(crate) fn migrate_exit_code(error: &MigrateError) -> u8 {
         | MigrateError::VersionUnreadable => 4,
         MigrateError::UnsupportedServerVersion
         | MigrateError::UnsupportedEncoding
+        | MigrateError::ParameterLogging
         | MigrateError::LockTimeout
         | MigrateError::Database { .. }
         | MigrateError::CommitOutcomeUnknown { .. } => 1,

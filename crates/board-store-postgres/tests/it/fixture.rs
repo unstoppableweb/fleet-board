@@ -76,6 +76,8 @@ impl Workspace {
                      PERFORM pg_catalog.set_config('board_test.migrator_password', migrator_password, true); \
                      PERFORM pg_catalog.set_config('board_test.runtime_password', runtime_password, true); \
                  END $$; \
+                 ALTER ROLE {migrator} SET log_parameter_max_length = 0; \
+                 ALTER ROLE {migrator} SET debug_print_plan = off; \
                  ALTER ROLE {runtime} SET log_parameter_max_length = 0; \
                  ALTER ROLE {runtime} SET log_parameter_max_length_on_error = 0; \
                  ALTER ROLE {runtime} SET debug_print_plan = off; \
@@ -120,7 +122,7 @@ impl Workspace {
                      {schema}.attachments, {schema}.blob_erasures, {schema}.comments,
                      {schema}.item_relations, {schema}.item_subscribers, {schema}.items TO {runtime};
                  GRANT SELECT, INSERT, UPDATE ON
-                     {schema}.blob_states, {schema}.mention_events, {schema}.mention_sources,
+                     {schema}.blob_states, {schema}.item_waits, {schema}.mention_events, {schema}.mention_sources,
                      {schema}.wiki_pages, {schema}.wiki_vault_usage TO {runtime};
                  GRANT SELECT, INSERT, DELETE ON
                      {schema}.favorites, {schema}.comment_reaction_notices, {schema}.comment_reactions,

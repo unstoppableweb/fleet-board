@@ -403,12 +403,31 @@ pub(in crate::store) fn add_comment(
         mentions_members_only,
         clear_wait,
     } = options;
-    if clear_wait.is_some() {
-        return Err(crate::store::db::deferred("comment wait clearing"));
-    }
     let mut t = load(&mut m.c, id, "item")?;
     t.subscribers = subscribers(&mut m.c, id)?;
     member(m, t.card.board_id, "item")?;
+    let author = m
+        .ctx
+        .actor
+        .id()
+        .ok_or_else(|| invalid("an agent is required"))?;
+    let cleared_wait = if let Some(wait_id) = clear_wait {
+        let Some(row) = super::waits::get_by_id(&mut m.c, id, wait_id)?
+            .filter(super::waits::WaitRow::is_active)
+        else {
+            return Err(StoreError::Conflict(
+                board_core::ConflictReason::WaitCleared,
+            ));
+        };
+        if row.agent_id != author {
+            return Err(StoreError::Forbidden(
+                board_store::ForbiddenReason::WaitTargetOnly,
+            ));
+        }
+        Some(row)
+    } else {
+        super::waits::active_for_key(&mut m.c, id, author)?
+    };
     precondition(&t.card, pre)?;
     let quoted_root = match reply_to {
         Some(reply_to) => {
@@ -425,16 +444,12 @@ pub(in crate::store) fn add_comment(
         }
         None => None,
     };
-    // A comment by the agent that the item waits on ends the wait.
-    let author = m.ctx.actor.id();
-    let waited = t
-        .card
-        .waiting_on
-        .as_ref()
-        .is_some_and(|a| Some(a.id) == author);
-    let ending = waited.then(|| Ending {
-        from: super::waits::snapshot(&t.card),
+    let ending = cleared_wait.map(|row| Ending {
+        from: Some(row.to_snapshot()),
+        row: Some(row),
         answers: None,
+        state: "cleared",
+        clear_kind: board_core::WaitClearKind::Commented,
     });
     let reply = Reply {
         to: reply_to,
@@ -445,10 +460,13 @@ pub(in crate::store) fn add_comment(
     post_reply(m, t, body, reply, None, ending).map(|(added, _)| added)
 }
 
-/// How a comment ends the wait of its item.
+/// How a comment ends one wait of its item.
 pub(super) struct Ending {
+    pub(super) row: Option<super::waits::WaitRow>,
     pub(super) from: Option<board_core::WaitingSnapshot>,
     pub(super) answers: Option<Box<[board_core::ResolvedWaitAnswer]>>,
+    pub(super) state: &'static str,
+    pub(super) clear_kind: board_core::WaitClearKind,
 }
 
 /// The thread and mention options of a comment.
@@ -563,19 +581,34 @@ fn post_reply(
     insert_comment(m, &comment)?;
     t.card.comment_count += 1;
     let owner = refresh_activity(m, &mut t.card);
-    let waiting = ending.map(|ending| {
-        super::waits::clear(&mut t.card);
-        let kind = if ending.answers.is_some() {
-            board_core::WaitClearKind::Answered
-        } else {
-            board_core::WaitClearKind::Commented
-        };
-        #[rustfmt::skip]
-        return ItemChange::WaitingOn {
-            from: ending.from, to: None, comment: Some(comment.id), answers: ending.answers,
-            reactivated: false, target_expired: false, clear_kind: Some(kind), forced: false, reason: None,
-        };
-    });
+    let waiting = if let Some(ending) = ending {
+        if let Some(row) = &ending.row {
+            super::waits::mark_ended(
+                &mut m.c,
+                row,
+                ending.state,
+                m.ctx.now,
+                Some(comment.author.id),
+                Some(comment.id),
+                ending.clear_kind,
+                None,
+            )?;
+        }
+        super::waits::sync_projection(&mut m.c, &mut t)?;
+        Some(ItemChange::WaitingOn {
+            from: ending.from,
+            to: None,
+            comment: Some(comment.id),
+            answers: ending.answers,
+            reactivated: false,
+            target_expired: false,
+            clear_kind: Some(ending.clear_kind),
+            forced: false,
+            reason: None,
+        })
+    } else {
+        None
+    };
     if changes.is_empty() && waiting.is_none() {
         write_row(&mut m.c, &t)?;
     } else {

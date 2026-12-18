@@ -6,7 +6,7 @@ for `boardd migrate` and for `boardd --store postgres` (see
 [`docs/postgres.md`](../../docs/postgres.md)). It is for internal use
 only, and not ready for production use: lock-loss shutdown is not built
 yet. It requires
-PostgreSQL 17 and a UTF8 database. Version 8 matches the ported tables of
+PostgreSQL 17 and a UTF8 database. Version 9 matches the ported tables of
 SQLite schema 48 and adds the hosted blob state. Upgrades preserve the store
 ID and existing rows.
 
@@ -20,6 +20,7 @@ ID and existing rows.
 | `0006_client_session.sql` | Caller session column (`events.client_session`) matching SQLite schema 45 |
 | `0007_favorites.sql` | Private favorites and the reverse item index |
 | `0008_events_actor.sql` | Activity index on `events(actor, seq)` |
+| `0009_item_waits.sql` | Active waits by recipient and item wait history |
 
 Grant `SELECT`, `INSERT`, and `DELETE` on `favorites` to the runtime role.
 The store also needs `INSERT` on `inbox_events`. The writer stages each
@@ -29,6 +30,12 @@ must record one `favorites_changed` per owner with current read access in
 the delete transaction. Hosted stores check current board membership.
 The cascade must remove hidden favorites without notifying their owners.
 General inbox operations and scoped item queries remain unavailable.
+
+Wait writes and recipient searches are store operations only. The daemon
+does not serve PostgreSQL. `find_items` requires `waiting_on` in the store,
+so it is absent from the public method list. Expiry records a board event.
+Private wait notices are deferred with the inbox, and the feature list
+omits `wait.target_expired`.
 
 The schema owner (the migrating role) is trusted. The verifier detects
 accidental schema changes that would break the store at runtime. It does not
@@ -67,12 +74,25 @@ locking on the write-lock row); `INSERT` and `DELETE` on `board_aliases` and
 `idempotency` and `favorites`; and `INSERT`, `UPDATE` and `DELETE` on `board_members`,
 `board_watches`, `labels` and `statuses`.
 
-Pin `log_parameter_max_length = 0` and `debug_print_plan = off`
+For the runtime role and the migrator role, pin
+`log_parameter_max_length = 0` and `debug_print_plan = off`
 (and `auto_explain.log_min_duration = -1` when that module is loaded) with
 `ALTER ROLE` or `ALTER DATABASE`; a session refuses a configuration-file
 value, because a reload can change it. Store errors
 hold the SQLSTATE only, server notices are dropped, and the driver's debug
 log shows each bind value as `<hidden>`.
+
+Run the `0009` wait upgrade offline. Stop workspace traffic and automatic
+restarts. Drain and close all reader and writer pools for the workspace.
+Run the migration with the migrator role. The wait backfill checks the
+logging settings and sets `log_parameter_max_length_on_error` to zero in
+the transaction. On success, start only clients for the new schema version.
+The upgrade from schema 8 to 9 has no enforced writer fence: no released
+`boardd` serves PostgreSQL before this step. `boardd migrate` takes the
+per-schema advisory lock and exits 3 if another session has taken it.
+A daemon from schema 9 on takes this lock; a schema 8 writer never did.
+An open schema 8 writer can resume writes at commit. Do not use a
+rolling upgrade.
 
 Migration `0005` runtime privileges are listed below. Revision tables
 permit inserts and deletion for retention. The erasure ledger permits a
@@ -89,6 +109,6 @@ columns accept validated UTF-8 bytes as `bytea`.
 | Privileges | Tables |
 | --- | --- |
 | `SELECT, INSERT, UPDATE, DELETE` | `attachments`, `blob_erasures`, `comments`, `item_relations`, `item_subscribers`, `items` |
-| `SELECT, INSERT, UPDATE` | `blob_states`, `mention_events`, `mention_sources`, `wiki_pages`, `wiki_vault_usage` |
+| `SELECT, INSERT, UPDATE` | `blob_states`, `item_waits`, `mention_events`, `mention_sources`, `wiki_pages`, `wiki_vault_usage` |
 | `SELECT, INSERT, DELETE` | `comment_reaction_notices`, `comment_reactions`, `comment_revisions`, `comment_thread_participants`, `item_description_revisions`, `item_fields`, `item_labels`, `item_links`, `item_pull_requests`, `mentions`, `task_deps`, `wiki_revisions` |
 | `SELECT, INSERT` | `blob_erasure_sources`, `item_aliases`, `item_key_aliases` |

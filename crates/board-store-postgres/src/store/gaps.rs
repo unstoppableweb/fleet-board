@@ -21,7 +21,7 @@ pub(super) const GAPS: StoreGaps = StoreGaps {
         "inbox.stream", "inbox.more", "query", "query.due", "query.waiting_order", "stats",
         "item.resolve_refs", "item.title_search", "board.unified_column", "attachments",
         "comment.threads", "comment.edit", "comment.delete", "comment.reactions", "wiki.write",
-        "wiki.read",
+        "wiki.read", "wait.target_expired",
     ],
 };
 
@@ -72,7 +72,7 @@ mod tests {
                 "send_message", "list_inbox", "read_messages", "mark_read", "inbox_counts",
                 "inbox_after",
             ],
-            features: &["inbox", "inbox.stream", "inbox.more"],
+            features: &["inbox", "inbox.stream", "inbox.more", "wait.target_expired"],
         },
         Group { // fleet repoint
             store_fns: &["repoint_fleet_channel", "accept_fleet_repoint", "refuse_fleet_repoint"],
@@ -81,9 +81,9 @@ mod tests {
         },
         Group { // query engine
             store_fns: &[
-                "resolve_items", "find_items", "query_items", "query_groups", "facet_counts",
+                "resolve_items", "query_items", "query_groups", "facet_counts",
                 "stats", "query_items_in_scope", "query_groups_in_scope",
-                "facet_counts_in_scope", "filter_catalog", "find_items_for_member",
+                "facet_counts_in_scope", "filter_catalog",
             ],
             methods: &[
                 "resolve_items", "find_items", "query_items", "facet_counts", "stats",
@@ -126,14 +126,6 @@ mod tests {
             ],
             methods: &[],
             features: &["wiki.write", "wiki.read"],
-        },
-        Group { // option cases of waits
-            store_fns: &[
-                "set_waiting_with_replace", "clear_waiting_with_options", "get_wait_filtered",
-                "get_wait_filtered_for_member",
-            ],
-            methods: &[],
-            features: &[],
         },
         Group { // hosted scoped reads
             store_fns: &[
@@ -178,6 +170,18 @@ mod tests {
 
     #[test]
     fn the_gap_lists_match_the_stubs_and_the_protocol() {
+        assert_eq!(
+            (
+                GAPS.methods.contains(&"find_items"),
+                GAPS.features.contains(&"wait.target_expired")
+            ),
+            (true, true),
+            "recipient search and expiry notices must remain manifest gaps"
+        );
+        assert!(
+            GAPS.features.contains(&"item.title_search"),
+            "recipient filtering must not advertise standalone title search"
+        );
         let own = include_str!("store_impl.rs");
         let trait_src = include_str!("../../../board-store/src/lib.rs");
         let rpc = include_str!("../../../board-protocol/src/rpc.rs");
