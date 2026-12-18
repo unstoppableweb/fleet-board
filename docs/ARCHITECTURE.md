@@ -5715,9 +5715,14 @@ a proxy. The lock is not a fence through COMMIT: a boardd whose
 session ends keeps its writer to the moment the monitor sees it (about
 14 seconds at most). Then `PgStore::fence` stops every queued or new write.
 Every writer job, the telemetry write included, checks the fence in one
-place (`db::commit`) before it sends COMMIT, and a transaction that did
-not send COMMIT rolls back. A write that passed the check, and a COMMIT
-already sent, can apply. Enforcement through COMMIT is follow-up work.
+place (`db::unfenced`) at the start of each attempt (also after a
+reconnect and before each retry) and before it sends COMMIT
+(`db::commit`), and a transaction that did not send COMMIT rolls back.
+Each check reads the flag at one moment: a loss between a check and the
+action that it guards can pass, and a write that waits for room in the
+queue can pass too. A write that passed the check, and a COMMIT already sent,
+can apply. One state of the loss for every decision point, and the
+enforcement through COMMIT, are follow-up work.
 
 `PgStore` (public with the `store` feature) stages the first part of
 the trait (`store/store_impl.rs` lists it). `PgStore::open` opens it, and

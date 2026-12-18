@@ -138,9 +138,10 @@ its lock in about 14 seconds at most (an estimate; see
 it sets the write fence and stops without a drain of queued writes. A
 COMMIT already sent can land, even after another boardd takes the lock.
 The writer is not fenced beyond this (see `docs/postgres.md`). Open gaps
-(for example: the fence is not checked after a reconnect or before a
-retry) are tracked in the lock-loss gaps task and the writer fence task.
-Use the PostgreSQL store for internal testing only.
+(for example: discovery published after a loss, and a write that waits
+for room in the queue when the fence is set) are tracked in the
+lock-loss gaps task and the writer fence task. Use the PostgreSQL
+store for internal testing only.
 
 On macOS, use [the launchd operator guide](docs/macos-launchd.md) to run
 boardd as a user agent. Its marker prevents client auto-start outside launchd.
