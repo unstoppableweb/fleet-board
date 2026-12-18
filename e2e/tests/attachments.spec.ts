@@ -10,7 +10,7 @@ import { authorize, boardUrl, createBoard, createTask, joinBoard, newAgent, open
 const panel = (page: Page) => page.locator('[data-testid="item-panel"]');
 const section = (page: Page) => panel(page).locator('[data-testid="attachments-section"]');
 
-test("HTML report: style, chart, consent, Stop and tab lifetime", async ({ page }) => {
+test("HTML report: static content, style and tab lifetime", async ({ page }) => {
   const state = readState();
   const board = await createBoard(state, "disk");
   const item = `${board}#1`;
@@ -42,18 +42,7 @@ test("HTML report: style, chart, consent, Stop and tab lifetime", async ({ page 
   await expect(guest.locator("td").first()).toHaveCSS("color", "rgb(12, 34, 56)");
   await guest.getByRole("button").click();
   await expect(guest.locator("output")).toHaveText("Idle");
-  if (process.env.VITE_REPORT_SCRIPTS === "1") {
-    await run.click();
-    await guest.getByRole("button").click();
-    await expect(guest.locator("output")).toHaveText("Sorted");
-    await expect(guest.locator("td")).toHaveText(["12", "90"]);
-    expect(await guest.locator("canvas").evaluate((canvas: HTMLCanvasElement) =>
-      canvas.getContext("2d")!.getImageData(1, 1, 1, 1).data[3])).toBe(255);
-    await report.getByRole("button", { name: "Stop" }).click();
-    await expect(guest.locator("output")).toHaveText("Idle");
-    await expect(run).toBeFocused();
-    await run.click();
-  } else await expect(run).toHaveCount(0);
+  await expect(run).toHaveCount(0);
   await report.getByRole("button", { name: "Source" }).click();
   await expect(report.locator("iframe")).toHaveCount(0);
   await expect(report.getByTestId("preview-text")).toContainText("fillRect");

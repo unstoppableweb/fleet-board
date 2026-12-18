@@ -2,7 +2,6 @@ import { loadTokenTable, redactParts } from "../safeLinks";
 import { TEXT_PREVIEW_MAX } from "../store/attachmentPreview";
 import { redactShown } from "./previewCut";
 
-export const scriptsAvailable = import.meta.env.VITE_REPORT_SCRIPTS === "1";
 export const reportLimit = "HTML preview needs the complete file. The limit is 256 KB.";
 export const essence = (type: string) => type.split(";", 1)[0]!.trim().toLowerCase();
 export const looksLikeReport = (text: string) => /^\s*<(?:!doctype\s+html|html)(?=[\s>])/i.test(text);
@@ -38,7 +37,7 @@ function clean(groups: unknown): boolean {
 
 export type ReportState = "loading" | "loaded" | "blocked" | "failed" | "source";
 
-export function showReport(host: HTMLElement, html: string, scripts: boolean, source: boolean, status: (state: ReportState) => void) {
+export function showReport(host: HTMLElement, html: string, source: boolean, status: (state: ReportState) => void) {
   const frame = document.createElement("iframe");
   const challenge = "v1:" + Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, "0")).join("");
   let port: MessagePort | undefined;
@@ -80,7 +79,7 @@ export function showReport(host: HTMLElement, html: string, scripts: boolean, so
     port = event.ports[0]!;
     port.onmessage = receive;
     port.onmessageerror = () => close("failed");
-    port.postMessage([html, scripts && scriptsAvailable]);
+    port.postMessage(html);
   }
   window.addEventListener("message", ready);
   frame.title = "Isolated report";

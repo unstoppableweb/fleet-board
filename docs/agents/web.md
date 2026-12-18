@@ -1965,22 +1965,20 @@ reads the guest. Keep the Markdown renderer unchanged.
 
 Each render uses a fresh shell, random challenge and private channel. Send
 only the challenge with `*`. Bind the port to that shell and close it on
-failure, replacement or disposal. Author CSS works without scripts. Stop
-creates a new static view. Never change a live sandbox. The guest has no
+failure, replacement or disposal. Author CSS works without scripts.
+Never change a live sandbox. The guest has no
 message API. See ARCHITECTURE §§8.2 and 9 for the boundary and limits.
 
-Release builds keep **Run scripts** off and give the guest an empty sandbox.
-The fixed shell keeps its script grant for the private channel. Use
-`VITE_REPORT_SCRIPTS=1` only for a separate test build and its headless tests.
-Chromium sent four WebRTC UDP packets from the sandboxed guest. Keep
-interactive mode off until stronger isolation prevents this traffic and
-the headless probe confirms zero UDP arrivals. Run the report cases in
-`security.spec.ts`, `attachments.spec.ts` and `token-link.spec.ts` in both
-builds. Count browser requests, daemon ingress and loopback HTTP, TCP and
+Report scripts do not run. The guest always has an empty sandbox attribute.
+Only the fixed shell has a script grant for the private channel. Chromium
+sent WebRTC UDP packets from the interactive test guest. Script support
+requires stronger isolation and a probe with zero UDP arrivals (fleet-board#616).
+Run the report cases in `security.spec.ts`, `attachments.spec.ts` and
+`token-link.spec.ts`. Count browser requests, daemon ingress and loopback HTTP, TCP and
 ICE traffic. Check the exact list of static CSP failures separately. Count
 responses, unknown failures and pending requests as possible egress.
-Reject guest API or remote HTTP traffic in either mode. Reject all static
-egress. The local scratch probe records interactive UDP separately.
+Reject all guest traffic. The local scratch probe serves a separate test
+page to measure interactive UDP.
 Also check DNS and speculative loads in a controlled
 network. A passing HTTP test alone does not prove zero packets.
 Measure the daemon HTML separately with `scripts/ui-size.mjs`. It is not

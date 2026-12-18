@@ -6055,11 +6055,10 @@ Decision record: `docs/decisions/0001-web-ui-stack.md`.
     Never render cut text. Check the source and the inert markup projection
     before rendering. A detected token leaves only redacted Source and
     Download. Keep the original bytes, attachment route and sniff rules.
-    Start with static content. Release builds never run guest scripts. The
-    gated interactive build is off because Chromium sent UDP from the
-    sandboxed guest; stronger isolation is required before it can ship.
-    Never save script consent. Stop, Source, tab changes and close destroy
-    the current guest and channel (§9).
+    Reports are static. Guest scripts do not run. Chromium sent UDP from
+    the interactive test guest. Script support requires stronger isolation
+    (fleet-board#616). Source, tab changes and close destroy the current
+    guest and channel (§9).
 - **Budgets**: ≤ 80 KB gzipped JS + CSS for the **first load**: the entry
   script and stylesheet `index.html` references plus every file it
   preloads. Panels opened on interaction (the item panel, the unified
@@ -7229,23 +7228,22 @@ default is a later step.
   `SAMEORIGIN`, `no-store` and no referrer. Both frames have opaque origins.
   The fixed shell keeps `allow-scripts` because it owns the private channel
   and creates the guest. A fresh nested `srcdoc` inherits the shell policy.
-  The guest gets no sandbox grants in release and only `allow-scripts` in
-  the test build after explicit consent.
+  The guest always has an empty sandbox attribute. It cannot run scripts.
   No forms, top navigation, popups, downloads, modal dialogs or same origin.
   Deny network resources, connections, workers, base URLs and string evaluation.
-  Permit inline styles and scripts, local data images, fonts and media,
-  and blob images and media. Do not widen the board CSP.
+  Permit the shell script, inline styles, local data images, fonts and
+  media, and blob images and media. Do not widen the board CSP.
   - The board validates the shell window, opaque origin, random challenge
     and one transferred port. The shell checks the exact parent origin and
-    window. Only attachment text and mode cross the private channel to the
-    shell. The guest gets the document alone. Ignore guest messages.
-  - Require zero guest API requests and remote HTTP in both modes. Require
-    zero static egress. Do not enable interactive mode until stronger
+    window. Send only attachment text and approval to the shell on that
+    channel. The guest gets the document alone. Ignore guest messages.
+  - Require zero guest traffic, including API requests and remote HTTP.
+    Do not enable interactive mode until stronger
     isolation blocks WebRTC and the same probe confirms zero UDP traffic.
     CSP is not a packet filter. Browser features can reveal the daemon
     origin, network information and timing. A document can imitate a login,
     read user input, trap focus, change guest history or stall the tab.
-    Stop requires a responsive board. Close the browser tab if necessary.
+    Close the browser tab if necessary.
     The board cannot scan generated pixels or control native guest copies.
 - **Rendering agent-written content.** Descriptions, comments and labels are
   untrusted. The UI renders markdown with raw HTML disabled (HTML is shown as
@@ -7513,12 +7511,14 @@ default is a later step.
       JSON counts under those places).
 
     A later pass rewrites the places that the count reads.
-- **No framing.** Every UI response carries `Content-Security-Policy:
+- **No framing.** Every UI response except the fixed report shell carries
+  `Content-Security-Policy:
   frame-ancestors 'none'` (with the policy above) and `X-Frame-Options:
   DENY`, so a page on another loopback port (same site, different origin)
   cannot frame the board, which holds its token in `localStorage`, and trick
   the user into drags that become authenticated moves. The headless e2e
-  checks both headers.
+  checks both headers. Only the shell uses `frame-ancestors 'self'` and
+  `X-Frame-Options: SAMEORIGIN` so the board page can frame it.
 
 - **Attachment storage and downloads.**
   - The attachments root and its `staging/` and `sha256/` directories, and each

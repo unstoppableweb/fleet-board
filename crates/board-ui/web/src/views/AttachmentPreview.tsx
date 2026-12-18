@@ -25,7 +25,7 @@ import { DownloadIcon, FitIcon, FullIcon, RawIcon, RenderIcon } from "./previewI
 import { download, type AttachmentsEnv } from "./Attachments";
 import { Markdown } from "./Markdown";
 import { PREVIEW_OVERREAD, redactShown, withheldTail } from "./previewCut";
-import { essence, looksLikeReport, readReport, reportLimit, scriptsAvailable, showReport, type ReportState } from "./report";
+import { essence, looksLikeReport, readReport, reportLimit, showReport, type ReportState } from "./report";
 import { redactText } from "../safeLinks";
 import "./panelStyles";
 import "../styles/attachment-preview.css";
@@ -130,16 +130,15 @@ function addCopyButtons(root: HTMLElement): void {
 
 function Report(props: { tab: PreviewTab; source: string; blocked: boolean }): JSX.Element {
   const [source, setSource] = props.tab.mode;
-  const [running, setRunning] = createSignal(false);
   const [state, setState] = createSignal<ReportState>(props.blocked ? "blocked" : "loading");
   const [retry, setRetry] = createSignal(0);
   let host!: HTMLDivElement;
   let checked = false;
-  createEffect(on(() => [source(), running(), retry()] as const, ([raw, scripts]) => {
+  createEffect(on(() => [source(), retry()] as const, ([raw]) => {
     if (props.blocked) return;
     if (raw && checked) return void setState("source");
     setState("loading");
-    onCleanup(showReport(host, props.source, scripts, raw, result => {
+    onCleanup(showReport(host, props.source, raw, result => {
       checked = result === "loaded" || result === "source";
       setState(result);
     }));
@@ -150,20 +149,15 @@ function Report(props: { tab: PreviewTab; source: string; blocked: boolean }): J
         <div class="report-controls" role="group" aria-label="HTML preview">
           <strong>Isolated report</strong>
           <Button size="sm" variant={source() ? "ghost" : "secondary"} aria-label={source() ? "Rendered" : "Rendered, selected"} onClick={() => setSource(false)}>Rendered</Button>
-          <Button size="sm" variant={source() ? "secondary" : "ghost"} aria-label={source() ? "Source, selected" : "Source"} onClick={() => { setRunning(false); setSource(true); }}>Source</Button>
-          {scriptsAvailable && <Show when={!source()}>
-            <Button size="sm" onClick={event => {
-              if (event.isTrusted && (running() || state() === "loaded")) setRunning(!running());
-            }}>{running() ? "Stop" : "Run scripts"}</Button>
-          </Show>}
+          <Button size="sm" variant={source() ? "secondary" : "ghost"} aria-label={source() ? "Source, selected" : "Source"} onClick={() => setSource(true)}>Source</Button>
         </div>
         <Show when={!source()}>
-          <span>{scriptsAvailable ? "Test only. Scripts can use the browser's network features." : "Static report. Scripts are disabled."} Do not enter credentials or drop files here.</span>
+          <span>Scripts do not run. Do not enter credentials or drop files here.</span>
         </Show>
       </Show>
       <Show when={state() === "loading"}><span role="status">Checking report…</span></Show>
       <Show when={state() === "failed"}>
-        <div role="status">Could not show this report. <Button size="sm" onClick={() => { setRunning(false); setRetry(value => value + 1); }}>Retry</Button></div>
+        <div role="status">Could not show this report. <Button size="sm" onClick={() => setRetry(value => value + 1)}>Retry</Button></div>
       </Show>
       <Show when={state() === "source" || state() === "blocked"}>
         <pre class="preview-text" data-testid="preview-text">{state() === "blocked" && !props.blocked ? "Source redacted." : props.source}</pre>

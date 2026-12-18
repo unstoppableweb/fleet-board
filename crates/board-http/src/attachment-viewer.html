@@ -56,10 +56,9 @@ function start(event) {
   port.onmessage = ({ data, ports }) => {
     if (ports.length || guest) return stop("failed");
     if (!report) {
-      if (!Array.isArray(data) || data.length !== 2 || typeof data[0] !== "string" ||
-          typeof data[1] !== "boolean" || new TextEncoder().encode(data[0]).length > 262144) return stop("failed");
+      if (typeof data !== "string" || !data || new TextEncoder().encode(data).length > 262144) return stop("failed");
       report = data;
-      try { port.postMessage(project(report[0])); }
+      try { port.postMessage(project(report)); }
       catch { stop("failed"); }
       return;
     }
@@ -67,12 +66,12 @@ function start(event) {
     guest = document.createElement("iframe");
     guest.title = "Report content";
     guest.referrerPolicy = "no-referrer";
-    guest.setAttribute("sandbox", report[1] ? "allow-scripts" : "");
+    guest.setAttribute("sandbox", "");
     guest.onload = () => {
       guest.onload = () => stop("replaced");
       port.postMessage("loaded");
     };
-    guest.srcdoc = report[0];
+    guest.srcdoc = report;
     report = undefined;
     document.body.append(guest);
   };
