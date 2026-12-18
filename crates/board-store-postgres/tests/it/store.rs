@@ -2537,10 +2537,24 @@ mod graph {
             let pre = Precondition { if_version: Some(left.get_item(t1).await?.value.card.version), ..NONE };
             let wait = || input::<SetWaiting>(json!({ "agent": id(&carol).ok(), "question": "ready?" }));
             let (one, two) = tokio::join!(left.set_waiting(&alice, t1, wait()?, pre), right.set_waiting(&bob, t1, wait()?, pre));
+            let asker = if one.is_ok() { &alice } else { &bob };
             let ((Ok(winner), Err(StoreError::Conflict(ConflictReason::WaitExists { wait_id, .. })))
                 | (Err(StoreError::Conflict(ConflictReason::WaitExists { wait_id, .. })), Ok(winner))) = (one, two)
                 else { return Err("competing askers must produce one WaitExists".into()) };
             assert_eq!(winner.value.wait_id, Some(wait_id));
+            let pre = Precondition { if_version: Some(winner.value.version), ..NONE };
+            let head = left.head().await?;
+            let replacement = match tokio::join!(left.set_waiting(asker, t1, wait()?, pre), right.set_waiting(asker, t1, wait()?, pre)) {
+                (Ok(changed), Err(StoreError::Conflict(ConflictReason::VersionMismatch { .. })))
+                | (Err(StoreError::Conflict(ConflictReason::VersionMismatch { .. })), Ok(changed)) => changed,
+                (Ok(_), Ok(_)) => return Err("both same-asker replacements committed at one version".into()),
+                _ => return Err("same-asker replacements require one success and one VersionMismatch".into()),
+            };
+            assert_eq!(replacement.events.len(), 1);
+            assert_eq!(right.head().await?.seq.0, head.seq.0 + 1);
+            assert_eq!(replacement.value.version, winner.value.version + 1);
+            assert_ne!(replacement.value.wait_id, Some(wait_id));
+            assert_eq!(left.get_item(t1).await?.value.card, replacement.value);
             let (one, two) = tokio::join!(left.relate_items(&alice, t1, t2), right.relate_items(&bob, t2, t1));
             let mut counts = [one?.events.len(), two?.events.len()];
             counts.sort_unstable();
