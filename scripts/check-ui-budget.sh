@@ -193,7 +193,9 @@ if [[ ! -f "$manifest" ]]; then
   echo "check-ui-budget: no module graph ($dist/.vite/manifest.json or dist-manifest/manifest.json beside dist; vite.config.ts writes it, run scripts/build-ui.sh)" >&2
   exit 1
 fi
-graph="$(node "$scripts/ui-graph.mjs" "$dist" "$task_panel" "$manifest")"
+graph="$(node "$scripts/ui-graph.mjs" "$dist" "$task_panel" "$manifest" "${first_load[@]}")"
+docked=$(awk '$1 == "docked" { print $2 }' <<<"$graph")
+echo "UI docked landing: $docked B gzipped (first load + navigation and its static imports)"
 task_open=$(awk '$1 == "open" { print $2 }' <<<"$graph")
 task_reach=$(awk '$1 == "reach" { print $2 }' <<<"$graph")
 echo "UI task panel static closure: $task_open B gzipped (first load + $task_panel and its static imports; not checked: the typical open is, in the e2e)"
