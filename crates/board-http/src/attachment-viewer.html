@@ -64,14 +64,15 @@ function project(html) {
         else sourceOnly = true;
       }
     }
-    const shown = visible && !node.hidden && !/^(script|style|template|title)$/.test(tag);
+    const shown = visible && !node.matches("[hidden],head,script,style,template,title,datalist,noembed,noframes,iframe,audio,video,dialog:not([open]),input[type=hidden]");
     const block = shown && /^(br|p|div|li|tr|td|th|section|h[1-6])$/.test(tag);
     if (block) {
       if ((chars -= 2) < 0) throw limit;
       lines.push("\n");
     }
+    const summary = node.matches("details:not([open])") && node.querySelector(":scope>summary");
     if (node instanceof HTMLTemplateElement) node = node.content;
-    for (const child of node.childNodes) visit(child, depth + 1, shown);
+    for (const child of node.childNodes) visit(child, depth + 1, shown && (summary === false || child === summary));
     if (block) lines.push("\n");
   }
   function compare(left, right) {

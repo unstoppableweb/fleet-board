@@ -697,7 +697,9 @@ test("HTML report: redact tokens before a guest exists and refuse cuts", async (
     '<div><template shadowrootmode="open">Summary</template></div>',
     `<body><noscript>${split}</noscript>`,
     `<p>${token}</p><p>${split}</p>`,
+    `${token.slice(0, 28)}<dialog>Notes.</dialog>${token.slice(28)}`,
     link(`${token.slice(0, 28)}\t${token.slice(28)}`),
+    link(`daily%FF/ba\tt%255f${BOARD_TAIL}`),
     "a".repeat(262144) + token];
   for (const [index, body] of files.entries()) {
     const name = index === 0 ? `${shown.seed(token)}.html` : `case${index}.html`;
