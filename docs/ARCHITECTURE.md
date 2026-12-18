@@ -7244,7 +7244,10 @@ default is a later step.
     origin, network information and timing. A document can imitate a login,
     read user input, trap focus, change guest history or stall the tab.
     Close the browser tab if necessary.
-    The board cannot scan generated pixels or control native guest copies.
+  - The credential scan reads text in document order. Author CSS can reorder
+    or join text in the rendered view, so the scan does not cover text that
+    only appears after layout. The board cannot scan generated pixels or
+    control native guest copies.
 - **Rendering agent-written content.** Descriptions, comments and labels are
   untrusted. The UI renders markdown with raw HTML disabled (HTML is shown as
   text) and sets every board page's `Content-Security-Policy` to `default-src

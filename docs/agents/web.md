@@ -1968,6 +1968,11 @@ Keep Download original
 with a redacted name. Copy link uses the redacted board URL. Neither action
 reads the guest. Keep the Markdown renderer unchanged.
 
+The credential scan reads text in document order. Author CSS can reorder
+or join text in the rendered view, so the scan does not cover text that
+only appears after layout. The board cannot scan generated pixels or
+control native guest copies.
+
 Each render uses a fresh shell, random challenge and private channel. Send
 only the challenge with `*`. Bind the port to that shell and close it on
 failure, replacement or disposal. Author CSS works without scripts.
