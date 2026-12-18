@@ -248,6 +248,12 @@ test("the board activity panel filters by kind, pages older entries and stays li
 test("the signed-in chip stays passive without activity filters", async ({ page }) => {
   const state = readState();
   const board = await createBoard(state, "activity-passive");
+  await page.route("**/api/v1/hello", async (route) => {
+    const response = await route.fetch();
+    const welcome = await response.json();
+    welcome.manifest.features = welcome.manifest.features.filter((name: string) => name !== "activity.filters");
+    await route.fulfill({ response, json: welcome });
+  });
   let personalRequests = 0;
   page.on("request", (request) => {
     if (new URL(request.url()).pathname !== "/api/v1/rpc") return;
@@ -263,27 +269,10 @@ test("the signed-in chip stays passive without activity filters", async ({ page 
   expect(personalRequests).toBe(0);
 });
 
-async function openActivityFilters(page: Page, state: E2EState, board: string): Promise<void> {
-  let cursor = "";
-  await page.route("**/api/v1/hello", async (route) => {
-    const response = await route.fetch();
-    const welcome = await response.json();
-    cursor = welcome.cursor;
-    if (!welcome.manifest.features.includes("activity.filters")) welcome.manifest.features.push("activity.filters");
-    await route.fulfill({ response, json: welcome });
-  });
-  await openBoard(page, state, board);
-  await page.route("**/api/v1/rpc", async (route) => {
-    const { method, params } = route.request().postDataJSON();
-    if (method !== "activity" || !params.all_boards) return route.fallback();
-    return route.fulfill({ json: { ok: true, result: { items: [], cursor } } });
-  });
-}
-
 test("a board directory retry loads readable boards", async ({ page }) => {
   const state = readState();
   const board = await createBoard(state, "activity-directory");
-  await openActivityFilters(page, state, board);
+  await openBoard(page, state, board);
   let directoryCalls = 0;
   await page.route("**/api/v1/rpc", (route) => {
     if (route.request().postDataJSON().method !== "list_boards" || ++directoryCalls !== 1) return route.fallback();
@@ -307,7 +296,7 @@ test("a project label survives board access removal", async ({ page }) => {
   const lostBoard = await createBoard(state, "activity-label-lost");
   await createProjectItem(state, keptBoard, "Keep project");
   await createProjectItem(state, lostBoard, "Drop project");
-  await openActivityFilters(page, state, keptBoard);
+  await openBoard(page, state, keptBoard);
   await page.getByRole("button", { name: "My Activity" }).press("Enter");
   const panel = activityPanel(page);
   const projects = panel.getByRole("combobox", { name: "Projects" });
@@ -337,45 +326,28 @@ test("a project label survives board access removal", async ({ page }) => {
   await expect(panel.getByText("Projects (1)")).toBeVisible();
 });
 
-test("My Activity shows the viewer's actions across readable boards", async ({ page }) => {
+test("My Activity shows only the signed-in agent's actions across readable boards", async ({ page }) => {
   const state = readState();
-  const viewer = await newAgent(state, "activity-viewer", "human");
+  const viewer = await newAgent(state, "activity-viewer");
+  const writer = await newAgent(state, "activity-writer");
   const main = await createBoard(state, "personal-main");
   const other = await createBoard(state, "personal-other");
   await joinBoard(state, main, viewer);
   await joinBoard(state, other, viewer);
+  await joinBoard(state, main, writer);
   const project = (await createProjectItem(state, main, "Release scope")).item;
   const task = (await createTask(state, main, "Release work", { project: project.id })).item;
   const removed = (await createTask(state, other, "Remove this")).item;
   await rpc(state, "add_comment", { item: task.id, body: "My comment" }, viewer);
-  await rpc(state, "add_comment", { item: task.id, body: "Other comment" });
+  await rpc(state, "add_comment", { item: task.id, body: "Other comment" }, writer);
   await rpc(state, "delete_item", { item: removed.id }, viewer);
-
-  let native = false;
-  await page.route("**/api/v1/hello", async (route) => {
-    const response = await route.fetch();
-    const welcome = await response.json();
-    native = welcome.manifest.features.includes("activity.filters");
-    if (!native) welcome.manifest.features.push("activity.filters");
-    await route.fulfill({ response, json: welcome });
-  });
-  await page.route("**/api/v1/rpc", async (route) => {
-    const { method, params } = route.request().postDataJSON();
-    if (method !== "activity" || !params.all_boards || native) return route.fallback();
-    expect(params).toMatchObject({ all_boards: true, source: "me", limit: 50 });
-    expect(params.board).toBeUndefined();
-    const pages = await Promise.all([main, other].map((board) => rpc(state, "activity", { board, limit: 50 }, viewer)));
-    const items = pages.flatMap((page) => page.items).filter((row) =>
-      row.actor === viewer.agent.id && (!params.boards || params.boards.includes(row.board)) &&
-      (!params.projects || (params.projects.includes(project.id) && row.item === task.id)),
-    ).sort((left, right) => right.seq - left.seq);
-    const result = { items, cursor: pages[0].cursor };
-    await route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({ ok: true, result }) });
-  });
 
   await openBoard(page, state, main, viewer);
   const chip = page.getByRole("button", { name: "My Activity" });
+  await expect(chip).toHaveAttribute("data-kind", "agent");
+  const request = page.waitForRequest((req) => req.url().endsWith("/api/v1/rpc") && req.postDataJSON()?.method === "activity");
   await chip.press("Enter");
+  expect((await request).postDataJSON().params).toEqual({ all_boards: true, source: "me", limit: 50 });
   const panel = activityPanel(page);
   const entries = panel.getByTestId("activity-entry");
   const deleted = panel.locator('[data-testid="activity-entry"][data-kind="item_deleted"]');

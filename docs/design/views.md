@@ -38,7 +38,8 @@ Every view opens with one top bar, in this order:
 4. What concerns the viewer across boards: "Waiting on you", then the
    inbox.
 5. Who the tab is signed in as, or the "Not signed in" / "Reconnecting…"
-   chip. When the daemon offers My Activity, the signed-in chip opens it.
+   chip. The signed-in chip opens My Activity only if the daemon lists
+   `activity.filters` in its manifest.
 
 My Activity shows the signed-in viewer's own actions across readable
 boards. It opens in the same side panel as board Activity. Board chips
