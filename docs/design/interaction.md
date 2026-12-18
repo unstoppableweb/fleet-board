@@ -49,9 +49,17 @@ the keyboard can do, and the frequent things take one key.
 - **Choosing a key.** A new shortcut takes Linear's key for the same
   action where Linear has one, and never shadows a browser or assistive
   technology key.
-- **Shortcuts today**: `c` (new item), `/` (the view's search), `[` and
-  `⌘B` / `Ctrl+B` (toggle navigation; the modified shortcut leaves text
-  editing alone),
+- **Navigation.** `[` is its only global shortcut. Focus the current link,
+  its folded parent or the first available destination. Below 900 px it
+  opens the drawer. Tab and Shift+Tab stay in the drawer. Esc, Close or
+  the scrim returns focus to Open navigation. A route change dismisses the
+  drawer. Respect typing, dialogs, menus, drags and the full item page.
+  Enter follows links. Enter or Space toggles a disclosure. Skip to content
+  bypasses the board list.
+- **Navigation width.** Focus the vertical separator. Left and Right move
+  8 px, or 32 px with Shift. Home and End select the limits. Double-click
+  or Enter resets to 240 px. Esc cancels a drag.
+- **Shortcuts today**: `c` (new item), `/` (the view's search),
   `⌘K` / `Ctrl+K` (quick open, also from a field), Enter on a focused card or a
   click (open its task page), Space on the focused or hovered card
   (peek: the side panel over the view; Space or Esc closes it, Enter on the peek

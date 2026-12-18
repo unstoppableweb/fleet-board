@@ -35,7 +35,7 @@ PNGs written by `scripts/ui-screenshots.sh`.
 | `crates/board-ui/web/lint/` | the design lint, a dev-only package (stylelint, ESLint with typescript-eslint on TypeScript 6, the ratchet `baseline.json`, the disable allowlist); `build-ui.sh` runs it; see docs/design/lint.md |
 | `crates/board-ui/web/src/ui/` | the shared primitives (DESIGN.md, `docs/design/primitives.md`): `Button`, `Menu` (`MenuList`, `Menu`, `MenuButton`), `Combobox`, `Select`, `Popover` with `place.ts`, `Chip`, `StatusGlyph` and `PriorityIcon`, `Badge`, `Count` and `Dot`, `TextField` and `TextArea`, `Notice`, `ConfirmDialog`, `Tooltip`, `Tabs`, and the shortcut registry (`shortcuts.ts`); each file imports its own CSS (token roles only), so only what the app uses is bundled; `catalogue/` is the headless catalogue page, built on its own (`vite.catalogue.config.ts`, never shipped) |
 | `crates/board-ui/web/src/settings.ts` | per-viewer preferences in `localStorage` (`board.settings`), every access wrapped, defaults when unavailable |
-| `crates/board-ui/web/src/views/` | Solid components (`Topbar` (the shared top bar's brand and its ⋯ "More actions" menu, the lazy `TopbarMoreMenu`; the bar's widths: docs/design/layout.md, "The top bar"), `BoardPicker`, `BoardView` with the Tasks/Projects toggle, filters, settings menu, join prompt, instructions panel and editor, drop-message prompt, `Column`, `Card`, `ItemPanel` (the item detail panel), `PullRequests` (PR chips, the panel's PR section, the header's Find PR), `Dependencies` (the panel's dependency section, a lazy chunk; its light heading and Add, `DependenciesShell`, are part of the item panel's chunk), `ItemFields` (the panel's free-form fields, a lazy chunk; its light heading and "Add field", `ItemFieldsShell`, are part of the item panel's chunk), `lazySection` (a light section shell and its lazy full section: the full section takes over only once its chunk has settled, so no "Loading …" line replaces the heading, and a focused shell button hands the focus to the full section's), `Waiting` (the header's "Waiting on you"), `WaitingShell` (the panel's light "Waiting on" section: the heading and "Ask…" of a task that waits on no one, part of the item panel's chunk) and `WaitingSection` (the full section: the wait, its quick reply, the question forms and the Ask form, a lazy chunk loaded when the task waits, when a form or reply draft of it was left open (`waitingState.ts`), or on "Ask…"; pointing at or focusing "Ask…" starts the load), `threadRoot` (a thread's feed entry: a root without replies as a light row with Reply and Resolve thread, the threads' view state, kept for the page's life with each reply draft, and `R`'s composer opening, part of the item panel's chunk) and `Threads` (the feed's comment thread cards and their composer, a lazy chunk loaded when a thread needs its card, with `threadExcerpt.ts`, the resolved line's redacted excerpt), `Activity` (history entry rows shared by the item panel and the board activity panel, and the lazy entry point of the revision diff), `Attachments` (the comment chips and the comment form's attach control, downloads and previews; the panel's section is the lazy `AttachmentsSection`), `Markdown`, `Inbox` with the header button and the inbox panel, `BoardSettings` with `SettingsCatalog` and `settingsKit` (the board settings page; see "Board settings")); `bridge.ts` turns store change notices into per-column, per-card, label-catalog and project-list signals; the lazily loaded panels are `ItemPanel` (with `TitleEditor`, `DescriptionEditor`, `AttachmentsSection`, the rich comment input `RichInput` and the `@` list `MentionMenu` inside it), `BoardActivity`, `RevisionDiff`, `WaitingList`, `Members`, `BoardSettings`, `LeftNav` (the left nav, mounted once a view shows with no item open) and the Markdown renderer for board instructions (through `lazy.tsx`, see "Bundle budget"); `clock.ts` is the page's one minute clock (`minuteNow`, started on first read) and the owner-activity texts (`activeAgo`, `absoluteTime`) |
+| `crates/board-ui/web/src/views/` | Solid components (`Topbar` (the local heading and its ⋯ "More actions" menu, the lazy `TopbarMoreMenu`; the bar's widths: docs/design/layout.md, "The top bar"), `BoardPicker`, `BoardView` with the Tasks/Projects toggle, filters, join prompt, instructions panel and editor, drop-message prompt, `Column`, `Card`, `ItemPanel` (the item detail panel), `PullRequests` (PR chips, the panel's PR section, the rail's Find PR), `Dependencies` (the panel's dependency section, a lazy chunk; its light heading and Add, `DependenciesShell`, are part of the item panel's chunk), `ItemFields` (the panel's free-form fields, a lazy chunk; its light heading and "Add field", `ItemFieldsShell`, are part of the item panel's chunk), `lazySection` (a light section shell and its lazy full section: the full section takes over only once its chunk has settled, so no "Loading …" line replaces the heading, and a focused shell button hands the focus to the full section's), `Waiting` (the rail's "Waiting on me"), `WaitingShell` (the panel's light "Waiting on" section: the heading and "Ask…" of a task that waits on no one, part of the item panel's chunk) and `WaitingSection` (the full section: the wait, its quick reply, the question forms and the Ask form, a lazy chunk loaded when the task waits, when a form or reply draft of it was left open (`waitingState.ts`), or on "Ask…"; pointing at or focusing "Ask…" starts the load), `threadRoot` (a thread's feed entry: a root without replies as a light row with Reply and Resolve thread, the threads' view state, kept for the page's life with each reply draft, and `R`'s composer opening, part of the item panel's chunk) and `Threads` (the feed's comment thread cards and their composer, a lazy chunk loaded when a thread needs its card, with `threadExcerpt.ts`, the resolved line's redacted excerpt), `Activity` (history entry rows shared by the item panel and the board activity panel, and the lazy entry point of the revision diff), `Attachments` (the comment chips and the comment form's attach control, downloads and previews; the panel's section is the lazy `AttachmentsSection`), `Markdown`, `Inbox` with the navigation button and the inbox panel, `BoardSettings` with `SettingsCatalog` and `settingsKit` (the board settings page; see "Board settings")); `bridge.ts` turns store change notices into per-column, per-card, label-catalog and project-list signals; the lazily loaded panels are `ItemPanel` (with `TitleEditor`, `DescriptionEditor`, `AttachmentsSection`, the rich comment input `RichInput` and the `@` list `MentionMenu` inside it), `BoardActivity`, `RevisionDiff`, `WaitingList`, `Members`, `BoardSettings`, `LeftNav` (the secondary navigation controls) and the Markdown renderer for board instructions (through `lazy.tsx`, see "Bundle budget"); `clock.ts` is the page's one minute clock (`minuteNow`, started on first read) and the owner-activity texts (`activeAgo`, `absoluteTime`) |
 | `crates/board-ui/web/src/dnd/` | pointer, touch and keyboard drag-and-drop |
 | `crates/board-ui/web/src/views/ListView.tsx` | Lazy board and Unified lists share `GroupedList`. In a single-board List, `Shift+J` and `Shift+K` focus the first row of the next or previous nonempty, expanded group. `GroupedRows` also serves the project page. |
 | `crates/board-ui/web/src/views/BoardActivity.tsx`, `ActivityFilters.tsx` | One lazy drawer serves board Activity and My Activity. My Activity sends `all_boards: true` and `source: "me"`. The pickers send IDs in `boards` and `projects`. Without `activity.filters`, the UI hides My Activity and sends no personal request. |
@@ -126,6 +126,34 @@ The Rust build never needs Node: without `web/dist/index.html` the binary
 embeds a fallback page that says to run `scripts/build-ui.sh`.
 `BOARD_UI_DIST=<dir>` makes `build.rs` embed another directory (tests).
 
+## Navigation
+
+`App.tsx` keeps one `Navigation.tsx` shell per session. The rail owns the
+brand, Inbox, My tasks, Waiting on me, All tasks, Find PR, board tree,
+Preferences, identity and connection. `Topbar.tsx` supplies local actions,
+the heading, the current connection and My Activity. Keep the normal
+link guards and token redaction. Render board and status names as text.
+Never persist tokens or names. Use a numeric CSS custom property via
+Solid's object style, not a style string or injected stylesheet.
+
+Keep both live counts in the entry. Load `LeftNav.tsx` on desktop or
+when the narrow drawer opens. Skip this chunk on a direct full item URL.
+Keep it for Waiting's pane. Lazy-load `BoardPicker.tsx` separately.
+`allBoards.ts` shares concurrent reads by client, not a permission cache.
+Use the existing streams. Refresh the tree on board or access changes.
+
+Use `settings.ts` for browser preferences. `board.nav.width.v1` holds
+`widthPx`. `board.nav.sections.v1` holds `boardsOpen` and `expandedIds`.
+Only render readable IDs. Do not save the drawer, transient width clamps
+or drag progress. Keep defaults if storage fails.
+
+`#/mine` and `#/mine/b/<slug>/i/<number>` share the lazy Unified view.
+Keep the base on row links, alias repairs, previews, close and search.
+Require a known viewer and exact ownership in the shared row predicate.
+Status and Priority narrow both layouts. Count loaded matches, not all
+tasks. Keep paging explicit for sparse results. Save boards separately
+in `board.mine.boards` and layout and closed groups in `board.view.mine`.
+
 ## Bundle budget
 
 `scripts/check-ui-budget.sh` (run by `build-ui.sh` and CI) measures every
@@ -138,6 +166,11 @@ everywhere; it fails above a checked limit:
   `dist/index.html` references, plus every file it preloads
   (`<link rel="modulepreload">`/`preload`). This is what a page pays before
   it can show a board.
+- **Docked landing**: report the entry and its preloads plus the static
+  JS and CSS closure of `src/views/LeftNav.tsx`. `scripts/ui-graph.mjs`
+  counts each asset once. Exclude the picker and optional panels. Check
+  against a cold board with Boards expanded. Pin the separate guard at
+  the accepted measurement plus 2% after measuring the first build.
 - **Task open ≤ 160 KB**: what a typical task open loads (the first load,
   the board view, the task panel, its lazy sections and the comment box). It
   is measured, never listed: the Playwright case "a typical task open loads
@@ -267,7 +300,7 @@ pull-request chips, attachment counts, presence dots and the "Waiting on
 you" count stay in the entry, and the manifest checks the board view needs
 live in `features.ts` so that importing one never pulls a panel in), the
 unified view (`UnifiedView.tsx` with `store/unified.ts`, loaded on
-`#/unified`; the switcher's entry, the route and the card's board chip and
+`#/unified` or `#/mine`; the rail link, the route and the card's board chip and
 status note stay in the entry), the
 create form (`CreateItemForm.tsx`, loaded on "New task"/"New project", a
 column's "+" or `c`; the buttons, the shortcut and the controller's
@@ -275,7 +308,7 @@ column's "+" or `c`; the buttons, the shortcut and the controller's
 board activity panel
 (`BoardActivity.tsx` with `store/activity.ts`), the description revision
 diff (`RevisionDiff.tsx` with `diff.ts`), the "Waiting on you" list
-(`WaitingList.tsx`; the header button, its count and the feed stay in the
+(`WaitingList.tsx`; the rail button, its count and the feed stay in the
 entry), the "Waiting on you" view (`WaitingView.tsx` with
 `store/triage.ts` and `waiting-view.css`, loaded on `#/waiting`; it mounts
 the item panel's chunk in its `pane` layout keyed by the item, its board and
@@ -297,11 +330,11 @@ drops the row. Refresh or a stream reset drops marks on the next successful
 read that started after it. During an inbox reset before a paged
 read has completed, the list drops its feed fallback and shows its loading
 state until a post-reset paged read lands (pre-reset feed reads never publish).
-The route and the header's split entry stay in the entry, and the feed keeps one page), the Members panel (`Members.tsx` with `store/members.ts`; the
+The route and the rail's split entry stay in the entry, and the feed keeps one page), the Members panel (`Members.tsx` with `store/members.ts`; the
 presence dots and cache stay in the entry), the board settings page
 (`BoardSettings.tsx` with `SettingsCatalog.tsx`, `settingsKit.tsx` and
-`store/statuses.ts`, loaded on the header's gear or a settings address;
-the gear and the route stay in the entry, and it loads `Members` alongside
+`store/statuses.ts`, loaded on a board Settings link or address;
+the route stays in the entry, and it loads `Members` alongside
 for the member rows), how to sign in
 (`SignInHelp.tsx`, opened by the "Not signed in" chip, which stays in the
 entry), App's two questions (`prompts.ts`: the switch question
@@ -658,7 +691,7 @@ Every board UI response except the fixed report shell carries
   from the `#token=` fragment of `board web --as <human>`, lives in
   `localStorage` (`board.token`) and is sent as `Authorization: Bearer`
   with `Board-Protocol: 4` on every request, including the `fetch`-based
-  event stream (no `EventSource`). The header shows the agent `hello`
+  event stream (no `EventSource`). The rail shows the agent `hello`
   resolved it to (display name, else name, and kind).
 - Across tabs, the UI keeps at most four SSE requests open per origin. The
   same limit covers board and inbox feeds. Extra feeds read events from their
@@ -1152,11 +1185,11 @@ Every board UI response except the fixed report shell carries
   by its place in the DOM, is scrolled back once its content has loaded,
   unless the viewer has scrolled it meanwhile). A `hello` that answers
   without an agent (a daemon before the field) mounts the views signed out:
-  the header's chip (`signed-out`) and a "Not signed in"
+  the rail's chip (`signed-out`) and a "Not signed in"
   chip (`data-state="signed-out"`) opens how to sign in (`sign-in-panel`,
   the lazy `SignInHelp.tsx`: the `board web` command and a Copy button; Esc
   from the chip or the help closes it and puts focus back on the chip). Not
-  signed in either way, "Waiting on you" stays in the header, disabled
+  signed in either way, "Waiting on me" stays in the rail, disabled
   (`aria-disabled`, its title says why; `waitingEntry`), and the panel's
   "Waiting on" section is read-only: the wait, if any, with "Sign in as @x to
   answer" (`waiting-sign-in`), and no Ask, Clear or reply.
@@ -1724,7 +1757,7 @@ card carries references.
   filter (`filters.ts`, combined with the label and project filters).
   Invalid text is marked `aria-invalid` and filters nothing. Not in the URL;
   "Clear filters" clears it.
-- **Find PR** (header, on board views and the board picker): `find_items`
+- **Find PR** (rail, across views with `task.pull_requests`): `find_items`
   with `pull_request` (input containing `#` or `://`) or `repo`, across every
   board, paged with More (50 a page). Each result reads
   `board#n Title [Status]` (board slug and status names from `get_board`,
@@ -2270,8 +2303,7 @@ node on the card, in "Waiting on you" and in the panel's section; markdown
 in the activity feeds' wait entries, built only by the sanitising renderer
 (`Markdown`, DOM nodes, never HTML).
 
-- **"Waiting on you"** (`views/Waiting.tsx`, `store/waiting.ts`; header of
-  the board picker and every board view; one feed per session like the
+- **"Waiting on me"** (`views/Waiting.tsx`, `store/waiting.ts`; in the rail; one feed per session like the
   inbox): `find_items { waiting_on: <signed-in agent id>, limit: 50 }`
   across boards, newest question first; the count reads "N", or "N+" past
   the page (`waiting-toggle`, `data-count`). The panel (`waiting-panel`)
@@ -2338,10 +2370,10 @@ in the activity feeds' wait entries, built only by the sanitising renderer
 
 ## Settings, drop messages, instructions editor
 
-- **Settings** (header menu): "Ask for a message when I move a card to
+- **Preferences** (navigation menu): "Ask for a message when I move a card to
   another column", **off by default**, stored per viewer in `localStorage`
   (`board.settings`); unavailable storage falls back to off and keeps a
-  change for the open view only.
+  change for the tab only.
 - **Drop message**: with the setting on, a drop into another column opens a
   dialog (optional markdown, at most 4 KiB) before the move;
   `move_item { message }` keeps it in the status-change event (history,
@@ -2376,12 +2408,12 @@ left and one section at a time, each with its own address.
   `statuses`, `labels`; an unknown one shows General). They share the task
   view's route key, so the page renders inside the task view (its toolbar
   and columns hidden) with the same controller, stream and store, and
-  opening or leaving it never reloads the board. The header's gear
-  (`board-settings-open`, on both views) opens it; "Back to the board"
+  opening or leaving it never reloads the board. The board's Settings link
+  (`board-settings-open` for the current board) opens it; "Back to the board"
   (`settings-back`) returns to the task view. A rename keeps the address on
   the same section under the new slug (`replaceState`, as the board view
   follows renames), and App keeps the view's route key for the new slug
-  (`onSlug`), so the next section change, Back or gear never remounts the
+  (`onSlug`), so the next section change, Back or Settings never remounts the
   view; the alias is dropped once another view is routed to. With the
   daemon's `board.slug_aliases`, an address naming a former slug
   (`#/b/<old>`, `<old>/settings`, `<old>/i/12`) loads the board and is
@@ -2402,7 +2434,7 @@ left and one section at a time, each with its own address.
   status or label editor or a typed new name. While any is dirty (and
   access is not lost: an unknown role still counts), leaving asks first with App's question
   ("Discard unsaved changes?", naming the sections, `unsaved-sections`):
-  in-app links (section nav, Back, the gear, any `#` link, its
+  in-app links (section nav, Back, Settings, any `#` link, its
   address compared as `location.hash` spells it, percent-encoded) are
   stopped before they navigate, and any other hash change (typed, the
   browser's Back or Forward) goes through App's guard (`navGuard.ts`).

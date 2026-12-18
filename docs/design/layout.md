@@ -91,46 +91,31 @@ Can whitespace, alignment or type express the grouping?
 
 ## The shell
 
-Two columns on a wide screen: the left nav (240 px, its own scroll,
-[views](views.md#left-nav)) and the view, which keeps its own top bar. The
-left nav is not in the first load: until its chunk is in, or while it is
-hidden or under the task page, the view takes the whole width. A nav peek
-overlays the view without taking width. Below 768 px the view always takes
-the full width, and the nav opens over it as a drawer. Dock and hide animate
-width over 200 ms; the peek fades and slides in 16 px over 250 ms. Both are
-instant with reduced motion.
+At 900 px or wider, reserve the [left nav](views.md#left-nav) before
+its board list loads. The other track is `minmax(0, 1fr)`. Keep at least
+600 px for the view. The rail starts at 240 px. Its range is 200–360 px,
+so at 900 px the maximum is 300 px. Restore the preferred width when
+space returns. Drag the outside edge to resize it without animation.
+There is no desktop toggle, hidden mode or hover preview.
+
+Use warm background roles, muted group headings and 28 px rows. Use the
+accent foreground and selected overlay for the current link. Keep the
+focus ring visible. Use spacing, not rules, between groups. Scroll the
+board tree separately and let the entire rail scroll on short screens.
+
+Below 900 px, give the view the whole width. Open the same navigation
+in a modal drawer, `min(280px, 85vw)` wide. Use 44 px targets. A full
+item page always gets the whole width. A Waiting pane is not a full page.
 
 ## The top bar
 
-One row at every width: the page never scrolls
-sideways, the indicators never overlap, and nothing the wide bar offers is
-lost when it narrows (`views/Topbar.tsx`, `styles/shell.css`,
-`styles/left-nav.css`).
-
-- **Order:** the stationary nav toggle at the far left (except on the full
-  task page; 44 px on a narrow screen), the brand and the title (the title takes what is
-  left, down to 48 px, and ends in an ellipsis with its full text in a
-  `title`), then the view's actions, then the always-visible group: Find PR,
-  Waiting on you, Inbox, the identity and the connection.
-- **Below 1280 px** (1320 px with the toggle, 1520 px with the docked nav)
-  the board's slug hides.
-- **Below 1100 px** (1140 px with the toggle, 1340 px with the docked nav) the view's actions
-  (Instructions, Activity, Members, board settings, the viewer setting)
-  collapse into one ⋯ "More actions" `Menu` (as in Linear). Its rows are
-  synchronous; a panel toggle closes
-  it, the viewer setting is a checkbox row that keeps it open. Below
-  1100 px viewport width, Find PR's and Waiting on you's dropdowns hang
-  from the viewport's right edge rather than from their buttons. A long
-  display name gives way (its ellipsis) before the bar overflows.
-- **Below 768 px** (1008 px with the sidebar) Find PR, Waiting on you and
-  Inbox show an icon and their count, the identity its initials and the
-  connection a dot. Their names stay as accessible names and titles.
-- **Below 480 px** the brand is its icon (still the link to the board list), and
-  the top-bar buttons give up horizontal padding when the drawer button is
-  present.
-- **At 360 px and below** the drawer button keeps its 44 px target without a border.
-- The toolbar under it keeps one row below 768 px and scrolls inside that
-  row; the board's columns scroll inside the board.
+Keep one slim row for the current view. Only a narrow screen has an
+Open navigation button. Keep the title at least 48 px wide. Truncate it
+with an ellipsis and put the full text in its title. Use the heading's
+content width, not the window width. Below 700 px omit the slug or count.
+Below 540 px move Instructions, Activity and Members into More actions.
+Keep search, layouts and filters in the toolbar below. Wide columns
+scroll inside the board, never on the page.
 
 ## The item panel
 
