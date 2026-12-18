@@ -7,23 +7,54 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::{AgentRef, AttachmentId, BoardId, CommentId, CoreError, ItemId, Timestamp};
 
-/// A sanitised file name safe to display or use in a download header.
+const MAX_NAME_BYTES: usize = 255;
+const MAX_SEGMENTS: usize = 8;
+
+/// The display name of an attachment, including any virtual folders.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct AttachmentName(String);
 
 impl AttachmentName {
-    /// Removes controls, bidi, zero-width and format characters, separators
-    /// and `.`/`..` segments, then trims and truncates the result. This
-    /// function always returns a name, and the name it returns sanitises to
-    /// itself, so it always parses back (`TryFrom`, serde): nothing written
-    /// can become unreadable.
+    /// Rewrites an upload name into at most eight slash-separated segments.
+    /// The result always parses back and sanitises to itself.
     pub fn sanitize(raw: &str) -> Self {
-        Self(sanitize_with(raw, is_removed_name_character))
+        let cleaned: String = raw
+            .chars()
+            .filter(|&ch| !ch.is_control() && !is_removed_name_character(ch))
+            .collect();
+        let mut parts: Vec<String> = Vec::new();
+        for part in cleaned.split(['/', '\\']) {
+            let part = trim_segment(part);
+            if part.is_empty() {
+                continue;
+            }
+            let prefix = if is_device(part) { "_" } else { "" };
+            if parts.len() == MAX_SEGMENTS {
+                let last = &mut parts[MAX_SEGMENTS - 1];
+                last.push('_');
+                last.push_str(prefix);
+                last.push_str(part);
+            } else {
+                parts.push(format!("{prefix}{part}"));
+            }
+        }
+        if parts.is_empty() {
+            return Self("attachment".into());
+        }
+        fit_name(&mut parts);
+        Self(parts.join("/"))
     }
 
     /// The sanitised name.
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+
+    /// The last segment, without any folder names.
+    pub fn file_name(&self) -> &str {
+        self.0
+            .rsplit_once('/')
+            .map_or(self.as_str(), |(_, leaf)| leaf)
     }
 
     /// Consumes this value and returns its sanitised text.
@@ -32,45 +63,62 @@ impl AttachmentName {
     }
 }
 
-/// The sanitiser, given which characters it removes besides controls.
-fn sanitize_with(raw: &str, removed: fn(char) -> bool) -> String {
-    let mut flattened = String::with_capacity(raw.len().min(255));
-    let mut segment = String::new();
-    for character in raw.chars() {
-        if character == '/' || character == '\\' {
-            keep_segment(&segment, &mut flattened);
-            segment.clear();
-        } else if !character.is_control() && !removed(character) {
-            segment.push(character);
-        }
-    }
-    keep_segment(&segment, &mut flattened);
-
-    // Truncate, then trim again: a cut can end on whitespace.
-    let mut name = String::with_capacity(flattened.len().min(255));
-    let mut bytes = 0;
-    for character in flattened.trim().chars() {
-        let character_bytes = character.len_utf8();
-        if bytes + character_bytes > 255 {
-            break;
-        }
-        name.push(character);
-        bytes += character_bytes;
-    }
-    let name = name.trim_end();
-    // A name of dots alone (`..`, `...`) reads as a path, not a file.
-    if name.is_empty() || name.chars().all(|character| character == '.') {
-        return "attachment".to_owned();
-    }
-    name.to_owned()
+fn trim_segment(part: &str) -> &str {
+    part.trim_start()
+        .trim_end_matches(|ch: char| ch == '.' || ch.is_whitespace())
 }
 
-/// Appends a path segment unless it is `.` or `..`: those are path steps,
-/// never names, and joining the rest must not rebuild one (`./.` would
-/// otherwise become `..`).
-fn keep_segment(segment: &str, flattened: &mut String) {
-    if !matches!(segment.trim(), "." | "..") {
-        flattened.push_str(segment);
+fn is_device(part: &str) -> bool {
+    let stem = part
+        .split_once('.')
+        .map_or(part, |(stem, _)| stem)
+        .trim_end();
+    match stem.as_bytes() {
+        [prefix @ .., b'1'..=b'9'] => {
+            prefix.eq_ignore_ascii_case(b"COM") || prefix.eq_ignore_ascii_case(b"LPT")
+        }
+        _ => ["CON", "PRN", "AUX", "NUL"]
+            .iter()
+            .any(|device| stem.eq_ignore_ascii_case(device)),
+    }
+}
+
+/// Give earlier segments priority, reserving the first character of each
+/// remaining segment and the final extension when it fits.
+fn fit_name(parts: &mut [String]) {
+    let separators = parts.len() - 1;
+    if parts.iter().map(String::len).sum::<usize>() + separators <= MAX_NAME_BYTES {
+        return;
+    }
+    let reserved: usize = parts.iter().map(|part| part.ceil_char_boundary(1)).sum();
+    let mut extra = MAX_NAME_BYTES - separators - reserved;
+    let extension = parts[separators]
+        .rfind('.')
+        .filter(|&dot| dot > 0)
+        .map_or(0, |dot| parts[separators].len() - dot);
+    let extension = if extension <= extra { extension } else { 0 };
+    extra -= extension;
+    for (index, part) in parts.iter_mut().enumerate() {
+        let suffix = if index == separators { extension } else { 0 };
+        let available = extra + part.ceil_char_boundary(1) + suffix;
+        cut_segment(part, available, suffix);
+        if is_device(part) {
+            part.insert(0, '_');
+            cut_segment(part, available, suffix);
+        }
+        extra = available - part.len();
+    }
+}
+
+fn cut_segment(part: &mut String, available: usize, suffix: usize) {
+    if part.len() <= available {
+        return;
+    }
+    let cut = part.floor_char_boundary(available - suffix);
+    part.replace_range(cut..part.len() - suffix, "");
+    part.truncate(trim_segment(part).len());
+    if part.is_empty() {
+        part.push('_');
     }
 }
 
@@ -99,13 +147,21 @@ fn is_removed_name_character(character: char) -> bool {
 impl TryFrom<String> for AttachmentName {
     type Error = CoreError;
 
-    /// Accepts a name either sanitiser leaves unchanged: today's, or the
-    /// first release's, whose stored names (rows, event and result payloads)
-    /// must keep decoding after the stricter character set.
+    /// Flat names keep the first release's acceptance rule, which includes
+    /// all names written by the stricter flat sanitiser. Never rewrite reads.
     fn try_from(value: String) -> Result<Self, Self::Error> {
-        if sanitize_with(&value, is_removed_name_character) == value
-            || sanitize_with(&value, is_removed_by_first_release) == value
-        {
+        let valid = if value.len() > MAX_NAME_BYTES {
+            false
+        } else if value.contains('/') {
+            Self::sanitize(&value).as_str() == value
+        } else {
+            value.trim() == value
+                && !value.chars().all(|ch| ch == '.')
+                && !value
+                    .chars()
+                    .any(|ch| ch == '\\' || ch.is_control() || is_removed_by_first_release(ch))
+        };
+        if valid {
             Ok(Self(value))
         } else {
             Err(CoreError::invalid(
@@ -381,8 +437,116 @@ mod tests {
 
     #[test]
     fn attachment_name_sanitization_is_a_stable_security_boundary() {
+        for legacy in [
+            "CON.txt",
+            "Con.tar.gz",
+            "trailing.",
+            "..hidden...",
+            ".config",
+            "abcdefghijk",
+            "...\u{200b}...",
+            "report\u{061c}final\u{2029}.pdf",
+            DELETED_ATTACHMENT_NAME,
+            &"x".repeat(255),
+        ] {
+            let decoded = AttachmentName::try_from(legacy.to_owned()).unwrap();
+            assert_eq!(decoded.as_str(), legacy);
+            let wire = serde_json::to_string(legacy).unwrap();
+            assert_eq!(
+                serde_json::from_str::<AttachmentName>(&wire).unwrap(),
+                decoded
+            );
+        }
         let name = AttachmentName::sanitize("  ../reports\\..\\ok\0\u{0085}\u{202e}.pdf  ");
-        assert_eq!(name.as_str(), "reportsok.pdf");
+        assert_eq!(name.as_str(), "reports/ok.pdf", "keep the folder separator");
+        for (raw, stored) in [
+            ("name.txt", "name.txt"),
+            ("a/b/name.txt", "a/b/name.txt"),
+            ("docs/spec v2.pdf", "docs/spec v2.pdf"),
+            ("ü/日本語.txt", "ü/日本語.txt"),
+            ("/abs//path.txt", "abs/path.txt"),
+            ("../x/../y.txt", "x/y.txt"),
+            (r"a\b\c.txt", "a/b/c.txt"),
+            ("dir./file .txt . ", "dir/file .txt"),
+            ("a/\u{202e}./..\u{200b}/b", "a/b"),
+            ("CON/con.txt/Con.tar.gz", "_CON/_con.txt/_Con.tar.gz"),
+            (
+                "PrN/AUX/NUL.txt/COM1/lpt9.log",
+                "_PrN/_AUX/_NUL.txt/_COM1/_lpt9.log",
+            ),
+            ("COM0/LPT0/CONSOLE/com10", "COM0/LPT0/CONSOLE/com10"),
+            ("a/b/c/d/e/f/g/h/i/j.txt", "a/b/c/d/e/f/g/h_i_j.txt"),
+            ("///", "attachment"),
+            (DELETED_ATTACHMENT_NAME, "deleted-attachment"),
+        ] {
+            let name = AttachmentName::sanitize(raw);
+            assert_eq!(name.as_str(), stored, "{raw:?}");
+            assert_eq!(AttachmentName::sanitize(stored), name);
+            assert_eq!(stored.parse::<AttachmentName>().unwrap(), name);
+        }
+        for invalid in [
+            "/a",
+            "a//b",
+            "a/./b",
+            "a/../b",
+            r"a\b",
+            "a/NUL",
+            "a/b.",
+            "...",
+            "",
+            " a",
+            "a ",
+            "a\0b",
+            "a/\u{200b}b",
+            "a/b/c/d/e/f/g/h/i",
+            &"x".repeat(256),
+        ] {
+            assert!(invalid.parse::<AttachmentName>().is_err(), "{invalid:?}");
+        }
+        for (raw, stored) in [
+            ("x".repeat(300), "x".repeat(255)),
+            (
+                format!("{}.txt", "x".repeat(300)),
+                format!("{}.txt", "x".repeat(251)),
+            ),
+            (
+                format!("dir/{}.txt", "x".repeat(300)),
+                format!("dir/{}.txt", "x".repeat(247)),
+            ),
+            (format!("{}é", "x".repeat(254)), "x".repeat(254)),
+            ("🦀".repeat(80), "🦀".repeat(63)),
+            (
+                format!("{}/🦀.txt", "x".repeat(300)),
+                format!("{}/🦀.txt", "x".repeat(246)),
+            ),
+        ] {
+            assert_eq!(AttachmentName::sanitize(&raw).as_str(), stored);
+        }
+        for stem in ["CONSOLE", "LPT90", "...text", "é. ..text"] {
+            let raw = format!("{}/{stem}.txt", "x".repeat(247));
+            let name = AttachmentName::sanitize(&raw);
+            assert_eq!(name.file_name().rsplit('.').next(), Some("txt"));
+            assert!(!is_device(name.file_name()));
+            assert_eq!(AttachmentName::sanitize(name.as_str()), name);
+        }
+        let long = format!("{}/{}.txt", "日".repeat(100), "🦀".repeat(75));
+        for left in ' '..='~' {
+            for right in ' '..='~' {
+                for middle in ["/", "\\", ".", " ", "/CON.txt/", "\0\u{202e}", &long] {
+                    let raw = format!("{left}{middle}{right}");
+                    let name = AttachmentName::sanitize(&raw);
+                    let text = name.as_str();
+                    assert_eq!(AttachmentName::sanitize(text), name, "{raw:?}");
+                    assert!((1..=255).contains(&text.len()));
+                    assert!(!text.contains('\\'));
+                    assert!(text.split('/').count() <= 8);
+                    for part in text.split('/') {
+                        assert!(!matches!(part, "" | "." | ".."));
+                        assert!(!part.ends_with(['.', ' ']));
+                    }
+                }
+            }
+        }
         assert_eq!(
             AttachmentName::sanitize(
                 "left\u{061c}\u{200b}\u{200c}\u{200d}\u{2060}\u{2061}\u{2062}\u{2063}\u{2064}\u{feff}\u{2028}\u{2029}right"
