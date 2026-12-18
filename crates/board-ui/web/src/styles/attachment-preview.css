@@ -206,6 +206,47 @@ body:has(.preview) .ui-tooltip {
   margin: 0;
 }
 
+.report {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-item);
+  height: 100%;
+  font-size: var(--text-xs);
+  color: var(--fg-secondary);
+}
+
+.report-controls {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-inline);
+  color: var(--fg-primary);
+}
+
+.report .preview-text,
+.report-frame {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  color: var(--fg-primary);
+}
+
+.report-frame {
+  overflow: hidden;
+  border: 1px solid var(--line-primary);
+}
+
+.report[data-state="loading"] .report-frame {
+  visibility: hidden;
+}
+
+.report-frame iframe {
+  display: block;
+  width: 100%;
+  height: 100%;
+  border: 0;
+}
+
 .preview-image img {
   cursor: zoom-in;
 }

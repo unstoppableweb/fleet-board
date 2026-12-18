@@ -6236,8 +6236,22 @@ Decision record: `docs/decisions/0001-web-ui-stack.md`.
     JSON and plain text as text nodes; text keeps its first 256 KB at
     first, cancelling the stream once it has them. The stored type and the response's
     decide the kind, never the name. Object URLs are revoked when the
-    preview closes. Other types, SVG and HTML among them, are never
-    rendered inline: they offer the download.
+    preview closes. Other types, including SVG, offer the download.
+  - **Isolated HTML reports.** This narrow exception supports self-contained
+    reports with tables, CSS and charts. Check generic binary files only
+    on request. Reuse a plain text read. Require matching MIME types, a
+    complete UTF-8 document of at most 256 KiB and an HTML start marker.
+    Never render cut text. Check the source and the inert markup projection
+    before showing Source or rendering. A detected token leaves only a notice and
+    Download. Keep the original bytes, attachment route and sniff rules.
+    The board context never inserts report content as HTML or runs it;
+    it displays report bytes only as text nodes.
+    The network test counts browser requests and arrivals at the local
+    listeners, but an IP literal cannot show a DNS lookup.
+    Reports are static. Guest scripts do not run. Chromium sent UDP from
+    the interactive test guest. Script support requires stronger isolation.
+    Source, tab changes and close destroy the current
+    guest and channel (§9).
 - **Budgets**: ≤ 80 KB gzipped JS + CSS for the **first load**: the entry
   script and stylesheet `index.html` references plus every file it
   preloads. Panels opened on interaction (the item panel, the unified
@@ -6256,7 +6270,7 @@ Decision record: `docs/decisions/0001-web-ui-stack.md`.
   typical task open (160 KB: the first load, the board view, the task panel,
   its lazy sections and the comment box, measured by a Playwright case in
   CI, never listed). Two more guard growth: each lazy chunk stays ≤ 40 KB,
-  and the total JS and CSS stays at or below 330,453 B (about 322.7 KB)
+  and the total JS and CSS stays at or below 333,066 B (about 325.3 KB)
   (`scripts/check-ui-budget.sh`). The total is only a growth alarm: it
   counts code no session loads at once and the overhead of splitting (the
   same code as one bundle measured 205,674 B against 230,954 B split), so it
@@ -7400,9 +7414,45 @@ default is a later step.
   API responses, and every refusal from the host checks, carry
   `Cache-Control: no-store`. Full descriptions and comments are not logged
   at info level.
+- **Isolated report boundary (§8.2).** The only HTML exception lives
+  outside the board document. After the host and alias checks, the daemon
+  serves fixed bytes at `/attachment-viewer/v1` without authentication or
+  backend access. The shell has its own response CSP, Permissions Policy,
+  `SAMEORIGIN`, `no-store` and no referrer. Both frames have opaque origins.
+  The fixed shell keeps `allow-scripts` because it owns the private channel
+  and creates the guest. A fresh nested `srcdoc` inherits the shell policy.
+  The guest always has an empty sandbox attribute. It cannot run scripts.
+  No forms, top navigation, popups, downloads, modal dialogs or same origin.
+  Deny network resources, connections, workers, base URLs and string evaluation.
+  Permit the shell script, inline styles and checked raster data images.
+  Apply the standalone image limits to each raster before display.
+  Deny fonts and media. For embedded fonts, audio or video, offer checked
+  Source and Download instead. Do not widen the board CSP.
+  - The board validates the shell window, opaque origin, random challenge
+    and one transferred port. The shell checks the exact parent origin and
+    window. Send only attachment text and approval to the shell on that
+    channel. The guest gets the document alone. Ignore guest messages.
+  - Require zero guest traffic, including API requests and remote HTTP.
+    Do not enable interactive mode until stronger
+    isolation blocks WebRTC and the same probe confirms zero UDP traffic.
+    CSP is not a packet filter. Browser features can reveal the daemon
+    origin, network information and timing. A document can imitate a login,
+    read user input, trap focus, change guest history or stall the tab.
+    Close the browser tab if necessary.
+  - The credential scan reads text in document order. Author CSS can reorder
+    or join text in the rendered view, so the scan does not cover text that
+    only appears after layout.
+    The credential scan reads the text of the report and two default views of
+    it (as loaded, and with disclosure content shown). Author CSS, combined
+    disclosure states and the browser's own widgets can place text next to
+    other text in ways the scan does not follow, so the scan does not cover
+    text that only appears after such layout or state changes. The report
+    shows only text its author wrote; the frame holds no token.
+    The board cannot scan generated pixels or
+    control native guest copies.
 - **Rendering agent-written content.** Descriptions, comments and labels are
   untrusted. The UI renders markdown with raw HTML disabled (HTML is shown as
-  text) and sets every page's `Content-Security-Policy` to `default-src
+  text) and sets every board page's `Content-Security-Policy` to `default-src
   'self'; connect-src 'self'; img-src 'self' blob:; frame-ancestors 'none'` (same-origin scripts,
   styles and API calls; no inline script; asset responses also carry
   `X-Content-Type-Options: nosniff`). `img-src` adds `blob:` for one reason:
@@ -7666,12 +7716,14 @@ default is a later step.
       JSON counts under those places).
 
     A later pass rewrites the places that the count reads.
-- **No framing.** Every UI response carries `Content-Security-Policy:
+- **No framing.** Every UI response except the fixed report shell carries
+  `Content-Security-Policy:
   frame-ancestors 'none'` (with the policy above) and `X-Frame-Options:
   DENY`, so a page on another loopback port (same site, different origin)
   cannot frame the board, which holds its token in `localStorage`, and trick
   the user into drags that become authenticated moves. The headless e2e
-  checks both headers.
+  checks both headers. Only the shell uses `frame-ancestors 'self'` and
+  `X-Frame-Options: SAMEORIGIN` so the board page can frame it.
 
 - **Attachment storage and downloads.**
   - The attachments root and its `staging/` and `sha256/` directories, and each

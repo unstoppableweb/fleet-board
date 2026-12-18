@@ -10,6 +10,110 @@ import { authorize, boardUrl, createBoard, createTask, joinBoard, newAgent, open
 const panel = (page: Page) => page.locator('[data-testid="item-panel"]');
 const section = (page: Page) => panel(page).locator('[data-testid="attachments-section"]');
 
+test("HTML report: static content, style and tab lifetime", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "disk");
+  const item = `${board}#1`;
+  await createTask(state, board, "Capacity");
+  const html = `<!doctype html><style>td{color:rgb(12,34,56)}</style>
+    <table><tbody><tr><td>90</td></tr><tr><td>12</td></tr></tbody></table>
+    <button>Sort</button><canvas></canvas><output>Idle</output>
+    <script>document.querySelector('button').onclick = () => {
+      const rows = document.querySelector('tbody');
+      rows.append(rows.firstElementChild);
+      const chart = document.querySelector('canvas').getContext('2d');
+      chart.fillRect(0,0,+rows.rows[0].textContent,10);
+      document.querySelector('output').value = 'Sorted';
+    }</script>`;
+  await upload(state, { item, name: "disk.html", type: "text/html" }, Buffer.from(html.padEnd(262144)));
+  await upload(state, { item, name: "other.txt", type: "text/plain" }, Buffer.from("Notes"));
+  const large = Buffer.from(TINY_PNG);
+  large.writeUInt32BE(20000, 16);
+  const image = (bytes: Buffer) => `data:image/png;base64,${bytes.toString("base64")}`;
+  const table = `<table><tr><td>42</td></tr></table><img src="${image(TINY_PNG)}">`;
+  const tile = Buffer.from(TINY_PNG);
+  tile.writeUInt32BE(5000, 16);
+  tile.writeUInt32BE(5000, 20);
+  tile.write("acTL", 37);
+  tile.writeUInt32BE(2, 41);
+  const plot = (bytes: Buffer) => `<style>body{background:url('${image(bytes)}')}</style>`;
+  const sourceOnly = {
+    details: `<html>${"<div>".repeat(140)}Details${"</div>".repeat(140)}`,
+    chart: `<!doctype html><img src="${image(large)}">`,
+    plot: `<!doctype html>${plot(large)}`,
+    tiles: `<!doctype html>${plot(tile)}<img src="${image(tile)}"><img src="${image(tile)}">`,
+    font: `<html><style>@font-face{font-family:sample;src:url(data:font/woff2;base64,d09GMg==)}</style>`,
+    audio: `<html><audio src="data:audio/wav;base64,UklGRg=="></audio>`,
+    video: `<html><video><source src="data:video/mp4;base64,YWJj"></video>`,
+    symbol: `<!doctype html><svg><text id="label">Total</text><use href="#label"/></svg>`,
+    refresh: `<!doctype html><meta http-equiv="refresh" content="0;url=/notes${" ".repeat(250 * 1024)}'">`,
+  };
+  for (const [name, body] of Object.entries({
+    ...sourceOnly,
+    summary: `<html>${table}`, draft: `<html><p>Summary${table}</p>`,
+    labels: `<!doctype html><p><b title="${"x".repeat(200)}">One</p><p>Two</p>`,
+  })) {
+    await upload(state, { item, name: `${name}.html`, type: "text/html" }, Buffer.from(body));
+  }
+  await authorize(page, state);
+  await page.goto(`${boardUrl(state, board)}/i/1`);
+  const open = section(page).getByTestId("attachment-open").filter({ hasText: "disk.html" });
+  const report = page.getByTestId("report");
+  const check = page.getByRole("button", { name: "Check for HTML" });
+  const guest = report.frameLocator("iframe").frameLocator("iframe");
+  const run = report.getByRole("button", { name: "Run scripts" });
+  await open.click();
+  await expect(page.getByTestId("preview-unavailable")).toBeVisible();
+  await expect(check, "HTML report requires an explicit check").toHaveCount(1);
+  await check.click();
+  await expect(report.frameLocator("iframe").locator("iframe")).toHaveAttribute("sandbox", "");
+  await expect(guest.locator("td").first()).toHaveCSS("color", "rgb(12, 34, 56)");
+  await guest.getByRole("button").click();
+  await expect(guest.locator("output")).toHaveText("Idle");
+  await expect(run).toHaveCount(0);
+  await report.getByRole("button", { name: "Source" }).click();
+  await expect(report.locator("iframe")).toHaveCount(0);
+  await expect(report.getByTestId("preview-text")).toContainText("fillRect");
+  await report.getByRole("button", { name: "Rendered" }).click();
+  await expect(guest.locator("output")).toHaveText("Idle");
+  await section(page).getByTestId("attachment-open").filter({ hasText: "other.txt" }).click();
+  await expect(page.locator("iframe")).toHaveCount(0);
+  await open.click();
+  await check.click();
+  await expect(guest.locator("output")).toHaveText("Idle");
+  await report.getByRole("button", { name: /Rendered/ }).press("Escape");
+  await expect(page.getByTestId("attachment-preview")).toHaveCount(0);
+  await expect(open).toBeFocused();
+  await section(page).getByTestId("attachment-open").filter({ hasText: "summary.html" }).click();
+  await check.click();
+  await expect(guest.locator("td")).toHaveText("42");
+  await expect(guest.locator("img")).toHaveJSProperty("naturalWidth", 1);
+  for (const [name, body] of Object.entries(sourceOnly)) {
+    await section(page).getByTestId("attachment-open").filter({ hasText: `${name}.html` }).click();
+    await check.click();
+    await expect(report).toHaveAttribute("data-state", "complex");
+    await expect(report.getByRole("status")).toContainText("too complex to show");
+    await expect(report.getByTestId("preview-text")).toHaveText(body);
+    await expect(page.getByTestId("preview-download")).toBeVisible();
+    await expect(report.locator("iframe, button")).toHaveCount(0);
+  }
+  const limits = await page.evaluateHandle(() => {
+    const results: boolean[] = [];
+    window.addEventListener("message", event => {
+      if (event.origin === "null") event.ports[0]?.addEventListener("message", reply => results.push(reply.data === "limit"), { once: true });
+    });
+    return results;
+  });
+  for (const name of ["draft.html", "labels.html"]) {
+    await section(page).getByTestId("attachment-open").filter({ hasText: name }).click();
+    await check.click();
+    await expect(report.getByRole("status")).toContainText("too complex to show");
+    await expect(report.locator("iframe, button, pre")).toHaveCount(0);
+    await expect(page.getByTestId("preview-download")).toBeVisible();
+  }
+  expect(await limits.jsonValue()).toEqual([true, true]);
+});
+
 test("uploads, previews, downloads and removes attachments, live across actors", async ({ page }) => {
   const state = readState();
   const errors: string[] = [];

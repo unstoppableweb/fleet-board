@@ -12,7 +12,8 @@ import { createEffect, createMemo, createSignal, For, on, onCleanup, onMount, Sh
 import type { Attachment } from "../api/types";
 import { imageBudgetProblem, imageInfo } from "../store/imageInfo";
 import { modalOpen } from "../search/viewSearch";
-import { formatBytes, prettyJson, previewKind, SHOW_ALL_MAX, stepAttachment, TEXT_PREVIEW_MAX, type PreviewKind } from "../store/attachments";
+import { formatBytes, previewKind, type PreviewKind } from "../store/attachments";
+import { prettyJson, SHOW_ALL_MAX, stepAttachment, TEXT_PREVIEW_MAX } from "../store/attachmentPreview";
 import { Button, IconButton } from "../ui/Button";
 import { CloseIcon, InfoIcon, LinkIcon } from "../ui/icons";
 import { Tooltip } from "../ui/Tooltip";
@@ -24,6 +25,7 @@ import { DownloadIcon, FitIcon, FullIcon, RawIcon, RenderIcon } from "./previewI
 import { download, type AttachmentsEnv } from "./Attachments";
 import { Markdown } from "./Markdown";
 import { PREVIEW_OVERREAD, redactShown, withheldTail } from "./previewCut";
+import { essence, looksLikeReport, readReport, reportLimit, showReport, type ReportState } from "./report";
 import { redactText } from "../safeLinks";
 import "./panelStyles";
 import "../styles/attachment-preview.css";
@@ -33,20 +35,51 @@ type Loaded =
   | { state: "loading" }
   | { state: "failed"; why: string; detail?: string }
   | { state: "image"; url: string }
+  | { state: "report"; source: string }
   | { state: "text"; text: string; whole: boolean };
 
+/**
+ * At most the first `maxBytes` of a response body, typed like the response:
+ * reading stops, and the rest of the stream is cancelled, once that many
+ * bytes have arrived, so a preview never fetches a whole large file.
+ */
+async function readHead(response: Response, maxBytes: number): Promise<Blob> {
+  if (!response.body) throw new Error("Missing attachment stream");
+  const reader = response.body.getReader();
+  const parts: Uint8Array[] = [];
+  let read = 0;
+  try {
+    while (read < maxBytes) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      const part = value.byteLength > maxBytes - read ? value.subarray(0, maxBytes - read) : value;
+      parts.push(part);
+      read += part.byteLength;
+    }
+  } finally {
+    void reader.cancel().catch(() => undefined);
+  }
+  return new Blob(parts as BlobPart[], { type: response.headers.get("Content-Type") ?? "" });
+}
+
 /** One attachment's bytes, read for its kind; a new attachment (or "Show all") reads again. */
-function load(env: AttachmentsEnv, attachment: Attachment, kind: PreviewKind, whole: boolean, done: (loaded: Loaded) => void): () => void {
+function load(env: AttachmentsEnv, attachment: Attachment, kind: PreviewKind, whole: boolean, check: boolean, done: (loaded: Loaded) => void): () => void {
   const abort = new AbortController();
   let url: string | null = null;
   let alive = true;
-  if (kind === "none") done({ state: "failed", why: "none" });
+  if (kind === "none" && !check) done({ state: "failed", why: "none" });
   else {
-    const cap = kind === "image" || whole ? undefined : TEXT_PREVIEW_MAX + PREVIEW_OVERREAD;
-    env.controller.downloadAttachment(attachment.id, abort.signal, cap).then(
+    const cap = check ? attachment.size + 1 : kind === "image" || whole ? undefined : TEXT_PREVIEW_MAX + PREVIEW_OVERREAD;
+    env.controller.downloadAttachment(attachment.id, abort.signal, cap === undefined ? undefined : response => readHead(response, cap)).then(
       async (blob) => {
         if (!alive) return;
-        // The stored type chose the kind; the response must agree (never SVG or HTML).
+        const plain = essence(attachment.content_type) === "text/plain" ? await blob.text() : undefined;
+        if (!alive) return;
+        if (check || (plain !== undefined && looksLikeReport(plain))) {
+          const report = await readReport(blob, attachment.size, attachment.content_type);
+          if (!alive) return;
+          if (check || report.state === "report") return done(report);
+        }
         if (previewKind(blob.type || attachment.content_type) !== kind) return done({ state: "failed", why: "type" });
         if (kind === "image") {
           // Checked from its header first: a small file can claim gigabytes of decoded pixels or frames.
@@ -56,15 +89,14 @@ function load(env: AttachmentsEnv, attachment: Attachment, kind: PreviewKind, wh
           url = URL.createObjectURL(blob);
           return done({ state: "image", url });
         }
-        const text = await blob.text();
+        const text = plain ?? await blob.text();
         const entire = whole || attachment.size <= TEXT_PREVIEW_MAX + PREVIEW_OVERREAD;
         // The read as fetched: its cut is made when it is shown, so a table that loads later reads it again.
         if (alive) done({ state: "text", text, whole: entire });
       },
-      () => {
-        if (alive) done({ state: "failed", why: "fetch" });
-      },
-    );
+    ).catch(() => {
+      if (alive) done({ state: "failed", why: "fetch" });
+    });
   }
   return () => {
     alive = false;
@@ -96,6 +128,46 @@ function addCopyButtons(root: HTMLElement): void {
   }
 }
 
+function Report(props: { tab: PreviewTab; panel: HTMLElement; source: string; fallback?: () => void }): JSX.Element {
+  const [source, setSource] = props.tab.mode;
+  const [state, setState] = createSignal<ReportState>(props.source ? "loading" : "blocked");
+  const [retry, setRetry] = createSignal(0);
+  let host!: HTMLDivElement;
+  const limited = () => state() === "limit" || state() === "complex";
+  createEffect(on(() => [source(), retry()] as const, ([raw]) => {
+    if (!props.source) return;
+    if (raw && state() === "loaded") return void setState("source");
+    setState("loading");
+    onCleanup(showReport(host, props.source, raw, result => {
+      if (props.fallback && ["failed", "complex", "limit", "markup"].includes(result)) return props.fallback();
+      setState(result === "markup" ? "blocked" : result);
+    }));
+  }));
+  return (
+    <div class="report" data-testid="report" data-state={state()}>
+      <Show when={state() !== "blocked" && !limited()} fallback={<p role="status">{limited() ? "Report too complex to show." : "Report withheld."}</p>}>
+        <div class="report-controls" role="group" aria-label="HTML preview">
+          <strong>Isolated report</strong>
+          <Button size="sm" variant={source() ? "ghost" : "secondary"} aria-label={source() ? "Rendered" : "Rendered, selected"} onClick={() => setSource(false)}>Rendered</Button>
+          <Button size="sm" variant={source() ? "secondary" : "ghost"} aria-label={source() ? "Source, selected" : "Source"}
+            disabled={!source() && state() !== "loaded"} onClick={() => setSource(true)}>Source</Button>
+        </div>
+        <Show when={!source()}>
+          <span>Scripts do not run. Do not enter credentials or drop files here.</span>
+        </Show>
+      </Show>
+      <Show when={state() === "loading"}><span role="status">Checking report…</span></Show>
+      <Show when={state() === "failed"}>
+        <div role="status">Could not show this report. <Button size="sm" onClick={() => { props.panel.focus(); setRetry(value => value + 1); }}>Retry</Button></div>
+      </Show>
+      <Show when={state() === "source" || state() === "complex" || state() === "blocked"}>
+        <pre class="preview-text" data-testid="preview-text">{state() === "blocked" ? "Source redacted." : props.source}</pre>
+      </Show>
+      <div class="report-frame" ref={host} hidden={state() !== "loaded" && state() !== "loading"} />
+    </div>
+  );
+}
+
 function Body(p: { env: AttachmentsEnv; attachment: Attachment; tab: PreviewTab; id: string }): JSX.Element {
   const kind = previewKind(p.attachment.content_type);
   const tab = p.tab;
@@ -104,10 +176,14 @@ function Body(p: { env: AttachmentsEnv; attachment: Attachment; tab: PreviewTab;
   const resume = (): void => body.scrollTo(tab.left, tab.top);
   const [loaded, setLoaded] = createSignal<Loaded>({ state: "loading" });
   const [whole, setWhole] = createSignal(tab.whole);
+  const [check, setCheck] = createSignal(false);
+  const [retry, setRetry] = createSignal(0);
+  const generic = essence(p.attachment.content_type) === "application/octet-stream";
+  const eligible = Number.isSafeInteger(p.attachment.size) && p.attachment.size > 0 && p.attachment.size <= TEXT_PREVIEW_MAX;
   createEffect(
-    on(whole, (all) => {
+    on(() => [whole(), check(), retry()] as const, ([all, html]) => {
       setLoaded({ state: "loading" });
-      onCleanup(load(p.env, p.attachment, kind, all, setLoaded));
+      onCleanup(load(p.env, p.attachment, kind, all, html, setLoaded));
     }),
   );
   let markdown: HTMLDivElement | undefined;
@@ -152,12 +228,24 @@ function Body(p: { env: AttachmentsEnv; attachment: Attachment; tab: PreviewTab;
       <Show when={(() => { const v = loaded(); return v.state === "failed" ? v : null; })()}>
         {(why) => (
           <div class="preview-empty" data-testid="preview-unavailable">
-            <p>{failure(why())}</p>
+            <p>{why().why === "report" ? why().detail : failure(why())}</p>
+            <Show when={generic && why().why === "none"}>
+              <Show when={eligible} fallback={<p>{p.attachment.size ? reportLimit : "The file is empty."}</p>}>
+                <Button size="sm" onClick={() => { body.focus(); setCheck(true); }}>Check for HTML</Button>
+              </Show>
+            </Show>
+            <Show when={why().why === "fetch"}>
+              <Button size="sm" onClick={() => { body.focus(); setRetry(value => value + 1); }}>Retry</Button>
+            </Show>
             <Button variant="primary" onClick={() => download(p.env, p.attachment, () => undefined)} testid="preview-download-fallback">
               {redactText(`Download ${p.attachment.name}`)}
             </Button>
           </div>
         )}
+      </Show>
+      <Show when={(() => { const value = loaded(); return value.state === "report" ? value : null; })()} keyed>
+        {value => <Report tab={tab} panel={body} source={value.source}
+          fallback={generic ? undefined : () => setLoaded({ state: "text", text: value.source, whole: true })} />}
       </Show>
       <Show when={(() => { const v = loaded(); return v.state === "image" ? v.url : null; })()}>
         {(url) => (
