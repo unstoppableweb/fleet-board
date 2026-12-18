@@ -571,9 +571,11 @@ test("HTML report: opaque guest and zero network (static)", async ({ page }) => 
       };
       </script>`;
     const result = await upload(state, { item, name: "hostile.html", type: "text/html" }, Buffer.from(html));
-    const hints = await upload(state, { item, name: "hints.html", type: "text/html" }, Buffer.from(`<!doctype html>
-      <link rel="preconnect" href="${remote}"><link rel="dns-prefetch" href="${remote}">
-      <link rel="prefetch" href="${api}"><p>Hints</p>`));
+    const hints = [];
+    for (const rel of ["preconnect", "dns-prefetch", "prefetch"]) {
+      const body = `<!doctype html><link rel="${rel}" href="${rel === "prefetch" ? api : remote}"><p>Hints</p>`;
+      hints.push(await upload(state, { item, name: `hint-${rel}.html`, type: "text/html" }, Buffer.from(body)));
+    }
     const replace = await upload(state, { item, name: "replace.html", type: "text/html" }, Buffer.from(`<!doctype html>
       <meta http-equiv="refresh" content="0;url=${remote}/first"><p>Local</p>
       <script>location.replace('${api}')</script>`));
@@ -637,13 +639,13 @@ test("HTML report: opaque guest and zero network (static)", async ({ page }) => 
     await page.waitForTimeout(250);
     expect(allowed).toEqual({ content: 1, shell: 1 });
     expect(observed).toEqual(allowed);
-    for (const sample of [hints, replace]) {
+    for (const [index, sample] of [...hints, replace].entries()) {
       content = `/api/v1/attachments/${sample.attachment.id}/content`;
       await page.getByTestId("attachment-open").filter({ hasText: sample.attachment.name }).click();
       await expect(page.getByTestId("preview-unavailable")).toBeVisible();
       address = page.url();
       await page.getByRole("button", { name: "Check for HTML" }).click();
-      if (sample === hints) {
+      if (sample !== replace) {
         await expect(report).toHaveAttribute("data-state", "complex");
         await expect(report.locator("iframe")).toHaveCount(0);
         await expect(report.getByRole("button")).toHaveCount(0);
@@ -657,12 +659,12 @@ test("HTML report: opaque guest and zero network (static)", async ({ page }) => 
       expect(page.url() === address).toBe(true);
       address = "";
       await page.getByTestId("preview-close").click();
-      const renders = sample === hints ? 2 : 3;
+      const renders = index + 2;
       expect(allowed).toEqual({ content: renders, shell: renders });
       expect(observed).toEqual(allowed);
     }
     await page.waitForTimeout(250);
-    expect(allowed).toEqual({ content: 3, shell: 3 });
+    expect(allowed).toEqual({ content: 5, shell: 5 });
     expect(observed).toEqual(allowed);
     expect(unexpected).toBe(0);
     counts.browser += pending.size;
