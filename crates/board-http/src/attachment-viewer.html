@@ -10,8 +10,11 @@ function project(html) {
   let chars = new Blob([html]).size, values = chars, space = 3 * limit, nodes = limit;
   if (chars > limit) throw limit;
   const hint = /prefetch|preconnect|prerender|modulepreload/i;
-  complex = hint.test(html) || /<frame(set)?\b/i.test(html);
   const parse = value => new DOMParser().parseFromString(value, "text/html");
+  const index = html.search(/<(svg|math|select)\b/i);
+  complex = hint.test(html) || /<frame(set)?\b|<!\[CDATA\[/i.test(html) ||
+    index >= 0 && /<(link|meta)\b/i.test(html.slice(index)) ||
+    /&/.test(html) && hint.test(parse(html.replace(/</g, "&lt;")).body.textContent);
   const parsed = parse(html);
   const text = [], attrs = [], body = [], lines = [], urls = [], open = [], images = [];
   function link(value, raster) {

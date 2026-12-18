@@ -577,6 +577,8 @@ test("HTML report: opaque guest and zero network (static)", async ({ page }) => 
       dns: `<link rel="dns-prefetch" href="${remote}">`,
       fetch: `<link rel="prefetch" href="${api}">`,
       frames: `<frameset><link rel="preconnect" href="${remote}"></frameset>`,
+      chart: `<svg><![CDATA[<link rel="pre&#99;onnect" href="${remote}">]]></svg>`,
+      options: `<select><link rel="alternate" href="${remote}"></select>`,
       control: `<meta http-equiv="x-dns-prefetch-control" content="on">`,
     })) {
       const body = `<!doctype html>${markup}<p>Hints</p>`;
@@ -670,7 +672,7 @@ test("HTML report: opaque guest and zero network (static)", async ({ page }) => 
       expect(observed).toEqual(allowed);
     }
     await page.waitForTimeout(250);
-    expect(allowed).toEqual({ content: 7, shell: 7 });
+    expect(allowed).toEqual({ content: 9, shell: 9 });
     expect(observed).toEqual(allowed);
     expect(unexpected).toBe(0);
     counts.browser += pending.size;
