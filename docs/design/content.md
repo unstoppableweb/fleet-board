@@ -36,6 +36,21 @@ sanitising markdown renderer (docs/agents/web.md, "Markdown"). Never
 rewrite, summarize or truncate them silently: truncation shows the full
 text on hover or in the panel.
 
+### Isolated reports
+
+Only the guest frame can display an HTML attachment as a document.
+Keep the compact preview tabs, split and focus order. Keep **Isolated report**
+and the border visible in both themes. Do not change the report colors.
+Use **Rendered** and **Source**. Do not render a partial file. If a scan
+finds a possible sign-in token, offer redacted Source and Download only.
+
+Start with scripts off. Where available, **Run scripts** applies only to
+this view. Keep **Stop** and the warning in the board. Say that scripts can
+reach the browser's network features. Tell people not to enter credentials
+or drop files. Guest keys do not reach the board. Use Shift+Tab to return
+to the controls. In the board, editors and overlays handle Escape before
+the preview. Closing the preview returns focus to the opener.
+
 ## Errors and notices
 
 Lead with what happened, then the way forward.

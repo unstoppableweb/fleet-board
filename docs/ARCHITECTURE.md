@@ -6047,8 +6047,16 @@ Decision record: `docs/decisions/0001-web-ui-stack.md`.
     JSON and plain text as text nodes; text keeps its first 256 KB at
     first, cancelling the stream once it has them. The stored type and the response's
     decide the kind, never the name. Object URLs are revoked when the
-    preview closes. Other types, SVG and HTML among them, are never
-    rendered inline: they offer the download.
+    preview closes. Other types, including SVG, offer the download.
+  - **Isolated HTML reports.** This narrow exception supports self-contained
+    reports with tables, CSS and charts. Check generic binary files only
+    on request. Reuse a plain text read. Require matching MIME types, a
+    complete UTF-8 document of at most 256 KiB and an HTML start marker.
+    Never render cut text. Check the source and the inert markup projection
+    before rendering. A detected token leaves only redacted Source and
+    Download. Keep the original bytes, attachment route and sniff rules.
+    Start with static content. Never save script consent. Stop, Source,
+    tab changes and close destroy the current guest and channel (§9).
 - **Budgets**: ≤ 80 KB gzipped JS + CSS for the **first load**: the entry
   script and stylesheet `index.html` references plus every file it
   preloads. Panels opened on interaction (the item panel, the unified
@@ -7211,9 +7219,32 @@ default is a later step.
   API responses, and every refusal from the host checks, carry
   `Cache-Control: no-store`. Full descriptions and comments are not logged
   at info level.
+- **Isolated report boundary (§8.2).** The only HTML exception lives
+  outside the board document. After the host and alias checks, the daemon
+  serves fixed bytes at `/attachment-viewer/v1` without authentication or
+  backend access. The shell has its own response CSP, Permissions Policy,
+  `SAMEORIGIN`, `no-store` and no referrer. Both frames have opaque origins.
+  Only the shell has `allow-scripts` by default. A fresh nested `srcdoc`
+  inherits the shell policy. The guest gets no sandbox grants in static
+  mode and only `allow-scripts` after explicit consent in the gated build.
+  No forms, top navigation, popups, downloads, modal dialogs or same origin.
+  Deny network resources, connections, workers, base URLs and string evaluation.
+  Permit inline styles and scripts, local data images, fonts and media,
+  and blob images and media. Do not widen the board CSP.
+  - The board validates the shell window, opaque origin, random challenge
+    and one transferred port. The shell checks the exact parent origin and
+    window. Only attachment text and mode cross the private channel to the
+    shell. The guest gets the document alone. Ignore guest messages.
+  - Require zero guest API requests and remote HTTP in both modes. Require
+    zero static egress. Keep interactive mode off pending network checks.
+    CSP is not a packet filter. Browser features can reveal the daemon
+    origin, network information and timing. A document can imitate a login,
+    read user input, trap focus, change guest history or stall the tab.
+    Stop requires a responsive board. Close the browser tab if necessary.
+    The board cannot scan generated pixels or control native guest copies.
 - **Rendering agent-written content.** Descriptions, comments and labels are
   untrusted. The UI renders markdown with raw HTML disabled (HTML is shown as
-  text) and sets every page's `Content-Security-Policy` to `default-src
+  text) and sets every board page's `Content-Security-Policy` to `default-src
   'self'; connect-src 'self'; img-src 'self' blob:; frame-ancestors 'none'` (same-origin scripts,
   styles and API calls; no inline script; asset responses also carry
   `X-Content-Type-Options: nosniff`). `img-src` adds `blob:` for one reason:

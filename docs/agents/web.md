@@ -640,7 +640,7 @@ No component library, no CSS framework, no runtime dependency besides
 
 ## CSP and security constraints
 
-Every UI response carries
+Every board UI response except the fixed report shell carries
 `Content-Security-Policy: default-src 'self'; connect-src 'self'; img-src 'self' blob:; frame-ancestors 'none'`,
 `X-Frame-Options: DENY` and `Referrer-Policy: no-referrer`. Consequences:
 
@@ -1853,8 +1853,8 @@ the manifest has the `attachments` feature (types in `api/types.ts`:
   pretty-printed when the whole file parses and the result stays within
   1 MB and 64 levels (the printer counts its output as it builds it and
   stops at the cap, so a file built to expand shows as it is); `text/plain`, `text/csv`,
-  `text/x-log` as a text node in monospace; anything else (SVG and HTML
-  included) offers its download. Text keeps the first 256 KB, and reads
+  `text/x-log` as a text node in monospace. See the isolated report exception
+  below. Other types offer Download. Text keeps the first 256 KB, and reads
   1 KB more so a token across the cut is read whole: the text read is
   redacted in both readings, then its last 768 characters are withheld
   (the longest form the scanner accepts, percent-encoded with a break, is
@@ -1942,6 +1942,40 @@ the manifest has the `attachments` feature (types in `api/types.ts`:
   (`attachments` kind) is offered only with the feature.
 - **Card**: a paperclip count (`data-attachments`) when `attachment_count`
   is above 0.
+
+### Isolated HTML reports
+
+`views/report.ts` loads only with `AttachmentPreview.tsx`. Do not import it
+from the task or board entry. **Check for HTML** reads a generic binary
+attachment through the authenticated client, up to the declared size plus
+one byte. A plain text candidate uses its existing Blob. Check the MIME
+essence and exact length. Require UTF-8 without NUL, at most 262,144 bytes,
+and a leading HTML doctype or `html` tag. Never infer HTML from a name.
+
+Wait for the entity table. Scan source with `redactShown`. The only markup
+parser is a detached template in `crates/board-http/src/attachment-viewer.html`.
+Check its bounded text and attribute groups separately and joined in the
+board. Never insert the results into the board DOM. Withhold Source if a
+token spans markup that cannot be mapped safely. Keep Download original
+with a redacted name. Copy link uses the redacted board URL. Neither action
+reads the guest. Keep the Markdown renderer unchanged.
+
+Each render uses a fresh shell, random challenge and private channel. Send
+only the challenge with `*`. Bind the port to that shell and close it on
+failure, replacement or disposal. Author CSS works without scripts. Stop
+creates a new static view. Never change a live sandbox. The guest has no
+message API. See ARCHITECTURE §§8.2 and 9 for the boundary and limits.
+
+Release builds keep **Run scripts** off. Use `VITE_REPORT_SCRIPTS=1` only
+for a separate test build and its headless tests. Run the report cases in
+`security.spec.ts`, `attachments.spec.ts` and `token-link.spec.ts` in both
+builds. Count browser requests, daemon ingress and loopback HTTP, TCP and
+ICE traffic. Reject guest API or remote HTTP traffic in either mode. Reject
+all static egress. If ICE sends packets, keep the gate closed until stronger
+isolation exists. Also check DNS and speculative loads in a controlled
+network. A passing HTTP test alone does not prove zero packets.
+Measure the daemon HTML separately with `scripts/ui-size.mjs`. It is not
+part of the UI budget. Do not change the first-load or task-open limits.
 
 ## Task relations
 
