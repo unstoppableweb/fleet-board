@@ -644,8 +644,11 @@ test("HTML report: opaque guest and zero network (static)", async ({ page }) => 
       address = page.url();
       await page.getByRole("button", { name: "Check for HTML" }).click();
       if (sample === hints) {
-        await expect(report).toHaveAttribute("data-state", "failed");
+        await expect(report).toHaveAttribute("data-state", "complex");
         await expect(report.locator("iframe")).toHaveCount(0);
+        await expect(report.getByRole("button")).toHaveCount(0);
+        await expect(report.getByTestId("preview-text")).toContainText("Hints");
+        await expect(page.getByTestId("preview-download")).toBeVisible();
       } else {
         await expect(report).toHaveAttribute("data-state", "loaded");
         await expect(report).toHaveAttribute("data-state", /loaded|failed/);

@@ -1967,9 +1967,9 @@ In the board, check bounded text and attribute
 groups separately and joined. Never insert the results into the board DOM.
 Show Source only after both checks pass. Otherwise use a fixed notice.
 The shell checks up to 262,144 nodes and 262,144 attributes. This allows
-large tables within the file limit. At a depth greater than 128, show
-checked source instead of rendering. If a limit stops the checks, withhold
-Source. Neither size nor depth limits offer Retry.
+large tables within the file limit. For unsupported markup or a depth
+greater than 128, show checked source instead of rendering. If a limit
+stops the checks, withhold Source. Offer Retry only for temporary failures.
 Keep Download original with a redacted name. Copy link uses the redacted
 board URL. Neither action reads the guest. Keep the Markdown renderer unchanged.
 

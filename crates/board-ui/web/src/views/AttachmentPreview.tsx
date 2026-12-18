@@ -149,7 +149,8 @@ function Report(props: { tab: PreviewTab; source: string; fallback?: () => void 
         <div class="report-controls" role="group" aria-label="HTML preview">
           <strong>Isolated report</strong>
           <Button size="sm" variant={source() ? "ghost" : "secondary"} aria-label={source() ? "Rendered" : "Rendered, selected"} onClick={() => setSource(false)}>Rendered</Button>
-          <Button size="sm" variant={source() ? "secondary" : "ghost"} aria-label={source() ? "Source, selected" : "Source"} onClick={() => setSource(true)}>Source</Button>
+          <Button size="sm" variant={source() ? "secondary" : "ghost"} aria-label={source() ? "Source, selected" : "Source"}
+            disabled={!source() && state() !== "loaded"} onClick={() => setSource(true)}>Source</Button>
         </div>
         <Show when={!source()}>
           <span>Scripts do not run. Do not enter credentials or drop files here.</span>
