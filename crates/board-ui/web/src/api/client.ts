@@ -267,8 +267,8 @@ export function forgetToken(rejected: string): void {
  * reading stops, and the rest of the stream is cancelled, once that many
  * bytes have arrived, so a preview never fetches a whole large file.
  */
-async function readHead(response: Response, maxBytes: number): Promise<Blob> {
-  const reader = response.body!.getReader();
+async function readHead(response: Response, body: ReadableStream<Uint8Array>, maxBytes: number): Promise<Blob> {
+  const reader = body.getReader();
   const parts: Uint8Array[] = [];
   let read = 0;
   try {
@@ -388,7 +388,7 @@ export class ApiClient {
     const response = await this.send(`${PATH_ATTACHMENTS}/${encodeURIComponent(id)}/content`, { method: "GET", headers: this.headers(), signal });
     if (response.ok) {
       try {
-        if (maxBytes !== undefined) return await readHead(response, maxBytes);
+        if (maxBytes !== undefined && response.body !== null) return await readHead(response, response.body, maxBytes);
         return await response.blob();
       } catch (error) {
         throw unreachable(error);
