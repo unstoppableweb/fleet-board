@@ -1989,6 +1989,7 @@ mod tests {
             !manifest.has_feature(feature::ATTACHMENTS) && !manifest.has_feature(feature::STATS)
         );
         assert!(manifest.has_method("create_board") && manifest.has_feature(feature::QUERY));
+        assert!(!manifest.has_feature(feature::ATTACHMENT_PATHS));
         let limits = manifest.limits.expect("limits stay");
         assert!(limits.attachment_max_bytes.is_none());
         assert!(limits.attachment_board_quota_bytes.is_none());
