@@ -1409,7 +1409,7 @@ test("captures the project page's Overview, Activity and Tasks at 1440 and 390 p
   }
 });
 
-test("captures the docked, hidden, peek and drawer navigation in light and dark", async ({ browser }) => {
+test("captures the persistent rail and navigation drawer in light and dark", async ({ browser }) => {
   const output = process.env.UI_SHOTS_DIR;
   if (!output || !output.startsWith("/")) throw new Error("UI_SHOTS_DIR must be an absolute output directory.");
   mkdirSync(output, { recursive: true });
@@ -1426,22 +1426,16 @@ test("captures the docked, hidden, peek and drawer navigation in light and dark"
       try {
         const page = await context.newPage();
         await openBoard(page, state, board);
-        const toggle = page.locator(".topbar .nav-toggle");
+        const toggle = page.getByTestId("nav-open");
         const row = page.locator(`[data-testid="nav-board"][data-slug="${board}"]`);
         const capture = (mode: string) => page.screenshot({ path: join(output, `left-nav-${mode}-${width}${suffix}.png`), animations: "disabled" });
-        if (width < 768) {
+        if (width < 900) {
           await toggle.click();
           await expect(row).toBeVisible();
           await capture("drawer");
         } else {
           await expect(row).toBeVisible();
           await capture("docked");
-          await page.keyboard.press("[");
-          await expect(row).toBeHidden();
-          await capture("hidden");
-          await toggle.hover();
-          await expect(row).toBeVisible();
-          await capture("peek");
         }
       } finally {
         await context.close();

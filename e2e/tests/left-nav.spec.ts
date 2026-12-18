@@ -1,59 +1,45 @@
-// The left nav: one path through the surface.
 import { test, expect } from "../backstop";
-import { authorize, boardUrl, createBoard, createTask, readState } from "../helpers";
+import { createBoard, createTask, openBoard, readState } from "../helpers";
 
-test("the left nav lists boards, opens one, stays off the task page and keeps `[` collapsed over a reload", async ({ page }) => {
+test("navigate boards and owned tasks with the rail and drawer", async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 });
   const state = readState();
   const first = await createBoard(state, "nav-first");
   const second = await createBoard(state, "nav-second");
-  await createTask(state, second, "Open me");
-  await authorize(page, state);
-  await page.goto(boardUrl(state, first));
-  await expect(page.locator('main.board[data-loaded="true"]')).toBeVisible({ timeout: 15_000 });
-
-  // Each readable board, the current one marked.
+  const { item } = await createTask(state, second, "Open my task", { owner: state.agent.name });
+  await openBoard(page, state, first);
   const nav = page.getByTestId("left-nav");
-  const toggle = page.locator(".topbar .nav-toggle");
-  await expect(toggle).toHaveAccessibleName("Hide navigation");
-  await expect(toggle).toHaveAttribute("aria-expanded", "true");
-  const row = (slug: string) => nav.locator(`[data-testid="nav-board"][data-slug="${slug}"]`);
-  await expect(row(first)).toHaveAttribute("aria-current", "page");
-  await expect(row(second)).not.toHaveAttribute("aria-current", "page");
+  const current = nav.locator('[aria-current="page"]');
+  await expect(current).toHaveText("Tasks");
+  await page.keyboard.press("[");
+  await expect(current).toBeFocused();
+  const board = nav.locator(`[data-testid="nav-board"][data-slug="${second}"]`);
+  await board.click();
+  await board.locator("..").getByRole("link", { name: "Projects" }).click();
+  await expect(page).toHaveURL(new RegExp(`#/b/${second}/projects$`));
+  await expect(current).toHaveText("Projects");
 
-  // A row opens its board.
-  await row(second).click();
-  await expect(page).toHaveURL(new RegExp(`#/b/${second}$`));
-  await expect(page.locator('main.board[data-loaded="true"]')).toBeVisible();
-  await expect(row(second)).toHaveAttribute("aria-current", "page");
-
-  // The full task page has no nav; closing it brings the nav back.
-  await page.locator("article.card .card-title").first().click();
+  await nav.getByRole("link", { name: "My tasks" }).click();
+  await expect(page).toHaveURL(/#\/mine$/);
+  await page.getByTestId("board-filter-toggle").click();
+  await page.locator(`[data-testid="board-filter-menu"] [data-board="${second}"]`).click();
+  await page.keyboard.press("Escape");
+  await page.locator(`article.card[data-ref="${second}#${item.number}"] .card-title`).click();
   await expect(page.getByTestId("item-panel")).toHaveAttribute("data-layout", "page");
   await expect(nav).toBeHidden();
-  await expect(toggle).toBeHidden();
   await page.keyboard.press("Escape");
-  await expect(page.getByTestId("item-panel")).toHaveCount(0);
+  await expect(page).toHaveURL(/#\/mine$/);
   await expect(nav).toBeVisible();
 
-  // `[` hides it and returns focus; a reload keeps it hidden.
-  await row(second).focus();
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(page.getByRole("button", { name: "Open navigation" })).toBeVisible();
   await page.keyboard.press("[");
-  await expect(nav).toBeHidden();
-  await expect(toggle).toBeFocused();
-  await page.reload();
-  await expect(page.locator('main.board[data-loaded="true"]')).toBeVisible({ timeout: 15_000 });
-  await expect(toggle).toBeVisible();
-  await expect(nav).toBeHidden();
-  await expect(toggle).toHaveAccessibleName("Show navigation");
-  await expect(toggle).toHaveAttribute("aria-expanded", "false");
-  await page.keyboard.press("ControlOrMeta+b");
+  const drawer = page.getByRole("dialog", { name: "Navigation" });
+  await expect(current).toBeFocused();
+  await drawer.getByRole("link", { name: "All tasks" }).click();
+  await expect(page).toHaveURL(/#\/unified$/);
+  await expect(drawer).toHaveCount(0);
+  await page.setViewportSize({ width: 1280, height: 844 });
+  await expect(current).toHaveText("All tasks");
   await expect(nav).toBeVisible();
-  await expect(toggle).toHaveAccessibleName("Hide navigation");
-  await toggle.click();
-  await expect(nav).toBeHidden();
-  await expect(toggle).toHaveAccessibleName("Show navigation");
-  await toggle.click();
-  await expect(nav).toBeVisible();
-  await expect(toggle).toHaveAccessibleName("Hide navigation");
 });
