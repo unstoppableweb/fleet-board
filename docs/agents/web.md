@@ -1982,7 +1982,14 @@ board URL. Neither action reads the guest. Keep the Markdown renderer unchanged.
 
 The credential scan reads text in document order. Author CSS can reorder
 or join text in the rendered view, so the scan does not cover text that
-only appears after layout. The board cannot scan generated pixels or
+only appears after layout.
+The credential scan reads the text of the report and two default views of
+it (as loaded, and with disclosure content shown). Author CSS, combined
+disclosure states and the browser's own widgets can place text next to
+other text in ways the scan does not follow, so the scan does not cover
+text that only appears after such layout or state changes. The report
+shows only text its author wrote; the frame holds no token.
+The board cannot scan generated pixels or
 control native guest copies.
 
 Each render uses a fresh shell, random challenge and private channel. Send
