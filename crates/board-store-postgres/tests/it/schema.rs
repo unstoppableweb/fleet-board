@@ -1096,7 +1096,7 @@ fn a_version_seven_workspace_indexes_existing_events_by_actor() -> TestResult {
     Ok(())
 }
 
-fn predecessor_workspace() -> Result<Workspace, Box<dyn Error>> {
+fn predecessor_workspace(version: i64) -> Result<Workspace, Box<dyn Error>> {
     let workspace = version_five_workspace()?;
     let schema = &workspace.schema;
     let mut migrator = workspace.migrator()?;
@@ -1109,11 +1109,11 @@ fn predecessor_workspace() -> Result<Workspace, Box<dyn Error>> {
             .ok_or("name")?;
         let (number, _) = name.split_once('_').ok_or("step")?;
         let number = number.parse::<i64>()?;
-        if (6..CURRENT_VERSION).contains(&number) {
+        if (6..=version).contains(&number) {
             steps.insert(number, path);
         }
     }
-    assert!(steps.keys().copied().eq(6..CURRENT_VERSION));
+    assert!(steps.keys().copied().eq(6..=version));
     for (number, path) in steps {
         let sql =
             std::fs::read_to_string(path)?.replace("\"__workspace__\"", &format!("\"{schema}\""));
@@ -1149,7 +1149,7 @@ enum WaitUpgrade {
 }
 
 fn check_wait_upgrade(case: WaitUpgrade) -> TestResult {
-    let workspace = predecessor_workspace()?;
+    let workspace = predecessor_workspace(8)?;
     let schema = &workspace.schema;
     let mut migrator = workspace.migrator()?;
     let asker = AgentId::new();
@@ -1419,7 +1419,16 @@ fn check_wait_upgrade(case: WaitUpgrade) -> TestResult {
 
 #[test]
 fn favorites_upgrade_keeps_workspace_and_private_head() -> TestResult {
-    let workspace = predecessor_workspace()?;
+    check_private_head(7)
+}
+
+#[test]
+fn wait_upgrade_keeps_workspace_and_private_head() -> TestResult {
+    check_private_head(8)
+}
+
+fn check_private_head(version: i64) -> TestResult {
+    let workspace = predecessor_workspace(version)?;
     let schema = &workspace.schema;
     let mut migrator = workspace.migrator()?;
     seed_slug_owner(&mut migrator, schema)?;
@@ -1479,7 +1488,8 @@ fn favorites_upgrade_keeps_workspace_and_private_head() -> TestResult {
             store_id: store.store_id(),
             seq: Seq(1),
             tag: EventTag(9),
-        }
+        },
+        "private head must survive the upgrade from version {version}"
     );
     let preserved: bool = migrator
         .query_one(
