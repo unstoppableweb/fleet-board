@@ -528,6 +528,8 @@ async fn guard(
         ))
     } else if let Some(moved) = ui_on_alias(&state.policy, &request, api || mcp) {
         moved
+    } else if request.uri().path() == "/attachment-viewer/v1" {
+        assets::attachment_viewer(request.method())
     } else {
         let attachment_download = request.method() == http::Method::GET
             && request

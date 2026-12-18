@@ -1,0 +1,81 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Isolated report</title>
+<style>html,body,iframe{width:100%;height:100%;margin:0;border:0;display:block}body{overflow:hidden;background:white}</style>
+<body>
+<script>
+"use strict";
+function project(html) {
+  const template = document.createElement("template");
+  template.innerHTML = html;
+  const text = [], attributes = [], body = [], lines = [];
+  let nodes = 0;
+  function visit(node, depth, visible) {
+    if (++nodes > 20000 || depth > 128) throw Error();
+    if (node.nodeType === Node.TEXT_NODE) {
+      text.push(node.data);
+      if (visible) {
+        body.push(node.data);
+        lines.push(node.data);
+      }
+      return;
+    }
+    if (node.nodeType !== Node.ELEMENT_NODE) return;
+    if (node.hasAttribute("srcdoc") || (node.localName === "link" &&
+        /prefetch|preconnect|prerender/i.test(node.getAttribute("rel")))) throw Error();
+    for (const attr of node.attributes) {
+      if (attributes.length >= 20000) throw Error();
+      attributes.push(attr.value);
+    }
+    const shown = visible && !node.hidden && !/^(script|style|template|title)$/.test(node.localName);
+    const block = shown && /^(br|p|div|li|tr|td|th|section|h[1-6])$/.test(node.localName);
+    if (block) lines.push("\n");
+    for (const child of (node instanceof HTMLTemplateElement ? node.content : node).childNodes) {
+      visit(child, depth + 1, shown);
+    }
+    if (block) lines.push("\n");
+  }
+  for (const node of template.content.childNodes) visit(node, 0, true);
+  return [text, attributes, body, lines];
+}
+
+function start(event) {
+  const origin = new URL(location.href).origin;
+  if (parent === self || event.source !== parent || event.origin !== origin || event.ports.length ||
+      typeof event.data !== "string" || !/^v1:[a-f0-9]{32}$/.test(event.data)) return;
+  removeEventListener("message", start);
+  const { port1: port, port2 } = new MessageChannel();
+  parent.postMessage(event.data, origin, [port2]);
+  let report, guest;
+  function stop(reason) {
+    guest?.remove();
+    port.postMessage(reason);
+    port.close();
+  }
+  port.onmessageerror = () => stop("failed");
+  port.onmessage = ({ data, ports }) => {
+    if (ports.length || guest) return stop("failed");
+    if (!report) {
+      if (!Array.isArray(data) || data.length !== 2 || typeof data[0] !== "string" ||
+          typeof data[1] !== "boolean" || new TextEncoder().encode(data[0]).length > 262144) return stop("failed");
+      report = data;
+      try { port.postMessage(project(report[0])); }
+      catch { stop("failed"); }
+      return;
+    }
+    if (data !== "approved") return stop("failed");
+    guest = document.createElement("iframe");
+    guest.title = "Report content";
+    guest.referrerPolicy = "no-referrer";
+    guest.setAttribute("sandbox", report[1] ? "allow-scripts" : "");
+    guest.onload = () => {
+      guest.onload = () => stop("replaced");
+      port.postMessage("loaded");
+    };
+    guest.srcdoc = report[0];
+    report = undefined;
+    document.body.append(guest);
+  };
+}
+addEventListener("message", start);
+</script>
