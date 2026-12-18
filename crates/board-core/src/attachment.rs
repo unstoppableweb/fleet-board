@@ -89,6 +89,11 @@ impl AttachmentName {
         Self::sanitize(self.file_name())
     }
 
+    /// The path for a replay lookup under the stored text rule.
+    pub fn replay_path(raw: &str) -> Self {
+        Self::rewrite(raw, crate::holds_token)
+    }
+
     pub fn legacy_upload_name(raw: &str) -> Self {
         let mut flat = String::new();
         for part in raw.split(['/', '\\']) {

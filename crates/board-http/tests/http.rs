@@ -10821,6 +10821,26 @@ async fn hosted_write_with_a_cross_board_dependency_ends_with_that_grant() -> Te
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn hosted_upload_reserves_a_watch_only_for_valid_names() -> TestResult {
+    use board_store_sqlite::test_support::write_watch_calls;
+
+    let (h, _gate, token) = start_hosted_guard().await?;
+    let item = "granted#1";
+    let calls = write_watch_calls(&h.sqlite);
+    let name = format!("docs%2F{}x", guard_token("plain"));
+    let response = h.fixture_upload(&token, item, &name).await?;
+    let status = response.status();
+    let body: Value = serde_json::from_slice(&response.into_body().collect().await?.to_bytes())?;
+    assert_token_refused(status, &body, "attachment.name", "hosted upload");
+    assert_eq!(write_watch_calls(&h.sqlite), calls);
+    let accepted = h.fixture_upload(&token, item, "note.txt").await?;
+    assert_eq!(accepted.status(), StatusCode::OK);
+    let _ = accepted.into_body().collect().await?;
+    assert_eq!(write_watch_calls(&h.sqlite), calls + 1);
+    h.finish().await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hosted_upload_by_key_reserves_the_item_that_it_commits_to() -> TestResult {
     let (h, gate, token) = start_hosted_guard().await?;
     let keyed = |title: &str| json!({"kind":"task","board":"granted","title":title,"key":"k"});

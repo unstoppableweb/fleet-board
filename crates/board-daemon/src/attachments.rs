@@ -128,6 +128,18 @@ pub struct UploadRequest {
     pub if_owner: Option<Option<AgentLookup>>,
 }
 
+impl UploadRequest {
+    pub fn validate_name(&self) -> Result<(), ApiError> {
+        if board_core::secret::holds_attachment_token(&self.name) {
+            return Err(crate::board::token_refused(
+                "attachment.add",
+                "attachment.name",
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// Successful attachment upload metadata and event cursor.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct AttachmentUploaded {
@@ -347,9 +359,8 @@ impl AttachmentService {
             .id()
             .ok_or_else(|| ApiError::unauthorized("an agent token is required to upload"))?;
         let declared_type = parse_declared_type(request.content_type.as_deref())?;
-        let refused = if board_core::secret::holds_attachment_token(&request.name) {
-            Some("attachment.name")
-        } else if request
+        request.validate_name()?;
+        let refused = if request
             .idempotency_key
             .as_ref()
             .is_some_and(|key| board_core::holds_token(key.as_str()))
@@ -455,18 +466,21 @@ impl AttachmentService {
             self.blobs.discard(staged).await;
             return Err(ApiError::internal("computed attachment digest was invalid"));
         };
-        let fingerprint = board_store::attachment_add_fingerprint(
-            item,
-            request.comment,
-            &stored,
-            declared_type.as_ref(),
-            &sha256,
-            staged.size(),
-        );
+        let size = staged.size();
+        let path_fingerprint = |name: &AttachmentName| {
+            board_store::attachment_add_fingerprint(
+                item,
+                request.comment,
+                name,
+                declared_type.as_ref(),
+                &sha256,
+                size,
+            )
+        };
         let idempotency = request.idempotency_key.clone().map(|key| Idempotency {
             key,
             method: "attachment.add".to_owned(),
-            fingerprint,
+            fingerprint: path_fingerprint(&stored),
         });
         let sanitized_session =
             client_session.and_then(|value| board_core::parse_client_session(&value));
@@ -483,32 +497,39 @@ impl AttachmentService {
             .await
             .map_err(|_| ApiError::internal("attachment admission gate closed"))?;
         if let Some(identity) = &ctx.idempotency {
-            let stored = match self.lookup_upload(uploader, &ctx).await {
-                Err(
-                    error @ board_store::StoreError::Conflict(ConflictReason::IdempotencyKeyReused),
-                ) => {
-                    let legacy = WriteCtx {
-                        idempotency: Some(Idempotency {
-                            fingerprint: board_store::legacy_attachment_add_fingerprint(
-                                item,
-                                request.comment,
-                                &request.name,
-                                declared_type.as_ref(),
-                                &sha256,
-                                staged.size(),
-                            ),
-                            ..identity.clone()
-                        }),
-                        ..ctx.clone()
-                    };
-                    match self.lookup_upload(uploader, &legacy).await {
-                        Ok(None) => Err(error),
-                        result => result,
+            let mut lookup = self.lookup_upload(uploader, &ctx).await;
+            if let Err(board_store::StoreError::Conflict(ConflictReason::IdempotencyKeyReused)) =
+                lookup
+            {
+                let path = AttachmentName::replay_path(&request.name);
+                let alternate = (path != stored).then(|| path_fingerprint(&path));
+                let flat = board_store::legacy_attachment_add_fingerprint(
+                    item,
+                    request.comment,
+                    &request.name,
+                    declared_type.as_ref(),
+                    &sha256,
+                    size,
+                );
+                let mut replay = ctx.clone();
+                for fingerprint in alternate.into_iter().chain([flat]) {
+                    replay.idempotency = Some(Idempotency {
+                        fingerprint,
+                        ..identity.clone()
+                    });
+                    match self.lookup_upload(uploader, &replay).await {
+                        Err(board_store::StoreError::Conflict(
+                            ConflictReason::IdempotencyKeyReused,
+                        )) => {}
+                        Ok(None) => break,
+                        result => {
+                            lookup = result;
+                            break;
+                        }
                     }
                 }
-                result => result,
-            };
-            match stored {
+            }
+            match lookup {
                 Ok(Some(stored)) => {
                     self.blobs.discard(staged).await;
                     return replayed_upload(stored);

@@ -971,6 +971,74 @@ async fn keyed_upload_replays_at_the_path_edge() -> TestResult {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn keyed_upload_replays_the_stored_path_and_cursor() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let local = Arc::new(LocalBlobStore::open(temp.path().join("attachments")).await?);
+    let (_home, board, actor, item) = Box::pin(setup(local.clone())).await?;
+    let service = board.attachments().ok_or("attachments disabled")?;
+    let folder = "x/".repeat(7);
+    let body = "a".repeat(53);
+    let raw = format!("{folder}bat/{body}");
+    let name = format!("{folder}bat_{body}").parse::<board_core::AttachmentName>()?;
+    assert!(!board_core::secret::holds_attachment_token(&raw));
+    assert_ne!(board_core::AttachmentName::sanitize(&raw), name);
+    let key = IdempotencyKey::parse("path-upload")?;
+    local.write_store_id(board.store().store_id()).await?;
+    let staged = local.stage(&mut Cursor::new(b"x"), 1024).await?;
+    let blob = local.publish(staged).await?;
+    let sha256 = board_core::Sha256Hex::parse(&blob.sha256)?;
+    let ctx = board_store::WriteCtx {
+        actor: actor.clone(),
+        now: Timestamp::now(),
+        idempotency: Some(board_store::Idempotency {
+            key: key.clone(),
+            method: "attachment.add".to_owned(),
+            fingerprint: board_store::attachment_add_fingerprint(
+                item, None, &name, None, &sha256, blob.size,
+            ),
+        }),
+        surface: None,
+        client_session: None,
+    };
+    let new = board_store::NewAttachment {
+        item,
+        comment: None,
+        blob: board_core::BlobDigest {
+            key: blob.key.to_string(),
+            size: blob.size,
+            sha256,
+        },
+        name,
+        content_type: board_core::ContentType::parse("text/plain")?,
+        quota_bytes: 1024,
+        total_quota_bytes: 1024,
+        if_owner: None,
+    };
+    let saved = board.store().add_attachment(&ctx, new).await?;
+    let request = UploadRequest {
+        name: raw,
+        content_type: None,
+        idempotency_key: Some(key),
+        ..upload_request(item, 1)
+    };
+    let replay = service
+        .upload(request.clone(), &actor, None, &mut Cursor::new(b"x"))
+        .await?;
+    assert!(replay.replayed);
+    assert_eq!(replay.attachment, saved.value);
+    assert_eq!(replay.cursor, saved.cursor);
+    let changed = service
+        .upload(request, &actor, None, &mut Cursor::new(b"y"))
+        .await;
+    assert!(
+        matches!(changed, Err(ApiError { code: ErrorCode::Conflict, details: Some(details), .. })
+        if details["reason"] == "idempotency_key_reused")
+    );
+    assert_eq!(board.store().head().await?, saved.cursor);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn keyed_upload_checks_the_name_at_the_path_edge() -> TestResult {
     let folder = "x".repeat(198);
     let leaf = format!("bat_{}", "a".repeat(53));

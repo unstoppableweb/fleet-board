@@ -5488,12 +5488,12 @@ async fn backup(&self, dest: &Path) -> Result<Vec<BlobDigest>, StoreError>;
 - **Idempotency.** The add uses the existing ledger, method `attachment.add`,
   with fingerprint `(item, comment, full sanitised name, declared content type,
   sha256, size)`; the declared type is the request's value, before sniffing.
-  All new writes use the v2 digest domain, including flat names. A keyed retry
-  with the same fingerprint replays the stored result, even after deletion.
-  Only on `conflict/idempotency_key_reused` does the daemon check the v1
-  digest with the old flat rewrite under the same actor, key and method.
-  A live match returns the saved flat result and cursor without adding a
-  path or writing a new row. A mismatch remains a conflict.
+  Writes use the v2 digest for the upload name, including flat names.
+  Only on `conflict/idempotency_key_reused` does the daemon check the v2
+  digest for a distinct path under the stored text rule, then the v1
+  digest for the flat name. Each lookup uses the same actor, key and method.
+  A live match returns the saved result and cursor without a write,
+  including for a deleted attachment. A mismatch remains a conflict.
 - **`backup`** returns the distinct blob keys that the snapshot references,
   read from the snapshot file itself and sorted by key. The daemon copies
   exactly those.
