@@ -1069,6 +1069,13 @@ async fn exited(child: &mut Child) -> TestResult<std::process::ExitStatus> {
     Err("the child did not exit in 30 s".into())
 }
 
+/// Whether `line` is one full line of `text`. A refused start also logs
+/// the arm of its exit watchdog, and the log queue writes that line
+/// when it runs: the refusal text is not always the last line.
+fn has_line(text: &str, line: &str) -> bool {
+    text.lines().any(|candidate| candidate == line)
+}
+
 /// The exit code, stdout and stderr of a finished command.
 async fn finished(mut command: Command) -> TestResult<(Option<i32>, String, String)> {
     // The child is killed when the timeout drops its future.
@@ -2024,7 +2031,7 @@ fn boardd_starts_on_postgres_and_one_boardd_serves_a_schema() -> TestResult {
         let command = postgres_command(other.path(), &schema, &runtime_file);
         let (code, _, stderr) = finished(command).await?;
         assert_eq!(code, Some(5));
-        assert_eq!(stderr.lines().last(), Some(held.as_str()));
+        assert!(has_line(&stderr, held.as_str()), "the lock refusal text");
         assert!(!other.path().join("run/starting").exists());
         // A wrong pin gets the same refusal: the open refuses a pin
         // with exit 4, and the lock comes before the open.
@@ -2032,7 +2039,7 @@ fn boardd_starts_on_postgres_and_one_boardd_serves_a_schema() -> TestResult {
         command.args(["--database-store-id", &board_core::StoreId::new().to_string()]);
         let (code, _, stderr) = finished(command).await?;
         assert_eq!(code, Some(5));
-        assert_eq!(stderr.lines().last(), Some(held.as_str()));
+        assert!(has_line(&stderr, held.as_str()), "the lock refusal text");
         assert!(!other.path().join("run/starting").exists());
         // 5. `migrate` finds the lock taken too.
         let mut command = migrate_command(other.path());
@@ -2051,11 +2058,12 @@ fn boardd_starts_on_postgres_and_one_boardd_serves_a_schema() -> TestResult {
         let command = postgres_command(other.path(), &stale.schema, &stale_file);
         let (code, _, stderr) = finished(command).await?;
         assert_eq!(code, Some(4));
-        assert_eq!(
-            stderr.lines().last(),
-            Some(
+        assert!(
+            has_line(
+                &stderr,
                 "boardd: the workspace has no metadata: the schema name is wrong, or `boardd migrate` has not run for it"
-            )
+            ),
+            "the stale schema refusal text"
         );
         // 8. SIGTERM ends the daemon with exit 0 after a
         //    clean store close.
