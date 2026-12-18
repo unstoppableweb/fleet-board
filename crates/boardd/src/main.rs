@@ -504,7 +504,7 @@ struct KeptLock {
     lock: Option<board_store_postgres::WorkspaceLock>,
     gone: Arc<std::sync::atomic::AtomicBool>,
     stop: tokio::sync::watch::Receiver<bool>,
-    store: Arc<std::sync::OnceLock<std::sync::Weak<PgStore>>>,
+    fence: Arc<std::sync::OnceLock<Arc<std::sync::atomic::AtomicBool>>>,
     monitor: tokio::task::JoinHandle<()>,
 }
 
@@ -512,17 +512,17 @@ impl KeptLock {
     /// Starts the monitor. Call it inside the runtime.
     fn start(lock: board_store_postgres::WorkspaceLock) -> Self {
         let gone = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let store: Arc<std::sync::OnceLock<std::sync::Weak<PgStore>>> = Arc::default();
+        let fence: Arc<std::sync::OnceLock<Arc<std::sync::atomic::AtomicBool>>> = Arc::default();
         let (stopped, stop) = tokio::sync::watch::channel(false);
-        let (flag, slot, mut watch) = (Arc::clone(&gone), Arc::clone(&store), lock.lost());
+        let (flag, slot, mut watch) = (Arc::clone(&gone), Arc::clone(&fence), lock.lost());
         let monitor = tokio::spawn(async move {
             // The value is true, or the sender is gone (a panic): both
             // mean that the lock is gone.
             let _ = watch.wait_for(|ended| *ended).await;
             tracing::error!("daemon.workspace_lock_lost: the workspace lock was lost; stopping");
             flag.store(true, std::sync::atomic::Ordering::SeqCst);
-            if let Some(store) = slot.get().and_then(std::sync::Weak::upgrade) {
-                store.fence();
+            if let Some(fence) = slot.get() {
+                fence.store(true, std::sync::atomic::Ordering::SeqCst);
             }
             arm_exit_failsafe();
             let _ = stopped.send(true);
@@ -531,17 +531,19 @@ impl KeptLock {
             lock: Some(lock),
             gone,
             stop,
-            store,
+            fence,
             monitor,
         }
     }
 
-    /// Tells the monitor which store to fence. A loss that came first
-    /// fences it here.
-    fn attach(&self, store: &Arc<PgStore>) {
-        let _ = self.store.set(Arc::downgrade(store));
+    /// Tells the monitor which fence to set: the flag of the store,
+    /// which stays valid while the store closes. A loss that came first
+    /// sets it here.
+    fn attach(&self, store: &PgStore) {
+        let handle = store.fence_handle();
+        let _ = self.fence.set(Arc::clone(&handle));
         if self.gone() {
-            store.fence();
+            handle.store(true, std::sync::atomic::Ordering::SeqCst);
         }
     }
 
@@ -552,14 +554,16 @@ impl KeptLock {
 
     /// Frees the lock and waits for its session to close. The monitor
     /// ends first: the end of the session is not a loss. Returns
-    /// whether the lock was gone before.
+    /// whether the lock was gone: the monitor saw it before it ended,
+    /// or the session reports it when it closes.
     async fn release(mut self) -> bool {
-        self.monitor.abort();
         let gone = self.gone();
-        if let Some(lock) = self.lock.take() {
-            lock.release().await;
-        }
-        gone
+        self.monitor.abort();
+        let ended = match self.lock.take() {
+            Some(lock) => lock.release().await,
+            None => false,
+        };
+        gone || ended
     }
 }
 

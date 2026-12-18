@@ -4,14 +4,19 @@
 //! role has no DDL privilege, so it cannot migrate. PostgreSQL migrations
 //! have their own numbers, separate from SQLite's, in merge order.
 
-use std::fmt;
+use std::{
+    fmt,
+    sync::{Arc, mpsc},
+    thread,
+    time::Duration,
+};
 
 use board_core::{
     Agent, AgentName, AgentRef, ItemCard, ItemDetail, StoreId, Timestamp, WaitCardEntry,
     WaitQuestion, wait_question_preview,
 };
 use postgres::{
-    Config, IsolationLevel, Socket,
+    CancelToken, Client, Config, IsolationLevel, Socket,
     error::SqlState,
     tls::{MakeTlsConnect, TlsConnect},
 };
@@ -1552,6 +1557,9 @@ pub enum MigrateError {
         /// The SQLSTATE, only when the code has the protocol's form.
         sqlstate: Option<String>,
     },
+    /// The workspace lock ended before the migration returned. The
+    /// result of the migration is not trusted, also when it succeeded.
+    LockEnded,
     /// The client could not confirm that the transaction committed.
     CommitOutcomeUnknown {
         /// The SQLSTATE, only when the code has the protocol's form.
@@ -1573,6 +1581,7 @@ impl fmt::Display for MigrateError {
                 f.write_str("the session cannot use the workspace schema as its current schema")
             }
             Self::LockTimeout => f.write_str("migration lock wait timed out; retry the migration"),
+            Self::LockEnded => f.write_str("the workspace lock was lost during the migration"),
             Self::Newer { found } => write!(
                 f,
                 "the workspace schema is at version {found}, newer than {CURRENT_VERSION}"
@@ -1655,10 +1664,89 @@ where
     T::Stream: Send,
     <T::TlsConnect as TlsConnect<Socket>>::Future: Send,
 {
+    migrate_with(config, tls, schema, None)
+}
+
+/// Says whether the workspace lock ended, and the TLS value to cancel
+/// with.
+pub(crate) type Ended<T> = (Arc<dyn Fn() -> bool + Send + Sync>, T);
+
+/// [`migrate`] with a watch of the workspace lock. A thread checks
+/// `ended` every 100 ms and cancels the running statement when it is
+/// true. When the lock ended before the migration returned, the result
+/// is [`MigrateError::LockEnded`], also for a migration that succeeded.
+pub(crate) fn migrate_with<T>(
+    config: &Config,
+    tls: T,
+    schema: &str,
+    watch: Option<Ended<T>>,
+) -> Result<MigrateOutcome, MigrateError>
+where
+    T: MakeTlsConnect<Socket> + 'static + Send,
+    T::TlsConnect: Send,
+    T::Stream: Send,
+    <T::TlsConnect as TlsConnect<Socket>>::Future: Send,
+{
     if !valid_schema_name(schema) {
         return Err(MigrateError::InvalidSchemaName);
     }
     let mut client = config.connect(tls)?;
+    let canceller = watch.map(|(ended, tls)| Canceller::start(client.cancel_token(), tls, ended));
+    let result = migrate_on(&mut client, schema);
+    if canceller.is_some_and(Canceller::finish) {
+        return Err(MigrateError::LockEnded);
+    }
+    result
+}
+
+/// Cancels the running statement of a migration when the lock ends.
+struct Canceller {
+    stop: mpsc::Sender<()>,
+    thread: Option<thread::JoinHandle<()>>,
+    ended: Arc<dyn Fn() -> bool + Send + Sync>,
+}
+
+impl Canceller {
+    fn start<T>(token: CancelToken, tls: T, ended: Arc<dyn Fn() -> bool + Send + Sync>) -> Self
+    where
+        T: MakeTlsConnect<Socket> + 'static + Send,
+        T::TlsConnect: Send,
+        T::Stream: Send,
+        <T::TlsConnect as TlsConnect<Socket>>::Future: Send,
+    {
+        let (stop, wait) = mpsc::channel::<()>();
+        let check = Arc::clone(&ended);
+        let thread = thread::Builder::new()
+            .name("board-postgres-migrate".into())
+            .spawn(move || {
+                while wait.recv_timeout(Duration::from_millis(100))
+                    == Err(mpsc::RecvTimeoutError::Timeout)
+                {
+                    if check() {
+                        let _ = token.cancel_query(tls);
+                        return;
+                    }
+                }
+            })
+            .ok();
+        Self {
+            stop,
+            thread,
+            ended,
+        }
+    }
+
+    /// Stops the thread. True when the lock ended before this returns.
+    fn finish(self) -> bool {
+        let _ = self.stop.send(());
+        if let Some(thread) = self.thread {
+            let _ = thread.join();
+        }
+        (self.ended)()
+    }
+}
+
+fn migrate_on(client: &mut Client, schema: &str) -> Result<MigrateOutcome, MigrateError> {
     let mut transaction = client
         .build_transaction()
         .isolation_level(IsolationLevel::ReadCommitted)

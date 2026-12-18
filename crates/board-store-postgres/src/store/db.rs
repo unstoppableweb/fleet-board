@@ -504,12 +504,17 @@ pub(super) fn write_once<T: Serialize>(
             replayed: false,
         }
     };
-    // A fenced store sends no COMMIT: the drop of `tx` rolls back.
+    commit(tx, fence)?;
+    Ok(outcome)
+}
+
+/// The one COMMIT of every writer job. A fenced store sends none: the
+/// drop of `tx` rolls the transaction back.
+pub(super) fn commit(tx: super::client::Tx<'_>, fence: &AtomicBool) -> Result<()> {
     if fence.load(Ordering::SeqCst) {
         return Err(StoreError::Unavailable(super::FENCED.into()));
     }
-    tx.commit().map_err(error)?;
-    Ok(outcome)
+    tx.commit().map_err(error)
 }
 
 pub(super) fn clock_override(clock: &AtomicI64) -> Option<Timestamp> {

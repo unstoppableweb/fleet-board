@@ -5,10 +5,16 @@
 UTF8 database.
 
 **PostgreSQL mode is an internal milestone.** A boardd finds the loss
-of its workspace lock within about 16 seconds. Then it runs no more
-writes and stops without a drain of the queued writes. A COMMIT that
-the server already has can land, and the writer is not fenced beyond
-this (see "The workspace lock").
+of its workspace lock in about 16 seconds at most (11 seconds when the
+server stops answering). After that, no write sends a COMMIT, and boardd
+stops without a drain of the queued writes. A write before that point,
+and a COMMIT that the server already has, can land. The writer is not
+fenced beyond this (see "The workspace lock"). Open gaps are tracked in
+one task: a test of a loss during the start, a test of a refused write
+after a loss, discovery published after a loss, the fence checked at
+the submission of a write, and a failsafe that does not need the
+runtime. Use the PostgreSQL store for internal testing only: the
+task blocks any other use.
 
 ## Two roles
 
@@ -195,31 +201,36 @@ exits 3. The lock does not replace the offline upgrade.
 - **Lock-loss shutdown:** the lock session runs one query every 5
   seconds. It checks that its own session has the lock row in
   `pg_locks`. A missing row, or a closed session, ends the lock in one
-  check. A check is one round trip. The server ends one that takes more
-  than 3 seconds (`statement_timeout`) with an error: that is one
-  failure, and 2 failures in a row end the lock. Every call of the
-  session (connect, check, unlock) also has a deadline of 6 seconds on
-  the client. A server that does not answer in that time gets its
-  socket closed by boardd. The session and the lock end in one check.
-  The worst case from the loss to the detection
-  is about 16 seconds (2 ticks of 5 seconds, then one deadline of 6
-  seconds). On a loss boardd logs `daemon.workspace_lock_lost`, fences
-  the store, arms the exit watchdog and stops as for SIGTERM, but the
+  check. The server ends a check that takes more than 3 seconds
+  (`statement_timeout`) with an error: one failure, and 2 failures in a
+  row end the lock. Every call of the session also has a deadline of 6
+  seconds on the client (a late answer counts too): boardd closes the
+  socket, and the lock ends in that check. From the loss to the
+  detection: 5 seconds when the server ends the session, 11 seconds
+  when it stops answering (the tick and the deadline), about 16 seconds
+  at worst. Then boardd logs `daemon.workspace_lock_lost`, fences the
+  store, arms the exit watchdog and stops as for SIGTERM, but the
   fenced store runs no queued write. It prints `the workspace lock was
   lost; stopped` and exits with code 1. A supervisor starts it again.
-  The exit watchdog ends the process with `_exit` (no exit handler, no
-  flush) 10 seconds after the loss, if it did not end by then. It is the
-  one `unsafe` call of the workspace. A start that fails after the lock
-  is taken arms it too. The loss is handled from the moment the lock
-  exists, also during the start: no discovery is written after it.
+  The watchdog ends the process with `_exit` (no exit handler, no
+  flush) 10 seconds after the arm, which is after the detection. It is
+  the one `unsafe` call of the workspace. A start that fails after the
+  lock is taken arms it too. The loss is handled from the moment the
+  lock exists, also during the start.
 - **Not a fence through COMMIT:** the store writer uses a separate
-  session. The fence stops each queued or new write, and a transaction
-  that did not send its COMMIT rolls back. A COMMIT that the server
-  already has can apply, also after another boardd took the
-  lock. Enforcement through COMMIT (the writer holds the lock on its
-  own session, or checks it in the transaction) is a separate task.
-  `boardd migrate` takes the lock but does not check it: its
-  migration runs in its own transaction.
+  session. After the fence, every write path (the ordinary write and the
+  telemetry write) checks it in one place before it sends COMMIT, and a
+  queued job gets an error in that call. A fence set while the store
+  closes works the same. A transaction that did not send COMMIT rolls
+  back. A write that passed the check, and a COMMIT that the server
+  already has, can apply, also after another boardd took the lock.
+  Enforcement through COMMIT (the writer holds the lock on its own
+  session, or checks it in the transaction) is a separate task.
+  `boardd migrate` keeps its lock watched. When the lock ends, it
+  cancels the running statement. If the lock ended before the migration
+  returned, also with a success, it prints `the workspace lock was lost
+  during the migration` and exits with code 1. A loss in the last
+  seconds before the commit can be seen too late.
 - **One writable server:** the lock session uses the same URL as the
   migrate session and the store. The URL must send all of these sessions
   to the same writable server. Not supported: a DNS name or a proxy that

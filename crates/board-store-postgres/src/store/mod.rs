@@ -815,6 +815,14 @@ impl PgStore {
             .unwrap_or_else(|_| Err(StoreError::Unavailable(CLOSE_TIMEOUT.into())))
     }
 
+    /// The flag of [`PgStore::fence`]. It stays valid after the store
+    /// is moved or closed: set it to fence the writer of a store that
+    /// is closing.
+    #[must_use]
+    pub fn fence_handle(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.fence)
+    }
+
     /// Stops all writes: a job that is queued or new gets a fixed
     /// `Unavailable` error and runs no statement. A transaction that
     /// did not send its COMMIT is rolled back. A COMMIT that the server

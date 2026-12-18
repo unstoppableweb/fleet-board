@@ -7,14 +7,14 @@ use std::{
     net::{Shutdown, TcpListener, TcpStream},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
         mpsc,
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
-use board_store_postgres::{Endpoint, LockError, TlsMode, lock_key, lock_probe_sql};
+use board_store_postgres::{Endpoint, LockError, MigrateError, TlsMode, lock_key, lock_probe_sql};
 use postgres::config::Host;
 
 use crate::{connect::url_of, fixture::Workspace, harness::TestResult};
@@ -45,7 +45,10 @@ fn one_holder_for_each_schema_and_a_release_frees_it() -> TestResult {
     // Another schema in the same database is free.
     let other = format!("{}_b", workspace.schema);
     let second = runtime.lock_workspace(&other)?;
-    tokio.block_on(first.release());
+    assert!(
+        !tokio.block_on(first.release()),
+        "a normal release is no loss"
+    );
     let third = runtime.lock_workspace(&workspace.schema)?;
     assert_eq!(
         runtime.lock_workspace("Not-A-Name").unwrap_err(),
@@ -138,8 +141,11 @@ fn an_ended_lock_session_is_seen_within_two_ticks() -> TestResult {
     let seen =
         tokio.block_on(async { tokio::time::timeout(bound, watch.wait_for(|ended| *ended)).await });
     assert!(seen.is_ok(), "the ended session was not seen in time");
-    // The lock is free, and release has nothing to wait for.
-    tokio.block_on(lock.release());
+    // The lock is free, and release says that the session ended.
+    assert!(
+        tokio.block_on(lock.release()),
+        "release did not see the end"
+    );
     tokio.block_on(runtime.lock_workspace(&workspace.schema)?.release());
     Ok(())
 }
@@ -173,6 +179,81 @@ fn the_probe_counts_only_the_row_of_its_own_session() -> TestResult {
     assert_eq!((count(&mut holder)?, count(&mut other)?), (1, 0));
     holder.execute("SELECT pg_advisory_unlock($1)", &[&key])?;
     waiting.join().map_err(|_| "the waiter panicked")??;
+    Ok(())
+}
+
+/// The real check loop, driven through failure, success, failure and
+/// failure: the lock ends at the second failure in a row, not before.
+#[test]
+fn the_check_loop_ends_the_lock_at_the_second_failure_in_a_row() -> TestResult {
+    let workspace = Workspace::new()?;
+    let runtime = endpoint(&workspace.runtime_config())?;
+    let (key, checks) = (lock_key(&workspace.schema), Arc::new(AtomicU32::new(0)));
+    let (seen, gate) = (Arc::clone(&checks), Arc::new(AtomicBool::new(false)));
+    let open = Arc::clone(&gate);
+    let tick = Duration::from_millis(100);
+    let lock = runtime.lock_workspace_with_probe(&workspace.schema, tick, move |n| {
+        seen.store(n, Ordering::SeqCst);
+        // Check 4 waits for the test, which asserts on check 3 first.
+        while n == 4 && !open.load(Ordering::SeqCst) {
+            thread::sleep(Duration::from_millis(5));
+        }
+        if matches!(n, 1 | 3 | 4) {
+            "SELECT 1 / 0".to_owned()
+        } else {
+            lock_probe_sql(key)
+        }
+    })?;
+    let mut watch = lock.lost();
+    while checks.load(Ordering::SeqCst) < 4 {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!*watch.borrow(), "failure, success, failure ended the lock");
+    gate.store(true, Ordering::SeqCst);
+    let tokio = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let ended = tokio.block_on(async {
+        tokio::time::timeout(Duration::from_secs(3), watch.wait_for(|ended| *ended)).await
+    });
+    assert!(ended.is_ok(), "two failures in a row did not end the lock");
+    assert_eq!(
+        checks.load(Ordering::SeqCst),
+        4,
+        "the lock ended at check 4"
+    );
+    Ok(())
+}
+
+/// A lock session that ends during the migration stops it: the result
+/// is `LockEnded` in under 4 seconds, not the lock wait timeout of 5
+/// seconds. The same holds for a migration after the lock ended.
+#[test]
+fn a_migration_ends_with_the_lock_session() -> TestResult {
+    let workspace = Workspace::new()?;
+    let owner = endpoint(&workspace.migrator_config())?;
+    let mut admin = workspace.admin()?;
+    admin.batch_execute(&format!(
+        "BEGIN; LOCK TABLE {}.migration_lock IN ACCESS EXCLUSIVE MODE",
+        workspace.schema
+    ))?;
+    let lock = owner.lock_workspace_with_tick(&workspace.schema, Duration::from_millis(100))?;
+    let pid = lock_pid(&mut admin, &workspace.schema)?;
+    let begun = Instant::now();
+    let result = thread::scope(|scope| -> Result<_, Box<dyn Error>> {
+        let migrating = scope.spawn(|| owner.migrate_watched(&workspace.schema, &lock));
+        thread::sleep(Duration::from_millis(500));
+        admin.execute("SELECT pg_terminate_backend($1)", &[&pid])?;
+        Ok(migrating.join().map_err(|_| "the migration panicked")?)
+    })?;
+    assert!(matches!(result, Err(MigrateError::LockEnded)), "{result:?}");
+    assert!(
+        begun.elapsed() < Duration::from_secs(4),
+        "the migration waited"
+    );
+    admin.batch_execute("ROLLBACK")?;
+    let again = owner.migrate_watched(&workspace.schema, &lock);
+    assert!(matches!(again, Err(MigrateError::LockEnded)), "{again:?}");
     Ok(())
 }
 

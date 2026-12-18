@@ -1830,6 +1830,62 @@ pub fn a_fence_stops_queued_writes_and_a_plain_close_drains(new: NewFixture<'_>)
     Ok(())
 }
 
+/// The fence covers the telemetry write: one that waits on `meta`
+/// sends no COMMIT after the fence. A fence set through its handle
+/// while `close` waits on a stalled write stops the queued writes too.
+pub fn a_fence_covers_telemetry_and_a_close_in_progress(new: NewFixture<'_>) -> TestResult {
+    let (workspace, store) = workspace(new)?;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    let ctx = runtime.block_on(agent(&store, "touched"))?;
+    let ActorRef::Agent { agent: who, .. } = &ctx.actor else {
+        return Err("no agent".into());
+    };
+    let (id, seen) = (who.id, Timestamp(4_000_000_000_000));
+    let mut lock = MetaLock(workspace.admin.connect(NoTls).map_err(MigrateError::from)?);
+    lock.0
+        .batch_execute(&format!(
+            "BEGIN; LOCK TABLE ONLY {}.meta IN ACCESS EXCLUSIVE MODE",
+            workspace.schema
+        ))
+        .map_err(MigrateError::from)?;
+    let waiting = runtime.block_on(async {
+        tokio::time::timeout(Duration::from_millis(300), store.touch_agent(id, seen)).await
+    });
+    assert!(waiting.is_err(), "the touch must wait on meta");
+    store.fence();
+    drop(lock);
+    // The next job runs after the touch ended.
+    let _ = runtime.block_on(agent(&store, "after"));
+    let stored = runtime.block_on(store.get_agent(&board_core::AgentLookup::Id(id)))?;
+    assert_ne!(
+        stored.last_seen_at,
+        Some(seen),
+        "the touch committed after the fence"
+    );
+    let closing = PgStore::open(&workspace.runtime, NoTls, &workspace.schema, None)?;
+    let handle = closing.fence_handle();
+    let lock = stall_read(&workspace, &closing, &runtime, true)?;
+    let queued = runtime.block_on(async {
+        tokio::time::timeout(Duration::from_millis(100), agent(&closing, "queued")).await
+    });
+    assert!(queued.is_err(), "the write must queue");
+    let mut done = Box::pin(closing.close());
+    let early = runtime
+        .block_on(async { tokio::time::timeout(Duration::from_millis(300), &mut done).await });
+    assert!(early.is_err(), "close ended before the stall");
+    handle.store(true, std::sync::atomic::Ordering::SeqCst);
+    drop(lock);
+    runtime.block_on(done)?;
+    assert_eq!(
+        agent_count(&workspace)?,
+        1,
+        "close ran a write after the fence"
+    );
+    Ok(())
+}
+
 /// A reconnect thread that panics leaves the count: `close` returns and
 /// the count is zero.
 pub fn close_ends_after_a_panicking_reconnect(new: NewFixture<'_>) -> TestResult {

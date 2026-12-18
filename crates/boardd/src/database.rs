@@ -356,6 +356,7 @@ pub(crate) fn migrate_exit_code(error: &MigrateError) -> u8 {
         | MigrateError::UnsupportedEncoding
         | MigrateError::ParameterLogging
         | MigrateError::LockTimeout
+        | MigrateError::LockEnded
         | MigrateError::Database { .. }
         | MigrateError::CommitOutcomeUnknown { .. } => 1,
     }
@@ -621,9 +622,9 @@ pub(crate) async fn run_migrate(args: DatabaseArgs) -> ExitCode {
     // own runtime. The lock is freed when the closure ends,
     // after the migration.
     let done = tokio::task::spawn_blocking(move || {
-        let result = match endpoint.lock_workspace_unwatched(&schema) {
-            Ok(_lock) => endpoint
-                .migrate(&schema)
+        let result = match endpoint.lock_workspace(&schema) {
+            Ok(lock) => endpoint
+                .migrate_watched(&schema, &lock)
                 .map_err(|error| Refused::new(migrate_exit_code(&error), error.to_string())),
             Err(LockError::Held) => Err(Refused::new(
                 3,
