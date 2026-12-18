@@ -92,10 +92,15 @@ export default function AttachmentsSection(p: SectionProps): JSX.Element {
     track();
     return controller.store.attachmentCount;
   };
-  const list = createMemo<readonly Attachment[]>((previous) => {
+  const list = (): readonly Attachment[] => {
     track();
-    return !attachments.loaded && !attachments.size && count() ? previous : attachments.all;
-  }, []);
+    return attachments.all;
+  };
+  const tree = createMemo<boolean>(previous => {
+    const files = list();
+    if (!files.length) return previous && !attachments.loaded;
+    return count() > 1 || files.length > 1 || files.some(file => attachmentPath(file, p.env.paths));
+  }, false);
   const more = (): boolean => {
     track();
     return attachments.loaded && !attachments.complete;
@@ -187,12 +192,12 @@ export default function AttachmentsSection(p: SectionProps): JSX.Element {
           {uploading() ? "Uploading…" : "Attach files"}
         </Button>
       </div>
-      <Show when={list().length > 0} fallback={<p class="muted attach-hint">{attachments.loaded || failed() ? "No attachments. Drop files here or use Attach files." : "Loading…"}</p>}>
-        <Show when={count() > 1 || list().length > 1 || list().some(file => attachmentPath(file, p.env.paths))} fallback={
+      <Show when={tree()} fallback={
+        <Show when={list().length} fallback={<p class="muted attach-hint">{attachments.loaded || failed() ? "No attachments. Drop files here or use Attach files." : "Loading…"}</p>}>
           <ul class="attachments" data-testid="attachments"><For each={list()}>{file => <li>{row(file)}</li>}</For></ul>
-        }>
-          <AttachmentTree env={p.env} files={list()} row={row} />
         </Show>
+      }>
+        <AttachmentTree env={p.env} files={list()} row={row} />
       </Show>
       <Show
         when={failed()}
