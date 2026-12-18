@@ -40,6 +40,7 @@ const UnsavedPrompt = lazyPanel(() => loadPrompts().then((m) => m.UnsavedPrompt)
 
 /** The view key `"unified"` is never a board view's (theirs are `"<kind> <slug>"`). */
 const UNIFIED = "unified" as const;
+const MINE = "mine" as const;
 /** The "Waiting on you" view's key; its selected item rides in `unifiedItem`. */
 const WAITING = "waiting" as const;
 
@@ -56,7 +57,7 @@ function route(hash: string): {
   settings: string | null;
   unifiedItem: { slug: string; number: number } | null;
 } {
-  const view = hash.startsWith("#/waiting") ? WAITING : UNIFIED;
+  const view = hash.startsWith("#/waiting") ? WAITING : hash.startsWith("#/mine") ? MINE : UNIFIED;
   const listed = parseUnifiedRoute(hash, view);
   if (listed !== null) return { view, item: null, settings: null, unifiedItem: listed.item ?? null };
   const parsed = parseRoute(hash);
@@ -683,21 +684,21 @@ export function App(): JSX.Element {
           const inbox = c.manifest && !c.manifest.features.includes("inbox") ? null : createInbox(c, unauthorized, presence);
           // "Waiting on you": one feed per session too (manifest `item.waiting`).
           const waiting = createWaiting(c, inbox, unauthorized);
-          const navWanted = createMemo((was: boolean) => was || current().view === WAITING || (!item() && !unifiedItem()), false);
+          const navWanted = createMemo((was: boolean) => was || current().view === WAITING || (current().view === MINE && !c.agent) || (!item() && !unifiedItem()), false);
           return (
             <Shell client={c} identity={identity} inbox={inbox} waiting={waiting} route={current()} alias={renamed()?.from} wanted={navWanted()} onUnauthorized={unauthorized}>
                 {/* The picker: no view, or `#/waiting` without the feature or a signed-in agent. */}
                 <Switch fallback={<BoardPicker client={c} identity={identity} inbox={inbox} waiting={waiting} onUnauthorized={unauthorized} />}>
-                  <Match when={current().view === UNIFIED}>
-                    <UnifiedView client={c} identity={identity} item={unifiedItem} replaceItem={(hash) => {
+                  <Match when={current().view === UNIFIED ? UNIFIED : current().view === MINE && c.agent && MINE} keyed>
+                    {(scope) => <UnifiedView mine={scope === MINE} client={c} identity={identity} item={unifiedItem} replaceItem={(hash) => {
                       replaceAddress(history.state, location.search + hash);
                       setCurrent(route(hash));
-                    }} inbox={inbox} presence={presence} waiting={waiting} onUnauthorized={unauthorized} />
+                    }} inbox={inbox} presence={presence} waiting={waiting} onUnauthorized={unauthorized} />}
                   </Match>
                   <Match when={current().view === WAITING && waiting?.ordered && waiting}>
                     {(w) => <WaitingView client={c} identity={identity} item={unifiedItem} inbox={inbox} presence={presence} waiting={w()} onUnauthorized={unauthorized} />}
                   </Match>
-                  <Match when={current().view !== WAITING && current().view} keyed>
+                  <Match when={current().view !== WAITING && current().view !== MINE && current().view} keyed>
                     {(view) => {
                       const { kind, slug } = parseRouteKey(view);
                       return <BoardView slug={slug} kind={kind} item={item} settings={settings} onSlug={(next) => onRenamed(view, kind, next)} client={c} identity={identity} inbox={inbox} presence={presence} waiting={waiting} onUnauthorized={unauthorized} />;

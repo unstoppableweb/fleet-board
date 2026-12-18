@@ -67,7 +67,7 @@ export function ProjectPage(p: ProjectPageProps): JSX.Element {
   // ---- The tab, local to the waiting pane or in the page address -------
   const inPane = props.layout === "pane";
   const route = inPane ? null : parseRoute(location.hash);
-  const unified = !inPane && route === null ? parseUnifiedRoute(location.hash)?.item : undefined;
+  const unified = !inPane && route === null ? parseUnifiedRoute(location.hash, location.hash.startsWith("#/mine") ? "mine" : "unified")?.item : undefined;
   if (route?.kind !== "project" && (route?.item ?? unified?.number) === props.number && p.project().board_id === props.boardId && p.project().number === props.number) {
     createEffect(() => relocate(withQuery(panelItemHash(props, "project", props.number, route?.tab, route?.attachment ?? unified?.attachment), hashQuery(location.hash))));
     return null;

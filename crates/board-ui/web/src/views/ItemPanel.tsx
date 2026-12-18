@@ -592,7 +592,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
       if (route.item === props.number && (route.slug === addressBoard() || route.slug === props.routeSlug) && route.kind === props.kind) return route.attachment ?? null;
       return;
     }
-    const item = parseUnifiedRoute(location.hash, waiting ? "waiting" : "unified")?.item;
+    const item = parseUnifiedRoute(location.hash, waiting ? "waiting" : location.hash.startsWith("#/mine") ? "mine" : "unified")?.item;
     return item?.number === props.number && item.slug === (props.waitingSlug ?? addressBoard()) ? item.attachment ?? null : undefined;
   };
   let linked = controller.attachmentsEnabled ? addressedFile() ?? null : null;

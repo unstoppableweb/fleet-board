@@ -134,8 +134,8 @@ export interface UnifiedRoute {
 export const UNIFIED_HASH = "#/unified";
 
 /** An item's panel over the unified view: `#/unified/b/<slug>/i/<number>`. */
-export function unifiedItemHash(slug: string, item: number): string {
-  return `${UNIFIED_HASH}/b/${encodeURIComponent(slug)}/i/${item}`;
+export function unifiedItemHash(slug: string, item: number, base = UNIFIED_HASH): string {
+  return `${base}/b/${encodeURIComponent(slug)}/i/${item}`;
 }
 
 /**
@@ -143,9 +143,9 @@ export function unifiedItemHash(slug: string, item: number): string {
  * you" view (`#/waiting`), that a hash names, with its item and the
  * attachment previewed over it; null for any other address.
  */
-export function parseUnifiedRoute(rawHash: string, view: "unified" | "waiting" = "unified"): UnifiedRoute | null {
+export function parseUnifiedRoute(rawHash: string, view: "unified" | "mine" | "waiting" = "unified"): UnifiedRoute | null {
   const hash = pathOf(rawHash);
-  const match = /^#\/(unified|waiting)(?:\/b\/([^/?&#]+)\/i\/([1-9][0-9]{0,15})(?:\/a\/(att_[0-9A-Za-z]{1,64}))?)?\/?$/.exec(hash);
+  const match = /^#\/(unified|mine|waiting)(?:\/b\/([^/?&#]+)\/i\/([1-9][0-9]{0,15})(?:\/a\/(att_[0-9A-Za-z]{1,64}))?)?\/?$/.exec(hash);
   if (!match || match[1] !== view) return null;
   if (match[2] === undefined || match[3] === undefined) return {};
   try {

@@ -255,8 +255,8 @@ export function statusesWithMore(boards: readonly UnifiedBoard[], category: Stat
 }
 
 /** Builds a unified task row link with the search text redacted and the final link filtered through egress. */
-export function unifiedRowHref(slug: string, number: number, query: string): string {
-  return egressText(withQuery(unifiedItemHash(slug, number), egressText(query)));
+export function unifiedRowHref(slug: string, number: number, query: string, base?: string): string {
+  return egressText(withQuery(unifiedItemHash(slug, number, base), egressText(query)));
 }
 
 export interface BoxBounds {
