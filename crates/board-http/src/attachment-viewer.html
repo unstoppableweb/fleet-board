@@ -11,7 +11,19 @@ let sourceOnly = false;
 function project(html) {
   const parser = new DOMParser();
   const parsed = parser.parseFromString(html, "text/html");
-  const text = [], attributes = [], body = [], lines = [];
+  const text = [], attributes = [], body = [], lines = [], urls = [];
+  let length = 0;
+  function destination(value) {
+    let url, decoded;
+    try {
+      url = new URL(value, location.href);
+      decoded = decodeURIComponent(url.href);
+    } catch { throw new RangeError(); }
+    length += url.href.length + decoded.length;
+    if (length > 3 * limit) throw new RangeError();
+    urls.push(url.href, decoded);
+    if (!/^https?:$/.test(url.protocol)) sourceOnly = true;
+  }
   const stack = [[parsed.documentElement, 0, true]];
   let nodes = 0;
   while (stack.length) {
@@ -32,11 +44,20 @@ function project(html) {
     }
     if (node.nodeType !== Node.ELEMENT_NODE) continue;
     if (node.localName === "template" && (node.hasAttribute("shadowrootmode") || node.hasAttribute("shadowroot"))) throw blocked;
-    if (node.hasAttribute("srcdoc") || (node.localName === "link" &&
+    if (node.hasAttribute("srcdoc") || /^(animate.*|set)$/i.test(node.localName) || (node.localName === "link" &&
         /prefetch|preconnect|prerender/i.test(node.getAttribute("rel")))) sourceOnly = true;
-    for (const attr of node.attributes) {
+    for (const { localName: name, value } of node.attributes) {
       if (attributes.length >= limit) throw new RangeError();
-      attributes.push(attr.value);
+      attributes.push(value);
+      if (/^(href|src|action|formaction|poster|background|cite|longdesc|usemap|manifest|codebase|lowsrc|dynsrc|profile|icon)$/i.test(name) ||
+          (name === "data" && node.localName === "object")) destination(value);
+      if (/^(ping|archive|attributionsrc)$/i.test(name)) value.split(/[\t\n\f\r ]+/).forEach(destination);
+      if (/^(srcset|imagesrcset)$/i.test(name)) sourceOnly = true;
+      if (name === "content" && node.localName === "meta" && /^refresh$/i.test(node.getAttribute("http-equiv"))) {
+        const target = /^\s*\d+\s*[;,]\s*url\s*=\s*(["']?)([^"']+)\1\s*$/i.exec(value);
+        if (target) destination(target[2]);
+        else sourceOnly = true;
+      }
     }
     const shown = visible && !node.hidden && !/^(script|style|template|title)$/.test(node.localName);
     const block = shown && /^(br|p|div|li|tr|td|th|section|h[1-6])$/.test(node.localName);
@@ -61,7 +82,7 @@ function project(html) {
       });
     }
   }
-  return [text, attributes, body, lines];
+  return [text, attributes, body, lines, urls];
 }
 
 function start(event) {

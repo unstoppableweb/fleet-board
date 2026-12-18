@@ -27,7 +27,7 @@ export async function readReport(blob: Blob, size: number, type: string) {
 }
 
 function clean(groups: unknown): boolean {
-  if (!Array.isArray(groups) || groups.length !== 4) throw Error();
+  if (!Array.isArray(groups) || groups.length !== 5) throw Error();
   for (const parts of groups) {
     if (!Array.isArray(parts) || parts.length > 2 * TEXT_PREVIEW_MAX || parts.some(part => typeof part !== "string")) throw Error();
     const joined = parts.join("");

@@ -540,8 +540,8 @@ test("HTML report: opaque guest and zero network (static)", async ({ page }) => 
       body{background:url(${api})} @font-face{font-family:probe;src:url(${remote}/font)}p{font-family:probe}</style>
       <p>Report</p><output>Static</output><button id="probe">Test</button>
       <form method="post" action="${api}"><button>Submit</button></form>
-      <a target="_blank" href="${remote}/popup">Popup</a><a download href="data:text/plain,probe">Save</a>
-      <a href="${remote}/self" ping="${api}">Navigate</a><a href="javascript:void(0)">Local</a>
+      <a target="_blank" href="${remote}/popup">Popup</a><a download target="_blank" href="${remote}/save">Save</a>
+      <a href="${remote}/self" ping="${api}">Navigate</a><a target="_blank" href="${origin}/">Local</a>
       <img src="${image}"><img src="${file}"><svg><image href="${remote}/svg"/></svg><math><mtext><img src="${api}"></mtext></math>
       <iframe src="${api}"></iframe><object data="${remote}/object"></object><script src="${remote}/script"></script>
       <script>
@@ -688,12 +688,14 @@ test("HTML report: redact tokens before a guest exists and refuse cuts", async (
   const shown = new Shown();
   const token = `bat_${BOARD_TAIL}`;
   const split = `<b>${token.slice(0, 30)}</b><i>${token.slice(30)}</i>`;
+  const link = (name: string) => `<a href="/reports/${name}">Summary</a>`;
   const files = [token, `<input value="${token}">`, `<script>const value='${token}'</script>`,
     `<a href="/#token=${SECRET}">Link</a>`, `bat&#95;${BOARD_TAIL}`, split,
     `<template><svg><text>${token.slice(0, 30)}<tspan>${token.slice(30)}</tspan></text></svg></template>`,
     '<div><template shadowrootmode="open">Summary</template></div>',
     `<body><noscript>${split}</noscript>`,
     `<p>${token}</p><p>${split}</p>`,
+    link(`${token.slice(0, 28)}\t${token.slice(28)}`),
     "a".repeat(262144) + token];
   for (const [index, body] of files.entries()) {
     const name = index === 0 ? `${shown.seed(token)}.html` : `case${index}.html`;
@@ -701,6 +703,7 @@ test("HTML report: redact tokens before a guest exists and refuse cuts", async (
   }
   const notes = `<html>\n${token}\n${"line\n".repeat(54000)}${token}\nEnd of notes`;
   await upload(state, { item: `${board}#1`, name: "notes.txt", type: "text/plain" }, Buffer.from(notes));
+  await upload(state, { item: `${board}#1`, name: "links.html", type: "text/html" }, Buffer.from(`<!doctype html>${link("daily")}`));
   await shown.install(page);
   await authorize(page, state);
   await page.goto(`${boardUrl(state, board)}/i/1`);
@@ -737,6 +740,9 @@ test("HTML report: redact tokens before a guest exists and refuse cuts", async (
   expect((await text.textContent())?.includes(BOARD_TAIL)).toBe(false);
   await expect(page.getByTestId("report")).toHaveCount(0);
   expect(guests).toBe(0);
+  await page.getByTestId("attachment-open").filter({ hasText: "links.html" }).click();
+  await page.getByRole("button", { name: "Check for HTML" }).click();
+  await expect(page.frameLocator("iframe").frameLocator("iframe").getByRole("link")).toHaveText("Summary");
 });
 
 test("HTML report: plain text preview", async ({ page }) => {

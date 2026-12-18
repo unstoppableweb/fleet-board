@@ -1963,8 +1963,10 @@ Wait for the entity table. Scan source with `redactShown`. The fixed shell
 in `crates/board-http/src/attachment-viewer.html` uses `DOMParser` to read
 a complete document with scripts off, as in the guest. For a quirks-mode
 document, require the same tree in standards mode. Check the original tree.
-In the board, check bounded text and attribute
-groups separately and joined. Never insert the results into the board DOM.
+Resolve destinations against the shell URL. Check the URL and its first
+percent decoding. Permit HTTP, HTTPS and fragments for navigation.
+In the board, check bounded text, attribute and URL groups separately
+and joined. Never insert the results into the board DOM.
 Show Source only after both checks pass. Otherwise use a fixed notice.
 The shell checks up to 262,144 nodes and 262,144 attributes. This allows
 large tables within the file limit. For unsupported markup or a depth
