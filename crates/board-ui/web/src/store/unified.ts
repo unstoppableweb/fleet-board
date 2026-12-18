@@ -243,17 +243,6 @@ export function applyServerPage(
   if (first) column.through = null;
 }
 
-/** The included boards' statuses in `category` whose columns have more pages to load. */
-export function statusesWithMore(boards: readonly UnifiedBoard[], category: StatusCategory): Array<{ board: UnifiedBoard; status: Status }> {
-  const out: Array<{ board: UnifiedBoard; status: Status }> = [];
-  for (const board of boards) {
-    for (const status of board.store.statuses()) {
-      if (status.category === category && board.store.hasMore(status.id)) out.push({ board, status });
-    }
-  }
-  return out;
-}
-
 /** Builds a unified task row link with the search text redacted and the final link filtered through egress. */
 export function unifiedRowHref(slug: string, number: number, query: string, base?: string): string {
   return egressText(withQuery(unifiedItemHash(slug, number, base), egressText(query)));

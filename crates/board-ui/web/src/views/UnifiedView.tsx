@@ -43,7 +43,7 @@ import { keyLabel, QUICK_OPEN, registerShortcut, shortcutKey } from "../ui/short
 import { itemOpener, type Openable } from "./itemOpener";
 import { listAgents } from "../store/agents";
 import { BoardController } from "../store/controller";
-import { applyServerPage, CATEGORY_LABEL, categoryOf, categoryVisibleInArea, newServerColumn, resetServerColumn, serverHasMore, statusesWithMore, statusNote, targetStatus, unifiedColumn, unifiedRowHref, UNIFIED_CATEGORIES, type ServerColumn, type UnifiedBoard, type UnifiedEntry } from "../store/unified";
+import { applyServerPage, CATEGORY_LABEL, categoryOf, categoryVisibleInArea, newServerColumn, resetServerColumn, serverHasMore, statusNote, targetStatus, unifiedColumn, unifiedRowHref, UNIFIED_CATEGORIES, type ServerColumn, type UnifiedBoard, type UnifiedEntry } from "../store/unified";
 import { autoRetryDelay, PageQueue } from "../store/unifiedLoad";
 import { boardResource } from "./allBoards";
 import { MenuButton, type MenuItem } from "../ui/Menu";
@@ -582,25 +582,40 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
     }, undefined, { equals: false });
     const rowOrder = createMemo(() => ({ rows: catEntries().map((entry) => entry.id) }), undefined, { equals: false });
     const ids = (): readonly string[] => rowOrder().rows;
-    const total = (): number => {
-      let sum = 0;
-      for (const board of included()) {
-        board.view.board();
-        for (const status of board.store.statuses()) {
-          if (status.category !== category) continue;
-          board.view.column(status.id);
-          sum += board.store.total(status.id);
+    const stats = createMemo(() => {
+      let total = 0;
+      let loaded = 0;
+      const more: StatusPage[] = [];
+      const failed: StatusPage[] = [];
+      for (const entry of included()) {
+        entry.view.board();
+        for (const { id, category: group } of entry.store.statuses()) {
+          if (group !== category) continue;
+          entry.view.column(id);
+          total += entry.store.total(id);
+          if (serverOrder) continue;
+          loaded += entry.store.columnIds(id).length;
+          if (entry.store.hasMore(id)) more.push({ entry, id });
+          if (entry.store.pageError(id)) failed.push({ entry, id });
         }
       }
-      return sum;
+      return { total, loaded, more, failed };
+    });
+    const hasMore = (): boolean => {
+      const column = serverCol();
+      return column ? serverHasMore(column) : stats().more.length > 0;
     };
+    const count = () => props.mine ? `${ids().length}${hasMore() ? "+" : ""}` : stats().total;
     return {
       category,
       title: CATEGORY_LABEL[category],
       entries: catEntries,
       rowOrder,
       ids,
-      total,
+      stats,
+      hasMore,
+      count,
+      label: () => !props.mine && filtering() ? `${ids().length}/${count()}` : count(),
       server: serverCol,
     };
   });
@@ -611,14 +626,7 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
     category: cat.category,
     rowOrder: cat.rowOrder,
     get rows() { return cat.rowOrder().rows; },
-    get count() {
-      if (props.mine) {
-        const column = cat.server();
-        return `${cat.ids().length}${column && serverHasMore(column) ? "+" : ""}`;
-      }
-      const count = cat.total();
-      return filtering() ? `${cat.rowOrder().rows.length}/${count}` : count;
-    },
+    get count() { return cat.label(); },
   }));
   const entryOf = (task: string): Entry | undefined => {
     for (const entry of entries()) {
@@ -1108,7 +1116,6 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
                 <UnifiedColumn
                   model={model}
                   mine={props.mine}
-                  boards={included}
                   filtering={filtering}
                   dragging={dragging}
                   entryOf={entryOf}
@@ -1279,6 +1286,8 @@ function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.
   );
 }
 
+type StatusPage = { entry: Entry; id: string };
+
 /** One workflow category's shared data, counts and server paging across Unified Board and List. */
 interface UnifiedCategoryModel {
   category: Category;
@@ -1286,7 +1295,10 @@ interface UnifiedCategoryModel {
   entries: () => readonly UnifiedEntry[];
   rowOrder: () => { rows: readonly string[] };
   ids: () => readonly string[];
-  total: () => number;
+  stats: () => { total: number; loaded: number; more: StatusPage[]; failed: StatusPage[] };
+  hasMore: () => boolean;
+  count: () => number | string;
+  label: () => number | string;
   server: () => ServerColumn | null;
 }
 
@@ -1294,7 +1306,6 @@ interface UnifiedCategoryModel {
 function UnifiedColumn(props: {
   mine?: boolean;
   model: UnifiedCategoryModel;
-  boards: () => readonly Entry[];
   filtering: () => boolean;
   dragging: () => string | null;
   entryOf: (task: string) => Entry | undefined;
@@ -1305,47 +1316,15 @@ function UnifiedColumn(props: {
   const [top, setTop] = createSignal(0);
   const [height, setHeight] = createSignal(800);
   const entryById = createMemo(() => new Map(model.entries().map((entry) => [entry.id, entry.board as Entry])));
-  const loaded = (): number => {
-    let sum = 0;
-    for (const board of props.boards()) {
-      board.view.board();
-      for (const status of board.store.statuses()) {
-        if (status.category !== model.category) continue;
-        board.view.column(status.id);
-        sum += board.store.columnIds(status.id).length;
-      }
+  const { stats, count, hasMore } = model;
+  const pageFailed = () => model.server()?.failed ?? stats().failed.length > 0;
+  const pageLoading = () => model.server()?.loading ?? stats().more.some(({ entry, id }) => entry.store.isLoading(id));
+  const load = (retry: boolean): void => {
+    if (model.server()) return props.loadMore(retry);
+    for (const { entry, id } of retry ? stats().failed : stats().more) {
+      if (!entry.store.isLoading(id)) void entry.controller.loadMore(id, retry);
     }
-    return sum;
   };
-  const more = (): Array<{ board: UnifiedBoard; status: { id: string } }> => {
-    for (const board of props.boards()) {
-      board.view.board();
-      for (const status of board.store.statuses()) board.view.column(status.id);
-    }
-    return statusesWithMore(props.boards(), model.category);
-  };
-  const failedPages = (): Array<{ entry: Entry; status: string }> => {
-    const out: Array<{ entry: Entry; status: string }> = [];
-    for (const board of props.boards()) {
-      board.view.board();
-      for (const status of board.store.statuses()) {
-        if (status.category !== model.category) continue;
-        board.view.column(status.id);
-        if (board.store.pageError(status.id)) out.push({ entry: board, status: status.id });
-      }
-    }
-    return out;
-  };
-  const hasMore = (): boolean => {
-    const col = model.server();
-    return col === null ? more().length > 0 : serverHasMore(col);
-  };
-  const pageFailed = (): boolean => {
-    const col = model.server();
-    return col === null ? failedPages().length > 0 : col.failed;
-  };
-  const pageLoading = (): boolean => model.server()?.loading ?? more().some(({ board, status }) => board.store.isLoading(status.id));
-  const count = () => props.mine ? `${model.ids().length}${hasMore() ? "+" : ""}` : model.total();
   const [row, setRow] = createSignal(rowHeight());
   const range = createMemo(() => {
     const n = model.ids().length;
@@ -1378,16 +1357,9 @@ function UnifiedColumn(props: {
   createEffect(() => {
     const { end } = range();
     if (end + PREFETCH < model.ids().length) return;
-    if (props.mine && model.server()?.next !== null) return;
-    const col = model.server();
-    if (col !== null) {
-      if (serverHasMore(col) && !col.loading && !col.failed) props.loadMore(false);
-      return;
-    }
-    for (const { board, status } of more()) {
-      const entry = board as Entry;
-      if (!entry.store.isLoading(status.id)) void entry.controller.loadMore(status.id);
-    }
+    const column = model.server();
+    if (props.mine && column?.next !== null) return;
+    if (!column || (serverHasMore(column) && !column.loading && !column.failed)) load(false);
   });
   onMount(() => {
     if (!scroll) return;
@@ -1421,12 +1393,12 @@ function UnifiedColumn(props: {
         <StatusGlyph category={model.category} />
         <h2 class="column-name">{model.title}</h2>
         <span class="column-total" data-total={count()} data-shown={props.filtering() ? model.ids().length : undefined}>
-          {!props.mine && props.filtering() ? `${model.ids().length}/${model.total()}` : count()}
+          {model.label()}
         </span>
-        <Show when={!props.mine && model.server() === null && more().length > 0}>
+        <Show when={!props.mine && model.server() === null && hasMore()}>
           {/* An older daemon: each board pages its own statuses, so the order covers what is loaded so far. */}
           <span class="column-partial muted" data-testid="column-partial" title="More load as you scroll; they take their place in the order">
-            Ordered among {loaded()} loaded of {model.total()}
+            Ordered among {stats().loaded} loaded of {stats().total}
           </span>
         </Show>
       </header>
@@ -1441,10 +1413,7 @@ function UnifiedColumn(props: {
             <div class="column-more" style={{ transform: `translateY(${model.ids().length * row()}px)` }}>
               <Show when={pageFailed()} fallback={
                 <Show when={props.mine && !pageLoading()} fallback="Loading…">
-                  <Button variant="ghost" size="sm" onClick={() => {
-                    if (model.server()) props.loadMore(true);
-                    else for (const { board, status } of more()) void (board as Entry).controller.loadMore(status.id);
-                  }}>Load more</Button>
+                  <Button variant="ghost" size="sm" onClick={() => load(false)}>Load more</Button>
                 </Show>
               }>
                 <span class="column-error" role="alert" data-testid="page-error">
@@ -1454,11 +1423,7 @@ function UnifiedColumn(props: {
                     class="retry"
                     disabled={pageLoading()}
                     aria-disabled={pageLoading() ? true : undefined}
-                    onClick={() => {
-                      if (pageLoading()) return;
-                      if (model.server() !== null) props.loadMore(true);
-                      else for (const { entry, status } of failedPages()) void entry.controller.loadMore(status, true);
-                    }}
+                    onClick={() => { if (!pageLoading()) load(true); }}
                   >
                     {pageLoading() ? "Loading…" : "Retry"}
                   </button>
