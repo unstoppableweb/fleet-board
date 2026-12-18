@@ -46,7 +46,26 @@ impl AttachmentName {
             return Self("attachment".into());
         }
         fit_name(&mut parts);
-        Self(parts.join("/"))
+        for part in &mut parts {
+            if !crate::holds_token(part) {
+                continue;
+            }
+            if let Some(index) = part.rfind('_') {
+                part.replace_range(index..=index, "-");
+                if !crate::holds_token(part) {
+                    continue;
+                }
+            }
+            "attachment".clone_into(part);
+        }
+        let path = parts.join("/");
+        if path.len() > MAX_NAME_BYTES
+            || parts.iter().any(|part| crate::holds_token(part))
+            || crate::holds_token(&path)
+        {
+            return Self("attachment".into());
+        }
+        Self(path)
     }
 
     /// The sanitised name.
@@ -499,6 +518,57 @@ impl Attachment {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn assert_safe_rewrite(case: &str, raw: &str, flat_bytes: usize) {
+        let flat = AttachmentName::legacy_upload_name(raw);
+        assert_eq!(flat.as_str().len(), flat_bytes);
+        assert!(!crate::holds_token(raw));
+        assert!(!crate::holds_token(flat.as_str()));
+        let stored = AttachmentName::sanitize(raw);
+        assert_eq!(
+            [
+                crate::holds_token(stored.as_str()),
+                crate::holds_token(stored.file_name()),
+            ],
+            [false, false],
+            "{case} rewrite must keep the path and leaf token-free"
+        );
+        let expected_leaf = format!("bat-{}", "a".repeat(52));
+        assert!(stored.file_name() == expected_leaf);
+        assert!(AttachmentName::sanitize(stored.as_str()) == stored);
+        assert!(
+            stored
+                .as_str()
+                .parse::<AttachmentName>()
+                .is_ok_and(|name| name == stored)
+        );
+    }
+
+    #[test]
+    fn attachment_path_edge_preserves_token_safety() {
+        let raw = format!("{}/bat_{}", "x".repeat(198), "a".repeat(53));
+        assert_eq!(raw.len(), 256);
+        assert_safe_rewrite("255-byte edge", &raw, 255);
+        let folder = "x".repeat(196);
+        let encoded = format!("{folder}/bat%5F{}", "a".repeat(53));
+        assert!(!crate::holds_token(&encoded));
+        let safe = AttachmentName::sanitize(&encoded);
+        let expected = format!("{folder}/attachment");
+        assert!(safe.as_str() == expected);
+        assert!(AttachmentName::sanitize(safe.as_str()) == safe);
+    }
+
+    #[test]
+    fn attachment_segment_fold_preserves_token_safety() {
+        let raw = format!("{}bat/{}", "x/".repeat(7), "a".repeat(52));
+        assert_eq!(raw.len(), 70);
+        assert_safe_rewrite("ninth-segment fold", &raw, 62);
+        let extra = format!("{raw}.other_name");
+        assert!(!crate::holds_token(&extra));
+        let safe = AttachmentName::sanitize(&extra);
+        assert!(safe.as_str() == "x/x/x/x/x/x/x/attachment");
+        assert!(AttachmentName::sanitize(safe.as_str()) == safe);
+    }
 
     #[test]
     fn attachment_name_sanitization_is_a_stable_security_boundary() {

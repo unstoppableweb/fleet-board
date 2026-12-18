@@ -347,16 +347,7 @@ impl AttachmentService {
             .id()
             .ok_or_else(|| ApiError::unauthorized("an agent token is required to upload"))?;
         let declared_type = parse_declared_type(request.content_type.as_deref())?;
-        let stored = AttachmentName::sanitize(&request.name);
-        // The write-time token guard, before any store call
-        // or byte written: the name as sent and as it would be stored, the
-        // idempotency key (stored with the result) and the declared content
-        // type (stored when the bytes are text). Attachment contents are not
-        // scanned (ARCHITECTURE §9).
-        let refused = if board_core::holds_token(&request.name)
-            || board_core::holds_token(stored.as_str())
-            || board_core::holds_token(stored.file_name())
-        {
+        let refused = if board_core::holds_token(&request.name) {
             Some("attachment.name")
         } else if request
             .idempotency_key
@@ -376,6 +367,7 @@ impl AttachmentService {
         if let Some(field) = refused {
             return Err(crate::board::token_refused("attachment.add", field));
         }
+        let stored = AttachmentName::sanitize(&request.name);
         let item = self
             .store
             .resolve_item(&request.item)

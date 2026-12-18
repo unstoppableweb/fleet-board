@@ -871,10 +871,137 @@ async fn a_pin_lists_the_detached_directory() -> TestResult {
     Ok(())
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn keyed_upload_replays_a_flat_v1_result_across_the_upgrade() -> TestResult {
+async fn seed_flat_upload_digest(
+    home: &TempDir,
+    attachment: &Attachment,
+    flat: &str,
+) -> TestResult<board_core::Fingerprint> {
     use sha2::{Digest as _, Sha256};
 
+    let mut digest = Sha256::new();
+    digest.update(b"board.attachment.add.v1\0");
+    for field in [
+        attachment.item_id.to_string().as_str(),
+        "",
+        flat,
+        attachment.sha256.as_str(),
+    ] {
+        digest.update(u64::try_from(field.len())?.to_be_bytes());
+        digest.update(field.as_bytes());
+    }
+    digest.update([0]);
+    digest.update(1_u64.to_be_bytes());
+    let old = board_core::Fingerprint::from_bytes(digest.finalize().into());
+    rewrite_delete_ledger(
+        home,
+        "UPDATE idempotency SET fingerprint=? WHERE key='upgrade-upload'".into(),
+        Some(old.to_string()),
+    )
+    .await?;
+    Ok(old)
+}
+
+async fn assert_flat_upload_retry(case: &str, raw: &str, flat: &str) -> TestResult {
+    assert!(!board_core::holds_token(raw));
+    assert!(!board_core::holds_token(flat));
+    assert!(board_core::AttachmentName::legacy_upload_name(raw).as_str() == flat);
+    let temp = tempfile::tempdir()?;
+    let local = Arc::new(LocalBlobStore::open(temp.path().join("attachments")).await?);
+    let (home, board, actor, item) = Box::pin(setup(local)).await?;
+    let service = board.attachments().ok_or("attachments disabled")?;
+    let key = IdempotencyKey::parse("upgrade-upload")?;
+    let request = |name: &str| UploadRequest {
+        name: name.to_owned(),
+        content_type: None,
+        idempotency_key: Some(key.clone()),
+        ..upload_request(item, 1)
+    };
+    let first = service
+        .upload(request(flat), &actor, None, &mut Cursor::new(b"x"))
+        .await?;
+    assert!(first.attachment.name.as_str() == flat);
+    let old = seed_flat_upload_digest(&home, &first.attachment, flat).await?;
+    let saved = board
+        .store()
+        .lookup_idempotency(
+            actor.id().ok_or("upload actor")?,
+            &key,
+            "attachment.add",
+            &old,
+            Timestamp::now(),
+        )
+        .await?
+        .ok_or("missing live v1 row")?;
+    assert_eq!(saved.cursor, first.cursor);
+    let retry = service
+        .upload(request(raw), &actor, None, &mut Cursor::new(b"x"))
+        .await;
+    let refused = matches!(&retry,
+        Err(ApiError { code: ErrorCode::InvalidRequest, details: Some(details), .. })
+            if details["reason"] == "token_in_text" && details["field"] == "attachment.name"
+    );
+    assert!(
+        !refused,
+        "{case} retry must replay the flat upload, not token_in_text"
+    );
+    let replay = retry.map_err(|_| "unexpected replay error")?;
+    assert!(replay.replayed);
+    assert!(replay.attachment == first.attachment);
+    assert_eq!(replay.cursor, first.cursor);
+    assert!(
+        serde_json::to_value(&replay.attachment)?
+            .get("path")
+            .is_none()
+    );
+    assert_eq!(board.store().head().await?, first.cursor);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn keyed_upload_replays_at_the_path_edge() -> TestResult {
+    let folder = "x".repeat(198);
+    let leaf = format!("bat_{}", "a".repeat(53));
+    let raw = format!("{folder}/{leaf}");
+    let flat = format!("{folder}{leaf}");
+    assert_eq!((raw.len(), flat.len()), (256, 255));
+    assert_flat_upload_retry("255-byte edge", &raw, &flat).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn keyed_upload_replays_across_a_segment_fold() -> TestResult {
+    let leaf = "a".repeat(52);
+    let raw = format!("{}bat/{leaf}", "x/".repeat(7));
+    let flat = format!("{}bat{leaf}", "x".repeat(7));
+    assert_eq!((raw.len(), flat.len()), (70, 62));
+    assert_flat_upload_retry("ninth-segment fold", &raw, &flat).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn raw_attachment_token_is_refused_without_reading_the_body() -> TestResult {
+    let temp = tempfile::tempdir()?;
+    let local = Arc::new(LocalBlobStore::open(temp.path().join("attachments")).await?);
+    let (_home, board, actor, item) = Box::pin(setup(local)).await?;
+    let service = board.attachments().ok_or("attachments disabled")?;
+    let head = board.store().head().await?;
+    let request = UploadRequest {
+        name: format!("docs/bat_{}", "a".repeat(52)),
+        idempotency_key: Some(IdempotencyKey::parse("raw-name-control")?),
+        ..upload_request(item, 1)
+    };
+    assert!(board_core::holds_token(&request.name));
+    let mut body = Cursor::new(b"x");
+    let result = service.upload(request, &actor, None, &mut body).await;
+    assert!(matches!(result,
+        Err(ApiError { code: ErrorCode::InvalidRequest, details: Some(details), retryable: false, .. })
+            if details["reason"] == "token_in_text" && details["field"] == "attachment.name"
+    ));
+    assert_eq!(body.position(), 0);
+    assert_eq!(board.store().head().await?, head);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn keyed_upload_replays_a_flat_v1_result_across_the_upgrade() -> TestResult {
     let temp = tempfile::tempdir()?;
     let local = Arc::new(LocalBlobStore::open(temp.path().join("attachments")).await?);
     let (home, board, actor, item) = Box::pin(setup(local)).await?;
@@ -899,26 +1026,7 @@ async fn keyed_upload_replays_a_flat_v1_result_across_the_upgrade() -> TestResul
         "a new flat upload must not replay as a folder"
     );
 
-    let mut digest = Sha256::new();
-    digest.update(b"board.attachment.add.v1\0");
-    for field in [
-        item.to_string().as_str(),
-        "",
-        flat,
-        first.attachment.sha256.as_str(),
-    ] {
-        digest.update(u64::try_from(field.len())?.to_be_bytes());
-        digest.update(field.as_bytes());
-    }
-    digest.update([0]);
-    digest.update(1_u64.to_be_bytes());
-    let old = board_core::Fingerprint::from_bytes(digest.finalize().into());
-    rewrite_delete_ledger(
-        &home,
-        "UPDATE idempotency SET fingerprint=? WHERE key='upgrade-upload'".into(),
-        Some(old.to_string()),
-    )
-    .await?;
+    let old = seed_flat_upload_digest(&home, &first.attachment, flat).await?;
     let uploader = actor.id().ok_or("upload actor")?;
     let legacy = || {
         board
