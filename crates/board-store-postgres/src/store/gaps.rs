@@ -19,7 +19,7 @@ pub(super) const GAPS: StoreGaps = StoreGaps {
         "inbox.delivery", "delivery.recovery", "delivery.summary", "delivery.urgency",
         "delivery.lanes", "delivery.maybe_started", "delivery.status", "inbox.hook", "inbox",
         "inbox.stream", "inbox.more", "query", "query.due", "query.waiting_order", "stats",
-        "item.resolve_refs", "board.unified_column", "attachments",
+        "item.resolve_refs", "item.title_search", "board.unified_column", "attachments",
         "comment.threads", "comment.edit", "comment.delete", "comment.reactions", "wiki.write",
         "wiki.read",
     ],
@@ -91,7 +91,7 @@ mod tests {
             ],
             features: &[
                 "query", "query.due", "query.waiting_order", "stats", "item.resolve_refs",
-                "board.unified_column",
+                "item.title_search", "board.unified_column",
             ],
         },
         Group { // attachments and backup
@@ -170,6 +170,11 @@ mod tests {
 
     #[test]
     fn the_gap_lists_match_the_stubs_and_the_protocol() {
+        assert!(!GAPS.methods.contains(&"find_items"));
+        assert!(
+            GAPS.features.contains(&"item.title_search"),
+            "recipient filtering must not advertise standalone title search"
+        );
         let own = include_str!("store_impl.rs");
         let trait_src = include_str!("../../../board-store/src/lib.rs");
         let rpc = include_str!("../../../board-protocol/src/rpc.rs");
