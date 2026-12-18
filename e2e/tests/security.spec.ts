@@ -690,6 +690,7 @@ test("HTML report: redact tokens before a guest exists and refuse cuts", async (
   const shown = new Shown();
   const token = `bat_${BOARD_TAIL}`;
   const split = `<b>${token.slice(0, 30)}</b><i>${token.slice(30)}</i>`;
+  const around = (middle: string) => `${token.slice(0, 28)}${middle}${token.slice(28)}`;
   const link = (name: string) => `<a href="/reports/${name}">Summary</a>`;
   const files = [token, `<input value="${token}">`, `<script>const value='${token}'</script>`,
     `<a href="/#token=${SECRET}">Link</a>`, `bat&#95;${BOARD_TAIL}`, split,
@@ -697,9 +698,9 @@ test("HTML report: redact tokens before a guest exists and refuse cuts", async (
     '<div><template shadowrootmode="open">Summary</template></div>',
     `<body><noscript>${split}</noscript>`,
     `<p>${token}</p><p>${split}</p>`,
-    `${token.slice(0, 28)}<dialog>Notes.</dialog>${token.slice(28)}`,
-    link(`${token.slice(0, 28)}\t${token.slice(28)}`),
-    link(`daily%FF/ba\tt%255f${BOARD_TAIL}`),
+    around("<dialog>Notes.</dialog>"), around("<span popover>Notes.</span>"),
+    `<details>${around("<span hidden>Notes.</span>")}</details>`,
+    link(around("\t")), link(`daily%FF/ba\tt%255f${BOARD_TAIL}`),
     "a".repeat(262144) + token];
   for (const [index, body] of files.entries()) {
     const name = index === 0 ? `${shown.seed(token)}.html` : `case${index}.html`;

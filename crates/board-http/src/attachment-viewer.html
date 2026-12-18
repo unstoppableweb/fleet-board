@@ -1,19 +1,18 @@
 <!doctype html>
-<meta charset="utf-8">
 <title>Isolated report</title>
 <style>html,body,iframe{width:100%;height:100%;margin:0;border:0;display:block}body{overflow:hidden;background:white}</style>
 <body>
 <script>
 "use strict";
-const limit = 262144;
-let sourceOnly;
+let complex;
 function project(html) {
+  const limit = 262144;
   let chars = new Blob([html]).size, values = chars, space = 3 * limit, nodes = limit;
   if (chars > limit) throw limit;
   const parse = value => new DOMParser().parseFromString(value, "text/html");
   const parsed = parse(html);
-  const text = [], attrs = [], body = [], lines = [], urls = [], images = [];
-  function destination(value, raster) {
+  const text = [], attrs = [], body = [], lines = [], urls = [], open = [], images = [];
+  function link(value, raster) {
     const url = new URL(value, location).href;
     const decoded = url.replace(/%(?:[0-7][\da-f]|[cd][\da-f]%[89ab][\da-f]|e[\da-f](?:%[89ab][\da-f]){2}|f[\da-f](?:%[89ab][\da-f]){3})/gi, part => {
       try { return decodeURIComponent(part); } catch { return part; }
@@ -24,57 +23,57 @@ function project(html) {
     if (raster && /^data:image\/(png|gif|jpeg|webp);base64,[a-z\d+/]+=*$/i.test(url) && url.length <= limit) {
       try { images.push(Uint8Array.from(atob(url.split(",")[1]), char => char.charCodeAt(0))); return; } catch {}
     }
-    sourceOnly = true;
+    complex = true;
   }
   function style(value) {
-    if (/\\|(?:image-set|image|src|attr)\(/i.test(value)) sourceOnly = true;
+    if (/\\|(?:image-set|image|src|attr)\(/i.test(value)) complex = true;
     const rest = value.replace(/url\(\s*(?:"([^"]*)"|'([^']*)'|([^\s'"()]+))\s*\)/gi, (part, double, single, bare) => {
-      destination(double ?? single ?? bare, true);
+      link(double ?? single ?? bare, true);
       return "";
     });
-    if (/url\(|data:/i.test(rest.replace(/[\t\r\n]/g, ""))) sourceOnly = true;
+    if (/url\(|data:/i.test(rest.replace(/[\t\r\n]/g, ""))) complex = true;
   }
-  function visit(node, depth, visible) {
+  function visit(node, depth, visible, all = true) {
     if (--nodes < 0) throw limit;
-    if (depth > 128) sourceOnly = true;
+    if (depth > 128) complex = true;
     if (node instanceof Text) {
       if ((chars -= node.length) < 0) throw limit;
       text.push(node.data);
+      if (all) open.push(node.data);
       if (visible) { body.push(node.data); lines.push(node.data); }
     }
     const tag = node.localName;
     if (!tag) return;
     if (tag === "style") {
-      if (node.childElementCount) sourceOnly = true;
+      if (node.childElementCount) complex = true;
       else style(node.textContent);
     }
-    if (tag === "template" && (node.hasAttribute("shadowrootmode") || node.hasAttribute("shadowroot"))) throw "blocked";
-    if (node.hasAttribute("srcdoc") || /^(animate.*|set)$/i.test(tag) || (tag === "link" && /prefetch|preconnect|prerender/i.test(node.getAttribute("rel")))) sourceOnly = true;
+    if (node.matches("template[shadowrootmode],template[shadowroot]")) throw "blocked";
+    if (/^(animate.*|set)$/i.test(tag) || (tag === "link" && /prefetch|preconnect|prerender/i.test(node.getAttribute("rel")))) complex = true;
     for (const { localName: name, value } of node.attributes) {
       if (attrs.length >= limit || (values -= value.length) < 0) throw limit;
       attrs.push(value);
       if (/^(href|src|action|formaction|poster|background|cite|longdesc|usemap|manifest|codebase|lowsrc|dynsrc|profile|icon)$/i.test(name) || (name === "data" && tag === "object")) {
-        destination(value, /^(background:|poster:|src:(img|input)$|href:(image|feImage)$)/.test(name + ":" + tag));
+        link(value, /^(background:|poster:|src:(img|input)$|href:(image|feImage)$)/.test(name + ":" + tag));
       } else if (name === "style" || node instanceof SVGElement) style(value);
-      if (/^(ping|archive|attributionsrc)$/i.test(name)) value.split(/[\t\n\f\r ]+/).forEach(part => destination(part));
-      if (/^(srcset|imagesrcset)$/i.test(name)) sourceOnly = true;
-      if (name === "content" && tag === "meta" && /^refresh$/i.test(node.getAttribute("http-equiv"))) {
-        const at = value.search(/[;,]/);
-        let url = value.slice(at + 1).trim().replace(/^url\s*=/i, "").trim();
-        if (/^["']/.test(url) && url.endsWith(url[0])) url = url.slice(1, -1);
-        if (at > 0 && /^\d+$/.test(value.slice(0, at).trim()) && url && !/["']/.test(url)) destination(url);
-        else sourceOnly = true;
+      if (/^(ping|archive|attributionsrc)$/i.test(name)) value.split(/[\t\n\f\r ]+/).forEach(part => link(part));
+      if (/^(srcdoc|srcset|imagesrcset)$/i.test(name)) complex = true;
+      if (name === "content" && node.matches("meta[http-equiv=refresh i]")) {
+        const refresh = /^\s*\d+\s*[;,]\s*(?:url\s*=)?/i.exec(value);
+        let url = refresh && value.slice(refresh[0].length).trim();
+        if (url && /^["']/.test(url) && url.endsWith(url[0])) url = url.slice(1, -1);
+        if (url && !/["']/.test(url) && URL.canParse(url, location)) link(url);
+        else complex = true;
       }
     }
-    const shown = visible && !node.matches("[hidden],head,script,style,template,title,datalist,noembed,noframes,iframe,audio,video,dialog:not([open]),input[type=hidden]");
-    const block = shown && /^(br|p|div|li|tr|td|th|section|h[1-6])$/.test(tag);
-    if (block) {
-      if ((chars -= 2) < 0) throw limit;
-      lines.push("\n");
-    }
-    const summary = node.matches("details:not([open])") && node.querySelector(":scope>summary");
+    all &&= !node.matches("[hidden],head,script,style,template,title,datalist,noembed,noframes,iframe,audio,video,input[type=hidden]");
+    visible &&= all && !node.matches("dialog:not([open]),[popover]");
+    const block = visible && /^(br|p|div|li|tr|td|th|section|h[1-6])$/.test(tag);
+    if (block && (chars -= 2) < 0) throw limit;
+    if (block) lines.push("\n");
+    const summary = node.matches("details:not([open])") && [...node.children].find(child => child.matches("summary"));
     if (node instanceof HTMLTemplateElement) node = node.content;
-    for (const child of node.childNodes) visit(child, depth + 1, shown && (summary === false || child === summary));
+    for (const child of node.childNodes) visit(child, depth + 1, visible && (summary === false || child === summary), all);
     if (block) lines.push("\n");
   }
   function compare(left, right) {
@@ -86,9 +85,8 @@ function project(html) {
   }
   visit(parsed.documentElement, 0, true);
   if (parsed.compatMode !== "CSS1Compat") compare(parsed.documentElement, parse("<!doctype html>" + html).documentElement);
-  return [text, attrs, body, lines, urls, images];
+  return [text, attrs, body, lines, urls, open, images];
 }
-
 function start(event) {
   const { origin } = new URL(location);
   if (parent === self || event.source !== parent || event.origin !== origin || event.ports.length ||
@@ -113,7 +111,7 @@ function start(event) {
       return;
     }
     if (data !== "approved") return stop("failed");
-    if (sourceOnly) return stop("complex");
+    if (complex) return stop("complex");
     guest = document.createElement("iframe");
     guest.title = "Report content";
     guest.referrerPolicy = "no-referrer";

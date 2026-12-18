@@ -28,7 +28,7 @@ export async function readReport(blob: Blob, size: number, type: string) {
 }
 
 function projectionProblem(groups: unknown, size: number): ReportState | undefined {
-  if (!Array.isArray(groups) || groups.length !== 6) return "limit";
+  if (!Array.isArray(groups) || groups.length !== 7) return "limit";
   const images = groups.pop();
   for (const [index, parts] of groups.entries()) {
     let left = index === 4 ? 3 * TEXT_PREVIEW_MAX : size;
