@@ -1578,6 +1578,10 @@ The manifest is how clients gate optional behaviour, as in fleet-rs:
   `task.keys`, `task.parent`, `events.sse`, `presence`) marks a change in what an
   existing method or event *does*, where a missing field cannot be told
   apart from an older daemon;
+- a daemon lists only the methods and features its store serves: it leaves
+  out `Store::gaps()` (section 6) from `methods` and `features`, and a gated method
+  answers `unsupported` with `details.reason` `store_unsupported`. For a
+  store without attachments it also leaves out the three attachment limits;
 - `events` lists the event kinds this daemon may send;
 - `conflict_reasons` and `topics` (optional, added in orchestrator-gaps
   phase 04) list the `conflict` reasons and inbox notification topics this
@@ -3827,6 +3831,15 @@ connection) is `Unavailable`. The trait defaults of the operations a backend
 may leave out return `Unsupported`. An `Unsupported` answer means the store
 changed nothing: a trait default runs nothing, and a PostgreSQL `deferred()`
 runs inside the write transaction before the commit and rolls back.
+
+`Store::gaps()` returns a `StoreGaps { methods, features }` of wire names the
+store never serves (the default is none, and SQLite has none). The daemon reads
+it at start and leaves those names out of the manifest. `dispatch` answers a gated
+method with `unsupported` before any authorization, write scope or store call.
+The daemon does not start the delivery worker for a store whose gaps list
+`inbox.delivery`. The PostgreSQL store builds its lists from one table in
+`store/gaps.rs`, and a unit test ties the table to its stubs and to the
+protocol names.
 
 `board-store` defines `#[async_trait] pub trait Store: Send + Sync +
 'static`, used as `Arc<dyn Store>`. It is **command-shaped**: one method per

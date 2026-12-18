@@ -1020,10 +1020,27 @@ fn hosted_read_unsupported() -> StoreError {
     StoreError::Unsupported("scoped reads")
 }
 
+/// What a store never serves, in wire names. The daemon leaves these methods
+/// and features out of its manifest and answers a gated method with
+/// `unsupported`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StoreGaps {
+    /// Wire method names (`METHOD_NAMES`) the store never serves.
+    pub methods: &'static [&'static str],
+    /// Manifest feature names the store never serves.
+    pub features: &'static [&'static str],
+}
+
 /// A backend-neutral storage interface. Every successful mutation commits
 /// its state change and corresponding events atomically.
 #[async_trait]
 pub trait Store: Send + Sync + std::fmt::Debug + 'static {
+    /// The wire methods and manifest features this store never serves. The
+    /// default is no gaps.
+    fn gaps(&self) -> StoreGaps {
+        StoreGaps::default()
+    }
+
     /// Whether automatic enrollment requires a board or local administrator.
     fn admin_grants_only(&self) -> bool {
         false

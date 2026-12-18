@@ -40,7 +40,7 @@ use board_protocol::{
 };
 use board_store::{
     AgentListQuery, DeliveryReader, EventFilter, Idempotency, LedgerRow, MemberListQuery, Store,
-    StoreError, StoredResult, WriteCtx, Written,
+    StoreError, StoreGaps, StoredResult, WriteCtx, Written,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -75,6 +75,8 @@ pub struct DaemonMeta {
 #[derive(Debug, Clone)]
 pub struct Board {
     store: Arc<dyn Store>,
+    /// The methods and features the store never serves (`Store::gaps`).
+    pub(crate) gaps: StoreGaps,
     meta: DaemonMeta,
     hub: Arc<EventHub>,
     presence: PresenceRegistry,
@@ -432,6 +434,7 @@ impl Board {
         let hub = Arc::new(EventHub::new(Arc::clone(&store)));
         let (shutdown, _) = tokio::sync::watch::channel(false);
         Self {
+            gaps: store.gaps(),
             store,
             meta,
             hub,
@@ -984,6 +987,19 @@ impl Board {
             manifest.methods.retain(|name| name != "resolve_items");
         }
         manifest
+            .methods
+            .retain(|name| !self.gaps.methods.contains(&name.as_str()));
+        manifest
+            .features
+            .retain(|name| !self.gaps.features.contains(&name.as_str()));
+        if self.gaps.features.contains(&feature::ATTACHMENTS)
+            && let Some(limits) = &mut manifest.limits
+        {
+            limits.attachment_max_bytes = None;
+            limits.attachment_board_quota_bytes = None;
+            limits.attachment_total_bytes = None;
+        }
+        manifest
     }
 
     /// Authenticates a bearer credential; digest resolution uses a unique index.
@@ -1498,6 +1514,9 @@ impl Board {
             .hosted_read_member(actor)
             .filter(|_| request.body.mutates());
         let method = request.body.name();
+        if self.gaps.methods.contains(&method) {
+            return Err(ApiError::store_unsupported(gap_label(method)));
+        }
         let target = member.map(|_| hosted_write_target(&request.body));
         let dispatch =
             Box::pin(self.dispatch_checked(request, actor, surface, client_session, again));
@@ -6060,6 +6079,30 @@ fn map_read_error(member: Option<AgentId>, error: StoreError, what: &'static str
         map_hosted_read_error(error, what)
     } else {
         map_store_error(error)
+    }
+}
+
+/// The public name of the operation group a gap method belongs to.
+fn gap_label(method: &str) -> &'static str {
+    match method {
+        "delete_item" => "item deletion",
+        "delete_board" => "board deletion",
+        "test_delivery" | "delivery_report" => "message delivery",
+        "inbox_hook" | "ack_inbox_hook" => "inbox hooks",
+        "send_message" | "list_inbox" | "read_messages" | "mark_read" | "inbox_counts"
+        | "inbox_after" => "inbox",
+        "repoint_fleet_channel" => "fleet repoint",
+        "resolve_items" => "item reference resolution",
+        "find_items" | "query_items" | "get_unified_column" | "parse_filter" => "item queries",
+        "facet_counts" => "item facets",
+        "stats" => "stats",
+        "list_attachments" | "get_attachment" | "delete_attachment" => "attachments",
+        "backup" => "backups",
+        "list_thread" | "resolve_thread" | "reopen_thread" => "comment threads",
+        "edit_comment" | "list_comment_revisions" => "comment edits",
+        "delete_comment" | "purge_comment_revisions" => "comment deletes",
+        "react" | "unreact" | "list_reactions" => "reactions",
+        _ => "this operation",
     }
 }
 
