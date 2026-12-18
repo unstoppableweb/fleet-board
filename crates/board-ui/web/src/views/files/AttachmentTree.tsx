@@ -5,7 +5,6 @@ import { ChevronRightIcon } from "../../ui/icons";
 import { SearchField } from "../../ui/SearchField";
 import type { AttachmentsEnv } from "../Attachments";
 import { attachmentGroups, attachmentIndex, attachmentSearchLimit } from "../attachmentTree";
-import { attachmentName } from "../attachmentName";
 import "../../styles/attachment-tree.css";
 
 interface TreeProps {
@@ -146,7 +145,7 @@ export default function AttachmentTree(props: TreeProps): JSX.Element {
             if (query()) setCollapsed(paths);
             else setManual(paths);
           }}>
-            <ChevronRightIcon />{attachmentName(redactText(node).split("/").at(-1) ?? "")}
+            <ChevronRightIcon />{redactText(node).split("/").at(-1)}
           </button>
           <Show when={expanded()}><ul class="attachments" role="group">{branch(node)}</ul></Show>
         </li>
