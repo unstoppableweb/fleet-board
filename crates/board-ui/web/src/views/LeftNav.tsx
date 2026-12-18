@@ -1,12 +1,12 @@
-import { createEffect, createMemo, createResource, createSignal, For, on, onCleanup, Show, type JSX, type Signal } from "solid-js";
-import { isApiError, type ApiClient } from "../api/client";
+import { createEffect, createMemo, createSignal, For, on, onCleanup, Show, type JSX, type Signal } from "solid-js";
+import type { ApiClient } from "../api/client";
 import { allowsBoardSelfJoin } from "../features";
 import { boardHash, parseRouteKey, settingsHash } from "../route";
 import { redactText } from "../safeLinks";
 import { readPreference, writePreference } from "../settings";
 import { Button } from "../ui/Button";
 import { ChevronDownIcon } from "../ui/icons";
-import { allBoards } from "./allBoards";
+import { boardResource } from "./allBoards";
 import { Divider } from "./Divider";
 import { FindPr } from "./FindPr";
 import { SettingsMenu, SignedOut } from "./NavAccount";
@@ -31,18 +31,11 @@ export default function LeftNav(props: {
     ? new Set(saved.expandedIds.slice(0, 10000).filter((id): id is string => typeof id === "string")) : undefined);
   const route = createMemo(() => props.view?.includes(" ") ? parseRouteKey(props.view) : null);
   const client = props.client;
-  const [boards, { refetch }] = createResource(open, async () => {
-    try {
-      const list = await allBoards(client);
-      return new Map(list.map((board) => [board.id, board]));
-    } catch (error) {
-      if (isApiError(error) && error.code === "unauthorized") props.onUnauthorized();
-      throw error;
-    }
-  });
+  const [boards, { refetch }] = boardResource(props, open);
   const list = () => boards.error ? undefined : boards();
-  const ids = createMemo(() => Array.from(list()?.keys() ?? []));
-  const current = createMemo(() => ids().find((id) => id === route()?.slug || list()?.get(id)?.slug === route()?.slug));
+  const byId = createMemo(() => new Map(list()?.map((board) => [board.id, board])));
+  const ids = createMemo(() => [...byId().keys()]);
+  const current = createMemo(() => list()?.find((board) => board.id === route()?.slug || board.slug === route()?.slug)?.id);
   const active = (id: string) => expanded()?.has(id) ?? current() === id;
   const reload = (): void => { if (open() && !boards.loading) void refetch(); };
   let refresh: ReturnType<typeof setTimeout>;
@@ -81,8 +74,8 @@ export default function LeftNav(props: {
   const kind = () => props.settings ? "settings" : route()?.kind;
   return (
     <>
-      <Show when={hasPullRequests(props.client.manifest)}>
-        <FindPr rpc={props.client.rpc} onUnauthorized={props.onUnauthorized} />
+      <Show when={hasPullRequests(client.manifest)}>
+        <FindPr rpc={client.rpc} onUnauthorized={props.onUnauthorized} />
       </Show>
       <h2 class="nav-heading">
         <button type="button" class="nav-row" aria-controls="nav-boards" aria-expanded={open()} data-current={!open() && route() ? "" : undefined}
@@ -92,9 +85,9 @@ export default function LeftNav(props: {
         <Show when={!boards.error} fallback={<p>Could not load boards. <Button variant="link" onClick={reload}>Retry</Button></p>}>
           <Show when={list()} fallback={<p class="muted">Loading boards…</p>}>
             <ul>
-              <For each={ids()} fallback={<li class="muted">{allowsBoardSelfJoin(props.client.manifest?.features) ? "No boards yet." : "No readable boards."} <a href="#/">Board list</a></li>}>
+              <For each={ids()} fallback={<li class="muted">{allowsBoardSelfJoin(client.manifest?.features) ? "No boards yet." : "No readable boards."} <a href="#/">Board list</a></li>}>
                 {(id) => {
-                  const board = () => list()?.get(id);
+                  const board = () => byId().get(id);
                   const slug = () => board()?.slug ?? "";
                   const name = () => redactText(board()?.name || slug());
                   const label = () => redactText(`${name()} (${slug()})`);

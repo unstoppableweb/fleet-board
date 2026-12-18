@@ -1,4 +1,5 @@
-import type { ApiClient } from "../api/client";
+import { createResource } from "solid-js";
+import { isApiError, type ApiClient } from "../api/client";
 import type { BoardSummary } from "../api/types";
 
 const pending = new WeakMap<object, Promise<BoardSummary[]>>();
@@ -10,6 +11,17 @@ export function allBoards(client: Pick<ApiClient, "rpc">, signal?: AbortSignal):
   const request = list(client).finally(() => pending.delete(client));
   pending.set(client, request);
   return request;
+}
+
+export function boardResource(props: { client: ApiClient; onUnauthorized: () => void }, enabled = () => true) {
+  return createResource(enabled, async () => {
+    try {
+      return await allBoards(props.client);
+    } catch (error) {
+      if (isApiError(error) && error.code === "unauthorized") props.onUnauthorized();
+      throw error;
+    }
+  });
 }
 
 const MAX_PAGES = 20;

@@ -45,7 +45,7 @@ import { listAgents } from "../store/agents";
 import { BoardController } from "../store/controller";
 import { applyServerPage, CATEGORY_LABEL, categoryOf, categoryVisibleInArea, newServerColumn, resetServerColumn, serverHasMore, statusesWithMore, statusNote, targetStatus, unifiedColumn, unifiedRowHref, UNIFIED_CATEGORIES, type ServerColumn, type UnifiedBoard, type UnifiedEntry } from "../store/unified";
 import { autoRetryDelay, PageQueue } from "../store/unifiedLoad";
-import { allBoards } from "./allBoards";
+import { boardResource } from "./allBoards";
 import { MenuButton, type MenuItem } from "../ui/Menu";
 import { priorityName } from "../ui/Glyph";
 import { StatusGlyph } from "../ui/StatusGlyph";
@@ -129,23 +129,6 @@ export function watchBoardAlias(
     });
   });
 }
-function readBoardFilter(key: string): string[] {
-  try {
-    const raw = localStorage.getItem(key);
-    const parsed: unknown = raw === null ? [] : JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed.filter((id): id is string => typeof id === "string") : [];
-  } catch {
-    return [];
-  }
-}
-
-function writeBoardFilter(key: string, ids: readonly string[]): void {
-  try {
-    localStorage.setItem(key, JSON.stringify(ids));
-  } catch {
-    // Storage may be unavailable (private mode): the filter is then not remembered.
-  }
-}
 
 export interface UnifiedViewProps {
   mine?: boolean;
@@ -163,32 +146,11 @@ export interface UnifiedViewProps {
 
 /** Loads the board list, then shows the view over it. */
 export function UnifiedView(props: UnifiedViewProps): JSX.Element {
-  const [boards] = createResource(async () => {
-    try {
-      return await allBoards(props.client);
-    } catch (e) {
-      if (isApiError(e) && e.code === "unauthorized") props.onUnauthorized();
-      throw e;
-    }
-  });
+  const [boards] = boardResource(props);
   return (
     <Show when={!boards.error} fallback={<p class="notice error">Could not load boards.</p>}>
       <Show when={boards()} keyed fallback={<p class="muted unified-loading">Loading…</p>}>
-        {/* Props passed one by one: a spread would pull Solid's mergeProps into the entry. */}
-        {(list) => (
-          <Unified
-            mine={props.mine}
-            client={props.client}
-            identity={props.identity}
-            item={props.item}
-            replaceItem={props.replaceItem}
-            inbox={props.inbox}
-            presence={props.presence}
-            waiting={props.waiting}
-            onUnauthorized={props.onUnauthorized}
-            boards={list}
-          />
-        )}
+        {(list) => Unified(props, list)}
       </Show>
     </Show>
   );
@@ -203,7 +165,7 @@ interface Entry extends UnifiedBoard {
   ctx: BoardCtx;
 }
 
-function Unified(props: UnifiedViewProps & { boards: readonly BoardSummary[] }): JSX.Element {
+function Unified(props: UnifiedViewProps, boards: readonly BoardSummary[]): JSX.Element {
   const scope = props.mine ? "mine" : "unified";
   const base = props.mine ? "#/mine" : UNIFIED_HASH;
   const viewKey = `board.view.${scope}`;
@@ -243,7 +205,8 @@ function Unified(props: UnifiedViewProps & { boards: readonly BoardSummary[] }):
   const picker = propertyPicker(notify, () => props.onUnauthorized(), (category) => categoryByName.get(category as Category)?.ids() ?? []);
 
   // Filters: the Board filter (remembered), then the board view's label, PR and stale filters.
-  const [chosen, setChosen] = createSignal<readonly string[]>(readBoardFilter(boardKey));
+  const saved = readPreference(boardKey);
+  const [chosen, setChosen] = createSignal<readonly string[]>(Array.isArray(saved) ? saved.filter((id) => typeof id === "string") : []);
   const [status, setStatus] = createSignal("");
   const [priority, setPriority] = createSignal("");
   const [labelName, setLabelName] = createSignal("");
@@ -369,7 +332,7 @@ function Unified(props: UnifiedViewProps & { boards: readonly BoardSummary[] }):
     else next.delete(id);
     const ids = entries().map((entry) => entry.id).filter((entryId) => next.has(entryId));
     setChosen(ids);
-    writeBoardFilter(boardKey, ids);
+    writePreference(boardKey, ids);
   };
 
   // Every label name on the included boards, for the label filter (labels are per board).
@@ -1007,7 +970,7 @@ function Unified(props: UnifiedViewProps & { boards: readonly BoardSummary[] }):
     return current === null ? undefined : `${current.entry.id} ${current.number} ${panelMount()}`;
   };
 
-  addBoards(props.boards);
+  addBoards(boards);
   stream.queueRestart();
   return (
     <div class="app">
@@ -1058,7 +1021,7 @@ function Unified(props: UnifiedViewProps & { boards: readonly BoardSummary[] }):
           toggle={toggleBoard}
           clear={() => {
             setChosen([]);
-            writeBoardFilter(boardKey, []);
+            writePreference(boardKey, []);
           }}
         />
         <Show when={props.mine}>
