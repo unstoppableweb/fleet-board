@@ -7,14 +7,16 @@ UTF8 database.
 **PostgreSQL mode is an internal milestone.** A boardd detects the loss
 of its workspace lock in about 14 seconds at most (an estimate: see "The
 workspace lock"). The fence is set after the detection, and boardd stops
-without a drain of the queued writes. A new write, the start of a job,
-each retry and each COMMIT check the fence. A COMMIT
-already sent can land, even after another boardd takes the lock. The
-writer is not fenced beyond this. The writer fence task tracks the
-fence through COMMIT. One gap is open in the lock-loss gaps task: no
-test at daemon level shows the exit when the lock ends during the
-start. Use the PostgreSQL store for internal testing only: the task
-blocks any other use.
+without a drain of the queued writes. A COMMIT already sent can land,
+even after another boardd takes the lock. The writer is not fenced
+beyond this. Open gaps are tracked in the lock-loss gaps task: one
+state of the loss that every decision point reads (a loss between a
+check and the action it guards can pass), discovery published after a
+loss, a write that waits for room in the queue when the fence is set,
+the exit watchdog armed from the lock thread with no runtime, and a
+test of a loss during the start. The writer fence task tracks the fence
+through COMMIT. Use the PostgreSQL store for internal testing only: the
+tasks block any other use.
 
 ## Two roles
 
@@ -213,31 +215,28 @@ exits 3. The lock does not replace the offline upgrade.
   one started, not after it ended. The parts are: up to 5 seconds to
   the first check, 5 seconds to the start of the second, a server
   timeout of 3 seconds for the second, and up to 1 second of
-  scheduling. Then the session thread of the lock arms the exit
-  watchdog, with no help from the runtime. boardd logs
-  `daemon.workspace_lock_lost`, fences the store, arms the watchdog
-  again (a second arm does nothing) and stops as for SIGTERM, but the
+  scheduling. Then
+  boardd logs `daemon.workspace_lock_lost`, fences the
+  store, arms the exit watchdog and stops as for SIGTERM, but the
   fenced store runs no queued write. It prints `the workspace lock was
   lost; stopped` and exits with code 1. A supervisor starts it again.
   The watchdog ends the process with `_exit` (no exit handler, no
   flush) 10 seconds after the arm, which is after the detection. It is
   the one `unsafe` call of the workspace. A start that fails after the
-  lock is taken arms it too. The loss is handled from the moment the
-  lock exists, also during the start: a start whose lock ends before
-  the store opens exits with code 1 and the same text, and the
-  discovery file `run/daemon.json` is not written. A check of the
-  flag right before the write, and one right after it, keep the file
-  from a daemon whose lock ended. No test at daemon level shows this
-  yet (see the open gap above).
+  lock is taken arms it too. The monitor of the lock handles the loss
+  from the moment the lock exists, also during the start. The arm runs
+  on a Tokio task, and the discovery file is checked before it is
+  written: both are open gaps (see the top of this file).
 - **Not a fence through COMMIT:** the store writer uses a separate
   session. After the fence, every write path (the ordinary write and the
-  telemetry write) checks it when the write is submitted, when the job
-  starts (also after a reconnect), before each retry and before it
-  sends COMMIT, and a queued job gets an error in that call. A fence
-  set while the store closes works the same. A transaction that did
-  not send COMMIT rolls back. A write that passed the check, and a
-  COMMIT already sent, can apply, also after another boardd took the
-  lock.
+  telemetry write) checks it in one place at the start of each attempt
+  (also after a reconnect and before each retry) and before it sends
+  COMMIT, and a queued job gets an error in that call. Each check reads
+  the flag at one moment: a loss between a check and the action that it
+  guards can pass. A fence set while the store closes works the same.
+  A transaction that did not send COMMIT rolls back. A write that
+  passed the check, and a COMMIT already sent, can apply, also after
+  another boardd took the lock.
   Enforcement through COMMIT (the writer holds the lock on its own
   session, or checks it in the transaction) is a separate task.
   `boardd migrate` keeps its lock watched. It checks the lock before it

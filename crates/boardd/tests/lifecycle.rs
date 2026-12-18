@@ -2160,12 +2160,39 @@ fn boardd_exits_1_when_the_server_ends_its_lock_session() -> TestResult {
         "BEGIN; LOCK TABLE ONLY {}.meta IN ACCESS EXCLUSIVE MODE",
         workspace.schema
     ))?;
+    let blocker_pid: i32 = blocker.query_one("SELECT pg_backend_pid()", &[])?.get(0);
     let late = runtime.block_on(async {
         let sends = ["late-1", "late-2"].map(|name| {
             let (socket, body) = (info.socket.clone(), register(name));
             tokio::spawn(async move { rpc(&socket, body).await.map_err(|error| error.to_string()) })
         });
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        // The writer is blocked on `meta` when the server shows a
+        // backend that waits for the lock of the test. The queue entry
+        // of the second write is not visible from here.
+        let (seen, wait) = std::sync::mpsc::channel();
+        let url = server.clone();
+        std::thread::spawn(move || {
+            let found = (|| -> Result<bool, postgres::Error> {
+                let mut client = postgres::Client::connect(&url, postgres::NoTls)?;
+                let probe = "SELECT EXISTS(SELECT 1 FROM pg_stat_activity \
+                             WHERE $1 = ANY(pg_blocking_pids(pid)))";
+                for _ in 0..160 {
+                    if client.query_one(probe, &[&blocker_pid])?.get::<_, bool>(0) {
+                        return Ok(true);
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                Ok(false)
+            })();
+            let _ = seen.send(found.unwrap_or(false));
+        });
+        let blocked = loop {
+            if let Ok(found) = wait.try_recv() {
+                break found;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        };
+        assert!(blocked, "the writer did not wait on the table lock");
         assert!(sends.iter().all(|send| !send.is_finished()), "a write ran");
         TestResult::Ok(sends)
     })?;

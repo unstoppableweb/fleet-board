@@ -519,12 +519,13 @@ impl KeptLock {
             // The value is true, or the sender is gone (a panic): both
             // mean that the lock is gone.
             let _ = watch.wait_for(|ended| *ended).await;
-            tracing::error!("daemon.workspace_lock_lost: the workspace lock was lost; stopping");
             flag.store(true, std::sync::atomic::Ordering::SeqCst);
             if let Some(fence) = slot.get() {
                 fence.store(true, std::sync::atomic::Ordering::SeqCst);
             }
             arm_exit_failsafe();
+            // The line comes after the fence: it says the store is fenced.
+            tracing::error!("daemon.workspace_lock_lost: the workspace lock was lost; stopping");
             let _ = stopped.send(true);
         });
         Self {
@@ -825,23 +826,14 @@ async fn run_owned(
     } else {
         let _ = startup_signals.await;
     }
-    // Serialize discovery off the runtime, retaining the run-dir owner here.
-    // A lock that ends during the start stops the start. The closure
-    // reads the flag right before and right after the write: no
-    // discovery file stays for a daemon whose lock ended.
-    let publish_owner = Arc::clone(owner);
-    let info_for_publish = info.clone();
-    let gone = lock.as_ref().map(|lock| Arc::clone(&lock.gone));
-    let published = tokio::task::spawn_blocking(move || {
-        publish_owner.publish_unless(&info_for_publish, || {
-            gone.as_ref()
-                .is_some_and(|gone| gone.load(std::sync::atomic::Ordering::SeqCst))
-        })
-    })
-    .await??;
-    if !published {
+    // A lock that ended during the start stops the start: no discovery.
+    if lock.as_ref().is_some_and(KeptLock::gone) {
         return Err(lock_gone_error());
     }
+    // Serialize discovery off the runtime, retaining the run-dir owner here.
+    let publish_owner = Arc::clone(owner);
+    let info_for_publish = info.clone();
+    tokio::task::spawn_blocking(move || publish_owner.publish(&info_for_publish)).await??;
     startup.ready();
     tracing::info!(pid = info.pid, socket = %info.socket.display(), http_url = ?info.http_url, "daemon.ready");
     let collector = board.start_attachment_collector();

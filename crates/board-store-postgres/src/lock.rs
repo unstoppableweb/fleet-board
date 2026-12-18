@@ -49,11 +49,6 @@ const FAILURES: u32 = 2;
 /// text each time; a test can make some checks fail.
 pub(crate) type Probe = Arc<dyn Fn(u32) -> String + Send + Sync>;
 
-/// A call that the session thread makes at the end of the lock, before
-/// it closes the session. It runs on that thread: it must be short and
-/// must not wait for a runtime.
-pub(crate) type OnEnd = Arc<dyn Fn() + Send + Sync>;
-
 /// The time that boardd gives itself to stop after it sees the end of
 /// the lock, or after a PostgreSQL start fails. Then it exits with
 /// code 1.
@@ -161,15 +156,14 @@ impl fmt::Debug for WorkspaceLock {
 
 impl WorkspaceLock {
     /// Takes the lock of `schema` on a new session of `config`, and
-    /// checks it every `tick`. `on_end` runs on the session thread when
-    /// a check ends the lock. Blocks, for at most the connect budget of
-    /// the config.
+    /// checks it every `tick`. Blocks, for at most the connect budget
+    /// of the config.
     pub(crate) fn take(
         config: &postgres::Config,
         connector: &Connector,
         schema: &str,
         tick: Duration,
-        (probe, on_end): (Option<Probe>, Option<OnEnd>),
+        probe: Option<Probe>,
     ) -> Result<Self, LockError> {
         if !valid_schema_name(schema) {
             return Err(LockError::InvalidSchemaName);
@@ -219,7 +213,7 @@ impl WorkspaceLock {
         let probe = probe.unwrap_or_else(|| Arc::new(move |_| sql.clone()));
         thread::Builder::new()
             .name("board-postgres-lock".into())
-            .spawn(move || run_session(client, &wait, (key, probe), (tick, on_end), &sender, done))
+            .spawn(move || run_session(client, &wait, (key, probe), tick, &sender, done))
             .map_err(|_| LockError::Database)?;
         Ok(Self { stop, closed, gone })
     }
@@ -263,17 +257,11 @@ fn run_session(
     client: PgClient,
     wait: &mpsc::Receiver<()>,
     (key, probe): (i64, Probe),
-    (tick, on_end): (Duration, Option<OnEnd>),
+    tick: Duration,
     gone: &watch::Sender<bool>,
     done: oneshot::Sender<bool>,
 ) {
-    let _ = done.send(watch_session(
-        client,
-        wait,
-        (key, &probe),
-        (tick, on_end.as_deref()),
-        gone,
-    ));
+    let _ = done.send(watch_session(client, wait, (key, &probe), tick, gone));
 }
 
 /// The count of failed checks in a row after one check, or `None` when
@@ -303,7 +291,7 @@ fn watch_session(
     mut client: PgClient,
     wait: &mpsc::Receiver<()>,
     (key, probe): (i64, &Probe),
-    (tick, on_end): (Duration, Option<&(dyn Fn() + Send + Sync)>),
+    tick: Duration,
     gone: &watch::Sender<bool>,
 ) -> bool {
     let mut failures = 0;
@@ -323,9 +311,6 @@ fn watch_session(
         client.ready();
         let Some(count) = verdict(rows, client.is_closed(), failures) else {
             gone.send_replace(true);
-            if let Some(on_end) = on_end {
-                on_end();
-            }
             client.abort();
             return true;
         };

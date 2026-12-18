@@ -453,7 +453,6 @@ impl PgStore {
             })
         });
         let (reply, receive) = oneshot::channel();
-        db::unfenced(&self.fence)?;
         self.sender
             .as_ref()
             .ok_or_else(|| StoreError::Unavailable("writer closed".into()))?
