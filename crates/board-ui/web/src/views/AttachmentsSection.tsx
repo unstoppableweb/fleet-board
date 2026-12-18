@@ -20,9 +20,10 @@ import { lazyPanel } from "./lazy";
 
 const AttachmentTree = lazyPanel(() => import("./files/AttachmentTree").then(module => module.default), "the attachment list");
 
+type SectionProps = { env: AttachmentsEnv; frozen: () => boolean };
+
 /** One attachment in the section: name (download), size, type, uploader, time; preview and remove. */
-function AttachmentRow(p: { env: AttachmentsEnv; attachment: Attachment; frozen: () => boolean; removing: Accessor<string | null>; remove: (a: Attachment) => void }): JSX.Element {
-  const a = p.attachment;
+function attachmentRow(p: SectionProps, a: Attachment, removing: Accessor<string | null>, remove: (file: Attachment) => void): JSX.Element {
   const [fetching, setFetching] = createSignal(false);
   const removable = (): boolean => {
     p.env.track();
@@ -47,8 +48,8 @@ function AttachmentRow(p: { env: AttachmentsEnv; attachment: Attachment; frozen:
             class="chip-x"
             aria-label={redactText(`Remove ${a.name}`)}
             data-testid="attachment-remove"
-            disabled={p.frozen() || p.removing() === a.id}
-            onClick={() => p.remove(a)}
+            disabled={p.frozen() || removing() === a.id}
+            onClick={() => remove(a)}
           >
             <CloseIcon />
           </button>
@@ -67,7 +68,7 @@ function AttachmentRow(p: { env: AttachmentsEnv; attachment: Attachment; frozen:
 }
 
 /** The panel's Attachments section: every attachment of the item and its comments, upload by picker or drop. */
-export default function AttachmentsSection(p: { env: AttachmentsEnv; frozen: () => boolean }): JSX.Element {
+export default function AttachmentsSection(p: SectionProps): JSX.Element {
   const { controller, track } = p.env;
   const { attachments } = controller.store;
   const [uploading, setUploading] = createSignal(false);
@@ -76,7 +77,7 @@ export default function AttachmentsSection(p: { env: AttachmentsEnv; frozen: () 
   let input: HTMLInputElement | undefined;
   let lost: string | undefined;
   const row = (file: Attachment) => {
-    const node = <AttachmentRow env={p.env} attachment={file} frozen={p.frozen} removing={removing} remove={remove} /> as HTMLElement;
+    const node = attachmentRow(p, file, removing, remove) as HTMLElement;
     onCleanup(() => {
       if (node.parentElement?.contains(document.activeElement)) lost = file.id;
     });

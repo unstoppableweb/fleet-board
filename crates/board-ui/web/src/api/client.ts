@@ -330,9 +330,8 @@ export class ApiClient {
    * a byte is sent, with the daemon's own `too_large` shape.
    */
   async uploadAttachment(meta: UploadMeta, file: Blob, signal?: AbortSignal): Promise<AttachmentWritten> {
-    const { uploadHeaders } = await import("./attachmentUpload");
-    const headers = this.headers(uploadHeaders(meta, file, this.manifest?.limits?.attachment_max_bytes));
-    return this.request<AttachmentWritten>(PATH_ATTACHMENTS, { method: "PUT", headers, body: file, signal }, true);
+    const { uploadRequest } = await import("./attachmentUpload");
+    return this.request<AttachmentWritten>(PATH_ATTACHMENTS, uploadRequest(this, meta, file, signal), true);
   }
 
   /**
