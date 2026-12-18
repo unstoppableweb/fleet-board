@@ -721,7 +721,7 @@ const focusInSwitch = (page: Page): Promise<boolean> => page.evaluate(() => docu
 // Review run 3 on PR #80: the question opened over an attachment preview is
 // drawn on top and takes the keys first: focus in it, Tab kept in it, and
 // Escape answers it (Stay) while the preview stays open.
-test("the switch question over an open attachment preview is on top and owns Escape and Tab", async ({ page }) => {
+for (const start of ["tab", "guest"]) test(`the switch question over an open attachment preview is on top and owns Escape and Tab (${start})`, async ({ page }) => {
   const state = readState();
   const board = await createBoard(state, "over-preview");
   const other = await newAgent(state, "over-preview-b", "human");
@@ -736,8 +736,11 @@ test("the switch question over an open attachment preview is on top and owns Esc
   await preview.getByRole("button", { name: "Check for HTML" }).click();
   await expect(preview.getByTestId("report")).toHaveAttribute("data-state", "loaded");
   const tab = preview.getByRole("tab", { selected: true });
-  await tab.focus();
-  await expect(tab).toBeFocused();
+  const opener = start === "tab" ? tab : preview.frameLocator("iframe").frameLocator("iframe").getByRole("button", { name: "Plan" });
+  const target = start === "tab" ? tab : preview.locator("iframe");
+  await opener.focus();
+  await expect(opener).toBeFocused();
+  await expect(target).toBeFocused();
   const address = page.url();
 
   await page.evaluate((v) => (location.hash = `#token=${encodeURIComponent(v)}`), other.token);
@@ -755,10 +758,11 @@ test("the switch question over an open attachment preview is on top and owns Esc
   await expect(preview, "Escape answered the question, not the preview").toBeVisible();
   expect(page.url() === address).toBe(true);
   await expect(tab).toHaveText("plan.html");
-  await expect(tab).toBeFocused();
+  await expect(target).toBeFocused();
   await expect(page.locator('[data-testid="signed-in"]')).toHaveAttribute("title", new RegExp(`Signed in as ${state.agent.name} `));
   expect(await storedIs(page, other.token)).toBe(false);
   // The next Escape closes the preview.
+  if (start === "guest") await tab.focus();
   await page.keyboard.press("Escape");
   await expect(preview).toHaveCount(0);
 });

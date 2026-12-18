@@ -759,6 +759,48 @@ test("HTML report: redact tokens before a guest exists and refuse cuts", async (
   await page.getByTestId("attachment-open").filter({ hasText: "links.html" }).click();
   await page.getByRole("button", { name: "Check for HTML" }).click();
   await expect(page.frameLocator("iframe").frameLocator("iframe").getByRole("link")).toHaveText(["Summary", "Summary"]);
+  const report = page.getByTestId("report");
+  const sourceButton = report.getByRole("button", { name: "Source" });
+  await sourceButton.click();
+  for (const row of ["window", "origin", "challenge", "extra", "missing", "disposed", "malformed"] as const) {
+    const channel = await page.evaluateHandle(kind => {
+      const result = { port: null as MessagePort | null };
+      function intercept(event: MessageEvent) {
+        if (event.source !== document.querySelector<HTMLIFrameElement>('[data-testid="report"] iframe')?.contentWindow) return;
+        window.removeEventListener("message", intercept, true);
+        const { source, origin, data } = event;
+        const port = event.ports[0]!;
+        if (kind === "disposed" || kind === "malformed") {
+          result.port = port;
+          if (kind === "malformed") port.addEventListener("message", reply => {
+            reply.stopImmediatePropagation();
+            port.dispatchEvent(new MessageEvent("message", { data: [[]] }));
+          }, { once: true });
+          return;
+        }
+        const { port1, port2 } = new MessageChannel();
+        const change = {
+          window: { source: window }, origin: { origin: location.origin },
+          challenge: { data: data.slice(0, -1) + (data.endsWith("0") ? "1" : "0") },
+          extra: { ports: [port1, port2] }, missing: { ports: [] },
+        }[kind];
+        window.dispatchEvent(new MessageEvent("message", { source, origin, data, ports: [port1], ...change }));
+        result.port = port;
+      }
+      window.addEventListener("message", intercept, true);
+      return result;
+    }, row);
+    await report.getByRole("button", { name: "Rendered" }).click();
+    await expect(report, row).toHaveAttribute("data-state", row === "malformed" ? "limit" : "loaded");
+    expect(await channel.evaluate(result => !!result.port), row).toBe(true);
+    if (row === "malformed") await expect(report.locator("iframe, pre")).toHaveCount(0);
+    else {
+      await sourceButton.click();
+      if (row === "disposed") await channel.evaluate(result => result.port!.dispatchEvent(new MessageEvent("message", { data: "loaded" })));
+      await expect(report, row).toHaveAttribute("data-state", "source");
+    }
+    await channel.dispose();
+  }
 });
 
 test("HTML report: plain text preview", async ({ page }) => {
