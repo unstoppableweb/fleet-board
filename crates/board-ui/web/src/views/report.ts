@@ -1,6 +1,6 @@
 import { loadTokenTable, redactParts } from "../safeLinks";
 import { TEXT_PREVIEW_MAX } from "../store/attachmentPreview";
-import { imageBudgetProblem, imageInfo } from "../store/imageInfo";
+import { imageBudgetProblem, imageInfo, MAX_IMAGE_PIXELS } from "../store/imageInfo";
 import { redactShown } from "./previewCut";
 
 export const reportLimit = "HTML preview needs the complete file. The limit is 256 KB.";
@@ -28,7 +28,8 @@ export async function readReport(blob: Blob, size: number, type: string) {
 }
 
 function projectionProblem(groups: unknown, size: number): ReportState | undefined {
-  if (!Array.isArray(groups) || groups.length !== 5) throw Error();
+  if (!Array.isArray(groups) || groups.length !== 6) return "limit";
+  const images = groups.pop();
   for (const [index, parts] of groups.entries()) {
     let left = index === 4 ? 3 * TEXT_PREVIEW_MAX : size;
     if (!Array.isArray(parts) || parts.length > 2 * TEXT_PREVIEW_MAX ||
@@ -36,6 +37,13 @@ function projectionProblem(groups: unknown, size: number): ReportState | undefin
     const joined = parts.join("");
     if (parts.some(part => redactShown(part, true) !== part) || redactShown(joined, true) !== joined ||
         redactParts(parts).join("") !== joined) return "blocked";
+  }
+  if (!Array.isArray(images)) return "limit";
+  let pixels = 4 * MAX_IMAGE_PIXELS;
+  for (const bytes of images) {
+    if (!(bytes instanceof Uint8Array)) return "limit";
+    const info = imageInfo(bytes);
+    if (!info || imageBudgetProblem(info) || (pixels -= info.width * info.height * info.frames) < 0) return "complex";
   }
 }
 
@@ -57,18 +65,13 @@ export function showReport(host: HTMLElement, html: string, source: boolean, sta
     frame.remove();
     if (result) status(result);
   }
-  function receive(event: MessageEvent) {
-    if (stage === "closed") return;
-    if (event.ports.length) return close("failed");
+  function receive({ ports, data }: MessageEvent) {
+    if (ports.length || data === "failed") return close("failed");
     if (stage === "check") {
-      if (event.data === "limit") return close("limit");
       try {
-        if (event.data === "blocked") return close("markup");
-        const images = event.data.pop();
-        const problem = projectionProblem(event.data, new Blob([html]).size);
+        if (data === "blocked") return close("markup");
+        const problem = projectionProblem(data, new Blob([html]).size);
         if (problem) return close(problem);
-        if (!Array.isArray(images) || images.some(bytes => !(bytes instanceof Uint8Array))) return close("limit");
-        if (images.some(bytes => imageBudgetProblem(imageInfo(bytes)))) return close("complex");
       } catch {
         return close("failed");
       }
@@ -76,8 +79,8 @@ export function showReport(host: HTMLElement, html: string, source: boolean, sta
       stage = "approved";
       port!.postMessage("approved");
     } else if (stage === "approved") {
-      if (event.data === "complex") return close("complex");
-      if (event.data !== "loaded") return close("failed");
+      if (data === "complex") return close("complex");
+      if (data !== "loaded") return close("failed");
       stage = "loaded";
       clearTimeout(timer);
       status("loaded");

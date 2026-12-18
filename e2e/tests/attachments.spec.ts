@@ -33,9 +33,16 @@ test("HTML report: static content, style and tab lifetime", async ({ page }) => 
   large.writeUInt32BE(20000, 16);
   const image = (bytes: Buffer) => `data:image/png;base64,${bytes.toString("base64")}`;
   const table = `<table><tr><td>42</td></tr></table><img src="${image(TINY_PNG)}">`;
+  const tile = Buffer.from(TINY_PNG);
+  tile.writeUInt32BE(5000, 16);
+  tile.writeUInt32BE(5000, 20);
+  tile.write("acTL", 37);
+  tile.writeUInt32BE(2, 41);
+  const plot = (bytes: Buffer) => `<style>body{background:url('${image(bytes)}')}</style>`;
   for (const [name, body] of Object.entries({
     chart: `<!doctype html><img src="${image(large)}">`,
-    plot: `<!doctype html><style>body{background:url('${image(large)}')}</style>`,
+    plot: `<!doctype html>${plot(large)}`,
+    tiles: `<!doctype html>${plot(tile)}<img src="${image(tile)}"><img src="${image(tile)}">`,
     summary: `<html>${table}`, draft: `<html><p>Summary${table}</p>`,
     labels: `<!doctype html><p><b title="${"x".repeat(200)}">One</p><p>Two</p>`,
   })) {
@@ -81,7 +88,7 @@ test("HTML report: static content, style and tab lifetime", async ({ page }) => 
   await check.click();
   await expect(guest.locator("td")).toHaveText("42");
   await expect(guest.locator("img")).toHaveJSProperty("naturalWidth", 1);
-  for (const name of ["chart.html", "plot.html"]) {
+  for (const name of ["chart.html", "plot.html", "tiles.html"]) {
     await section(page).getByTestId("attachment-open").filter({ hasText: name }).click();
     await check.click();
     await expect(report).toHaveAttribute("data-state", "complex");
