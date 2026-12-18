@@ -5424,6 +5424,10 @@ async fn backup(&self, dest: &Path) -> Result<Vec<BlobDigest>, StoreError>;
   digest with the old flat rewrite under the same actor, key and method.
   A live match returns the saved flat result and cursor without adding a
   path or writing a new row. A mismatch remains a conflict.
+- **Retry limit.** A keyed retry across the upgrade returns `token_in_text`
+  if the path ends in an agent token pattern at the 255-byte limit.
+  Run `board attach list <item>` to check the item's attachments.
+  The list includes the file from the original upload.
 - **`backup`** returns the distinct blob keys that the snapshot references,
   read from the snapshot file itself and sorted by key. The daemon copies
   exactly those.
