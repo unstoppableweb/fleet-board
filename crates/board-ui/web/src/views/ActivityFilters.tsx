@@ -57,8 +57,16 @@ export function ProjectActivityFilter(props: {
 }): JSX.Element {
   const titleSearch = props.features?.includes(TITLE_SEARCH_FEATURE);
   const hint = titleSearch ? "Enter a project title" : "Enter board#number";
-  const [query, setQuery] = createSignal("");
+  const [query, setQuery] = createSignal("", { equals: false });
   let pending: AbortController | undefined;
+  let continuation: { after: PageToken; rows: MenuItem[] } | undefined;
+  let next: typeof continuation;
+  const more = { id: "more", label: "Load more" };
+  const edit = (text: string): void => {
+    pending?.abort();
+    continuation = next = undefined;
+    setQuery(text);
+  };
   const option = (id: string, label: string, board: string): MenuItem => ({
     id, label, data: { board }, kind: "checkbox",
     get checked() { return props.selected.includes(id); },
@@ -73,28 +81,34 @@ export function ProjectActivityFilter(props: {
       const item = props.labels.get(id);
       return option(id, item?.label ?? "Selected project", item?.data?.board ?? "");
     });
-    const rows: MenuItem[] = [];
+    const rows: MenuItem[] = continuation?.rows.slice() ?? [];
     const add = (card: { id: string; board_id: string; number: number; title: string }): void => {
       const slug = props.boards.get(card.board_id)?.slug;
       rows.push(option(card.id, redactText(`${slug ?? "Board"}#${card.number} ${card.title}`), card.board_id));
     };
-    if (/^[\w-]+(?:#\d+|\/[\w.:/-]{1,128})$/.test(title)) {
+    if (!continuation && /^[\w-]+(?:#\d+|\/[\w.:/-]{1,128})$/.test(title)) {
       const result = await props.rpc("get_item", { item: title }, signal).catch((error) => {
         const code = errorCode(error);
         if (code !== "not_found" && !(titleSearch && code === "invalid_request")) throw error;
       });
       signal.throwIfAborted();
-      if (result?.item.kind === "project") add(result.item);
+      if (result?.item.kind === "project") {
+        add(result.item);
+        return rows;
+      }
     }
-    if (!rows.length && titleSearch) {
-      let after: PageToken | undefined;
-      for (let page = 0; page < 5 && rows.length < 20; page += 1) {
-        const result = await props.rpc("find_items", { title, kind: "project", limit: 20 - rows.length, after }, signal);
+    if (titleSearch) {
+      let after: PageToken | undefined = continuation?.after;
+      const end = rows.length + 20;
+      for (let page = 0; page < 5 && rows.length < end; page += 1) {
+        const result = await props.rpc("find_items", { title, kind: "project", limit: end - rows.length, after }, signal);
         signal.throwIfAborted();
         result.items.forEach(add);
         after = result.next;
         if (after === undefined) break;
       }
+      next = after === undefined ? undefined : { after, rows };
+      if (next) return [...rows, more];
     }
     return rows;
   };
@@ -106,19 +120,25 @@ export function ProjectActivityFilter(props: {
       testid="activity-projects"
       multiple
       maxLength={256}
+      maxItems={Infinity}
       value={query}
-      onValue={(text) => {
-        pending?.abort();
-        setQuery(text);
-      }}
+      onValue={edit}
       items={search}
       placeholder={hint}
       emptyText={query().trim() ? undefined : hint}
       onSelect={(item) => {
+        if (item === more) {
+          if (next) {
+            continuation = next;
+            next = undefined;
+            setQuery(query());
+          }
+          return "keep";
+        }
         const ids = toggleChoice(props.selected, item.id, 50);
         if (ids.includes(item.id)) props.labels.set(item.id, item);
         props.change(ids);
-        setQuery("");
+        edit("");
         return "keep";
       }}
     />
