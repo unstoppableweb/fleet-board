@@ -328,7 +328,7 @@ test("a project label survives board access removal", async ({ page }) => {
 
 test("My Activity shows only the signed-in agent's actions across readable boards", async ({ page }) => {
   const state = readState();
-  const viewer = await newAgent(state, "activity-viewer");
+  const viewer = await newAgent(state, "activity-viewer", "human");
   const writer = await newAgent(state, "activity-writer");
   const main = await createBoard(state, "personal-main");
   const other = await createBoard(state, "personal-other");
@@ -344,7 +344,7 @@ test("My Activity shows only the signed-in agent's actions across readable board
 
   await openBoard(page, state, main, viewer);
   const chip = page.getByRole("button", { name: "My Activity" });
-  await expect(chip).toHaveAttribute("data-kind", "agent");
+  await expect(chip).toHaveAttribute("data-kind", "human");
   const request = page.waitForRequest((req) => req.url().endsWith("/api/v1/rpc") && req.postDataJSON()?.method === "activity");
   await chip.press("Enter");
   expect((await request).postDataJSON().params).toEqual({ all_boards: true, source: "me", limit: 50 });
