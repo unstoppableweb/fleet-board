@@ -2001,6 +2001,23 @@ fn boardd_starts_on_postgres_and_one_boardd_serves_a_schema() -> TestResult {
         for name in ["attachments", "inbox.delivery", "comment.reactions"] {
             assert!(!manifest.features.iter().any(|f| f == name), "{name}");
         }
+        assert!(!manifest.has_feature("favorites.v1"));
+        for method in ["favorite", "unfavorite", "list_favorites"] {
+            assert!(manifest.has_method(method), "{method}");
+        }
+        let query = json!({"all_boards":true,"kind":"task","filter":"favorite:me"});
+        let mut facets = query.clone();
+        facets["property"] = json!("board");
+        for (method, params) in [
+            ("parse_filter", json!({"text":"favorite:me"})),
+            ("query_items", query),
+            ("facet_counts", facets),
+        ] {
+            assert!(!manifest.has_method(method), "{method}");
+            let reply = rpc(&info.socket, json!({"method":method,"params":params})).await?;
+            assert_eq!(reply["error"]["code"], "unsupported");
+            assert_eq!(reply["error"]["details"]["reason"], "store_unsupported");
+        }
         assert!(!home.path().join("board.db").exists());
         assert!(!home.path().join("attachments").exists());
         // 3. The first agent registers over the socket as the local

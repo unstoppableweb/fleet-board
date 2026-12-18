@@ -19,7 +19,7 @@ pub(super) const GAPS: StoreGaps = StoreGaps {
         "inbox.delivery", "delivery.recovery", "delivery.summary", "delivery.urgency",
         "delivery.lanes", "delivery.maybe_started", "delivery.status", "inbox.hook", "inbox",
         "inbox.stream", "inbox.more", "query", "query.due", "query.waiting_order", "stats",
-        "item.resolve_refs", "item.title_search", "board.unified_column", "attachments",
+        "favorites.v1", "item.resolve_refs", "item.title_search", "board.unified_column", "attachments",
         "attachment.paths",
         "comment.threads", "comment.edit", "comment.delete", "comment.reactions", "wiki.write",
         "wiki.read", "wait.target_expired",
@@ -92,7 +92,7 @@ mod tests {
             ],
             features: &[
                 "query", "query.due", "query.waiting_order", "stats", "item.resolve_refs",
-                "item.title_search", "board.unified_column",
+                "item.title_search", "board.unified_column", "favorites.v1",
             ],
         },
         Group { // attachments and backup

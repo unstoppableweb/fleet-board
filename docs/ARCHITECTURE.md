@@ -1871,7 +1871,9 @@ before replying (§9). The method is a read and writes no event.
 `favorites.v1` announces all three methods, `favorite:me` and the private
 `favorites_changed` event. A store without `supports_favorites()` omits the
 feature, methods and event kind. Direct calls and filters using the field
-return `unsupported` on that store.
+return `unsupported` on that store. PostgreSQL lists the three methods
+but omits `favorites.v1` because it does not serve `parse_filter`,
+`query_items` or `facet_counts`.
 
 - `favorite` and `unfavorite` take `{item: ItemRef}`. They return
   `MutationAck {cursor, replayed, inbox_cursor?}`. The board cursor does not
