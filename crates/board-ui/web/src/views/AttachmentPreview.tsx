@@ -77,8 +77,8 @@ function load(env: AttachmentsEnv, attachment: Attachment, kind: PreviewKind, wh
         if (!alive) return;
         if (check || (plain !== undefined && looksLikeReport(plain))) {
           const report = await readReport(blob, attachment.size, attachment.content_type);
-          if (alive) done(report);
-          return;
+          if (!alive) return;
+          if (check || report.state === "report") return done(report);
         }
         if (previewKind(blob.type || attachment.content_type) !== kind) return done({ state: "failed", why: "type" });
         if (kind === "image") {
@@ -128,7 +128,7 @@ function addCopyButtons(root: HTMLElement): void {
   }
 }
 
-function Report(props: { tab: PreviewTab; source: string; blocked: boolean }): JSX.Element {
+function Report(props: { tab: PreviewTab; source: string; blocked: boolean; fallback?: () => void }): JSX.Element {
   const [source, setSource] = props.tab.mode;
   const [state, setState] = createSignal<ReportState>(props.blocked ? "blocked" : "loading");
   const [retry, setRetry] = createSignal(0);
@@ -139,6 +139,7 @@ function Report(props: { tab: PreviewTab; source: string; blocked: boolean }): J
     if (raw && checked) return void setState("source");
     setState("loading");
     onCleanup(showReport(host, props.source, raw, result => {
+      if (result === "failed" && props.fallback) return props.fallback();
       checked = result === "loaded" || result === "source";
       setState(result);
     }));
@@ -243,7 +244,8 @@ function Body(p: { env: AttachmentsEnv; attachment: Attachment; tab: PreviewTab;
         )}
       </Show>
       <Show when={(() => { const value = loaded(); return value.state === "report" ? value : null; })()} keyed>
-        {value => <Report tab={tab} source={value.source} blocked={value.blocked} />}
+        {value => <Report tab={tab} source={value.source} blocked={value.blocked}
+          fallback={generic ? undefined : () => setLoaded({ state: "text", text: value.source, whole: true })} />}
       </Show>
       <Show when={(() => { const v = loaded(); return v.state === "image" ? v.url : null; })()}>
         {(url) => (

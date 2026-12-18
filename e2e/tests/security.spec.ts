@@ -671,6 +671,8 @@ test("HTML report: redact tokens before a guest exists and refuse cuts", async (
     const name = index === 0 ? `${shown.seed(token)}.html` : `case${index}.html`;
     await upload(state, { item: `${board}#1`, name, type: "text/html" }, Buffer.from(`<!doctype html>${body}`));
   }
+  const notes = `<html>\n${token}\n${"line\n".repeat(54000)}${token}\nEnd of notes`;
+  await upload(state, { item: `${board}#1`, name: "notes.txt", type: "text/plain" }, Buffer.from(notes));
   await shown.install(page);
   await authorize(page, state);
   await page.goto(`${boardUrl(state, board)}/i/1`);
@@ -695,6 +697,16 @@ test("HTML report: redact tokens before a guest exists and refuse cuts", async (
       await preview.getByTestId("preview-copy-link").click();
     }
   }
+  await page.getByTestId("attachment-open").filter({ hasText: "notes.txt" }).click();
+  const text = page.getByTestId("preview-text");
+  await expect(page.getByTestId("preview-cut")).toBeVisible();
+  await showsText(text, "line", "contains", "first page");
+  expect((await text.textContent())?.includes("End of notes")).toBe(false);
+  expect((await text.textContent())?.includes(BOARD_TAIL)).toBe(false);
+  await page.getByTestId("preview-show-all").click();
+  await showsText(text, "End of notes", "contains", "complete notes");
+  expect((await text.textContent())?.includes(BOARD_TAIL)).toBe(false);
+  await expect(page.getByTestId("report")).toHaveCount(0);
   expect(guests).toBe(0);
 });
 
