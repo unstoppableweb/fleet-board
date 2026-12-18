@@ -3,7 +3,7 @@
 
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicI64, Ordering},
+    atomic::{AtomicBool, AtomicI64, Ordering},
 };
 
 use board_core::{
@@ -388,6 +388,7 @@ pub(super) fn write_once<T: Serialize>(
     client: &mut PgClient,
     (schema, store_id, capture): (&str, StoreId, Option<&Capture>),
     (ctx, admin_grants_only, scope): (&WriteCtx, bool, Option<&Scope>),
+    fence: &AtomicBool,
     test_clock: impl FnOnce() -> Option<Timestamp>,
     f: impl FnOnce(&mut Mutation<'_, '_>) -> Result<T>,
 ) -> Result<Outcome> {
@@ -503,6 +504,10 @@ pub(super) fn write_once<T: Serialize>(
             replayed: false,
         }
     };
+    // A fenced store sends no COMMIT: the drop of `tx` rolls back.
+    if fence.load(Ordering::SeqCst) {
+        return Err(StoreError::Unavailable(super::FENCED.into()));
+    }
     tx.commit().map_err(error)?;
     Ok(outcome)
 }

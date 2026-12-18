@@ -132,8 +132,10 @@ only).
 
 To migrate a PostgreSQL workspace schema, or to start boardd on one
 (`--store postgres`), see [`docs/postgres.md`](docs/postgres.md).
-PostgreSQL mode is an internal milestone. The writer is not fenced: a
-boardd that loses its lock stops within about 13 seconds.
+PostgreSQL mode is an internal milestone. A boardd finds the loss of its
+lock within about 16 seconds and then stops without a drain of queued
+writes; a COMMIT that the server already has can land. The writer
+is not fenced beyond this (see `docs/postgres.md`).
 
 On macOS, use [the launchd operator guide](docs/macos-launchd.md) to run
 boardd as a user agent. Its marker prevents client auto-start outside launchd.

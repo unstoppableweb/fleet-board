@@ -621,7 +621,7 @@ pub(crate) async fn run_migrate(args: DatabaseArgs) -> ExitCode {
     // own runtime. The lock is freed when the closure ends,
     // after the migration.
     let done = tokio::task::spawn_blocking(move || {
-        let result = match endpoint.lock_workspace(&schema) {
+        let result = match endpoint.lock_workspace_unwatched(&schema) {
             Ok(_lock) => endpoint
                 .migrate(&schema)
                 .map_err(|error| Refused::new(migrate_exit_code(&error), error.to_string())),

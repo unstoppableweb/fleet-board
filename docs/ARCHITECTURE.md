@@ -1480,13 +1480,18 @@ the daemon and the client can be built in parallel.
   boardd owns this data root. `boardd migrate` takes the same lock and
   exits 3. The lock does not fence the store's writer (see section 6).
   The lock session checks its own `pg_locks` row every 5 seconds. A
-  missing row or a closed session ends the lock in one check; 2 failed
-  checks in a row (each at most 3 seconds) end it too. Then boardd logs
-  `daemon.workspace_lock_lost`, drains and closes the store as for a
-  signal, and exits with code 1. A supervisor starts it again. A
-  failsafe thread exits with code 1 after 10 seconds if the process
-  did not end. The failsafe also covers a PostgreSQL start that fails
-  after the lock is taken.
+  missing row or a closed session ends the lock in one check. A check
+  that the server ends at 3 seconds is one failure, and 2 in a row end
+  the lock. A call that gets no answer in 6 seconds closes the socket,
+  which ends the lock in one check. The monitor starts with the lock.
+  On a loss it logs `daemon.workspace_lock_lost`, fences the store (no
+  queued or new write runs; an unsent COMMIT is rolled back), arms the
+  exit watchdog and stops boardd as for a signal, and boardd exits with
+  code 1. A supervisor starts it again. The watchdog thread exists
+  before the lock is taken. Its deadline is a hard `_exit` after 10
+  seconds, with no exit handler: it is the one `unsafe` call, in
+  `boardd`. A PostgreSQL start that fails after the lock is taken arms
+  it too. `boardd migrate` takes the lock with no check of it.
   The start order on PostgreSQL is: (1) read and check the options, the
   URL and the CA file (a refusal leaves no run directory file, also in a
   data root that another boardd owns); (2) the run lock; (3) the
@@ -5680,18 +5685,19 @@ it to the end of the process (the daemon's `KeptLock`). `boardd
 migrate` takes it too. The URL must send the lock, migrate and daemon
 sessions to the same writable server: the daemon and `boardd migrate`
 refuse a URL with more than one host, and no code checks a DNS name or
-a proxy. The lock is not a fence: a boardd whose
-session ends keeps its writer to the end of its run. The lock session
-finds the loss within about 13 seconds (`TICK` 5 s, 2 failures of at most
-3 s each) and boardd then stops, with the drain of the store after
-that. A fence in each write is follow-up work.
+a proxy. The lock is not a fence through COMMIT: a boardd whose
+session ends keeps its writer to the moment the monitor sees it (16
+seconds at most). Then `PgStore::fence` stops every queued or new write,
+and a transaction that did not send its COMMIT rolls back. A COMMIT that
+the server already has can apply. Enforcement through COMMIT is
+follow-up work.
 
 `PgStore` (public with the `store` feature) stages the first part of
 the trait (`store/store_impl.rs` lists it). `PgStore::open` opens it, and
 `PgStore::close` ends its writer thread and readers. `boardd --store
 postgres` opens it as the runtime role, with hosted mode off. The start
-is for internal use only; do not run it in production: the daemon does
-not stop itself when it loses the workspace lock. The store's gaps
+is for internal use only: the writer is not fenced through COMMIT (see
+above). The store's gaps
 (`Store::gaps`) leave the delivery worker off, drop the gap methods and
 features from the manifest, and answer a gap method with `unsupported`
 and no write. The daemon opens no blob store: it has no attachments and

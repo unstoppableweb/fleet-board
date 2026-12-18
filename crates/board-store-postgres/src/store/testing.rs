@@ -25,7 +25,7 @@ use board_core::{
 use board_store::{EventFilter, Idempotency, Store, StoreError, WriteCtx, conformance};
 use postgres::{Config, NoTls};
 
-use super::{CLOSE_TIMEOUT, PgStore, READERS, Reconnect, Slot, check_in, pool};
+use super::{CLOSE_TIMEOUT, FENCED, PgStore, READERS, Reconnect, Slot, check_in, pool};
 use crate::{MigrateError, RuntimeOpenError};
 
 type TestResult = Result<(), Box<dyn Error>>;
@@ -1776,6 +1776,57 @@ fn gives_up(new: NewFixture<'_>, write: bool) -> TestResult {
         "close must give up with the fixed text"
     );
     assert!(begun.elapsed() < Duration::from_secs(3), "close was late");
+    Ok(())
+}
+
+/// The number of agents of the workspace, read as the administrator.
+fn agent_count(workspace: &Fixture) -> Result<i64, Box<dyn Error>> {
+    let mut admin = workspace.admin.connect(NoTls).map_err(MigrateError::from)?;
+    let count = format!("SELECT count(*) FROM {}.agents", workspace.schema);
+    Ok(admin.query_one(&count, &[])?.try_get(0)?)
+}
+
+/// After `fence`, no queued write lands and a new write is refused with
+/// the fixed text. The write that already ran its statements is rolled
+/// back at its COMMIT. A close with no fence runs a queued write.
+pub fn a_fence_stops_queued_writes_and_a_plain_close_drains(new: NewFixture<'_>) -> TestResult {
+    let (workspace, store) = workspace(new)?;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    // One write waits on `meta`; two more queue behind it.
+    let lock = stall_read(&workspace, &store, &runtime, true)?;
+    let store = Arc::new(store);
+    let releaser = Arc::clone(&store);
+    let release = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(150));
+        releaser.fence();
+        drop(lock);
+    });
+    let queued = runtime
+        .block_on(async { tokio::join!(agent(&*store, "queued-1"), agent(&*store, "queued-2")) });
+    release.join().map_err(|_| "the release thread panicked")?;
+    for result in [queued.0, queued.1] {
+        let error = result.err().ok_or("a queued write ran after the fence")?;
+        assert!(error.to_string().contains(FENCED), "{error}");
+    }
+    let refused = runtime.block_on(agent(&*store, "after"));
+    assert!(refused.is_err(), "a write after the fence ran");
+    assert_eq!(
+        agent_count(&workspace)?,
+        0,
+        "a write landed after the fence"
+    );
+    // A store with no fence runs the write that waits when it closes.
+    let plain = PgStore::open(&workspace.runtime, NoTls, &workspace.schema, None)?;
+    let lock = stall_read(&workspace, &plain, &runtime, true)?;
+    let release = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(150));
+        drop(lock);
+    });
+    runtime.block_on(plain.close())?;
+    release.join().map_err(|_| "the release thread panicked")?;
+    assert_eq!(agent_count(&workspace)?, 1, "close did not run the write");
     Ok(())
 }
 

@@ -13,7 +13,8 @@
 //! for longer.
 //!
 //! The lock does not fence the store's writer. A holder whose
-//! session ends keeps writing before it stops.
+//! session ends stops its writes only when its owner calls
+//! `PgStore::fence`; a COMMIT that the server already has can apply.
 
 use std::{
     fmt,
@@ -44,21 +45,38 @@ const STATEMENT_TIMEOUT_MS: u64 = 3000;
 /// How many failed checks in a row end the lock.
 const FAILURES: u32 = 2;
 
+/// A tick of one year: no check runs. The session only keeps the lock
+/// (see `Endpoint::lock_workspace_unwatched`).
+pub(crate) const UNWATCHED: Duration = Duration::from_hours(8760);
+
 /// The time that boardd gives itself to stop after it sees the end of
 /// the lock, or after a PostgreSQL start fails. Then it exits with
 /// code 1.
 pub const FAILSAFE: Duration = Duration::from_secs(10);
 
-/// The deadline of one call on the lock session. It is a little more
-/// than the server's timeout: a statement that the server ends counts
-/// as a failed check, and a peer that never answers ends the session.
-const CALL: Duration = Duration::from_millis(STATEMENT_TIMEOUT_MS + 1000);
+/// The deadline of one call on the lock session: twice the server's
+/// timeout. A check is one round trip. The server ends a slow check at
+/// [`STATEMENT_TIMEOUT_MS`] with an error on an open session: one
+/// failed check. A peer that never answers reaches this deadline. Then
+/// the client closes the socket, and the session and the lock end.
+const CALL: Duration = Duration::from_millis(2 * STATEMENT_TIMEOUT_MS);
 
-/// The check of the lock row: 1 row when this session has the lock.
-const PROBE: &str = "SELECT count(*) FROM pg_catalog.pg_locks \
-    WHERE locktype = 'advisory' AND granted AND objsubid = 1 \
-    AND pid = pg_catalog.pg_backend_pid() \
-    AND ((classid::pg_catalog.int8 << 32) | objid::pg_catalog.int8) = $1";
+/// The check of the lock row, as one text statement: 1 when this
+/// session has the lock. Every name is qualified: no search path
+/// changes it.
+#[doc(hidden)]
+#[must_use]
+pub fn lock_probe_sql(key: i64) -> String {
+    format!(
+        "SELECT pg_catalog.count(*) FROM pg_catalog.pg_locks \
+         WHERE locktype OPERATOR(pg_catalog.=) 'advisory' AND granted \
+         AND objsubid OPERATOR(pg_catalog.=) 1 \
+         AND pid OPERATOR(pg_catalog.=) pg_catalog.pg_backend_pid() \
+         AND ((classid::pg_catalog.int8 OPERATOR(pg_catalog.<<) 32) \
+              OPERATOR(pg_catalog.|) objid::pg_catalog.int8) \
+             OPERATOR(pg_catalog.=) {key}"
+    )
+}
 
 /// The text that starts the hash of every key.
 const KEY_DOMAIN: &[u8] = b"fleet-board workspace lock v1\0";
@@ -238,28 +256,20 @@ fn run_session(
     let _ = done.send(());
 }
 
-/// What one check says about the lock.
-#[derive(Debug, PartialEq, Eq)]
-enum Verdict {
-    /// The session has the lock row. The count of failures is 0.
-    Held,
-    /// A failed check, and the count of failures in a row.
-    Failed(u32),
-    /// The lock is gone.
-    Lost,
-}
-
-/// The verdict of one check. `rows` is the count that the check read
-/// (`None` for a statement error or a timeout), `closed` says that the
-/// session is closed and `failures` is the count of failed checks in
-/// a row before this one.
-fn verdict(rows: Option<i64>, closed: bool, failures: u32) -> Verdict {
+/// The count of failed checks in a row after one check, or `None` when
+/// the check ends the lock. `rows` is the count that the check read
+/// (`None` for a statement error, including the server's timeout),
+/// `closed` says that the session is closed and `failures` is the count
+/// before this check. No row, or a closed session, ends the lock in
+/// one check. A failed check is one failure, and [`FAILURES`] in a row
+/// end the lock. A check that reads a row resets the count.
+fn verdict(rows: Option<i64>, closed: bool, failures: u32) -> Option<u32> {
     match rows {
-        _ if closed => Verdict::Lost,
-        Some(count) if count > 0 => Verdict::Held,
-        Some(_) => Verdict::Lost,
-        None if failures.saturating_add(1) >= FAILURES => Verdict::Lost,
-        None => Verdict::Failed(failures + 1),
+        _ if closed => None,
+        Some(count) if count > 0 => Some(0),
+        Some(_) => None,
+        None if failures.saturating_add(1) >= FAILURES => None,
+        None => Some(failures + 1),
     }
 }
 
@@ -275,6 +285,7 @@ fn watch_session(
     tick: Duration,
     gone: &watch::Sender<bool>,
 ) {
+    let probe = lock_probe_sql(key);
     let mut failures = 0;
     let mut next = Instant::now() + tick;
     while wait.recv_timeout(next.saturating_duration_since(Instant::now()))
@@ -283,19 +294,17 @@ fn watch_session(
         next = (next + tick).max(Instant::now());
         client.arm(Instant::now() + CALL);
         let rows = client
-            .query(PROBE, &[&key])
+            .first_text(&probe)
             .ok()
-            .and_then(|rows| rows.first().and_then(|row| row.try_get::<_, i64>(0).ok()));
+            .flatten()
+            .and_then(|text| text.parse::<i64>().ok());
         client.ready();
-        match verdict(rows, client.is_closed(), failures) {
-            Verdict::Held => failures = 0,
-            Verdict::Failed(count) => failures = count,
-            Verdict::Lost => {
-                gone.send_replace(true);
-                client.abort();
-                return;
-            }
-        }
+        let Some(count) = verdict(rows, client.is_closed(), failures) else {
+            gone.send_replace(true);
+            client.abort();
+            return;
+        };
+        failures = count;
     }
     client.arm(Instant::now() + CALL);
     let _ = client.query("SELECT pg_catalog.pg_advisory_unlock($1)", &[&key]);
@@ -303,18 +312,30 @@ fn watch_session(
 
 #[cfg(test)]
 mod tests {
-    use super::{FAILURES, Verdict, verdict};
+    use super::{FAILURES, verdict};
 
     #[test]
     fn the_verdict_follows_the_probe_and_the_failure_count() {
         // A row means the session has the lock, and ends the count.
-        assert_eq!(verdict(Some(1), false, 1), Verdict::Held);
+        assert_eq!(verdict(Some(1), false, 1), Some(0));
         // No row ends the lock in one check. A closed session does too.
-        assert_eq!(verdict(Some(0), false, 0), Verdict::Lost);
-        assert_eq!(verdict(Some(1), true, 0), Verdict::Lost);
-        assert_eq!(verdict(None, true, 0), Verdict::Lost);
+        assert_eq!(verdict(Some(0), false, 0), None);
+        assert_eq!(verdict(Some(1), true, 0), None);
+        assert_eq!(verdict(None, true, 0), None);
         // A failed probe is one failure; `FAILURES` in a row end it.
-        assert_eq!(verdict(None, false, 0), Verdict::Failed(1));
-        assert_eq!(verdict(None, false, FAILURES - 1), Verdict::Lost);
+        assert_eq!(verdict(None, false, 0), Some(1));
+        assert_eq!(verdict(None, false, FAILURES - 1), None);
+        // The count resets on a success: failure, success, failure is
+        // not a loss, and two failures in a row are.
+        let mut failures = 0;
+        for (rows, ended) in [(None, false), (Some(1), false), (None, false), (None, true)] {
+            match verdict(rows, false, failures) {
+                Some(count) => {
+                    assert!(!ended);
+                    failures = count;
+                }
+                None => assert!(ended),
+            }
+        }
     }
 }

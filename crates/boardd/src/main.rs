@@ -424,10 +424,11 @@ async fn run(cli: Cli) -> Result<()> {
         // A refused PostgreSQL start leaves no `run/starting` record.
         // The record names this process, which holds the run lock. A
         // SQLite start keeps its last phase for the spawner.
-        startup.failed();
         // This path keeps the lock to the end of the process. A
-        // blocking read that does not return must not delay that end.
+        // blocking read that does not return must not delay that end,
+        // and the cleanup below is not the first step.
         arm_exit_failsafe();
+        startup.failed();
     }
     tokio::task::spawn_blocking(move || drop(owner)).await?;
     result
@@ -492,68 +493,165 @@ impl Opened {
     }
 }
 
-/// The workspace lock of a PostgreSQL start. Only [`KeptLock::release`]
-/// frees it. A drop (an error or a panic) keeps the session open to the
-/// end of the process: the system closes it then. No other boardd takes
-/// the schema while this process can touch the store.
-struct KeptLock(Option<board_store_postgres::WorkspaceLock>);
+/// The workspace lock of a PostgreSQL start, and its monitor. Only
+/// [`KeptLock::release`] frees it. A drop (an error or a panic) keeps
+/// the session open to the end of the process: the system closes it
+/// then. No other boardd takes the schema while this process can touch
+/// the store. The monitor starts with the lock and ends with its
+/// release: it covers the start and the stop. When the lock ends, the
+/// monitor fences the store, arms the exit watchdog and sets `stop`.
+struct KeptLock {
+    lock: Option<board_store_postgres::WorkspaceLock>,
+    gone: Arc<std::sync::atomic::AtomicBool>,
+    stop: tokio::sync::watch::Receiver<bool>,
+    store: Arc<std::sync::OnceLock<std::sync::Weak<PgStore>>>,
+    monitor: tokio::task::JoinHandle<()>,
+}
 
 impl KeptLock {
-    /// The watch of the lock: true when the lock is gone.
-    fn watch(&self) -> Option<tokio::sync::watch::Receiver<bool>> {
-        self.0
-            .as_ref()
-            .map(board_store_postgres::WorkspaceLock::lost)
+    /// Starts the monitor. Call it inside the runtime.
+    fn start(lock: board_store_postgres::WorkspaceLock) -> Self {
+        let gone = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let store: Arc<std::sync::OnceLock<std::sync::Weak<PgStore>>> = Arc::default();
+        let (stopped, stop) = tokio::sync::watch::channel(false);
+        let (flag, slot, mut watch) = (Arc::clone(&gone), Arc::clone(&store), lock.lost());
+        let monitor = tokio::spawn(async move {
+            // The value is true, or the sender is gone (a panic): both
+            // mean that the lock is gone.
+            let _ = watch.wait_for(|ended| *ended).await;
+            tracing::error!("daemon.workspace_lock_lost: the workspace lock was lost; stopping");
+            flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            if let Some(store) = slot.get().and_then(std::sync::Weak::upgrade) {
+                store.fence();
+            }
+            arm_exit_failsafe();
+            let _ = stopped.send(true);
+        });
+        Self {
+            lock: Some(lock),
+            gone,
+            stop,
+            store,
+            monitor,
+        }
     }
 
-    /// Frees the lock and waits for its session to close.
-    async fn release(mut self) {
-        if let Some(lock) = self.0.take() {
+    /// Tells the monitor which store to fence. A loss that came first
+    /// fences it here.
+    fn attach(&self, store: &Arc<PgStore>) {
+        let _ = self.store.set(Arc::downgrade(store));
+        if self.gone() {
+            store.fence();
+        }
+    }
+
+    /// Whether the monitor saw the end of the lock.
+    fn gone(&self) -> bool {
+        self.gone.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Frees the lock and waits for its session to close. The monitor
+    /// ends first: the end of the session is not a loss. Returns
+    /// whether the lock was gone before.
+    async fn release(mut self) -> bool {
+        self.monitor.abort();
+        let gone = self.gone();
+        if let Some(lock) = self.lock.take() {
             lock.release().await;
         }
+        gone
     }
 }
 
 impl Drop for KeptLock {
     fn drop(&mut self) {
-        if let Some(lock) = self.0.take() {
+        if let Some(lock) = self.lock.take() {
             // A drop of `lock` ends its session.
             std::mem::forget(lock);
         }
     }
 }
 
-/// Ends when the workspace lock is gone: its watch is true, or its
-/// thread ended with no stop. Never ends for a start with no lock.
-async fn workspace_lock_gone(watch: Option<tokio::sync::watch::Receiver<bool>>) {
-    match watch {
-        Some(mut watch) => {
-            let _ = watch.wait_for(|gone| *gone).await;
-        }
-        None => std::future::pending().await,
+/// The error of a start or a stop for a lock that is gone: exit 1. A
+/// supervisor starts boardd again.
+fn lock_gone_error() -> anyhow::Error {
+    database::Refused {
+        code: 1,
+        text: "the workspace lock was lost; stopped".into(),
+    }
+    .into()
+}
+
+/// Ends when the monitor of the lock set `stop`. Never ends for a start
+/// with no lock.
+async fn lock_stopped(stop: Option<tokio::sync::watch::Receiver<bool>>) {
+    if let Some(mut stop) = stop
+        && stop.wait_for(|stopped| *stopped).await.is_ok()
+    {
+        return;
+    }
+    std::future::pending::<()>().await;
+}
+
+/// The sender of the exit watchdog thread, set by
+/// [`start_exit_watchdog`].
+static WATCHDOG: std::sync::OnceLock<std::sync::mpsc::Sender<()>> = std::sync::OnceLock::new();
+
+/// Starts the exit watchdog thread. It waits for
+/// [`arm_exit_failsafe`]. Call it before the workspace lock is taken: a
+/// start that fails to start the thread takes no lock.
+///
+/// Armed, the thread logs a fixed line and flushes the log queue for at
+/// most [`LOG_FLUSH_WAIT`]. Then it sleeps to the end of
+/// [`board_store_postgres::FAILSAFE`], counted from the arm, and calls
+/// [`hard_exit`]. The deadline path does not wait for a log line, a
+/// store or any other thread.
+fn start_exit_watchdog() -> Result<(), database::Refused> {
+    let (arm, armed) = std::sync::mpsc::channel::<()>();
+    std::thread::Builder::new()
+        .name("boardd-failsafe".into())
+        .spawn(move || {
+            if armed.recv().is_err() {
+                return;
+            }
+            let deadline = std::time::Instant::now() + board_store_postgres::FAILSAFE;
+            tracing::error!(
+                seconds = board_store_postgres::FAILSAFE.as_secs(),
+                "daemon.failsafe_armed: the process exits with code 1 if it does not stop in time"
+            );
+            log_queue::flush(LOG_FLUSH_WAIT);
+            std::thread::sleep(deadline.saturating_duration_since(std::time::Instant::now()));
+            hard_exit(1)
+        })
+        .map_err(|_| database::Refused {
+            code: 1,
+            text: "the exit watchdog did not start".into(),
+        })?;
+    let _ = WATCHDOG.set(arm);
+    Ok(())
+}
+
+/// Arms the exit watchdog. A call with no watchdog (a SQLite start)
+/// does nothing. A call after the first does nothing too.
+fn arm_exit_failsafe() {
+    if let Some(arm) = WATCHDOG.get() {
+        let _ = arm.send(());
     }
 }
 
-/// Ends the process after [`board_store_postgres::FAILSAFE`] if it
-/// did not end by then. A PostgreSQL start that fails, or a lock that
-/// is gone, can leave a session or a blocking read that stops the end
-/// of the runtime. The diagnostic goes through the log queue, and a
-/// flush bounds it. `std::process::exit` is the exit: the workspace
-/// denies `unsafe`, and no safe wrapper of `_exit` is in its
-/// dependencies. The first call arms it; a next call does nothing.
-fn arm_exit_failsafe() {
-    static ARMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if ARMED.swap(true, std::sync::atomic::Ordering::AcqRel) {
-        return;
-    }
-    let _ = std::thread::Builder::new()
-        .name("boardd-failsafe".into())
-        .spawn(|| {
-            std::thread::sleep(board_store_postgres::FAILSAFE);
-            tracing::error!("daemon.failsafe_exit: the process did not stop in time; exiting");
-            log_queue::flush(LOG_FLUSH_WAIT);
-            std::process::exit(1)
-        });
+/// Ends the process with no exit handler, no flush and no destructor.
+/// This is the one `unsafe` block of the workspace.
+#[expect(
+    unsafe_code,
+    reason = "the hard exit: a deadline exit that no handler, lock or log can delay"
+)]
+fn hard_exit(code: i32) -> ! {
+    // SAFETY: `_exit` takes one integer, reads no memory of this
+    // process and does not return. It runs no `atexit` handler and no
+    // destructor: a blocked logger, lock or thread does not delay it.
+    // That is why it is the exit here: the exit of a deadline must not
+    // wait on anything.
+    unsafe { nix::libc::_exit(code) }
 }
 
 /// Ends the process after a store that did not close in time. A session
@@ -561,19 +659,19 @@ fn arm_exit_failsafe() {
 /// lock together at the exit. Nothing here writes to stderr directly: a
 /// watchdog thread ends the process after [`EXIT_WATCHDOG`] whatever
 /// the main thread does, and the diagnostic goes through the log queue,
-/// which a flush bounds.
+/// which a flush bounds. Both exits are [`hard_exit`].
 fn exit_with_sessions_open() -> ! {
     let _ = std::thread::Builder::new()
         .name("boardd-exit".into())
         .spawn(|| {
             std::thread::sleep(EXIT_WATCHDOG);
-            std::process::exit(1)
+            hard_exit(1)
         });
     tracing::error!(
         "daemon.close_failed: the store did not close in time; exiting with the workspace lock kept"
     );
     log_queue::flush(LOG_FLUSH_WAIT);
-    std::process::exit(1)
+    hard_exit(1)
 }
 
 /// Opens the store of `backend`. A PostgreSQL start takes the
@@ -594,16 +692,21 @@ async fn open_backend(
         }
         database::Backend::Postgres(start) => {
             startup.phase("workspace_lock");
-            let lock = KeptLock(Some(start.lock().await?));
+            let lock = KeptLock::start(start.lock().await?);
             startup.phase("store_open");
-            let store = start.open().await?;
+            let store = match start.open().await {
+                // A start that ends with the lock names the lock.
+                Err(_) if lock.gone() => return Err(lock_gone_error()),
+                opened => Arc::new(opened?),
+            };
+            lock.attach(&store);
             tracing::info!(
                 backend = "postgres",
                 schema = start.schema(),
                 store_id = %store.store_id(),
                 "daemon.store"
             );
-            Ok((Opened::Postgres(Arc::new(store)), Some(lock)))
+            Ok((Opened::Postgres(store), Some(lock)))
         }
     }
 }
@@ -633,6 +736,11 @@ async fn run_owned(
         started_at,
     ));
     liveness.report_previous();
+    // The watchdog thread exists before the lock: a start that fails to
+    // start it takes no lock.
+    if matches!(backend, database::Backend::Postgres(_)) {
+        start_exit_watchdog()?;
+    }
     let (opened, lock) = open_backend(backend, owner.home(), startup).await?;
     // No clone of the store is kept here: the shutdown waits for
     // the owners.
@@ -713,6 +821,10 @@ async fn run_owned(
     } else {
         let _ = startup_signals.await;
     }
+    // A lock that ended during the start stops the start: no discovery.
+    if lock.as_ref().is_some_and(KeptLock::gone) {
+        return Err(lock_gone_error());
+    }
     // Serialize discovery off the runtime, retaining the run-dir owner here.
     let publish_owner = Arc::clone(owner);
     let info_for_publish = info.clone();
@@ -727,10 +839,7 @@ async fn run_owned(
     // without it came from the shutdown request (`board daemon stop`).
     let signalled = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let signal_flag = Arc::clone(&signalled);
-    // Set when the workspace lock is gone: the stop is then an error.
-    let lock_gone = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let lock_flag = Arc::clone(&lock_gone);
-    let lock_watch = lock.as_ref().and_then(KeptLock::watch);
+    let lock_stop = lock.as_ref().map(|lock| lock.stop.clone());
     let signals = tokio::spawn(async move {
         let cause = tokio::select! {
             signal = shutdown_signal(interrupt, terminate, hangup) => signal,
@@ -742,12 +851,8 @@ async fn run_owned(
                 tracing::info!("daemon.home_removed");
                 "home_removed"
             }
-            () = workspace_lock_gone(lock_watch) => {
-                tracing::error!("daemon.workspace_lock_lost: the workspace lock was lost; stopping");
-                lock_flag.store(true, std::sync::atomic::Ordering::Release);
-                arm_exit_failsafe();
-                "workspace_lock_lost"
-            }
+            // The monitor fenced the store and logged the loss.
+            () = lock_stopped(lock_stop) => "workspace_lock_lost",
         };
         signal_flag.store(true, std::sync::atomic::Ordering::Release);
         signal_board.request_shutdown();
@@ -797,18 +902,13 @@ async fn run_owned(
         return Err(error.into());
     }
     // After the store is closed: no new boardd takes the schema
-    // while this one drains its writes.
-    if let Some(lock) = lock {
-        lock.release().await;
-    }
-    // A stop for a lock that is gone is an error: exit 1 makes a
-    // supervisor start boardd again, and the record stays.
-    if lock_gone.load(std::sync::atomic::Ordering::Acquire) {
-        return Err(database::Refused {
-            code: 1,
-            text: "the workspace lock was lost; stopped".into(),
-        }
-        .into());
+    // while this one drains its writes. A stop for a lock that is gone
+    // is an error: exit 1 makes a supervisor start boardd again, and
+    // the record stays.
+    if let Some(lock) = lock
+        && lock.release().await
+    {
+        return Err(lock_gone_error());
     }
     // Only a clean stop clears the heartbeat record; any error path above
     // leaves it, so the next start reports an unclean end.

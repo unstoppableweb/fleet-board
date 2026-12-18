@@ -14,7 +14,7 @@ use std::{
     time::Duration,
 };
 
-use board_store_postgres::{Endpoint, LockError, TlsMode, lock_key};
+use board_store_postgres::{Endpoint, LockError, TlsMode, lock_key, lock_probe_sql};
 use postgres::config::Host;
 
 use crate::{connect::url_of, fixture::Workspace, harness::TestResult};
@@ -141,6 +141,69 @@ fn an_ended_lock_session_is_seen_within_two_ticks() -> TestResult {
     // The lock is free, and release has nothing to wait for.
     tokio.block_on(lock.release());
     tokio.block_on(runtime.lock_workspace(&workspace.schema)?.release());
+    Ok(())
+}
+
+/// The probe counts the row of its own session only. The session that
+/// has the key counts 1. Another session counts 0, also while a third
+/// session waits for the key with no grant.
+#[test]
+fn the_probe_counts_only_the_row_of_its_own_session() -> TestResult {
+    let workspace = Workspace::new()?;
+    let (key, probe) = (
+        lock_key(&workspace.schema),
+        lock_probe_sql(lock_key(&workspace.schema)),
+    );
+    let count = |client: &mut postgres::Client| -> Result<i64, Box<dyn Error>> {
+        Ok(client.query_one(&probe, &[])?.try_get(0)?)
+    };
+    let (mut holder, mut other, mut waiter) =
+        (workspace.admin()?, workspace.admin()?, workspace.admin()?);
+    holder.execute("SELECT pg_advisory_lock($1)", &[&key])?;
+    assert_eq!((count(&mut holder)?, count(&mut other)?), (1, 0));
+    let waiting = thread::spawn(move || waiter.execute("SELECT pg_advisory_lock($1)", &[&key]));
+    let ungranted = "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted \
+                     AND ((classid::bigint << 32) | objid::bigint) = $1";
+    for _ in 0..200 {
+        if other.query_one(ungranted, &[&key])?.try_get::<_, i64>(0)? == 1 {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!((count(&mut holder)?, count(&mut other)?), (1, 0));
+    holder.execute("SELECT pg_advisory_unlock($1)", &[&key])?;
+    waiting.join().map_err(|_| "the waiter panicked")??;
+    Ok(())
+}
+
+/// A role whose search path has a schema with its own `<<` operator
+/// before `pg_catalog` gets the right count: the probe qualifies each
+/// name. The lock is not reported as ended.
+#[test]
+fn a_shadowing_search_path_does_not_change_the_probe() -> TestResult {
+    let workspace = Workspace::new()?;
+    let runtime = endpoint(&workspace.runtime_config())?;
+    let (mut admin, config) = (workspace.admin()?, workspace.runtime_config());
+    let role = config.get_user().ok_or("no runtime user")?;
+    let shadow = format!("{}_shadow", workspace.schema);
+    admin.batch_execute(&format!(
+        "CREATE SCHEMA {shadow}; \
+         CREATE FUNCTION {shadow}.zero(bigint, integer) RETURNS bigint \
+             LANGUAGE sql AS 'SELECT 0::bigint'; \
+         CREATE OPERATOR {shadow}.<< (LEFTARG = bigint, RIGHTARG = integer, \
+             FUNCTION = {shadow}.zero); \
+         GRANT USAGE ON SCHEMA {shadow} TO {role}; \
+         ALTER ROLE {role} SET search_path = {shadow}, pg_catalog"
+    ))?;
+    let tick = Duration::from_millis(100);
+    let lock = runtime.lock_workspace_with_tick(&workspace.schema, tick)?;
+    thread::sleep(tick * 6);
+    let ended = *lock.lost().borrow();
+    drop(lock);
+    admin.batch_execute(&format!(
+        "ALTER ROLE {role} RESET search_path; DROP SCHEMA {shadow} CASCADE"
+    ))?;
+    assert!(!ended, "a shadowing operator changed the probe");
     Ok(())
 }
 

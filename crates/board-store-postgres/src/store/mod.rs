@@ -66,6 +66,8 @@ const STALL_GRACE: Duration = Duration::from_millis(250);
 /// How long [`PgStore::close`] waits for the reads, the reconnects and
 /// the writer to end.
 const CLOSE_DEADLINE: Duration = Duration::from_secs(15);
+/// The `Unavailable` text of a write that a fence refuses.
+const FENCED: &str = "the workspace lock ended; the store runs no more writes";
 /// The `Unavailable` text of a close that did not end in time.
 const CLOSE_TIMEOUT: &str = "PostgreSQL store did not close in time";
 
@@ -106,6 +108,8 @@ pub struct PgStore {
     query_permits: Arc<Semaphore>,
     /// Hosted mode (`Store::set_admin_grants_only`), read by each write job.
     admin_grants_only: Arc<AtomicBool>,
+    /// Set by [`PgStore::fence`]: the writer runs no more jobs.
+    fence: Arc<AtomicBool>,
     test_clock: Arc<AtomicI64>,
     /// The statements of a test store; `None` for every other store.
     capture: Option<Arc<db::Capture>>,
@@ -223,12 +227,18 @@ impl PgStore {
         let publisher = feed.clone();
         let private_publisher = inbox_feed.clone();
         let reconnect = Arc::clone(&connect);
+        let fence = Arc::new(AtomicBool::new(false));
+        let fenced = Arc::clone(&fence);
         let writer = thread::Builder::new()
             .name("board-postgres-writer".into())
             .spawn(move || {
                 let mut writer = Some(writer);
                 let mut failed: Option<(Instant, RuntimeOpenError)> = None;
                 while let Some(job) = receiver.blocking_recv() {
+                    if fenced.load(Ordering::SeqCst) {
+                        let _ = job.reply.send(Err(StoreError::Unavailable(FENCED.into())));
+                        continue;
+                    }
                     // A write that lost its session is never run again here:
                     // its commit outcome is unknown. The next job reconnects.
                     let open = writer.take().filter(|client| !client.is_closed());
@@ -292,6 +302,7 @@ impl PgStore {
             permits: Arc::new(Semaphore::new(READERS)),
             query_permits: Arc::new(Semaphore::new(QUERY_READERS)),
             admin_grants_only: Arc::new(AtomicBool::new(false)),
+            fence,
             test_clock: Arc::new(AtomicI64::new(i64::MIN)),
             capture: None,
             scans: Arc::default(),
@@ -424,6 +435,7 @@ impl PgStore {
         // writer thread runs the job.
         let scope = board_store::write_scope::capture();
         let admin_grants_only = Arc::clone(&self.admin_grants_only);
+        let fence = Arc::clone(&self.fence);
         let clock = Arc::clone(&self.test_clock);
         let capture = self.capture.clone();
         let work: Work = Box::new(move |client| {
@@ -434,6 +446,7 @@ impl PgStore {
                     client,
                     (&schema, store_id, capture.as_deref()),
                     context,
+                    &fence,
                     || db::clock_override(&clock),
                     |m| f(m, input.clone()),
                 )
@@ -800,6 +813,15 @@ impl PgStore {
         tokio::time::timeout_at(at.into(), closing)
             .await
             .unwrap_or_else(|_| Err(StoreError::Unavailable(CLOSE_TIMEOUT.into())))
+    }
+
+    /// Stops all writes: a job that is queued or new gets a fixed
+    /// `Unavailable` error and runs no statement. A transaction that
+    /// did not send its COMMIT is rolled back. A COMMIT that the server
+    /// has already can apply. A close after this call runs no queued
+    /// write. Use it when the workspace lock ends.
+    pub fn fence(&self) {
+        self.fence.store(true, Ordering::SeqCst);
     }
 
     /// Takes the writer thread and the reader sessions, and stops new writes.

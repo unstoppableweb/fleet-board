@@ -37,7 +37,7 @@ use tokio_postgres::tls::{
 use tokio_rustls::TlsConnector;
 
 use crate::{
-    lock::{LockError, TICK, WorkspaceLock},
+    lock::{LockError, TICK, UNWATCHED, WorkspaceLock},
     migrate::{self, MigrateError, MigrateOutcome},
     open::{self, RuntimeOpenError},
     store::PgStore,
@@ -578,6 +578,18 @@ impl Endpoint {
     /// A fixed-text [`LockError`].
     pub fn lock_workspace(&self, schema: &str) -> Result<WorkspaceLock, LockError> {
         WorkspaceLock::take(&self.url.config, &self.connector, schema, TICK)
+    }
+
+    /// [`Endpoint::lock_workspace`] with no check of the lock row: the
+    /// session keeps the lock and ends it on release. `boardd migrate`
+    /// uses it. Its migration runs in its own session. The end of the
+    /// lock session is not seen and does not stop it.
+    ///
+    /// # Errors
+    ///
+    /// A fixed-text [`LockError`].
+    pub fn lock_workspace_unwatched(&self, schema: &str) -> Result<WorkspaceLock, LockError> {
+        WorkspaceLock::take(&self.url.config, &self.connector, schema, UNWATCHED)
     }
 
     /// [`Endpoint::lock_workspace`] with a shorter tick, for tests.

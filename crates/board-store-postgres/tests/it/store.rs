@@ -46,7 +46,7 @@ cases! {
     server_logs_hold_no_sentinels, stalled_reconnect_frees_the_poll,
     rows_and_workspace_are_checked_in_each_transaction, writes_retry_serialization_failures,
     sessions_close_after_the_store, close_waits_for_dropped_reads, close_gives_up_on_a_stalled_read,
-    close_gives_up_on_a_stalled_writer,
+    close_gives_up_on_a_stalled_writer, a_fence_stops_queued_writes_and_a_plain_close_drains,
     close_ends_after_a_panicking_reconnect, host_lists_follow_the_driver_rules,
     queued_delegate_write_checks_expiry, queued_demotion_checks_backup_admin_expiry, queued_removal_keeps_expired_sole_admin, queued_add_and_registration_check_expiry, refused_writes_release_the_write_lock, failed_writer_checks_close_the_session,
     hosted_results_refuse_plain_readers, hosted_scans_resume_past_hidden_events,

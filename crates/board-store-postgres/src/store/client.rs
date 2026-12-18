@@ -495,6 +495,21 @@ impl PgClient {
         self.client.is_closed()
     }
 
+    /// Runs one text statement (one round trip) and returns the first
+    /// column of its first row.
+    pub(crate) fn first_text(&mut self, sql: &str) -> Result<Option<String>, Error> {
+        for message in self
+            .driver
+            .runtime()
+            .block_on(self.client.simple_query(sql))?
+        {
+            if let SimpleQueryMessage::Row(row) = message {
+                return Ok(row.try_get(0)?.map(str::to_owned));
+            }
+        }
+        Ok(None)
+    }
+
     /// Whether the session answers an empty statement within `timeout`.
     pub(crate) fn is_valid(&mut self, timeout: Duration) -> bool {
         let check = {

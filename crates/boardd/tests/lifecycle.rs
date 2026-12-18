@@ -2098,9 +2098,10 @@ fn boardd_starts_on_postgres_and_one_boardd_serves_a_schema() -> TestResult {
 }
 
 /// The server ends the session of the workspace lock of a live
-/// `boardd --store postgres`: the daemon logs the fixed line, drains,
-/// prints the fixed text and exits with code 1 within a bound, and
-/// the failsafe is not needed. No URL part is in the output.
+/// `boardd --store postgres`: the daemon logs the fixed line, arms the
+/// exit watchdog, closes the store with no drain, prints the fixed text
+/// and exits with code 1 within a bound, before the watchdog ends it.
+/// No URL part is in the output.
 #[test]
 #[ignore = "needs BOARD_TEST_POSTGRES_URL; the postgres CI job runs it"]
 fn boardd_exits_1_when_the_server_ends_its_lock_session() -> TestResult {
@@ -2158,7 +2159,9 @@ fn boardd_exits_1_when_the_server_ends_its_lock_session() -> TestResult {
     let fixed = "daemon.workspace_lock_lost: the workspace lock was lost; stopping";
     assert!(output.lines().any(|line| line.ends_with(fixed)), "{output}");
     assert!(output.contains("daemon.shutdown_requested"));
-    assert!(!output.contains("daemon.failsafe_exit"));
+    // The watchdog was armed, and the normal stop came first: only the
+    // normal stop prints the last line.
+    assert!(output.contains("daemon.failsafe_armed"));
     assert_eq!(
         output.lines().last(),
         Some("boardd: the workspace lock was lost; stopped")
