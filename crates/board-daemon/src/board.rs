@@ -1733,6 +1733,18 @@ impl Board {
                 .and_then(|value| board_core::parse_client_session(&value)),
         };
 
+        // Bind the original reference for the reply watch on ledger hits as well as writes.
+        if let RequestBody::Favorite(params) | RequestBody::Unfavorite(params) = &mut body
+            && !matches!(params.item, ItemRef::Id(_))
+            && board_store::write_scope::agent().is_some()
+        {
+            let id = self
+                .store
+                .resolve_item(&params.item)
+                .await
+                .map_err(map_store_error)?;
+            params.item = ItemRef::Id(id);
+        }
         let stored = match again {
             // A read again answers only the ledger row of the first answer.
             Some((_, Some(row))) => Some(self.read_own_row(&ctx, Some(row)).await?),

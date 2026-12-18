@@ -10931,6 +10931,35 @@ async fn hosted_writes_by_reference_ignore_changes_to_other_targets() -> TestRes
             json!({"method":"move_item_board","params":{"item":item,"to_board":"other"}})
         })
     };
+    let task = h
+        .fixture_rpc("get_item", json!({"item":"granted#1"}))
+        .await?;
+    let params = json!({"kind":"project","board":"granted","title":"Release","key":"release"});
+    let project = h.fixture_rpc("create_item", params).await?;
+    for (reference, target, key) in [
+        ("granted#1", task, "star-task"),
+        ("granted/release", project, "star-project"),
+    ] {
+        let id = &target["result"]["item"]["id"];
+        let add =
+            json!({"method":"favorite","params":{"item":reference},"meta":{"idempotency_key":key}});
+        let remove = json!({"method":"unfavorite","params":{"item":reference}});
+        for (request, delete, replayed, expected) in [
+            (add.clone(), false, false, json!([id])),
+            (add, true, true, json!([id])),
+            (remove, true, false, json!([])),
+        ] {
+            let call = h.rpc_as(true, Some(&token), request);
+            let ((status, reply), changed) =
+                at_guard(&h, &gate, call, unrelated(delete).await?).await?;
+            assert_eq!(changed, StatusCode::OK);
+            assert_eq!(status, StatusCode::OK, "{reference}: {reply}");
+            assert_eq!(reply["result"]["replayed"], replayed);
+            let list = json!({"method":"list_favorites","params":{}});
+            let page = h.fixture_ok(Some(&token), list).await?;
+            assert_eq!(page["result"]["items"], expected);
+        }
+    }
     // A reaction names its item as `board#number`, and a role change names
     // its board by slug: neither reply holds the id.
     let react = |name| json!({"method":"react","params":{"item":"granted#1","name":name}});
@@ -10948,6 +10977,14 @@ async fn hosted_writes_by_reference_ignore_changes_to_other_targets() -> TestRes
         assert_eq!(status, StatusCode::OK, "{}: {reply}", request["method"]);
     }
     assert_eq!(gate.first_run_withheld_count(), 0);
+    let add = json!({"method":"favorite","params":{"item":"granted#1"}});
+    let call = h.rpc_as(true, Some(&token), add);
+    let move_target =
+        json!({"method":"move_item_board","params":{"item":"granted#1","to_board":"other"}});
+    let ((status, reply), changed) = at_guard(&h, &gate, call, move_target).await?;
+    assert_eq!(changed, StatusCode::OK);
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(reply["error"]["details"]["read_first"], true);
     h.finish().await
 }
 
