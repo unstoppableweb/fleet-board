@@ -1195,16 +1195,20 @@ content is stored once per daemon, by SHA-256 (§6); the row holds the metadata.
   `comment_id` (omitted when the item itself is the target), `name`, `size`,
   `content_type`, `sha256`, `uploader` (an agent ref) and `created_at`. The
   blob key is never on the wire.
-- **Names** are sanitised on upload and stored sanitised: path separators
-  (`/`, `\`), `.` and `..` segments, NUL and control characters, bidi
-  controls (U+061C, U+200E–U+200F, U+202A–U+202E, U+2066–U+2069),
-  zero-width and format characters (U+200B–U+200D, U+2060–U+2064, U+FEFF)
-  and the line and paragraph separators (U+2028, U+2029) are removed, whitespace is trimmed, the result is cut to 255 bytes on a
-  character boundary and trimmed again, and an empty or dots-only result
-  becomes `attachment`. A sanitised name sanitises to itself, so every
-  stored name parses back. Decoding also accepts a name the first
-  release's sanitiser left unchanged (it kept the zero-width and format
-  characters removed since), so names stored then stay readable.
+- **Names** include virtual folders, not storage paths. On upload the daemon
+  splits on `/` and `\` and removes controls, bidi controls (U+061C,
+  U+200E–U+200F, U+202A–U+202E, U+2066–U+2069), zero-width and format
+  characters (U+200B–U+200D, U+2060–U+2064, U+FEFF) and line and paragraph
+  separators (U+2028, U+2029). It trims whitespace and trailing dots and
+  drops empty segments (including `.` and `..`). A Windows device
+  stem before the first dot (`CON`, `PRN`, `AUX`, `NUL`, `COM1` to `COM9`,
+  `LPT1` to `LPT9`, case-insensitive) gets a leading `_`. The daemon joins
+  segments with `/`, folding segments past the eighth into it with `_`.
+  It cuts the last segment first at a UTF-8 boundary to fit 255 bytes,
+  keeping the final extension when possible. An empty name becomes
+  `attachment`. The stored name is stable under this rule and is part of the
+  upload fingerprint. Older flat names decode unchanged. The download header
+  and the CLI's default terminal file name use only the last segment.
 - **Content type** is sniffed from the first bytes (a built-in table: PNG,
   JPEG, GIF, WebP, PDF, ZIP, gzip; UTF-8 text and JSON by content: text is
   JSON only when it parses, or, in a full 512-byte head, is a valid prefix
@@ -1961,7 +1965,7 @@ Download: `GET /api/v1/attachments/{id}/content`, 200 with the bytes streamed.
 | `X-Content-Type-Options` | `nosniff` |
 | `Content-Security-Policy` | `sandbox; default-src 'none'` |
 | `Cache-Control` | `no-store` |
-| `Content-Disposition` | `attachment; filename*=UTF-8''<percent-encoded sanitised name>`; a raw name never goes into a header |
+| `Content-Disposition` | `attachment; filename*=UTF-8''<percent-encoded last name segment>`; a raw name never goes into a header |
 
 - Authorisation is checked when the response starts. A download in progress
   completes even if the token is revoked mid-stream (bounded by the file cap).
@@ -7619,8 +7623,8 @@ default is a later step.
     directory that holds or would hold it before it returns success.
   - Downloads carry `X-Content-Type-Options: nosniff`, `Content-Security-Policy:
     sandbox; default-src 'none'`, the stored type, and `Content-Disposition:
-    attachment` with the name in RFC 5987 form (`filename*=UTF-8''…`). A raw name
-    never goes into a header.
+    attachment` with the last name segment in RFC 5987 form
+    (`filename*=UTF-8''…`). A raw name never goes into a header.
   - Types are sniffed, not trusted: HTML, SVG and XML are never served as their
     own type (§3).
   - Attachment bytes and names are never logged, at any level.

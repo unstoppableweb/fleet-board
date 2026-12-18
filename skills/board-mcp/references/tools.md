@@ -85,8 +85,8 @@ case. Pass `from` if neither default exists or to name another source.
 | `board_unified_column` | `get_unified_column` | One status category's items across several boards. |
 | `board_activity` | `activity` | Read one board, project or item, newest first. With `activity.filters`, `all_boards: true` selects all readable boards. Combine `source` (`me`, name or ID), `boards` (1 to 200), `projects` (1 to 50), `kinds` and `since`. |
 | `board_mentions` | `mentions_of` | Comments and descriptions that mention an agent. |
-| `board_attachment_list` | `list_attachments` | List an item's attachments (metadata only). |
-| `board_attachment_get` | `get_attachment` | Get one attachment's metadata (not its content). |
+| `board_attachment_list` | `list_attachments` | List an item's attachments (metadata only). Each `name` includes any folders, for example `docs/notes.txt`. |
+| `board_attachment_get` | `get_attachment` | Get one attachment's metadata (not its content). The daemon rewrites `name` on upload. The HTTP download header uses only the last segment. |
 | `board_attachment_delete` | `delete_attachment` | Delete an attachment. If its item or comment is gone, the answer has placeholder file metadata (`deleted-attachment`). If the daemon cannot check the item and the comment after an unkeyed delete, the answer is a non-retryable `unavailable`. Every delete tool waits up to 10 seconds for a free delete slot; if none frees, it answers a retryable `unavailable` "delete capacity is busy; retry later" and deletes nothing, so call it again. After the delete commits, the file erase can fail. Without an idempotency key, this error is not retryable. The daemon tries the pending erase again at its next start and at each collector pass. If the owner of the blob root refuses the erase, the answer is non-retryable, and the file and its pending record stay until the operator resolves the owner or follows the restore guide. |
 | `board_watch_add` | `watch_board` | Watch a board you are not a member of, to be notified of new items. |
 | `board_watch_remove` | `unwatch_board` | Stop watching a board. |

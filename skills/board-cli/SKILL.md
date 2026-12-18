@@ -461,7 +461,7 @@ Names compare case-insensitively. Unknown names fail with not-found; explicitly 
 
 ```bash
 board attach add web/phase-6/client ./report.pdf ./trace.txt --idempotency-key run-42
-board attach add web/phase-6/client - --name notes.txt
+board attach add web/phase-6/client - --name docs/notes.txt
 board comment add web/phase-6/client "Logs attached" --attach ./trace.txt --attach ./screen.png
 board attach list web/phase-6/client --limit 50
 board attach get att_00000000000000000000000001 -o ./report.pdf
@@ -478,7 +478,11 @@ The manifest reports the active file cap, board quota and daemon-wide cap. Defau
 
 For a compound retry, pass one `--idempotency-key K`: the comment uses `K/c` and file uploads use `K/a1`, `K/a2`, and so on (including one-file `attach add`). A derived key longer than 128 characters becomes `h-` plus the SHA-256 hex digest of that child key. Rerun the same command with the same key; completed calls replay and remaining files continue. Without a key, no keys are sent.
 
-`attach list --json` returns a page. A one-file successful `attach add --json` returns `{attachment,cursor,replayed}`; a batch returns `{attachments,failed}`. Comment attachment output adds those two arrays to the comment result. `attach get` streams bytes to stdout when piped or when `-o -`; a terminal with no `-o` saves to `./<sanitised-name>` (a leading `.` becomes `_`, so a download never creates a dotfile) and prints the path. Every download is checked against the attachment's SHA-256; a mismatch removes the partial file and fails. When bytes go to stdout, they take precedence over `--json` output. A download that makes no progress for the request timeout fails instead of hanging; a file it was writing is removed.
+`attach add` uses the file's base name by default (`attachment` for stdin). Use `--name docs/notes.txt` to put one file in a folder. The daemon rewrites the name on upload. Read `attachment.name` for the full stored name, including folders.
+
+`attach list --json` returns a page. A one-file successful `attach add --json` returns `{attachment,cursor,replayed}`; a batch returns `{attachments,failed}`. Comment attachment output adds those two arrays to the comment result.
+
+`attach get` streams bytes to stdout when piped or when `-o -`. On a terminal with no `-o`, it saves only the last segment (`docs/notes.txt` becomes `./notes.txt`) and prints the path. A leading `.` becomes `_`. The CLI refuses to overwrite an existing file. Every download is checked against the attachment's SHA-256; a mismatch removes the partial file and fails. When bytes go to stdout, they take precedence over `--json` output. A download that makes no progress for the request timeout fails instead of hanging; a file it was writing is removed.
 
 `admin delivery-report` (local administrator only, read-only, feature `delivery.urgency`) prints, per notification topic (`direct` for direct messages) and urgency, how many notices were sent, how many name an item, and how many the recipient acted on: a write by that agent on the same item after the notice's source event and within 10 minutes. It prints counts only, never message text. `--board` counts only that board's notices; `--since` takes Unix milliseconds. It covers the retained messages only (read messages expire after the read retention).
 
