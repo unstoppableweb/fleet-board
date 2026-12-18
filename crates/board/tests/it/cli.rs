@@ -7483,9 +7483,10 @@ fn filter_parse_json_golden_round_trip_and_exit_codes() -> Result<()> {
 }
 
 /// Security boundary (a maintainer decision): boardd
-/// never passes `FLEET_*` or `CLAUDE_*` to a delivery process, so a new exec
-/// registration or update that names one in `env` is refused (exit 64) with
-/// a message that names the variables. Other names still work.
+/// never passes `FLEET_*`, `CLAUDE_*` or `BOARD_DATABASE_*` to a delivery
+/// process, and a new exec registration or update that names one in `env` is
+/// refused (exit 64) with a message that names the variables. Other names
+/// work as before.
 #[test]
 fn exec_env_naming_fleet_or_claude_variables_is_refused() -> Result<()> {
     let board = Board::new()?;
@@ -7495,6 +7496,8 @@ fn exec_env_naming_fleet_or_claude_variables_is_refused() -> Result<()> {
     for env in [
         vec!["FLEET_HOME"],
         vec!["RELAY_CONFIG", "CLAUDE_CODE_TOKEN"],
+        vec!["BOARD_DATABASE_OWNER_URL"],
+        vec!["RELAY_CONFIG", "BOARD_DATABASE_URL_FILE"],
     ] {
         let out = board.output(
             &[

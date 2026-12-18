@@ -2273,6 +2273,7 @@ pub async fn inbox_notifications_contract(store: Arc<dyn Store>) -> CaseResult {
                 scope: ActivityScope::Item(level_task.id),
                 kinds: vec![ActivityKind::Subscribers],
                 since: None,
+                filters: board_core::ActivityFilters::default(),
             },
             PageRequest::first(),
         )
@@ -3403,7 +3404,10 @@ pub async fn multi_wait_contract(store: Arc<dyn Store>) -> CaseResult {
         question: WaitingQuestion::parse("Decide rollout")?,
         questions: Some(board_core::render_wait_questions(structured_questions())?.0),
     };
-    let active = store.set_waiting(&asker, item, request, pre).await?.value;
+    let active = store
+        .set_waiting(&asker, item, request.clone(), pre)
+        .await?
+        .value;
     let wait = active
         .wait_id
         .ok_or_else(|| StoreError::Internal("missing wait identity".into()))?;
@@ -3489,6 +3493,29 @@ pub async fn multi_wait_contract(store: Arc<dyn Store>) -> CaseResult {
     check_wait_end_kinds(&answered.events, actor_id(&owner)?)?;
     assert!(matches!(
         store.reactivate_wait(&local, item, Some(wait), pre).await,
+        Err(StoreError::Conflict(ConflictReason::WaitCleared))
+    ));
+    let active = store.set_waiting(&asker, item, request, pre).await?.value;
+    let clear = crate::ClearWaiting {
+        wait: active.wait_id,
+        force: true,
+        reason: Some("Resolved".into()),
+        ..crate::ClearWaiting::default()
+    };
+    store
+        .clear_waiting_with_options(&owner, item, clear, pre)
+        .await?;
+    let ended = store
+        .get_wait(item)
+        .await?
+        .wait
+        .ok_or_else(|| StoreError::Internal("missing forced end".into()))?;
+    assert_eq!(ended.clear_kind, Some(WaitClearKind::Forced));
+    assert_eq!(ended.reason.as_deref(), Some("Resolved"));
+    assert!(matches!(
+        store
+            .reactivate_wait(&asker, item, active.wait_id, pre)
+            .await,
         Err(StoreError::Conflict(ConflictReason::WaitCleared))
     ));
     Ok(())
@@ -5124,6 +5151,15 @@ pub async fn multi_wait_concurrency_contract(store: Arc<dyn Store>) -> CaseResul
         questions: None,
     };
     let other_ask = || store.set_waiting_with_replace(&other, item.id, ask.clone(), None, pre);
+    let second = other_ask().await?.value.waits[0].wait_id;
+    let head = store.head().await?;
+    for expected in [None, Some(second)] {
+        assert!(matches!(set(recipient, expected).await,
+            Err(StoreError::Conflict(ConflictReason::WaitExists { wait_id, .. })) if wait_id == second));
+    }
+    assert_eq!(resume(second).await?.events.len(), 0);
+    assert_eq!(store.head().await?, head);
+    clear(second).await?;
     for single in [true, false] {
         let head = store.head().await?;
         let attempts = if single {
@@ -5147,8 +5183,6 @@ pub async fn multi_wait_concurrency_contract(store: Arc<dyn Store>) -> CaseResul
         );
         clear(selected_id).await?;
     }
-    let second = other_ask().await?.value.waits[0].wait_id;
-    clear(second).await?;
     let (winner, reason) = one_winner(tokio::join!(resume(first), resume(second)))?;
     assert_eq!(winner.waits.len(), 1);
     let active = winner.waits[0].wait_id;
@@ -5182,8 +5216,29 @@ pub async fn multi_wait_concurrency_contract(store: Arc<dyn Store>) -> CaseResul
     let head = store.head().await?;
     assert!(matches!(clear(wait).await,
         Err(StoreError::Forbidden(crate::ForbiddenReason::WaitClearRequiresForce { wait_id, .. })) if wait_id == wait));
+    assert!(matches!(
+        set(actor_id(&other)?, None).await,
+        Err(StoreError::Conflict(ConflictReason::TooManyWaits {
+            limit: 32
+        }))
+    ));
     assert_eq!(store.head().await?, head);
     assert_eq!(store.get_item(item.id).await?.value.card, stored);
+    let slot = stored
+        .waits
+        .iter()
+        .find(|entry| entry.wait_id == wait)
+        .ok_or_else(|| StoreError::Internal("missing active recipient".into()))?;
+    let replaced = set(slot.agent.id, Some(wait)).await?;
+    assert_eq!(replaced.events.len(), 1);
+    assert_eq!(replaced.value.waits.len(), 32);
+    assert!(
+        replaced
+            .value
+            .waits
+            .iter()
+            .any(|entry| entry.agent.id == slot.agent.id && entry.wait_id != wait)
+    );
     Ok(())
 }
 

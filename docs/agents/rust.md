@@ -88,7 +88,13 @@ or binary target links a unit-test binary only when it has unit tests:
 
 Run the `board-store-postgres` binary only against a disposable local
 PostgreSQL 17 server. Use a Unix socket or a loopback address. The test
-refuses other hosts and does not use TLS. Connect as a database superuser
+refuses other hosts and connects without TLS. The TLS cases of `tests/it/connect.rs`
+need a second server with TLS on a loopback address:
+`BOARD_TEST_POSTGRES_TLS_URL` is its URL, `BOARD_TEST_POSTGRES_CA_FILE` the CA file
+that signed its certificate (for `127.0.0.1` and `localhost`), and
+`BOARD_TEST_POSTGRES_WRONG_CA_FILE` a CA file that did not. They skip with a
+notice when none is set and `CI` is unset. They fail when `CI` is set and any is
+missing. Connect as a database superuser
 in `BOARD_TEST_POSTGRES_URL` so the fixture can create and remove schemas
 and login roles. Do not install statement auditing extensions on this
 server. The fixture generates passwords on the server and reads them in memory.
@@ -101,6 +107,11 @@ superuser connection opened, even if the connection omits `dbname`.
 
 `BOARD_TEST_POSTGRES_URL=<connection> cargo test --locked -p board-store-postgres --features pg-tests --test it`.
 The `postgres` CI job runs it against a service container.
+
+The live `boardd migrate` case of `boardd/tests/lifecycle.rs` is `#[ignore]`d,
+the `rust` job (no server) skips it. Run it with the same variable:
+`BOARD_TEST_POSTGRES_URL=<connection> cargo test --locked -p boardd --test lifecycle -- --ignored boardd_migrate`
+(build `boardd` first). The `postgres` CI job runs it.
 
 No crate has a doc example, so every library sets `doctest = false`; a crate
 that gains one removes that line.

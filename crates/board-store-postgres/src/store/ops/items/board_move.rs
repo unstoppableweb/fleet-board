@@ -224,7 +224,9 @@ pub(in crate::store) fn move_item_board(
     move_bytes(m, (id, source.id, to_board), quota)?;
     let mut people: BTreeSet<_> = detail.card.subscriber_ids.iter().copied().collect();
     people.extend(detail.card.owner.as_ref().map(|o| o.id));
-    people.extend(detail.card.waiting_on.as_ref().map(|a| a.id));
+    for wait in super::waits::active_for_item(&mut m.c, id)? {
+        people.insert(wait.agent_id);
+    }
     let mut joined = Vec::new();
     for agent in people {
         if held(&mut m.c, to_board, agent)? {
@@ -257,6 +259,10 @@ pub(in crate::store) fn move_item_board(
     m.c.exec(
         "UPDATE @.items SET board_id=$2,number=$3,key=$4 WHERE id=$1",
         &[&item_text, &to_board.to_string(), &integer(number)?, &key],
+    )?;
+    m.c.exec(
+        "UPDATE @.item_waits SET board_id=$2,item_number=$3 WHERE item_id=$1 AND state='active'",
+        &[&item_text, &to_board.to_string(), &integer(number)?],
     )?;
     let original = detail.card.labels.clone();
     let (mapped, dropped_labels) = map_labels(m, to_board, &original)?;

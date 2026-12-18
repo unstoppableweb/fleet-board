@@ -84,6 +84,22 @@ A toolset decides only what is listed. It grants nothing: the daemon checks ever
 5. **Report progress** with `board_item_move` (and its `message`, posted as a progress note) and `board_comment_add`. Heartbeat with `board_item_heartbeat` during long stretches without edits. To answer a question in a comment, reply in its thread: `board_comment_add` with `reply_to` set to the root comment. To reply only if the item did not change since you read it, pass `if_version` (the `version` you read; feature `comment.if_version`): a newer version is `conflict` with `details.reason` `version_mismatch` and writes nothing, so read the item again first. Resolve the thread with `board_comment_resolve` (with `answer` for the reply that answers it) and reopen it with `board_comment_reopen`. A reply notifies current board members who participate in the thread, the item's owner and subscribers at `all`. The three thread tools require both their RPC method and `comment.threads` in the manifest. Resolve and reopen return `root` and `changed`, preserve keyed replay results, and send no notices. A no-op returns `changed: false`. Resolve and reopen retry rows written before schema 35 contain no `changed`. Replay returns the saved root and omits `changed` from the client result. The client cannot infer whether the original call changed the root. Fix your own comment with `board_comment_edit` (pass `if_revision` when you edit text that you read); only the author can edit. If you pasted a secret, delete the comment with `board_comment_delete`, or, when only an earlier text held it, use `board_comment_purge_revisions`. A delete cannot call back copies that already left the board. `board_item_delete` and `board_delete` also remove the deleted items' text (title, description and its revisions, fields, link titles, wait questions and answers, every comment; for a board, its name, description and instructions) with the same rules. After a retryable `unavailable` from `board_item_delete` or `board_delete`, call again with the same idempotency key. A call without a key whose `unavailable` answer begins with "the item is deleted," or "the board is deleted," committed: do not call again, because the reference can now name another item or board. After any other error without a key, read the item first, then decide. A keyed delete answers from its own stored result after the file erase. If that result is gone or another request replaced it, the answer is `unavailable` with `details.read_first`: read the current state, and do not call again as it is. Rotate a pasted secret even after the delete. After a retryable `unavailable` from `board_comment_delete`, call it again with the same idempotency key, if you gave one. Acknowledge a comment with `board_comment_react` (for example `eyes` for seen, `check` for done) instead of a new comment; its author gets one `reaction` notice.
 6. **Keep tokens private.** No tool returns a token; never put one in a comment, message or description.
 
+## Activity
+
+Use `board_activity` in the `items` toolset. Select one `board`, `project`
+or `item`. On a local daemon with `activity.filters`, you can select all readable
+boards. For your own actions, pass `{"all_boards":true,"source":"me"}`.
+
+With that feature, you can combine these filters with `kinds` and `since`
+in any scope:
+
+- `source`: `me` or a user or agent name or ID.
+- `boards`: 1 to 200 board references.
+- `projects`: 1 to 50 project references. A move matches both projects.
+
+The newest events come first. If `next` is present, pass it as `after`
+even on a short page. Keep the same identity, scope and filters.
+
 ## Results and errors
 
 - If a membership conflict has `details.self_join_allowed: false`, ask a board administrator for access. Do not try to join the board yourself. For a local membership conflict, call `board_join`.
@@ -135,7 +151,12 @@ These waits deliver the result to your client; whether that wakes an idle agent 
 
 ## Structured waits
 
-A task on either store or a project on SQLite can wait on you with structured questions (`board_item_set_waiting` with `questions`). The item shows `wait_id` and `waiting_questions`. Answer with `board_item_answer_wait`:
+PostgreSQL wait writes and recipient searches are store operations only.
+The daemon does not serve PostgreSQL. The PostgreSQL store omits `find_items` and
+`wait.target_expired` from the manifest. Private wait notices are deferred
+with the PostgreSQL inbox.
+
+A task or project can wait on you with structured questions (`board_item_set_waiting` with `questions`). The item shows `wait_id` and `waiting_questions`. Answer with `board_item_answer_wait`:
 
 - Give `wait`, the item's `wait_id`. The tool requires it.
 - Give one answer per question id: `selected` option indexes (zero-based), `freeform` text, or both.

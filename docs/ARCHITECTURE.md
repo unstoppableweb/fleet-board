@@ -547,11 +547,10 @@ that duplicate's board.
     - No migration: the setting lives in the settings row, and a row
       without it reads as `all`.
   - `set_waiting { item, agent, question, questions? }` sets a wait or
-    replaces the asker's sole wait. On SQLite, another asker's active wait
-    gives `conflict/wait_exists`. PostgreSQL replaces the active wait
-    regardless of the asker. A non-member target joins with the board's
-    instructions. Both stores accept structured groups on tasks. Only
-    SQLite accepts structured groups on projects. The store
+    replaces the asker's sole wait. Another asker's active wait gives
+    `conflict/wait_exists`. A non-member target joins with the board's
+    instructions. Both stores accept structured groups on tasks and
+    projects. The store
     validates them and renders them into `question` for clients that read
     plain text. Question ids contain 1–64 printable
     ASCII characters without spaces or control characters. Context URLs
@@ -597,7 +596,7 @@ that duplicate's board.
     All others, including board and local administrators, need `force: true`
     (`forbidden/wait_clear_requires_force` otherwise). A deliberate clear
     records `forced: true`, `clear_kind: "forced"` and any supplied reason.
-    Only the SQLite options method accepts force until `wait.multi` ships.
+    Both stores accept force through `clear_waiting_with_options`.
   - **Wait re-activation** (feature `wait.reactivate`): a member can reactivate
     a recipient clear or comment, or a duplicate end after the item reopens.
     The recipient can also answer those structured waits late. Only the asker
@@ -629,10 +628,9 @@ that duplicate's board.
     `reactivated: true`. The notice rules read that change, so the waited-on
     agent gets a "Waiting on you" notice, unless that agent re-activated the
     wait itself, and the "Waiting on you" view reads the card as before.
-    Reactivating the active wait writes nothing. If another wait is active,
-    SQLite returns `conflict/wait_exists` for an eligible cleared wait.
-    PostgreSQL returns `conflict/wait_cleared` if the request names an ID
-    other than the active ID. An answered wait, a duplicate item or no wait is
+    Reactivating the active wait writes nothing. In single-wait mode,
+    another active wait gives `conflict/wait_exists` for an eligible end.
+    An answered wait, a duplicate item or no wait is
     `conflict/wait_cleared` and writes nothing. `answer_wait` also accepts a
     late answer with the same `wait_id`: it records the answer comment and
     the `waiting_on` change (`from` is the ended wait) as for an active wait,
@@ -640,12 +638,16 @@ that duplicate's board.
     answer comment is deleted. Writes to one item run on the single
     writer, so a re-activation and an answer in any order give a valid result;
     keyed retries use the existing idempotency. Protocol 4 keeps `reactivated` optional.
-  - **Multiple waits** (SQLite `0046`, `wait.multi` not announced): a task or project
+  - **Multiple waits** (SQLite `0046`, PostgreSQL `0009`, `wait.multi` not announced): a task or project
     holds up to 32 active waits, one per recipient. Single-wait fields
     mirror the oldest by `(since, wait_id)`. `set_waiting_with_replace` replaces
     only the caller's wait on that recipient. A different asker or a competing
     reactivation gets `conflict/wait_exists`. Members can use `clear_waiting`;
     an untargeted clear of several waits returns `conflict/ambiguous_wait`.
+    PostgreSQL wait writes and recipient searches are store operations
+    only. The daemon does not serve PostgreSQL. The store records expiry
+    events but defers private wait notices with the inbox. Its manifest
+    omits `wait.target_expired` and the general `find_items` method.
   - **Expired wait targets** (feature `wait.target_expired`): the expiry sweep
     disables a non-human agent and, in the same write, records its active
     waits. It reads `item_waits_active_agent_since` in `(since, item_id,
@@ -806,12 +808,13 @@ again by it (maintainer decision 6).
   `owner`, `subscriber`, `waiting_on` and `category`, together with the
   pull-request selectors (§3 "Pull-request references") and the owner-liveness
   filters (`stale_for_secs`, `owner_state`); every criterion given must hold.
-  `waiting_on` returns each item once. In rank order SQLite seeks in
+  `waiting_on` returns each item once. In rank order both stores use
   `item_waits_active_agent_rank` only for `waiting_on` alone or with
   any combination of title, item kind and preferred board.
-  On SQLite, `find_items` with `sort: "waiting"` requires `waiting_on`
+  `find_items` with `sort: "waiting"` requires `waiting_on`
   and uses `item_waits_active_agent_since` to page by the recipient's
-  active wait start time and item ID.
+  active wait start time and item ID. PostgreSQL implements `find_items`
+  only for searches that include `waiting_on`.
   The CLI's `task find --mine` is `find_items { owner: <caller> }` without a
   board (N2). Fields are
   indexed by `(key, value)` and links by `(kind, target)`, so each lookup
@@ -1578,6 +1581,11 @@ The manifest is how clients gate optional behaviour, as in fleet-rs:
   `task.keys`, `task.parent`, `events.sse`, `presence`) marks a change in what an
   existing method or event *does*, where a missing field cannot be told
   apart from an older daemon;
+- a daemon lists only the methods and features its store serves: it leaves
+  out `Store::gaps()` (section 6) from `methods` and `features`, and a gated method
+  answers `unsupported` with `details.reason` `store_unsupported`. For a
+  store without attachments it also leaves out the three attachment limits;
+  for a store with `comment.reactions` in its gaps, the `reactions` names list is empty;
 - `events` lists the event kinds this daemon may send;
 - `conflict_reasons` and `topics` (optional, added in orchestrator-gaps
   phase 04) list the `conflict` reasons and inbox notification topics this
@@ -3685,14 +3693,38 @@ when the claim also steals, and the previous owner remains recorded.
 refs and current owner in the event card preserve their display names.
 
 **Reads.** `item_history {item, since?, limit?, after?, newest_first?}` is oldest first, and newest first with `newest_first: true` (feature `list.newest_first`; `list_comments {item, limit?, after?, newest_first?}` takes the option too): `next` then pages to older items, `since` stays the lower bound, and a token of the other order is `invalid_request`. A newest-first token names its read, its item and its `since`, so a token that another read, item or `since` made is `invalid_request` (send the same item and `since` with each `next`); forward tokens do not name them. A newest-first read walks the same indexes in descending order: `(item_id, seq)` for the history and `(item_id, created_at, id)` for the comments. The walk is live: each page reads the rows that exist when it runs, below its token.
-`activity {board?, project?, item?, kinds?, since?, limit?, after?}` requires
-exactly one scope and returns newest first. Both return
+`activity {board?, project?, item?, all_boards?, source?, boards?, projects?, kinds?, since?, limit?, after?}`
+requires exactly one scope and returns newest first. Both reads return
 `{items: [EventEnvelope], next?, cursor}`; the cursor is the snapshot log
 head, and `after` is an opaque keyset token. Limits default to 100, maximum
 500. `since` is either a cursor string (exclusive sequence bound, validated
 against the store and event tag) or integer milliseconds (inclusive timestamp
 bound). Invalid timeline cursors require a new snapshot. Clients gate the new
 `item_history.since` behavior on feature `activity` too.
+
+**Activity filters.** A local daemon announces `activity.filters` if its
+store supports it. Hosted daemons omit this feature and return
+`unsupported` for `all_boards`, `source`, `boards` or `projects`.
+Select one `board`,
+`project`, `item` or `all_boards: true`. The last scope combines the
+feeds of current boards the caller can read. The other optional fields
+restrict any scope. Different filters must all match. Within a list,
+one match is sufficient.
+
+- `source` selects the event actor by name or ID. `me` selects the
+  caller.
+- `boards` accepts 1 to 200 board references. `projects` accepts 1 to 50
+  project references and matches the event's project or, for a move, its old project.
+  The daemon checks list sizes before it removes duplicates. An empty
+  or oversized list returns `invalid_request`.
+
+The local daemon checks page and list bounds before it resolves
+references. A continuation belongs to the viewer, timeline, scope and
+filters. A mismatch returns `snapshot_required`. Local activity reads
+have no page deadline.
+Continue with `next` as `after` until `next` is absent.
+SQLite migration `0048` and PostgreSQL migration `0008` add the
+`events_actor` index on `events(actor, seq)` for reads by source.
 
 | `kinds` group | Selected events |
 |---|---|
@@ -3711,8 +3743,10 @@ bound). Invalid timeline cursors require a new snapshot. Clients gate the new
 Omitted or empty `kinds` includes all events in the requested scope. Board
 feeds include board-level membership, role and policy changes; item and project
 feeds include their item-scoped events.
-Reads use the existing registered-agent read access; they require no board
-membership. A deleted item no longer resolves by reference, but board and
+Local reads require a registered identity but not board membership.
+Hosted reads apply the same board grants and redaction rules in each
+scope. Neither local administrator form can read activity.
+A deleted item does not resolve by reference, but board and
 project feeds retain its committed events.
 
 **Historical projects.** Migration `0008` adds `events.project_id` and
@@ -3827,6 +3861,15 @@ connection) is `Unavailable`. The trait defaults of the operations a backend
 may leave out return `Unsupported`. An `Unsupported` answer means the store
 changed nothing: a trait default runs nothing, and a PostgreSQL `deferred()`
 runs inside the write transaction before the commit and rolls back.
+
+`Store::gaps()` returns a `StoreGaps { methods, features }` of wire names the
+store never serves (the default is none, and SQLite has none). The daemon reads
+it at start and leaves those names out of the manifest. `dispatch` answers a gated
+method with `unsupported` before any authorization, write scope or store call.
+The daemon does not start the delivery worker for a store whose gaps list
+`inbox.delivery`. The PostgreSQL store builds its lists from one table in
+`store/gaps.rs`, and a unit test ties the table to its stubs and to the
+protocol names.
 
 `board-store` defines `#[async_trait] pub trait Store: Send + Sync +
 'static`, used as `Arc<dyn Store>`. It is **command-shaped**: one method per
@@ -4423,7 +4466,10 @@ One database file `$BOARD_HOME/board.db`.
     Tasks and projects share the `items` foreign key. The migration keeps
     all data, the store ID and both cursor sequences.
     PostgreSQL migration `0007` adds the same table and index.
-    `CURRENT_SCHEMA_VERSION = 47` (exported as
+  - `0048` adds `events_actor` on `events(actor, seq)`. Activity for one
+    actor can seek by sequence without scanning other actors' events.
+    The index adds no text columns to the token pass.
+    `CURRENT_SCHEMA_VERSION = 48` (exported as
     `board_store_sqlite::SCHEMA_VERSION`). A committed guard requires the
     migration files to be exactly `0001` through that version, so two
     branches that each add the next number cannot both land unrenumbered.
@@ -4511,6 +4557,24 @@ One database file `$BOARD_HOME/board.db`.
   ALTER TABLE comments DROP COLUMN reply_to;
   PRAGMA user_version=31;
   DROP TABLE downgrade_guard;
+  COMMIT;
+  ```
+
+  **48 → 47 downgrade (activity index).** Stop the daemon and every agent
+  that can start it. Keep the schema 47 backup. Use the file-based
+  procedure above. This step removes only the index.
+
+  ```sql
+  -- 48 → 47: drop the event actor index.
+  .bail on
+  PRAGMA ignore_check_constraints=OFF;
+  BEGIN IMMEDIATE;
+  CREATE TEMP TABLE downgrade_version_guard (
+    v INTEGER NOT NULL CONSTRAINT "this step needs user_version 48" CHECK (v=48));
+  INSERT INTO downgrade_version_guard SELECT user_version FROM pragma_user_version;
+  DROP INDEX events_actor;
+  PRAGMA user_version=47;
+  DROP TABLE downgrade_version_guard;
   COMMIT;
   ```
 
@@ -5024,7 +5088,7 @@ One database file `$BOARD_HOME/board.db`.
   daemon and run the downgrade from the current schema version.
 
   Stop the daemon and every agent that can start it, in the launchd order
-  above. To return to the schema-37 binary, run 46 → 45, 45 → 44, 44 → 43, 43 → 42, 42 → 41,
+  above. To return to the schema-37 binary, run 48 → 47, 47 → 46, 46 → 45, 45 → 44, 44 → 43, 43 → 42, 42 → 41,
   41 → 40, 40 → 39 and 39 → 38 (above), then 38 → 37. For an older
   binary, run it first, then the 37 → 36 step below, the 36 → 35 step
   (the `0036` estimate note above) and the older steps, newest first. Use
@@ -5501,11 +5565,75 @@ writer task), and the feed is fed by `LISTEN/NOTIFY` carrying the seq, with
 the durable log as the source of truth; `store_id` lives in a `meta` table;
 the read snapshot for `get_board_view` is a `REPEATABLE READ` transaction.
 
+The `store` feature also has the connection input (`connect.rs`).
+`Endpoint::new` takes a `postgres://` or `postgresql://` URL of at most
+4,096 bytes with no control character, the TLS mode and an optional CA file.
+It binds the parsed URL and the `Connector` of the same mode, and its
+`migrate`, `open_runtime` and `open_store` methods are the only public way
+to connect with the URL. The driver `Config` stays private: no public item
+returns it. `Endpoint` keeps no copy of the URL text; its `Debug` prints
+`<redacted>`, and it has no `Display`, `Clone`, `Serialize` or `PartialEq`.
+A URL that sets `sslmode`, `sslnegotiation`, `sslrootcert`, `sslcert`,
+`sslkey`, `channel_binding` or `target_session_attrs` is refused with a
+fixed message, also when the key is percent-encoded. A URL with a `hostaddr`
+and no `host` is refused. `verify-full` (the default) sets the driver's
+`Require` mode and refuses a Unix socket host. `disable` needs every host to
+be a loopback IP address (`127.0.0.0/8` or `::1`) or a Unix socket; a host
+name, `localhost` included, is refused. There is no `require`, `prefer` or
+`verify-ca` mode. `Connector` makes the TLS side with rustls (the aws-lc-rs
+provider is passed to the builder). It checks the certificate chain and the
+server name (the URL host) against the platform roots, or, with a CA file,
+against exactly the certificates of that file. It reports no channel
+binding: SCRAM runs without `-PLUS`. Every error type of this layer is a
+fixed-text enum with no `source` and no text from the driver, the URL, a
+path or a certificate. A failed handshake sets a class (`Untrusted`,
+`NameMismatch`, `Expired` or `Other`), which `Endpoint::last_failure`
+returns.
+
+`boardd migrate --database-schema NAME [--database-sslmode MODE]
+[--database-ca-file PATH]` runs `Endpoint::migrate` on a blocking thread. It
+starts no daemon, uses no `--home` directory, takes the workspace lock
+(exit 3 if another session holds the lock) and installs no tracing
+subscriber, as `redact-tokens` does. It prints `schema:`, `store_id:`
+and `version: <from> -> <to> (created|upgraded|already current)` on stdout.
+Exit codes: 0 done; 1 a connection, TLS, authentication, lock wait, server,
+parameter logging or commit failure; 2 a usage or configuration error;
+3 another session holds the lock; 4 a workspace that refuses
+migration (`SchemaMissing`, `SchemaNotEmpty`, `SchemaCorrupt`,
+`SchemaNotCurrent`, `Newer`, `VersionUnreadable`). The owner URL is read only
+from `BOARD_DATABASE_OWNER_URL` or `BOARD_DATABASE_OWNER_URL_FILE` (the runtime
+pair is `BOARD_DATABASE_URL` and `BOARD_DATABASE_URL_FILE`); never from an
+argument; `clap` never echoes it. Both of a pair set, or neither, is exit
+2. A URL file is opened, then checked on the opened handle: a regular file with
+no group or other permission bit, at most 4,097 bytes; a symbolic link is
+followed. Messages name the variable, never the path, the value or the text of
+an `io::Error`. A usage error of `migrate` prints one fixed usage line. The
+filter next to `--log` lets the targets `tokio_postgres`, `postgres`,
+`postgres_protocol`, `rustls` and `tokio_rustls` pass only at `error`, and
+turns the target `rustls_platform_verifier` off at any `--log`. TLS mode
+`disable` prints one fixed warning line. A delivery process never receives a
+`BOARD_DATABASE_*` variable, and the pin helper starts with an empty
+environment. The runbook is [`postgres.md`](postgres.md).
+
+The workspace lock (`lock.rs`) is a session-level advisory lock on one
+64-bit key: the first 8 bytes of a SHA-256 hash of a fixed domain text
+and the schema name, with the top bit cleared. The domain text and the
+values of the one-number key form are reserved in the database
+([`postgres.md`](postgres.md)). `Endpoint::lock_workspace` takes it on a
+dedicated session without waiting, and refuses a read-only server.
+`WorkspaceLock::release` returns after the session is closed and the
+lock is free. `boardd migrate` takes it. The URL must send the lock,
+migrate and daemon sessions to the same writable server: no code checks
+this. The daemon does not take the lock. The lock does not fence the
+store writer: loss of the lock session releases the lock without stopping
+the writer. Daemon locking and detection of lock loss are separate work.
+
 `PgStore` (public with the `store` feature) stages the first part of
 the trait (`store/store_impl.rs` lists it). `PgStore::open` opens it, and
-`PgStore::close` ends its writer thread and readers. `boardd` does not depend
-on the crate and does not use them. It is not ready for production use: the
-store wiring follow-up is open. The
+`PgStore::close` ends its writer thread and readers. `boardd` depends on the
+crate (with the `store` feature) for `boardd migrate` only: the daemon does not
+open `PgStore` and does not start on PostgreSQL. It is not ready for
+production use: the store wiring follow-up is open. The
 crate README lists the per-table privileges and server
 settings it needs. Each write takes a row lock on the workspace's `settings`
 row `postgres_write_lock` before it reads the next `seq` (no table lock, so
@@ -5598,6 +5726,15 @@ the delete source ID (comment, item, or board). Under the lock,
 a retry rechecks the object generation and valid references before it calls
 conditional delete. A stale erasure record can survive a generation change
 until the retry reconciles it.
+
+The PostgreSQL `0009` wait upgrade requires an offline workspace. Stop
+traffic and automatic restarts, drain and close all workspace pools, and
+run the migration. Start matching clients only on success. The migration
+holds the `settings.postgres_write_lock` row lock for its transaction.
+The upgrade from schema 8 to 9 has no enforced writer fence: no released
+`boardd` serves PostgreSQL before this step. An open version 8 writer can
+resume writes at commit. The per-schema advisory lock held by
+`boardd migrate` excludes other lock holders, not these writers.
 
 Migration `0005` creates or locks the `settings.postgres_write_lock` row
 before its DDL takes locks on tables used by writers. The store writer
@@ -6077,7 +6214,7 @@ Decision record: `docs/decisions/0001-web-ui-stack.md`.
   typical task open (160 KB: the first load, the board view, the task panel,
   its lazy sections and the comment box, measured by a Playwright case in
   CI, never listed). Two more guard growth: each lazy chunk stays ≤ 40 KB,
-  and the total JS and CSS stays at or below 328,804 B (about 321.1 KB)
+  and the total JS and CSS stays at or below 330,453 B (about 322.7 KB)
   (`scripts/check-ui-budget.sh`). The total is only a growth alarm: it
   counts code no session loads at once and the overhead of splitting (the
   same code as one bundle measured 205,674 B against 230,954 B split), so it

@@ -506,10 +506,10 @@ impl DeliveryChannelRegistration {
         )
     }
 }
-/// The `FLEET_*` and `CLAUDE_*` names in an exec channel's `env`: boardd
-/// never passes them to a delivery process, so a new registration or update
-/// that names one is refused. A channel registered before
-/// that keeps working without them (`validate` does not refuse them).
+/// The `FLEET_*`, `CLAUDE_*` and `BOARD_DATABASE_*` names in an exec
+/// channel's `env`: boardd never passes them to a delivery process, and a new
+/// registration or update that names one is refused. A channel registered
+/// before that keeps working without them (`validate` does not refuse them).
 #[must_use]
 pub fn scrubbed_env_names(registration: &DeliveryChannelRegistration) -> Vec<&str> {
     match registration {
@@ -522,12 +522,32 @@ pub fn scrubbed_env_names(registration: &DeliveryChannelRegistration) -> Vec<&st
     }
 }
 
-/// Environment names that boardd never receives from the CLI and never
-/// passes to a delivery process: `FLEET_*` and `CLAUDE_*`
-/// can hold the session credential of whoever started it.
+/// Environment names that boardd never passes to a delivery process or
+/// a webhook child: `FLEET_*` and `CLAUDE_*` may carry the session
+/// credential of whoever started it. Every name with the prefix
+/// `BOARD_DATABASE_` is removed too: a child needs none of them.
 #[must_use]
 pub fn scrubbed_env_name(name: &str) -> bool {
-    name.starts_with("FLEET_") || name.starts_with("CLAUDE_")
+    name.starts_with("FLEET_") || name.starts_with("CLAUDE_") || name.starts_with("BOARD_DATABASE_")
+}
+
+/// The four database variables that name a URL or a URL file path.
+pub const DATABASE_SECRET_ENV_NAMES: [&str; 4] = [
+    "BOARD_DATABASE_OWNER_URL",
+    "BOARD_DATABASE_OWNER_URL_FILE",
+    "BOARD_DATABASE_URL",
+    "BOARD_DATABASE_URL_FILE",
+];
+
+/// Environment names that the CLI removes before it starts boardd:
+/// `FLEET_*` and `CLAUDE_*` (session credentials) and the four names in
+/// [`DATABASE_SECRET_ENV_NAMES`]. Every other `BOARD_DATABASE_*` name
+/// (schema, sslmode, CA file) stays: it holds no secret.
+#[must_use]
+pub fn scrubbed_start_env_name(name: &str) -> bool {
+    name.starts_with("FLEET_")
+        || name.starts_with("CLAUDE_")
+        || DATABASE_SECRET_ENV_NAMES.contains(&name)
 }
 
 /// Persisted channel plus its current health.
@@ -1260,6 +1280,38 @@ impl DeliveryPayload {
 mod tests {
 
     use super::*;
+    #[test]
+    fn the_start_scrub_removes_only_secret_database_names() {
+        for name in DATABASE_SECRET_ENV_NAMES {
+            assert!(scrubbed_start_env_name(name), "{name}");
+        }
+        for name in ["FLEET_SESSION_ID", "CLAUDE_CODE_TOKEN"] {
+            assert!(scrubbed_start_env_name(name), "{name}");
+        }
+        for name in [
+            "BOARD_DATABASE_SCHEMA",
+            "BOARD_DATABASE_SSLMODE",
+            "BOARD_DATABASE_CA_FILE",
+            "BOARD_HOME",
+        ] {
+            assert!(!scrubbed_start_env_name(name), "{name}");
+        }
+    }
+    #[test]
+    fn the_delivery_scrub_removes_every_database_prefix_name() {
+        for name in [
+            "BOARD_DATABASE_SCHEMA",
+            "BOARD_DATABASE_SSLMODE",
+            "BOARD_DATABASE_CA_FILE",
+            "BOARD_DATABASE_OWNER_URL",
+            "BOARD_DATABASE_URL_FILE",
+            "FLEET_SESSION_ID",
+            "CLAUDE_CODE_TOKEN",
+        ] {
+            assert!(scrubbed_env_name(name), "{name}");
+        }
+        assert!(!scrubbed_env_name("BOARD_HOME"));
+    }
     #[test]
     fn registration_rejects_embedded_placeholders_secrets_userinfo_and_unknowns() {
         for value in [

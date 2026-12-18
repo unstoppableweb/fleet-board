@@ -24,6 +24,7 @@ use tracing_subscriber::filter::{FilterExt as _, filter_fn};
 use tracing_subscriber::layer::SubscriberExt as _;
 use tracing_subscriber::util::SubscriberInitExt as _;
 
+mod database;
 mod liveness;
 mod log_queue;
 mod startup;
@@ -131,6 +132,15 @@ enum Command {
         #[arg(long, value_name = "DB")]
         count: PathBuf,
     },
+    /// Brings a PostgreSQL workspace schema to the current version (creates
+    /// it on the first run) and prints its store id. Uses the owner role.
+    /// Starts no daemon. Takes the workspace lock: exits 3 while a
+    /// boardd serves the schema. Stop boardd first.
+    #[command(after_help = "The owner database URL is read only from \
+        BOARD_DATABASE_OWNER_URL or BOARD_DATABASE_OWNER_URL_FILE (a file \
+        with no group or other permission bit). The URL is not an \
+        argument.")]
+    Migrate(database::DatabaseArgs),
 }
 
 /// Names of the `FLEET_*` and `CLAUDE_*` variables that a re-executed boardd
@@ -207,8 +217,24 @@ async fn serve() -> ExitCode {
             report("boardd: usage: boardd [--home DIR] redact-tokens --count DB");
             return ExitCode::from(2);
         }
+        // A usage error of the migration names no argument: a mistaken
+        // `--database-url` argument may carry the URL.
+        Err(error) if error.use_stderr() && std::env::args_os().any(|arg| arg == "migrate") => {
+            report(database::MIGRATE_USAGE);
+            return ExitCode::from(2);
+        }
+        // Any other usage error prints the general usage line. The text
+        // of a clap usage error repeats an argument or an environment
+        // value.
+        Err(error) if error.use_stderr() => {
+            report(database::USAGE);
+            return ExitCode::from(2);
+        }
         Err(error) => error.exit(),
     };
+    if let Some(Command::Migrate(args)) = cli.command {
+        return database::run_migrate(args).await;
+    }
     if let Some(Command::RedactTokens { count }) = &cli.command {
         return match count_tokens(cli.home.as_deref(), count) {
             Ok(()) => ExitCode::SUCCESS,
@@ -730,21 +756,29 @@ fn parse_byte_count(value: &str) -> Result<u64, String> {
 /// executable file) or `fleet` found on an absolute `PATH` entry, resolved
 /// once at start. Symlinks are kept as found, since a multi-call binary can
 /// dispatch on its own name.
+///
+/// A refused `--fleet-bin` value (also `BOARD_FLEET_BIN`) prints one
+/// fixed text per failure. The text has no part of the value and no
+/// path.
 fn resolve_fleet_bin(configured: Option<PathBuf>) -> Result<Option<PathBuf>> {
     let executable = |path: &std::path::Path| {
         std::fs::metadata(path)
             .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
     };
     if let Some(path) = configured {
-        if !executable(&path) {
-            bail!(
-                "--fleet-bin must name an existing executable file: {}",
-                path.display()
-            );
+        match std::fs::metadata(&path) {
+            Err(_) => bail!("--fleet-bin: the path names no readable file"),
+            Ok(metadata) if !metadata.is_file() => {
+                bail!("--fleet-bin: the path is not a regular file")
+            }
+            Ok(metadata) if metadata.permissions().mode() & 0o111 == 0 => {
+                bail!("--fleet-bin: the file is not executable")
+            }
+            Ok(_) => {}
         }
         return std::path::absolute(&path)
-            .with_context(|| format!("resolve --fleet-bin path: {}", path.display()))
-            .map(Some);
+            .map(Some)
+            .map_err(|_| anyhow::anyhow!("--fleet-bin: the path has no absolute form"));
     }
     let Some(search_path) = std::env::var_os("PATH") else {
         return Ok(None);

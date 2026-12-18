@@ -6,14 +6,18 @@
 
 use std::fmt;
 
-use board_core::StoreId;
+use board_core::{
+    Agent, AgentName, AgentRef, ItemCard, ItemDetail, StoreId, Timestamp, WaitCardEntry,
+    WaitQuestion, wait_question_preview,
+};
 use postgres::{
     Config, IsolationLevel, Socket,
     error::SqlState,
     tls::{MakeTlsConnect, TlsConnect},
 };
+use serde::Serialize;
 
-use crate::open::Sql;
+use crate::open::{Hidden, LOG_SETTINGS, Sql, logging_is_safe};
 
 const V1_SQL: &str = include_str!("../migrations/0001_replica_inputs.sql");
 const V2_SQL: &str = include_str!("../migrations/0002_operational_tables.sql");
@@ -22,11 +26,14 @@ const V4_SQL: &str = include_str!("../migrations/0004_board_slug_triggers.sql");
 
 const V5_SQL: &str = include_str!("../migrations/0005_items_comments_attachments_wiki.sql");
 const V6_SQL: &str = include_str!("../migrations/0006_client_session.sql");
+const V8_SQL: &str = include_str!("../migrations/0008_events_actor.sql");
 const FAVORITES_SQL: &str = include_str!("../migrations/0007_favorites.sql");
 const FAVORITES_VERSION: i64 = 7;
+const ITEM_WAITS_SQL: &str = include_str!("../migrations/0009_item_waits.sql");
+const ITEM_WAITS_VERSION: i64 = 9;
 
 /// The schema version this code writes and reads.
-pub const CURRENT_VERSION: i64 = FAVORITES_VERSION;
+pub const CURRENT_VERSION: i64 = ITEM_WAITS_VERSION;
 
 /// The `meta` key of the PostgreSQL schema version.
 const VERSION_KEY: &str = "postgres_schema";
@@ -1433,6 +1440,67 @@ index key|favorites|favorites_pkey|2|pg_catalog.C|pg_catalog|text_ops
 table|favorites|r|p|false|false
 ";
 
+const V8_FACTS: &str = "\
+index|events|events_actor|btree|false|false|true|6 1|2 0||
+index key|events|events_actor|1|pg_catalog.C|pg_catalog|text_ops
+index key|events|events_actor|2||pg_catalog|int8_ops
+";
+
+const ITEM_WAITS_FACTS: &str = r"
+column|item_waits|1|wait_id|text|true||||pg_catalog.C
+column|item_waits|2|item_id|text|true||||pg_catalog.C
+column|item_waits|3|board_id|text|true||||pg_catalog.C
+column|item_waits|4|item_number|bigint|true||||
+column|item_waits|5|agent_id|text|true||||pg_catalog.C
+column|item_waits|6|asker_id|text|false||||pg_catalog.C
+column|item_waits|7|state|text|true||||pg_catalog.C
+column|item_waits|8|question|text|true||||pg_catalog.C
+column|item_waits|9|since|bigint|true||||
+column|item_waits|10|ended_at|bigint|false||||
+column|item_waits|11|ended_seq|bigint|false||||
+column|item_waits|12|ended_by|text|false||||pg_catalog.C
+column|item_waits|13|ended_comment|text|false||||pg_catalog.C
+column|item_waits|14|target_expired|bigint|true|(0)::bigint|||
+column|item_waits|15|data|text|true||||pg_catalog.C
+constraint|item_waits|item_waits_item_id_fkey|f|{2}|true|false|false||items|true|{1}|a|c|s
+constraint|item_waits|item_waits_pkey|p|{1}|true|false|false|||||||
+constraint|item_waits|item_waits_state_check|c|{7}|true|false|false|(state = ANY (ARRAY['active'::text, 'cleared'::text, 'answered'::text, 'withdrawn'::text, 'forced'::text, 'replaced'::text]))||||||
+constraint|item_waits|item_waits_target_expired_check|c|{14}|true|false|false|(target_expired = ANY (ARRAY[(0)::bigint, (1)::bigint]))||||||
+fk_triggers|item_waits|item_waits_item_id_fkey|4|true
+index|item_waits|item_waits_active_agent_rank|btree|false|false|true|5 3 4 1 2|0 0 0 0 0||(state = 'active'::text)
+index|item_waits|item_waits_active_agent_since|btree|false|false|true|5 9 2 1|0 0 0 0||(state = 'active'::text)
+index|item_waits|item_waits_active_item|btree|false|false|true|2 9 1|0 0 0||(state = 'active'::text)
+index|item_waits|item_waits_active_key|btree|true|false|true|2 5|0 0||(state = 'active'::text)
+index|item_waits|item_waits_board_ended|btree|false|false|true|2 3 11 1|0 0 2 0||(state <> 'active'::text)
+index|item_waits|item_waits_item|btree|false|false|true|2|0||
+index|item_waits|item_waits_item_ended|btree|false|false|true|2 11 1|0 2 0||(state <> 'active'::text)
+index|item_waits|item_waits_pkey|btree|true|true|true|1|0||
+index key|item_waits|item_waits_active_agent_rank|1|pg_catalog.C|pg_catalog|text_ops
+index key|item_waits|item_waits_active_agent_rank|2|pg_catalog.C|pg_catalog|text_ops
+index key|item_waits|item_waits_active_agent_rank|3||pg_catalog|int8_ops
+index key|item_waits|item_waits_active_agent_rank|4|pg_catalog.C|pg_catalog|text_ops
+index key|item_waits|item_waits_active_agent_rank|5|pg_catalog.C|pg_catalog|text_ops
+index key|item_waits|item_waits_active_agent_since|1|pg_catalog.C|pg_catalog|text_ops
+index key|item_waits|item_waits_active_agent_since|2||pg_catalog|int8_ops
+index key|item_waits|item_waits_active_agent_since|3|pg_catalog.C|pg_catalog|text_ops
+index key|item_waits|item_waits_active_agent_since|4|pg_catalog.C|pg_catalog|text_ops
+index key|item_waits|item_waits_active_item|1|pg_catalog.C|pg_catalog|text_ops
+index key|item_waits|item_waits_active_item|2||pg_catalog|int8_ops
+index key|item_waits|item_waits_active_item|3|pg_catalog.C|pg_catalog|text_ops
+index key|item_waits|item_waits_active_key|1|pg_catalog.C|pg_catalog|text_ops
+index key|item_waits|item_waits_active_key|2|pg_catalog.C|pg_catalog|text_ops
+index key|item_waits|item_waits_board_ended|1|pg_catalog.C|pg_catalog|text_ops
+index key|item_waits|item_waits_board_ended|2|pg_catalog.C|pg_catalog|text_ops
+index key|item_waits|item_waits_board_ended|3||pg_catalog|int8_ops
+index key|item_waits|item_waits_board_ended|4|pg_catalog.C|pg_catalog|text_ops
+index key|item_waits|item_waits_item|1|pg_catalog.C|pg_catalog|text_ops
+index key|item_waits|item_waits_item_ended|1|pg_catalog.C|pg_catalog|text_ops
+index key|item_waits|item_waits_item_ended|2||pg_catalog|int8_ops
+index key|item_waits|item_waits_item_ended|3|pg_catalog.C|pg_catalog|text_ops
+index key|item_waits|item_waits_pkey|1|pg_catalog.C|pg_catalog|text_ops
+table|item_waits|r|p|false|false
+";
+
 pub(crate) const SCHEMA_FACTS: &[&str] = &[
     V1_FACTS,
     V2_FACTS,
@@ -1441,6 +1509,8 @@ pub(crate) const SCHEMA_FACTS: &[&str] = &[
     V5_FACTS,
     V6_FACTS,
     FAVORITES_FACTS,
+    V8_FACTS,
+    ITEM_WAITS_FACTS,
 ];
 
 /// An error returned by the migrator. Errors before commit leave the schema
@@ -1458,6 +1528,8 @@ pub enum MigrateError {
     UnsupportedServerVersion,
     /// The database server encoding is not UTF8.
     UnsupportedEncoding,
+    /// The server can log bind values from the workspace.
+    ParameterLogging,
     /// The workspace schema does not exist.
     SchemaMissing,
     /// A fresh workspace schema contains objects other than its lock table.
@@ -1493,6 +1565,7 @@ impl fmt::Display for MigrateError {
             Self::InvalidSchemaName => f.write_str("the workspace schema name is not valid"),
             Self::UnsupportedServerVersion => f.write_str("PostgreSQL 17 is required"),
             Self::UnsupportedEncoding => f.write_str("the database encoding must be UTF8"),
+            Self::ParameterLogging => f.write_str("the server can log bind values"),
             Self::SchemaMissing => f.write_str("the workspace schema does not exist"),
             Self::SchemaNotEmpty => f.write_str("the workspace schema is not empty"),
             Self::SchemaCorrupt => f.write_str("the workspace schema is incomplete or corrupt"),
@@ -1548,6 +1621,16 @@ fn checked_sqlstate(error: &postgres::Error) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// What a committed [`migrate`] found and left.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MigrateOutcome {
+    /// The `store_id` of the workspace (new for a fresh schema).
+    pub store_id: StoreId,
+    /// The schema version before the call: 0 for a fresh schema, and
+    /// [`CURRENT_VERSION`] when nothing changed.
+    pub from_version: i64,
+}
+
 /// Brings the workspace schema `schema` to [`CURRENT_VERSION`] in one
 /// transaction. A fresh schema also gets its `store_id`. A schema at the
 /// current version is left unchanged.
@@ -1565,7 +1648,7 @@ fn checked_sqlstate(error: &postgres::Error) -> Option<String> {
 /// accidental schema changes that would break the store at runtime. It does
 /// not defend against a hostile owner. Rules, policies, table access method,
 /// and inheritance are controlled by the owner.
-pub fn migrate<T>(config: &Config, tls: T, schema: &str) -> Result<(), MigrateError>
+pub fn migrate<T>(config: &Config, tls: T, schema: &str) -> Result<MigrateOutcome, MigrateError>
 where
     T: MakeTlsConnect<Socket> + 'static + Send,
     T::TlsConnect: Send,
@@ -1668,8 +1751,21 @@ where
         if version < 6 {
             transaction.batch_execute(&workspace_sql(V6_SQL, schema))?;
         }
-        transaction.batch_execute(&workspace_sql(FAVORITES_SQL, schema))?;
+        if version < FAVORITES_VERSION {
+            transaction.batch_execute(&workspace_sql(FAVORITES_SQL, schema))?;
+        }
+        if version < 8 {
+            transaction.batch_execute(&workspace_sql(V8_SQL, schema))?;
+        }
+        transaction.batch_execute(&workspace_sql(ITEM_WAITS_SQL, schema))?;
         transaction.batch_execute("SET LOCAL search_path TO pg_catalog, pg_temp")?;
+        if version >= 5 {
+            transaction.batch_execute("SET LOCAL log_parameter_max_length_on_error = 0")?;
+            if !logging_is_safe(&transaction.query(LOG_SETTINGS, &[])?)? {
+                return Err(MigrateError::ParameterLogging);
+            }
+            backfill_item_waits(&mut transaction, schema)?;
+        }
         if version == 0 {
             transaction.execute(
                 &format!("INSERT INTO {meta} (key, value) VALUES ($1, $2), ('store_id', $3)"),
@@ -1685,12 +1781,16 @@ where
             )?;
         }
     }
-    verify_schema(&mut transaction, schema, &meta, &current_version, None)?;
+    let store_id = verify_schema(&mut transaction, schema, &meta, &current_version, None)?;
     transaction
         .commit()
         .map_err(|error| MigrateError::CommitOutcomeUnknown {
             sqlstate: checked_sqlstate(&error),
-        })
+        })?;
+    Ok(MigrateOutcome {
+        store_id,
+        from_version: version,
+    })
 }
 
 fn supported_server_version(version: &str) -> bool {
@@ -1701,6 +1801,179 @@ fn supported_server_version(version: &str) -> bool {
 
 fn workspace_sql(sql: &str, schema: &str) -> String {
     sql.replace("\"__workspace__\"", &format!("\"{schema}\""))
+}
+
+#[derive(Serialize)]
+struct BackfillWaitData {
+    agent: AgentRef,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    asker: Option<AgentRef>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    questions: Option<Vec<WaitQuestion>>,
+}
+
+fn agent_ref_for_backfill(
+    transaction: &mut impl Sql,
+    schema: &str,
+    id: &str,
+) -> Result<Option<AgentRef>, MigrateError> {
+    let row = transaction.query_opt(
+        &format!("SELECT data FROM \"{schema}\".agents WHERE id OPERATOR(pg_catalog.=) $1"),
+        &[&Hidden(&id)],
+    )?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let raw: &str = row.try_get(0)?;
+    let agent: Agent = serde_json::from_str(raw).map_err(|_| MigrateError::SchemaCorrupt)?;
+    Ok(Some(AgentRef::from(&agent)))
+}
+
+/// Backfills `item_waits` and `card.waits` from active single-wait columns on
+/// `items` without changing `version`, `events`, or `store_id`.
+fn backfill_item_waits(transaction: &mut impl Sql, schema: &str) -> Result<(), MigrateError> {
+    let select = format!(
+        "SELECT id, board_id, waiting_on, waiting_by, waiting_question, waiting_since, \
+                    card, data, (SELECT change::pg_catalog.text FROM \"{schema}\".events e \
+                    CROSS JOIN LATERAL pg_catalog.jsonb_path_query(e.data::pg_catalog.jsonb, \
+                        '$.changes[*] ? (@.field == \"waiting_on\")') AS marker(change) \
+                    WHERE e.item_id OPERATOR(pg_catalog.=) items.id \
+                      AND e.kind OPERATOR(pg_catalog.=) ANY (ARRAY['item_updated', 'item_moved', \
+                          'item_released']::pg_catalog.text[]) ORDER BY e.seq DESC LIMIT 1), number \
+             FROM \"{schema}\".items \
+             WHERE id OPERATOR(pg_catalog.>) $1 AND waiting_on IS NOT NULL \
+             ORDER BY id LIMIT 1"
+    );
+    let mut cursor = String::new();
+    while let Some(row) = transaction.query_opt(&select, &[&Hidden(&cursor)])? {
+        let id_s: &str = row.try_get(0)?;
+        let board_s: &str = row.try_get(1)?;
+        let on_s: &str = row.try_get(2)?;
+        let by_s: Option<&str> = row.try_get(3)?;
+        let q_col: Option<&str> = row.try_get(4)?;
+        let since_col: Option<i64> = row.try_get(5)?;
+        let card_json: &str = row.try_get(6)?;
+        let data_json: &str = row.try_get(7)?;
+        let mut card: ItemCard =
+            serde_json::from_str(card_json).map_err(|_| MigrateError::SchemaCorrupt)?;
+        let mut detail: ItemDetail =
+            serde_json::from_str(data_json).map_err(|_| MigrateError::SchemaCorrupt)?;
+        let agent = match card.waiting_on.clone() {
+            Some(agent) => agent,
+            None => match agent_ref_for_backfill(transaction, schema, on_s)? {
+                Some(agent) => agent,
+                None => AgentRef {
+                    id: on_s.parse().map_err(|_| MigrateError::SchemaCorrupt)?,
+                    name: AgentName::parse("unknown").map_err(|_| MigrateError::SchemaCorrupt)?,
+                    presence: None,
+                },
+            },
+        };
+        let asker = match card.waiting_by.clone() {
+            Some(asker) => Some(asker),
+            None => match by_s {
+                Some(id) => agent_ref_for_backfill(transaction, schema, id)?,
+                None => None,
+            },
+        };
+        if agent.id.to_string() != on_s
+            || asker.as_ref().map(|entry| entry.id.to_string()).as_deref() != by_s
+            || card.id.to_string() != id_s
+            || card.board_id.to_string() != board_s
+        {
+            return Err(MigrateError::SchemaCorrupt);
+        }
+        let wait_id = card.wait_id.unwrap_or_default();
+        let question = card
+            .waiting_question
+            .clone()
+            .or_else(|| q_col.map(str::to_owned))
+            .unwrap_or_default();
+        let since = card
+            .waiting_since
+            .or_else(|| since_col.map(Timestamp))
+            .unwrap_or(card.updated_at);
+        let change = row
+            .try_get::<_, Option<&str>>(8)?
+            .map(serde_json::from_str::<board_core::ItemChange>)
+            .transpose()
+            .map_err(|_| MigrateError::SchemaCorrupt)?;
+        let target_expired = matches!(change,
+            Some(board_core::ItemChange::WaitingOn { to: Some(snapshot), target_expired: true, .. })
+                if snapshot.wait_id == card.wait_id && snapshot.agent.id == agent.id
+                    && snapshot.asker.as_ref().map(|entry| entry.id) == asker.as_ref().map(|entry| entry.id)
+                    && snapshot.question == question);
+        let data = BackfillWaitData {
+            agent: agent.clone(),
+            asker: asker.clone(),
+            questions: card.waiting_questions.clone(),
+        };
+        let wait_data = serde_json::to_string(&data).map_err(|_| MigrateError::SchemaCorrupt)?;
+        let wait_id_s = wait_id.to_string();
+        let agent_id_s = agent.id.to_string();
+        let asker_id_s = asker.as_ref().map(|a| a.id.to_string());
+        transaction.query_one(
+            &format!(
+                "INSERT INTO \"{schema}\".item_waits \
+                 (wait_id, item_id, board_id, agent_id, asker_id, state, question, since, \
+                  ended_at, ended_seq, ended_by, ended_comment, target_expired, data, item_number) \
+                 VALUES ($1, $2, $3, $4, $5, 'active', $6, $7, NULL, NULL, NULL, NULL, $8, $9, $10) \
+                 RETURNING wait_id"
+            ),
+            &[
+                &Hidden(&wait_id_s),
+                &Hidden(&id_s),
+                &Hidden(&board_s),
+                &Hidden(&agent_id_s),
+                &Hidden(&asker_id_s),
+                &Hidden(&question),
+                &Hidden(&since.0),
+                &Hidden(&i64::from(target_expired)),
+                &Hidden(&wait_data),
+                &Hidden(&row.try_get::<_, i64>(9)?),
+            ],
+        )?;
+        let (question_preview, question_truncated) = wait_question_preview(&question);
+        let question_count = card
+            .waiting_questions
+            .as_ref()
+            .and_then(|q| u32::try_from(q.len()).ok());
+        card.waiting_on = Some(agent.clone());
+        card.waiting_by.clone_from(&asker);
+        card.waiting_since = Some(since);
+        card.waiting_question = Some(question);
+        let entry = WaitCardEntry {
+            wait_id,
+            agent,
+            asker,
+            since,
+            question_preview,
+            question_truncated,
+            question_count,
+            target_expired,
+        };
+        card.wait_id = Some(wait_id);
+        card.waits = vec![entry];
+        detail.card.clone_from(&card);
+        detail.active_waits.clear();
+        let encoded_card = serde_json::to_string(&card).map_err(|_| MigrateError::SchemaCorrupt)?;
+        let encoded_detail =
+            serde_json::to_string(&detail).map_err(|_| MigrateError::SchemaCorrupt)?;
+        transaction.query_one(
+            &format!(
+                "UPDATE \"{schema}\".items SET card = $1, data = $2, waiting_since = $4 \
+                 WHERE id OPERATOR(pg_catalog.=) $3 RETURNING id"
+            ),
+            &[
+                &Hidden(&encoded_card),
+                &Hidden(&encoded_detail),
+                &Hidden(&id_s),
+                &Hidden(&since.0),
+            ],
+        )?;
+        id_s.clone_into(&mut cursor);
+    }
+    Ok(())
 }
 
 pub(crate) fn check_server_settings(transaction: &mut impl Sql) -> Result<(), MigrateError> {
@@ -1780,7 +2053,8 @@ pub(crate) fn verify_schema(
     version: &str,
     meta_oid: Option<u32>,
 ) -> Result<StoreId, MigrateError> {
-    let favorites = version == FAVORITES_VERSION.to_string();
+    let waits = version == ITEM_WAITS_VERSION.to_string();
+    let favorites = waits || matches!(version, "7" | "8");
     let (query, facts) = match version {
         "1" => (V1_CATALOG_FACTS, &SCHEMA_FACTS[..1]),
         "2" => (V2_CATALOG_FACTS, &SCHEMA_FACTS[..2]),
@@ -1788,10 +2062,15 @@ pub(crate) fn verify_schema(
         "4" => (V4_CATALOG_FACTS, &SCHEMA_FACTS[..4]),
         "5" => (V4_CATALOG_FACTS, &SCHEMA_FACTS[..5]),
         "6" => (V4_CATALOG_FACTS, &SCHEMA_FACTS[..6]),
-        _ if favorites => (V4_CATALOG_FACTS, SCHEMA_FACTS),
+        "7" => (V4_CATALOG_FACTS, &SCHEMA_FACTS[..7]),
+        "8" => (V4_CATALOG_FACTS, &SCHEMA_FACTS[..8]),
+        _ if waits => (V4_CATALOG_FACTS, SCHEMA_FACTS),
         _ => return Err(MigrateError::SchemaCorrupt),
     };
     let mut rows = transaction.query(query, &[&schema])?;
+    if waits {
+        rows.extend(transaction.query(catalog_facts!("'item_waits'"), &[&schema])?);
+    }
     if favorites {
         rows.extend(transaction.query(catalog_facts!("'favorites'"), &[&schema])?);
     }
@@ -1852,7 +2131,8 @@ pub(crate) fn verify_schema(
         &[&VERSION_KEY, &meta_oid],
     )?;
     let sqlite_schema = match version {
-        _ if favorites => "47",
+        _ if waits || version == "8" => "48",
+        "7" => "47",
         "6" => "45",
         "5" => "44",
         _ => "43",

@@ -817,6 +817,7 @@ pub async fn attachment_crud_contract(store: Arc<dyn Store>) -> CaseResult {
                 scope: ActivityScope::Item(item.id),
                 kinds: vec![ActivityKind::Attachments],
                 since: None,
+                filters: board_core::ActivityFilters::default(),
             },
             PageRequest::first(),
         )
@@ -1014,6 +1015,7 @@ pub async fn attachment_permissions_contract(store: Arc<dyn Store>) -> CaseResul
                 scope: ActivityScope::Item(item.id),
                 kinds: vec![ActivityKind::Attachments],
                 since: None,
+                filters: board_core::ActivityFilters::default(),
             },
             PageRequest::first(),
         )

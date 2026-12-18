@@ -1344,8 +1344,16 @@ export type HandoffReason = "assigned" | "claimed" | "released" | "stolen" | "re
 /** `activity` kind groups (the daemon maps each to event kinds). */
 export type ActivityKind = "handoff" | "status" | "edits" | "comments" | "subscribers" | "deps" | "waiting" | "fields" | "mentions" | "attachments" | "relations";
 
-/** `activity`: exactly one of `board`, `project`, `item`; newest first, keyset-paged with `after`. */
-export type ActivityParams = ({ board: string; project?: never; item?: never } | { project: string; board?: never; item?: never } | { item: string; board?: never; project?: never }) & {
+/** `activity` requires one scope. The `activity.filters` feature adds `all_boards` and the three optional filters. */
+export type ActivityParams = (
+  | { board: string; project?: never; item?: never; all_boards?: never }
+  | { project: string; board?: never; item?: never; all_boards?: never }
+  | { item: string; board?: never; project?: never; all_boards?: never }
+  | { all_boards: true; board?: never; project?: never; item?: never }
+) & {
+  source?: string;
+  boards?: string[];
+  projects?: string[];
   kinds?: ActivityKind[];
   /** A board cursor, or Unix milliseconds. */
   since?: Cursor | Timestamp;
@@ -1435,7 +1443,7 @@ export interface Methods {
   remove_subscribers: { params: { item: string; agents: string[]; if_version?: number }; result: ItemWritten };
   /** The item's events in sequence order (oldest first, or newest first with `newest_first`, feature `list.newest_first`). */
   item_history: { params: { item: string; limit?: number; after?: PageToken; since?: Cursor | Timestamp; newest_first?: boolean }; result: Paged<EventEnvelope> };
-  /** Item-scoped events of a board, project or item, newest first (manifest feature `activity`). */
+  /** Activity events in the selected scope, newest first (manifest feature `activity`). */
   activity: { params: ActivityParams; result: Paged<EventEnvelope> };
   get_description_revision: { params: { item: string; revision: number }; result: DescriptionRevisionResult };
   /** Removes every stored revision but the current text; logged as an event. */

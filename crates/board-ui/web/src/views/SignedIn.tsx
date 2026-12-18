@@ -19,7 +19,7 @@ export function initials(name: string): string {
  * Without one, "Reconnecting…" while hello is retried, or a "Not signed in"
  * chip that opens how to sign in.
  */
-export function SignedIn(props: { agent: Agent | null; identity: Identity }): JSX.Element {
+export function SignedIn(props: { agent: Agent | null; identity: Identity; activity?: boolean; toggle: () => void }): JSX.Element {
   return (
     <Show
       when={props.agent}
@@ -31,21 +31,30 @@ export function SignedIn(props: { agent: Agent | null; identity: Identity }): JS
         </Show>
       }
     >
-      {(agent) => (
-        <span
-          class="signed-in"
-          data-testid="signed-in"
-          data-kind={agent().kind}
-          title={redactText(`Signed in as ${agent().name} (${agent().kind})`)}
-        >
-          {/* Narrow top bars show the initials; the name stays for assistive technology. */}
-          <span class="signed-in-initials" aria-hidden="true">
-            {initials(agent().display_name || agent().name)}
-          </span>
-          <span class="signed-in-name">{redactText(agent().display_name || agent().name)}</span>
-          <span class="signed-in-kind">{agent().kind}</span>
-        </span>
-      )}
+      {(agent) => {
+        const title = (): string => redactText(`Signed in as ${agent().name} (${agent().kind})`);
+        const content = () => (
+          <>
+            <span class="signed-in-initials" aria-hidden="true">{initials(agent().display_name || agent().name)}</span>
+            <span class="signed-in-name">{redactText(agent().display_name || agent().name)}</span>
+            <span class="signed-in-kind">{agent().kind}</span>
+          </>
+        );
+        return (
+          <Show when={props.activity !== undefined} fallback={<span class="signed-in" data-testid="signed-in" data-kind={agent().kind} title={title()}>{content()}</span>}>
+            <button type="button" class="signed-in" data-testid="signed-in" data-kind={agent().kind}
+              title={`${title()} · My Activity`} aria-label="My Activity" aria-description={title()} aria-expanded={props.activity} aria-controls="activity-panel"
+              onClick={props.toggle} onKeyDown={(e) => {
+                if (e.key !== "Escape" || !props.activity) return;
+                e.preventDefault();
+                e.stopPropagation();
+                props.toggle();
+              }}>
+              {content()}
+            </button>
+          </Show>
+        );
+      }}
     </Show>
   );
 }

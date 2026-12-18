@@ -495,6 +495,7 @@ pub async fn mentions_side_effects_and_current_search_contract(
                 scope: ActivityScope::Item(item.id),
                 kinds: vec![ActivityKind::Mentions],
                 since: None,
+                filters: board_core::ActivityFilters::default(),
             },
             PageRequest::first(),
         )
