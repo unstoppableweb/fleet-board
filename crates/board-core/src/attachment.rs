@@ -534,8 +534,8 @@ mod tests {
             "{case} rewrite must keep the path and leaf token-free"
         );
         let expected_leaf = format!("bat-{}", "a".repeat(52));
-        assert!(stored.file_name() == expected_leaf);
-        assert!(AttachmentName::sanitize(stored.as_str()) == stored);
+        assert_eq!(stored.file_name(), expected_leaf);
+        assert_eq!(AttachmentName::sanitize(stored.as_str()), stored);
         assert!(
             stored
                 .as_str()
@@ -554,8 +554,8 @@ mod tests {
         assert!(!crate::holds_token(&encoded));
         let safe = AttachmentName::sanitize(&encoded);
         let expected = format!("{folder}/attachment");
-        assert!(safe.as_str() == expected);
-        assert!(AttachmentName::sanitize(safe.as_str()) == safe);
+        assert_eq!(safe.as_str(), expected);
+        assert_eq!(AttachmentName::sanitize(safe.as_str()), safe);
     }
 
     #[test]
@@ -566,8 +566,8 @@ mod tests {
         let extra = format!("{raw}.other_name");
         assert!(!crate::holds_token(&extra));
         let safe = AttachmentName::sanitize(&extra);
-        assert!(safe.as_str() == "x/x/x/x/x/x/x/attachment");
-        assert!(AttachmentName::sanitize(safe.as_str()) == safe);
+        assert_eq!(safe.as_str(), "x/x/x/x/x/x/x/attachment");
+        assert_eq!(AttachmentName::sanitize(safe.as_str()), safe);
     }
 
     #[test]

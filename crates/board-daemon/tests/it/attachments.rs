@@ -904,7 +904,10 @@ async fn seed_flat_upload_digest(
 async fn assert_flat_upload_retry(case: &str, raw: &str, flat: &str) -> TestResult {
     assert!(!board_core::holds_token(raw));
     assert!(!board_core::holds_token(flat));
-    assert!(board_core::AttachmentName::legacy_upload_name(raw).as_str() == flat);
+    assert_eq!(
+        board_core::AttachmentName::legacy_upload_name(raw).as_str(),
+        flat
+    );
     let temp = tempfile::tempdir()?;
     let local = Arc::new(LocalBlobStore::open(temp.path().join("attachments")).await?);
     let (home, board, actor, item) = Box::pin(setup(local)).await?;
@@ -919,7 +922,7 @@ async fn assert_flat_upload_retry(case: &str, raw: &str, flat: &str) -> TestResu
     let first = service
         .upload(request(flat), &actor, None, &mut Cursor::new(b"x"))
         .await?;
-    assert!(first.attachment.name.as_str() == flat);
+    assert_eq!(first.attachment.name.as_str(), flat);
     let old = seed_flat_upload_digest(&home, &first.attachment, flat).await?;
     let saved = board
         .store()
@@ -946,7 +949,7 @@ async fn assert_flat_upload_retry(case: &str, raw: &str, flat: &str) -> TestResu
     );
     let replay = retry.map_err(|_| "unexpected replay error")?;
     assert!(replay.replayed);
-    assert!(replay.attachment == first.attachment);
+    assert_eq!(replay.attachment, first.attachment);
     assert_eq!(replay.cursor, first.cursor);
     assert!(
         serde_json::to_value(&replay.attachment)?
