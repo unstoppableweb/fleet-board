@@ -1969,7 +1969,8 @@ In the board, check bounded text, attribute and URL groups separately
 and joined. Never insert the results into the board DOM.
 For images, accept literal base64 PNG, JPEG, GIF and WebP data URLs in
 markup and CSS. Apply `imageInfo` and `imageBudgetProblem` before display.
-Use checked source for unsupported image formats and CSS URL syntax.
+Use checked Source and Download for embedded fonts, audio, video,
+unsupported image formats and unsupported CSS URL syntax.
 Show Source only after both checks pass. Otherwise use a fixed notice.
 The shell checks up to 262,144 nodes and 262,144 attributes. This allows
 large tables within the file limit. For unsupported markup or a depth

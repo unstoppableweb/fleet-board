@@ -13,7 +13,7 @@ function project(html) {
   const parse = value => new DOMParser().parseFromString(value, "text/html");
   const parsed = parse(html);
   const text = [], attrs = [], body = [], lines = [], urls = [], images = [];
-  function destination(value, kind) {
+  function destination(value, raster) {
     const url = new URL(value, location).href;
     const decoded = url.replace(/%(?:[0-7][\da-f]|[cd][\da-f]%[89ab][\da-f]|e[\da-f](?:%[89ab][\da-f]){2}|f[\da-f](?:%[89ab][\da-f]){3})/gi, part => {
       try { return decodeURIComponent(part); } catch { return part; }
@@ -21,22 +21,18 @@ function project(html) {
     if ((space -= url.length + decoded.length) < 0) throw limit;
     urls.push(url, decoded);
     if (/^https?:/.test(url)) return;
-    if (kind && kind.test(url) && url.length <= limit) {
-      if (kind !== image) return;
+    if (raster && /^data:image\/(png|gif|jpeg|webp);base64,[a-z\d+/]+=*$/i.test(url) && url.length <= limit) {
       try { images.push(Uint8Array.from(atob(url.split(",")[1]), char => char.charCodeAt(0))); return; } catch {}
     }
     sourceOnly = true;
   }
-  const image = /^data:image\/(png|gif|jpeg|webp);base64,[a-z\d+/]+=*$/i;
-  const media = /^data:(audio|video)\/[\w.+-]+[;,]/i, font = /^data:font\/[\w.+-]+[;,]/i;
-  function style(value, kind = image) {
+  function style(value) {
     if (/\\|(?:image-set|image|src|attr)\(/i.test(value)) sourceOnly = true;
     const rest = value.replace(/url\(\s*(?:"([^"]*)"|'([^']*)'|([^\s'"()]+))\s*\)/gi, (part, double, single, bare) => {
-      destination(double ?? single ?? bare, kind);
+      destination(double ?? single ?? bare, true);
       return "";
     });
     if (/url\(|data:/i.test(rest.replace(/[\t\r\n]/g, ""))) sourceOnly = true;
-    return "";
   }
   function visit(node, depth, visible) {
     if (--nodes < 0) throw limit;
@@ -50,7 +46,7 @@ function project(html) {
     if (!tag) return;
     if (tag === "style") {
       if (node.childElementCount) sourceOnly = true;
-      else style(node.textContent.replace(/@font-face\s*\{[^{}]*\}/gi, rule => style(rule, /\bsrc\s*:/i.test(rule) && font)));
+      else style(node.textContent);
     }
     if (tag === "template" && (node.hasAttribute("shadowrootmode") || node.hasAttribute("shadowroot"))) throw "blocked";
     if (node.hasAttribute("srcdoc") || /^(animate.*|set)$/i.test(tag) || (tag === "link" && /prefetch|preconnect|prerender/i.test(node.getAttribute("rel")))) sourceOnly = true;
@@ -58,8 +54,7 @@ function project(html) {
       if (attrs.length >= limit || (values -= value.length) < 0) throw limit;
       attrs.push(value);
       if (/^(href|src|action|formaction|poster|background|cite|longdesc|usemap|manifest|codebase|lowsrc|dynsrc|profile|icon)$/i.test(name) || (name === "data" && tag === "object")) {
-        const raster = /^(background:|poster:|src:(img|input)$|href:(image|feImage)$)/.test(name + ":" + tag);
-        destination(value, raster ? image : name === "src" && node.matches("audio,video,audio>source,video>source") && media);
+        destination(value, /^(background:|poster:|src:(img|input)$|href:(image|feImage)$)/.test(name + ":" + tag));
       } else if (name === "style" || node instanceof SVGElement) style(value);
       if (/^(ping|archive|attributionsrc)$/i.test(name)) value.split(/[\t\n\f\r ]+/).forEach(part => destination(part));
       if (/^(srcset|imagesrcset)$/i.test(name)) sourceOnly = true;

@@ -27,8 +27,6 @@ test("HTML report: static content, style and tab lifetime", async ({ page }) => 
     }</script>`;
   await upload(state, { item, name: "disk.html", type: "text/html" }, Buffer.from(html.padEnd(262144)));
   await upload(state, { item, name: "other.txt", type: "text/plain" }, Buffer.from("Notes"));
-  const details = `<html>${"<div>".repeat(140)}Details${"</div>".repeat(140)}`;
-  await upload(state, { item, name: "details.html", type: "text/html" }, Buffer.from(details));
   const large = Buffer.from(TINY_PNG);
   large.writeUInt32BE(20000, 16);
   const image = (bytes: Buffer) => `data:image/png;base64,${bytes.toString("base64")}`;
@@ -39,10 +37,17 @@ test("HTML report: static content, style and tab lifetime", async ({ page }) => 
   tile.write("acTL", 37);
   tile.writeUInt32BE(2, 41);
   const plot = (bytes: Buffer) => `<style>body{background:url('${image(bytes)}')}</style>`;
-  for (const [name, body] of Object.entries({
+  const sourceOnly = {
+    details: `<html>${"<div>".repeat(140)}Details${"</div>".repeat(140)}`,
     chart: `<!doctype html><img src="${image(large)}">`,
     plot: `<!doctype html>${plot(large)}`,
     tiles: `<!doctype html>${plot(tile)}<img src="${image(tile)}"><img src="${image(tile)}">`,
+    font: `<html><style>@font-face{font-family:sample;src:url(data:font/woff2;base64,d09GMg==)}</style>`,
+    audio: `<html><audio src="data:audio/wav;base64,UklGRg=="></audio>`,
+    video: `<html><video><source src="data:video/mp4;base64,YWJj"></video>`,
+  };
+  for (const [name, body] of Object.entries({
+    ...sourceOnly,
     summary: `<html>${table}`, draft: `<html><p>Summary${table}</p>`,
     labels: `<!doctype html><p><b title="${"x".repeat(200)}">One</p><p>Two</p>`,
   })) {
@@ -77,21 +82,17 @@ test("HTML report: static content, style and tab lifetime", async ({ page }) => 
   await report.getByRole("button", { name: /Rendered/ }).press("Escape");
   await expect(page.getByTestId("attachment-preview")).toHaveCount(0);
   await expect(open).toBeFocused();
-  await section(page).getByTestId("attachment-open").filter({ hasText: "details.html" }).click();
-  await check.click();
-  await expect(report.getByRole("status")).toContainText("too complex to show");
-  await expect(report.getByTestId("preview-text")).toHaveText(details);
-  await expect(report.getByRole("button", { name: "Retry" })).toHaveCount(0);
-  await expect(report.locator("iframe")).toHaveCount(0);
-  await expect(page.getByTestId("preview-download")).toBeVisible();
   await section(page).getByTestId("attachment-open").filter({ hasText: "summary.html" }).click();
   await check.click();
   await expect(guest.locator("td")).toHaveText("42");
   await expect(guest.locator("img")).toHaveJSProperty("naturalWidth", 1);
-  for (const name of ["chart.html", "plot.html", "tiles.html"]) {
-    await section(page).getByTestId("attachment-open").filter({ hasText: name }).click();
+  for (const [name, body] of Object.entries(sourceOnly)) {
+    await section(page).getByTestId("attachment-open").filter({ hasText: `${name}.html` }).click();
     await check.click();
     await expect(report).toHaveAttribute("data-state", "complex");
+    await expect(report.getByRole("status")).toContainText("too complex to show");
+    await expect(report.getByTestId("preview-text")).toHaveText(body);
+    await expect(page.getByTestId("preview-download")).toBeVisible();
     await expect(report.locator("iframe, button")).toHaveCount(0);
   }
   const limits = await page.evaluateHandle(() => {
