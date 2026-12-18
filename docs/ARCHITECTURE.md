@@ -5593,12 +5593,12 @@ returns.
 `boardd migrate --database-schema NAME [--database-sslmode MODE]
 [--database-ca-file PATH]` runs `Endpoint::migrate` on a blocking thread. It
 starts no daemon, uses no `--home` directory, takes the workspace lock
-(exit 3 while a boardd serves the schema) and installs no tracing
+(exit 3 if another session holds the lock) and installs no tracing
 subscriber, as `redact-tokens` does. It prints `schema:`, `store_id:`
 and `version: <from> -> <to> (created|upgraded|already current)` on stdout.
-Exit codes: 0 done; 1 a connection, TLS, authentication, lock wait, server or
-commit failure; 2 a usage or configuration error; 3 a boardd serves the
-schema; 4 a workspace that refuses
+Exit codes: 0 done; 1 a connection, TLS, authentication, lock wait, server,
+parameter logging or commit failure; 2 a usage or configuration error;
+3 another session holds the lock; 4 a workspace that refuses
 migration (`SchemaMissing`, `SchemaNotEmpty`, `SchemaCorrupt`,
 `SchemaNotCurrent`, `Newer`, `VersionUnreadable`). The owner URL is read only
 from `BOARD_DATABASE_OWNER_URL` or `BOARD_DATABASE_OWNER_URL_FILE` (the runtime
@@ -5624,9 +5624,9 @@ dedicated session without waiting, and refuses a read-only server.
 `WorkspaceLock::release` returns after the session is closed and the
 lock is free. `boardd migrate` takes it. The URL must send the lock,
 migrate and daemon sessions to the same writable server: no code checks
-this. The lock is not a fence: a boardd whose session ends keeps its
-writer to its end, and no code detects that yet (fencing and detection
-are follow-up work).
+this. The daemon does not take the lock. The lock does not fence the
+store writer: loss of the lock session releases the lock without stopping
+the writer. Daemon locking and detection of lock loss are separate work.
 
 `PgStore` (public with the `store` feature) stages the first part of
 the trait (`store/store_impl.rs` lists it). `PgStore::open` opens it, and
@@ -5733,8 +5733,8 @@ run the migration. Start matching clients only on success. The migration
 holds the `settings.postgres_write_lock` row lock for its transaction.
 The upgrade from schema 8 to 9 has no enforced writer fence: no released
 `boardd` serves PostgreSQL before this step. An open version 8 writer can
-resume writes at commit. From schema 9 on, the planned fence is a
-per-schema lock that `boardd` and `boardd migrate` take.
+resume writes at commit. The per-schema advisory lock held by
+`boardd migrate` excludes other lock holders, not these writers.
 
 Migration `0005` creates or locks the `settings.postgres_write_lock` row
 before its DDL takes locks on tables used by writers. The store writer

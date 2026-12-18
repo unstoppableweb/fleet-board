@@ -90,11 +90,10 @@ settings above to existing roles. If `auto_explain` is loaded, pin
 `auto_explain.log_min_duration = -1` for both roles. Start matching clients
 only on success.
 
-Stop `boardd` first. The command starts no daemon. It takes the
-workspace lock (see "The workspace lock"): while a boardd serves the
-schema, the command exits 3 and changes nothing. It makes the schema the
-first time and upgrades it on a next run. A second run on a current
-schema changes nothing. It uses no `--home` directory.
+The command takes the [workspace lock](#the-workspace-lock). If another
+session holds the lock, the command exits 3 and changes nothing. It
+creates or upgrades the schema. A run on a current schema changes
+nothing. The command starts no daemon and uses no `--home` directory.
 
 ```sh
 export BOARD_DATABASE_OWNER_URL_FILE=/run/secrets/board-owner-url
@@ -124,7 +123,7 @@ The `store_id` stays the same on every next run.
 | 0 | Done, also when the schema was already current. |
 | 1 | A failure: connection, TLS, authentication, lock wait, server version, encoding or parameter logging, or an unknown commit result (run the command again). |
 | 2 | A usage or configuration error: an option, the schema name, the URL, the CA file or the URL file. |
-| 3 | A boardd is serving the schema: stop it first. |
+| 3 | Another session holds the workspace lock. |
 | 4 | The workspace refuses migration: the schema is missing, not empty, corrupt, not usable as the current schema, newer than this build, or has an unreadable version. |
 
 After a TLS failure, a second line names the class: the certificate is not
@@ -132,10 +131,9 @@ trusted, not valid for the host, or expired.
 
 ## The workspace lock
 
-One boardd serves a schema. A session-level advisory lock on a key made
-from the schema name enforces this. `boardd migrate` takes the lock. The
-lock is per database, not per role. It never waits: a second holder
-exits 3 immediately.
+`boardd migrate` takes a session-level advisory lock on a key made from
+the schema name. The lock is per database, not per role. The daemon does
+not take this lock. The lock does not replace the offline upgrade.
 
 - **The key:** one 64-bit number for `pg_try_advisory_lock(bigint)`. It
   is the first 8 bytes of SHA-256 over the text `fleet-board workspace
@@ -147,7 +145,7 @@ exits 3 immediately.
 - **Reserved values:** a program that uses the one-number form of the
   advisory lock functions in the same database must not use these
   values. The two-number form is a different key space.
-- **A stopped boardd:** a clean stop and a crash free the lock when the
+- **A stopped lock holder:** a clean stop and a crash free the lock when the
   server ends the session. After a crash of the host, or a network
   partition, the server ends the session when its server-side keepalive
   probes fail. Exit 3 after such a stop is normal: try again after a
@@ -164,11 +162,9 @@ exits 3 immediately.
   client socket of a session when the server or the network path is
   dead. They are a separate setting: they do not free the lock on the
   server, and the writer does not react to them (see "Not a fence").
-- **Not a fence:** the lock does not fence the store's writer. A boardd
-  whose session ends (`pg_terminate_backend`, a failover, a restart or a
-  partition) keeps its writer to its end, and boardd does not detect the
-  end of the session in this version. A second boardd can take the lock
-  and write at the same time.
+- **Not a fence:** the store writer uses a separate session. Loss of the
+  lock session frees the lock without stopping the writer. Another
+  session can then take the lock while that writer is active.
 - **One writable server:** the lock session uses the same URL as the
   migrate session and the store. The URL must send all of these sessions
   to the same writable server. Not supported: a DNS name or a proxy that
@@ -180,7 +176,7 @@ exits 3 immediately.
   server, or use session pooling.
 - **Role settings:** do not set `idle_session_timeout` or
   `idle_in_transaction_session_timeout` for the runtime role.
-- **Connections:** one boardd uses 7 sessions of the runtime role: 1
+- **Connections:** the planned daemon uses 7 sessions of the runtime role: 1
   writer, 5 readers and 1 lock session. `boardd migrate` uses 1 for the
   lock and 1 for the migration. Set `max_connections` and the connection
   cap of the roles for them.

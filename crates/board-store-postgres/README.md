@@ -87,9 +87,10 @@ Run the migration with the migrator role. The wait backfill checks the
 logging settings and sets `log_parameter_max_length_on_error` to zero in
 the transaction. On success, start only clients for the new schema version.
 The upgrade from schema 8 to 9 has no enforced writer fence: no released
-`boardd` serves PostgreSQL before this step. From schema 9 on, the
-planned fence is a per-schema lock that `boardd` and
-`boardd migrate` take. Do not use a rolling upgrade.
+`boardd` serves PostgreSQL before this step. `boardd migrate` takes the
+per-schema advisory lock and exits 3 if another session holds it. The
+daemon does not take this lock. An open schema 8 writer can resume writes
+at commit. Do not use a rolling upgrade.
 
 Migration `0005` runtime privileges are listed below. Revision tables
 permit inserts and deletion for retention. The erasure ledger permits a
