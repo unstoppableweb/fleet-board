@@ -37,10 +37,21 @@ use tokio_postgres::tls::{
 use tokio_rustls::TlsConnector;
 
 use crate::{
+    lock::{LockError, WorkspaceLock},
     migrate::{self, MigrateError, MigrateOutcome},
     open::{self, RuntimeOpenError},
     store::PgStore,
 };
+
+/// Short keepalives close a dead peer under a stalled connect, and
+/// let the server see a vanished host and free its session.
+pub(crate) fn with_keepalives(config: &mut Config) {
+    config
+        .keepalives(true)
+        .keepalives_idle(std::time::Duration::from_secs(10))
+        .keepalives_interval(std::time::Duration::from_secs(5))
+        .keepalives_retries(3);
+}
 
 /// The URL text is at most this many bytes.
 const MAX_URL_BYTES: usize = 4096;
@@ -549,6 +560,16 @@ impl Endpoint {
             .connect(self.connector.clone())
             .map_err(|_| RuntimeOpenError::Database)?;
         open::open_runtime(&mut client, schema, expected)
+    }
+
+    /// Takes the lock of the workspace `schema` ([`WorkspaceLock`]) and
+    /// never waits for it. Blocks: call it off Tokio worker threads.
+    ///
+    /// # Errors
+    ///
+    /// A fixed-text [`LockError`].
+    pub fn lock_workspace(&self, schema: &str) -> Result<WorkspaceLock, LockError> {
+        WorkspaceLock::take(&self.url.config, self.connector.clone(), schema)
     }
 
     /// Opens the store of `schema` ([`PgStore::open`]). Blocks: call it off

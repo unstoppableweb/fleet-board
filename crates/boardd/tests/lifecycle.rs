@@ -1447,6 +1447,16 @@ impl Drop for LiveWorkspace {
     }
 }
 
+/// Whether the `meta` table of `schema` exists, read as the
+/// administrator.
+fn meta_exists(admin: &mut postgres::Client, schema: &str) -> TestResult<bool> {
+    let row = admin.query_one(
+        &format!("SELECT pg_catalog.to_regclass('{schema}.meta') IS NOT NULL"),
+        &[],
+    )?;
+    Ok(row.try_get(0)?)
+}
+
 /// The live fixture connects only to a loopback IP address or a Unix
 /// socket: a host name (`localhost` too) or another address is refused
 /// before any connect. Its errors are fixed text with no part of the
@@ -1558,14 +1568,17 @@ fn unique_nanos() -> u128 {
 /// A live `boardd migrate` against a disposable PostgreSQL server (the
 /// `postgres` CI job runs it with `--ignored`; the `rust` job has no server).
 /// The owner URL comes from a 0600 file behind a symbolic link, with a line
-/// end. The first run creates the schema, the second finds it current with
-/// the same store id, and a schema that does not exist exits 4.
+/// end. A workspace lock that a session has taken exits 3 before the
+/// first run, and the schema has no `meta` table. Then the first run
+/// creates the schema, the second finds it current with the same store
+/// id, a lock that a session has taken exits 3 again, and a schema that
+/// does not exist exits 4.
 #[test]
 #[ignore = "needs BOARD_TEST_POSTGRES_URL; the postgres CI job runs it"]
 fn boardd_migrate_creates_then_finds_the_schema_current() -> TestResult {
     let server = std::env::var("BOARD_TEST_POSTGRES_URL")
         .map_err(|_| "BOARD_TEST_POSTGRES_URL is not set")?;
-    let workspace = LiveWorkspace::new(&server)?;
+    let mut workspace = LiveWorkspace::new(&server)?;
     let home = tempfile::Builder::new()
         .prefix("fb-migrate-live-")
         .tempdir_in("/tmp")?;
@@ -1587,6 +1600,23 @@ fn boardd_migrate_creates_then_finds_the_schema_current() -> TestResult {
     };
     let version = board_store_postgres::CURRENT_VERSION;
     let warning = "boardd: warning: database TLS is off (loopback only)\n";
+    let busy = format!("{warning}boardd: a boardd is serving this workspace; stop it first\n");
+    // A holder of the workspace lock stops the first migration before
+    // any step: the schema has no `meta` table. The migration runs when
+    // the holder releases the lock.
+    let holder = board_store_postgres::Endpoint::new(
+        &workspace.url,
+        board_store_postgres::TlsMode::Disable,
+        None,
+    )?;
+    let lock = holder.lock_workspace(&workspace.schema)?;
+    let (code, stdout, stderr) = run(&workspace.schema)?;
+    assert_eq!(
+        (code, stdout.as_str(), stderr.as_str()),
+        (Some(3), "", busy.as_str())
+    );
+    assert!(!meta_exists(&mut workspace.admin, &workspace.schema)?);
+    runtime.block_on(lock.release());
     let (code, first, stderr) = run(&workspace.schema)?;
     assert_eq!((code, stderr.as_str()), (Some(0), warning));
     let mut lines = first.lines();
@@ -1603,6 +1633,7 @@ fn boardd_migrate_creates_then_finds_the_schema_current() -> TestResult {
         Some(format!("version: 0 -> {version} (created)").as_str())
     );
     assert_eq!(lines.next(), None);
+    assert!(meta_exists(&mut workspace.admin, &workspace.schema)?);
     let (code, second, stderr) = run(&workspace.schema)?;
     assert_eq!((code, stderr.as_str()), (Some(0), warning));
     assert_eq!(
@@ -1612,6 +1643,17 @@ fn boardd_migrate_creates_then_finds_the_schema_current() -> TestResult {
             &format!("version: {version} -> {version} (already current)")
         )
     );
+    // A holder of the workspace lock stops a migration of a current
+    // schema with exit 3 too.
+    let lock = holder.lock_workspace(&workspace.schema)?;
+    let (code, stdout, stderr) = run(&workspace.schema)?;
+    assert_eq!(
+        (code, stdout.as_str(), stderr.as_str()),
+        (Some(3), "", busy.as_str())
+    );
+    runtime.block_on(lock.release());
+    let (code, _, _) = run(&workspace.schema)?;
+    assert_eq!(code, Some(0));
     let (code, stdout, stderr) = run("fbt_boardd_no_such_schema")?;
     assert_eq!((code, stdout.as_str()), (Some(4), ""));
     assert_eq!(
