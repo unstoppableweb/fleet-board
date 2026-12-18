@@ -766,6 +766,7 @@ export interface AnswerWaitWritten {
 // ---- Attachments (phase 13, manifest feature `attachments`) -------------------
 
 export const ATTACHMENTS_FEATURE = "attachments";
+export const ATTACHMENT_PATHS_FEATURE = "attachment.paths";
 /** The upload route (`PUT`, raw body) and the download route (`GET`, bearer header). */
 export const PATH_ATTACHMENTS = "/api/v1/attachments";
 export type AttachmentId = string; // att_…
@@ -780,6 +781,7 @@ export interface Attachment {
   comment_id?: CommentId;
   /** Sanitised by the daemon; agent-written text all the same. */
   name: string;
+  path?: string;
   size: number;
   /** As stored (sniffed by the daemon), never the name's extension. */
   content_type: string;

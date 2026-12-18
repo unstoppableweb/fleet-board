@@ -54,6 +54,7 @@ export function toUploads(files: Iterable<File>): UploadFile[] {
 /** What the section and the comment form need from the panel. */
 export interface AttachmentsEnv {
   controller: ItemController;
+  paths?: boolean;
   track: () => void;
   now: Accessor<number>;
   self: string | null;

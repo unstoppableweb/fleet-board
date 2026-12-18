@@ -16,7 +16,7 @@ import { redactText } from "../safeLinks";
 import { Button } from "../ui/Button";
 import "./panelStyles";
 import { CloseIcon } from "../ui/icons";
-import { attachmentName } from "./attachmentName";
+import { attachmentName, attachmentPath } from "./attachmentName";
 import { lazyPanel } from "./lazy";
 
 const AttachmentTree = lazyPanel(() => import("./files/AttachmentTree").then(module => module.default), "the attachment list");
@@ -187,7 +187,7 @@ export default function AttachmentsSection(p: { env: AttachmentsEnv; frozen: () 
         </Button>
       </div>
       <Show when={list().length > 0} fallback={<p class="muted attach-hint">{store.attachments.loaded || failed() ? "No attachments. Drop files here or use Attach files." : "Loading…"}</p>}>
-        <Show when={count() > 1 || list().length > 1 || list()[0]?.name.includes("/")} fallback={
+        <Show when={count() > 1 || list().length > 1 || list().some(file => attachmentPath(file, p.env.paths))} fallback={
           <ul class="attachments" data-testid="attachments"><For each={list()}>{file => <li>{row(file)}</li>}</For></ul>
         }>
           <AttachmentTree env={p.env} files={list()} row={row} />

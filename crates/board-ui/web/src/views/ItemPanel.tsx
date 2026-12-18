@@ -18,7 +18,7 @@ import { historyProgress, mergeFeed, type FeedCache, type FeedEntry } from "../s
 import { groupFeed, stableRows, type FeedGroup as Group, type FeedRow } from "../store/feedGroups";
 import { FeedGroup } from "./FeedGroup";
 import { ActorTag } from "./ActorTag";
-import type { Attachment, WaitQuestion } from "../api/types";
+import { ATTACHMENT_PATHS_FEATURE, type Attachment, type WaitQuestion } from "../api/types";
 import { MoreRows, RevisionDiff, Row, type PartContext } from "./Activity";
 import { accessLink, redactText, safeHref, shownTarget, tokenTableSettled, UNLINKED_TITLE } from "../safeLinks";
 import { agentLabel, listAgents } from "../store/agents";
@@ -625,6 +625,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
   /** The attachment views' needs: the notice, and the panel's own wording of refusals. */
   const attachEnv: AttachmentsEnv = {
     controller,
+    paths: props.features?.includes(ATTACHMENT_PATHS_FEATURE),
     track,
     now,
     self: props.self,
