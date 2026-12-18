@@ -2,9 +2,10 @@
 
 This crate migrates and validates the PostgreSQL workspace schema for the
 store, and stages the first part of the PostgreSQL `Store`. `boardd` uses it
-for `boardd migrate` only (see [`docs/postgres.md`](../../docs/postgres.md));
-the daemon does not start on it, and it is not ready for production use: the
-store wiring follow-up is open. It requires
+for `boardd migrate` and for `boardd --store postgres` (see
+[`docs/postgres.md`](../../docs/postgres.md)). It is for internal use
+only, and not ready for production use: lock-loss shutdown is not built
+yet. It requires
 PostgreSQL 17 and a UTF8 database. Version 8 matches the ported tables of
 SQLite schema 48 and adds the hosted blob state. Upgrades preserve the store
 ID and existing rows.

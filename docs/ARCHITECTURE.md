@@ -60,6 +60,9 @@ departs from it.
 - **One daemon per data root** (`$BOARD_HOME`, default `~/.fleet-board`).
   A lock file (`run/boardd.lock`, `File::try_lock`) is the single-instance
   guard; the bound socket is the rendezvous.
+- **One store backend.** The store is SQLite by default. `--store
+  postgres` starts the daemon on PostgreSQL, for internal use only (see
+  section 6, the PostgreSQL store).
 - **One protocol, two listeners.** The daemon serves the same HTTP router on
   a Unix domain socket (`$BOARD_HOME/run/boardd.sock`; the CLI, local tools
   and `board mcp`, the stdio MCP bridge) and on a loopback TCP port (the
@@ -1455,11 +1458,23 @@ the daemon and the client can be built in parallel.
   spawner's job. `boardd --version` prints `boardd <version>`.
   `boardd redact-tokens --count DB` is a one-shot operator command that
   runs and exits without the daemon (§9, "Count of stored tokens").
+  `--store sqlite|postgres` (`BOARD_STORE`, default `sqlite`) selects
+  the store. With `postgres` the daemon needs `--database-schema`, a
+  runtime URL from the environment and, as options,
+  `--database-sslmode`, `--database-ca-file` and `--database-store-id`
+  (a pin). The home directory keeps the run directory, the socket and
+  the logs; boardd opens no `board.db` and no blob store.
 - **Single instance**: `boardd` takes `run/boardd.lock` with
   `File::try_lock` before anything else. If the lock is held it exits with
   code 3 and the message `already running` (not an error for a spawner).
   After taking the lock, the daemon truncates this file and writes its pid
   and a newline through the same handle. A competing daemon never changes it.
+  On PostgreSQL a second lock follows: a session-level advisory lock
+  on the workspace schema, taken before the store opens and freed after
+  the store closes. A boardd of another host, or of another data root,
+  that finds it taken exits with code 3 and a text that names the
+  schema. `boardd migrate` takes the same lock. The lock does not fence
+  the store's writer (see section 6).
 - **Readiness**: the daemon is ready when `run/daemon.json` exists, its `pid`
   is alive, and `GET /api/v1/hello` over its `socket` answers. `daemon.json`
   is written (atomically: temp file + rename) only after the store is open
@@ -1473,7 +1488,8 @@ the daemon and the client can be built in parallel.
   `$BOARD_HOME/logs/boardd.log`), then poll readiness every 50 ms (each
   probe at most 2 s). The wait follows progress, not a fixed deadline
  : once it holds the run lock, `boardd` writes each startup
-  phase (`locked`, `store_open`, `store_ready`, `listening`) to
+  phase (`locked`, `workspace_lock` on PostgreSQL only, `store_open`,
+  `store_ready`, `listening`) to
   `run/starting` as `<pid> <phase>` and logs it (`daemon.starting` with
   `elapsed_ms`); the file is removed at readiness. The client fails at once
   when its child exits (other than 3), when its child reported a phase and
@@ -1500,6 +1516,14 @@ the daemon and the client can be built in parallel.
 - **Stop**: the `shutdown` method answers, then the daemon stops accepting,
   ends SSE streams, drains the writer, removes `daemon.json` and the socket,
   releases the lock and exits 0. SIGTERM/SIGINT do the same.
+- **Exit codes**: 0 a clean stop; 1 any other failure; 2 a usage or
+  configuration error (also a schema name that is not valid); 3 a lock
+  is taken by another boardd (the data root, or on PostgreSQL the
+  workspace schema); 4 the PostgreSQL workspace refuses the start (the
+  schema is missing, not migrated, newer than this boardd, changed, or
+  has another `store_id` than the pin; the runtime role lacks a
+  privilege; the server logs bind values). A usage error prints one
+  fixed line with no argument and no variable value.
 - **Exit with a parent** (tests and tools): `--exit-with-pid PID` or
   `BOARD_EXIT_WITH_PID` makes the daemon stop the same way once that process
   no longer exists (checked every two seconds). An autostarted daemon
@@ -5619,19 +5643,24 @@ values of the one-number key form are reserved in the database
 ([`postgres.md`](postgres.md)). `Endpoint::lock_workspace` takes it on a
 dedicated session without waiting, and refuses a read-only server.
 `WorkspaceLock::release` returns after the session is closed and the
-lock is free. `boardd migrate` takes it. The URL must send the lock,
-migrate and daemon sessions to the same writable server: no code checks
-this. The lock is not a fence: a boardd whose session ends keeps its
-writer to its end, and no code detects that yet (fencing and detection
-are follow-up work).
+lock is free. The daemon takes it before it opens the store and frees
+it after it closes the store. `boardd migrate` takes it too. The URL
+must send the lock, migrate and daemon sessions to the same writable
+server: no code checks this. The lock is not a fence: a boardd whose
+session ends keeps its writer to its end, and no code detects that yet
+(fencing and detection are follow-up work).
 
 `PgStore` (public with the `store` feature) stages the first part of
 the trait (`store/store_impl.rs` lists it). `PgStore::open` opens it, and
-`PgStore::close` ends its writer thread and readers. `boardd` depends on the
-crate (with the `store` feature) for `boardd migrate` only: the daemon does not
-open `PgStore` and does not start on PostgreSQL. It is not ready for
-production use: the store wiring follow-up is open. The
-crate README lists the per-table privileges and server
+`PgStore::close` ends its writer thread and readers. `boardd --store
+postgres` opens it as the runtime role, with hosted mode off. The start
+is for internal use only; do not run it in production: the daemon does
+not stop itself when it loses the workspace lock. The store's gaps
+(`Store::gaps`) leave the delivery worker off, drop the gap methods and
+features from the manifest, and answer a gap method with `unsupported`
+and no write. The daemon opens no blob store: it has no attachments and
+no attachment collector.
+The crate README lists the per-table privileges and server
 settings it needs. Each write takes a row lock on the workspace's `settings`
 row `postgres_write_lock` before it reads the next `seq` (no table lock, so
 `VACUUM` and `ANALYZE` never wait), and runs again (at most five times) after

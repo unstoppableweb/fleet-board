@@ -1,6 +1,6 @@
 [package]
 name = "board-store-postgres"
-description = "fleet-board PostgreSQL store backend (boardd uses it for `boardd migrate`)"
+description = "fleet-board PostgreSQL store backend (boardd uses it for `boardd migrate` and `--store postgres`)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

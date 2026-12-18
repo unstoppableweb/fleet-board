@@ -120,6 +120,8 @@ stop. It waits `ThrottleInterval` (10 s) between starts. boardd's exits:
 | A crash, an error at startup, or a kill (SIGKILL) | 1, or a signal | restarts after 10 s |
 | SIGINT or SIGTERM before ready | 130 or 143 | restarts after 10 s |
 | Another boardd holds this data root's lock (`already running`) | 3 | retries every 10 s |
+| PostgreSQL: another boardd serves the schema (advisory lock) | 3 | retries every 10 s |
+| PostgreSQL: the workspace refuses the start (schema, version, grants) | 4 | retries every 10 s |
 
 SIGHUP does not stop boardd, before or after ready: boardd logs it and ignores it.
 
@@ -219,3 +221,21 @@ scripts/launchd/uninstall.sh --label com.example.boardd --home "$HOME/boards/tea
 The script unloads an agent that launchd currently manages.
 It removes the plist and the marker. Removing the marker restores client auto-start.
 It keeps the board data and logs.
+
+## PostgreSQL
+
+`boardd --store postgres` is for internal use only: do not run it in
+production: lock-loss shutdown is not built yet. The runbook is
+[`postgres.md`](postgres.md). In the launchd agent:
+
+- Set `BOARD_DATABASE_URL_FILE` to a file with mode `0600` in a private
+  directory. Never put the URL in `EnvironmentVariables` of the plist:
+  the plist is readable, and `ps eww` shows the environment of a
+  process. macOS has no switch that hides the environment of a process
+  from the same user: the file is the only safe place.
+- Exit 3 means another boardd serves the schema. Exit 4 means the
+  workspace refuses the start: the schema is missing, not migrated,
+  newer than this boardd, or the runtime role lacks a privilege. launchd
+  has no `RestartPreventExitStatus`: exit 4 retries every 10 s, and
+  each try writes the same line to the log. Fix the fault, or unload the
+  agent.

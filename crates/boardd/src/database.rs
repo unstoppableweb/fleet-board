@@ -1,18 +1,28 @@
-//! `boardd migrate`: where the database URL comes from, the options that are
-//! not secret, the output and the exit codes.
+//! PostgreSQL in `boardd`: `boardd migrate`, the daemon start on a
+//! PostgreSQL workspace, where the database URL comes from, the options
+//! that are not secret, the output and the exit codes.
 //!
 //! The URL is a secret. It is read from the environment only, never from an
 //! argument: a URL variable holds the URL, or its `_FILE` variable holds the
 //! path of a file that holds it. Every message here is fixed text. A message
 //! names a variable, never a path, a value or the text of an `io::Error`.
 
-use std::{ffi::OsString, fmt, path::PathBuf, process::ExitCode};
+use std::{ffi::OsString, fmt, path::PathBuf, process::ExitCode, sync::Arc};
 
+use board_core::StoreId;
 use board_store_postgres::{
-    CURRENT_VERSION, Endpoint, LockError, MigrateError, MigrateOutcome, TlsFailure, TlsMode,
+    CURRENT_VERSION, Endpoint, LockError, MigrateError, MigrateOutcome, PgStore, RuntimeOpenError,
+    TlsFailure, TlsMode, WorkspaceLock,
 };
 
 use crate::report;
+
+/// The text of a database fault that has no more exact class.
+const DATABASE_FAULT: &str = "could not open the database: connection, authentication or server error; check the runtime URL, the role and the network";
+
+/// The text of a missing schema name.
+pub(crate) const SCHEMA_UNSET: &str =
+    "the workspace schema is not set; pass --database-schema NAME or set BOARD_DATABASE_SCHEMA";
 
 /// The URL text is at most this many bytes.
 const MAX_URL_BYTES: u64 = 4096;
@@ -43,11 +53,17 @@ pub(crate) const OWNER_URL: UrlVars = UrlVars {
 };
 
 /// The runtime role, which the daemon start reads.
-#[expect(dead_code, reason = "the daemon start reads this pair")]
 pub(crate) const RUNTIME_URL: UrlVars = UrlVars {
     value: "BOARD_DATABASE_URL",
     file: "BOARD_DATABASE_URL_FILE",
 };
+
+/// The values of `--store`.
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+pub(crate) enum StoreArg {
+    Sqlite,
+    Postgres,
+}
 
 /// The options of a PostgreSQL command that are not secret.
 #[derive(Debug, clap::Args)]
@@ -59,7 +75,7 @@ pub(crate) struct DatabaseArgs {
         hide_env_values = true,
         value_name = "NAME"
     )]
-    schema: String,
+    schema: Option<String>,
     /// TLS mode: `verify-full` checks the certificate chain and the server
     /// name; `disable` is plain text and needs a loopback IP address or a
     /// Unix socket.
@@ -81,6 +97,15 @@ pub(crate) struct DatabaseArgs {
         value_name = "PATH"
     )]
     ca_file: Option<PathBuf>,
+}
+
+impl DatabaseArgs {
+    /// The schema name, or the exit 2 refusal of its absence.
+    fn schema(&self) -> Result<&str, Refused> {
+        self.schema
+            .as_deref()
+            .ok_or_else(|| Refused::new(2, SCHEMA_UNSET))
+    }
 }
 
 /// A refused start: the exit code and the fixed text that `boardd`
@@ -321,6 +346,193 @@ pub(crate) fn migrate_exit_code(error: &MigrateError) -> u8 {
     }
 }
 
+/// The store a start opens.
+pub(crate) enum Backend {
+    Sqlite,
+    Postgres(PgStart),
+}
+
+/// The settings of a start on PostgreSQL.
+pub(crate) struct PgStart {
+    endpoint: Arc<Endpoint>,
+    schema: String,
+    expected: Option<StoreId>,
+}
+
+/// The backend of this start. A PostgreSQL start reads and checks
+/// its settings here, before the run directory is locked: a refusal
+/// leaves no file and no lock.
+pub(crate) fn backend(
+    store: StoreArg,
+    args: &DatabaseArgs,
+    expected: Option<StoreId>,
+) -> Result<Backend, Refused> {
+    match store {
+        StoreArg::Sqlite => {
+            // Presence only: the value is never read.
+            if [RUNTIME_URL.value, RUNTIME_URL.file]
+                .iter()
+                .any(|name| std::env::var_os(name).is_some())
+            {
+                tracing::warn!("daemon.database_url_ignored: --store is sqlite");
+            }
+            Ok(Backend::Sqlite)
+        }
+        StoreArg::Postgres => {
+            let schema = args.schema()?.to_owned();
+            // Before the URL is read: the secret is
+            // never in the memory of a process that a
+            // same-user process can read.
+            set_not_dumpable()?;
+            let refuse = |text: &dyn fmt::Display| Refused::new(2, text.to_string());
+            let url = read_url(&RUNTIME_URL).map_err(|error| refuse(&error))?;
+            let mode = args.sslmode.tls_mode();
+            let endpoint = Endpoint::new(url.expose(), mode, args.ca_file.as_deref());
+            drop(url);
+            let endpoint = Arc::new(endpoint.map_err(|error| refuse(&error))?);
+            if let Some(warning) = tls_off_warning(mode) {
+                tracing::warn!("daemon.database_tls_off: {warning}");
+            }
+            Ok(Backend::Postgres(PgStart {
+                endpoint,
+                schema,
+                expected,
+            }))
+        }
+    }
+}
+
+/// Linux: the process writes no core file and a same-user process
+/// can not read its `/proc` files. Other systems have no such
+/// switch.
+#[cfg(target_os = "linux")]
+fn set_not_dumpable() -> Result<(), Refused> {
+    nix::sys::prctl::set_dumpable(false)
+        .map_err(|_| Refused::new(1, "could not make the process non-dumpable"))
+}
+
+#[cfg(not(target_os = "linux"))]
+#[expect(clippy::unnecessary_wraps, reason = "same signature as on Linux")]
+fn set_not_dumpable() -> Result<(), Refused> {
+    Ok(())
+}
+
+impl PgStart {
+    pub(crate) fn schema(&self) -> &str {
+        &self.schema
+    }
+
+    /// Takes the workspace lock, or refuses with exit 3 when another
+    /// boardd has it.
+    pub(crate) async fn lock(&self) -> Result<WorkspaceLock, Refused> {
+        let (endpoint, schema) = (Arc::clone(&self.endpoint), self.schema.clone());
+        let (result, failure) = tokio::task::spawn_blocking(move || {
+            (endpoint.lock_workspace(&schema), endpoint.last_failure())
+        })
+        .await
+        .map_err(|_| Refused::new(1, "the lock task failed"))?;
+        result.map_err(|error| match error {
+            LockError::Held => Refused::new(
+                3,
+                format!(
+                    "another boardd is serving workspace schema \"{}\" in this database \
+                     (advisory lock held); stop it first; if it stopped without a clean \
+                     exit, wait for the server to end its session (docs/postgres.md)",
+                    self.schema
+                ),
+            ),
+            LockError::InvalidSchemaName => Refused::new(2, error.to_string()),
+            LockError::Database => database_fault(failure),
+        })
+    }
+
+    /// Opens the store and checks the schema.
+    pub(crate) async fn open(&self) -> Result<PgStore, Refused> {
+        let (endpoint, schema, expected) = (
+            Arc::clone(&self.endpoint),
+            self.schema.clone(),
+            self.expected,
+        );
+        let (result, failure) = tokio::task::spawn_blocking(move || {
+            (
+                endpoint.open_store(&schema, expected),
+                endpoint.last_failure(),
+            )
+        })
+        .await
+        .map_err(|_| Refused::new(1, "the open task failed"))?;
+        result.map_err(|error| refusal(&error, failure))
+    }
+}
+
+/// The refusal of a database fault, with the TLS class line when
+/// the last handshake failed.
+fn database_fault(failure: Option<TlsFailure>) -> Refused {
+    let tls = failure.map_or_else(String::new, |failure| {
+        format!("\nboardd: TLS: {}", tls_line(failure))
+    });
+    Refused::new(1, format!("{DATABASE_FAULT}{tls}"))
+}
+
+/// The exit code and text of a start that the open refuses. The match
+/// names every variant: a new variant breaks the build.
+fn refusal(error: &RuntimeOpenError, failure: Option<TlsFailure>) -> Refused {
+    let (code, text) = match error {
+        RuntimeOpenError::Older { found: 0 } => (
+            4,
+            "the workspace has no metadata: the schema name is wrong, or `boardd migrate` has not run for it".to_owned(),
+        ),
+        RuntimeOpenError::Older { found } => (
+            4,
+            format!(
+                "the workspace schema is at version {found}; this boardd needs {CURRENT_VERSION}; \
+                 run `boardd migrate` with the owner role, then start boardd again"
+            ),
+        ),
+        RuntimeOpenError::Newer { found } => (
+            4,
+            format!(
+                "the workspace schema is at version {found}, newer than this boardd supports \
+                 ({CURRENT_VERSION}); upgrade boardd; never migrate down"
+            ),
+        ),
+        RuntimeOpenError::StoreIdMismatch => (
+            4,
+            "the workspace store_id is not the one in --database-store-id; check the schema name and the pin".to_owned(),
+        ),
+        RuntimeOpenError::SchemaMissing => (
+            4,
+            "the workspace schema does not exist; check --database-schema, or create it as in docs/postgres.md".to_owned(),
+        ),
+        RuntimeOpenError::SchemaCorrupt => (
+            4,
+            "the workspace schema is incomplete or changed; do not run `boardd migrate`; recover it from a backup".to_owned(),
+        ),
+        RuntimeOpenError::VersionUnreadable => (
+            4,
+            "the workspace schema version is unreadable; do not run `boardd migrate`; recover it from a backup".to_owned(),
+        ),
+        RuntimeOpenError::PermissionDenied => (
+            4,
+            "the runtime role has no access to the workspace; see the grants in docs/postgres.md".to_owned(),
+        ),
+        RuntimeOpenError::ParameterLogging => (
+            4,
+            "the server can log bind values; set log_parameter_max_length and log_parameter_max_length_on_error to 0 for the runtime role (docs/postgres.md)".to_owned(),
+        ),
+        RuntimeOpenError::InvalidSchemaName => (2, error.to_string()),
+        RuntimeOpenError::LockTimeout => (
+            1,
+            "a lock wait timed out (a migration may be running); start boardd again".to_owned(),
+        ),
+        RuntimeOpenError::UnsupportedServerVersion | RuntimeOpenError::UnsupportedEncoding => {
+            (1, error.to_string())
+        }
+        RuntimeOpenError::Database => return database_fault(failure),
+    };
+    Refused::new(code, text)
+}
+
 /// The three output lines of a committed migration.
 fn summary(schema: &str, outcome: &MigrateOutcome) -> String {
     let how = match outcome.from_version {
@@ -345,6 +557,10 @@ fn refuse(text: &dyn fmt::Display, code: u8) -> ExitCode {
 /// daemon. A running boardd has the lock: exit 3.
 pub(crate) async fn run_migrate(args: DatabaseArgs) -> ExitCode {
     use std::io::Write as _;
+    let schema = match args.schema() {
+        Ok(schema) => schema.to_owned(),
+        Err(error) => return refuse(&error, error.code),
+    };
     let url = match read_url(&OWNER_URL) {
         Ok(url) => url,
         Err(error) => return refuse(&error, 2),
@@ -359,7 +575,6 @@ pub(crate) async fn run_migrate(args: DatabaseArgs) -> ExitCode {
     if let Some(warning) = tls_off_warning(mode) {
         report(&format!("boardd: warning: {warning}"));
     }
-    let schema = args.schema;
     let name = schema.clone();
     // The lock and `migrate` block, and the driver starts its
     // own runtime. The lock is freed when the closure ends,

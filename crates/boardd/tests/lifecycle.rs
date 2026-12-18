@@ -1044,9 +1044,13 @@ fn migrate_command(home: &Path) -> Command {
     for name in [
         "BOARD_DATABASE_OWNER_URL",
         "BOARD_DATABASE_OWNER_URL_FILE",
+        "BOARD_DATABASE_URL",
+        "BOARD_DATABASE_URL_FILE",
         "BOARD_DATABASE_SCHEMA",
         "BOARD_DATABASE_SSLMODE",
         "BOARD_DATABASE_CA_FILE",
+        "BOARD_DATABASE_STORE_ID",
+        "BOARD_STORE",
     ] {
         command.env_remove(name);
     }
@@ -1164,6 +1168,10 @@ async fn a_migrate_usage_error_prints_no_argument() -> TestResult {
             general_usage,
         ),
         (vec![], Some("BOARD_HTTP_ADDR"), general_usage),
+        // The options of a PostgreSQL start take the same guard.
+        (vec!["--store", &url], None, general_usage),
+        (vec!["--database-store-id", &url], None, general_usage),
+        (vec![], Some("BOARD_STORE"), general_usage),
     ];
     for (args, variable, expected) in cases {
         let mut command = migrate_command(home.path());
@@ -1384,14 +1392,37 @@ fn percent_encode(bytes: &[u8]) -> String {
     })
 }
 
+/// The operator runbook. Its SQL blocks make the roles and the
+/// grants of the live workspace: the runbook is a tested artifact.
+const RUNBOOK: &str = include_str!("../../../docs/postgres.md");
+
+/// The `n`th fenced SQL block of the runbook, with the placeholders
+/// replaced by the names of one live workspace.
+fn runbook_sql(n: usize, schema: &str, owner: &str, runtime: &str) -> TestResult<String> {
+    let block = RUNBOOK
+        .split("```sql\n")
+        .nth(n + 1)
+        .and_then(|rest| rest.split("```").next())
+        .ok_or("the runbook has no such SQL block")?;
+    Ok(block
+        .replace("SCHEMA SCHEMA", &format!("SCHEMA {schema}"))
+        .replace("SCHEMA.", &format!("{schema}."))
+        .replace("OWNER", owner)
+        .replace("RUNTIME", runtime))
+}
+
 /// A disposable workspace on the server of `BOARD_TEST_POSTGRES_URL`: the
-/// schema and its empty lock table belong to a new login role. Dropped with
-/// the guard.
+/// schema, its empty lock table, the owner role and the runtime role
+/// come from the runbook SQL. Dropped with the guard.
 struct LiveWorkspace {
     admin: postgres::Client,
     schema: String,
-    role: String,
+    owner: String,
+    runtime: String,
+    /// The owner URL.
     url: String,
+    /// The runtime URL.
+    runtime_url: String,
 }
 
 impl LiveWorkspace {
@@ -1421,28 +1452,38 @@ impl LiveWorkspace {
             .and_then(|row| row.try_get(0))
             .map_err(|_| setup)?;
         let schema = format!("fbt_boardd_{}_{}", std::process::id(), unique_nanos());
-        let role = format!("{schema}_own");
+        let (owner, runtime) = (format!("{schema}_own"), format!("{schema}_rt"));
         admin
-            .batch_execute(&format!(
-                "CREATE ROLE {role} LOGIN NOINHERIT NOCREATEDB NOCREATEROLE; \
-                 CREATE SCHEMA {schema} AUTHORIZATION {role}; \
-                 SET ROLE {role}; CREATE TABLE {schema}.migration_lock (); RESET ROLE;"
-            ))
+            .batch_execute(&runbook_sql(0, &schema, &owner, &runtime)?)
             .map_err(|_| setup)?;
+        let url = |role: &str| format!("postgresql://{role}@{host}:{port}/{database}");
         Ok(Self {
             admin,
-            url: format!("postgresql://{role}@{host}:{port}/{database}"),
+            url: url(&owner),
+            runtime_url: url(&runtime),
             schema,
-            role,
+            owner,
+            runtime,
         })
+    }
+
+    /// Runs the grants of the runbook for the runtime role, as
+    /// the owner. The schema must be migrated.
+    fn grant_runtime(&mut self) -> TestResult {
+        let grants = runbook_sql(1, &self.schema, &self.owner, &self.runtime)?;
+        self.admin
+            .batch_execute(&format!("SET ROLE {}; {grants} RESET ROLE;", self.owner))
+            .map_err(|_| "could not grant the runtime role its privileges")?;
+        Ok(())
     }
 }
 
 impl Drop for LiveWorkspace {
     fn drop(&mut self) {
         let _ = self.admin.batch_execute(&format!(
-            "DROP SCHEMA IF EXISTS {} CASCADE; DROP ROLE IF EXISTS {}",
-            self.schema, self.role
+            "DROP SCHEMA IF EXISTS {} CASCADE; DROP OWNED BY {}, {}; \
+             DROP ROLE IF EXISTS {}; DROP ROLE IF EXISTS {}",
+            self.schema, self.owner, self.runtime, self.owner, self.runtime
         ));
     }
 }
@@ -1660,5 +1701,183 @@ fn boardd_migrate_creates_then_finds_the_schema_current() -> TestResult {
         stderr,
         format!("{warning}boardd: the workspace schema does not exist\n")
     );
+    Ok(())
+}
+
+/// `boardd --store postgres` for the live workspace of `schema`,
+/// with the runtime URL in `url_file`. The caller sets the output
+/// streams.
+fn postgres_command(home: &Path, schema: &str, url_file: &Path) -> Command {
+    let mut command = migrate_command(home);
+    command
+        .args(["--http-addr", "127.0.0.1:0", "--store", "postgres"])
+        .args(["--database-schema", schema, "--database-sslmode", "disable"])
+        .env("BOARD_DATABASE_URL_FILE", url_file)
+        .env("BOARD_EXIT_WITH_PID", std::process::id().to_string());
+    command
+}
+
+/// A live `boardd --store postgres` against a disposable PostgreSQL
+/// server (the `postgres` CI job runs it with `--ignored`). The
+/// runtime and owner roles and their grants come from the SQL of
+/// `docs/postgres.md`. It proves the start, the first agent, the
+/// gap manifest, a gap method that writes no row, no SQLite file,
+/// one boardd for each schema (a second boardd and `migrate` exit
+/// 3), a refused schema that is not migrated (exit 4), no URL part
+/// in the output and a clean stop on SIGTERM.
+#[test]
+#[ignore = "needs BOARD_TEST_POSTGRES_URL; the postgres CI job runs it"]
+fn boardd_starts_on_postgres_and_one_boardd_serves_a_schema() -> TestResult {
+    let server = std::env::var("BOARD_TEST_POSTGRES_URL")
+        .map_err(|_| "BOARD_TEST_POSTGRES_URL is not set")?;
+    let mut workspace = LiveWorkspace::new(&server)?;
+    let stale = LiveWorkspace::new(&server)?;
+    let home = tempfile::Builder::new()
+        .prefix("fb-pg-live-")
+        .tempdir_in("/tmp")?;
+    let other = tempfile::Builder::new()
+        .prefix("fb-pg-other-")
+        .tempdir_in("/tmp")?;
+    let (owner_file, runtime_file, stale_file) = (
+        home.path().join("owner.url"),
+        home.path().join("runtime.url"),
+        home.path().join("stale.url"),
+    );
+    write_private(&owner_file, workspace.url.as_bytes())?;
+    write_private(&runtime_file, workspace.runtime_url.as_bytes())?;
+    write_private(&stale_file, stale.runtime_url.as_bytes())?;
+    // The synchronous PostgreSQL client needs no runtime around it.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let schema = workspace.schema.clone();
+    let migrate = || {
+        let mut command = migrate_command(home.path());
+        command
+            .args(["migrate", "--database-schema", &schema])
+            .args(["--database-sslmode", "disable"])
+            .env("BOARD_DATABASE_OWNER_URL_FILE", &owner_file);
+        runtime.block_on(finished(command))
+    };
+    // 1. Migrate, then grant the runtime role as the runbook says.
+    let (code, stdout, _) = migrate()?;
+    assert_eq!(code, Some(0));
+    let store_id = stdout
+        .lines()
+        .find_map(|line| line.strip_prefix("store_id: "))
+        .ok_or("migrate printed no store_id")?
+        .to_owned();
+    workspace.grant_runtime()?;
+    let log = home.path().join("daemon.log");
+    let held = format!(
+        "boardd: another boardd is serving workspace schema \"{}\" in this database (advisory lock held); stop it first; if it stopped without a clean exit, wait for the server to end its session (docs/postgres.md)",
+        workspace.schema
+    );
+    let mut daemon_output = String::new();
+    runtime.block_on(async {
+        // 2. The daemon starts on the schema.
+        let mut command = postgres_command(home.path(), &schema, &runtime_file);
+        command
+            .args(["--log", "trace"])
+            .stdout(Stdio::null())
+            .stderr(std::fs::File::create(&log)?);
+        let mut child = command.spawn()?;
+        let info = ready(home.path(), &mut child).await?;
+        let hello = call(&info.socket, None).await?;
+        let welcome: Welcome =
+            serde_json::from_slice(&hello.into_body().collect().await?.to_bytes())?;
+        assert_eq!(welcome.store_id.to_string(), store_id);
+        let manifest = &welcome.manifest;
+        assert!(manifest.methods.iter().any(|name| name == "register_agent"));
+        for name in ["send_message", "query_items", "react"] {
+            assert!(!manifest.methods.iter().any(|m| m == name), "{name}");
+        }
+        for name in ["attachments", "inbox.delivery", "comment.reactions"] {
+            assert!(!manifest.features.iter().any(|f| f == name), "{name}");
+        }
+        assert!(!home.path().join("board.db").exists());
+        assert!(!home.path().join("attachments").exists());
+        // 3. The first agent registers over the socket as the local
+        // administrator, and the list has it.
+        let registered = rpc(
+            &info.socket,
+            json!({"method":"register_agent","params":{"name":"first","kind":"human"}}),
+        )
+        .await?;
+        assert_eq!(registered["ok"], json!(true), "{registered}");
+        let listed = rpc(&info.socket, json!({"method":"list_agents","params":{}})).await?;
+        assert!(listed.to_string().contains("\"first\""), "{listed}");
+        // A gap method answers a typed error and writes nothing.
+        let refused = rpc(
+            &info.socket,
+            json!({"method":"send_message","params":{"recipients":["first"],"body":"hello"}}),
+        )
+        .await?;
+        assert_eq!(refused["error"]["code"], json!("unsupported"), "{refused}");
+        // 4. A second boardd, with another home, finds the lock taken.
+        let command = postgres_command(other.path(), &schema, &runtime_file);
+        let (code, _, stderr) = finished(command).await?;
+        assert_eq!(code, Some(3));
+        assert_eq!(stderr.lines().last(), Some(held.as_str()));
+        // 5. `migrate` finds the lock taken too.
+        let mut command = migrate_command(other.path());
+        command
+            .args(["migrate", "--database-schema", &workspace.schema])
+            .args(["--database-sslmode", "disable"])
+            .env("BOARD_DATABASE_OWNER_URL_FILE", &owner_file);
+        let (code, stdout, stderr) = finished(command).await?;
+        assert_eq!((code, stdout.as_str()), (Some(3), ""));
+        assert_eq!(
+            stderr.lines().last(),
+            Some("boardd: a boardd is serving this workspace; stop it first")
+        );
+        // 6. A schema that `migrate` never ran for is
+        //    refused with exit 4.
+        let command = postgres_command(other.path(), &stale.schema, &stale_file);
+        let (code, _, stderr) = finished(command).await?;
+        assert_eq!(code, Some(4));
+        assert_eq!(
+            stderr.lines().last(),
+            Some(
+                "boardd: the workspace has no metadata: the schema name is wrong, or `boardd migrate` has not run for it"
+            )
+        );
+        // 8. SIGTERM ends the daemon with exit 0 after a
+        //    clean store close.
+        let status = Command::new("kill")
+            .arg("-TERM")
+            .arg(signal_target(&child, &info)?)
+            .status()
+            .await?;
+        assert!(status.success());
+        let status = tokio::time::timeout(Duration::from_secs(15), child.wait())
+            .await
+            .map_err(|_| "SIGTERM shutdown deadline")??;
+        assert_eq!(status.code(), Some(0));
+        assert!(!home.path().join("run/daemon.json").exists());
+        daemon_output = tokio::fs::read_to_string(&log).await?;
+        TestResult::Ok(())
+    })?;
+    // 7. No URL part is in the output of the daemon, also at
+    //    `--log trace`.
+    for part in [
+        workspace.runtime.as_str(),
+        workspace.owner.as_str(),
+        "postgresql://",
+    ] {
+        assert!(!daemon_output.contains(part), "the log has a URL part");
+    }
+    // The gap method wrote no row. The daemon is down: the lock
+    // is free.
+    let messages: i64 = workspace
+        .admin
+        .query_one(
+            &format!("SELECT count(*) FROM {}.messages", workspace.schema),
+            &[],
+        )?
+        .get(0);
+    assert_eq!(messages, 0);
+    let (code, _, _) = migrate()?;
+    assert_eq!(code, Some(0), "migrate runs after the daemon is down");
     Ok(())
 }
