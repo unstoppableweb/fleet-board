@@ -91,6 +91,9 @@ fn the_default_toolset_is_core_and_toolsets_parse() {
 #[test]
 fn a_tool_is_listed_only_when_the_manifest_lists_its_method() {
     let mut manifest = Manifest::current();
+    assert!(tools::tool_names(Toolsets::ALL, &manifest).contains(&"board_item_find"));
+    manifest.methods.retain(|method| method != "find_items");
+    assert!(!tools::tool_names(Toolsets::ALL, &manifest).contains(&"board_item_find"));
     assert!(tools::tool_names(Toolsets::ALL, &manifest).contains(&"board_task_claim_next_owned"));
     manifest
         .methods

@@ -9,7 +9,7 @@ pub(super) const GAPS: StoreGaps = StoreGaps {
     methods: &[
         "delete_item", "delete_board", "test_delivery", "delivery_report", "inbox_hook",
         "ack_inbox_hook", "send_message", "list_inbox", "read_messages", "mark_read",
-        "inbox_counts", "inbox_after", "repoint_fleet_channel", "resolve_items",
+        "inbox_counts", "inbox_after", "repoint_fleet_channel", "resolve_items", "find_items",
         "query_items", "facet_counts", "stats", "get_unified_column", "parse_filter",
         "list_attachments", "get_attachment", "delete_attachment", "backup", "list_thread",
         "resolve_thread", "reopen_thread", "edit_comment", "list_comment_revisions",
@@ -21,7 +21,7 @@ pub(super) const GAPS: StoreGaps = StoreGaps {
         "inbox.stream", "inbox.more", "query", "query.due", "query.waiting_order", "stats",
         "item.resolve_refs", "item.title_search", "board.unified_column", "attachments",
         "comment.threads", "comment.edit", "comment.delete", "comment.reactions", "wiki.write",
-        "wiki.read",
+        "wiki.read", "wait.target_expired",
     ],
 };
 
@@ -72,7 +72,7 @@ mod tests {
                 "send_message", "list_inbox", "read_messages", "mark_read", "inbox_counts",
                 "inbox_after",
             ],
-            features: &["inbox", "inbox.stream", "inbox.more"],
+            features: &["inbox", "inbox.stream", "inbox.more", "wait.target_expired"],
         },
         Group { // fleet repoint
             store_fns: &["repoint_fleet_channel", "accept_fleet_repoint", "refuse_fleet_repoint"],
@@ -86,7 +86,7 @@ mod tests {
                 "facet_counts_in_scope", "filter_catalog",
             ],
             methods: &[
-                "resolve_items", "query_items", "facet_counts", "stats",
+                "resolve_items", "find_items", "query_items", "facet_counts", "stats",
                 "get_unified_column", "parse_filter",
             ],
             features: &[
@@ -170,7 +170,14 @@ mod tests {
 
     #[test]
     fn the_gap_lists_match_the_stubs_and_the_protocol() {
-        assert!(!GAPS.methods.contains(&"find_items"));
+        assert_eq!(
+            (
+                GAPS.methods.contains(&"find_items"),
+                GAPS.features.contains(&"wait.target_expired")
+            ),
+            (true, true),
+            "recipient search and expiry notices must remain manifest gaps"
+        );
         assert!(
             GAPS.features.contains(&"item.title_search"),
             "recipient filtering must not advertise standalone title search"
