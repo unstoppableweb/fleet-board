@@ -1961,13 +1961,14 @@ fn backfill_item_waits(transaction: &mut impl Sql, schema: &str) -> Result<(), M
             serde_json::to_string(&detail).map_err(|_| MigrateError::SchemaCorrupt)?;
         transaction.query_one(
             &format!(
-                "UPDATE \"{schema}\".items SET card = $1, data = $2 \
+                "UPDATE \"{schema}\".items SET card = $1, data = $2, waiting_since = $4 \
                  WHERE id OPERATOR(pg_catalog.=) $3 RETURNING id"
             ),
             &[
                 &Hidden(&encoded_card),
                 &Hidden(&encoded_detail),
                 &Hidden(&id_s),
+                &Hidden(&since.0),
             ],
         )?;
         id_s.clone_into(&mut cursor);

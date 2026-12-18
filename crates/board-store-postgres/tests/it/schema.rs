@@ -1169,23 +1169,37 @@ fn check_wait_upgrade(unsafe_logging: bool) -> TestResult {
                  VALUES ('{status}','{board}','task','Open','active',1,'{{}}')"
         ))
         .map_err(safe("seed wait participants"))?;
-    migrator
-        .execute(
-            &format!(
-                "INSERT INTO {schema}.items (id,board_id,kind,status_id,number,title,description,
-                 priority,rank,version,comment_count,created_by,created_by_name,created_at,updated_at,
-                 status_changed_at,waiting_on,waiting_by,waiting_question,waiting_since,card,data)
-                 VALUES ('{item}','{board}','task','{status}',1,$3,'',0,'a0',2,0,'{asker}',
-                 'asker',1,2,1,'{recipient}','{asker}',$4,2,$1,$2)"
-            ),
-            &[
-                &serde_json::to_string(&detail.card)?,
-                &serde_json::to_string(&detail)?,
-                &title,
-                &question,
-            ],
-        )
-        .map_err(safe("seed active wait"))?;
+    let mut sparse = detail.clone();
+    sparse.card.id = ItemId::Task(board_core::TaskId::new());
+    sparse.card.number = 4;
+    sparse.card.wait_id = Some(board_core::WaitId::new());
+    sparse.card.waiting_since = None;
+    sparse.card.updated_at = Timestamp(40);
+    let insert = format!(
+        "INSERT INTO {schema}.items (id,board_id,kind,status_id,number,title,description,
+         priority,rank,version,comment_count,created_by,created_by_name,created_at,updated_at,
+         status_changed_at,waiting_on,waiting_by,waiting_question,waiting_since,card,data)
+         VALUES ($1,'{board}','task','{status}',$2,$3,'',0,'a0',2,0,'{asker}',
+         'asker',1,$4,1,'{recipient}','{asker}',$5,$6,$7,$8)"
+    );
+    for legacy in [&detail, &sparse] {
+        let card = &legacy.card;
+        migrator
+            .execute(
+                &insert,
+                &[
+                    &card.id.to_string(),
+                    &i64::try_from(card.number)?,
+                    &title,
+                    &card.updated_at.0,
+                    &card.waiting_question,
+                    &card.waiting_since.map(|time| time.0),
+                    &serde_json::to_string(card)?,
+                    &serde_json::to_string(legacy)?,
+                ],
+            )
+            .map_err(safe("seed active wait"))?;
+    }
     let mut expected = meta(&mut migrator, schema)?;
     if unsafe_logging {
         let config = workspace.migrator_config();
@@ -1252,6 +1266,25 @@ fn check_wait_upgrade(unsafe_logging: bool) -> TestResult {
         ],
     );
     assert_eq!(sqlstate(duplicate).as_deref(), Some(UNIQUE_VIOLATION));
+    let row = migrator
+        .query_one(
+            &format!(
+                "SELECT i.waiting_since,w.since,i.card,i.data FROM {schema}.items i
+                 JOIN {schema}.item_waits w ON w.item_id=i.id WHERE i.number=4"
+            ),
+            &[],
+        )
+        .map_err(safe("read sparse wait"))?;
+    let card: board_core::ItemCard = serde_json::from_str(row.get(2))?;
+    let detail: board_core::ItemDetail = serde_json::from_str(row.get(3))?;
+    assert_eq!(card, detail.card);
+    assert_eq!(card.waiting_since, Some(Timestamp(40)));
+    assert_eq!(row.get::<_, i64>(1), 40);
+    assert_eq!(
+        row.get::<_, Option<i64>>(0),
+        Some(40),
+        "sparse wait column must match updated_at"
+    );
     Ok(())
 }
 
