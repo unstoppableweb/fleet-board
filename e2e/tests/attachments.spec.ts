@@ -83,6 +83,62 @@ test("uploads, previews, downloads and removes attachments, live across actors",
   expect(errors).toEqual([]);
 });
 
+test("attachment folders keep equal file names separate in search, tabs and downloads", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "folders");
+  await createTask(state, board, "Compare reports");
+  const item = `${board}#1`;
+  const path = "a/b/name.txt";
+  const nested = await upload(state, { item, name: path, type: "text/plain" }, Buffer.from("nested report"));
+  const flat = await upload(state, { item, name: "name.txt", type: "text/plain" }, Buffer.from("root report"));
+  await authorize(page, state);
+  const address = `${boardUrl(state, board)}/i/1`;
+  await page.goto(address);
+  const files = section(page);
+  await expect(files).toHaveAttribute("data-count", "2");
+  const folder = files.getByRole("treeitem", { name: "a", exact: true });
+  await expect(folder, "Missing attachment folders").toHaveAttribute("aria-expanded", "false");
+  await folder.press("ArrowRight");
+  await folder.press("ArrowRight");
+  const child = files.getByRole("treeitem", { name: "a/b", exact: true });
+  await expect(child).toBeFocused();
+  await child.press("Enter");
+  const leaf = files.getByRole("treeitem", { name: path, exact: true });
+  await expect(leaf).toBeVisible();
+  await child.press("ArrowLeft");
+  await expect(leaf).toHaveCount(0);
+
+  const search = files.getByRole("searchbox", { name: "Search attachments" });
+  await search.fill("NAME");
+  await expect(leaf).toContainText(path);
+  const opener = leaf.getByTestId("attachment-open");
+  await leaf.press("Enter");
+  const preview = page.getByTestId("attachment-preview");
+  const selected = preview.getByRole("tab", { selected: true });
+  await expect(selected).toBeFocused();
+  await expect(selected).toHaveText("name.txt");
+  await expect(selected).toHaveAttribute("title", path);
+  await expect(page).toHaveURL(`${address}/a/${nested.attachment.id}`);
+  await files.getByRole("treeitem", { name: "name.txt", exact: true }).getByTestId("attachment-open").click();
+  await expect(selected).toHaveAttribute("title", "name.txt");
+  await expect(page).toHaveURL(`${address}/a/${flat.attachment.id}`);
+  await opener.click();
+  await expect(preview.getByRole("tab")).toHaveCount(2);
+  await expect(selected).toHaveAttribute("title", path);
+  const [download] = await Promise.all([page.waitForEvent("download"), preview.getByTestId("preview-download").click()]);
+  expect(download.suggestedFilename()).toBe("name.txt");
+  expect(readFileSync(await download.path(), "utf8")).toBe("nested report");
+  await page.keyboard.press("Escape");
+  await expect(opener).toBeFocused();
+  await expect(page).toHaveURL(address);
+  await expect(search).toHaveValue("NAME");
+  await page.keyboard.press("Escape");
+  await expect(search).toHaveValue("");
+  await expect(child).toHaveAttribute("aria-expanded", "false");
+  await page.keyboard.press("Escape");
+  await expect(panel(page)).toHaveCount(0);
+});
+
 test("the preview renders files in tabs, caps large files and reopens from a copied link", async ({ page }) => {
   const state = readState();
   const board = await createBoard(state, "previews");
