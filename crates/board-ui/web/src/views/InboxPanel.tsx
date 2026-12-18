@@ -114,7 +114,7 @@ export function InboxPanel(props: { inbox: InboxUi; presence?: PresenceUi | null
 
   const close = (): void => {
     props.inbox.setOpen(false);
-    document.querySelector<HTMLElement>('[data-testid="nav-open"], [data-testid="inbox-toggle"]:not(.nav-slot[hidden] *)')?.focus();
+    document.querySelector<HTMLElement>('[data-testid="nav-open"], .nav-slot:not([hidden]) .inbox-toggle')?.focus();
   };
   return (
     <Show when={props.inbox.open()}>

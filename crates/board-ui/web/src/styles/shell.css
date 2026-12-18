@@ -1,6 +1,7 @@
 .shell {
   display: grid;
   grid: 100% / auto minmax(0, 1fr);
+  --nav-width: 240px;
   --rail: min(var(--nav-width), calc(100vw - 600px));
   flex: 1;
   min-height: 0;

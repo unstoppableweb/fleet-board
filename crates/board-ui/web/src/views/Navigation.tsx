@@ -33,15 +33,6 @@ const STATE_LABEL: Record<ConnectionState, string> = {
   offline: "Offline",
 };
 
-function Connection(props: { state: ConnectionState }): JSX.Element {
-  return (
-    <span class="nav-row conn" data-testid="connection" data-state={props.state} role="status" title={STATE_LABEL[props.state]}>
-      <span class="ui-dot" aria-hidden="true" />
-      {STATE_LABEL[props.state]}
-    </span>
-  );
-}
-
 export function Shell(props: {
   client: ApiClient;
   identity: Identity;
@@ -76,7 +67,7 @@ export function Shell(props: {
     queueMicrotask(() => {
       if (!wide() && !drawer()) return;
       const current = nav.querySelector<HTMLElement>('[aria-current="page"], [data-current]');
-      (current ?? nav.querySelector<HTMLElement>(".nav-links a, .nav-links button:not([aria-disabled=true])"))?.focus();
+      (current ?? nav.querySelector<HTMLElement>(".nav-row:not([aria-disabled=true])"))?.focus();
     });
   };
   const resize = (): void => {
@@ -132,12 +123,10 @@ export function Shell(props: {
               <a class="brand" href="#/" aria-label="Board list" title="All boards"><BoardsIcon />fleet-board</a>
               <Show when={drawer()}><IconButton label="Close navigation" icon={CloseIcon} onClick={close} /></Show>
             </div>
-            <div class="nav-links">
-              <Show when={props.inbox}>{(inbox) => <InboxButton inbox={inbox()} />}</Show>
-              <Show when={props.client.agent}><a class="nav-row" href="#/mine" aria-current={view() === "mine" ? "page" : undefined}>My tasks</a></Show>
-              <WaitingEntry waiting={props.waiting} identity={props.identity} manifest={props.client.manifest} current={view() === "waiting"} />
-              <a class="nav-row" href="#/unified" aria-current={view() === "unified" ? "page" : undefined}>All tasks</a>
-            </div>
+            <Show when={props.inbox}>{(inbox) => <InboxButton inbox={inbox()} />}</Show>
+            <Show when={props.client.agent}><a class="nav-row" href="#/mine" aria-current={view() === "mine" ? "page" : undefined}>My tasks</a></Show>
+            <WaitingEntry waiting={props.waiting} identity={props.identity} manifest={props.client.manifest} current={view() === "waiting"} />
+            <a class="nav-row" href="#/unified" aria-current={view() === "unified" ? "page" : undefined}>All tasks</a>
             <button type="button" class="nav-skip" onClick={skip}>Skip to content</button>
             <Show when={loaded()}>
               <LeftNav client={props.client} view={props.alias ?? view()} settings={props.route.settings !== null} wide={wide()}
@@ -147,7 +136,13 @@ export function Shell(props: {
             <Show when={props.client.agent}>
               {(agent) => <SignedIn agent={agent()} activity={account()?.activity} toggle={() => account()?.toggle()} />}
             </Show>
-            <Show when={account()?.connection}>{(state) => <Connection state={state()} />}</Show>
+            <Show when={account()?.connection}>
+              {(state) => (
+                <span class="nav-row conn" data-testid="connection" data-state={state()} role="status" title={STATE_LABEL[state()]}>
+                  <span class="ui-dot" aria-hidden="true" />{STATE_LABEL[state()]}
+                </span>
+              )}
+            </Show>
           </nav>
         </div>
         <div class="nav-content" tabindex="-1" ref={content} inert={drawer()}>{props.children}</div>

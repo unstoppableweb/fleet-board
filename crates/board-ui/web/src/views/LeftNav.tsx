@@ -13,6 +13,7 @@ import { SettingsMenu, SignedOut } from "./NavAccount";
 import { hasPullRequests } from "./PullRequests";
 import "../styles/left-nav.css";
 
+const destinations = ["task", "project", "settings"] as const;
 const SECTIONS = "board.nav.sections.v1";
 
 export default function LeftNav(props: {
@@ -99,15 +100,13 @@ export default function LeftNav(props: {
                         <ChevronDownIcon /><span title={label()}>{name()}</span>
                       </button>
                       <ul id={`nav-${id}`} aria-label={label()} hidden={!active(id)}>
-                        <Show when={active(id)}>
-                          <For each={["task", "project", "settings"] as const}>{(target) => (
-                            <li><a class="nav-row" href={target === "settings" ? settingsHash(slug()) : boardHash(slug(), target)}
-                              data-testid={target === "settings" && current() === id ? "board-settings-open" : undefined}
-                              aria-current={id === current() && kind() === target ? "page" : undefined}>
-                              {target === "task" ? "Tasks" : target === "project" ? "Projects" : "Settings"}
-                            </a></li>
-                          )}</For>
-                        </Show>
+                        <For each={active(id) ? destinations : []}>{(target) => (
+                          <li><a class="nav-row" href={target === "settings" ? settingsHash(slug()) : boardHash(slug(), target)}
+                            data-testid={target === "settings" && current() === id ? "board-settings-open" : undefined}
+                            aria-current={id === current() && kind() === target ? "page" : undefined}>
+                            {target === "task" ? "Tasks" : target === "project" ? "Projects" : "Settings"}
+                          </a></li>
+                        )}</For>
                       </ul>
                     </li>
                   );
@@ -117,7 +116,7 @@ export default function LeftNav(props: {
           </Show>
         </Show>
       </div>
-      <div class="nav-footer"><SettingsMenu /></div>
+      <SettingsMenu />
       <Show when={!client.agent}><SignedOut reconnecting={props.reconnecting} /></Show>
       <Show when={props.wide}><Divider controls="left-nav" rail={props.width} /></Show>
     </>

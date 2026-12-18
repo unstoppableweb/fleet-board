@@ -8,7 +8,7 @@ const SignInHelp = lazyPanel(() => import("./SignInHelp").then((module) => modul
 export function SettingsMenu(): JSX.Element {
   const menu = navigationMenu();
   return (
-    <div ref={menu.ref} onKeyDown={menu.keydown}>
+    <div class="nav-footer" ref={menu.ref} onKeyDown={menu.keydown}>
       <button
         type="button"
         class="nav-row"
