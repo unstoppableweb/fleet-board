@@ -5,7 +5,7 @@ import { ChevronRightIcon } from "../../ui/icons";
 import { SearchField } from "../../ui/SearchField";
 import type { AttachmentsEnv } from "../Attachments";
 import { attachmentGroups, attachmentIndex } from "../attachmentTree";
-import { attachmentName } from "../attachmentName";
+import { attachmentName, attachmentPath } from "../attachmentName";
 import "../../styles/attachment-tree.css";
 
 interface TreeProps {
@@ -19,7 +19,7 @@ export default function AttachmentTree(props: TreeProps): JSX.Element {
   const { controller, track } = env;
   const [query, setQuery] = createSignal("");
   const files = createMemo(() => props.files);
-  const index = createMemo(() => attachmentIndex(files()));
+  const index = createMemo(() => attachmentIndex(files(), env.paths));
   const groups = createMemo(() => attachmentGroups(index(), query()));
   const [manual, setManual] = createSignal(new Set<string>());
   const [collapsed, setCollapsed] = createSignal(new Set<string>());
@@ -126,12 +126,15 @@ export default function AttachmentTree(props: TreeProps): JSX.Element {
 
   function branch(parent: string): JSX.Element {
     return <For each={groups().get(parent)}>{node => {
-      if (typeof node !== "string") return (
-        <li role="treeitem" aria-label={redactText(node.name)}>
-          {props.row(node)}
-          <Show when={parent && query()}><div class="attachment-meta muted">{redactText(node.name)}</div></Show>
-        </li>
-      );
+      if (typeof node !== "string") {
+        const path = redactText(attachmentPath(node, env.paths) ?? node.name);
+        return (
+          <li role="treeitem" aria-label={path}>
+            {props.row(node)}
+            <Show when={parent && query()}><div class="attachment-meta muted">{path}</div></Show>
+          </li>
+        );
+      }
       const expanded = () => exceptions().has(node) !== !!query();
       return (
         <li role="treeitem" aria-label={redactText(node)} aria-expanded={expanded()}>

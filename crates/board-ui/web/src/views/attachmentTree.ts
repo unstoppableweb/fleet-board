@@ -1,12 +1,14 @@
 import type { Attachment } from "../api/types";
 import { redactText } from "../safeLinks";
+import { attachmentPath } from "./attachmentName";
 
-export function attachmentIndex(files: readonly Attachment[]) {
+export function attachmentIndex(files: readonly Attachment[], paths?: boolean) {
   return files.map(file => {
-    const path = redactText(file.name).toLowerCase();
-    const parts = file.name.split("/");
+    const full = attachmentPath(file, paths);
+    const path = redactText(full ?? file.name).toLowerCase();
+    const parts = full?.split("/") ?? [];
     const folders: string[] = [];
-    if (parts.length <= 8 && !parts.some(part => !part || /^\.+$|\\/.test(part))) {
+    if (parts.length <= 8 && parts.at(-1) === file.name && !parts.some(part => !part || /^\.+$|\\/.test(part))) {
       let parent = "";
       for (const part of parts.slice(0, -1)) {
         parent = parent ? `${parent}/${part}` : part;
