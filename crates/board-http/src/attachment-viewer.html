@@ -9,7 +9,8 @@ const blocked = new Error();
 const limit = 262144;
 let tooDeep = false;
 function project(html) {
-  const parsed = new DOMParser().parseFromString(html, "text/html");
+  const parser = new DOMParser();
+  const parsed = parser.parseFromString(html, "text/html");
   const text = [], attributes = [], body = [], lines = [];
   const stack = [[parsed.documentElement, 0, true]];
   let nodes = 0;
@@ -46,6 +47,18 @@ function project(html) {
     const children = node instanceof HTMLTemplateElement ? node.content : node;
     for (let child = children.lastChild; child; child = child.previousSibling) {
       stack.push([child, depth + 1, shown]);
+    }
+  }
+  if (parsed.compatMode !== "CSS1Compat") {
+    const standard = parser.parseFromString("<!doctype html>" + html, "text/html");
+    const pairs = [[parsed.documentElement, standard.documentElement]];
+    while (pairs.length) {
+      const [original, reference] = pairs.pop();
+      if (!original.isEqualNode(reference)) throw new RangeError();
+      const templates = reference.querySelectorAll("template");
+      original.querySelectorAll("template").forEach((element, index) => {
+        if (element instanceof HTMLTemplateElement) pairs.push([element.content, templates[index].content]);
+      });
     }
   }
   return [text, attributes, body, lines];
