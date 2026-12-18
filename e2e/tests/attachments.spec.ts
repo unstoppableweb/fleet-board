@@ -27,6 +27,8 @@ test("HTML report: static content, style and tab lifetime", async ({ page }) => 
     }</script>`;
   await upload(state, { item, name: "disk.html", type: "text/html" }, Buffer.from(html.padEnd(262144)));
   await upload(state, { item, name: "other.txt", type: "text/plain" }, Buffer.from("Notes"));
+  const details = `<html>${"<div>".repeat(140)}Details${"</div>".repeat(140)}`;
+  await upload(state, { item, name: "details.html", type: "text/html" }, Buffer.from(details));
   await authorize(page, state);
   await page.goto(`${boardUrl(state, board)}/i/1`);
   const open = section(page).getByTestId("attachment-open").filter({ hasText: "disk.html" });
@@ -56,6 +58,13 @@ test("HTML report: static content, style and tab lifetime", async ({ page }) => 
   await report.getByRole("button", { name: /Rendered/ }).press("Escape");
   await expect(page.getByTestId("attachment-preview")).toHaveCount(0);
   await expect(open).toBeFocused();
+  await section(page).getByTestId("attachment-open").filter({ hasText: "details.html" }).click();
+  await check.click();
+  await expect(report.getByRole("status")).toContainText("too complex to show");
+  await expect(report.getByTestId("preview-text")).toHaveText(details);
+  await expect(report.getByRole("button", { name: "Retry" })).toHaveCount(0);
+  await expect(report.locator("iframe")).toHaveCount(0);
+  await expect(page.getByTestId("preview-download")).toBeVisible();
 });
 
 test("uploads, previews, downloads and removes attachments, live across actors", async ({ page }) => {

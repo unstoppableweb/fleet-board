@@ -1262,6 +1262,9 @@ async fn fixed_report_shell() -> TestResult {
     assert_eq!(near.headers()["x-frame-options"], "DENY");
     let body = direct.into_body().collect().await?.to_bytes();
     assert_eq!(body.as_ref(), SHELL);
+    let shell = std::str::from_utf8(&body)?;
+    assert!(shell.contains("\"complex\""));
+    assert!(shell.contains("\"limit\""));
     harness.finish().await
 }
 

@@ -29,16 +29,16 @@ export async function readReport(blob: Blob, size: number, type: string) {
 function clean(groups: unknown): boolean {
   if (!Array.isArray(groups) || groups.length !== 4) throw Error();
   for (const parts of groups) {
-    if (!Array.isArray(parts) || parts.length > 60000 || parts.some(part => typeof part !== "string")) throw Error();
+    if (!Array.isArray(parts) || parts.length > 2 * TEXT_PREVIEW_MAX || parts.some(part => typeof part !== "string")) throw Error();
     const joined = parts.join("");
-    if (joined.length > TEXT_PREVIEW_MAX + 40000) throw Error();
+    if (joined.length > 3 * TEXT_PREVIEW_MAX) throw Error();
     if (parts.some(part => redactShown(part, true) !== part) || redactShown(joined, true) !== joined ||
         redactParts(parts).join("") !== joined) return false;
   }
   return true;
 }
 
-export type ReportState = "loading" | "loaded" | "blocked" | "failed" | "source";
+export type ReportState = "loading" | "loaded" | "blocked" | "failed" | "source" | "limit" | "complex";
 
 export function showReport(host: HTMLElement, html: string, source: boolean, status: (state: ReportState) => void) {
   const frame = document.createElement("iframe");
@@ -60,6 +60,7 @@ export function showReport(host: HTMLElement, html: string, source: boolean, sta
     if (stage === "closed") return;
     if (event.ports.length) return close("failed");
     if (stage === "check") {
+      if (event.data === "limit") return close("limit");
       try {
         if (event.data === "blocked" || !clean(event.data)) return close("blocked");
       } catch {
@@ -68,7 +69,9 @@ export function showReport(host: HTMLElement, html: string, source: boolean, sta
       if (source) return close("source");
       stage = "approved";
       port!.postMessage("approved");
-    } else if (stage === "approved" && event.data === "loaded") {
+    } else if (stage === "approved") {
+      if (event.data === "complex") return close("complex");
+      if (event.data !== "loaded") return close("failed");
       stage = "loaded";
       clearTimeout(timer);
       status("loaded");

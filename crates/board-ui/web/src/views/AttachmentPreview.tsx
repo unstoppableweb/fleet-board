@@ -133,20 +133,19 @@ function Report(props: { tab: PreviewTab; source: string; fallback?: () => void 
   const [state, setState] = createSignal<ReportState>(props.source ? "loading" : "blocked");
   const [retry, setRetry] = createSignal(0);
   let host!: HTMLDivElement;
-  let checked = false;
+  const limited = () => state() === "limit" || state() === "complex";
   createEffect(on(() => [source(), retry()] as const, ([raw]) => {
     if (!props.source) return;
-    if (raw && checked) return void setState("source");
+    if (raw && state() === "loaded") return void setState("source");
     setState("loading");
     onCleanup(showReport(host, props.source, raw, result => {
-      if (result === "failed" && props.fallback) return props.fallback();
-      checked = result === "loaded" || result === "source";
+      if ((result === "failed" || result === "complex") && props.fallback) return props.fallback();
       setState(result);
     }));
   }));
   return (
     <div class="report" data-testid="report" data-state={state()}>
-      <Show when={state() !== "blocked"} fallback={<pre role="status" class="preview-text" data-testid="preview-text">Source redacted.</pre>}>
+      <Show when={state() !== "blocked" && !limited()} fallback={<p role="status">{limited() ? "Report too complex to show." : "Report withheld."}</p>}>
         <div class="report-controls" role="group" aria-label="HTML preview">
           <strong>Isolated report</strong>
           <Button size="sm" variant={source() ? "ghost" : "secondary"} aria-label={source() ? "Rendered" : "Rendered, selected"} onClick={() => setSource(false)}>Rendered</Button>
@@ -160,8 +159,8 @@ function Report(props: { tab: PreviewTab; source: string; fallback?: () => void 
       <Show when={state() === "failed"}>
         <div role="status">Could not show this report. <Button size="sm" onClick={() => setRetry(value => value + 1)}>Retry</Button></div>
       </Show>
-      <Show when={state() === "source"}>
-        <pre class="preview-text" data-testid="preview-text">{props.source}</pre>
+      <Show when={state() === "source" || state() === "complex" || state() === "blocked"}>
+        <pre class="preview-text" data-testid="preview-text">{state() === "blocked" ? "Source redacted." : props.source}</pre>
       </Show>
       <div class="report-frame" ref={host} hidden={state() !== "loaded" && state() !== "loading"} />
     </div>

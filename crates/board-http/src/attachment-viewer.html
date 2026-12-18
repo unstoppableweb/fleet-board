@@ -6,37 +6,48 @@
 <script>
 "use strict";
 const blocked = new Error();
+const limit = 262144;
+let tooDeep = false;
 function project(html) {
   const parsed = new DOMParser().parseFromString(html, "text/html");
   const text = [], attributes = [], body = [], lines = [];
+  const stack = [[parsed.documentElement, 0, true]];
   let nodes = 0;
-  function visit(node, depth, visible) {
-    if (++nodes > 20000 || depth > 128) throw Error();
+  while (stack.length) {
+    const [node, depth, visible] = stack.pop();
+    if (!node) {
+      lines.push("\n");
+      continue;
+    }
+    if (++nodes > limit) throw new RangeError();
+    if (depth > 128) tooDeep = true;
     if (node.nodeType === Node.TEXT_NODE) {
       text.push(node.data);
       if (visible) {
         body.push(node.data);
         lines.push(node.data);
       }
-      return;
+      continue;
     }
-    if (node.nodeType !== Node.ELEMENT_NODE) return;
+    if (node.nodeType !== Node.ELEMENT_NODE) continue;
     if (node.localName === "template" && (node.hasAttribute("shadowrootmode") || node.hasAttribute("shadowroot"))) throw blocked;
     if (node.hasAttribute("srcdoc") || (node.localName === "link" &&
         /prefetch|preconnect|prerender/i.test(node.getAttribute("rel")))) throw Error();
     for (const attr of node.attributes) {
-      if (attributes.length >= 20000) throw Error();
+      if (attributes.length >= limit) throw new RangeError();
       attributes.push(attr.value);
     }
     const shown = visible && !node.hidden && !/^(script|style|template|title)$/.test(node.localName);
     const block = shown && /^(br|p|div|li|tr|td|th|section|h[1-6])$/.test(node.localName);
-    if (block) lines.push("\n");
-    for (const child of (node instanceof HTMLTemplateElement ? node.content : node).childNodes) {
-      visit(child, depth + 1, shown);
+    if (block) {
+      lines.push("\n");
+      stack.push([]);
     }
-    if (block) lines.push("\n");
+    const children = node instanceof HTMLTemplateElement ? node.content : node;
+    for (let child = children.lastChild; child; child = child.previousSibling) {
+      stack.push([child, depth + 1, shown]);
+    }
   }
-  visit(parsed.documentElement, 0, true);
   return [text, attributes, body, lines];
 }
 
@@ -57,13 +68,14 @@ function start(event) {
   port.onmessage = ({ data, ports }) => {
     if (ports.length || guest) return stop("failed");
     if (!report) {
-      if (typeof data !== "string" || !data || new TextEncoder().encode(data).length > 262144) return stop("failed");
+      if (typeof data !== "string" || !data || new TextEncoder().encode(data).length > limit) return stop("failed");
       report = data;
       try { port.postMessage(project(report)); }
-      catch (error) { stop(error === blocked ? "blocked" : "failed"); }
+      catch (error) { stop(error === blocked ? "blocked" : error instanceof RangeError ? "limit" : "failed"); }
       return;
     }
     if (data !== "approved") return stop("failed");
+    if (tooDeep) return stop("complex");
     guest = document.createElement("iframe");
     guest.title = "Report content";
     guest.referrerPolicy = "no-referrer";
