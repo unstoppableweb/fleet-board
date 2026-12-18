@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { type Page } from "@playwright/test";
 import { test, expect } from "../backstop";
-import { authorize, boardUrl, createBoard, createTask, joinBoard, newAgent, openFeedGroups, readState, rpc, TINY_PNG, upload } from "../helpers";
+import { authorize, boardUrl, createBoard, createTask, holdBoardStream, joinBoard, newAgent, openFeedGroups, readState, rpc, TINY_PNG, upload } from "../helpers";
 
 // File attachments in the item panel (phase 13): upload through the panel,
 // list and card count, the preview (an image from a `blob:` URL), a download with
@@ -245,6 +245,29 @@ test("attachment folders keep equal file names separate in search, tabs and down
   await expect(child).toHaveAttribute("aria-expanded", "false");
   await page.keyboard.press("Escape");
   await expect(panel(page)).toHaveCount(0);
+});
+
+test("a stream reset keeps the attachment search and open folders", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "refresh");
+  await createTask(state, board, "Read reports");
+  const add = (name: string) => upload(state, { item: `${board}#1`, name, type: "text/plain" }, Buffer.from(name));
+  await add("reports/one.txt");
+  const gap = await holdBoardStream(page);
+  await authorize(page, state);
+  await page.goto(`${boardUrl(state, board)}/i/1`);
+  const files = section(page);
+  const folder = files.getByRole("treeitem", { name: "reports", exact: true });
+  const search = files.getByRole("searchbox");
+  await folder.press("ArrowRight");
+  await search.fill("txt");
+  await add("reports/two.txt");
+  gap.end();
+  await expect(files.getByTestId("attachment-open")).toHaveText(["one.txt", "two.txt"], { timeout: 15000 });
+  await expect(search).toHaveValue("txt");
+  await expect(search).toBeFocused();
+  await search.press("Escape");
+  await expect(folder).toHaveAttribute("aria-expanded", "true");
 });
 
 test("the preview renders files in tabs, caps large files and reopens from a copied link", async ({ page }) => {

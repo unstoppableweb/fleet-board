@@ -6,7 +6,7 @@
 // The card count is in the entry; the comment chips and the comment form's
 // attach control are the panel's. Every byte goes through an authenticated `fetch` and an object URL
 // (see `Attachments.tsx`); names are agent-written: text only.
-import { createSignal, For, onCleanup, onMount, Show, type Accessor, type JSX } from "solid-js";
+import { createMemo, createSignal, For, onCleanup, onMount, Show, type Accessor, type JSX } from "solid-js";
 import { attachmentPath, type Attachment } from "../api/types";
 import { attachmentErrorText, canRemoveAttachment, formatBytes } from "../store/attachments";
 import type { UploadFile } from "../store/itemController";
@@ -68,42 +68,43 @@ function AttachmentRow(p: { env: AttachmentsEnv; attachment: Attachment; frozen:
 
 /** The panel's Attachments section: every attachment of the item and its comments, upload by picker or drop. */
 export default function AttachmentsSection(p: { env: AttachmentsEnv; frozen: () => boolean }): JSX.Element {
-  const { controller } = p.env;
-  const store = controller.store;
+  const { controller, track } = p.env;
+  const { attachments } = controller.store;
   const [uploading, setUploading] = createSignal(false);
   const [over, setOver] = createSignal(false);
   const [removing, setRemoving] = createSignal<string | null>(null);
   let input: HTMLInputElement | undefined;
-  let lost: Attachment | undefined;
+  let lost: string | undefined;
   const row = (file: Attachment) => {
     const node = <AttachmentRow env={p.env} attachment={file} frozen={p.frozen} removing={removing} remove={remove} /> as HTMLElement;
     onCleanup(() => {
-      if (node.parentElement?.contains(document.activeElement)) lost = file;
+      if (node.parentElement?.contains(document.activeElement)) lost = file.id;
     });
     onMount(() => {
-      if (lost === file && document.activeElement === document.body) node.querySelector("button")?.focus();
-      if (lost === file) lost = undefined;
+      if (lost !== file.id) return;
+      lost = undefined;
+      if (document.activeElement === document.body) node.querySelector("button")?.focus();
     });
     return node;
   };
-  const list = (): readonly Attachment[] => {
-    p.env.track();
-    return store.attachments.all;
-  };
   const count = (): number => {
-    p.env.track();
-    return store.attachmentCount;
+    track();
+    return controller.store.attachmentCount;
   };
+  const list = createMemo<readonly Attachment[]>((previous) => {
+    track();
+    return !attachments.loaded && !attachments.size && count() ? previous : attachments.all;
+  }, []);
   const more = (): boolean => {
-    p.env.track();
-    return store.attachments.loaded && !store.attachments.complete;
+    track();
+    return attachments.loaded && !attachments.complete;
   };
   const paging = (): boolean => {
-    p.env.track();
+    track();
     return controller.attachmentsLoading;
   };
   const failed = (): boolean => {
-    p.env.track();
+    track();
     return controller.attachmentsFailed !== null;
   };
   const upload = (files: UploadFile[]): void => {
@@ -185,7 +186,7 @@ export default function AttachmentsSection(p: { env: AttachmentsEnv; frozen: () 
           {uploading() ? "Uploading…" : "Attach files"}
         </Button>
       </div>
-      <Show when={list().length > 0} fallback={<p class="muted attach-hint">{store.attachments.loaded || failed() ? "No attachments. Drop files here or use Attach files." : "Loading…"}</p>}>
+      <Show when={list().length > 0} fallback={<p class="muted attach-hint">{attachments.loaded || failed() ? "No attachments. Drop files here or use Attach files." : "Loading…"}</p>}>
         <Show when={count() > 1 || list().length > 1 || list().some(file => attachmentPath(file, p.env.paths))} fallback={
           <ul class="attachments" data-testid="attachments"><For each={list()}>{file => <li>{row(file)}</li>}</For></ul>
         }>
