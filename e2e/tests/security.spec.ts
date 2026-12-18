@@ -712,6 +712,25 @@ test("HTML report: redact tokens before a guest exists and refuse cuts", async (
   expect(guests).toBe(0);
 });
 
+test("HTML report: plain text preview", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "report-notes");
+  await createTask(state, board, "Read notes");
+  await upload(state, { item: `${board}#1`, name: "notes.txt", type: "text/plain" }, Buffer.from(`<html>Notes\nbat_${BOARD_TAIL}`));
+  let requested = false;
+  await page.route("**/assets/tokenEntities-*.js", route => {
+    requested = true;
+    return route.abort();
+  });
+  await authorize(page, state);
+  await page.goto(`${boardUrl(state, board)}/i/1`);
+  await page.getByTestId("attachment-open").click();
+  await showsText(page.getByTestId("preview-text"), "<html>Notes", "contains", "plain notes");
+  expect(requested).toBe(true);
+  await expect(page.getByTestId("report")).toHaveCount(0);
+  expect(await tokenOnPage(page, [BOARD_TAIL])).toEqual({ text: false, html: false, values: false, copied: false });
+});
+
 test("SVG, HTML and oversized images never preview inline: no preview, a download", async ({ page }) => {
   const state = readState();
   const board = await createBoard(state, "risky-types");

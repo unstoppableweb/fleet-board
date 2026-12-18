@@ -18,7 +18,11 @@ export async function readReport(blob: Blob, size: number, type: string) {
     return refused("HTML preview needs UTF-8 text.");
   }
   if (html.includes("\0") || !looksLikeReport(html)) return refused("No HTML document found.");
-  await loadTokenTable();
+  try {
+    await loadTokenTable();
+  } catch {
+    return refused("Reload the page to check this report.");
+  }
   return { state: "report", source: redactShown(html, true) === html ? html : "" } as const;
 }
 
