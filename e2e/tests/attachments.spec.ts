@@ -98,6 +98,9 @@ test("attachment folders keep equal file names separate in search, tabs and down
   await expect(files).toHaveAttribute("data-count", "2");
   const folder = files.getByRole("treeitem", { name: "a", exact: true });
   await expect(folder, "Missing attachment folders").toHaveAttribute("aria-expanded", "false");
+  expect(nested.attachment).toMatchObject({ name: "name.txt", path });
+  expect(flat.attachment.name).toBe("name.txt");
+  expect(flat.attachment).not.toHaveProperty("path");
   await folder.press("ArrowRight");
   await folder.press("ArrowRight");
   const child = files.getByRole("treeitem", { name: "a/b", exact: true });
@@ -120,6 +123,7 @@ test("attachment folders keep equal file names separate in search, tabs and down
   await expect(selected).toHaveAttribute("title", path);
   await expect(page).toHaveURL(`${address}/a/${nested.attachment.id}`);
   await files.getByRole("treeitem", { name: "name.txt", exact: true }).getByTestId("attachment-open").click();
+  await expect(selected).toHaveText("name.txt");
   await expect(selected).toHaveAttribute("title", "name.txt");
   await expect(page).toHaveURL(`${address}/a/${flat.attachment.id}`);
   await opener.click();
