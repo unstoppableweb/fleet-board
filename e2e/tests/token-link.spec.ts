@@ -735,6 +735,9 @@ test("the switch question over an open attachment preview is on top and owns Esc
   await expect(preview.getByRole("button", { name: "Check for HTML" }), "HTML report requires an explicit check").toHaveCount(1);
   await preview.getByRole("button", { name: "Check for HTML" }).click();
   await expect(preview.getByTestId("report")).toHaveAttribute("data-state", "loaded");
+  const tab = preview.getByRole("tab", { selected: true });
+  await tab.focus();
+  await expect(tab).toBeFocused();
   const address = page.url();
 
   await page.evaluate((v) => (location.hash = `#token=${encodeURIComponent(v)}`), other.token);
@@ -751,8 +754,8 @@ test("the switch question over an open attachment preview is on top and owns Esc
   await expect(switchDialog(page)).toHaveCount(0);
   await expect(preview, "Escape answered the question, not the preview").toBeVisible();
   expect(page.url() === address).toBe(true);
-  await expect(preview.getByRole("tab", { selected: true })).toHaveText("plan.html");
-  await expect(preview.getByRole("tab", { selected: true })).toBeFocused();
+  await expect(tab).toHaveText("plan.html");
+  await expect(tab).toBeFocused();
   await expect(page.locator('[data-testid="signed-in"]')).toHaveAttribute("title", new RegExp(`Signed in as ${state.agent.name} `));
   expect(await storedIs(page, other.token)).toBe(false);
   // The next Escape closes the preview.
