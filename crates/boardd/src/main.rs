@@ -414,10 +414,12 @@ async fn run(cli: Cli) -> Result<()> {
     startup.phase("locked");
     // All paths below, including error cleanup, keep the lock alive until the
     // store is drained and discovery has been removed on a blocking thread.
+    let postgres = matches!(settings.backend, database::Backend::Postgres(_));
     let result = run_owned(&owner, settings, startup_signals, &startup).await;
-    if result.is_err() {
-        // A refused start leaves no `run/starting` record. The record
-        // names this process, which holds the run lock.
+    if postgres && result.is_err() {
+        // A refused PostgreSQL start leaves no `run/starting` record.
+        // The record names this process, which holds the run lock. A
+        // SQLite start keeps its last phase for the spawner.
         startup.failed();
     }
     tokio::task::spawn_blocking(move || drop(owner)).await?;
@@ -505,6 +507,16 @@ impl Drop for KeptLock {
             std::mem::forget(lock);
         }
     }
+}
+
+/// Ends the process after a store that did not close in time. A session
+/// can run: the lock stays. The system closes every session and the
+/// lock together at the exit.
+fn exit_with_sessions_open() -> ! {
+    tracing::error!("daemon.close_failed");
+    log_queue::flush(LOG_FLUSH_WAIT);
+    report("boardd: the store did not close in time; exiting with the workspace lock kept");
+    std::process::exit(1)
 }
 
 /// Opens the store of `backend`. A PostgreSQL start takes the
@@ -706,16 +718,21 @@ async fn run_owned(
     while opened.refs() > 1 && tokio::time::Instant::now() < deadline {
         tokio::time::sleep(std::time::Duration::from_millis(1)).await;
     }
-    opened.close().await?;
-    // After the store is closed: no new boardd takes the schema
-    // while this one drains its writes. An error above keeps the
-    // lock to the end of the process.
-    if let Some(lock) = lock {
-        lock.release().await;
+    if let Err(error) = opened.close().await {
+        if lock.is_some() {
+            exit_with_sessions_open();
+        }
+        return Err(error);
     }
+    // An error keeps the lock to the end of the process.
     if let Err(error) = result {
         tracing::error!(error = %error, "daemon.failed");
         return Err(error.into());
+    }
+    // After the store is closed: no new boardd takes the schema
+    // while this one drains its writes.
+    if let Some(lock) = lock {
+        lock.release().await;
     }
     // Only a clean stop clears the heartbeat record; any error path above
     // leaves it, so the next start reports an unclean end.

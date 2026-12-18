@@ -1465,7 +1465,7 @@ the daemon and the client can be built in parallel.
   (a pin). The home directory keeps the run directory, the socket and
   the logs; boardd opens no `board.db` and no blob store.
 - **Single instance**: `boardd` takes `run/boardd.lock` with
-  `File::try_lock` before anything else. If the lock is held it exits with
+  `File::try_lock`. If another boardd has the lock, it exits with
   code 3 and the message `already running` (not an error for a spawner).
   After taking the lock, the daemon truncates this file and writes its pid
   and a newline through the same handle. A competing daemon never changes it.
@@ -1476,9 +1476,14 @@ the daemon and the client can be built in parallel.
   schema: code 3 keeps its one meaning for a spawner, that another
   boardd owns this data root. `boardd migrate` takes the same lock and
   exits 3. The lock does not fence the store's writer (see section 6).
-  Order on a PostgreSQL start: the options, the URL and the CA file are
-  read and checked first (a refusal there leaves no run directory
-  file), then the run lock, then the workspace lock, then the store.
+  The start order on PostgreSQL is: (1) read and check the options, the
+  URL and the CA file (a refusal leaves no run directory file, also in a
+  data root that another boardd owns); (2) the run lock; (3) the
+  workspace lock; (4) open the store. A SQLite start has steps 2 and 4.
+  A stop closes the store first and frees the workspace lock after. If
+  the store does not close in 15 seconds, or the close fails, boardd
+  exits with code 1 and keeps the lock to the exit: the system then
+  closes every session and the lock together.
 - **Readiness**: the daemon is ready when `run/daemon.json` exists, its `pid`
   is alive, and `GET /api/v1/hello` over its `socket` answers. `daemon.json`
   is written (atomically: temp file + rename) only after the store is open

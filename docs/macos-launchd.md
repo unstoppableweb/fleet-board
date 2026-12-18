@@ -233,7 +233,7 @@ production: lock-loss shutdown is not built yet. The runbook is
   the plist is readable, and `ps eww` shows the environment of a
   process. macOS has no switch that hides the environment of a process
   from the same user: the file is the only safe place.
-- Exit 3 means another boardd serves the schema. Exit 4 means the
+- Exit 5 means another boardd serves the schema. Exit 4 means the
   workspace refuses the start: the schema is missing, not migrated,
   newer than this boardd, or the runtime role lacks a privilege. launchd
   has no `RestartPreventExitStatus`: exit 4 retries every 10 s, and

@@ -61,6 +61,11 @@ const RECONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// server's `statement_timeout` ends a slow statement first and the session
 /// stays in the pool.
 const STALL_GRACE: Duration = Duration::from_millis(250);
+/// How long [`PgStore::close`] waits for the reads, the reconnects and
+/// the writer to end.
+const CLOSE_DEADLINE: Duration = Duration::from_secs(15);
+/// The `Unavailable` text of a close that did not end in time.
+const CLOSE_TIMEOUT: &str = "PostgreSQL store did not close in time";
 
 /// A committed write: its value as JSON and its events.
 struct Outcome {
@@ -537,6 +542,16 @@ struct Reconnect {
     next: AtomicU64,
 }
 
+/// Counts one reconnect thread in [`Reconnect::running`] to its drop,
+/// also when the thread unwinds from a panic.
+struct Running(Arc<Reconnect>);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.0.running.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// The reader slots in a FIFO queue, `closed` once the store is dropped.
 struct Readers {
     slots: VecDeque<Slot>,
@@ -645,9 +660,9 @@ fn checkout(
             continue;
         };
         let (done, finished) = std::sync::mpsc::sync_channel(1);
-        let (shared, attempt) = (Arc::downgrade(readers), Arc::clone(reconnect));
+        let (shared, attempt) = (Arc::downgrade(readers), Running(Arc::clone(reconnect)));
         let spawned = thread::Builder::new().spawn(move || {
-            let opened = attempt.open.as_ref()(Some(store_id), Some(attempt.attempt));
+            let opened = attempt.0.open.as_ref()(Some(store_id), Some(attempt.0.attempt));
             let failed = opened.as_ref().err().copied();
             let mut session = opened.ok().map(|(client, _)| client);
             // Only a claim that still holds gets the session; else (expired,
@@ -664,12 +679,12 @@ fn checkout(
                     .map_or(Slot::Empty, |c| Slot::Live(Box::new(c)));
             }
             drop(session);
-            attempt.running.fetch_sub(1, Ordering::SeqCst);
+            drop(attempt);
             let _ = done.send(failed);
         });
         if spawned.is_err() {
-            // No thread: the claim and its count go back at once.
-            reconnect.running.fetch_sub(1, Ordering::SeqCst);
+            // No thread: the closure was dropped with its count. The
+            // claim goes back to its slot.
             for slot in &mut pool(readers)?.slots {
                 if matches!(slot, Slot::Reconnecting { id: mine, .. } if *mine == id) {
                     *slot = Slot::Empty;
@@ -776,35 +791,58 @@ impl PgStore {
     /// readers. Returns after the writer thread has ended, after each
     /// read that a caller dropped has returned its session and after
     /// each reconnect has ended. No session of the store is open then.
-    /// It does not block a Tokio worker. Dropping the store closes the
-    /// sessions on a helper thread and does not wait for the reads.
+    /// It does not block a Tokio worker. It gives up after
+    /// [`CLOSE_DEADLINE`]. Dropping the store closes the sessions on a
+    /// helper thread and does not wait for the reads.
     ///
     /// # Errors
     ///
-    /// [`StoreError::Internal`] when the writer thread panicked.
-    pub async fn close(mut self) -> Result<()> {
+    /// [`StoreError::Unavailable`] with a fixed text after the
+    /// deadline: a session can run. [`StoreError::Internal`] when the
+    /// writer thread panicked.
+    pub async fn close(self) -> Result<()> {
+        self.close_within(CLOSE_DEADLINE).await
+    }
+
+    /// [`PgStore::close`] with a deadline of `span`.
+    async fn close_within(mut self, span: Duration) -> Result<()> {
+        let at = Instant::now() + span;
         let (writer, readers) = self.detach();
-        // A read keeps its permits to the return of its session, also
-        // after its caller stops waiting. This call owns the store: no
-        // new read starts, and all permits mean that no read is open.
-        let all = u32::try_from(READERS).map_err(|e| StoreError::Internal(e.to_string()))?;
-        let idle = Arc::clone(&self.permits)
-            .acquire_many_owned(all)
+        let (permits, reconnect) = (Arc::clone(&self.permits), Arc::clone(&self.reconnect));
+        let internal = |error: tokio::task::JoinError| StoreError::Internal(error.to_string());
+        let closing = async move {
+            // A read that returns its session after this call sees a
+            // closed pool and closes the session itself.
+            tokio::task::spawn_blocking(move || drop(readers))
+                .await
+                .map_err(internal)?;
+            // A read keeps its permits to the return of its session,
+            // also after its caller stops waiting. This call owns the
+            // store: no new read starts, and all permits mean that no
+            // read is open.
+            let all = u32::try_from(READERS).map_err(|e| StoreError::Internal(e.to_string()))?;
+            let idle = permits
+                .acquire_many_owned(all)
+                .await
+                .map_err(|error| StoreError::Internal(error.to_string()))?;
+            tokio::task::spawn_blocking(move || {
+                while reconnect.running.load(Ordering::SeqCst) > 0 {
+                    if Instant::now() >= at {
+                        return Err(StoreError::Unavailable(CLOSE_TIMEOUT.into()));
+                    }
+                    thread::sleep(Duration::from_millis(5));
+                }
+                drop(idle);
+                writer
+                    .map_or(Ok(()), thread::JoinHandle::join)
+                    .map_err(|_| StoreError::Internal("PostgreSQL writer panicked".into()))
+            })
             .await
-            .map_err(|error| StoreError::Internal(error.to_string()))?;
-        let reconnect = Arc::clone(&self.reconnect);
-        tokio::task::spawn_blocking(move || {
-            drop(readers);
-            // A reconnect ends by its own deadline.
-            while reconnect.running.load(Ordering::SeqCst) > 0 {
-                thread::sleep(Duration::from_millis(5));
-            }
-            drop(idle);
-            writer.map_or(Ok(()), thread::JoinHandle::join)
-        })
-        .await
-        .map_err(|error| StoreError::Internal(error.to_string()))?
-        .map_err(|_| StoreError::Internal("PostgreSQL writer panicked".into()))
+            .map_err(internal)?
+        };
+        tokio::time::timeout_at(at.into(), closing)
+            .await
+            .unwrap_or_else(|_| Err(StoreError::Unavailable(CLOSE_TIMEOUT.into())))
     }
 
     /// Takes the writer thread and the reader sessions, and stops new writes.

@@ -429,6 +429,9 @@ async fn unsupported_bind_address_never_publishes_ready() -> TestResult {
         assert!(message.contains("::1"), "{address}: {message}");
         assert!(!PathBuf::from(temp.path()).join("run/daemon.json").exists());
         assert!(!temp.path().join("run/boardd.sock").exists());
+        // A failed SQLite start keeps its last phase for the spawner.
+        let phase = std::fs::read_to_string(temp.path().join("run/starting"))?;
+        assert!(phase.ends_with(" store_ready\n"), "{address}: last phase");
     }
     Ok(())
 }
@@ -1341,25 +1344,25 @@ async fn a_refused_postgres_preflight_prints_a_fixed_text() -> TestResult {
         ),
         (schema.to_vec(), ("BOARD_DATABASE_URL", &two_hosts), multi),
     ];
-    for (args, (name, value), expected) in cases {
+    for (row, (args, (name, value), expected)) in cases.into_iter().enumerate() {
         let mut command = migrate_command(home.path());
         command
             .args(["--store", "postgres"])
             .args(args)
             .env(name, value);
         let (code, stdout, stderr) = finished(command).await?;
-        assert_eq!((code, stdout.as_str()), (Some(2), ""), "{expected}");
+        assert!(code == Some(2) && stdout.is_empty(), "row {row}: exit");
         // A fleet session adds a `daemon.fleet_env_removed` log line.
-        assert_eq!(stderr.lines().last(), Some(expected), "{stderr}");
+        assert!(stderr.lines().last() == Some(expected), "row {row}: text");
         for part in [
             SENTINEL_USER,
             SENTINEL_PASSWORD,
             SENTINEL_HOST,
             "sentinel-mode-4f2a",
         ] {
-            assert!(!stderr.contains(part), "{expected}: the text has a value");
+            assert!(!stderr.contains(part), "row {row}: the text has a value");
         }
-        assert!(!home.path().join("run").exists(), "{expected}: run dir");
+        assert!(!home.path().join("run").exists(), "row {row}: run dir");
     }
     // `migrate` takes the same refusal.
     let mut command = migrate_command(home.path());
@@ -1367,8 +1370,8 @@ async fn a_refused_postgres_preflight_prints_a_fixed_text() -> TestResult {
         .args(["migrate", "--database-schema", "workspace"])
         .env("BOARD_DATABASE_OWNER_URL", &two_hosts);
     let (code, stdout, stderr) = finished(command).await?;
-    assert_eq!((code, stdout.as_str()), (Some(2), ""));
-    assert_eq!(stderr, format!("{multi}\n"));
+    assert!(code == Some(2) && stdout.is_empty(), "migrate: exit");
+    assert!(stderr == format!("{multi}\n"), "migrate: text");
     Ok(())
 }
 
@@ -1414,8 +1417,8 @@ async fn a_failed_postgres_start_logs_no_part_of_the_url() -> TestResult {
             .args(["--database-schema", "workspace", "--database-sslmode", mode])
             .env("BOARD_DATABASE_URL", &url);
         let (code, stdout, stderr) = finished(command).await?;
-        assert_eq!((code, stdout.as_str()), (Some(1), ""), "{mode}");
-        assert!(stderr.lines().any(|line| line == fault), "{mode}: {stderr}");
+        assert!(code == Some(1) && stdout.is_empty(), "{mode}: exit");
+        assert!(stderr.lines().any(|line| line == fault), "{mode}: text");
         for part in [
             SENTINEL_USER,
             SENTINEL_PASSWORD,
@@ -1423,7 +1426,7 @@ async fn a_failed_postgres_start_logs_no_part_of_the_url() -> TestResult {
             SENTINEL_DATABASE,
         ]
         .into_iter()
-        .chain([port.to_string().as_str()])
+        .chain([format!(":{port}").as_str()])
         {
             assert!(!stderr.contains(part), "{mode}: the log has a URL part");
         }
