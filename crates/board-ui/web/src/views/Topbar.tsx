@@ -98,28 +98,7 @@ export function createToast(role: "alert" | "status" = "alert", redactOnNotify =
   };
 }
 
-/** What the lazy menu gets. */
-export interface TopbarMoreMenuProps {
-  items: readonly MenuItem[];
-  anchor: () => HTMLElement | undefined;
-  autoFocus: "first" | "last" | "list";
-  onSelect: (item: MenuItem) => void | "keep";
-  closed: () => void;
-}
-
-type MenuComponent = (props: TopbarMoreMenuProps) => JSX.Element;
-let menuModule: Promise<MenuComponent> | undefined;
-const loadMenu = (): Promise<MenuComponent> => {
-  menuModule ??= withStyles(() => import("./TopbarMoreMenu")).then(
-    (m) => m.default,
-    (error: unknown) => {
-      // Forget the failure: the next press imports again.
-      menuModule = undefined;
-      throw error;
-    },
-  );
-  return menuModule;
-};
+type MenuComponent = typeof import("../ui/Menu").Menu;
 
 /**
  * The ⋯ menu button. P1b's `Menu` (a synchronous
@@ -130,37 +109,27 @@ const loadMenu = (): Promise<MenuComponent> => {
 export function TopbarMore(props: { items: () => readonly MenuItem[]; onSelect: (item: MenuItem) => void | "keep" }): JSX.Element {
   const [open, setOpen] = createSignal<{ Menu: MenuComponent; how: "first" | "last" | "list" } | null>(null);
   let trigger: HTMLButtonElement | undefined;
-  let wanted = 0;
+  let pending: AbortController | undefined;
   const show = (how: "first" | "last" | "list"): void => {
-    const ticket = (wanted += 1);
-    // Nothing shows while the chunk loads, but Esc, a press elsewhere or focus moving on dismisses it all the same.
-    const cancel = (e: Event): void => {
-      if (e instanceof KeyboardEvent && e.key !== "Escape") return;
-      if (e.target instanceof Node && trigger?.contains(e.target) === true && e.type !== "keydown") return;
-      if (ticket === wanted) wanted += 1;
-      stop();
+    pending?.abort();
+    const request = pending = new AbortController();
+    const cancel = (event: Event): void => {
+      if (event instanceof KeyboardEvent ? event.key === "Escape" : event.target instanceof Node && !trigger?.contains(event.target)) {
+        request.abort();
+      }
     };
-    const stop = (): void => {
-      document.removeEventListener("keydown", cancel, true);
-      document.removeEventListener("pointerdown", cancel, true);
-      document.removeEventListener("focusin", cancel, true);
-    };
-    document.addEventListener("keydown", cancel, true);
-    document.addEventListener("pointerdown", cancel, true);
-    document.addEventListener("focusin", cancel, true);
-    void loadMenu().then(
-      (Menu) => {
-        stop();
-        const active = document.activeElement;
-        const stillHere = active === null || active === document.body || active === trigger;
-        if (ticket === wanted && stillHere && trigger?.isConnected === true) setOpen({ Menu, how });
-      },
-      () => stop(),
-    );
+    for (const type of ["keydown", "pointerdown", "focusin"]) {
+      document.addEventListener(type, cancel, { capture: true, signal: request.signal });
+    }
+    void withStyles(() => import("../ui/Menu")).then(({ Menu }) => {
+      const active = document.activeElement;
+      if (!request.signal.aborted && trigger?.isConnected && (!active || active === document.body || active === trigger)) {
+        setOpen({ Menu, how });
+      }
+      request.abort();
+    }, () => request.abort());
   };
-  onCleanup(() => {
-    wanted += 1;
-  });
+  onCleanup(() => pending?.abort());
   return (
     <>
       <button
@@ -172,11 +141,7 @@ export function TopbarMore(props: { items: () => readonly MenuItem[]; onSelect: 
         title="More actions"
         aria-haspopup="menu"
         aria-expanded={open() !== null}
-        onClick={() => {
-          if (open() === null) return show("list");
-          wanted += 1;
-          setOpen(null);
-        }}
+        onClick={() => open() ? setOpen(null) : show("list")}
         onKeyDown={(e) => {
           if (open() !== null) return;
           if (e.key === "Enter" || e.key === " " || e.key === "ArrowDown" || e.key === "ArrowUp") {
@@ -188,11 +153,12 @@ export function TopbarMore(props: { items: () => readonly MenuItem[]; onSelect: 
         <MoreIcon />
       </button>
       <Show when={open()}>
-        {(o) => {
-          // Held as a value: the menu calls back (focus return) after it has closed.
-          const Menu = o().Menu;
-          const how = o().how;
-          return <Menu items={props.items()} anchor={() => trigger} autoFocus={how} onSelect={props.onSelect} closed={() => setOpen(null)} />;
+        {(state) => {
+          const { Menu, how } = state();
+          const anchor = () => trigger;
+          return <Menu open anchor={anchor} returnFocus={anchor} placement="bottom-end" label="More actions"
+            testid="topbar-more-menu" items={props.items()} autoFocus={how} onSelect={props.onSelect}
+            onOpenChange={(visible) => { if (!visible) setOpen(null); }} />;
         }}
       </Show>
     </>
