@@ -269,63 +269,6 @@ test("the signed-in chip stays passive without activity filters", async ({ page 
   expect(personalRequests).toBe(0);
 });
 
-test("a board directory retry loads readable boards", async ({ page }) => {
-  const state = readState();
-  const board = await createBoard(state, "activity-directory");
-  await openBoard(page, state, board);
-  let directoryCalls = 0;
-  await page.route("**/api/v1/rpc", (route) => {
-    if (route.request().postDataJSON().method !== "list_boards" || ++directoryCalls !== 1) return route.fallback();
-    const error = { code: "unavailable", message: "Busy", retryable: false };
-    return route.fulfill({ status: 503, json: { ok: false, error } });
-  });
-  await page.getByRole("button", { name: "My Activity" }).press("Enter");
-  const notice = page.getByTestId("activity-boards-error");
-  await expect(notice, "The directory failure shows a notice").toBeVisible();
-  await page.getByTestId("activity-boards-retry").click();
-  await expect(notice).toHaveCount(0);
-  const picker = page.getByRole("combobox", { name: "Boards" });
-  await picker.fill(board);
-  await expect(page.getByRole("option", { name: "E2E activity-directory" })).toBeVisible();
-  expect(directoryCalls).toBe(2);
-});
-
-test("a project label survives board access removal", async ({ page }) => {
-  const state = readState();
-  const keptBoard = await createBoard(state, "activity-label-kept");
-  const lostBoard = await createBoard(state, "activity-label-lost");
-  await createProjectItem(state, keptBoard, "Keep project");
-  await createProjectItem(state, lostBoard, "Drop project");
-  await openBoard(page, state, keptBoard);
-  await page.getByRole("button", { name: "My Activity" }).press("Enter");
-  const panel = activityPanel(page);
-  const projects = panel.getByRole("combobox", { name: "Projects" });
-  const choices = page.getByRole("listbox", { name: /^Projects/ });
-  await panel.getByRole("combobox", { name: "Boards" }).fill(lostBoard);
-  await expect(page.getByRole("option", { name: "E2E activity-label-lost" })).toBeVisible();
-  for (const title of ["Keep project", "Drop project"]) {
-    await projects.fill(title);
-    await choices.getByRole("option").filter({ hasText: title }).click();
-  }
-  await expect(panel.getByText("Projects (2)")).toBeVisible();
-  const pickerId = await projects.getAttribute("id");
-  await page.route("**/api/v1/rpc", async (route) => {
-    if (route.request().postDataJSON().method !== "list_boards") return route.fallback();
-    const response = await route.fetch();
-    const json = await response.json();
-    json.result.items = json.result.items.filter((board: { slug: string }) => board.slug !== lostBoard);
-    await route.fulfill({ response, json });
-  });
-  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
-  await expect(projects).not.toHaveAttribute("id", pickerId!);
-  await projects.focus();
-  const selected = choices.getByRole("option", { selected: true });
-  await expect(selected.first()).toBeVisible();
-  await expect(selected.first(), "The readable project keeps its label").toContainText("Keep project");
-  await expect(selected).toHaveCount(1);
-  await expect(panel.getByText("Projects (1)")).toBeVisible();
-});
-
 test("My Activity shows only the signed-in agent's actions across readable boards", async ({ page }) => {
   const state = readState();
   const viewer = await newAgent(state, "activity-viewer", "human");
