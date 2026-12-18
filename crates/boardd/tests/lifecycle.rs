@@ -1069,6 +1069,13 @@ async fn exited(child: &mut Child) -> TestResult<std::process::ExitStatus> {
     Err("the child did not exit in 30 s".into())
 }
 
+/// Whether `line` is one full line of `text`. A refused start also logs
+/// the arm of its exit watchdog, and the log queue writes that line
+/// when it runs: the refusal text is not always the last line.
+fn has_line(text: &str, line: &str) -> bool {
+    text.lines().any(|candidate| candidate == line)
+}
+
 /// The exit code, stdout and stderr of a finished command.
 async fn finished(mut command: Command) -> TestResult<(Option<i32>, String, String)> {
     // The child is killed when the timeout drops its future.
@@ -2024,7 +2031,7 @@ fn boardd_starts_on_postgres_and_one_boardd_serves_a_schema() -> TestResult {
         let command = postgres_command(other.path(), &schema, &runtime_file);
         let (code, _, stderr) = finished(command).await?;
         assert_eq!(code, Some(5));
-        assert_eq!(stderr.lines().last(), Some(held.as_str()));
+        assert!(has_line(&stderr, held.as_str()), "the lock refusal text");
         assert!(!other.path().join("run/starting").exists());
         // A wrong pin gets the same refusal: the open refuses a pin
         // with exit 4, and the lock comes before the open.
@@ -2032,7 +2039,7 @@ fn boardd_starts_on_postgres_and_one_boardd_serves_a_schema() -> TestResult {
         command.args(["--database-store-id", &board_core::StoreId::new().to_string()]);
         let (code, _, stderr) = finished(command).await?;
         assert_eq!(code, Some(5));
-        assert_eq!(stderr.lines().last(), Some(held.as_str()));
+        assert!(has_line(&stderr, held.as_str()), "the lock refusal text");
         assert!(!other.path().join("run/starting").exists());
         // 5. `migrate` finds the lock taken too.
         let mut command = migrate_command(other.path());
@@ -2051,11 +2058,12 @@ fn boardd_starts_on_postgres_and_one_boardd_serves_a_schema() -> TestResult {
         let command = postgres_command(other.path(), &stale.schema, &stale_file);
         let (code, _, stderr) = finished(command).await?;
         assert_eq!(code, Some(4));
-        assert_eq!(
-            stderr.lines().last(),
-            Some(
+        assert!(
+            has_line(
+                &stderr,
                 "boardd: the workspace has no metadata: the schema name is wrong, or `boardd migrate` has not run for it"
-            )
+            ),
+            "the stale schema refusal text"
         );
         // 8. SIGTERM ends the daemon with exit 0 after a
         //    clean store close.
@@ -2094,5 +2102,84 @@ fn boardd_starts_on_postgres_and_one_boardd_serves_a_schema() -> TestResult {
     assert_eq!(messages, 0);
     let (code, _, _) = migrate()?;
     assert_eq!(code, Some(0), "migrate runs after the daemon is down");
+    Ok(())
+}
+
+/// The server ends the session of the workspace lock of a live
+/// `boardd --store postgres`: the daemon logs the fixed line, arms the
+/// exit watchdog, closes the store with no drain, prints the fixed text
+/// and exits with code 1 within a bound, before the watchdog ends it.
+/// No URL part is in the output.
+#[test]
+#[ignore = "needs BOARD_TEST_POSTGRES_URL; the postgres CI job runs it"]
+fn boardd_exits_1_when_the_server_ends_its_lock_session() -> TestResult {
+    let server = std::env::var("BOARD_TEST_POSTGRES_URL")
+        .map_err(|_| "BOARD_TEST_POSTGRES_URL is not set")?;
+    let mut workspace = LiveWorkspace::new(&server)?;
+    let home = tempfile::Builder::new()
+        .prefix("fb-pg-gone-")
+        .tempdir_in("/tmp")?;
+    let (owner_file, runtime_file) = (
+        home.path().join("owner.url"),
+        home.path().join("runtime.url"),
+    );
+    write_private(&owner_file, workspace.url.as_bytes())?;
+    write_private(&runtime_file, workspace.runtime_url.as_bytes())?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let mut migrate = migrate_command(home.path());
+    migrate
+        .args(["migrate", "--database-schema", &workspace.schema])
+        .args(["--database-sslmode", "disable"])
+        .env("BOARD_DATABASE_OWNER_URL_FILE", &owner_file);
+    assert_eq!(runtime.block_on(finished(migrate))?.0, Some(0));
+    workspace.grant_runtime()?;
+    let log = home.path().join("daemon.log");
+    let mut child = runtime.block_on(async {
+        let mut command = postgres_command(home.path(), &workspace.schema, &runtime_file);
+        command
+            .args(["--log", "trace"])
+            .stdout(Stdio::null())
+            .stderr(std::fs::File::create(&log)?);
+        let mut child = command.spawn()?;
+        ready(home.path(), &mut child).await?;
+        TestResult::Ok(child)
+    })?;
+    // The synchronous client runs outside the runtime.
+    let ended: bool = workspace
+        .admin
+        .query_one(
+            "SELECT pg_catalog.pg_terminate_backend(pid) FROM pg_catalog.pg_locks \
+             WHERE locktype = 'advisory' AND objsubid = 1 \
+             AND ((classid::bigint << 32) | objid::bigint) = $1",
+            &[&board_store_postgres::lock_key(&workspace.schema)],
+        )?
+        .try_get(0)?;
+    assert!(ended);
+    let output = runtime.block_on(async {
+        let status = tokio::time::timeout(Duration::from_secs(30), child.wait())
+            .await
+            .map_err(|_| "the daemon did not stop")??;
+        assert_eq!(status.code(), Some(1));
+        TestResult::Ok(tokio::fs::read_to_string(&log).await?)
+    })?;
+    let fixed = "daemon.workspace_lock_lost: the workspace lock was lost; stopping";
+    assert!(output.lines().any(|line| line.ends_with(fixed)), "{output}");
+    assert!(output.contains("daemon.shutdown_requested"));
+    // The watchdog was armed, and the normal stop came first: only the
+    // normal stop prints the last line.
+    assert!(output.contains("daemon.failsafe_armed"));
+    assert_eq!(
+        output.lines().last(),
+        Some("boardd: the workspace lock was lost; stopped")
+    );
+    for part in [
+        workspace.runtime.as_str(),
+        workspace.owner.as_str(),
+        "postgresql://",
+    ] {
+        assert!(!output.contains(part), "the log has a URL part");
+    }
     Ok(())
 }

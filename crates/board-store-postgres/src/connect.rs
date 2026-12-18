@@ -37,7 +37,7 @@ use tokio_postgres::tls::{
 use tokio_rustls::TlsConnector;
 
 use crate::{
-    lock::{LockError, WorkspaceLock},
+    lock::{LockError, TICK, WorkspaceLock},
     migrate::{self, MigrateError, MigrateOutcome},
     open::{self, RuntimeOpenError},
     store::PgStore,
@@ -550,6 +550,37 @@ impl Endpoint {
         migrate::migrate(&self.url.config, self.connector.clone(), schema)
     }
 
+    /// [`Endpoint::migrate`] under `lock`. When the lock ends, the
+    /// running statement is cancelled. The result is
+    /// [`MigrateError::LockEnded`] when the lock ended before the
+    /// migration returned, also if it succeeded. Blocks: call it off
+    /// Tokio worker threads.
+    ///
+    /// # Errors
+    ///
+    /// A redacted [`MigrateError`].
+    pub fn migrate_watched(
+        &self,
+        schema: &str,
+        lock: &WorkspaceLock,
+    ) -> Result<MigrateOutcome, MigrateError> {
+        let watch = lock.lost();
+        let ended = std::sync::Arc::new(move || *watch.borrow() || watch.has_changed().is_err());
+        let ended: Arc<dyn Fn() -> bool + Send + Sync> = ended;
+        migrate::migrate_with(
+            &self.url.config,
+            self.connector.clone(),
+            schema,
+            Some((
+                ended,
+                Arc::new({
+                    let connector = self.connector.clone();
+                    move || connector.clone()
+                }),
+            )),
+        )
+    }
+
     /// Connects and checks the workspace `schema` ([`crate::open_runtime`]).
     /// Blocks: call it off Tokio worker threads.
     ///
@@ -577,7 +608,32 @@ impl Endpoint {
     ///
     /// A fixed-text [`LockError`].
     pub fn lock_workspace(&self, schema: &str) -> Result<WorkspaceLock, LockError> {
-        WorkspaceLock::take(&self.url.config, self.connector.clone(), schema)
+        WorkspaceLock::take(&self.url.config, &self.connector, schema, TICK, None)
+    }
+
+    /// [`Endpoint::lock_workspace`] with a shorter tick, for tests.
+    #[cfg(feature = "pg-tests")]
+    #[doc(hidden)]
+    pub fn lock_workspace_with_tick(
+        &self,
+        schema: &str,
+        tick: std::time::Duration,
+    ) -> Result<WorkspaceLock, LockError> {
+        WorkspaceLock::take(&self.url.config, &self.connector, schema, tick, None)
+    }
+
+    /// [`Endpoint::lock_workspace_with_tick`] with the SQL of check `n`
+    /// (from 1) chosen by `probe`, for tests.
+    #[cfg(feature = "pg-tests")]
+    #[doc(hidden)]
+    pub fn lock_workspace_with_probe(
+        &self,
+        schema: &str,
+        tick: std::time::Duration,
+        probe: impl Fn(u32) -> String + Send + Sync + 'static,
+    ) -> Result<WorkspaceLock, LockError> {
+        let probe: crate::lock::Probe = Arc::new(probe);
+        WorkspaceLock::take(&self.url.config, &self.connector, schema, tick, Some(probe))
     }
 
     /// Opens the store of `schema` ([`PgStore::open`]). Blocks: call it off

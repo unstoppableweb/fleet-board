@@ -121,6 +121,7 @@ stop. It waits `ThrottleInterval` (10 s) between starts. boardd's exits:
 | SIGINT or SIGTERM before ready | 130 or 143 | restarts after 10 s |
 | Another boardd holds this data root's lock (`already running`) | 3 | retries every 10 s |
 | PostgreSQL: another boardd serves the schema (advisory lock) | 5 | retries every 10 s |
+| PostgreSQL: the workspace lock ended | 1 | restarts after 10 s |
 | PostgreSQL: the workspace refuses the start (schema, version, grants) | 4 | retries every 10 s |
 
 SIGHUP does not stop boardd, before or after ready: boardd logs it and ignores it.
@@ -224,8 +225,10 @@ It keeps the board data and logs.
 
 ## PostgreSQL
 
-`boardd --store postgres` is for internal use only: do not run it in
-production: lock-loss shutdown is not built yet. The runbook is
+`boardd --store postgres` is an internal milestone: a boardd finds the
+loss of its lock in about 14 seconds at most, sets the write fence (a COMMIT
+already sent can land) and exits with code 1, which launchd restarts.
+The writer is not fenced beyond this. The runbook is
 [`postgres.md`](postgres.md). In the launchd agent:
 
 - Set `BOARD_DATABASE_URL_FILE` to a file with mode `0600` in a private

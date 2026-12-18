@@ -306,8 +306,8 @@ impl Store for PgStore {
     /// retention pass, replay lookup or event.
     #[rustfmt::skip]
     async fn touch_agent(&self, agent: AgentId, now: Timestamp) -> Result<()> {
-        let (schema, store_id) = (Arc::clone(&self.schema), self.store_id);
-        let work: super::Work = Box::new(move |client| super::retried(|| touch_once(client, &schema, store_id, agent, now)));
+        let (schema, store_id, fence) = (Arc::clone(&self.schema), self.store_id, Arc::clone(&self.fence));
+        let work: super::Work = Box::new(move |client| super::retried(|| touch_once(client, (&schema, store_id, &fence), agent, now)));
         let (reply, receive) = tokio::sync::oneshot::channel();
         let sender = self.sender.as_ref().ok_or_else(|| StoreError::Unavailable("writer closed".into()))?;
         sender.send(super::Job { work, reply }).await.map_err(|e| StoreError::Unavailable(e.to_string()))?;
@@ -679,8 +679,7 @@ impl Store for PgStore {
 /// One telemetry transaction (see `touch_agent`).
 fn touch_once(
     client: &mut super::client::PgClient,
-    schema: &str,
-    store_id: StoreId,
+    (schema, store_id, fence): (&str, StoreId, &std::sync::atomic::AtomicBool),
     agent: AgentId,
     now: Timestamp,
 ) -> Result<super::Outcome> {
@@ -701,7 +700,7 @@ fn touch_once(
     db::same_workspace(&mut c, store_id)?;
     agents::touch_agent(&mut c, agent, now)?;
     let cursor = db::head(&mut c, store_id)?;
-    tx.commit().map_err(db::error)?;
+    db::commit(tx, fence)?;
     Ok(super::Outcome {
         value: serde_json::Value::Null,
         events: Vec::new(),
