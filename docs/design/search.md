@@ -63,7 +63,9 @@ matcher's chunk fails to load, the field says `Search didn't load.` with
 ## Attachment search
 
 The Attachments section shows search for a folder or multiple files.
-Filter the tree in place by the full redacted path. Keep the query local.
+With `attachment.paths` in the manifest, search the redacted `path ?? name`.
+Only `path` defines folders. Without the feature, search the redacted
+`name` only. Filter the tree in place. Keep the query local.
 If the split preview is open, Escape closes it first, even from this field.
 Then Escape clears the query. Escape in the empty field returns focus to
 the tree. Do not close the item panel on the same key press.

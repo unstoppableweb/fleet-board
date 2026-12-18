@@ -37,8 +37,8 @@ PNGs written by `scripts/ui-screenshots.sh`.
 | `crates/board-ui/web/src/settings.ts` | per-viewer preferences in `localStorage` (`board.settings`), every access wrapped, defaults when unavailable |
 | `crates/board-ui/web/src/views/` | Solid components (`Topbar` (the shared top bar's brand and its ⋯ "More actions" menu, the lazy `TopbarMoreMenu`; the bar's widths: docs/design/layout.md, "The top bar"), `BoardPicker`, `BoardView` with the Tasks/Projects toggle, filters, settings menu, join prompt, instructions panel and editor, drop-message prompt, `Column`, `Card`, `ItemPanel` (the item detail panel), `PullRequests` (PR chips, the panel's PR section, the header's Find PR), `Dependencies` (the panel's dependency section, a lazy chunk; its light heading and Add, `DependenciesShell`, are part of the item panel's chunk), `ItemFields` (the panel's free-form fields, a lazy chunk; its light heading and "Add field", `ItemFieldsShell`, are part of the item panel's chunk), `lazySection` (a light section shell and its lazy full section: the full section takes over only once its chunk has settled, so no "Loading …" line replaces the heading, and a focused shell button hands the focus to the full section's), `Waiting` (the header's "Waiting on you"), `WaitingShell` (the panel's light "Waiting on" section: the heading and "Ask…" of a task that waits on no one, part of the item panel's chunk) and `WaitingSection` (the full section: the wait, its quick reply, the question forms and the Ask form, a lazy chunk loaded when the task waits, when a form or reply draft of it was left open (`waitingState.ts`), or on "Ask…"; pointing at or focusing "Ask…" starts the load), `threadRoot` (a thread's feed entry: a root without replies as a light row with Reply and Resolve thread, the threads' view state, kept for the page's life with each reply draft, and `R`'s composer opening, part of the item panel's chunk) and `Threads` (the feed's comment thread cards and their composer, a lazy chunk loaded when a thread needs its card, with `threadExcerpt.ts`, the resolved line's redacted excerpt), `Activity` (history entry rows shared by the item panel and the board activity panel, and the lazy entry point of the revision diff), `Attachments` (the comment chips and the comment form's attach control, downloads and previews; the panel's section is the lazy `AttachmentsSection`), `Markdown`, `Inbox` with the header button and the inbox panel, `BoardSettings` with `SettingsCatalog` and `settingsKit` (the board settings page; see "Board settings")); `bridge.ts` turns store change notices into per-column, per-card, label-catalog and project-list signals; the lazily loaded panels are `ItemPanel` (with `TitleEditor`, `DescriptionEditor`, `AttachmentsSection`, the rich comment input `RichInput` and the `@` list `MentionMenu` inside it), `BoardActivity`, `RevisionDiff`, `WaitingList`, `Members`, `BoardSettings` and the Markdown renderer for board instructions (through `lazy.tsx`, see "Bundle budget"); `clock.ts` is the page's one minute clock (`minuteNow`, started on first read) and the owner-activity texts (`activeAgo`, `absoluteTime`) |
 | `crates/board-ui/web/src/dnd/` | pointer, touch and keyboard drag-and-drop |
-| `crates/board-ui/web/src/views/files/AttachmentTree.tsx`, `views/attachmentTree.ts`, `views/attachmentName.ts` | The lazy tree groups files and searches paths. Rows, tabs and Blob downloads share the last segment. |
-| `crates/board-ui/web/src/store/attachmentPreview.ts` | Only the lazy preview loads the JSON formatter and its limits. |
+| `crates/board-ui/web/src/views/files/AttachmentTree.tsx`, `views/attachmentTree.ts`, `views/attachmentName.ts` | The lazy tree groups and searches files by `path ?? name` with `attachment.paths`. Tabs and Blob downloads use the leaf `name`. |
+| `crates/board-ui/web/src/store/attachmentPreview.ts` | Only the lazy preview loads the JSON formatter, content type checks, size limits and tab navigation helper. |
 | `crates/board-ui/web/src/views/ListView.tsx` | Lazy board and Unified lists share `GroupedList`. In a single-board List, `Shift+J` and `Shift+K` focus the first row of the next or previous nonempty, expanded group. `GroupedRows` also serves the project page. |
 | `crates/board-ui/web/src/views/BoardActivity.tsx`, `ActivityFilters.tsx` | One lazy drawer serves board Activity and My Activity. My Activity sends `all_boards: true` and `source: "me"`. The pickers send IDs in `boards` and `projects`. Without `activity.filters`, the UI hides My Activity and sends no personal request. |
 | `crates/board-ui/web/public/` | the icons, copied as is into `dist/`: `favicon.ico` (16, 32 and 48 px PNG frames), `favicon-32x32.png`, `apple-touch-icon.png` (180 px); see "Icons" under "Bundle budget" |
@@ -1832,8 +1832,8 @@ the manifest has the `attachments` feature (types in `api/types.ts`:
   the bearer header and returns a Blob. **Never a token in a URL**, and no
   attachment URL is ever put in an `<a href>` or `<img src>`.
 - **Download**: A Blob URL has no HTTP download header. `saveBlob` redacts
-  the stored path and uses only its last safe segment for the temporary
-  `<a download>` link. An empty, dots-only or unsafe segment becomes
+  the leaf `name` for the temporary `<a download>` link. It never uses
+  `path`. An empty, dots-only or unsafe name becomes
   `attachment`. The browser clicks the link. The UI removes the link
   and revokes the object URL on the next task.
 - **Preview** (`AttachmentPreview.tsx`, a lazy chunk): a
@@ -1894,8 +1894,9 @@ the manifest has the `attachments` feature (types in `api/types.ts`:
   but no more is read) and says so, with "Show all" up to 2 MB. Actions: View raw (markdown and JSON),
   Copy link, Download, Close all tabs. Hover, focus or press File information
   for the name, type, size, uploader, date and position among open tabs.
-  The tab shows the last segment. Its title and accessible name give the
-  full redacted path. Tabs use IDs, so equal names can open separate tabs.
+  The tab shows the redacted leaf `name`. Its title and accessible name
+  show the full redacted path when available, or the redacted name.
+  Tabs use IDs, so equal names can open separate tabs.
   On a tab, ← and → cycle through the strip. Home and End select the first
   and last tabs. Delete or the tab's close button closes one file. Closing
   the selected tab selects its right neighbor, or the left one at the end.
@@ -1926,8 +1927,13 @@ the manifest has the `attachments` feature (types in `api/types.ts`:
   daemon's `forbidden/attachment_removal` stays the final word.
   The panel's write rules apply: disabled and refused while a reload's read
   is pending, an answer applied only on the timeline it was sent in.
-- **Folders and search**: The daemon supplies stored names. Only `/`
-  separates folders. The picker and drop send file names, not local paths.
+- **Folders and search**: Uploads send one raw `name`, not a separate
+  `path`. The picker and drop send file names, not local paths. The daemon
+  returns the leaf in `name`. With `attachment.paths` in the manifest,
+  use `path ?? name` for search, comment chips and tab titles. Only
+  `path` can supply folders. It includes the leaf and uses `/` between
+  segments. Flat files and deleted placeholders omit `path`. Without
+  the feature, ignore `path`. Never split `name`, even if it contains `/`.
   One folder or multiple files load the tree and `Search attachments`.
   Folders precede files. Up and Down move through visible rows. Home and
   End move to the first and last rows. Right expands or enters a folder.
