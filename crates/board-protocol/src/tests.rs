@@ -1241,9 +1241,13 @@ fn requests() -> Vec<Request> {
             newest_first: true,
         })),
         request(RequestBody::Activity(ActivityParams {
-            board: Some(board_ref()),
+            all_boards: Some(true),
+            board: None,
             project: None,
             item: None,
+            source: Some("me".into()),
+            boards: Some(vec![board_ref()]),
+            projects: Some(vec![ItemRef::Id(ItemId::Project(project_id()))]),
             kinds: Some(vec![
                 ActivityKind::Handoff,
                 ActivityKind::Fields,
@@ -4238,6 +4242,7 @@ fn manifest_lists_exact_methods_events_and_features() {
         feature::INBOX,
         feature::INBOX_STREAM,
         feature::ACTIVITY,
+        feature::ACTIVITY_FILTERS,
         feature::ITEM_OWNER_GUARD,
         feature::ATTACHMENTS,
         feature::WIKI_WRITE,
@@ -4391,6 +4396,21 @@ fn request_mutation_classification_is_consistent() {
 
 #[test]
 fn activity_since_supports_cursors_and_timestamps_and_history_remains_compatible() {
+    for params in [
+        json!({"board":"web"}),
+        json!({
+            "all_boards":true,
+            "source":"me",
+            "boards":["web", "ops"],
+            "projects":["web#42"],
+            "kinds":["comments"],
+            "limit":25
+        }),
+    ] {
+        let activity: ActivityParams = serde_json::from_value(params.clone()).unwrap();
+        assert_eq!(round_trip(&activity), params);
+    }
+
     let cursor_since = ActivitySince::Cursor(cursor());
     let encoded_cursor = round_trip(&cursor_since);
     assert_eq!(encoded_cursor, json!(cursor().to_string()));

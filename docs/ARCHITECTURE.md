@@ -3690,14 +3690,38 @@ when the claim also steals, and the previous owner remains recorded.
 refs and current owner in the event card preserve their display names.
 
 **Reads.** `item_history {item, since?, limit?, after?, newest_first?}` is oldest first, and newest first with `newest_first: true` (feature `list.newest_first`; `list_comments {item, limit?, after?, newest_first?}` takes the option too): `next` then pages to older items, `since` stays the lower bound, and a token of the other order is `invalid_request`. A newest-first token names its read, its item and its `since`, so a token that another read, item or `since` made is `invalid_request` (send the same item and `since` with each `next`); forward tokens do not name them. A newest-first read walks the same indexes in descending order: `(item_id, seq)` for the history and `(item_id, created_at, id)` for the comments. The walk is live: each page reads the rows that exist when it runs, below its token.
-`activity {board?, project?, item?, kinds?, since?, limit?, after?}` requires
-exactly one scope and returns newest first. Both return
+`activity {board?, project?, item?, all_boards?, source?, boards?, projects?, kinds?, since?, limit?, after?}`
+requires exactly one scope and returns newest first. Both reads return
 `{items: [EventEnvelope], next?, cursor}`; the cursor is the snapshot log
 head, and `after` is an opaque keyset token. Limits default to 100, maximum
 500. `since` is either a cursor string (exclusive sequence bound, validated
 against the store and event tag) or integer milliseconds (inclusive timestamp
 bound). Invalid timeline cursors require a new snapshot. Clients gate the new
 `item_history.since` behavior on feature `activity` too.
+
+**Activity filters.** A local daemon announces `activity.filters` if its
+store supports it. Hosted daemons omit this feature and return
+`unsupported` for `all_boards`, `source`, `boards` or `projects`.
+Select one `board`,
+`project`, `item` or `all_boards: true`. The last scope combines the
+feeds of current boards the caller can read. The other optional fields
+restrict any scope. Different filters must all match. Within a list,
+one match is sufficient.
+
+- `source` selects the event actor by name or ID. `me` selects the
+  caller.
+- `boards` accepts 1 to 200 board references. `projects` accepts 1 to 50
+  project references and matches the event's project or, for a move, its old project.
+  The daemon checks list sizes before it removes duplicates. An empty
+  or oversized list returns `invalid_request`.
+
+The local daemon checks page and list bounds before it resolves
+references. A continuation belongs to the viewer, timeline, scope and
+filters. A mismatch returns `snapshot_required`. Local activity reads
+have no page deadline.
+Continue with `next` as `after` until `next` is absent.
+SQLite migration `0048` and PostgreSQL migration `0008` add the
+`events_actor` index on `events(actor, seq)` for reads by source.
 
 | `kinds` group | Selected events |
 |---|---|
@@ -3716,8 +3740,10 @@ bound). Invalid timeline cursors require a new snapshot. Clients gate the new
 Omitted or empty `kinds` includes all events in the requested scope. Board
 feeds include board-level membership, role and policy changes; item and project
 feeds include their item-scoped events.
-Reads use the existing registered-agent read access; they require no board
-membership. A deleted item no longer resolves by reference, but board and
+Local reads require a registered identity but not board membership.
+Hosted reads apply the same board grants and redaction rules in each
+scope. Neither local administrator form can read activity.
+A deleted item does not resolve by reference, but board and
 project feeds retain its committed events.
 
 **Historical projects.** Migration `0008` adds `events.project_id` and
@@ -4437,7 +4463,10 @@ One database file `$BOARD_HOME/board.db`.
     Tasks and projects share the `items` foreign key. The migration keeps
     all data, the store ID and both cursor sequences.
     PostgreSQL migration `0007` adds the same table and index.
-    `CURRENT_SCHEMA_VERSION = 47` (exported as
+  - `0048` adds `events_actor` on `events(actor, seq)`. Activity for one
+    actor can seek by sequence without scanning other actors' events.
+    The index adds no text columns to the token pass.
+    `CURRENT_SCHEMA_VERSION = 48` (exported as
     `board_store_sqlite::SCHEMA_VERSION`). A committed guard requires the
     migration files to be exactly `0001` through that version, so two
     branches that each add the next number cannot both land unrenumbered.
@@ -4525,6 +4554,24 @@ One database file `$BOARD_HOME/board.db`.
   ALTER TABLE comments DROP COLUMN reply_to;
   PRAGMA user_version=31;
   DROP TABLE downgrade_guard;
+  COMMIT;
+  ```
+
+  **48 → 47 downgrade (activity index).** Stop the daemon and every agent
+  that can start it. Keep the schema 47 backup. Use the file-based
+  procedure above. This step removes only the index.
+
+  ```sql
+  -- 48 → 47: drop the event actor index.
+  .bail on
+  PRAGMA ignore_check_constraints=OFF;
+  BEGIN IMMEDIATE;
+  CREATE TEMP TABLE downgrade_version_guard (
+    v INTEGER NOT NULL CONSTRAINT "this step needs user_version 48" CHECK (v=48));
+  INSERT INTO downgrade_version_guard SELECT user_version FROM pragma_user_version;
+  DROP INDEX events_actor;
+  PRAGMA user_version=47;
+  DROP TABLE downgrade_version_guard;
   COMMIT;
   ```
 
@@ -5038,7 +5085,7 @@ One database file `$BOARD_HOME/board.db`.
   daemon and run the downgrade from the current schema version.
 
   Stop the daemon and every agent that can start it, in the launchd order
-  above. To return to the schema-37 binary, run 46 → 45, 45 → 44, 44 → 43, 43 → 42, 42 → 41,
+  above. To return to the schema-37 binary, run 48 → 47, 47 → 46, 46 → 45, 45 → 44, 44 → 43, 43 → 42, 42 → 41,
   41 → 40, 40 → 39 and 39 → 38 (above), then 38 → 37. For an older
   binary, run it first, then the 37 → 36 step below, the 36 → 35 step
   (the `0036` estimate note above) and the older steps, newest first. Use

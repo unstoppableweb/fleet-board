@@ -24,13 +24,15 @@ pub(crate) enum Scope {
     Poll(EventFilter),
     History(AgentId, ItemId, Option<ActivitySince>, bool),
     Activity(AgentId, ActivityQuery),
+    LocalActivity(ActivityQuery),
 }
 
 impl Scope {
-    fn caller(&self) -> Option<AgentId> {
+    fn caller(&self) -> Result<Option<AgentId>> {
         match self {
-            Self::Poll(filter) => filter.member,
-            Self::History(caller, ..) | Self::Activity(caller, _) => Some(*caller),
+            Self::Poll(filter) => filter.member.map(Some).ok_or(StoreError::SnapshotRequired),
+            Self::History(caller, ..) | Self::Activity(caller, _) => Ok(Some(*caller)),
+            Self::LocalActivity(query) => Ok(query.filters.viewer),
         }
     }
 }
@@ -51,7 +53,7 @@ struct Caller {
 
 #[derive(Debug, Default)]
 struct Cache {
-    callers: HashMap<AgentId, Caller>,
+    callers: HashMap<Option<AgentId>, Caller>,
     clock: u64,
 }
 
@@ -78,9 +80,8 @@ impl Continuations {
     fn cached_position(&self, token: Cursor, scope: &Scope) -> Result<(Cursor, Cursor)> {
         let mut cache = self.0.lock().map_err(db::invalid)?;
         let Cache { callers, clock } = &mut *cache;
-        let caller = scope
-            .caller()
-            .and_then(|id| callers.get_mut(&id))
+        let caller = callers
+            .get_mut(&scope.caller()?)
             .ok_or(StoreError::SnapshotRequired)?;
         let entry = caller
             .entries
@@ -113,7 +114,7 @@ impl Continuations {
         delivered: Cursor,
         scope: Scope,
     ) -> Result<Cursor> {
-        let id = scope.caller().ok_or(StoreError::SnapshotRequired)?;
+        let id = scope.caller()?;
         let mut cache = self.0.lock().map_err(db::invalid)?;
         let Cache { callers, clock } = &mut *cache;
         if callers.len() == CALLER_LIMIT

@@ -184,6 +184,7 @@ pub async fn dependencies_contract(store: Arc<dyn Store>) -> CaseResult {
                 scope: ActivityScope::Item(dependent.id),
                 kinds: vec![ActivityKind::Deps],
                 since: None,
+                filters: board_core::ActivityFilters::default(),
             },
             PageRequest::first(),
         )
@@ -556,6 +557,7 @@ async fn cross_board_recounts(
                 scope: ActivityScope::Item(blocker.id),
                 kinds: vec![ActivityKind::Deps],
                 since: None,
+                filters: board_core::ActivityFilters::default(),
             },
             PageRequest::first(),
         )
@@ -2421,6 +2423,7 @@ pub async fn member_history_dependency_counts_contract(store: Arc<dyn Store>) ->
             scope,
             kinds: vec![ActivityKind::Deps, ActivityKind::Edits],
             since: None,
+            filters: board_core::ActivityFilters::default(),
         };
         let page = tokio::time::timeout(
             std::time::Duration::from_secs(12),

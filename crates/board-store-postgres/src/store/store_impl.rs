@@ -41,6 +41,10 @@ use super::{
 
 #[async_trait]
 impl Store for PgStore {
+    fn supports_activity_filters(&self) -> bool {
+        true
+    }
+
     fn gaps(&self) -> board_store::StoreGaps {
         super::gaps::GAPS
     }
@@ -549,8 +553,30 @@ impl Store for PgStore {
     #[rustfmt::skip]    async fn item_history_newest_first(&self, item: ItemId, since: Option<ActivitySince>, page: PageRequest) -> Result<Page<Event>> { self.read(move |c, store| items::history(c, store, (item, since, true, None), &page)).await }
     // Hosted event reads have the page budget, as in the SQLite store.
     #[rustfmt::skip]    async fn item_history_for_member(&self, item: ItemId, since: Option<ActivitySince>, page: PageRequest, newest_first: bool, member: AgentId) -> Result<Page<Event>> { self.scanned(member, move |c, store, scan| items::history(c, store, (item, since, newest_first, Some(scan)), &page)).await }
-    #[rustfmt::skip]    async fn activity(&self, query: ActivityQuery, page: PageRequest) -> Result<Page<Event>> { self.read(move |c, store| items::activity(c, store, (query, None), &page)).await }
-    #[rustfmt::skip]    async fn activity_for_member(&self, query: ActivityQuery, page: PageRequest, member: AgentId) -> Result<Page<Event>> { self.scanned(member, move |c, store, scan| items::activity(c, store, (query, Some(scan)), &page)).await }
+    async fn activity(&self, query: ActivityQuery, page: PageRequest) -> Result<Page<Event>> {
+        let scans = Arc::clone(&self.scans);
+        self.read(move |conn, store| items::activity(conn, store, (query, None, scans), &page))
+            .await
+    }
+    async fn activity_for_member(
+        &self,
+        query: ActivityQuery,
+        page: PageRequest,
+        member: AgentId,
+    ) -> Result<Page<Event>> {
+        if query.scope == board_core::ActivityScope::AllBoards
+            || query.filters != board_core::ActivityFilters::default()
+        {
+            return Err(StoreError::Unavailable(
+                "activity filters are unavailable".into(),
+            ));
+        }
+        self.scanned(member, move |conn, store, scan| {
+            let scans = Arc::clone(&scan.scans);
+            items::activity(conn, store, (query, Some(scan), scans), &page)
+        })
+        .await
+    }
     #[rustfmt::skip]    async fn mentions_of(&self, agent: AgentId, page: PageRequest) -> Result<Page<MentionListItem>> { self.read(move |c, store| items::mentions_of(c, store, (agent, None), &page)).await }
     // A hosted mention read groups and orders the agent's mentions before
     // its limit, so it has the page budget too.

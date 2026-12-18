@@ -757,6 +757,64 @@ impl Board {
         self.store.resolve_item(item).await.map_err(map_store_error)
     }
 
+    async fn activity_project(
+        &self,
+        reference: &ItemRef,
+        actor: &ActorRef,
+    ) -> Result<ProjectId, ApiError> {
+        match self.resolve_event_item(reference, actor).await? {
+            ItemId::Project(id) => Ok(id),
+            ItemId::Task(_) => Err(ApiError::invalid_request(
+                "expected a project item reference",
+            )),
+        }
+    }
+
+    /// Checks activity feature fields before any hosted read scope is opened.
+    pub fn check_activity_filters(&self, params: &rpc::ActivityParams) -> Result<(), ApiError> {
+        if (params.all_boards.is_some()
+            || params.source.is_some()
+            || params.boards.is_some()
+            || params.projects.is_some())
+            && (self.store.admin_grants_only() || !self.store.supports_activity_filters())
+        {
+            return Err(ApiError::unsupported("activity filters are unavailable"));
+        }
+        Ok(())
+    }
+
+    async fn activity_filters(
+        &self,
+        params: &rpc::ActivityParams,
+        actor: &ActorRef,
+    ) -> Result<board_core::ActivityFilters, ApiError> {
+        let member = self.hosted_read_member(actor);
+        let mut filters = board_core::ActivityFilters {
+            viewer: actor.id(),
+            ..board_core::ActivityFilters::default()
+        };
+        if let Some(source) = &params.source {
+            let lookup = activity_source(source, filters.viewer)?;
+            let id = self.store.get_agent(&lookup).await.map(|agent| agent.id);
+            filters.source = Some(id.map_err(|error| map_read_error(member, error, "agent"))?);
+        }
+        if let Some(boards) = &params.boards {
+            let mut ids = Vec::with_capacity(boards.len());
+            for board in boards {
+                ids.push(self.resolve_read_board(board, member).await?);
+            }
+            filters.boards = Some(ids);
+        }
+        if let Some(projects) = &params.projects {
+            let mut ids = Vec::with_capacity(projects.len());
+            for project in projects {
+                ids.push(self.activity_project(project, actor).await?);
+            }
+            filters.projects = Some(ids);
+        }
+        Ok(filters)
+    }
+
     async fn event_envelopes<'a>(
         &self,
         events: impl IntoIterator<Item = &'a Event>,
@@ -979,6 +1037,11 @@ impl Board {
             manifest
                 .features
                 .push(feature::BOARD_JOIN_REQUIRES_GRANT.to_owned());
+        }
+        if self.store.admin_grants_only() || !self.store.supports_activity_filters() {
+            manifest
+                .features
+                .retain(|name| *name != feature::ACTIVITY_FILTERS);
         }
         if !self.store.supports_resolve_items() {
             manifest
@@ -4446,47 +4509,55 @@ impl Board {
                 };
                 self.event_page(events, member.is_some())
             }
-            RequestBody::Activity(params) => {
+            RequestBody::Activity(mut params) => {
+                self.check_activity_filters(&params)?;
                 let member = self.hosted_read_member(&ctx.actor);
-                let scope_count = usize::from(params.board.is_some())
-                    + usize::from(params.project.is_some())
-                    + usize::from(params.item.is_some());
-                if scope_count != 1 {
-                    return Err(ApiError::invalid_request(
-                        "exactly one of board, project or item is required",
-                    ));
-                }
-                let scope = match (params.board, params.project, params.item) {
-                    (Some(board), None, None) => {
-                        ActivityScope::Board(self.resolve_read_board(&board, member).await?)
+                let local_page = if member.is_none() {
+                    Some(page_request(params.limit, params.after.take())?)
+                } else {
+                    None
+                };
+                board_core::ActivityFilters::validate_counts(
+                    params.boards.as_ref().map(Vec::len),
+                    params.projects.as_ref().map(Vec::len),
+                )
+                .map_err(|error| ApiError::invalid_request(error.to_string()))?;
+                let scope = match (
+                    params.all_boards.unwrap_or(false),
+                    &params.board,
+                    &params.project,
+                    &params.item,
+                ) {
+                    (true, None, None, None) => ActivityScope::AllBoards,
+                    (false, Some(board), None, None) => {
+                        ActivityScope::Board(self.resolve_read_board(board, member).await?)
                     }
-                    (None, Some(project), None) if member.is_some() => {
-                        let ItemId::Project(project) =
-                            self.resolve_event_item(&project, &ctx.actor).await?
-                        else {
-                            return Err(ApiError::invalid_request(
-                                "expected a project item reference",
-                            ));
-                        };
-                        ActivityScope::Project(project)
+                    (false, None, Some(project), None) => {
+                        ActivityScope::Project(self.activity_project(project, &ctx.actor).await?)
                     }
-                    (None, Some(project), None) => {
-                        ActivityScope::Project(self.project_ref(&project).await?)
-                    }
-                    (None, None, Some(item)) => {
-                        ActivityScope::Item(self.resolve_event_item(&item, &ctx.actor).await?)
+                    (false, None, None, Some(item)) => {
+                        ActivityScope::Item(self.resolve_event_item(item, &ctx.actor).await?)
                     }
                     _ => {
-                        return Err(ApiError::invalid_request(
-                            "exactly one of board, project or item is required",
-                        ));
+                        return Err(ApiError::invalid_request(if member.is_some() {
+                            "exactly one of board, project or item is required"
+                        } else {
+                            "exactly one of all_boards, board, project or item is required"
+                        }));
                     }
                 };
-                let page = page_request(params.limit, params.after)?;
+                let (page, filters) = match local_page {
+                    Some(page) => (page, self.activity_filters(&params, &ctx.actor).await?),
+                    None => (
+                        page_request(params.limit, params.after)?,
+                        board_core::ActivityFilters::default(),
+                    ),
+                };
                 let query = ActivityQuery {
                     scope,
                     kinds: params.kinds.unwrap_or_default(),
                     since: params.since,
+                    filters,
                 };
                 let events = if let Some(member) = member {
                     self.store.activity_for_member(query, page, member).await
@@ -6067,6 +6138,14 @@ pub fn hosted_write_target(body: &RequestBody) -> board_store::write_scope::Targ
     Target::Item(item.clone(), None)
 }
 
+fn activity_source(source: &str, viewer: Option<AgentId>) -> Result<AgentLookup, ApiError> {
+    use board_core::event::ActivitySourceError;
+    board_core::ActivityFilters::source_ref(source, viewer).map_err(|error| match error {
+        ActivitySourceError::IdentityRequired => ApiError::forbidden(error.to_string()),
+        ActivitySourceError::Invalid => ApiError::invalid_request(error.to_string()),
+    })
+}
+
 fn map_hosted_read_error(error: StoreError, what: &'static str) -> ApiError {
     match error {
         StoreError::NotFound { .. }
@@ -7641,6 +7720,14 @@ mod tests {
                 assert_eq!(error.message, "item queries is not supported by this store");
             }
         }
+    }
+
+    #[test]
+    fn activity_me_requires_a_viewer() {
+        assert_eq!(
+            activity_source("me", None).err().map(|error| error.code),
+            Some(board_protocol::ErrorCode::Forbidden)
+        );
     }
 
     #[test]

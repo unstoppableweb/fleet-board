@@ -2014,6 +2014,10 @@ async fn dispatch(app: &App, client: &Client, command: Command) -> Result<(Value
                 value::<ActivityMethod>(
                     client,
                     ActivityParams {
+                        all_boards: None,
+                        source: None,
+                        boards: None,
+                        projects: None,
                         board,
                         project,
                         item: None,

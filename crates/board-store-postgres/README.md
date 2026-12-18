@@ -4,8 +4,8 @@ This crate migrates and validates the PostgreSQL workspace schema for the
 store, and stages the first part of the PostgreSQL `Store`. It is not wired
 into `boardd` and is not ready for production use until the store wiring
 follow-up lands. It requires
-PostgreSQL 17 and a UTF8 database. Version 7 matches the ported tables of
-SQLite schema 47 and adds the hosted blob state. Upgrades preserve the store
+PostgreSQL 17 and a UTF8 database. Version 8 matches the ported tables of
+SQLite schema 48 and adds the hosted blob state. Upgrades preserve the store
 ID and existing rows.
 
 | Migration | Schema changes |
@@ -17,6 +17,7 @@ ID and existing rows.
 | `0005_items_comments_attachments_wiki.sql` | Item graph, comments, mentions, attachments, blob state and erasure, wiki, and the metadata write lock |
 | `0006_client_session.sql` | Caller session column (`events.client_session`) matching SQLite schema 45 |
 | `0007_favorites.sql` | Private favorites and the reverse item index |
+| `0008_events_actor.sql` | Activity index on `events(actor, seq)` |
 
 Grant `SELECT`, `INSERT`, and `DELETE` on `favorites` to the runtime role.
 The store also needs `INSERT` on `inbox_events`. The writer stages each
