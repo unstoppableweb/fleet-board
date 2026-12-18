@@ -126,14 +126,14 @@ function Report(props: { tab: PreviewTab; source: string; blocked: boolean }): J
           <strong>Isolated report</strong>
           <Button size="sm" variant={source() ? "ghost" : "secondary"} aria-label={source() ? "Rendered" : "Rendered, selected"} onClick={() => setSource(false)}>Rendered</Button>
           <Button size="sm" variant={source() ? "secondary" : "ghost"} aria-label={source() ? "Source, selected" : "Source"} onClick={() => { setRunning(false); setSource(true); }}>Source</Button>
-          <Show when={!source() && scriptsAvailable}>
+          {scriptsAvailable && <Show when={!source()}>
             <Button size="sm" onClick={event => {
               if (event.isTrusted && (running() || state() === "loaded")) setRunning(!running());
             }}>{running() ? "Stop" : "Run scripts"}</Button>
-          </Show>
+          </Show>}
         </div>
         <Show when={!source()}>
-          <span>{running() ? "Scripts run in an isolated frame." : "Scripts are off. Some charts require scripts."} Scripts can reach the browser's network features. Do not enter credentials or drop files here.</span>
+          <span>{scriptsAvailable ? "Test only. Scripts can use the browser's network features." : "Static report. Scripts are disabled."} Do not enter credentials or drop files here.</span>
         </Show>
       </Show>
       <Show when={state() === "loading"}><span role="status">Checking report…</span></Show>

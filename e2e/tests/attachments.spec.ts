@@ -38,6 +38,7 @@ test("HTML report: style, chart, consent, Stop and tab lifetime", async ({ page 
   await expect(page.getByTestId("preview-unavailable")).toBeVisible();
   await expect(check, "HTML report requires an explicit check").toHaveCount(1);
   await check.click();
+  await expect(report.frameLocator("iframe").locator("iframe")).toHaveAttribute("sandbox", "");
   await expect(guest.locator("td").first()).toHaveCSS("color", "rgb(12, 34, 56)");
   await guest.getByRole("button").click();
   await expect(guest.locator("output")).toHaveText("Idle");

@@ -44,11 +44,11 @@ and the border visible in both themes. Do not change the report colors.
 Use **Rendered** and **Source**. Do not render a partial file. If a scan
 finds a possible sign-in token, offer redacted Source and Download only.
 
-Start with scripts off. Where available, **Run scripts** applies only to
-this view. Keep **Stop** and the warning in the board. Say that scripts can
-reach the browser's network features. Tell people not to enter credentials
-or drop files. Guest keys do not reach the board. Use Shift+Tab to return
-to the controls. In the board, editors and overlays handle Escape before
+Release builds show a static report. Say that scripts are disabled. Only
+test builds offer **Run scripts** and **Stop**. Warn that test scripts can
+use browser network features. Tell people not to enter credentials or drop
+files. Guest keys do not reach the board. Use Shift+Tab to return to the
+controls. In the board, editors and overlays handle Escape before
 the preview. Closing the preview returns focus to the opener.
 
 ## Errors and notices

@@ -6055,8 +6055,11 @@ Decision record: `docs/decisions/0001-web-ui-stack.md`.
     Never render cut text. Check the source and the inert markup projection
     before rendering. A detected token leaves only redacted Source and
     Download. Keep the original bytes, attachment route and sniff rules.
-    Start with static content. Never save script consent. Stop, Source,
-    tab changes and close destroy the current guest and channel (§9).
+    Start with static content. Release builds never run guest scripts. The
+    gated interactive build is off because Chromium sent UDP from the
+    sandboxed guest; stronger isolation is required before it can ship.
+    Never save script consent. Stop, Source, tab changes and close destroy
+    the current guest and channel (§9).
 - **Budgets**: ≤ 80 KB gzipped JS + CSS for the **first load**: the entry
   script and stylesheet `index.html` references plus every file it
   preloads. Panels opened on interaction (the item panel, the unified
@@ -7224,9 +7227,10 @@ default is a later step.
   serves fixed bytes at `/attachment-viewer/v1` without authentication or
   backend access. The shell has its own response CSP, Permissions Policy,
   `SAMEORIGIN`, `no-store` and no referrer. Both frames have opaque origins.
-  Only the shell has `allow-scripts` by default. A fresh nested `srcdoc`
-  inherits the shell policy. The guest gets no sandbox grants in static
-  mode and only `allow-scripts` after explicit consent in the gated build.
+  The fixed shell keeps `allow-scripts` because it owns the private channel
+  and creates the guest. A fresh nested `srcdoc` inherits the shell policy.
+  The guest gets no sandbox grants in release and only `allow-scripts` in
+  the test build after explicit consent.
   No forms, top navigation, popups, downloads, modal dialogs or same origin.
   Deny network resources, connections, workers, base URLs and string evaluation.
   Permit inline styles and scripts, local data images, fonts and media,
@@ -7236,7 +7240,8 @@ default is a later step.
     window. Only attachment text and mode cross the private channel to the
     shell. The guest gets the document alone. Ignore guest messages.
   - Require zero guest API requests and remote HTTP in both modes. Require
-    zero static egress. Keep interactive mode off pending network checks.
+    zero static egress. Do not enable interactive mode until stronger
+    isolation blocks WebRTC and the same probe confirms zero UDP traffic.
     CSP is not a packet filter. Browser features can reveal the daemon
     origin, network information and timing. A document can imitate a login,
     read user input, trap focus, change guest history or stall the tab.

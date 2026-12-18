@@ -1966,13 +1966,19 @@ failure, replacement or disposal. Author CSS works without scripts. Stop
 creates a new static view. Never change a live sandbox. The guest has no
 message API. See ARCHITECTURE §§8.2 and 9 for the boundary and limits.
 
-Release builds keep **Run scripts** off. Use `VITE_REPORT_SCRIPTS=1` only
-for a separate test build and its headless tests. Run the report cases in
+Release builds keep **Run scripts** off and give the guest an empty sandbox.
+The fixed shell keeps its script grant for the private channel. Use
+`VITE_REPORT_SCRIPTS=1` only for a separate test build and its headless tests.
+Chromium sent four WebRTC UDP packets from the sandboxed guest. Keep
+interactive mode off until stronger isolation prevents this traffic and
+the headless probe confirms zero UDP arrivals. Run the report cases in
 `security.spec.ts`, `attachments.spec.ts` and `token-link.spec.ts` in both
 builds. Count browser requests, daemon ingress and loopback HTTP, TCP and
-ICE traffic. Reject guest API or remote HTTP traffic in either mode. Reject
-all static egress. If ICE sends packets, keep the gate closed until stronger
-isolation exists. Also check DNS and speculative loads in a controlled
+ICE traffic. Check the exact list of static CSP failures separately. Count
+responses, unknown failures and pending requests as possible egress.
+Reject guest API or remote HTTP traffic in either mode. Reject all static
+egress. The local scratch probe records interactive UDP separately.
+Also check DNS and speculative loads in a controlled
 network. A passing HTTP test alone does not prove zero packets.
 Measure the daemon HTML separately with `scripts/ui-size.mjs`. It is not
 part of the UI budget. Do not change the first-load or task-open limits.
