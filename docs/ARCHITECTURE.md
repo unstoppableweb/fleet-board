@@ -1485,7 +1485,8 @@ the daemon and the client can be built in parallel.
   the lock. A call that gets no answer in 6 seconds closes the socket,
   which ends the lock in one check. That makes 11 seconds from the
   loss to the detection for a server that stops answering, and about
-  16 at most. The monitor starts with the lock.
+  17 for two failed checks (an estimate: two ticks, two server timeouts
+  and up to 1 second of scheduling). The monitor starts with the lock.
   On a loss it logs `daemon.workspace_lock_lost`, fences the store
   (through the flag of `PgStore::fence_handle`, which also works while
   the store closes), arms the exit watchdog and stops boardd as for a
@@ -1494,8 +1495,9 @@ the daemon and the client can be built in parallel.
   a hard `_exit` 10 seconds after the arm, with no exit handler: it is
   the one `unsafe` call, in `boardd`. A PostgreSQL start that fails
   after the lock is taken arms it too. `boardd migrate` keeps the lock
-  watched and cancels its migration when the lock ends; the result is
-  then exit 1, also when the migration returned a success.
+  watched. It checks the lock before it connects and right before its
+  COMMIT, and cancels its migration when the lock ends; the result is
+  then exit 1. A loss that no check has seen yet is not found.
   The start order on PostgreSQL is: (1) read and check the options, the
   URL and the CA file (a refusal leaves no run directory file, also in a
   data root that another boardd owns); (2) the run lock; (3) the
@@ -5690,13 +5692,12 @@ migrate` takes it too. The URL must send the lock, migrate and daemon
 sessions to the same writable server: the daemon and `boardd migrate`
 refuse a URL with more than one host, and no code checks a DNS name or
 a proxy. The lock is not a fence through COMMIT: a boardd whose
-session ends keeps its writer to the moment the monitor sees it (16
-seconds at most). Then `PgStore::fence` stops every queued or new write.
+session ends keeps its writer to the moment the monitor sees it (about
+17 seconds). Then `PgStore::fence` stops every queued or new write.
 Every writer job, the telemetry write included, checks the fence in one
 place (`db::commit`) before it sends COMMIT, and a transaction that did
 not send COMMIT rolls back. A write that passed the check, and a COMMIT
-that the server already has, can apply. Enforcement through COMMIT is
-follow-up work.
+already sent, can apply. Enforcement through COMMIT is follow-up work.
 
 `PgStore` (public with the `store` feature) stages the first part of
 the trait (`store/store_impl.rs` lists it). `PgStore::open` opens it, and

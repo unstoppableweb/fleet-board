@@ -231,10 +231,12 @@ impl WorkspaceLock {
     /// Frees the lock and closes the session. Returns after the session
     /// is closed, or after the session thread ended with no signal (a
     /// panic), and says whether the lock was gone: true when the checks
-    /// ended it before this call, or when the thread panicked. It uses
-    /// no blocking thread of the runtime: a cancelled blocking task
-    /// does not end the wait early. The unlock has a deadline on the
-    /// client: this does not wait for a server that never answers.
+    /// ended it before this call, when the thread panicked, or when the
+    /// unlock fails or says that the session did not have the lock (a
+    /// loss that no check saw). It uses no blocking thread of the
+    /// runtime: a cancelled blocking task does not end the wait early.
+    /// The unlock has a deadline on the client: this does not wait for
+    /// a server that never answers.
     pub async fn release(mut self) -> bool {
         let _ = self.stop.send(());
         (&mut self.closed).await.unwrap_or(true)
@@ -282,9 +284,9 @@ fn verdict(rows: Option<i64>, closed: bool, failures: u32) -> Option<u32> {
 /// Checks the lock row at each tick, up to a stop message (or a dropped
 /// lock) or the end of the lock. A stop frees the lock and closes the
 /// session. The end of the lock sets `gone` and closes the socket.
-/// Each call has the deadline [`CALL`] on the client. A failed unlock
-/// is no error: closing the session frees the lock. Returns true when
-/// the lock ended.
+/// Each call has the deadline [`CALL`] on the client. Returns true
+/// when the lock ended, or when the unlock fails or says that the
+/// session did not have the lock.
 fn watch_session(
     mut client: PgClient,
     wait: &mpsc::Receiver<()>,
@@ -315,8 +317,11 @@ fn watch_session(
         failures = count;
     }
     client.arm(Instant::now() + CALL);
-    let _ = client.query("SELECT pg_catalog.pg_advisory_unlock($1)", &[&key]);
-    false
+    let unlocked = client
+        .query("SELECT pg_catalog.pg_advisory_unlock($1)", &[&key])
+        .ok()
+        .and_then(|rows| rows.first()?.try_get::<_, bool>(0).ok());
+    unlocked != Some(true)
 }
 
 #[cfg(test)]

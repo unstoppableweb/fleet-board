@@ -195,7 +195,8 @@ fn the_check_loop_ends_the_lock_at_the_second_failure_in_a_row() -> TestResult {
     let lock = runtime.lock_workspace_with_probe(&workspace.schema, tick, move |n| {
         seen.store(n, Ordering::SeqCst);
         // Check 4 waits for the test, which asserts on check 3 first.
-        while n == 4 && !open.load(Ordering::SeqCst) {
+        let began = Instant::now();
+        while n == 4 && !open.load(Ordering::SeqCst) && began.elapsed() < Duration::from_secs(10) {
             thread::sleep(Duration::from_millis(5));
         }
         if matches!(n, 1 | 3 | 4) {
@@ -205,18 +206,27 @@ fn the_check_loop_ends_the_lock_at_the_second_failure_in_a_row() -> TestResult {
         }
     })?;
     let mut watch = lock.lost();
+    let began = Instant::now();
     while checks.load(Ordering::SeqCst) < 4 {
+        assert!(
+            began.elapsed() < Duration::from_secs(5),
+            "check 4 never ran"
+        );
+        let changed = watch.has_changed().map_err(|_| "the watch closed")?;
+        assert!(
+            !changed && !*watch.borrow(),
+            "the lock ended before check 4"
+        );
         thread::sleep(Duration::from_millis(10));
     }
-    assert!(!*watch.borrow(), "failure, success, failure ended the lock");
     gate.store(true, Ordering::SeqCst);
     let tokio = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    let ended = tokio.block_on(async {
-        tokio::time::timeout(Duration::from_secs(3), watch.wait_for(|ended| *ended)).await
-    });
-    assert!(ended.is_ok(), "two failures in a row did not end the lock");
+    let ended = tokio
+        .block_on(async { tokio::time::timeout(Duration::from_secs(3), watch.changed()).await });
+    assert!(matches!(ended, Ok(Ok(()))), "no loss at the second failure");
+    assert!(*watch.borrow(), "the watch changed with no loss");
     assert_eq!(
         checks.load(Ordering::SeqCst),
         4,
@@ -254,6 +264,42 @@ fn a_migration_ends_with_the_lock_session() -> TestResult {
     admin.batch_execute("ROLLBACK")?;
     let again = owner.migrate_watched(&workspace.schema, &lock);
     assert!(matches!(again, Err(MigrateError::LockEnded)), "{again:?}");
+    // The migration made nothing: it never started.
+    let made = format!(
+        "SELECT pg_catalog.to_regclass('{}.meta') IS NOT NULL",
+        workspace.schema
+    );
+    assert!(
+        !admin.query_one(&made, &[])?.try_get::<_, bool>(0)?,
+        "it ran"
+    );
+    Ok(())
+}
+
+/// `release` says that the lock was gone after a loss that no check
+/// saw: the tick is too long for a check to run.
+#[test]
+fn release_says_so_after_a_loss_that_no_check_saw() -> TestResult {
+    let workspace = Workspace::new()?;
+    let runtime = endpoint(&workspace.runtime_config())?;
+    let tick = Duration::from_secs(3600);
+    let lock = runtime.lock_workspace_with_tick(&workspace.schema, tick)?;
+    let mut admin = workspace.admin()?;
+    let pid = lock_pid(&mut admin, &workspace.schema)?;
+    admin.execute("SELECT pg_terminate_backend($1)", &[&pid])?;
+    for _ in 0..200 {
+        if lock_pid(&mut admin, &workspace.schema).is_err() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    let tokio = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    assert!(
+        tokio.block_on(lock.release()),
+        "an unseen loss read as clean"
+    );
     Ok(())
 }
 

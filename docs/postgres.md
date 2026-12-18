@@ -4,16 +4,17 @@
 `boardd --store postgres` serves it. The crate needs PostgreSQL 17 and a
 UTF8 database.
 
-**PostgreSQL mode is an internal milestone.** A boardd finds the loss
-of its workspace lock in about 16 seconds at most (11 seconds when the
-server stops answering). After that, no write sends a COMMIT, and boardd
-stops without a drain of the queued writes. A write before that point,
-and a COMMIT that the server already has, can land. The writer is not
-fenced beyond this (see "The workspace lock"). Open gaps are tracked in
-one task: a test of a loss during the start, a test of a refused write
-after a loss, discovery published after a loss, the fence checked at
-the submission of a write, and a failsafe that does not need the
-runtime. Use the PostgreSQL store for internal testing only: the
+**PostgreSQL mode is an internal milestone.** A boardd detects the loss
+of its workspace lock in about 17 seconds (an estimate: see "The
+workspace lock"). The fence is set after the detection, and boardd stops
+without a drain of the queued writes. A COMMIT already sent can land,
+even after another boardd takes the lock. The writer is not fenced
+beyond this. Open gaps are tracked in the lock-loss gaps task: a test of
+a loss during the start, a test of a refused write after a loss,
+discovery published after a loss, the fence checked at the submission of
+a write, after a reconnect or before a retry, and a failsafe that does
+not need the runtime. The writer fence task tracks the fence through
+COMMIT. Use the PostgreSQL store for internal testing only: the
 task blocks any other use.
 
 ## Two roles
@@ -207,8 +208,11 @@ exits 3. The lock does not replace the offline upgrade.
   seconds on the client (a late answer counts too): boardd closes the
   socket, and the lock ends in that check. From the loss to the
   detection: 5 seconds when the server ends the session, 11 seconds
-  when it stops answering (the tick and the deadline), about 16 seconds
-  at worst. Then boardd logs `daemon.workspace_lock_lost`, fences the
+  when it stops answering (the tick and the deadline), and about 17
+  seconds for two failed checks. That is an estimate: a tick of 5
+  seconds, a server timeout of 3 seconds, a second tick of 5 seconds, a
+  second timeout of 3 seconds and up to 1 second of scheduling. Then
+  boardd logs `daemon.workspace_lock_lost`, fences the
   store, arms the exit watchdog and stops as for SIGTERM, but the
   fenced store runs no queued write. It prints `the workspace lock was
   lost; stopped` and exits with code 1. A supervisor starts it again.
@@ -222,15 +226,16 @@ exits 3. The lock does not replace the offline upgrade.
   telemetry write) checks it in one place before it sends COMMIT, and a
   queued job gets an error in that call. A fence set while the store
   closes works the same. A transaction that did not send COMMIT rolls
-  back. A write that passed the check, and a COMMIT that the server
-  already has, can apply, also after another boardd took the lock.
+  back. A write that passed the check, and a COMMIT already sent, can
+  apply, also after another boardd took the lock.
   Enforcement through COMMIT (the writer holds the lock on its own
   session, or checks it in the transaction) is a separate task.
-  `boardd migrate` keeps its lock watched. When the lock ends, it
-  cancels the running statement. If the lock ended before the migration
-  returned, also with a success, it prints `the workspace lock was lost
-  during the migration` and exits with code 1. A loss in the last
-  seconds before the commit can be seen too late.
+  `boardd migrate` keeps its lock watched. It checks the lock before it
+  connects and right before its COMMIT, and it cancels the running
+  statement when the lock ends. If the lock ended before the migration
+  returned, it prints `the workspace lock was lost during the
+  migration` and exits with code 1. A loss that no check has seen
+  yet, in the last seconds before the commit, is not found.
 - **One writable server:** the lock session uses the same URL as the
   migrate session and the store. The URL must send all of these sessions
   to the same writable server. Not supported: a DNS name or a proxy that

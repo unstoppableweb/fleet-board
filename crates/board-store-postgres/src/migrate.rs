@@ -1671,10 +1671,12 @@ where
 /// with.
 pub(crate) type Ended<T> = (Arc<dyn Fn() -> bool + Send + Sync>, T);
 
-/// [`migrate`] with a watch of the workspace lock. A thread checks
-/// `ended` every 100 ms and cancels the running statement when it is
-/// true. When the lock ended before the migration returned, the result
-/// is [`MigrateError::LockEnded`], also for a migration that succeeded.
+/// [`migrate`] with a watch of the workspace lock. The migration checks
+/// `ended` before it connects and right before its COMMIT. A thread
+/// checks it at once and then every 100 ms, and cancels the running
+/// statement when it is true. When the lock ended before the migration
+/// returned, the result is [`MigrateError::LockEnded`], also for a
+/// migration that succeeded or failed.
 pub(crate) fn migrate_with<T>(
     config: &Config,
     tls: T,
@@ -1690,9 +1692,24 @@ where
     if !valid_schema_name(schema) {
         return Err(MigrateError::InvalidSchemaName);
     }
-    let mut client = config.connect(tls)?;
-    let canceller = watch.map(|(ended, tls)| Canceller::start(client.cancel_token(), tls, ended));
-    let result = migrate_on(&mut client, schema);
+    let check = watch.as_ref().map_or_else(
+        || Arc::new(|| false) as Arc<dyn Fn() -> bool + Send + Sync>,
+        |(ended, _)| Arc::clone(ended),
+    );
+    if check() {
+        return Err(MigrateError::LockEnded);
+    }
+    let mut client = config.connect(tls).map_err(|error| {
+        if check() {
+            MigrateError::LockEnded
+        } else {
+            error.into()
+        }
+    })?;
+    let canceller = watch
+        .map(|(ended, tls)| Canceller::start(client.cancel_token(), tls, ended))
+        .transpose()?;
+    let result = migrate_on(&mut client, schema, &*check);
     if canceller.is_some_and(Canceller::finish) {
         return Err(MigrateError::LockEnded);
     }
@@ -1707,7 +1724,11 @@ struct Canceller {
 }
 
 impl Canceller {
-    fn start<T>(token: CancelToken, tls: T, ended: Arc<dyn Fn() -> bool + Send + Sync>) -> Self
+    fn start<T>(
+        token: CancelToken,
+        tls: T,
+        ended: Arc<dyn Fn() -> bool + Send + Sync>,
+    ) -> Result<Self, MigrateError>
     where
         T: MakeTlsConnect<Socket> + 'static + Send,
         T::TlsConnect: Send,
@@ -1719,21 +1740,24 @@ impl Canceller {
         let thread = thread::Builder::new()
             .name("board-postgres-migrate".into())
             .spawn(move || {
-                while wait.recv_timeout(Duration::from_millis(100))
-                    == Err(mpsc::RecvTimeoutError::Timeout)
-                {
+                loop {
                     if check() {
                         let _ = token.cancel_query(tls);
                         return;
                     }
+                    if wait.recv_timeout(Duration::from_millis(100))
+                        != Err(mpsc::RecvTimeoutError::Timeout)
+                    {
+                        return;
+                    }
                 }
             })
-            .ok();
-        Self {
+            .map_err(|_| MigrateError::LockEnded)?;
+        Ok(Self {
             stop,
-            thread,
+            thread: Some(thread),
             ended,
-        }
+        })
     }
 
     /// Stops the thread. True when the lock ended before this returns.
@@ -1746,7 +1770,11 @@ impl Canceller {
     }
 }
 
-fn migrate_on(client: &mut Client, schema: &str) -> Result<MigrateOutcome, MigrateError> {
+fn migrate_on(
+    client: &mut Client,
+    schema: &str,
+    ended: &dyn Fn() -> bool,
+) -> Result<MigrateOutcome, MigrateError> {
     let mut transaction = client
         .build_transaction()
         .isolation_level(IsolationLevel::ReadCommitted)
@@ -1870,6 +1898,10 @@ fn migrate_on(client: &mut Client, schema: &str) -> Result<MigrateOutcome, Migra
         }
     }
     let store_id = verify_schema(&mut transaction, schema, &meta, &current_version, None)?;
+    // A lock that ended is no lock: the drop of `transaction` rolls back.
+    if ended() {
+        return Err(MigrateError::LockEnded);
+    }
     transaction
         .commit()
         .map_err(|error| MigrateError::CommitOutcomeUnknown {

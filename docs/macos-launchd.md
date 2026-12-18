@@ -226,9 +226,9 @@ It keeps the board data and logs.
 ## PostgreSQL
 
 `boardd --store postgres` is an internal milestone: a boardd finds the
-loss of its lock in about 16 seconds at most, sends no more COMMIT (one
-that the server already has can land) and exits with code 1, which
-launchd restarts. The writer is not fenced beyond this. The runbook is
+loss of its lock in about 17 seconds, sets the write fence (a COMMIT
+already sent can land) and exits with code 1, which launchd restarts.
+The writer is not fenced beyond this. The runbook is
 [`postgres.md`](postgres.md). In the launchd agent:
 
 - Set `BOARD_DATABASE_URL_FILE` to a file with mode `0600` in a private
