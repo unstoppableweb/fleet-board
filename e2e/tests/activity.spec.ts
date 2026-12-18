@@ -244,3 +244,78 @@ test("the board activity panel filters by kind, pages older entries and stays li
   await expect(panel).toHaveCount(0);
   expect(errors).toEqual([]);
 });
+
+test("the signed-in chip stays passive without activity filters", async ({ page }) => {
+  const state = readState();
+  const board = await createBoard(state, "activity-passive");
+  await page.route("**/api/v1/hello", async (route) => {
+    const response = await route.fetch();
+    const welcome = await response.json();
+    welcome.manifest.features = welcome.manifest.features.filter((name: string) => name !== "activity.filters");
+    await route.fulfill({ response, json: welcome });
+  });
+  let personalRequests = 0;
+  page.on("request", (request) => {
+    if (new URL(request.url()).pathname !== "/api/v1/rpc") return;
+    const { method, params } = request.postDataJSON();
+    if (method === "activity" && params.all_boards) personalRequests += 1;
+  });
+  await openBoard(page, state, board);
+  const chip = page.getByTestId("signed-in");
+  await expect(chip).toBeVisible();
+  await expect(page.getByRole("button", { name: "My Activity" })).toHaveCount(0);
+  await chip.click();
+  await expect(activityPanel(page)).toHaveCount(0);
+  expect(personalRequests).toBe(0);
+});
+
+test("My Activity shows only the signed-in agent's actions across readable boards", async ({ page }) => {
+  const state = readState();
+  const viewer = await newAgent(state, "activity-viewer", "human");
+  const writer = await newAgent(state, "activity-writer");
+  const main = await createBoard(state, "personal-main");
+  const other = await createBoard(state, "personal-other");
+  await joinBoard(state, main, viewer);
+  await joinBoard(state, other, viewer);
+  await joinBoard(state, main, writer);
+  const project = (await createProjectItem(state, main, "Release scope")).item;
+  const task = (await createTask(state, main, "Release work", { project: project.id })).item;
+  const removed = (await createTask(state, other, "Remove this")).item;
+  await rpc(state, "add_comment", { item: task.id, body: "My comment" }, viewer);
+  await rpc(state, "add_comment", { item: task.id, body: "Other comment" }, writer);
+  await rpc(state, "delete_item", { item: removed.id }, viewer);
+
+  await openBoard(page, state, main, viewer);
+  const chip = page.getByRole("button", { name: "My Activity" });
+  await expect(chip).toHaveAttribute("data-kind", "human");
+  const request = page.waitForRequest((req) => req.url().endsWith("/api/v1/rpc") && req.postDataJSON()?.method === "activity");
+  await chip.press("Enter");
+  expect((await request).postDataJSON().params).toEqual({ all_boards: true, source: "me", limit: 50 });
+  const panel = activityPanel(page);
+  const entries = panel.getByTestId("activity-entry");
+  const deleted = panel.locator('[data-testid="activity-entry"][data-kind="item_deleted"]');
+  await expect(entries.filter({ hasText: "My comment" }).getByTestId("board-chip")).toHaveText(main);
+  await expect(deleted.getByTestId("board-chip")).toHaveText(other);
+  await expect(deleted.getByTestId("activity-item")).toHaveCount(0);
+  await expect(entries.filter({ hasText: "Other comment" })).toHaveCount(0);
+
+  await panel.getByRole("combobox", { name: "Boards" }).fill(other);
+  await page.getByRole("option", { name: "E2E personal-other" }).click();
+  await expect(entries.filter({ hasText: "My comment" })).toHaveCount(0);
+  await expect(deleted.getByTestId("board-chip")).toHaveText(other);
+  await panel.getByRole("combobox", { name: "Projects" }).fill("Release scope");
+  await page.getByRole("listbox", { name: "Projects" }).getByRole("option").filter({ hasText: "Release scope" }).click();
+  await expect(panel.getByTestId("activity-empty")).toHaveText("No matching activity.");
+  await panel.getByRole("combobox", { name: "Boards" }).fill(other);
+  await page.getByRole("option", { name: "E2E personal-other" }).click();
+  await expect(deleted).toHaveCount(0);
+  await expect(entries.filter({ hasText: "My comment" }).getByTestId("activity-item")).toContainText("Release work");
+  const count = await entries.count();
+  await rpc(state, "add_comment", { item: task.id, body: "My new comment" }, viewer);
+  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await expect(entries.first()).toContainText("My new comment");
+  await expect(entries).toHaveCount(count + 1);
+  await panel.getByTestId("activity-close").press("Escape");
+  await expect(panel).toHaveCount(0);
+  await expect(chip).toBeFocused();
+});

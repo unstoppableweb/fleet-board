@@ -13,7 +13,8 @@ import { StatusGlyph } from "../ui/StatusGlyph";
 import type { MenuItem } from "../ui/Menu";
 import { searchItems } from "./itemSearch";
 import { redactText } from "../safeLinks";
-import { looksLikeRef } from "./itemRef";
+
+const looksLikeRef = (text: string): boolean => /^(?:#?\d+|[\w-]+#\d+)$/.test(text.trim());
 
 export { looksLikeRef };
 

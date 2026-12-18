@@ -433,6 +433,67 @@ async fn unsupported_bind_address_never_publishes_ready() -> TestResult {
     Ok(())
 }
 
+/// Security boundary: a refused `--fleet-bin` or `BOARD_FLEET_BIN`
+/// value (missing, a directory, not executable, a URL) exits 1 with a
+/// fixed text. No part of the value, and no path, is in stdout or
+/// stderr.
+#[tokio::test]
+async fn a_refused_fleet_bin_prints_no_part_of_the_value() -> TestResult {
+    use std::os::unix::fs::PermissionsExt as _;
+    let temp = tempfile::Builder::new()
+        .prefix("fb-fleet-bin-")
+        .tempdir_in("/tmp")?;
+    let directory = temp.path().join(SENTINEL_DATABASE);
+    std::fs::create_dir(&directory)?;
+    let plain = temp.path().join(SENTINEL_USER);
+    std::fs::write(&plain, b"#!/bin/sh\n")?;
+    std::fs::set_permissions(&plain, std::fs::Permissions::from_mode(0o600))?;
+    let url = sentinel_url(closed_port()?);
+    let values = [
+        (PathBuf::from(&url), "the path names no readable file"),
+        (directory, "the path is not a regular file"),
+        (plain, "the file is not executable"),
+    ];
+    for (value, expected) in values {
+        for by_flag in [true, false] {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_boardd"));
+            command
+                .arg("--home")
+                .arg(temp.path())
+                .args(["--http-addr", "127.0.0.1:0"])
+                .env("BOARD_HOME", temp.path())
+                .env("BOARD_EXIT_WITH_PID", std::process::id().to_string())
+                .env_remove("BOARD_FLEET_BIN");
+            if by_flag {
+                command.arg("--fleet-bin").arg(&value);
+            } else {
+                command.env("BOARD_FLEET_BIN", &value);
+            }
+            let (code, stdout, stderr) = finished(command).await?;
+            let label = format!("{expected} (flag: {by_flag})");
+            assert_eq!(code, Some(1), "{label}: exit code");
+            let temp_name = temp.path().to_string_lossy();
+            for part in [
+                SENTINEL_USER,
+                SENTINEL_PASSWORD,
+                SENTINEL_HOST,
+                SENTINEL_DATABASE,
+                "127.0.0.1:",
+                "hostaddr",
+                "/tmp/",
+                temp_name.as_ref(),
+            ] {
+                assert!(
+                    !stdout.contains(part) && !stderr.contains(part),
+                    "{label}: output has part of the value"
+                );
+            }
+            assert!(stderr.contains(expected), "{label}: fixed text");
+        }
+    }
+    Ok(())
+}
+
 /// The environment of process `pid`: NUL-delimited `/proc/<pid>/environ` on
 /// Linux, else space-delimited `ps eww` (macOS).
 async fn process_environment(pid: u32) -> TestResult<String> {
@@ -1282,6 +1343,47 @@ async fn a_migrate_url_file_must_be_private_and_small() -> TestResult {
     Ok(())
 }
 
+/// Parses `server` and accepts it only when every host is a loopback IP
+/// address or a Unix socket path, and every `hostaddr` is a loopback
+/// address. No socket is opened. Errors are fixed text with no part of
+/// the URL.
+fn checked_destination(server: &str) -> TestResult<postgres::Config> {
+    use postgres::config::Host;
+    let config: postgres::Config = server
+        .parse()
+        .map_err(|_| "the test server URL is not valid")?;
+    let local = |host: &Host| match host {
+        Host::Tcp(name) => name
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback()),
+        Host::Unix(_) => true,
+    };
+    if config.get_hosts().is_empty()
+        || !config.get_hosts().iter().all(local)
+        || !config
+            .get_hostaddrs()
+            .iter()
+            .all(std::net::IpAddr::is_loopback)
+    {
+        return Err("the test server must be a loopback IP address or a Unix socket".into());
+    }
+    Ok(config)
+}
+
+/// Percent-encodes every byte that is not unreserved. The unreserved
+/// bytes are `A-Z a-z 0-9 - . _ ~`.
+fn percent_encode(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    bytes.iter().fold(String::new(), |mut text, byte| {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            text.push(char::from(*byte));
+        } else {
+            let _ = write!(text, "%{byte:02X}");
+        }
+        text
+    })
+}
+
 /// A disposable workspace on the server of `BOARD_TEST_POSTGRES_URL`: the
 /// schema and its empty lock table belong to a new login role. Dropped with
 /// the guard.
@@ -1299,31 +1401,17 @@ impl LiveWorkspace {
     /// text.
     fn new(server: &str) -> TestResult<Self> {
         use postgres::config::Host;
-        let config: postgres::Config = server
-            .parse()
-            .map_err(|_| "the test server URL is not valid")?;
-        let local = |host: &Host| match host {
-            Host::Tcp(name) => name
-                .parse::<std::net::IpAddr>()
-                .is_ok_and(|ip| ip.is_loopback()),
-            Host::Unix(_) => true,
-        };
-        if config.get_hosts().is_empty()
-            || !config.get_hosts().iter().all(local)
-            || !config
-                .get_hostaddrs()
-                .iter()
-                .all(std::net::IpAddr::is_loopback)
-        {
-            return Err("the test server must be a loopback IP address or a Unix socket".into());
-        }
+        let config = checked_destination(server)?;
         let (Some(host), Some(port)) = (config.get_hosts().first(), config.get_ports().first())
         else {
             return Err("the test server URL needs a host and a port".into());
         };
         let host = match host {
             Host::Tcp(name) => name.clone(),
-            Host::Unix(path) => path.to_string_lossy().replace('/', "%2F"),
+            Host::Unix(path) => {
+                use std::os::unix::ffi::OsStrExt as _;
+                percent_encode(path.as_os_str().as_bytes())
+            }
         };
         let setup = "could not set up the test workspace";
         let mut admin = postgres::Client::connect(server, postgres::NoTls)
@@ -1357,6 +1445,16 @@ impl Drop for LiveWorkspace {
             self.schema, self.role
         ));
     }
+}
+
+/// Whether the `meta` table of `schema` exists, read as the
+/// administrator.
+fn meta_exists(admin: &mut postgres::Client, schema: &str) -> TestResult<bool> {
+    let row = admin.query_one(
+        &format!("SELECT pg_catalog.to_regclass('{schema}.meta') IS NOT NULL"),
+        &[],
+    )?;
+    Ok(row.try_get(0)?)
 }
 
 /// The live fixture connects only to a loopback IP address or a Unix
@@ -1412,6 +1510,55 @@ fn the_live_fixture_checks_the_server_before_connecting() -> TestResult {
     Ok(())
 }
 
+/// The destination check, with no listener and no socket. Loopback
+/// IPv4, loopback IPv6 and a Unix socket path pass. A host name,
+/// another IP address, a `hostaddr` that is not loopback (the host is)
+/// and a text that is no URL are refused with fixed text.
+#[test]
+fn the_destination_check_accepts_only_loopback_and_unix_sockets() -> TestResult {
+    let refused = "the test server must be a loopback IP address or a Unix socket";
+    let cases = [
+        ("postgresql://u@127.0.0.1:5432/db", None),
+        ("postgresql://u@[::1]:5432/db", None),
+        ("postgresql://u@%2Ftmp%2Fa:5432/db", None),
+        ("postgresql://u@localhost:5432/db", Some(refused)),
+        ("postgresql://u@192.0.2.1:5432/db", Some(refused)),
+        (
+            "postgresql://u@127.0.0.1:5432/db?hostaddr=192.0.2.1",
+            Some(refused),
+        ),
+        (
+            "not a database url",
+            Some("the test server URL is not valid"),
+        ),
+    ];
+    for (url, expected) in cases {
+        match (checked_destination(url), expected) {
+            (Ok(_), None) => {}
+            (Err(error), Some(text)) => assert_eq!(error.to_string(), text, "{url}"),
+            _ => return Err(format!("wrong answer for {url}").into()),
+        }
+    }
+    Ok(())
+}
+
+/// The socket path in the fixture URL: every byte that is not
+/// unreserved is percent-encoded (a space and a percent sign too). The
+/// encoded path parses back to the same Unix socket path.
+#[test]
+fn a_socket_path_is_percent_encoded_in_the_fixture_url() -> TestResult {
+    use postgres::config::Host;
+    let path = "/tmp/a b%c";
+    assert_eq!(percent_encode(path.as_bytes()), "%2Ftmp%2Fa%20b%25c");
+    let url = format!("postgresql://u@{}:5432/db", percent_encode(path.as_bytes()));
+    let config = checked_destination(&url)?;
+    assert!(
+        matches!(config.get_hosts(), [Host::Unix(found)] if found == Path::new(path)),
+        "the encoded path does not parse back"
+    );
+    Ok(())
+}
+
 fn unique_nanos() -> u128 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1421,14 +1568,17 @@ fn unique_nanos() -> u128 {
 /// A live `boardd migrate` against a disposable PostgreSQL server (the
 /// `postgres` CI job runs it with `--ignored`; the `rust` job has no server).
 /// The owner URL comes from a 0600 file behind a symbolic link, with a line
-/// end. The first run creates the schema, the second finds it current with
-/// the same store id, and a schema that does not exist exits 4.
+/// end. A workspace lock that a session has taken exits 3 before the
+/// first run, and the schema has no `meta` table. Then the first run
+/// creates the schema, the second finds it current with the same store
+/// id, a lock that a session has taken exits 3 again, and a schema that
+/// does not exist exits 4.
 #[test]
 #[ignore = "needs BOARD_TEST_POSTGRES_URL; the postgres CI job runs it"]
 fn boardd_migrate_creates_then_finds_the_schema_current() -> TestResult {
     let server = std::env::var("BOARD_TEST_POSTGRES_URL")
         .map_err(|_| "BOARD_TEST_POSTGRES_URL is not set")?;
-    let workspace = LiveWorkspace::new(&server)?;
+    let mut workspace = LiveWorkspace::new(&server)?;
     let home = tempfile::Builder::new()
         .prefix("fb-migrate-live-")
         .tempdir_in("/tmp")?;
@@ -1450,6 +1600,23 @@ fn boardd_migrate_creates_then_finds_the_schema_current() -> TestResult {
     };
     let version = board_store_postgres::CURRENT_VERSION;
     let warning = "boardd: warning: database TLS is off (loopback only)\n";
+    let busy = format!("{warning}boardd: a boardd is serving this workspace; stop it first\n");
+    // A holder of the workspace lock stops the first migration before
+    // any step: the schema has no `meta` table. The migration runs when
+    // the holder releases the lock.
+    let holder = board_store_postgres::Endpoint::new(
+        &workspace.url,
+        board_store_postgres::TlsMode::Disable,
+        None,
+    )?;
+    let lock = holder.lock_workspace(&workspace.schema)?;
+    let (code, stdout, stderr) = run(&workspace.schema)?;
+    assert_eq!(
+        (code, stdout.as_str(), stderr.as_str()),
+        (Some(3), "", busy.as_str())
+    );
+    assert!(!meta_exists(&mut workspace.admin, &workspace.schema)?);
+    runtime.block_on(lock.release());
     let (code, first, stderr) = run(&workspace.schema)?;
     assert_eq!((code, stderr.as_str()), (Some(0), warning));
     let mut lines = first.lines();
@@ -1466,6 +1633,7 @@ fn boardd_migrate_creates_then_finds_the_schema_current() -> TestResult {
         Some(format!("version: 0 -> {version} (created)").as_str())
     );
     assert_eq!(lines.next(), None);
+    assert!(meta_exists(&mut workspace.admin, &workspace.schema)?);
     let (code, second, stderr) = run(&workspace.schema)?;
     assert_eq!((code, stderr.as_str()), (Some(0), warning));
     assert_eq!(
@@ -1475,6 +1643,17 @@ fn boardd_migrate_creates_then_finds_the_schema_current() -> TestResult {
             &format!("version: {version} -> {version} (already current)")
         )
     );
+    // A holder of the workspace lock stops a migration of a current
+    // schema with exit 3 too.
+    let lock = holder.lock_workspace(&workspace.schema)?;
+    let (code, stdout, stderr) = run(&workspace.schema)?;
+    assert_eq!(
+        (code, stdout.as_str(), stderr.as_str()),
+        (Some(3), "", busy.as_str())
+    );
+    runtime.block_on(lock.release());
+    let (code, _, _) = run(&workspace.schema)?;
+    assert_eq!(code, Some(0));
     let (code, stdout, stderr) = run("fbt_boardd_no_such_schema")?;
     assert_eq!((code, stdout.as_str()), (Some(4), ""));
     assert_eq!(

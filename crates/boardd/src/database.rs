@@ -9,7 +9,7 @@
 use std::{ffi::OsString, fmt, path::PathBuf, process::ExitCode};
 
 use board_store_postgres::{
-    CURRENT_VERSION, Endpoint, MigrateError, MigrateOutcome, TlsFailure, TlsMode,
+    CURRENT_VERSION, Endpoint, LockError, MigrateError, MigrateOutcome, TlsFailure, TlsMode,
 };
 
 use crate::report;
@@ -82,6 +82,31 @@ pub(crate) struct DatabaseArgs {
     )]
     ca_file: Option<PathBuf>,
 }
+
+/// A refused start: the exit code and the fixed text that `boardd`
+/// prints.
+#[derive(Debug)]
+pub(crate) struct Refused {
+    pub(crate) code: u8,
+    pub(crate) text: String,
+}
+
+impl Refused {
+    fn new(code: u8, text: impl Into<String>) -> Self {
+        Self {
+            code,
+            text: text.into(),
+        }
+    }
+}
+
+impl fmt::Display for Refused {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.text)
+    }
+}
+
+impl std::error::Error for Refused {}
 
 /// The values of `--database-sslmode`.
 #[derive(Debug, Clone, Copy, clap::ValueEnum)]
@@ -316,8 +341,9 @@ fn refuse(text: &dyn fmt::Display, code: u8) -> ExitCode {
     ExitCode::from(code)
 }
 
-/// `boardd migrate`: reads the owner URL, migrates the workspace schema and
-/// prints the result. Starts no daemon and takes no lock.
+/// `boardd migrate`: reads the owner URL, takes the workspace lock,
+/// migrates the workspace schema and prints the result. Starts no
+/// daemon. A running boardd has the lock: exit 3.
 pub(crate) async fn run_migrate(args: DatabaseArgs) -> ExitCode {
     use std::io::Write as _;
     let url = match read_url(&OWNER_URL) {
@@ -336,9 +362,21 @@ pub(crate) async fn run_migrate(args: DatabaseArgs) -> ExitCode {
     }
     let schema = args.schema;
     let name = schema.clone();
-    // `migrate` blocks, and the driver starts its own runtime.
+    // The lock and `migrate` block, and the driver starts its
+    // own runtime. The lock is freed when the closure ends,
+    // after the migration.
     let done = tokio::task::spawn_blocking(move || {
-        let result = endpoint.migrate(&schema);
+        let result = match endpoint.lock_workspace(&schema) {
+            Ok(_lock) => endpoint
+                .migrate(&schema)
+                .map_err(|error| Refused::new(migrate_exit_code(&error), error.to_string())),
+            Err(LockError::Held) => Err(Refused::new(
+                3,
+                "a boardd is serving this workspace; stop it first",
+            )),
+            Err(error @ LockError::InvalidSchemaName) => Err(Refused::new(2, error.to_string())),
+            Err(LockError::Database) => Err(Refused::new(1, "database error")),
+        };
         (result, endpoint.last_failure())
     })
     .await;
@@ -351,7 +389,7 @@ pub(crate) async fn run_migrate(args: DatabaseArgs) -> ExitCode {
             ExitCode::SUCCESS
         }
         Err(error) => {
-            let code = refuse(&error, migrate_exit_code(&error));
+            let code = refuse(&error, error.code);
             if let Some(failure) = failure {
                 report(&format!("boardd: TLS: {}", tls_line(failure)));
             }

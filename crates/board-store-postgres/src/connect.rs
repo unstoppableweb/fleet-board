@@ -37,10 +37,21 @@ use tokio_postgres::tls::{
 use tokio_rustls::TlsConnector;
 
 use crate::{
+    lock::{LockError, WorkspaceLock},
     migrate::{self, MigrateError, MigrateOutcome},
     open::{self, RuntimeOpenError},
     store::PgStore,
 };
+
+/// Short keepalives close a dead peer under a stalled connect, and
+/// let the server see a vanished host and free its session.
+pub(crate) fn with_keepalives(config: &mut Config) {
+    config
+        .keepalives(true)
+        .keepalives_idle(std::time::Duration::from_secs(10))
+        .keepalives_interval(std::time::Duration::from_secs(5))
+        .keepalives_retries(3);
+}
 
 /// The URL text is at most this many bytes.
 const MAX_URL_BYTES: usize = 4096;
@@ -254,12 +265,13 @@ fn is_local_host(host: &Host) -> bool {
 pub enum ConnectorError {
     /// A CA file with `disable`.
     CaFileWithoutTls,
-    /// The CA file did not open or read.
+    /// The CA file did not open as a regular file. A read error after
+    /// the open is `CaFileInvalid`.
     CaFileUnreadable,
     /// The CA file has no certificate section (it is empty or has only
-    /// other sections, which are skipped), has a certificate section
-    /// that does not decode, or has a certificate that does not load as
-    /// a root.
+    /// other sections, which are skipped), has a malformed certificate
+    /// section, gives a read error while the sections are parsed, or
+    /// has a certificate that does not load as a root.
     CaFileInvalid,
     /// The rustls config did not build.
     TlsSetup,
@@ -548,6 +560,16 @@ impl Endpoint {
             .connect(self.connector.clone())
             .map_err(|_| RuntimeOpenError::Database)?;
         open::open_runtime(&mut client, schema, expected)
+    }
+
+    /// Takes the lock of the workspace `schema` ([`WorkspaceLock`]) and
+    /// never waits for it. Blocks: call it off Tokio worker threads.
+    ///
+    /// # Errors
+    ///
+    /// A fixed-text [`LockError`].
+    pub fn lock_workspace(&self, schema: &str) -> Result<WorkspaceLock, LockError> {
+        WorkspaceLock::take(&self.url.config, self.connector.clone(), schema)
     }
 
     /// Opens the store of `schema` ([`PgStore::open`]). Blocks: call it off

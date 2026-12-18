@@ -27,7 +27,7 @@ import { FindPr, hasPullRequests } from "./PullRequests";
 import { filtersActive, matchesFilters, sortByActivity, STALE_OPTIONS, STATUS_CATEGORIES, type CardFilters } from "../filters";
 import { minuteNow } from "./clock";
 import { parsePrFilter } from "../pullRequests";
-import { createToast, Topbar, TopbarMore } from "./Topbar";
+import { BoardActivityPanel, createToast, Topbar, TopbarMore, type Drawer } from "./Topbar";
 import type { MenuItem } from "../ui/Menu";
 import { lazyPanel } from "./lazy";
 import type { TaskRefScope } from "./ItemPanel";
@@ -42,10 +42,9 @@ import { replaceAddress, setHash } from "../egress";
 const Palette = lazyPanel(() => import("../search/Palette").then((m) => m.Palette), "quick open");
 const ListView = lazyPanel(() => import("./ListView").then((m) => m.default), "the list");
 const MembersPanel = lazyPanel(() => import("./Members").then((m) => m.MembersPanel), "the members");
+const InstructionsPanel = lazyPanel(() => import("./InstructionsPanel").then((m) => m.default), "the instructions");
 /** The board settings page (`#/b/<slug>/settings`), loaded the first time it opens. */
 const BoardSettings = lazyPanel(() => Promise.all([import("./BoardSettings"), tokenTableSettled()]).then(([m]) => m.default), "the board settings");
-/** The board activity panel, loaded the first time it opens. */
-const BoardActivityPanel = lazyPanel(() => import("./BoardActivity").then((m) => m.default), "the board activity");
 /** The "New task" / "New project" form, loaded the first time it opens. */
 const CreateItemForm = lazyPanel(() => import("./CreateItemForm").then((m) => m.default), "the form");
 /**
@@ -256,7 +255,8 @@ export function BoardView(props: {
   const [staleFilter, setStaleFilter] = createSignal(0);
   const [sortMode, setSortMode] = createSignal<"rank" | "activity">("rank");
   const sortedByActivity = (): boolean => ownerActivity && sortMode() === "activity";
-  const [showInstructions, setShowInstructions] = createSignal(false);
+  const drawer = createSignal<Drawer>(null);
+  const [openDrawer, setDrawer] = drawer;
   /** The board activity panel (manifest feature `activity`). */
   const activityFeature = hasActivity(props.client.manifest);
   /** File attachments (manifest feature `attachments`): the panel's section, chips and the Files filter. */
@@ -266,8 +266,6 @@ export function BoardView(props: {
         download: props.client.downloadAttachment.bind(props.client),
       }
     : undefined;
-  const [showActivity, setShowActivity] = createSignal(false);
-  const [showMembers, setShowMembers] = createSignal(false);
   const [joining, setJoining] = createSignal(false);
   const [settings, setSettings] = createSignal<Settings>(readSettings());
   const [pendingDrop, setPendingDrop] = createSignal<PendingDrop | null>(null);
@@ -585,20 +583,11 @@ export function BoardView(props: {
     if (project !== "" && project !== "none" && store.projectGone(project)) setProjectFilter("");
   });
 
-  // The inbox, instructions, activity and members panels share a place: opening one closes the others.
-  createEffect(() => {
-    if (!props.inbox?.open()) return;
-    setShowInstructions(false);
-    setShowActivity(false);
-    setShowMembers(false);
-  });
   // Opening an item (a card, a link, an inbox message) closes them all.
   createEffect(() => {
-    if (props.item() === null) return;
+    if (props.item() === null && !settingsOpen()) return;
     props.inbox?.setOpen(false);
-    setShowInstructions(false);
-    setShowActivity(false);
-    setShowMembers(false);
+    setDrawer(null);
   });
   const changeSettings = (next: Settings): void => {
     setSettings(next);
@@ -630,6 +619,7 @@ export function BoardView(props: {
   const [listOrder, setListOrder] = createSignal<() => Iterable<string>>();
   const opener = itemOpener({
     root: () => root,
+    drawer: openDrawer,
     openKey: () => (props.item() === null ? null : String(props.item())),
     card: (id) => {
       const card = store.card(id);
@@ -700,8 +690,10 @@ export function BoardView(props: {
         presence: (agent: Agent) => <PresenceDot ui={presence} agent={agent} />,
       }
     : undefined;
+  const itemExit = (): string | undefined => props.item() === null ? undefined : withQuery(boardHash(slug(), kind), query());
   const closeItem = (): void => {
-    if (props.item() !== null) setHash(withQuery(boardHash(slug(), kind), query()));
+    const to = itemExit();
+    if (to !== undefined) setHash(to);
   };
   /**
    * The open task is on another board now (phase 17: moved, or opened by an
@@ -851,35 +843,20 @@ export function BoardView(props: {
   );
 
   // The header's panel toggles, shared by the inline buttons and the ⋯ menu's rows.
-  const toggleInstructions = (): void => {
-    const show = !showInstructions();
-    if (show) {
+  const toggleDrawer = (name: Drawer): void => {
+    const next = openDrawer() === name ? null : name;
+    if (next) {
       props.inbox?.setOpen(false);
-      setShowActivity(false);
-      setShowMembers(false);
+      if (next !== "instructions") closeItem();
     }
-    setShowInstructions(show);
+    setDrawer(next);
   };
-  const toggleActivity = (): void => {
-    const show = !showActivity();
-    if (show) {
-      props.inbox?.setOpen(false);
-      setShowInstructions(false);
-      setShowMembers(false);
-      closeItem();
-    }
-    setShowActivity(show);
-  };
-  const toggleMembers = (): void => {
-    const show = !showMembers();
-    if (show) {
-      props.inbox?.setOpen(false);
-      setShowInstructions(false);
-      setShowActivity(false);
-      closeItem();
-    }
-    setShowMembers(show);
-  };
+  const drawerButton = (name: "instructions" | "activity" | "members", label: JSX.Element) => (
+    <button type="button" class="tool" data-testid={`${name}-toggle`} aria-expanded={openDrawer() === name}
+      aria-controls={`${name}-panel`} onClick={() => toggleDrawer(name)}>
+      {label}
+    </button>
+  );
   /** The ⋯ menu's rows (below 1100 px): the inline actions, then the viewer's setting. */
   const moreItems = (): MenuItem[] => {
     const b = board();
@@ -894,9 +871,7 @@ export function BoardView(props: {
     return rows;
   };
   const moreSelect = (item: MenuItem): void | "keep" => {
-    if (item.id === "instructions") toggleInstructions();
-    else if (item.id === "activity") toggleActivity();
-    else if (item.id === "members") toggleMembers();
+    if (item.id === "instructions" || item.id === "activity" || item.id === "members") toggleDrawer(item.id);
     else if (item.id === "board-settings") setHash(settingsHash(slug()));
     else if (item.id === "drop-message") {
       changeSettings({ ...settings(), dropMessage: !settings().dropMessage });
@@ -909,6 +884,8 @@ export function BoardView(props: {
       <Topbar
         client={props.client}
         identity={props.identity}
+        drawer={drawer}
+        itemExit={itemExit}
         title={redactText(board()?.name ?? props.slug)}
         titleTooltip={redactText(board()?.name ?? props.slug)}
         afterTitle={
@@ -925,30 +902,9 @@ export function BoardView(props: {
             {/* The board's actions: inline when there is room, else behind ⋯ (shell.css). */}
             <div class="topbar-actions">
               <Show when={board()}>
-                {(b) => (
-                  <button
-                    type="button"
-                    class="tool"
-                    data-testid="instructions-toggle"
-                    aria-expanded={showInstructions()}
-                    aria-controls="instructions-panel"
-                    onClick={toggleInstructions}
-                  >
-                    Instructions <span class="version">v{b().instructions_version}</span>
-                  </button>
-                )}
-              </Show>
-              <Show when={activityFeature && board()}>
-                <button type="button" class="tool" data-testid="activity-toggle" aria-expanded={showActivity()} aria-controls="activity-panel" onClick={toggleActivity}>
-                  Activity
-                </button>
-              </Show>
-              <Show when={board()}>
-                <button type="button" class="tool" data-testid="members-toggle" aria-expanded={showMembers()} aria-controls="members-panel" onClick={toggleMembers}>
-                  Members
-                </button>
-              </Show>
-              <Show when={board()}>
+                {drawerButton("instructions", <>Instructions <span class="version">v{board()?.instructions_version}</span></>)}
+                {activityFeature && drawerButton("activity", "Activity")}
+                {drawerButton("members", "Members")}
                 <Tooltip label="Board settings">
                   <a
                     class="tool gear"
@@ -1214,40 +1170,15 @@ export function BoardView(props: {
           onUnauthorized={props.onUnauthorized}
         />
       </Show>
-      <Show when={showInstructions() && board()}>
+      <Show when={openDrawer() === "instructions" && board()}>
         {(b) => (
-          <aside class="panel" id="instructions-panel" data-testid="instructions-panel" aria-labelledby="instructions-title">
-            <header class="panel-head">
-              <h2 id="instructions-title">Instructions</h2>
-              <span class="version" data-testid="instructions-version">
-                Version {b().instructions_version}
-              </span>
-              <Show when={instructionsStale()}>
-                <span class="muted" data-testid="instructions-stale">updating…</span>
-              </Show>
-              <Show when={admin()}>
-                <span class="role-chip" data-testid="viewer-role" title="You are an admin of this board">
-                  admin
-                </span>
-              </Show>
-              <span class="spacer" />
-              <Show when={member() !== false && admin() !== false}>
-                {/* The editor lives on the settings page; whoever could edit here edits there. */}
-                <a class="tool" data-testid="instructions-edit" href={settingsHash(slug(), "instructions")} onClick={() => setShowInstructions(false)}>
-                  Edit
-                </a>
-              </Show>
-              <button type="button" class="tool" aria-label="Close instructions" onClick={() => setShowInstructions(false)}>
-                Close
-              </button>
-            </header>
-            <div class="panel-body">
-              <InstructionsText text={b().instructions} refs={refs} />
-            </div>
-          </aside>
+          <InstructionsPanel version={b().instructions_version} updating={instructionsStale()} admin={admin()}
+            member={member()} slug={slug()} close={() => setDrawer(null)}>
+            <InstructionsText text={b().instructions} refs={refs} />
+          </InstructionsPanel>
         )}
       </Show>
-      <Show when={showActivity() && loaded() && !deleted() && board()}>
+      <Show when={openDrawer() === "activity" && loaded() && !deleted() && board()}>
         {(b) => (
           <BoardActivityPanel
             rpc={props.client.rpc}
@@ -1257,7 +1188,7 @@ export function BoardView(props: {
             status={(id) => store.status(id)}
             tap={tap}
             onReload={onReload}
-            close={() => setShowActivity(false)}
+            close={() => setDrawer(null)}
             onUnauthorized={props.onUnauthorized}
             boardSlug={boardSlug}
             features={props.client.manifest?.features}
@@ -1265,7 +1196,7 @@ export function BoardView(props: {
           />
         )}
       </Show>
-      <Show when={showMembers() && loaded() && !deleted() && board()}>
+      <Show when={openDrawer() === "members" && loaded() && !deleted() && board()}>
         {(b) => (
           <MembersPanel
             rpc={props.client.rpc}
@@ -1273,7 +1204,7 @@ export function BoardView(props: {
             presence={presence}
             tap={tap}
             onReload={onReload}
-            close={() => setShowMembers(false)}
+            close={() => setDrawer(null)}
             onUnauthorized={props.onUnauthorized}
           />
         )}
