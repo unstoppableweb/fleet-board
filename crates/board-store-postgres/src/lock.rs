@@ -153,12 +153,18 @@ impl Drop for WorkspaceLock {
     }
 }
 
+/// Runs the session, then signals `done`. `done` stays in this frame
+/// and `client` moves into [`hold_session`]: the session closes first
+/// on a return and on an unwind, and `done` drops or sends after it.
+fn run_session(client: Client, wait: &mpsc::Receiver<()>, key: i64, done: oneshot::Sender<()>) {
+    hold_session(client, wait, key);
+    let _ = done.send(());
+}
+
 /// Keeps the session open for a stop message or a closed channel,
-/// frees the lock, closes the session, and then signals `done`. A
-/// failed unlock is no error: closing the session frees the lock.
-fn run_session(mut client: Client, wait: &mpsc::Receiver<()>, key: i64, done: oneshot::Sender<()>) {
+/// frees the lock and closes the session. A failed unlock is no error:
+/// closing the session frees the lock.
+fn hold_session(mut client: Client, wait: &mpsc::Receiver<()>, key: i64) {
     let _ = wait.recv();
     let _ = client.execute("SELECT pg_catalog.pg_advisory_unlock($1)", &[&key]);
-    drop(client);
-    let _ = done.send(());
 }

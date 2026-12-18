@@ -73,6 +73,11 @@ fn release_frees_the_lock_before_it_returns() -> TestResult {
     }));
     let mut lock = runtime.lock_workspace(&workspace.schema)?;
     for _ in 0..3 {
+        // The lock is taken before the release.
+        assert_eq!(
+            runtime.lock_workspace(&workspace.schema).unwrap_err(),
+            LockError::Held
+        );
         let released = tokio.block_on(async {
             tokio::time::timeout(std::time::Duration::from_secs(10), lock.release()).await
         });

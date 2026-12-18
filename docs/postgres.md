@@ -150,11 +150,12 @@ exits 3 immediately.
   probes: about a minute. They free the lock after the host of a client
   vanished. `boardd migrate` uses the owner role and the daemon will use
   the runtime role: set both.
-- **Client keepalives:** `boardd` sets these on its own sessions (10
-  seconds idle, 5 seconds between probes, 3 probes). They end the client
-  socket of a session when the server or the network path is dead. They
-  are a separate setting: they do not free the lock on the server, and
-  the writer does not react to them (see "Not a fence").
+- **Client keepalives:** `boardd` sets these on the lock session and on
+  the store sessions (10 seconds idle, 5 seconds between probes, 3
+  probes), not on the SQL connection of `boardd migrate`. They end the
+  client socket of a session when the server or the network path is
+  dead. They are a separate setting: they do not free the lock on the
+  server, and the writer does not react to them (see "Not a fence").
 - **Not a fence:** the lock does not fence the store's writer. A boardd
   whose session ends (`pg_terminate_backend`, a failover, a restart or a
   partition) keeps its writer to its end, and boardd does not detect the
