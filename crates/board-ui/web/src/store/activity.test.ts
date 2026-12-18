@@ -227,6 +227,26 @@ describe("ActivityFeed", () => {
 });
 
 describe("My Activity", () => {
+  it("a move spans two pages and a board filter excludes the arrival", async () => {
+    const { rpc, calls } = fakeRpc();
+    const feed = new ActivityFeed(rpc, { mine: true });
+    const item = { id: "tsk_1", version: 4 };
+    const arrival = event(9, "item_board_changed", item.id, { item, departure: false });
+    const departure = { ...event(8, "item_board_changed", item.id, { item, departure: true }), board: "brd_a" };
+    const first = feed.load();
+    calls[0]?.resolve(page([arrival], 9, "older"));
+    await first;
+    const older = feed.loadMore();
+    calls[1]?.resolve(page([departure, event(7, "item_board_changed", item.id, { item: { ...item, version: 3 } })], 9));
+    await older;
+    expect(seqs(feed)).toEqual([9, 7]);
+
+    const filtered = feed.setFilters([departure.board], []);
+    calls[2]?.resolve(page([departure], 9));
+    await filtered;
+    expect(seqs(feed)).toEqual([8]);
+  });
+
   it("only the current empty page ends loading after a filter change", async () => {
     const { rpc, calls } = fakeRpc();
     const feed = new ActivityFeed(rpc, { mine: true });

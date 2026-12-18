@@ -13,7 +13,7 @@
 // - references come from event cards and tombstones by seq, or from a
 //   `get_item` lookup when unknown; failed lookups can be retried. A reload
 //   forgets references and lookups, including those still in flight.
-import { hasLevelChange, hasMentionChange, isSubscriberEcho } from "../history";
+import { cardKey, hasLevelChange, hasMentionChange, isSubscriberEcho } from "../history";
 import { itemHash } from "../route";
 import { redactText } from "../safeLinks";
 import { errorCode } from "../api/client";
@@ -111,7 +111,7 @@ export class ActivityFeed {
   private readonly resolveRefs: boolean;
   private filter: ActivityKind[] = [];
   private epoch = 0;
-  private seqs = new Set<number>();
+  private seen = new Set<number | string>();
   /** Live events after this seq are new (the first page's cursor). */
   private mark = -1;
   private storeId: string | null = null;
@@ -193,7 +193,7 @@ export class ActivityFeed {
   private reset(): void {
     if (this.scope.all_boards) this.forgetItems();
     this.items = [];
-    this.seqs.clear();
+    this.seen.clear();
     this.next = undefined;
     this.loaded = false;
     this.mark = -1;
@@ -240,8 +240,9 @@ export class ActivityFeed {
       for (const event of page.items) {
         if (!this.scope.all_boards || event.kind === "item_deleted") this.learn(event);
         if (epoch !== this.epoch) return;
-        if (this.seqs.has(event.seq) || NOT_ACTIVITY.has(event.kind) || isSubscriberEcho(event)) continue;
-        this.seqs.add(event.seq);
+        const key = this.scope.all_boards && event.kind === "item_board_changed" ? cardKey(event) ?? event.seq : event.seq;
+        if (this.seen.has(key) || NOT_ACTIVITY.has(event.kind) || isSubscriberEcho(event)) continue;
+        this.seen.add(key);
         this.items.push(event);
       }
       this.next = page.next;
@@ -295,8 +296,8 @@ export class ActivityFeed {
       return;
     }
     if (this.storeId !== null && cursorStoreId(event.cursor) !== this.storeId) return;
-    if (event.seq <= this.mark || this.seqs.has(event.seq) || !admits(event, this.filter)) return;
-    this.seqs.add(event.seq);
+    if (event.seq <= this.mark || this.seen.has(event.seq) || !admits(event, this.filter)) return;
+    this.seen.add(event.seq);
     // Newest first; the stream is ordered, so usually the front.
     let index = 0;
     while (index < this.items.length && (this.items[index] as EventEnvelope).seq > event.seq) index += 1;
