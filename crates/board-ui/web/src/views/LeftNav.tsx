@@ -5,7 +5,7 @@ import { isApiError, type ApiClient } from "../api/client";
 import { boardHash, parseRouteKey, UNIFIED_HASH } from "../route";
 import { redactText } from "../safeLinks";
 import { keyLabel, registerShortcut } from "../ui/shortcuts";
-import { allBoards } from "./BoardPicker";
+import { allBoards } from "./allBoards";
 import "../styles/left-nav.css";
 
 /** The views across boards, each with App's view key: a new page adds its row here. */

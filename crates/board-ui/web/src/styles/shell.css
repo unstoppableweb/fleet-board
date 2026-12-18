@@ -328,3 +328,15 @@ button.signed-in:focus-visible {
   cursor: default;
 }
 
+
+.gate {
+  margin: auto;
+  padding: var(--space-page);
+  max-width: 440px;
+  text-align: center;
+}
+
+.gate h1 {
+  margin: 0 0 var(--space-item);
+  font-size: var(--text-xl);
+}

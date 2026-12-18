@@ -23,7 +23,7 @@ import { allowsBoardSelfJoin, hasAttachments, hasDependencies, hasSubscriptionLe
 import { waitingEntry, type Identity } from "../session";
 import type { BoardController } from "../store/controller";
 import { ItemPanel } from "./BoardView";
-import { allBoards } from "./BoardPicker";
+import { allBoards } from "./allBoards";
 import type { View } from "./bridge";
 import type { PageWalk } from "./itemOpener";
 import type { PresenceUi } from "./Presence";

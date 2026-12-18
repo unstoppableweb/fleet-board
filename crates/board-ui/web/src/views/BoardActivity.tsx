@@ -13,7 +13,7 @@ import { Markdown } from "./Markdown";
 import { markdownText } from "../markdownText";
 import { redactText } from "../safeLinks";
 import { itemHash } from "../route";
-import { allBoards } from "./BoardPicker";
+import { allBoards } from "./allBoards";
 import "./panelStyles";
 
 const EXCERPT = 280;

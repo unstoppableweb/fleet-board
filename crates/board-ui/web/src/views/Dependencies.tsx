@@ -22,7 +22,7 @@ import type { BoardSummary, DependencyRef, Rpc } from "../api/types";
 import { itemHash } from "../route";
 import { cycleDependency, dependencyRef, errorCode, type ItemController } from "../store/itemController";
 import { pickedTaskRef } from "../relations";
-import { allBoards } from "./BoardPicker";
+import { allBoards } from "./allBoards";
 import { redactText } from "../safeLinks";
 import { ItemPicker, looksLikeRef } from "./ItemPicker";
 import { capped } from "./capped";

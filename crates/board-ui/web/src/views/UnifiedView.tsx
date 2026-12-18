@@ -45,7 +45,7 @@ import { listAgents } from "../store/agents";
 import { BoardController } from "../store/controller";
 import { applyServerPage, CATEGORY_LABEL, categoryOf, categoryVisibleInArea, newServerColumn, resetServerColumn, serverHasMore, statusesWithMore, statusNote, targetStatus, unifiedColumn, unifiedRowHref, UNIFIED_CATEGORIES, type ServerColumn, type UnifiedBoard, type UnifiedEntry } from "../store/unified";
 import { autoRetryDelay, PageQueue } from "../store/unifiedLoad";
-import { allBoards } from "./BoardPicker";
+import { allBoards } from "./allBoards";
 import { MenuButton, type MenuItem } from "../ui/Menu";
 import { StatusGlyph } from "../ui/StatusGlyph";
 import { DropMessage, type PendingDrop } from "./BoardView";

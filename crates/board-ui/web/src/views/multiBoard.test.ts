@@ -19,7 +19,7 @@ vi.mock("../api/sse", () => ({
     close() {}
   }),
 }));
-vi.mock("./BoardPicker", () => ({
+vi.mock("./allBoards", () => ({
   allBoards: (client: ApiClient) => client.rpc("list_boards", {}).then((page) => page.items),
 }));
 vi.mock("./PullRequests", () => ({ hasPullRequests: vi.fn() }));

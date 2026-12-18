@@ -4,7 +4,6 @@ import { ADMIN_REQUIRED, type Agent } from "./api/types";
 import { SessionManager, type Identity, type SessionState } from "./session";
 import { captureScroll, restoreScroll } from "./scrollKeep";
 import { parseRoute, parseRouteKey, parseUnifiedRoute, routeKey, type BoardRoute } from "./route";
-import { BoardPicker } from "./views/BoardPicker";
 import { BoardView } from "./views/BoardView";
 import { createInbox } from "./views/Inbox";
 import { createPresence } from "./views/Presence";
@@ -19,6 +18,7 @@ const InboxPanel = lazyPanel(() => import("./views/InboxPanel").then((m) => m.In
 const UnifiedView = lazyPanel(() => import("./views/UnifiedView").then((m) => m.default), "the unified view");
 /** The left nav (`views/LeftNav.tsx`), its own chunk: it mounts once a view shows with no item open. */
 const LeftNav = lazyPanel(() => import("./views/LeftNav").then((m) => m.default), "the navigation");
+const BoardPicker = lazyPanel(() => import("./views/BoardPicker").then((m) => m.BoardPicker), "the board list");
 /** The "Waiting on you" view (`#/waiting`), loaded the first time it opens. */
 const WaitingView = lazyPanel(() => import("./views/WaitingView").then((m) => m.default), "what waits on you");
 
