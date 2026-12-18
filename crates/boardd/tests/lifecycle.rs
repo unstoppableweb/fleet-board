@@ -956,6 +956,18 @@ fn sentinel_url(port: u16) -> String {
     )
 }
 
+/// Creates `path` with mode 0600 at open and writes `bytes`.
+fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?
+        .write_all(bytes)
+}
+
 fn closed_port() -> TestResult<u16> {
     Ok(std::net::TcpListener::bind("127.0.0.1:0")?
         .local_addr()?
@@ -966,6 +978,8 @@ fn closed_port() -> TestResult<u16> {
 fn migrate_command(home: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_boardd"));
     command.env("BOARD_HOME", home).env("HOME", home);
+    // A command that hangs is killed when its future is dropped.
+    command.kill_on_drop(true);
     for name in [
         "BOARD_DATABASE_OWNER_URL",
         "BOARD_DATABASE_OWNER_URL_FILE",
@@ -1041,8 +1055,10 @@ async fn a_failed_migrate_prints_no_part_of_the_url() -> TestResult {
     Ok(())
 }
 
-/// Security boundary: a usage error of `migrate` prints a fixed text that
-/// holds no argument: a URL given as an argument is never printed back.
+/// Security boundary: every usage error of `boardd` prints a fixed text
+/// with no argument and no environment value. A URL given as an
+/// argument, after an unknown flag, as a bare word, as the value of
+/// another option or in another option's variable is never printed.
 #[tokio::test]
 async fn a_migrate_usage_error_prints_no_argument() -> TestResult {
     let home = tempfile::Builder::new()
@@ -1050,22 +1066,98 @@ async fn a_migrate_usage_error_prints_no_argument() -> TestResult {
         .tempdir_in("/tmp")?;
     let url = sentinel_url(closed_port()?);
     let joined = format!("--database-url={url}");
-    for extra in [
-        vec!["--database-url", url.as_str()],
-        vec![joined.as_str()],
-        vec![url.as_str()],
-    ] {
+    let bogus = format!("--bogus={url}");
+    let migrate_usage = "boardd: usage: boardd migrate --database-schema NAME [--database-sslmode MODE] [--database-ca-file PATH]; database credentials come from the environment, never from arguments\n";
+    let general_usage = "boardd: usage: boardd [OPTIONS] [COMMAND]; run boardd --help for the options; database credentials come from the environment, never from arguments\n";
+    // (arguments, variable that holds the URL, expected stderr)
+    let cases: Vec<(Vec<&str>, Option<&str>, &str)> = vec![
+        (
+            vec![
+                "migrate",
+                "--database-schema",
+                "workspace",
+                "--database-url",
+                &url,
+            ],
+            None,
+            migrate_usage,
+        ),
+        (
+            vec!["migrate", "--database-schema", "workspace", &joined],
+            None,
+            migrate_usage,
+        ),
+        (
+            vec!["migrate", "--database-schema", "workspace", &url],
+            None,
+            migrate_usage,
+        ),
+        (vec![&url], None, general_usage),
+        (vec!["--bogus", &url], None, general_usage),
+        (vec![&bogus], None, general_usage),
+        (vec!["--database-url", &url], None, general_usage),
+        (vec!["--http-addr", &url], None, general_usage),
+        (
+            vec!["--unknown-flag", &url, "--log", "trace"],
+            None,
+            general_usage,
+        ),
+        (vec![], Some("BOARD_HTTP_ADDR"), general_usage),
+    ];
+    for (args, variable, expected) in cases {
+        let mut command = migrate_command(home.path());
+        command.args(args);
+        if let Some(variable) = variable {
+            command.env(variable, &url);
+        }
+        let (code, stdout, stderr) = finished(command).await?;
+        assert_eq!(code, Some(2), "{expected}");
+        assert_eq!(stdout, "");
+        assert_eq!(stderr, expected);
+    }
+    Ok(())
+}
+
+/// Security boundary: the help of `migrate` shows no value of a
+/// database variable (the schema, the TLS mode and the CA file path are
+/// not secret, but help is printed for any caller), also through `help
+/// migrate`.
+#[tokio::test]
+async fn the_migrate_help_shows_no_environment_value() -> TestResult {
+    let home = tempfile::Builder::new()
+        .prefix("fb-migrate-help-")
+        .tempdir_in("/tmp")?;
+    let url = sentinel_url(closed_port()?);
+    for args in [["migrate", "--help"], ["help", "migrate"]] {
         let mut command = migrate_command(home.path());
         command
-            .args(["migrate", "--database-schema", "workspace"])
-            .args(extra);
+            .args(args)
+            .env("BOARD_DATABASE_SCHEMA", "sentinel_schema_9f1e")
+            .env("BOARD_DATABASE_SSLMODE", "disable")
+            .env("BOARD_DATABASE_CA_FILE", "/sentinel/ca-path-4d2a.pem")
+            .env("BOARD_DATABASE_OWNER_URL", &url)
+            .env("BOARD_DATABASE_OWNER_URL_FILE", "/sentinel/url-path-6b3c");
         let (code, stdout, stderr) = finished(command).await?;
-        assert_eq!(code, Some(2));
-        assert_eq!(stdout, "");
-        assert_eq!(
-            stderr,
-            "boardd: usage: boardd migrate --database-schema NAME [--database-sslmode MODE] [--database-ca-file PATH]; database credentials come from the environment, never from arguments\n"
-        );
+        assert_eq!((code, stderr.as_str()), (Some(0), ""));
+        for name in [
+            "--database-schema",
+            "--database-sslmode",
+            "--database-ca-file",
+            "BOARD_DATABASE_SCHEMA",
+        ] {
+            assert!(stdout.contains(name), "{args:?}: help lacks {name}");
+        }
+        for value in [
+            "sentinel_schema_9f1e",
+            "/sentinel/ca-path-4d2a.pem",
+            "/sentinel/url-path-6b3c",
+            "BOARD_DATABASE_SSLMODE=",
+            SENTINEL_USER,
+            SENTINEL_PASSWORD,
+            SENTINEL_DATABASE,
+        ] {
+            assert!(!stdout.contains(value), "{args:?}: help shows a value");
+        }
     }
     Ok(())
 }
@@ -1087,7 +1179,7 @@ async fn a_migrate_url_file_must_be_private_and_small() -> TestResult {
     let url = format!("{}\n", sentinel_url(closed_port()?));
     let write = |name: &str, bytes: &[u8], mode: u32| -> TestResult<PathBuf> {
         let path = home.path().join(name);
-        std::fs::write(&path, bytes)?;
+        write_private(&path, bytes)?;
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode))?;
         Ok(path)
     };
@@ -1129,6 +1221,38 @@ async fn a_migrate_url_file_must_be_private_and_small() -> TestResult {
         assert_eq!((code, stdout.as_str()), (Some(2), ""));
         assert_eq!(stderr, format!("boardd: {name}: {text}\n"));
     }
+    // A named pipe with no writer, and a link to one, fail with no
+    // wait.
+    let fifo = home.path().join("pipe.url");
+    nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::from_bits_truncate(0o600))?;
+    let fifo_link = links.path().join("pipe-link.url");
+    std::os::unix::fs::symlink(&fifo, &fifo_link)?;
+    for path in [&fifo, &fifo_link] {
+        let (code, stdout, stderr) =
+            tokio::time::timeout(Duration::from_secs(15), run(Some(path), None))
+                .await
+                .map_err(|_| "a named pipe as the URL file hangs the command")??;
+        assert_eq!((code, stdout.as_str()), (Some(2), ""));
+        assert_eq!(
+            stderr,
+            format!("boardd: {name}: the path is not a regular file\n")
+        );
+    }
+    // The same for the CA file.
+    for path in [&fifo, &fifo_link] {
+        let mut command = migrate_command(home.path());
+        command
+            .args(["migrate", "--database-schema", "workspace"])
+            .arg("--database-ca-file")
+            .arg(path)
+            .env("BOARD_DATABASE_OWNER_URL", url.trim_end());
+        let (code, stdout, stderr) =
+            tokio::time::timeout(Duration::from_secs(15), finished(command))
+                .await
+                .map_err(|_| "a named pipe as the CA file hangs the command")??;
+        assert_eq!((code, stdout.as_str()), (Some(2), ""));
+        assert_eq!(stderr, "boardd: the CA file is not readable\n");
+    }
     let (code, _, stderr) =
         run(Some(&write("both.url", url.as_bytes(), 0o600)?), Some("x")).await?;
     assert_eq!(code, Some(2));
@@ -1169,24 +1293,54 @@ struct LiveWorkspace {
 }
 
 impl LiveWorkspace {
+    /// Makes the workspace on `server`. The server must be a loopback
+    /// IP address or a Unix socket: the check runs before any connect.
+    /// Every error is fixed text, with no part of the URL and no driver
+    /// text.
     fn new(server: &str) -> TestResult<Self> {
-        let mut admin = postgres::Client::connect(server, postgres::NoTls)?;
-        let config: postgres::Config = server.parse()?;
-        let (Some(postgres::config::Host::Tcp(host)), Some(port)) =
-            (config.get_hosts().first(), config.get_ports().first())
-        else {
-            return Err("the server URL needs a TCP host and a port".into());
+        use postgres::config::Host;
+        let config: postgres::Config = server
+            .parse()
+            .map_err(|_| "the test server URL is not valid")?;
+        let local = |host: &Host| match host {
+            Host::Tcp(name) => name
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback()),
+            Host::Unix(_) => true,
         };
+        if config.get_hosts().is_empty()
+            || !config.get_hosts().iter().all(local)
+            || !config
+                .get_hostaddrs()
+                .iter()
+                .all(std::net::IpAddr::is_loopback)
+        {
+            return Err("the test server must be a loopback IP address or a Unix socket".into());
+        }
+        let (Some(host), Some(port)) = (config.get_hosts().first(), config.get_ports().first())
+        else {
+            return Err("the test server URL needs a host and a port".into());
+        };
+        let host = match host {
+            Host::Tcp(name) => name.clone(),
+            Host::Unix(path) => path.to_string_lossy().replace('/', "%2F"),
+        };
+        let setup = "could not set up the test workspace";
+        let mut admin = postgres::Client::connect(server, postgres::NoTls)
+            .map_err(|_| "could not connect to the test server")?;
         let database: String = admin
-            .query_one("SELECT pg_catalog.current_database()::text", &[])?
-            .try_get(0)?;
+            .query_one("SELECT pg_catalog.current_database()::text", &[])
+            .and_then(|row| row.try_get(0))
+            .map_err(|_| setup)?;
         let schema = format!("fbt_boardd_{}_{}", std::process::id(), unique_nanos());
         let role = format!("{schema}_own");
-        admin.batch_execute(&format!(
-            "CREATE ROLE {role} LOGIN NOINHERIT NOCREATEDB NOCREATEROLE; \
-             CREATE SCHEMA {schema} AUTHORIZATION {role}; \
-             SET ROLE {role}; CREATE TABLE {schema}.migration_lock (); RESET ROLE;"
-        ))?;
+        admin
+            .batch_execute(&format!(
+                "CREATE ROLE {role} LOGIN NOINHERIT NOCREATEDB NOCREATEROLE; \
+                 CREATE SCHEMA {schema} AUTHORIZATION {role}; \
+                 SET ROLE {role}; CREATE TABLE {schema}.migration_lock (); RESET ROLE;"
+            ))
+            .map_err(|_| setup)?;
         Ok(Self {
             admin,
             url: format!("postgresql://{role}@{host}:{port}/{database}"),
@@ -1205,6 +1359,59 @@ impl Drop for LiveWorkspace {
     }
 }
 
+/// The live fixture connects only to a loopback IP address or a Unix
+/// socket: a host name (`localhost` too) or another address is refused
+/// before any connect. Its errors are fixed text with no part of the
+/// URL and no port.
+#[test]
+fn the_live_fixture_checks_the_server_before_connecting() -> TestResult {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    listener.set_nonblocking(true)?;
+    let port = listener.local_addr()?.port();
+    let closed = closed_port()?;
+    let refused = "the test server must be a loopback IP address or a Unix socket";
+    let parts = [
+        SENTINEL_USER,
+        SENTINEL_PASSWORD,
+        SENTINEL_DATABASE,
+        SENTINEL_HOST,
+        "192.0.2.1",
+    ];
+    let cases = [
+        ("localhost", port, refused),
+        (SENTINEL_HOST, port, refused),
+        ("192.0.2.1", port, refused),
+        ("127.0.0.1", closed, "could not connect to the test server"),
+    ];
+    for (host, port, expected) in cases {
+        let url = format!(
+            "postgresql://{SENTINEL_USER}:{SENTINEL_PASSWORD}@{host}:{port}/{SENTINEL_DATABASE}?connect_timeout=1"
+        );
+        let Err(error) = LiveWorkspace::new(&url) else {
+            return Err("the fixture opened a server it must refuse".into());
+        };
+        let text = format!("{error} {error:?}");
+        assert_eq!(error.to_string(), expected, "{host}");
+        for part in parts {
+            assert!(!text.contains(part), "{host}: the error holds a URL part");
+        }
+        assert!(
+            !text.contains(&port.to_string()),
+            "{host}: the error holds the port"
+        );
+    }
+    let Err(error) = LiveWorkspace::new("not a database url") else {
+        return Err("the fixture opened a text that is no URL".into());
+    };
+    assert_eq!(error.to_string(), "the test server URL is not valid");
+    let accepted = listener.accept();
+    assert!(
+        matches!(&accepted, Err(error) if error.kind() == std::io::ErrorKind::WouldBlock),
+        "the fixture connected to a host it must refuse"
+    );
+    Ok(())
+}
+
 fn unique_nanos() -> u128 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1219,7 +1426,6 @@ fn unique_nanos() -> u128 {
 #[test]
 #[ignore = "needs BOARD_TEST_POSTGRES_URL; the postgres CI job runs it"]
 fn boardd_migrate_creates_then_finds_the_schema_current() -> TestResult {
-    use std::os::unix::fs::PermissionsExt as _;
     let server = std::env::var("BOARD_TEST_POSTGRES_URL")
         .map_err(|_| "BOARD_TEST_POSTGRES_URL is not set")?;
     let workspace = LiveWorkspace::new(&server)?;
@@ -1227,8 +1433,7 @@ fn boardd_migrate_creates_then_finds_the_schema_current() -> TestResult {
         .prefix("fb-migrate-live-")
         .tempdir_in("/tmp")?;
     let file = home.path().join("owner.url");
-    std::fs::write(&file, format!("{}\n", workspace.url))?;
-    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600))?;
+    write_private(&file, format!("{}\n", workspace.url).as_bytes())?;
     let link = home.path().join("owner-link.url");
     std::os::unix::fs::symlink(&file, &link)?;
     // The synchronous PostgreSQL client above needs no runtime around it.

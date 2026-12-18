@@ -222,6 +222,13 @@ async fn serve() -> ExitCode {
             report(database::MIGRATE_USAGE);
             return ExitCode::from(2);
         }
+        // Any other usage error prints the general usage line. The text
+        // of a clap usage error repeats an argument or an environment
+        // value.
+        Err(error) if error.use_stderr() => {
+            report(database::USAGE);
+            return ExitCode::from(2);
+        }
         Err(error) => error.exit(),
     };
     if let Some(Command::Migrate(args)) = cli.command {

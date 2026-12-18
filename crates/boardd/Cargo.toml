@@ -25,6 +25,7 @@ board-store-postgres = { workspace = true, features = ["store"] }
 board-daemon.workspace = true
 board-http.workspace = true
 tokio.workspace = true
+nix.workspace = true
 anyhow.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true

@@ -1863,9 +1863,15 @@ async fn process_is_alive(pid: u32) -> Result<bool, ClientError> {
     let Some(pid) = board_core::SignalPid::from_u32(pid) else {
         return Ok(false);
     };
-    let status = Command::new("/bin/kill")
-        .arg("-0")
-        .arg(pid.to_string())
+    let mut probe = Command::new("/bin/kill");
+    probe.arg("-0").arg(pid.to_string());
+    run_probe(probe).await
+}
+
+/// Runs the probe `command` and answers whether it exits with success.
+async fn run_probe(mut command: Command) -> Result<bool, ClientError> {
+    let status = command
+        .env_clear()
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -3023,6 +3029,17 @@ mod tests {
         for pid in [0, 1, u32::MAX] {
             assert!(!process_is_alive(pid).await.unwrap(), "{pid}");
         }
+    }
+
+    /// The probe starts with an empty environment: a probe command that
+    /// succeeds only when `HOME` is unset (the test process has it
+    /// set).
+    #[tokio::test]
+    async fn the_pid_probe_starts_with_an_empty_environment() {
+        assert!(std::env::var_os("HOME").is_some(), "the test needs HOME");
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "test -z \"$HOME\""]);
+        assert!(run_probe(command).await.unwrap());
     }
 
     #[test]

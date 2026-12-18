@@ -19,8 +19,8 @@ The administrator SQL below is the SQL of the tested fixture
 and `RUNTIME`. `SCHEMA` is a plain lowercase identifier.
 
 ```sql
-CREATE ROLE OWNER   LOGIN NOINHERIT NOCREATEDB NOCREATEROLE PASSWORD '...';
-CREATE ROLE RUNTIME LOGIN NOINHERIT NOCREATEDB NOCREATEROLE PASSWORD '...';
+CREATE ROLE OWNER   LOGIN NOINHERIT NOCREATEDB NOCREATEROLE;
+CREATE ROLE RUNTIME LOGIN NOINHERIT NOCREATEDB NOCREATEROLE;
 ALTER ROLE RUNTIME SET log_parameter_max_length = 0;
 ALTER ROLE RUNTIME SET log_parameter_max_length_on_error = 0;
 ALTER ROLE RUNTIME SET debug_print_plan = off;
@@ -32,6 +32,10 @@ GRANT USAGE ON SCHEMA SCHEMA TO RUNTIME;
 ALTER DEFAULT PRIVILEGES FOR ROLE OWNER IN SCHEMA SCHEMA
     GRANT USAGE, SELECT ON SEQUENCES TO RUNTIME;
 ```
+
+Set each password in `psql` with `\password OWNER` and
+`\password RUNTIME`. Never write a password in SQL text: the server can
+log the statement, and `psql` keeps it in its history.
 
 Run `boardd migrate` (below). Then connect as the owner and grant the runtime
 role its table privileges:
@@ -126,9 +130,15 @@ from an argument. An argument is shown by `ps`, shell history and usage errors.
   bit: mode `0400` or `0600`. A symbolic link is followed, and the file behind
   it is checked. The file holds the URL and at most one line end, up to 4,097
   bytes. Messages name the variable, never the path.
+- **Owner:** the user that runs `boardd` must own the file. Another
+  owner gets a permission error.
 - **Containers:** Docker secrets default to mode `0444` and Kubernetes secret
-  volumes to `0644`. Both are refused. Set `mode: 0400` (Docker) or
-  `defaultMode: 0400` (Kubernetes).
+  volumes to `0644`. Both are refused. Docker: set the secret `uid` to
+  the `boardd` user and `mode: 0400`. Kubernetes: a secret volume file
+  is owned by root: copy it in an init container into a file on an
+  `emptyDir` volume, owned by the `boardd` user, with mode `0400`.
+- **Named pipes:** a named pipe (or a link to one) is refused with no
+  wait, as a URL file or a CA file.
 - **`ps` and `/proc`:** a URL in `BOARD_DATABASE_OWNER_URL` is in the process
   environment. The same user (and root) can read it with `ps eww` on macOS or
   `/proc/<pid>/environ` on Linux. Use the `_FILE` variable.

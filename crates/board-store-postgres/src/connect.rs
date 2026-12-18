@@ -256,8 +256,10 @@ pub enum ConnectorError {
     CaFileWithoutTls,
     /// The CA file did not open or read.
     CaFileUnreadable,
-    /// The CA file is empty, has a section that is not a certificate, or has
-    /// a certificate that does not load as a root.
+    /// The CA file has no certificate section (it is empty or has only
+    /// other sections, which are skipped), has a certificate section
+    /// that does not decode, or has a certificate that does not load as
+    /// a root.
     CaFileInvalid,
     /// The rustls config did not build.
     TlsSetup,
@@ -408,11 +410,14 @@ fn client_config(ca_file: Option<&Path>) -> Result<ClientConfig, ConnectorError>
     Ok(config.with_no_client_auth())
 }
 
-/// The certificates of the PEM file `path` as the only roots.
+/// The certificates of the PEM file `path` as the only roots. The file
+/// is opened without blocking and without a controlling terminal: a
+/// named pipe with no writer fails with no wait. The opened handle must
+/// be a regular file.
 fn load_roots(path: &Path) -> Result<RootCertStore, ConnectorError> {
     let mut roots = RootCertStore::empty();
-    let certificates =
-        CertificateDer::pem_file_iter(path).map_err(|_| ConnectorError::CaFileUnreadable)?;
+    let file = open_regular(path).map_err(|_| ConnectorError::CaFileUnreadable)?;
+    let certificates = CertificateDer::pem_reader_iter(file);
     for certificate in certificates {
         let certificate = certificate.map_err(|_| ConnectorError::CaFileInvalid)?;
         roots
@@ -423,6 +428,23 @@ fn load_roots(path: &Path) -> Result<RootCertStore, ConnectorError> {
         return Err(ConnectorError::CaFileInvalid);
     }
     Ok(roots)
+}
+
+/// Opens `path` for reading and checks the opened handle.
+fn open_regular(path: &Path) -> io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use nix::fcntl::OFlag;
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags((OFlag::O_NONBLOCK | OFlag::O_NOCTTY).bits());
+    }
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    Ok(file)
 }
 
 /// A refused [`Endpoint`] input. The text is fixed; it has no part of the

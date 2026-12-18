@@ -23,6 +23,9 @@ const MAX_FILE_BYTES: u64 = MAX_URL_BYTES + 1;
 /// The one warning line for TLS mode `disable`. It holds no value.
 const TLS_OFF_WARNING: &str = "database TLS is off (loopback only)";
 
+/// The usage line for every usage error that names no command.
+pub(crate) const USAGE: &str = "boardd: usage: boardd [OPTIONS] [COMMAND]; run boardd --help for the options; database credentials come from the environment, never from arguments";
+
 /// The usage line of `boardd migrate`, printed for every usage error.
 pub(crate) const MIGRATE_USAGE: &str = "boardd: usage: boardd migrate --database-schema NAME [--database-sslmode MODE] [--database-ca-file PATH]; database credentials come from the environment, never from arguments";
 
@@ -53,6 +56,7 @@ pub(crate) struct DatabaseArgs {
     #[arg(
         long = "database-schema",
         env = "BOARD_DATABASE_SCHEMA",
+        hide_env_values = true,
         value_name = "NAME"
     )]
     schema: String,
@@ -62,6 +66,7 @@ pub(crate) struct DatabaseArgs {
     #[arg(
         long = "database-sslmode",
         env = "BOARD_DATABASE_SSLMODE",
+        hide_env_values = true,
         value_enum,
         default_value = "verify-full",
         value_name = "MODE"
@@ -72,6 +77,7 @@ pub(crate) struct DatabaseArgs {
     #[arg(
         long = "database-ca-file",
         env = "BOARD_DATABASE_CA_FILE",
+        hide_env_values = true,
         value_name = "PATH"
     )]
     ca_file: Option<PathBuf>,
@@ -218,17 +224,24 @@ fn url_from(
     }
 }
 
-/// The text of the URL file at `path`. The file is opened first and the
-/// opened handle is checked: it must be a regular file with no group or
-/// other permission bit (mode 0400 and 0600 pass). A symbolic link is
-/// followed. A file of more than 4,097 bytes is refused.
+/// The text of the URL file at `path`. The file is opened first,
+/// without blocking and without a controlling terminal: a named pipe
+/// with no writer fails with no wait. Then the opened handle is
+/// checked: it must be a regular file with no group or other permission
+/// bit (mode 0400 and 0600 pass). A symbolic link is followed. A file
+/// of more than 4,097 bytes is refused.
 #[cfg(unix)]
 fn read_url_file(var: &'static str, path: &std::path::Path) -> Result<String, SourceError> {
+    use nix::fcntl::OFlag;
     use std::io::Read as _;
-    use std::os::unix::fs::PermissionsExt as _;
+    use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
     let fault = |fault| SourceError::File { var, fault };
     let io_fault = |error: std::io::Error| fault(FileFault::from_kind(error.kind()));
-    let file = std::fs::File::open(path).map_err(io_fault)?;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags((OFlag::O_NONBLOCK | OFlag::O_NOCTTY).bits())
+        .open(path)
+        .map_err(io_fault)?;
     let metadata = file.metadata().map_err(io_fault)?;
     if !metadata.is_file() {
         return Err(fault(FileFault::NotRegular));
