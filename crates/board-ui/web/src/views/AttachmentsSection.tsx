@@ -190,7 +190,7 @@ export default function AttachmentsSection(p: { env: AttachmentsEnv; frozen: () 
         <Show when={count() > 1 || list().length > 1 || list()[0]?.name.includes("/")} fallback={
           <ul class="attachments" data-testid="attachments"><For each={list()}>{file => <li>{row(file)}</li>}</For></ul>
         }>
-          <AttachmentTree files={list()} row={row} />
+          <AttachmentTree env={p.env} files={list()} row={row} />
         </Show>
       </Show>
       <Show

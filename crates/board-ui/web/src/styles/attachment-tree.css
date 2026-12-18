@@ -4,6 +4,7 @@
 
 .attachment-tree [role="treeitem"] {
   min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .attachment-folder {

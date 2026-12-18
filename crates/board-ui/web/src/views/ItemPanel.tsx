@@ -649,6 +649,11 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
       clicks.set(attachment.id, attachment);
       setRequest(attachment.id);
     },
+    dismissPreview: () => {
+      if (!request()) return false;
+      closePreview(true);
+      return true;
+    },
   };
   /** A file dropped outside the Attachments section is not opened in place of the board. */
   const onPanelDrag = (e: DragEvent): void => {
@@ -689,7 +694,7 @@ export function ItemPanel(props: ItemPanelProps): JSX.Element {
     // title or description editor's Save or Cancel (`data-draft`): closing would lose its draft.
     if (target instanceof HTMLElement && (target.isContentEditable || target.closest("textarea, input, select, [contenteditable], [data-draft]") !== null)) return;
     e.preventDefault();
-    if (request()) return closePreview(true);
+    if (attachEnv.dismissPreview() || attachEnv.clearSearch?.()) return;
     props.close();
   };
 

@@ -1,24 +1,68 @@
-import { createEffect, createMemo, createSignal, For, Show, type JSX } from "solid-js";
+import { createEffect, createMemo, createSignal, For, onCleanup, Show, type JSX } from "solid-js";
 import type { Attachment } from "../api/types";
 import { redactText } from "../safeLinks";
 import { ChevronRightIcon } from "../ui/icons";
+import { SearchField } from "../ui/SearchField";
+import type { AttachmentsEnv } from "./Attachments";
 import { attachmentGroups, attachmentIndex } from "./attachmentTree";
 import { attachmentName } from "./attachmentName";
 import "../styles/attachment-tree.css";
 
 interface TreeProps {
+  env: AttachmentsEnv;
   files: readonly Attachment[];
   row: (file: Attachment) => JSX.Element;
 }
 
 export default function AttachmentTree(props: TreeProps): JSX.Element {
+  const { env } = props;
+  const { controller, track } = env;
+  const [query, setQuery] = createSignal("");
   const files = createMemo(() => props.files);
   const index = createMemo(() => attachmentIndex(files()));
-  const groups = createMemo(() => attachmentGroups(index(), ""));
-  const [open, setOpen] = createSignal(new Set<string>());
+  const groups = createMemo(() => attachmentGroups(index(), query()));
+  const [manual, setManual] = createSignal(new Set<string>());
+  const [collapsed, setCollapsed] = createSignal(new Set<string>());
+  const exceptions = () => query() ? collapsed() : manual();
+  let field!: HTMLInputElement;
   let tree!: HTMLUListElement;
   let nodes: HTMLElement[] = [];
   let active: HTMLElement | undefined;
+
+  function search(value: string): void {
+    setCollapsed(new Set<string>());
+    setQuery(value);
+  }
+
+  env.clearSearch = () => {
+    if (!query()) return false;
+    search("");
+    return true;
+  };
+  onCleanup(() => { delete env.clearSearch; });
+
+  function bind(input: HTMLInputElement): void {
+    field = input;
+    input.addEventListener("keydown", event => {
+      if (event.key !== "Escape" || event.isComposing || event.defaultPrevented) return;
+      event.stopPropagation();
+      event.preventDefault();
+      if (!event.repeat && !env.dismissPreview() && !env.clearSearch?.()) active?.focus();
+    }, true);
+  }
+
+  const searching = createMemo(() => {
+    track();
+    return query() && !controller.store.attachments.complete && controller.attachmentsFailed === null && !controller.reloading;
+  });
+  createEffect(() => {
+    track();
+    if (searching() && controller.store.attachments.loaded && !controller.attachmentsLoading) void controller.loadMoreAttachments();
+  });
+  const empty = () => {
+    track();
+    return query() && !groups().size && controller.store.attachments.complete;
+  };
 
   function tabStops(node: HTMLElement, value: number): void {
     node.tabIndex = value;
@@ -37,14 +81,14 @@ export default function AttachmentTree(props: TreeProps): JSX.Element {
 
   createEffect(() => {
     groups();
-    open();
+    exceptions();
     const position = active ? nodes.indexOf(active) : 0;
     nodes = [...tree.querySelectorAll<HTMLElement>("[role=treeitem]")];
     for (const node of nodes) tabStops(node, -1);
     const lost = active && !tree.contains(active);
     if (!active || lost) activate(nodes[position] ?? nodes.at(-1));
     else tabStops(active, 0);
-    if (lost && document.activeElement === document.body) active?.focus();
+    if (lost && document.activeElement === document.body) (active ?? field).focus();
   });
 
   function keys(event: KeyboardEvent): void {
@@ -82,15 +126,21 @@ export default function AttachmentTree(props: TreeProps): JSX.Element {
 
   function branch(parent: string): JSX.Element {
     return <For each={groups().get(parent)}>{node => {
-      if (typeof node !== "string") return <li role="treeitem" aria-label={redactText(node.name)}>{props.row(node)}</li>;
-      const expanded = () => open().has(node);
+      if (typeof node !== "string") return (
+        <li role="treeitem" aria-label={redactText(node.name)}>
+          {props.row(node)}
+          <Show when={parent && query()}><div class="attachment-meta muted">{redactText(node.name)}</div></Show>
+        </li>
+      );
+      const expanded = () => exceptions().has(node) !== !!query();
       return (
         <li role="treeitem" aria-label={redactText(node)} aria-expanded={expanded()}>
           <button type="button" class="attachment-folder" tabIndex={-1} onClick={event => {
             event.currentTarget.parentElement?.focus();
-            const paths = new Set(open());
+            const paths = new Set(exceptions());
             if (!paths.delete(node)) paths.add(node);
-            setOpen(paths);
+            if (query()) setCollapsed(paths);
+            else setManual(paths);
           }}>
             <ChevronRightIcon />{attachmentName(node)}
           </button>
@@ -101,11 +151,15 @@ export default function AttachmentTree(props: TreeProps): JSX.Element {
   }
 
   return (
-    <ul ref={tree} class="attachments attachment-tree" data-testid="attachments" role="tree" aria-label="Attachments"
-      onKeyDown={keys} onFocusIn={event => {
-        if (event.target instanceof Element) activate(event.target.closest<HTMLElement>("[role=treeitem]") ?? undefined);
-      }}>
-      {branch("")}
-    </ul>
+    <>
+      <SearchField label="Search attachments" placeholder="Search attachments" ref={bind} value={query()} onInput={search} onEnter={() => nodes[0]?.focus()} />
+      <div role="status" class="muted">{searching() ? "Searching…" : empty() ? "No matching attachments" : ""}</div>
+      <ul ref={tree} class="attachments attachment-tree" data-testid="attachments" role="tree" aria-label="Attachments"
+        onKeyDown={keys} onFocusIn={event => {
+          if (event.target instanceof Element) activate(event.target.closest<HTMLElement>("[role=treeitem]") ?? undefined);
+        }}>
+        {branch("")}
+      </ul>
+    </>
   );
 }

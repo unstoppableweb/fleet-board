@@ -68,6 +68,8 @@ export interface AttachmentsEnv {
   handled: (error: unknown) => boolean;
   /** Opens the preview of `attachment` from the clicked control. */
   preview: (attachment: Attachment, opener?: HTMLElement) => void;
+  dismissPreview: () => boolean;
+  clearSearch?: () => boolean;
 }
 
 /** Shows an upload's outcome: nothing when every file attached. */
